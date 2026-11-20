@@ -2,6 +2,15 @@
 
 All notable changes to Grafeo, for future reference (and enjoyment).
 
+## [0.6.5] - Unreleased
+
+### Fixed
+
+- **A path variable keeps its kind** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): a name bound to a path is refused as a node or an edge, and a node, an edge or a value as a path (`MATCH p = (p)-->()`, `WITH 1 AS p MATCH p = ()-->()`); they ran and matched nothing. A path's property (`p.name`) is refused, in GQL as well. A list is no node, edge or path either, also a list of nodes (`WITH [n] AS users MATCH (users)`); a list of relationships still binds a variable-length relationship (`[rs*]`).
+- **A node, an edge or a path is no condition** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): `WHERE n` (or `WHERE (n)`) is refused, where it was accepted.
+- **Cypher's CREATE and MERGE do not make a bound node again** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): `MATCH (a) CREATE (a)`, `MATCH (a) MERGE (a)`, and a bound node given labels or properties in a CREATE or a MERGE (`CREATE (n:Foo) CREATE (n:Bar)-[:R]->()`) are refused, as openCypher does; a bound node still ends a new relationship. CREATE refuses a variable-length relationship.
+- **A Cypher pattern used as a condition binds nothing and is no value** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): `WHERE (n)-[r]->(m)` with `r` or `m` new is refused (write `EXISTS { MATCH ... }` to bind them), and so is a pattern returned, passed on by a WITH, set or given to `size()`; as a condition in `exists()`, `NOT`, `CASE WHEN` and the like it is unchanged.
+
 ## [0.6.4] - Unreleased
 
 Performance and memory release, in progress: this section lists what has landed so far. GQL's and SQL/PGQ's `||` now joins only strings, and a list with a list, so a string beside a number, a date or another value raises `22G12`; `CAST(x AS STRING)` keeps the text. An id no longer stands in for its node or edge, nor a node or edge for its id: a value where a pattern needs a node or an edge (`UNWIND [1] AS x MATCH (x)`), and a node, an edge or a path written to a property (`SET a.friend = b`) or computed with (`b + 1`), are refused; write `MATCH (x) WHERE id(x) = 1` and `id(b)`.

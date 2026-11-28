@@ -6851,11 +6851,13 @@ impl SessionInner {
         &self,
     ) -> Option<grafeo_core::execution::OperatorMemoryContext> {
         let bm = self.buffer_manager.as_ref()?;
-        let query_limit = self
-            .query_memory_limit
-            .map_or_else(|| bm.budget(), |query| query.min(bm.budget()));
-        let context = grafeo_core::execution::OperatorMemoryContext::new(std::sync::Arc::clone(bm))
-            .with_query_limit(query_limit);
+        // Without a set query memory limit the cap is the budget, and its
+        // refusal names the memory limit.
+        let context = grafeo_core::execution::OperatorMemoryContext::new(std::sync::Arc::clone(bm));
+        let context = match self.query_memory_limit {
+            Some(query_limit) => context.with_query_limit(query_limit),
+            None => context,
+        };
         #[cfg(feature = "spill")]
         let context = context.with_spill_manager(self.make_spill_manager(bm));
         Some(context)

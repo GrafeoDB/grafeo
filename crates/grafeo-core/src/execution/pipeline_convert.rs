@@ -11,11 +11,11 @@ use super::chunk::DataChunk;
 use super::operators::push::FilterPredicate;
 use super::operators::{
     AggregatePushOperator, DistinctPushOperator, FilterPushOperator, LimitPushOperator,
-    SortPushOperator,
+    SkipPushOperator, SortPushOperator,
 };
 use super::operators::{
     DistinctOperator, FilterOperator, HashAggregateOperator, LimitOperator, Operator,
-    OperatorError, Predicate, SortOperator,
+    OperatorError, Predicate, SkipOperator, SortOperator,
 };
 use super::pipeline::PushOperator;
 
@@ -101,6 +101,30 @@ pub fn convert_to_pipeline_with_memory(
     let source = decompose_recursive_memory(root, &mut push_ops, &ctx);
     push_ops.reverse();
     (source, push_ops)
+}
+
+/// A skip as a push operator over what `decompose` makes of its input, so a
+/// sort, grouping or distinct below it runs (and spills) in the pipeline; it
+/// sits after them, where their order is final, as a limit does. With nothing
+/// convertible below, the skip stays a pull operator over its source.
+fn decompose_skip(
+    op: Box<dyn Operator>,
+    push_ops: &mut Vec<Box<dyn PushOperator>>,
+    decompose: impl FnOnce(Box<dyn Operator>, &mut Vec<Box<dyn PushOperator>>) -> Box<dyn Operator>,
+) -> Box<dyn Operator> {
+    let skip = op
+        .into_any()
+        .downcast::<SkipOperator>()
+        .expect("name() returned 'Skip' but downcast failed");
+    let (child, count) = skip.into_parts();
+    let below = push_ops.len();
+    push_ops.push(Box::new(SkipPushOperator::new(count)));
+    let source = decompose(child, push_ops);
+    if push_ops.len() == below + 1 {
+        push_ops.pop();
+        return Box::new(SkipOperator::new(source, count));
+    }
+    source
 }
 
 /// Recursively decomposes operators with memory-aware spillable variants.
@@ -191,6 +215,9 @@ fn decompose_recursive_memory(
             push_ops.push(Box::new(LimitPushOperator::new(count)));
             decompose_recursive_memory(child, push_ops, ctx)
         }
+        "Skip" => decompose_skip(op, push_ops, |child, push_ops| {
+            decompose_recursive_memory(child, push_ops, ctx)
+        }),
         "Distinct" => {
             let any = op.into_any();
             let distinct = any
@@ -279,6 +306,7 @@ fn decompose_recursive(
             push_ops.push(Box::new(LimitPushOperator::new(count)));
             decompose_recursive(child, push_ops)
         }
+        "Skip" => decompose_skip(op, push_ops, decompose_recursive),
         "Distinct" => {
             let any = op.into_any();
             let distinct = any
@@ -722,5 +750,262 @@ mod tests {
             push_ops.is_empty(),
             "unrecognized operator should produce no push ops"
         );
+    }
+
+    /// SKIP in the pipeline: a skip over a sort, a grouping or a distinct runs
+    /// as a push skip after them, so the sort spills. The pull tree's rows are
+    /// the oracle.
+    #[cfg(feature = "spill")]
+    mod skip {
+        use std::sync::Arc;
+
+        use grafeo_common::memory::buffer::BufferManager;
+        use grafeo_common::types::{LogicalType, TemporalComparison, Value};
+
+        use super::super::*;
+        use crate::execution::memory::OperatorMemoryContext;
+        use crate::execution::operators::{
+            AggregateExpr, AggregateFunction, OperatorResult, SortKey,
+        };
+        use crate::execution::pipeline::Pipeline;
+        use crate::execution::sink::CollectorSink;
+        use crate::execution::source::OperatorSource;
+        use crate::execution::spill::SpillManager;
+        use crate::execution::vector::ValueVector;
+
+        const ROWS: usize = 20_000;
+
+        /// `total` integers, `value(i)` for row `i`, in chunks of 1,024.
+        struct Numbers {
+            total: usize,
+            next: usize,
+            value: fn(usize) -> i64,
+        }
+
+        impl Operator for Numbers {
+            fn next(&mut self) -> OperatorResult {
+                if self.next >= self.total {
+                    return Ok(None);
+                }
+                let end = (self.next + 1024).min(self.total);
+                let mut column = ValueVector::with_type(LogicalType::Int64);
+                for i in self.next..end {
+                    column.push_int64((self.value)(i));
+                }
+                self.next = end;
+                Ok(Some(DataChunk::new(vec![column])))
+            }
+
+            fn reset(&mut self) {
+                self.next = 0;
+            }
+
+            fn name(&self) -> &'static str {
+                "Numbers"
+            }
+
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+                self
+            }
+        }
+
+        fn numbers(value: fn(usize) -> i64) -> Box<dyn Operator> {
+            Box::new(Numbers {
+                total: ROWS,
+                next: 0,
+                value,
+            })
+        }
+
+        /// A permutation of `0..ROWS`.
+        fn shuffled(i: usize) -> i64 {
+            i64::try_from(i * 7919 % ROWS).unwrap()
+        }
+
+        /// `0..100`, each 200 times.
+        fn repeated(i: usize) -> i64 {
+            i64::try_from(i * 7919 % 100).unwrap()
+        }
+
+        fn sorted() -> Box<dyn Operator> {
+            Box::new(SortOperator::new(
+                numbers(shuffled),
+                vec![SortKey::descending(0)],
+            ))
+        }
+
+        fn distinct() -> Box<dyn Operator> {
+            Box::new(DistinctOperator::new(numbers(repeated)))
+        }
+
+        fn grouped() -> Box<dyn Operator> {
+            let count = AggregateExpr {
+                function: AggregateFunction::Count,
+                column: None,
+                column2: None,
+                distinct: false,
+                alias: None,
+                percentile: None,
+                separator: None,
+                keep_nulls: false,
+                rdf_literals: false,
+                temporal: TemporalComparison::TypesApart,
+            };
+            Box::new(HashAggregateOperator::new(
+                numbers(repeated),
+                vec![0],
+                vec![count],
+                vec![LogicalType::Int64, LogicalType::Int64],
+            ))
+        }
+
+        fn skip(input: Box<dyn Operator>, count: usize) -> Box<dyn Operator> {
+            Box::new(SkipOperator::new(input, count))
+        }
+
+        fn limit(input: Box<dyn Operator>, count: usize) -> Box<dyn Operator> {
+            Box::new(LimitOperator::new(input, count))
+        }
+
+        fn rows_of(chunk: &DataChunk, rows: &mut Vec<Vec<Value>>) {
+            for row in chunk.selected_indices() {
+                rows.push(
+                    (0..chunk.column_count())
+                        .map(|column| {
+                            chunk
+                                .column(column)
+                                .and_then(|values| values.get_value(row))
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect(),
+                );
+            }
+        }
+
+        /// The pull tree's rows: the oracle.
+        fn pulled(mut op: Box<dyn Operator>) -> Vec<Vec<Value>> {
+            let mut rows = Vec::new();
+            while let Some(chunk) = op.next().unwrap() {
+                rows_of(&chunk, &mut rows);
+            }
+            rows
+        }
+
+        /// The converted tree's rows, its push operators' names and the rows
+        /// its merges read back from spill files (none unless it spilled),
+        /// under a 256 KiB statement cap with a spill directory.
+        fn pushed(op: Box<dyn Operator>) -> (Vec<Vec<Value>>, Vec<&'static str>, u64) {
+            let dir = tempfile::TempDir::new().unwrap();
+            let spill = Arc::new(SpillManager::new(dir.path()).unwrap());
+            let ctx = OperatorMemoryContext::new(BufferManager::with_budget(256 << 20))
+                .with_query_limit(256 << 10)
+                .with_spill_manager(Some(Arc::clone(&spill)));
+            let (source, push_ops) = convert_to_pipeline_with_memory(op, Some(ctx));
+            let names = push_ops.iter().map(|op| op.name()).collect();
+            let mut pipeline = Pipeline::new(
+                Box::new(OperatorSource::new(source)),
+                push_ops,
+                Box::new(CollectorSink::new()),
+            );
+            pipeline.execute().unwrap();
+            let collector = pipeline
+                .into_sink()
+                .into_any()
+                .downcast::<CollectorSink>()
+                .unwrap();
+            let mut rows = Vec::new();
+            for chunk in collector.into_chunks() {
+                rows_of(&chunk, &mut rows);
+            }
+            (rows, names, spill.rows_read_back())
+        }
+
+        /// A sort under SKIP, with and without a LIMIT above, spills past the
+        /// statement's cap and gives the pull tree's rows; without a memory
+        /// context its whole output is one chunk, which the skip cuts too.
+        #[test]
+        fn a_sort_under_skip_spills_and_answers_as_pulled() {
+            let cases: [(&str, fn() -> Box<dyn Operator>); 2] = [
+                ("skip", || skip(sorted(), ROWS - 10)),
+                ("skip and limit", || limit(skip(sorted(), 17), 5)),
+            ];
+            for (what, build) in cases {
+                let (rows, names, spilled) = pushed(build());
+                assert_eq!(rows, pulled(build()), "{what}");
+                assert!(names.contains(&"SkipPush"), "{what}: {names:?}");
+                assert!(spilled > 0, "{what}: the sort spilled");
+                let (source, push_ops) = convert_to_pipeline(build());
+                let mut pipeline = Pipeline::new(
+                    Box::new(OperatorSource::new(source)),
+                    push_ops,
+                    Box::new(CollectorSink::new()),
+                );
+                pipeline.execute().unwrap();
+                let collector = pipeline
+                    .into_sink()
+                    .into_any()
+                    .downcast::<CollectorSink>()
+                    .unwrap();
+                let mut unspilled = Vec::new();
+                for chunk in collector.into_chunks() {
+                    rows_of(&chunk, &mut unspilled);
+                }
+                assert_eq!(unspilled, pulled(build()), "{what}, in memory");
+            }
+        }
+
+        /// SKIP 0, and SKIP at or past the row count, with and without a
+        /// LIMIT, give the pull tree's rows.
+        #[test]
+        fn skip_zero_and_skip_at_or_past_the_end_answer_as_pulled() {
+            for count in [0, ROWS - 1, ROWS, ROWS + 1] {
+                for with_limit in [false, true] {
+                    let build = || {
+                        let skipped = skip(sorted(), count);
+                        if with_limit {
+                            limit(skipped, 3)
+                        } else {
+                            skipped
+                        }
+                    };
+                    let (rows, _, _) = pushed(build());
+                    let want = pulled(build());
+                    assert_eq!(rows, want, "skip {count}, limit {with_limit}");
+                }
+            }
+        }
+
+        /// SKIP over a distinct and over a grouping runs after them in the
+        /// pipeline and gives the pull tree's rows.
+        #[test]
+        fn skip_over_a_distinct_or_a_grouping_answers_as_pulled() {
+            let cases: [(&str, fn() -> Box<dyn Operator>); 2] = [
+                ("distinct", || skip(distinct(), 37)),
+                ("grouping", || skip(grouped(), 37)),
+            ];
+            for (what, build) in cases {
+                let (rows, names, _) = pushed(build());
+                assert_eq!(rows, pulled(build()), "{what}");
+                assert_eq!(rows.len(), 63, "{what}");
+                assert!(names.contains(&"SkipPush"), "{what}: {names:?}");
+            }
+        }
+
+        /// With nothing convertible below, a skip stays a pull operator over
+        /// its source, as before; a limit above it still converts.
+        #[test]
+        fn a_skip_with_nothing_convertible_below_stays_pulled() {
+            let (source, push_ops) = convert_to_pipeline(skip(numbers(shuffled), 5));
+            assert_eq!(source.name(), "Skip");
+            assert!(push_ops.is_empty());
+            let (source, push_ops) = convert_to_pipeline(limit(skip(numbers(shuffled), 5), 3));
+            assert_eq!(source.name(), "Skip");
+            assert_eq!(push_ops.len(), 1);
+            assert_eq!(push_ops[0].name(), "LimitPush");
+
+            let (rows, names, _) = pushed(skip(numbers(shuffled), 5));
+            assert!(names.is_empty(), "{names:?}");
+            assert_eq!(rows, pulled(skip(numbers(shuffled), 5)));
+        }
     }
 }

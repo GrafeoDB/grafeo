@@ -26,18 +26,22 @@ pub struct QueryMemory {
     step: usize,
     /// What the statement's operators hold under the cap.
     used: AtomicUsize,
+    /// The bound its refusal names: the query memory limit when one was set,
+    /// else the memory limit, which is then the cap.
+    bound: LimitBound,
 }
 
 impl QueryMemory {
     /// A statement's memory under `limit` bytes, whose grants follow the
     /// grant rule at `step`, or at a 64th of the cap (from 4 KiB) when that is
-    /// smaller.
+    /// smaller; its refusal names `bound`.
     #[must_use]
-    pub fn new(limit: usize, step: usize) -> Arc<Self> {
+    pub fn new(limit: usize, step: usize, bound: LimitBound) -> Arc<Self> {
         Arc::new(Self {
             limit,
             step: step.min((limit / 64).max(4 << 10)).max(1),
             used: AtomicUsize::new(0),
+            bound,
         })
     }
 
@@ -53,8 +57,8 @@ impl QueryMemory {
         self.used.load(Ordering::Relaxed)
     }
 
-    /// Counts `bytes` more if the cap allows them; the refusal names the
-    /// query memory limit with the statement's figures.
+    /// Counts `bytes` more if the cap allows them; the refusal names its
+    /// bound with the statement's figures.
     fn take(&self, bytes: usize) -> Result<(), LimitRefusal> {
         let as_u64 = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
         self.used
@@ -63,7 +67,7 @@ impl QueryMemory {
             })
             .map(drop)
             .map_err(|used| LimitRefusal::Memory {
-                bound: LimitBound::QueryMemoryLimit,
+                bound: self.bound,
                 requested: as_u64(bytes),
                 used: as_u64(used),
                 limit: as_u64(self.limit),
@@ -363,7 +367,13 @@ impl OperatorMemoryContext {
     /// manager.
     #[must_use]
     pub fn new(buffer_manager: Arc<BufferManager>) -> Self {
-        let query = QueryMemory::new(buffer_manager.budget(), buffer_manager.grant_step());
+        // Without a query memory limit the cap is the budget, and refuses as
+        // the memory limit: that is the setting to raise.
+        let query = QueryMemory::new(
+            buffer_manager.budget(),
+            buffer_manager.grant_step(),
+            LimitBound::MemoryLimit,
+        );
         Self {
             buffer_manager,
             #[cfg(feature = "spill")]
@@ -393,6 +403,7 @@ impl OperatorMemoryContext {
         self.query = QueryMemory::new(
             limit.min(self.buffer_manager.budget()),
             self.buffer_manager.grant_step(),
+            LimitBound::QueryMemoryLimit,
         );
         self
     }

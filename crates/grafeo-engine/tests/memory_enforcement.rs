@@ -63,11 +63,28 @@ fn assert_account_matches_walk(db: &GrafeoDB, what: &str) {
     );
 }
 
+/// How many nodes have `label`, by a plain read whose result is one row.
 fn count(db: &GrafeoDB, label: &str) -> usize {
-    db.execute(&format!("MATCH (n:{label}) RETURN n"))
-        .unwrap()
-        .rows()
-        .len()
+    let result = db
+        .execute(&format!("MATCH (n:{label}) RETURN count(n) AS c"))
+        .unwrap();
+    match result.rows()[0][0] {
+        Value::Int64(c) => usize::try_from(c).unwrap(),
+        ref other => panic!("a count is an integer: {other:?}"),
+    }
+}
+
+/// How many nodes have `label`, by a read of every one of them, streamed: a
+/// streamed result holds no rows, so it is bounded by no limit.
+fn count_streamed(db: &GrafeoDB, label: &str) -> usize {
+    let mut stream = db
+        .execute_streaming(&format!("MATCH (n:{label}) RETURN n"))
+        .unwrap();
+    let mut rows = 0;
+    while let Some(chunk) = stream.next_chunk().unwrap() {
+        rows += chunk.row_count();
+    }
+    rows
 }
 
 /// About `kib` KiB of strings in one statement, on nodes labelled `label`.
@@ -93,15 +110,26 @@ fn limited(limit: usize) -> GrafeoDB {
     GrafeoDB::with_config(Config::in_memory().with_memory_limit(limit)).unwrap()
 }
 
-/// What the store holds, as rows that a refused statement must leave as they were.
+/// What the store holds, as rows that a refused statement must leave as they
+/// were. Streamed: the whole store, at its limit, is a result past the limit.
 fn everything(db: &GrafeoDB) -> Vec<String> {
-    let mut rows: Vec<String> = db
-        .execute("MATCH (n) RETURN labels(n) AS l, properties(n) AS p")
-        .unwrap()
-        .rows()
-        .iter()
-        .map(|row| format!("{row:?}"))
-        .collect();
+    let mut stream = db
+        .execute_streaming("MATCH (n) RETURN labels(n) AS l, properties(n) AS p")
+        .unwrap();
+    let mut rows = Vec::new();
+    while let Some(chunk) = stream.next_chunk().unwrap() {
+        for row in chunk.selected_indices() {
+            let values: Vec<Value> = (0..chunk.column_count())
+                .map(|col| {
+                    chunk
+                        .column(col)
+                        .and_then(|column| column.get_value(row))
+                        .unwrap_or(Value::Null)
+                })
+                .collect();
+            rows.push(format!("{values:?}"));
+        }
+    }
     rows.sort();
     rows
 }
@@ -229,6 +257,7 @@ fn every_write_that_grows_a_part_is_refused_at_the_limit() {
         let db = limited(64 * MIB);
         fill(&db);
         let rows = everything(&db);
+        let held = count(&db, "Fill");
         let before = db.memory_usage().store.total_bytes;
         // The NaN comes as a parameter: GQL refuses `0.0 / 0.0` as a division by zero.
         let params = std::iter::once(("nan".to_string(), Value::Float64(f64::NAN))).collect();
@@ -242,6 +271,7 @@ fn every_write_that_grows_a_part_is_refused_at_the_limit() {
             "{what}: the account {after} fell below {before}"
         );
         assert_eq!(everything(&db), rows, "{what}: the store is as before");
+        assert_eq!(count(&db, "Fill"), held, "{what}: a plain read answers");
         assert_account_matches_walk(&db, what);
     }
 
@@ -257,6 +287,7 @@ fn a_direct_write_is_refused_at_the_limit() {
     let db = limited(64 * MIB);
     fill(&db);
     let rows = everything(&db);
+    let held = count(&db, "Fill");
     let mut refused = None;
     for i in 0..100_000 {
         if let Err(error) = db.create_node_with_props(
@@ -272,6 +303,7 @@ fn a_direct_write_is_refused_at_the_limit() {
     }
     assert_over_the_limit::<()>(Err(refused.expect("the limit bound")));
     assert!(everything(&db).len() >= rows.len());
+    assert_eq!(count(&db, "Fill"), held, "a plain read answers");
     assert_account_matches_walk(&db, "after a direct write");
 }
 
@@ -408,6 +440,7 @@ fn reads_keep_working_at_the_limit() {
     fill(&db);
     let held = count(&db, "Fill");
     assert!(held > 0);
+    assert_eq!(count_streamed(&db, "Fill"), held, "the whole store streams");
     let sorted = db
         .execute("MATCH (f:Fill) RETURN f.text AS t ORDER BY t LIMIT 3")
         .unwrap();
@@ -490,6 +523,11 @@ fn a_database_over_its_limit_opens_and_reads() {
         "{used} of {limit}"
     );
     assert_eq!(count(&db, "Fill"), 16 * 1_024, "reads work over the limit");
+    assert_eq!(
+        count_streamed(&db, "Fill"),
+        16 * 1_024,
+        "the whole store streams"
+    );
     assert_over_the_limit(insert_kib(&db, "More", 1_024));
     db.close().unwrap();
     drop(db);
@@ -516,6 +554,7 @@ fn replay_never_refuses() {
         16 * 1_024,
         "every committed row replayed"
     );
+    assert_eq!(count_streamed(&db, "Fill"), 16 * 1_024);
     assert_over_the_limit(insert_kib(&db, "More", 1_024));
     db.close().unwrap();
 }
@@ -526,6 +565,41 @@ fn a_read_only_open_over_the_limit_reads() {
     let path = file_with_data(dir.path(), true);
     let db = GrafeoDB::with_config(Config::read_only(&path).with_memory_limit(4 * MIB)).unwrap();
     assert_eq!(count(&db, "Fill"), 16 * 1_024);
+    assert_eq!(count_streamed(&db, "Fill"), 16 * 1_024);
+}
+
+/// A read whose result alone passes the memory limit, with no query memory
+/// limit set (the statement's cap is then the memory limit), is refused while
+/// it is produced and holds nothing after; the same read streams whole, and
+/// answers once the memory limit is raised (#674).
+#[test]
+fn a_result_past_the_memory_limit_is_refused_and_streams() {
+    const READ: &str = "MATCH (n:Fill) RETURN n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_with_data(dir.path(), true);
+    let db = GrafeoDB::with_config(Config::persistent(&path).with_memory_limit(4 * MIB)).unwrap();
+    let execution = |db: &GrafeoDB| db.memory_usage().buffer_manager.execution_buffers_bytes;
+    let before = execution(&db);
+    let error = db.execute(READ).expect_err("a result past the limit");
+    assert!(
+        matches!(
+            error.limit_refusal(),
+            Some(grafeo_common::utils::error::LimitRefusal::Memory {
+                bound: grafeo_common::utils::error::LimitBound::MemoryLimit,
+                ..
+            })
+        ),
+        "the memory limit's refusal: {error}"
+    );
+    assert_over_the_limit::<()>(Err(error));
+    assert_eq!(execution(&db), before, "the refusal holds nothing after");
+    assert_eq!(count_streamed(&db, "Fill"), 16 * 1_024, "it streams whole");
+    db.close().unwrap();
+    drop(db);
+
+    let db = GrafeoDB::with_config(Config::persistent(&path).with_memory_limit(512 * MIB)).unwrap();
+    assert_eq!(db.execute(READ).unwrap().rows().len(), 16 * 1_024);
+    db.close().unwrap();
 }
 
 /// A read that would thaw a column without a grant for it reads the cold form: the same rows,

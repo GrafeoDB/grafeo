@@ -24,7 +24,7 @@ def fill(db):
 
 
 def count(db, label):
-    return len(list(db.execute(f"MATCH (n:{label}) RETURN n")))
+    return list(db.execute(f"MATCH (n:{label}) RETURN count(n) AS c"))[0]["c"]
 
 
 def test_the_settings_read_back():

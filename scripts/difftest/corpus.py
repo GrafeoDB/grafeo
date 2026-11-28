@@ -15,6 +15,8 @@ start a new section.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from dataclasses import dataclass
 
 GQL = ("gql",)
@@ -694,6 +696,13 @@ def rdf_sort_limit(grafeo):
     return db
 
 
+def sort_spill(grafeo):
+    """An empty file database under a per-query memory limit of 1 MiB, so a sort past it
+    spills (an in-memory database spills nothing)."""
+    path = os.path.join(tempfile.mkdtemp(prefix="difftest-"), "sort.grafeo")
+    return grafeo.GrafeoDB(path, query_memory_limit=1 << 20)
+
+
 def index_graphs(grafeo):
     """An index `by_name` on `Person.name` in the default graph; in graph `floria` an index of
     the same name, then dropped, and `city_name` on `City.name` (a build that refuses the same
@@ -800,6 +809,7 @@ FIXTURES = {
     "rdf_sort_limit": rdf_sort_limit,
     "rdf_cycles": rdf_cycles,
     "rdf_cycles_in_a_graph": rdf_cycles_in_a_graph,
+    "sort_spill": sort_spill,
     "index_graphs": index_graphs,
     "listed_type": listed_type,
     "string_id_square": string_id_square,
@@ -3927,5 +3937,14 @@ case(
 #     groups a LIMIT keeps is not fixed. FG2, the sorted form, failed in 0.6.3.
 case("FG1", "UNWIND range(1, 100000) AS i WITH i % 90000 AS k, count(*) AS c LIMIT 70000 RETURN count(*) AS n", GQL)
 ordered("FG2", "UNWIND range(1, 200000) AS i WITH i % 100000 AS k ORDER BY k RETURN k LIMIT 70000", GQL)
+
+# FH: a sort under SKIP spills past the query memory limit and answers, as one without SKIP
+#     does (0.6.4; it failed with GRAFEO-S001, the skip kept the sort from spilling)
+ordered("FH1", "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199995", GQL, "sort_spill")
+ordered("FH2", "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199990 LIMIT 5", GQL, "sort_spill")
+# FH3, FH4: SKIP over a grouping or a DISTINCT without ORDER BY runs after it in the pipeline
+#     (0.6.4); the rows it drops follow the order they come in, compared in that order here
+ordered("FH3", "UNWIND range(1, 1000) AS i RETURN i % 7 AS k, count(*) AS c SKIP 2", GQL, "sort_spill")
+ordered("FH4", "UNWIND range(1, 1000) AS i RETURN DISTINCT i % 7 AS k SKIP 2", GQL, "sort_spill")
 
 # fmt: on

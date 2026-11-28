@@ -540,6 +540,20 @@ fn a_grant_past_the_memory_limit_names_the_memory_limit() {
     assert_eq!(ctx.query().used(), 120 * KIB);
 }
 
+/// The statement's cap refuses as the limit that was set: without a query
+/// memory limit the cap is the budget, and its refusal names the memory limit
+/// (the setting to raise); a set query memory limit is named at any value,
+/// also at the budget's own.
+#[test]
+fn the_cap_refuses_as_the_limit_that_was_set() {
+    let past = |ctx: OperatorMemoryContext| OperatorMemory::new(ctx).add(2 * MIB);
+    let unset = OperatorMemoryContext::new(BufferManager::with_budget(MIB));
+    assert_refused(past(unset), LimitBound::MemoryLimit);
+    assert_refused(past(statement(MIB / 2)), LimitBound::QueryMemoryLimit);
+    let equal = OperatorMemoryContext::new(BufferManager::with_budget(MIB)).with_query_limit(MIB);
+    assert_refused(past(equal), LimitBound::QueryMemoryLimit);
+}
+
 /// An operator's grant follows the buffer manager's grant rule at the
 /// statement's step: a small holder takes the next power of two (at least
 /// 4 KiB), not a whole step; a large one whole steps.

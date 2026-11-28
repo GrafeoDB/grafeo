@@ -47,7 +47,7 @@ impl SelectionVector {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            indices: Vec::with_capacity(capacity.min(Self::MAX_CAPACITY)),
+            indices: Vec::with_capacity(capacity),
         }
     }
 

@@ -3922,4 +3922,10 @@ case(
     "rdf_cycles_in_a_graph",
 )
 
+# FG: a LIMIT above 65,535 over a grouped or a sorted result of more than 65,535 rows returns its
+#     rows (0.6.4). FG1 guards the grouped path past 65,535 rows and counts its rows, as which
+#     groups a LIMIT keeps is not fixed. FG2, the sorted form, failed in 0.6.3.
+case("FG1", "UNWIND range(1, 100000) AS i WITH i % 90000 AS k, count(*) AS c LIMIT 70000 RETURN count(*) AS n", GQL)
+ordered("FG2", "UNWIND range(1, 200000) AS i WITH i % 100000 AS k ORDER BY k RETURN k LIMIT 70000", GQL)
+
 # fmt: on

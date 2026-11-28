@@ -34,7 +34,7 @@
     },
     "changed hop_1": {
       "adjacency_reads": 1,
-      "allocated_bytes": 360008,
+      "allocated_bytes": 364104,
       "allocations": 254,
       "chunks_built": 1,
       "column_reads": 665,
@@ -49,7 +49,7 @@
     },
     "changed hop_1_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 291278,
+      "allocated_bytes": 295374,
       "allocations": 294,
       "chunks_built": 1,
       "column_reads": 665,
@@ -65,7 +65,7 @@
     },
     "changed hop_2": {
       "adjacency_reads": 664,
-      "allocated_bytes": 10279126,
+      "allocated_bytes": 10614662,
       "allocations": 4194,
       "chunks_built": 1,
       "column_reads": 53859,
@@ -80,7 +80,7 @@
     },
     "changed hop_2_sql": {
       "adjacency_reads": 664,
-      "allocated_bytes": 5904043,
+      "allocated_bytes": 6129099,
       "allocations": 3921,
       "chunks_built": 1,
       "column_reads": 53859,
@@ -96,7 +96,7 @@
     },
     "changed hop_var": {
       "adjacency_reads": 2000,
-      "allocated_bytes": 4751058,
+      "allocated_bytes": 4767434,
       "allocations": 9009,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -112,7 +112,7 @@
     },
     "changed hop_var_sql": {
       "adjacency_reads": 2001,
-      "allocated_bytes": 4712689,
+      "allocated_bytes": 4729065,
       "allocations": 9091,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -128,7 +128,7 @@
     },
     "changed pattern_common": {
       "adjacency_reads": 1,
-      "allocated_bytes": 319840,
+      "allocated_bytes": 325448,
       "allocations": 606,
       "chunks_built": 1,
       "column_reads": 217,
@@ -143,7 +143,7 @@
     },
     "changed pattern_common_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 300735,
+      "allocated_bytes": 305839,
       "allocations": 639,
       "chunks_built": 1,
       "column_reads": 217,
@@ -159,7 +159,7 @@
     },
     "changed pattern_join": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 977065,
+      "allocated_bytes": 985241,
       "allocations": 3027,
       "chunks_built": 2,
       "column_reads": 618,
@@ -177,7 +177,7 @@
     },
     "changed pattern_join_sql": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 899082,
+      "allocated_bytes": 915442,
       "allocations": 3050,
       "chunks_built": 2,
       "column_reads": 618,
@@ -195,7 +195,7 @@
     },
     "changed pattern_square": {
       "adjacency_reads": 325,
-      "allocated_bytes": 846606,
+      "allocated_bytes": 880486,
       "allocations": 934,
       "chunks_built": 1,
       "column_reads": 3867,
@@ -209,7 +209,7 @@
     },
     "changed pattern_square_sql": {
       "adjacency_reads": 7287,
-      "allocated_bytes": 2225412,
+      "allocated_bytes": 2277692,
       "allocations": 4770,
       "chunks_built": 1,
       "column_reads": 26242,
@@ -224,7 +224,7 @@
     },
     "changed pattern_triangle": {
       "adjacency_reads": 37,
-      "allocated_bytes": 270285,
+      "allocated_bytes": 270653,
       "allocations": 365,
       "chunks_built": 1,
       "column_reads": 102,
@@ -238,7 +238,7 @@
     },
     "changed pattern_triangle_all": {
       "adjacency_reads": 71999,
-      "allocated_bytes": 30395464,
+      "allocated_bytes": 31560136,
       "allocations": 70179,
       "chunks_built": 1,
       "column_reads": 551548,
@@ -252,7 +252,7 @@
     },
     "changed pattern_triangle_hub": {
       "adjacency_reads": 1327,
-      "allocated_bytes": 1393933,
+      "allocated_bytes": 1455293,
       "allocations": 2443,
       "chunks_built": 1,
       "column_reads": 20226,
@@ -266,7 +266,7 @@
     },
     "changed pattern_triangle_sql": {
       "adjacency_reads": 37,
-      "allocated_bytes": 275693,
+      "allocated_bytes": 275941,
       "allocations": 441,
       "chunks_built": 1,
       "column_reads": 127,
@@ -480,7 +480,7 @@
     },
     "loaded hop_1": {
       "adjacency_reads": 1,
-      "allocated_bytes": 400615,
+      "allocated_bytes": 404711,
       "allocations": 683,
       "chunks_built": 1,
       "column_reads": 672,
@@ -495,7 +495,7 @@
     },
     "loaded hop_1_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 337248,
+      "allocated_bytes": 341344,
       "allocations": 778,
       "chunks_built": 1,
       "column_reads": 672,
@@ -511,7 +511,7 @@
     },
     "loaded hop_2": {
       "adjacency_reads": 671,
-      "allocated_bytes": 10599229,
+      "allocated_bytes": 10947053,
       "allocations": 5098,
       "chunks_built": 1,
       "column_reads": 55338,
@@ -526,7 +526,7 @@
     },
     "loaded hop_2_sql": {
       "adjacency_reads": 671,
-      "allocated_bytes": 6101209,
+      "allocated_bytes": 6334457,
       "allocations": 4726,
       "chunks_built": 1,
       "column_reads": 55338,
@@ -542,7 +542,7 @@
     },
     "loaded hop_var": {
       "adjacency_reads": 2000,
-      "allocated_bytes": 4890956,
+      "allocated_bytes": 4907332,
       "allocations": 9593,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -558,7 +558,7 @@
     },
     "loaded hop_var_sql": {
       "adjacency_reads": 2001,
-      "allocated_bytes": 4866367,
+      "allocated_bytes": 4882743,
       "allocations": 9833,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -574,7 +574,7 @@
     },
     "loaded pattern_common": {
       "adjacency_reads": 1,
-      "allocated_bytes": 438369,
+      "allocated_bytes": 445513,
       "allocations": 1653,
       "chunks_built": 1,
       "column_reads": 423,
@@ -589,7 +589,7 @@
     },
     "loaded pattern_common_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 398135,
+      "allocated_bytes": 404263,
       "allocations": 1592,
       "chunks_built": 1,
       "column_reads": 423,
@@ -605,7 +605,7 @@
     },
     "loaded pattern_join": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 1274555,
+      "allocated_bytes": 1282731,
       "allocations": 5547,
       "chunks_built": 2,
       "column_reads": 618,
@@ -623,7 +623,7 @@
     },
     "loaded pattern_join_sql": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 1108499,
+      "allocated_bytes": 1124859,
       "allocations": 4531,
       "chunks_built": 2,
       "column_reads": 618,
@@ -641,7 +641,7 @@
     },
     "loaded pattern_square": {
       "adjacency_reads": 325,
-      "allocated_bytes": 1090677,
+      "allocated_bytes": 1124557,
       "allocations": 4352,
       "chunks_built": 1,
       "column_reads": 3923,
@@ -655,7 +655,7 @@
     },
     "loaded pattern_square_sql": {
       "adjacency_reads": 7373,
-      "allocated_bytes": 2471238,
+      "allocated_bytes": 2523518,
       "allocations": 7858,
       "chunks_built": 1,
       "column_reads": 26651,
@@ -670,7 +670,7 @@
     },
     "loaded pattern_triangle": {
       "adjacency_reads": 37,
-      "allocated_bytes": 466815,
+      "allocated_bytes": 467183,
       "allocations": 2984,
       "chunks_built": 1,
       "column_reads": 102,
@@ -684,7 +684,7 @@
     },
     "loaded pattern_triangle_all": {
       "adjacency_reads": 74001,
-      "allocated_bytes": 32703392,
+      "allocated_bytes": 33947280,
       "allocations": 76393,
       "chunks_built": 1,
       "column_reads": 589272,
@@ -698,7 +698,7 @@
     },
     "loaded pattern_triangle_hub": {
       "adjacency_reads": 1341,
-      "allocated_bytes": 1526349,
+      "allocated_bytes": 1588205,
       "allocations": 2511,
       "chunks_built": 1,
       "column_reads": 20778,
@@ -711,7 +711,7 @@
     },
     "loaded pattern_triangle_sql": {
       "adjacency_reads": 37,
-      "allocated_bytes": 409739,
+      "allocated_bytes": 409987,
       "allocations": 2006,
       "chunks_built": 1,
       "column_reads": 127,

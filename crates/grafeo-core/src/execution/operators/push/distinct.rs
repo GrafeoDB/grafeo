@@ -117,8 +117,11 @@ impl PushOperator for DistinctPushOperator {
             return Ok(true);
         }
 
-        // Create filtered chunk with only new rows
-        let selection = SelectionVector::from_predicate(chunk.len(), |i| new_indices.contains(&i));
+        // Create filtered chunk with only new rows (ascending, selected)
+        let mut selection = SelectionVector::with_capacity(new_indices.len());
+        for row in new_indices {
+            selection.push(row);
+        }
         let filtered = chunk.filter(&selection);
 
         sink.consume(filtered)

@@ -27,6 +27,8 @@ pub mod deadline;
 pub mod factorized_chunk;
 pub mod factorized_iter;
 pub mod factorized_vector;
+#[cfg(test)]
+mod large_chunk_tests;
 pub mod memory;
 pub mod operators;
 #[cfg(feature = "parallel")]

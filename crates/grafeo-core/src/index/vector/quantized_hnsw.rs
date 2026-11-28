@@ -46,7 +46,7 @@
 
 use super::hnsw::{infallible, no_visit};
 use super::quantization::{BinaryQuantizer, ProductQuantizer, QuantizationType, ScalarQuantizer};
-use super::{BrokenLink, HnswConfig, HnswIndex, compute_distance};
+use super::{BrokenLink, HnswConfig, HnswIndex, SavedNode, compute_distance};
 use super::{TopologyVisitor, VectorAccessor};
 use grafeo_common::types::NodeId;
 use grafeo_common::utils::error::{Error, Result};
@@ -106,6 +106,10 @@ pub struct QuantizedHnswIndex {
     training_samples: RwLock<Vec<NodeId>>,
     /// Whether the quantizer has been trained.
     quantizer_trained: RwLock<bool>,
+    /// Held by a write (insert, remove) across its topology and code
+    /// changes, and shared by [`saved_member`](Self::saved_member): a save
+    /// reads each member's form and code as one write left them.
+    edits: RwLock<()>,
 }
 
 impl QuantizedHnswIndex {
@@ -141,6 +145,7 @@ impl QuantizedHnswIndex {
             training_threshold: 1000,
             training_samples: RwLock::new(Vec::new()),
             quantizer_trained: RwLock::new(false),
+            edits: RwLock::new(()),
         }
     }
 
@@ -267,6 +272,7 @@ impl QuantizedHnswIndex {
     ///
     /// Panics if vector dimensions don't match configuration.
     pub fn insert(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
+        let _edit = self.edits.write();
         self.hnsw.insert(id, vector, accessor);
 
         // A fit trains on and codes this node by the vector given.
@@ -292,7 +298,8 @@ impl QuantizedHnswIndex {
     /// the index and the repeats of an id (its first place kept) go, and
     /// the rest train only when they still reach it, in insert order, with
     /// each id's current vector. The caller holds the samples' lock through
-    /// the training.
+    /// the training. No fit while the index is saved: a fit changes every
+    /// member's code, and the first insert after the save fits instead.
     fn live_training_set(
         &self,
         samples: &mut Vec<NodeId>,
@@ -300,7 +307,7 @@ impl QuantizedHnswIndex {
         accessor: &impl VectorAccessor,
     ) -> Option<Vec<Arc<[f32]>>> {
         samples.push(id);
-        if samples.len() < self.training_threshold {
+        if samples.len() < self.training_threshold || self.hnsw.is_saving() {
             return None;
         }
         let mut seen = std::collections::HashSet::with_capacity(samples.len());
@@ -315,10 +322,12 @@ impl QuantizedHnswIndex {
         (set.len() >= self.training_threshold).then_some(set)
     }
 
-    /// Every member's vector, through `accessor`, for the codes of a fit.
+    /// Every member's vector, through `accessor`, for the codes of a fit,
+    /// which changes every member's code: every member is noted changed.
     fn member_vectors(&self, accessor: &impl VectorAccessor) -> Vec<(NodeId, Arc<[f32]>)> {
-        self.hnsw
-            .member_ids()
+        let members = self.hnsw.member_ids();
+        self.hnsw.note_changed(&members);
+        members
             .into_iter()
             .filter_map(|id| accessor.get_vector(id).map(|vector| (id, vector)))
             .collect()
@@ -682,6 +691,7 @@ impl QuantizedHnswIndex {
     /// led to it with the vectors `accessor` reads (see
     /// [`HnswIndex::remove`]).
     pub fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
+        let _edit = self.edits.write();
         let removed = self.hnsw.remove(id, accessor);
         match self.quantization_type {
             QuantizationType::None => {}
@@ -880,6 +890,16 @@ impl QuantizedHnswIndex {
         Ok(())
     }
 
+    /// Member `id` as a saved index holds it: its saved form (see
+    /// [`HnswIndex::saved_form`]) with its code, read as one write left
+    /// them. `None` when `id` is no member.
+    #[must_use]
+    pub fn saved_member(&self, id: NodeId) -> Option<(SavedNode, Option<Vec<u8>>)> {
+        let _edits = self.edits.read();
+        let form = self.hnsw.saved_form(id)?;
+        Some((form, self.code_of(id)))
+    }
+
     /// Member `id`'s code, as [`code_length`](Self::code_length) bytes (the
     /// binary bits as little-endian words): `None` while the index keeps no
     /// codes, or when `id` has none.
@@ -1015,7 +1035,8 @@ impl std::fmt::Debug for QuantizedHnswIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::vector::DistanceMetric;
+    use crate::index::vector::{DistanceMetric, TOUCH_SHIFT};
+    use grafeo_common::utils::hash::FxHashSet;
 
     /// The vectors the tests' indexes read, kept as a store keeps them.
     #[derive(Default)]
@@ -1612,5 +1633,215 @@ mod tests {
                 "{quantization:?}: rescored by the stored vector"
             );
         }
+    }
+
+    /// Node `k` of row group `group`.
+    fn node(group: u64, k: u64) -> NodeId {
+        NodeId::new((group << TOUCH_SHIFT) | k)
+    }
+
+    /// A vector of 4 values that differs for every `seed`.
+    fn seeded(seed: u64) -> Vec<f32> {
+        (0..4_u64)
+            .map(|j| {
+                let bits = grafeo_common::utils::random::splitmix64_at(11, seed * 4 + j);
+                let value = u16::try_from(bits % 1000).expect("below 1,000");
+                f32::from(value) / 1000.0
+            })
+            .collect()
+    }
+
+    /// An index of `quantization` fitted after 10 inserts, with 10 nodes in
+    /// each of 4 row groups and an alias of node (1, 0) in group 3; its
+    /// touched groups are taken.
+    fn quantized_base(quantization: QuantizationType) -> (QuantizedHnswIndex, Store) {
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean).with_m(3);
+        let index =
+            QuantizedHnswIndex::with_seed(config, quantization, 5).with_training_threshold(10);
+        let store = Store::default();
+        for group in 0..4 {
+            for k in 0..10 {
+                store.insert(&index, node(group, k), &seeded(group * 100 + k));
+            }
+        }
+        store.insert(&index, node(3, 40), &seeded(100));
+        let _ = index.hnsw().take_touched();
+        (index, store)
+    }
+
+    /// Every id's saved form and code.
+    fn members(
+        index: &QuantizedHnswIndex,
+    ) -> HashMap<NodeId, Option<(SavedNode, Option<Vec<u8>>)>> {
+        (0..4)
+            .flat_map(|group| (0..10).chain([40, 50]).map(move |k| node(group, k)))
+            .map(|id| (id, index.saved_member(id)))
+            .collect()
+    }
+
+    /// Every write of a quantized index lists, while the index is saved,
+    /// each member whose saved form or code it changed, and touches its row
+    /// group (the oracle compares every member before and after).
+    #[test]
+    fn every_quantized_write_lists_and_touches_what_it_changed() {
+        type Write = (&'static str, fn(&QuantizedHnswIndex, &Store));
+        let writes: [Write; 5] = [
+            ("insert a new node", |index, store| {
+                store.insert(index, node(2, 50), &seeded(9001));
+            }),
+            ("insert a node again with a new vector", |index, store| {
+                store.insert(index, node(0, 4), &seeded(9002));
+            }),
+            ("insert a duplicate, an alias", |index, store| {
+                store.insert(index, node(1, 50), &seeded(203));
+            }),
+            ("remove a node", |index, store| {
+                assert!(store.remove(index, node(2, 6)));
+            }),
+            ("remove a representative", |index, store| {
+                assert!(store.remove(index, node(1, 0)));
+            }),
+        ];
+        for quantization in [
+            QuantizationType::Scalar,
+            QuantizationType::Binary,
+            QuantizationType::Product { num_subvectors: 2 },
+        ] {
+            for (name, write) in writes {
+                let (index, store) = quantized_base(quantization);
+                assert!(index.code_length().is_some(), "{quantization:?}: fitted");
+                let before = members(&index);
+                let saving = index.hnsw().begin_saving();
+                write(&index, &store);
+                let listed = saving.finish();
+                let touched = index.hnsw().take_touched();
+                let after = members(&index);
+                let changed: Vec<u64> = before
+                    .iter()
+                    .filter(|(id, member)| after.get(*id) != Some(*member))
+                    .map(|(id, _)| id.as_u64())
+                    .collect();
+                assert!(
+                    !changed.is_empty(),
+                    "{quantization:?}, {name}: nothing changed"
+                );
+                for id in changed {
+                    assert!(
+                        listed.contains(&id),
+                        "{quantization:?}, {name}: {id} not listed"
+                    );
+                    assert!(
+                        touched.contains(&(id >> TOUCH_SHIFT)),
+                        "{quantization:?}, {name}: the group of {id} is not touched"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A fit codes every member, so it touches the row group of every one,
+    /// also the groups the fitting insert alone does not touch (a twin that
+    /// is never fitted shows which those are).
+    #[test]
+    fn a_fit_touches_every_member() {
+        for quantization in [
+            QuantizationType::Scalar,
+            QuantizationType::Product { num_subvectors: 2 },
+        ] {
+            let config = HnswConfig::new(4, DistanceMetric::Euclidean).with_m(2);
+            let fitted = QuantizedHnswIndex::with_seed(config.clone(), quantization, 5)
+                .with_training_threshold(12);
+            let twin = QuantizedHnswIndex::with_seed(config, quantization, 5)
+                .with_training_threshold(usize::MAX);
+            let (store, twin_store) = (Store::default(), Store::default());
+            for k in 0..11 {
+                store.insert(&fitted, node(k, k), &seeded(k));
+                twin_store.insert(&twin, node(k, k), &seeded(k));
+            }
+            assert!(
+                fitted.code_length().is_none(),
+                "{quantization:?}: not fitted yet"
+            );
+            let _ = (fitted.hnsw().take_touched(), twin.hnsw().take_touched());
+            store.insert(&fitted, node(11, 20), &seeded(20));
+            twin_store.insert(&twin, node(11, 20), &seeded(20));
+            assert!(fitted.code_length().is_some(), "{quantization:?}: fitted");
+            let by_insert = twin.hnsw().take_touched();
+            assert!(
+                by_insert.len() < 12,
+                "{quantization:?}: the insert alone touches {by_insert:?}"
+            );
+            let touched = fitted.hnsw().take_touched();
+            assert_eq!(
+                touched,
+                (0..12).collect::<FxHashSet<u64>>(),
+                "{quantization:?}"
+            );
+        }
+    }
+
+    /// No quantizer is fitted while the index is saved, since a fit
+    /// changes every member's code: the first insert after the save fits.
+    #[test]
+    fn no_quantizer_is_fitted_while_the_index_is_saved() {
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean);
+        let index = QuantizedHnswIndex::with_seed(config, QuantizationType::Scalar, 5)
+            .with_training_threshold(10);
+        let store = Store::default();
+        for k in 0..9 {
+            store.insert(&index, node(0, k), &seeded(k));
+        }
+        let saving = index.hnsw().begin_saving();
+        store.insert(&index, node(0, 9), &seeded(9));
+        assert!(index.code_length().is_none(), "fitted while saved");
+        assert!(
+            matches!(index.saved_quantizer(), SavedQuantizer::Unfitted(samples) if samples.len() == 10)
+        );
+        drop(saving.finish());
+        store.insert(&index, node(0, 10), &seeded(10));
+        assert!(
+            index.code_length().is_some(),
+            "the first insert after the save fits"
+        );
+        for k in 0..11 {
+            assert!(index.code_of(node(0, k)).is_some(), "member {k} coded");
+        }
+    }
+
+    /// A member is read with the code the write that gave it its form left,
+    /// while another thread writes it again and again: a save never holds a
+    /// node's new lists and hash with its old code.
+    #[test]
+    fn a_member_is_read_with_the_code_its_write_left() {
+        let (index, store) = quantized_base(QuantizationType::Scalar);
+        let SavedQuantizer::Scalar(quantizer) = index.saved_quantizer() else {
+            panic!("a fitted scalar quantizer");
+        };
+        let id = node(2, 3);
+        let vectors = [seeded(9101), seeded(9102)];
+        let mut code_of_hash = HashMap::new();
+        for vector in &vectors {
+            store.insert(&index, id, vector);
+            let Some((SavedNode::Graph { hash, .. }, _)) = index.saved_member(id) else {
+                panic!("a graph node");
+            };
+            code_of_hash.insert(hash, quantizer.quantize(vector));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0..2000 {
+                    store.insert(&index, id, &vectors[round % 2]);
+                }
+            });
+            for _ in 0..20_000 {
+                if let Some((SavedNode::Graph { hash, .. }, code)) = index.saved_member(id) {
+                    assert_eq!(
+                        code.as_ref(),
+                        code_of_hash.get(&hash),
+                        "a code of another write"
+                    );
+                }
+            }
+        });
     }
 }

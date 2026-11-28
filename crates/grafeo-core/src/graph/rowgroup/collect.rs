@@ -226,17 +226,24 @@ impl Inner {
             };
             let held = group.lines();
             let mut mask = group.listed;
+            // Whether the collect changed the group: a row taken out, a kept
+            // value dropped, or a vector settled.
+            let mut changed = false;
             for vector in vectors(group.listed) {
                 for row in group.versions.collapse_vector(vector, horizon) {
                     group.clear(row);
                     rows += 1;
+                    changed = true;
                 }
-                values += group.columns.collect_vector(vector, horizon);
-                values += group.label_updates.collect_vector(vector, horizon);
+                let dropped = group.columns.collect_vector(vector, horizon)
+                    + group.label_updates.collect_vector(vector, horizon);
+                values += dropped;
+                changed |= dropped > 0;
                 if !group.unsettled(vector) {
                     mask &= !(1 << vector);
                 }
             }
+            group.marks.settled |= changed || mask != group.listed;
             group.listed = mask;
             self.account.moved(&held, &group.lines());
         }
@@ -310,14 +317,20 @@ impl Inner {
         let mut rows = gone_edges.len();
         self.unlink_edges(&gone_edges);
         for group in self.nodes.values_mut() {
+            let unsettled = mask_of(|vector| group.unsettled(vector));
+            let mut changed = false;
             for row in group.versions.collapse(horizon) {
                 group.clear(row);
                 rows += 1;
+                changed = true;
             }
-            values += group.columns.collect(horizon);
+            let mut dropped = group.columns.collect(horizon);
             if !group.label_updates.is_empty() {
-                values += group.label_updates.collect(horizon);
+                dropped += group.label_updates.collect(horizon);
             }
+            values += dropped;
+            group.marks.settled |=
+                changed || dropped > 0 || mask_of(|vector| group.unsettled(vector)) != unsettled;
         }
         // A row group without rows goes whole, as a load would not make it;
         // the others give back the slots of a dead head.

@@ -105,28 +105,51 @@ impl ColumnMarks {
     }
 }
 
+/// Which adjacency of a row group's nodes changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AdjacencyMarks {
+    /// The nodes' outgoing adjacency changed.
+    outgoing: bool,
+    /// The nodes' incoming adjacency changed.
+    incoming: bool,
+}
+
 /// What changed in a row group since its store's baseline image.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Marks {
     /// Rows were created or deleted: every chunk of the group changes.
     pub(super) rows: bool,
-    /// The nodes' outgoing adjacency changed.
-    pub(super) outgoing: bool,
-    /// The nodes' incoming adjacency changed.
-    pub(super) incoming: bool,
+    /// The nodes' adjacency that changed.
+    adjacency: AdjacencyMarks,
     /// The property keys whose values changed, by key id.
     pub(super) keys: ColumnMarks,
     /// The labels whose rows changed, by label id (node groups only).
     pub(super) labels: ColumnMarks,
+    /// A collect settled a vector of the group, took rows out of it or
+    /// dropped what its chains kept, since the baseline (node groups only):
+    /// the index sections write its pieces again, so no collected node stays
+    /// in one. The LPG section's state at its epoch is the same, so it
+    /// ignores this (see [`lpg_unchanged`](Self::lpg_unchanged)).
+    pub(super) settled: bool,
 }
 
 impl Marks {
     /// Marks the nodes' outgoing (`outgoing`) or incoming adjacency changed.
     pub(super) fn mark_adjacency(&mut self, outgoing: bool) {
         if outgoing {
-            self.outgoing = true;
+            self.adjacency.outgoing = true;
         } else {
-            self.incoming = true;
+            self.adjacency.incoming = true;
+        }
+    }
+
+    /// Whether the nodes' outgoing (`outgoing`) or incoming adjacency
+    /// changed.
+    pub(super) fn adjacency_changed(&self, outgoing: bool) -> bool {
+        if outgoing {
+            self.adjacency.outgoing
+        } else {
+            self.adjacency.incoming
         }
     }
 
@@ -135,11 +158,16 @@ impl Marks {
         self.keys.heap_bytes() + self.labels.heap_bytes()
     }
 
-    /// Whether nothing changed.
+    /// Whether nothing changed, for the LPG section or the index sections.
     pub(super) fn is_empty(&self) -> bool {
+        self.lpg_unchanged() && !self.settled
+    }
+
+    /// Whether nothing the LPG section writes changed: a collect that
+    /// settled the group leaves its state at every later epoch as it was.
+    pub(super) fn lpg_unchanged(&self) -> bool {
         !self.rows
-            && !self.outgoing
-            && !self.incoming
+            && self.adjacency == AdjacencyMarks::default()
             && self.keys.is_empty()
             && self.labels.is_empty()
     }
@@ -416,8 +444,8 @@ impl Inner {
     fn mark_edge_and_ends(&mut self, id: u64, ends: Option<(u64, u64)>) {
         self.mark_edge(id, |marks| marks.rows = true);
         if let Some((src, dst)) = ends {
-            self.mark_node(src, |marks| marks.outgoing = true);
-            self.mark_node(dst, |marks| marks.incoming = true);
+            self.mark_node(src, |marks| marks.mark_adjacency(true));
+            self.mark_node(dst, |marks| marks.mark_adjacency(false));
         }
     }
 
@@ -498,8 +526,8 @@ impl Inner {
                     }
                 }
                 for (src, dst) in ends {
-                    self.mark_node(src, |marks| marks.outgoing = true);
-                    self.mark_node(dst, |marks| marks.incoming = true);
+                    self.mark_node(src, |marks| marks.mark_adjacency(true));
+                    self.mark_node(dst, |marks| marks.mark_adjacency(false));
                 }
             }
         }

@@ -119,7 +119,7 @@ pub use config::HnswConfig;
 #[cfg(feature = "vector-index")]
 pub(crate) use hnsw::BrokenLink;
 #[cfg(feature = "vector-index")]
-pub use hnsw::{HnswIndex, SavedNode};
+pub use hnsw::{HnswIndex, SavedNode, SavingGuard, TOUCH_SHIFT};
 #[cfg(feature = "vector-index")]
 pub use quantized_hnsw::{QuantizedHnswIndex, SavedQuantizer};
 #[cfg(feature = "vector-index")]

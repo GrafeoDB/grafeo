@@ -182,6 +182,13 @@ fn sum_chain(size: usize) -> String {
     )
 }
 
+/// A list join nested in a list item at every level: the planner reads each
+/// side's items once, so the plan takes no time that doubles per level.
+fn joins_inside_lists(size: usize) -> String {
+    let list = nested(size, "[3]", |inner| format!("[1] + [{inner}]"));
+    format!("RETURN {list} AS v")
+}
+
 fn key_chain(size: usize) -> String {
     let map = nested(size, "3", |inner| format!("{{a: {inner}}}"));
     format!("UNWIND [{map}] AS m RETURN m{} AS v", ".a".repeat(size))
@@ -271,6 +278,13 @@ fn gql_insert_path(size: usize) -> String {
     format!("INSERT (:Person {{v: -1}}){hops}")
 }
 
+fn gql_join_chain(size: usize) -> String {
+    format!(
+        "RETURN {} AS v",
+        joined(size, " || ", |i| format!("[{}]", i % 88))
+    )
+}
+
 fn gql_nested_let(size: usize) -> String {
     let value = nested(size, "3", |inner| format!("LET x = {inner} IN x END"));
     format!("RETURN {value} AS v")
@@ -325,6 +339,12 @@ fn shared_expression_shapes() -> Vec<Shape> {
         ("sum chain", sum_chain, NESTING, NESTING - 2),
         ("key access chain", key_chain, NESTING, NESTING / 2 - 2),
         ("nested lists", nested_lists, NESTING, NESTING - 2),
+        (
+            "joins inside lists",
+            joins_inside_lists,
+            NESTING,
+            NESTING / 2 - 2,
+        ),
         ("nested maps", nested_maps, NESTING, NESTING - 2),
         ("nested CASE", nested_case, NESTING, NESTING / 2 - 2),
         (
@@ -375,6 +395,8 @@ fn shared_clause_shapes() -> Vec<Shape> {
 fn gql_expressions_nest_up_to_the_nesting_limit_and_no_deeper() {
     let mut shapes = shared_expression_shapes();
     shapes.push(("nested LET", gql_nested_let, NESTING, NESTING / 2 - 2));
+    // `||` is built from the left, one level per operator, as `+` is.
+    shapes.push(("list join chain", gql_join_chain, NESTING, NESTING - 2));
     shapes.push((
         "parenthesized patterns",
         gql_parenthesized_patterns,

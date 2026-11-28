@@ -415,8 +415,8 @@ pub enum ChosenPart {
     /// Part `.0`: a CASE result (the ELSE after the WHEN clauses), a
     /// `coalesce` argument, or an item of a list taken by its index.
     Part(usize),
-    /// A list `+`: its first `.0` items come from the left side, the rest
-    /// from the right.
+    /// A list `+` or `||`: its first `.0` items come from the left side,
+    /// the rest from the right.
     Joined(usize),
     /// No part: a null, or an expression of another form.
     None,
@@ -1593,25 +1593,30 @@ impl ExpressionPredicate {
             }
             FilterExpression::Binary {
                 left,
-                op: BinaryFilterOp::Add,
+                op: op @ (BinaryFilterOp::Add | BinaryFilterOp::Concat),
                 right,
             } => {
-                // As the binary arm reads a `+`: a missing value is a null.
-                let left_val = self.eval_expr(left, chunk, row).unwrap_or(Value::Null);
-                let right_val = self.eval_expr(right, chunk, row).unwrap_or(Value::Null);
+                // As the binary arm reads them: a `+` takes a missing value as
+                // a null, and a `||` with one has no value.
+                let (left_val, right_val) = if *op == BinaryFilterOp::Add {
+                    (
+                        self.eval_expr(left, chunk, row).unwrap_or(Value::Null),
+                        self.eval_expr(right, chunk, row).unwrap_or(Value::Null),
+                    )
+                } else {
+                    let Some(left_val) = self.eval_expr(left, chunk, row) else {
+                        return (None, ChosenPart::None);
+                    };
+                    let Some(right_val) = self.eval_expr(right, chunk, row) else {
+                        return (None, ChosenPart::None);
+                    };
+                    (left_val, right_val)
+                };
                 let left_items = match &left_val {
                     Value::List(items) => items.len(),
                     _ => 1,
                 };
-                let value = self.binary_values(
-                    left,
-                    &left_val,
-                    BinaryFilterOp::Add,
-                    right,
-                    &right_val,
-                    chunk,
-                    row,
-                );
+                let value = self.binary_values(left, &left_val, *op, right, &right_val, chunk, row);
                 let part = if matches!(value, Some(Value::List(_))) {
                     ChosenPart::Joined(left_items)
                 } else {

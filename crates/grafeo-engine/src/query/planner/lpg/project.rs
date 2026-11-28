@@ -586,9 +586,11 @@ impl super::Planner {
     /// What a RETURN expression holds whose parts are of different kinds, one
     /// kind per row ([`EntityValue::PerRow`]): a CASE (its WHEN results, then
     /// its ELSE), a `coalesce` (its arguments), a list of mixed items taken
-    /// from by a computed index (its items), and a list `+` (the item type of
-    /// each side, a side that is no list being one item). `None` when no part
-    /// holds a node or an edge, or a side of a `+` is a list of mixed items.
+    /// from by a computed index (its items), and a list `+` or `||` (the item
+    /// type of each side, a side that is no list being one item). `None` when
+    /// no part holds a node or an edge, or a side is a list of mixed items
+    /// (which [`Self::entity_value`] types when the other side's length is
+    /// fixed too).
     fn per_row_entity(&self, expression: &LogicalExpression) -> Option<EntityValue> {
         let part = |expression: &LogicalExpression| {
             self.held_entity(expression)
@@ -620,7 +622,7 @@ impl super::Planner {
             }
             LogicalExpression::Binary {
                 left,
-                op: BinaryOp::Add,
+                op: BinaryOp::Add | BinaryOp::Concat,
                 right,
             } => {
                 let side = |side: &LogicalExpression| match self.held_entity(side) {
@@ -660,9 +662,9 @@ impl super::Planner {
     /// `reduce`s, whose variables `locals` names with what each holds; they
     /// hide columns of the same name. A list comprehension holds a list of
     /// what its projection holds, `CASE` and `coalesce` what all their
-    /// results hold (a null literal aside), `+` of lists a list of the items
-    /// both sides hold, and `reduce` what its accumulator holds through every
-    /// step.
+    /// results hold (a null literal aside), `+` and `||` of lists a list of
+    /// the items both sides hold, and `reduce` what its accumulator holds
+    /// through every step.
     fn entity_value_in(
         &self,
         expression: &LogicalExpression,
@@ -786,9 +788,14 @@ impl super::Planner {
             ),
             LogicalExpression::Binary {
                 left,
-                op: BinaryOp::Add,
+                op: op @ (BinaryOp::Add | BinaryOp::Concat),
                 right,
-            } => self.concatenated_entity(left, right, locals),
+            } => {
+                // openCypher's `+` appends a side that is no list; GQL's does not.
+                let appends =
+                    *op == BinaryOp::Add && self.session_context.language.follows_opencypher();
+                self.concatenated_entity(left, right, appends, locals)
+            }
             LogicalExpression::Reduce {
                 accumulator,
                 initial,
@@ -869,30 +876,86 @@ impl super::Planner {
         common
     }
 
-    /// What `left + right` holds when it joins lists: a list of the items
-    /// both sides hold, a side that is not a list being one item and an
-    /// empty list literal holding nothing. `None` when no side is a list or
-    /// the items differ.
+    /// What `left + right` (or `left || right`) holds when it joins lists:
+    /// when the query fixes the length of both sides (list literals, values
+    /// with one type per item, such as another such join, and when the join
+    /// `appends` a side that is no list (openCypher's `+`), a literal or a
+    /// node or edge),
+    /// what each item holds, in order; otherwise a list of the items both
+    /// sides hold, a side that is not a list being one item and an empty list
+    /// literal holding nothing. `None` when no side is a list or the items
+    /// differ.
     fn concatenated_entity(
         &self,
         left: &LogicalExpression,
         right: &LogicalExpression,
+        appends: bool,
         locals: &[(&str, Option<EntityValue>)],
     ) -> Option<EntityValue> {
+        // What a side holds, read once (a chain reads every level below it
+        // through here): a list literal's items too, whose kind is the one
+        // the list of them has.
+        let held = |side: &LogicalExpression| match side {
+            LogicalExpression::List(items) => {
+                let items: Vec<Option<EntityValue>> = items
+                    .iter()
+                    .map(|item| self.held_entity_in(item, locals))
+                    .collect();
+                (EntityValue::list_of(&items), Some(items))
+            }
+            other => (self.held_entity_in(other, locals), None),
+        };
+        let (left_kind, left_items) = held(left);
+        let (right_kind, right_items) = held(right);
+        // Of a side of a fixed length: whether it is a list, and what each of
+        // its items holds.
+        let fixed = |side: &LogicalExpression,
+                     kind: &Option<EntityValue>,
+                     items: Option<Vec<Option<EntityValue>>>|
+         -> Option<(bool, Vec<Option<EntityValue>>)> {
+            if let Some(items) = items {
+                return Some((true, items));
+            }
+            if appends
+                && matches!(side, LogicalExpression::Literal(value) if !matches!(value, Value::List(_)))
+            {
+                return Some((false, vec![None]));
+            }
+            let kind = kind.as_ref()?;
+            match kind.logical_type() {
+                LogicalType::Tuple(types) => {
+                    Some((true, types.iter().map(EntityValue::of_type).collect()))
+                }
+                LogicalType::Node | LogicalType::Edge if appends => {
+                    Some((false, vec![Some(kind.clone())]))
+                }
+                _ => None,
+            }
+        };
+        if let (Some((left_list, mut items)), Some((right_list, right_items))) = (
+            fixed(left, &left_kind, left_items),
+            fixed(right, &right_kind, right_items),
+        ) && (left_list || right_list)
+        {
+            items.extend(right_items);
+            return EntityValue::list_of(&items);
+        }
         // Per side: whether it is a list, and what its items hold (`None`
         // for the empty list literal).
-        let side = |side: &LogicalExpression| -> Option<(bool, Option<EntityValue>)> {
+        let side = |side: &LogicalExpression,
+                    kind: Option<EntityValue>|
+         -> Option<(bool, Option<EntityValue>)> {
             if matches!(side, LogicalExpression::List(items) if items.is_empty()) {
                 return Some((true, None));
             }
-            let kind = self.held_entity_in(side, locals)?;
+            let kind = kind?;
             match kind.logical_type() {
                 LogicalType::List(_) | LogicalType::Tuple(_) => Some((true, Some(kind.item()?))),
                 _ => Some((false, Some(kind))),
             }
         };
-        let (left_list, left_item) = side(left)?;
-        let (right_list, right_item) = side(right)?;
+        let (left_list, left_item) = side(left, left_kind)?;
+        let (right_list, right_item) = side(right, right_kind)?;
         let item = match (left_item, right_item) {
             (Some(left), Some(right)) if left == right => left,
             (Some(item), None) | (None, Some(item)) => item,

@@ -1,0 +1,71 @@
+# Rosetta: a node built into a value is the node
+#
+# A CASE, coalesce, an item a list concatenation adds (`||`, `+` in Cypher)
+# and a list item taken by a computed index return the node they hold, in
+# each row of the type of the part it took; they gave the node's id.
+
+meta:
+  model: lpg
+  section: rosetta
+  title: Nodes inside values
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: a_case_gives_the_node_or_the_number
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) FOR c IN [true, false] RETURN CASE WHEN c THEN n ELSE 1 END AS v"
+      cypher: "MATCH (n:P) UNWIND [true, false] AS c RETURN CASE WHEN c THEN n ELSE 1 END AS v"
+    expect:
+      values: |
+        | v                    |
+        | (:P {name: 'Alix'}) |
+        | 1                    |
+
+  - name: coalesce_gives_the_node
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN coalesce(n, 1) AS v"
+      cypher: "MATCH (n:P) RETURN coalesce(n, 1) AS v"
+    expect:
+      values: |
+        | v                    |
+        | (:P {name: 'Alix'}) |
+
+  - name: a_list_plus_keeps_the_node
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      cypher: "MATCH (n:P) RETURN [n] + [1] AS v"
+    expect:
+      values: |
+        | v                       |
+        | [(:P {name: 'Alix'}), 1] |
+
+  - name: a_list_concatenation_keeps_the_node
+    xfail:
+      spec: "GQL list value concatenation keeps the node it holds (typed result values)"
+      issue: fix in 0.6.4
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN [n] || [1] AS v"
+    expect:
+      values: |
+        | v                       |
+        | [(:P {name: 'Alix'}), 1] |
+
+  - name: a_computed_index_gives_the_node
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) LET i = 1 - 1 RETURN [n, 1][i] AS v"
+      cypher: "MATCH (n:P) WITH n, 1 - 1 AS i RETURN [n, 1][i] AS v"
+    expect:
+      values: |
+        | v                    |
+        | (:P {name: 'Alix'}) |

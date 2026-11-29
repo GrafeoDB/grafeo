@@ -485,6 +485,85 @@ fn the_push_distinct_refuses_at_the_query_limit() {
     assert_refused(result, LimitBound::QueryMemoryLimit);
 }
 
+/// `chunks` chunks of 1024 node ids, counting up from 1.
+struct NodeIds {
+    next: u64,
+    left: usize,
+}
+
+impl Operator for NodeIds {
+    fn next(&mut self) -> OperatorResult {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.left -= 1;
+        let mut ids = ValueVector::with_capacity(LogicalType::Node, 1024);
+        for id in self.next..self.next + 1024 {
+            ids.push_node_id(grafeo_common::types::NodeId::new(id));
+        }
+        self.next += 1024;
+        Ok(Some(DataChunk::new(vec![ids])))
+    }
+
+    fn reset(&mut self) {}
+
+    fn name(&self) -> &'static str {
+        "NodeIds"
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
+}
+
+/// A distinct on one node-id column, pulled or pushed, keeps the ids in a set of ids (#789) and
+/// counts what that set holds: at least a slot of an id and its control byte per id, and less
+/// than half of what the keys of as many integers hold.
+#[test]
+fn a_distinct_on_node_ids_counts_its_set_of_ids() {
+    const CHUNKS: usize = 100;
+    let ids = CHUNKS * 1024;
+    let slots = ids * (std::mem::size_of::<grafeo_common::types::NodeId>() + 1);
+    let keys_of_values = {
+        let ctx = statement(256 * MIB);
+        let mut distinct = built_in(&ctx, || {
+            DistinctOperator::on_columns(Numbers::boxed(CHUNKS, 1), vec![0])
+        });
+        assert_eq!(drain(&mut distinct).unwrap(), ids);
+        ctx.query().used()
+    };
+    for pushed in [false, true] {
+        let ctx = statement(256 * MIB);
+        let source = || {
+            Box::new(NodeIds {
+                next: 1,
+                left: CHUNKS,
+            })
+        };
+        let used = if pushed {
+            let mut distinct = built_in(&ctx, || DistinctPushOperator::on_columns(vec![0]));
+            let mut sink = CollectorSink::new();
+            let mut source = source();
+            while let Some(chunk) = source.next().unwrap() {
+                distinct.push(chunk, &mut sink).unwrap();
+            }
+            ctx.query().used()
+        } else {
+            let mut distinct = built_in(&ctx, || DistinctOperator::on_columns(source(), vec![0]));
+            assert_eq!(drain(&mut distinct).unwrap(), ids);
+            ctx.query().used()
+        };
+        assert!(
+            used >= slots,
+            "pushed {pushed}: {used} bytes counted, the ids' slots hold {slots}"
+        );
+        assert!(
+            used < keys_of_values / 2,
+            "pushed {pushed}: {used} bytes counted, the keys of as many integers {keys_of_values}"
+        );
+    }
+}
+
 /// The materializing push distinct counts its rows and keys.
 #[test]
 fn the_materializing_push_distinct_refuses_at_the_query_limit() {

@@ -3,6 +3,7 @@
 use crate::execution::chunk::DataChunk;
 use crate::execution::operators::OperatorError;
 use crate::execution::operators::accumulator::RowKey;
+use crate::execution::operators::distinct::SeenKeys;
 use crate::execution::pipeline::{ChunkSizeHint, PushOperator, Sink};
 use crate::execution::selection::SelectionVector;
 use crate::execution::vector::ValueVector;
@@ -18,8 +19,8 @@ use grafeo_common::utils::hash::FxHashSet as HashSet;
 pub struct DistinctPushOperator {
     /// Columns to check for distinctness (None = all columns).
     columns: Option<Vec<usize>>,
-    /// The keys of the rows seen (see `RowKey`).
-    seen: HashSet<RowKey>,
+    /// The keys of the rows seen (see `SeenKeys`).
+    seen: SeenKeys,
     /// How the keys read a local datetime against a zoned one (see
     /// [`TemporalComparison::normalize`]); `TypesApart` reads every value
     /// as itself.
@@ -46,7 +47,7 @@ impl DistinctPushOperator {
     pub fn new() -> Self {
         Self {
             columns: None,
-            seen: HashSet::default(),
+            seen: SeenKeys::default(),
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
             seen_heap: 0,
@@ -57,7 +58,7 @@ impl DistinctPushOperator {
     pub fn on_columns(columns: Vec<usize>) -> Self {
         Self {
             columns: Some(columns),
-            seen: HashSet::default(),
+            seen: SeenKeys::default(),
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
             seen_heap: 0,
@@ -83,18 +84,9 @@ impl PushOperator for DistinctPushOperator {
         }
 
         // Find rows that are new (not seen before)
-        let mut new_indices = Vec::new();
-
-        for row in chunk.selected_indices() {
-            let key = match &self.columns {
-                Some(cols) => RowKey::from_row(&chunk, row, cols, self.temporal),
-                None => RowKey::from_all_columns(&chunk, row, self.temporal),
-            };
-
-            if self.seen.insert(key) {
-                new_indices.push(row);
-            }
-        }
+        let new_indices = self
+            .seen
+            .new_rows(&chunk, self.columns.as_deref(), self.temporal);
 
         // The seen keys' table and what the new keys' values hold on the
         // heap, against the statement's memory: a chunk at a time, a compare
@@ -108,10 +100,8 @@ impl PushOperator for DistinctPushOperator {
         self.seen_heap = self
             .seen_heap
             .saturating_add(heap.rows_bytes(new_indices.iter().copied()));
-        self.memory.set(
-            crate::execution::operators::distinct::seen_bytes(self.seen.capacity(), width)
-                .saturating_add(self.seen_heap),
-        )?;
+        self.memory
+            .set(self.seen.bytes(width).saturating_add(self.seen_heap))?;
 
         if new_indices.is_empty() {
             return Ok(true);

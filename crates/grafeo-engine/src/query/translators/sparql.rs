@@ -774,22 +774,17 @@ impl SparqlTranslator {
     }
 
     fn translate_construct(&mut self, construct: &ast::ConstructQuery) -> Result<LogicalPlan> {
-        // Apply dataset restriction from FROM / FROM NAMED clauses
-        self.dataset = self.translate_dataset_clause(&construct.dataset);
-
-        // Evaluate the WHERE pattern to produce variable bindings
-        let mut plan = self.translate_graph_pattern(&construct.where_clause)?;
-
-        // Clear dataset after translating the WHERE clause
-        self.dataset = None;
-
-        // Apply solution modifiers to the WHERE output
-        if let Some(limit) = construct.solution_modifiers.limit {
-            // reason: SPARQL u64 limit fits usize on 64-bit targets
-            #[allow(clippy::cast_possible_truncation)]
-            let limit_n = limit as usize;
-            plan = wrap_limit(plan, limit_n);
-        }
+        // The template reads the solutions of `SELECT *` over the WHERE clause and its solution
+        // modifiers (SPARQL 1.1 section 15): grouped, joined with a trailing VALUES, ordered and
+        // cut as a SELECT's are.
+        let solutions = ast::SelectQuery {
+            modifier: ast::SelectModifier::None,
+            projection: ast::Projection::Wildcard,
+            dataset: construct.dataset.clone(),
+            where_clause: construct.where_clause.clone(),
+            solution_modifiers: construct.solution_modifiers.clone(),
+        };
+        let plan = self.translate_select(&solutions)?.root;
 
         // Translate template triples: substitute variable bindings from WHERE.
         // Use translate_data_term for subject/object so that blank nodes become

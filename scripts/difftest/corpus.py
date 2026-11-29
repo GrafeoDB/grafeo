@@ -2570,6 +2570,9 @@ for case_id, query in [
 ]:
     case(case_id, RDF_PREFIXES + query, SPARQL, "rdf")
 ordered("DC25", RDF_PREFIXES + "SELECT ?n WHERE { ?s ex:name ?n } ORDER BY DESC(?n) LIMIT 2 OFFSET 1", SPARQL, "rdf")
+# DC26, DC27: a CONSTRUCT orders, groups and cuts its solutions before its template (0.6.4)
+ordered("DC26", RDF_PREFIXES + "CONSTRUCT { ?s ex:called ?n } WHERE { ?s ex:name ?n } ORDER BY DESC(?n) LIMIT 2 OFFSET 1", SPARQL, "rdf")
+case("DC27", RDF_PREFIXES + "CONSTRUCT { ?s ex:many true } WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 3)", SPARQL, "rdf")
 
 # DD: SPARQL writes keep and remove exact terms (#464): a typed literal is removed only by
 #     itself (01 and 1 are two terms), a tagged one only with its tag (the reads are

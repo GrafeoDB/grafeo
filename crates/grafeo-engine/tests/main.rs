@@ -434,6 +434,7 @@ mod snapshots;
 mod sparql_aggregate_expressions;
 mod sparql_alternative_inverse_paths;
 mod sparql_ask;
+mod sparql_construct_modifiers;
 mod sparql_correlated_exists;
 mod sparql_cycle_split;
 mod sparql_cycles;

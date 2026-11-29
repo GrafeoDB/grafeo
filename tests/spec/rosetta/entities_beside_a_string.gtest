@@ -5,9 +5,10 @@
 # `[a] || a` and GQL's `+` of a node and a string are; 0.6.3 joined the node's id to the
 # text. A null beside the entity gives null, as a null beside a string does. openCypher's
 # `+` of a node and a string raises too. A node taken from a path is its record, a map, told
-# apart by its shape; a record that is no node is still written as text beside a string (a
-# strict xfail). A node taken through CASE or coalesce is not yet told apart (strict xfails
-# until 0.7.0's entity values).
+# apart by its shape; a record that is no node raises as any value but a string does. A node
+# taken through CASE or coalesce is not yet told apart: GQL's `||` and `+` raise 22G12 for its
+# id, a number, without naming a node, and Cypher's `+` joins the id (strict xfails until
+# 0.7.0's entity values).
 
 meta:
   model: lpg
@@ -82,9 +83,6 @@ tests:
       gql_status: "22G12"
 
   - name: a_record_beside_a_string_is_refused
-    xfail:
-      spec: "ISO/IEC 39075 concatenation: a record beside a character string is a wrong kind (22G12)"
-      issue: "fix in 0.6.4"
     variants:
       gql: "RETURN {name: 'Alix'} || 'x' AS v"
     expect:
@@ -139,55 +137,44 @@ tests:
   # ---------------------------------------------------------------------------
   # Until 0.7.0's entity values: a node taken through CASE or coalesce has no
   # shape the check can read, so it reaches the string as its id (as a per-row
-  # node inside another form does elsewhere).
+  # node inside another form does elsewhere): GQL's `||` and `+` raise 22G12
+  # for a number (the code is pinned, not the message), Cypher's `+` joins the id.
   # ---------------------------------------------------------------------------
 
   - name: a_node_from_a_case_before_a_string_is_refused
-    xfail:
-      spec: "ISO/IEC 39075 concatenation: a node beside a character string is a wrong kind (22G12)"
-      issue: "fix in 0.7.0"
     setup:
       - "INSERT (:P {name: 'Alix'})"
     variants:
       gql: "MATCH (n:P) RETURN CASE WHEN true THEN n END || 'x' AS v"
     expect:
-      error: "no concatenation of a node and a string"
+      error: "no concatenation of"
       gql_status: "22G12"
 
   - name: a_node_from_coalesce_before_a_string_is_refused
-    xfail:
-      spec: "ISO/IEC 39075 concatenation: a node beside a character string is a wrong kind (22G12)"
-      issue: "fix in 0.7.0"
     setup:
       - "INSERT (:P {name: 'Alix'})"
     variants:
       gql: "MATCH (n:P) RETURN coalesce(n, 1) || 'x' AS v"
     expect:
-      error: "no concatenation of a node and a string"
+      error: "no concatenation of"
       gql_status: "22G12"
 
   - name: the_deprecated_gql_plus_of_a_node_from_a_case_and_a_string_is_refused
-    xfail:
-      spec: "ISO/IEC 39075 addition: a node beside a character string is a wrong kind (22G12)"
-      issue: "fix in 0.7.0"
     setup:
       - "INSERT (:P {name: 'Alix'})"
     variants:
       gql: "MATCH (n:P) RETURN CASE WHEN true THEN n END + 'x' AS v"
     expect:
-      error: "no sum of a node and a string"
+      error: "no sum of"
       gql_status: "22G12"
 
   - name: the_deprecated_gql_plus_of_a_node_from_coalesce_and_a_string_is_refused
-    xfail:
-      spec: "ISO/IEC 39075 addition: a node beside a character string is a wrong kind (22G12)"
-      issue: "fix in 0.7.0"
     setup:
       - "INSERT (:P {name: 'Alix'})"
     variants:
       gql: "MATCH (n:P) RETURN coalesce(n, 1) + 'x' AS v"
     expect:
-      error: "no sum of a node and a string"
+      error: "no sum of"
       gql_status: "22G12"
 
   - name: cypher_plus_of_a_node_from_a_case_and_a_string_is_refused

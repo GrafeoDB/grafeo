@@ -3959,4 +3959,12 @@ ordered("FH2", "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 19999
 ordered("FH3", "UNWIND range(1, 1000) AS i RETURN i % 7 AS k, count(*) AS c SKIP 2", GQL, "sort_spill")
 ordered("FH4", "UNWIND range(1, 1000) AS i RETURN DISTINCT i % 7 AS k SKIP 2", GQL, "sort_spill")
 
+# FI: GQL's `||` of a string with a value of another kind raises 22G12 (0.6.4; 0.6.3 wrote the value
+#     as text): a number (FI1), a boolean (FI2), a temporal value (FI3), a record (FI4), a list (FI5)
+case("FI1", "MATCH (a:Person {name: 'Alix'}) RETURN a.name || a.age AS v", GQL)
+case("FI2", "RETURN 'Alix ' || true AS v", GQL)
+case("FI3", "RETURN 'on ' || date('2026-11-29') AS v", GQL)
+case("FI4", "RETURN 'Alix: ' || {city: 'Amsterdam'} AS v", GQL)
+case("FI5", "RETURN 'Alix' || [' and ', 'Gus'] AS v", GQL)
+
 # fmt: on

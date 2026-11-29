@@ -337,6 +337,16 @@ MATCH (p:Person)
 RETURN p.firstName || ' ' || p.lastName AS fullName
 ```
 
+`||` joins two strings, or two lists. A string beside a value of another kind (a number, a
+boolean, a date, time or datetime, a duration, a record, a list, a node, an edge or a path)
+raises `22G12` on either side, and a null on either side gives null. To join the text of a
+number, a boolean, a temporal value or a duration, cast it first:
+
+```sql
+MATCH (p:Person)
+RETURN p.name || ' is ' || CAST(p.age AS STRING) AS intro
+```
+
 ## LIKE Pattern Matching
 
 Match strings against patterns using `%` (any characters) and `_` (single character):

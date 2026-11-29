@@ -4,7 +4,7 @@ All notable changes to Grafeo, for future reference (and enjoyment).
 
 ## [0.6.4] - Unreleased
 
-Performance and memory release, in progress: this section lists what has landed so far.
+Performance and memory release, in progress: this section lists what has landed so far. GQL's and SQL/PGQ's `||` now joins only strings, and a list with a list, so a string beside a number, a date or another value raises `22G12`; `CAST(x AS STRING)` keeps the text.
 
 ### Added
 
@@ -30,6 +30,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Changed
 
+- **`||` joins only strings, and a list with a list**: in GQL and SQL/PGQ, a string joined with a number, boolean, date, duration, record, list, byte string, node, edge or path raises `22G12`, where 0.6.3 wrote the value as text (a node or edge as its id); `CAST(n.age AS STRING) || ' years'` keeps the text.
 - **A statement repeated in one session skips the shared plan cache** ([#674](https://github.com/GrafeoDB/grafeo/issues/674)): a session reuses the plans it ran without taking the shared cache's lock, in at most a sixteenth of the plan cache limit, reported as `memory_usage().caches.session_plan_cache_bytes`. A plan cache limit of 0 turns it off too.
 - **Path searches count all the memory they hold**: the path search budget (`Config::with_path_search_budget`, by default a quarter of the memory limit and at most 256 MiB) and `Config::with_query_memory_limit` count every path and visited node a search keeps, in GQL, Cypher and SPARQL property paths, and a search past either fails with `GRAFEO-S001`. Within a budget of 1 MiB or more, a search that follows paths (a path variable, TRAIL, ACYCLIC, SIMPLE, or any Cypher variable-length pattern) holds about 9% more paths than 0.6.3 at two hops, 18% fewer at three and 45% fewer at five (up to a third fewer at two hops below 64 KiB), and a shortest-path search may refuse where 0.6.3 answered.
 - **Distinct reachability has a limit**: a variable-length pattern whose results are only returned or counted distinct (`RETURN DISTINCT t`, `count(DISTINCT t)`) reaches at most about 4.2 million distinct targets from one source row at a 256 MiB path search budget, where 0.6.3 had no limit; past it the query fails with `GRAFEO-S001`.
@@ -123,7 +124,6 @@ Performance and memory release, in progress: this section lists what has landed 
 - **An item of `nodes(p)` keeps the node's id under `_id`**: a node with a property named `_id` or `_labels` gave that property there; the structural keys now win, as for a returned node, and `n._id` still reads the property.
 - **Go, C# and Dart report the columns of a result without rows**: an empty result had no column names; the new C function `grafeo_result_columns_json` gives them for every result.
 - **A node or edge built into a value is the node or edge**: a list comprehension's items (indexed or unwound), a `CASE`, `coalesce`, the items a list concatenation (`||` or `+`, also in a chain) adds and what `reduce` collects return the node or edge; they returned its id.
-- **`||` of a node, an edge or a path with a string raises an error**: a node, an edge or a path named directly or taken from a list or a path (`n || 'x'`, `'x' || r`, `nodes(p)[0] || 'x'`) raises 22G12 beside a string, as GQL's `+` does, where 0.6.3 joined the id to the text.
 - **A Python time keeps its nanoseconds**: it comes back as `grafeo.Time` where `datetime.time` cut them to microseconds.
 - **Python takes a `timedelta` as a duration parameter**: it was refused.
 - **A Python date or datetime outside years 1 to 9999 comes back**: as a Grafeo type; it came back as `None`.
@@ -150,7 +150,7 @@ Performance and memory release, in progress: this section lists what has landed 
 - **`SET x = null` and `SET x += null` no longer lock what they set**: a null map, written or as a parameter, changes nothing on a node or a relationship, and two open transactions running such a SET on one both commit; the second failed with a write conflict (`GRAFEO-T001`).
 - **A long explicit transaction keeps one copy of its write claims**: once no savepoint is open, a bulk update in one transaction no longer holds a second copy of every claim until the commit.
 - **The CLI writes engine warnings to standard error**: with `--format json` or `csv` a warning, such as one about old spill directories, went to standard output ahead of the rows; the output now holds only the result.
-- **A RETURN value that is a node in some rows and a plain value in others comes back as the node**: `CASE WHEN c THEN n ELSE 1 END`, `coalesce(b, 1)`, an item of `[n, r, 1]` taken by a computed index, and `[n] + [1]` gave the node's or relationship's id; each row now has the type of the part it took. Until 0.7.0 such a value still gives the id when a WITH passes it on, when it is a grouping key or sits inside another such form (a `CASE` or `coalesce` beside a string in `||` or `+` included), and an ORDER BY gives it as an untyped map.
+- **A RETURN value that is a node in some rows and a plain value in others comes back as the node**: `CASE WHEN c THEN n ELSE 1 END`, `coalesce(b, 1)`, an item of `[n, r, 1]` taken by a computed index, and `[n] + [1]` gave the node's or relationship's id; each row now has the type of the part it took. Until 0.7.0 such a value still gives the id when a WITH passes it on, when it is a grouping key or sits inside another such form (a `CASE` or `coalesce` beside a string in Cypher's `+` included), and an ORDER BY gives it as an untyped map.
 - **SPARQL `DELETE/INSERT ... WHERE` holds its input once, under the query memory limit**: an update kept a full copy of its input for every solution of its `WHERE`, with no bound, and now keeps it once and fails with `GRAFEO-S001` past `with_query_memory_limit` or the memory limit, before it writes anything.
 - **SPARQL's leapfrog join and a per-row `EXISTS` stay within the query memory limit**: a cyclic SPARQL join over the ring index and an `EXISTS` evaluated per row (one that reads the row in a `BIND` or a filter) fail with `GRAFEO-S001` past `with_query_memory_limit` or the memory limit, where their state grew without a bound.
 - **`KEEP DIFFERENT EDGES` ends on a cycle**: a pattern that keeps different edges is searched as a trail, as `MATCH DIFFERENT EDGES` is, where it ran until the query timeout.

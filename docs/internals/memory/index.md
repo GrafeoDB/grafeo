@@ -27,7 +27,7 @@ Memory is tracked across four regions that share the unified budget:
 | Region | Contents |
 | ------ | -------- |
 | GraphStorage | Nodes, edges, properties, adjacency lists |
-| IndexBuffers | B-tree, hash, trie indexes |
+| IndexBuffers | Hash, trie, text and vector indexes |
 | ExecutionBuffers | DataChunks, hash tables, sort buffers |
 | SpillStaging | Staging area for operators under memory pressure |
 

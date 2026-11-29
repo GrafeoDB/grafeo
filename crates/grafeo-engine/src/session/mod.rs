@@ -2875,6 +2875,15 @@ impl SessionInner {
             }
             SchemaStatement::CreateIndex(stmt) => {
                 use grafeo_adapters::query::gql::ast::IndexKind;
+                // No ordered index exists yet (#715): refused before anything is made, so no
+                // hash index stands in for it. A file that declares one still opens.
+                if stmt.index_kind == IndexKind::BTree {
+                    return Err(grafeo_common::utils::error::Error::from(
+                        grafeo_common::utils::error::QueryError::unsupported(
+                            "USING BTREE: an ordered index is not available yet; create the index without USING for equality lookups",
+                        ),
+                    ));
+                }
                 // A name stands for one index definition, as `DROP INDEX`
                 // drops it; each graph may have that index.
                 if self.index_name_in_use(

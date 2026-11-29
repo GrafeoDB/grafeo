@@ -42,6 +42,7 @@ mod backup_serialization;
 mod backward_compatibility;
 mod benchmark_comparison;
 mod bound_edges;
+mod btree_index_refused;
 mod builtin_function_calls;
 mod bulk_selector_plans;
 mod bulk_writes;

@@ -317,6 +317,9 @@ enum Open {
     #[cfg(feature = "cdc")]
     Cdc,
     History,
+    /// A file whose vector column goes to its spill file once written.
+    #[cfg(all(feature = "vector-index", feature = "mmap"))]
+    Spilled,
 }
 
 /// What a case searches for: its marker word, or its marker vector's bytes.
@@ -365,6 +368,8 @@ struct Counts {
     /// The first 12 bytes of the marker in the files after `compact()`: a cut prefix (a zone
     /// map's bound) is a copy too.
     prefix_in_files_compacted: usize,
+    /// In the files right after the spill, for an [`Open::Spilled`] case: its positive control.
+    files_spilled: usize,
     closed: usize,
     files_closed: usize,
     dropped: usize,
@@ -453,7 +458,25 @@ fn config(open: Open, path: &Path) -> Config {
         Open::History => {
             config.with_history_retention(grafeo_engine::config::HistoryRetention::Forever)
         }
+        #[cfg(all(feature = "vector-index", feature = "mmap"))]
+        Open::Spilled => config.with_section_config(
+            grafeo_common::storage::SectionType::VectorStore,
+            grafeo_common::storage::SectionMemoryConfig {
+                max_ram: None,
+                tier: grafeo_common::storage::TierOverride::ForceDisk,
+            },
+        ),
     }
+}
+
+/// Moves the vector columns to their spill file.
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+#[allow(
+    deprecated,
+    reason = "no other call spills on demand; buffer_manager() is removed in 0.7.0"
+)]
+fn spill(db: &GrafeoDB) {
+    db.buffer_manager().spill_all();
 }
 
 /// Runs `case` and counts its marker after each step.
@@ -500,6 +523,15 @@ fn counts(case: &Case) -> Counts {
         counts.written > 0 || case.rolls_back,
         "the positive control: the scan finds the written values"
     );
+    #[cfg(all(feature = "vector-index", feature = "mmap"))]
+    if case.open == Open::Spilled {
+        spill(&db);
+        // Only the spill folder: the WAL holds the written vectors whether they spilled or not.
+        let spilled = dir.path().join("deleted.grafeo.spill");
+        if spilled.exists() {
+            counts.files_spilled = in_files(&spilled, needle).0;
+        }
+    }
     (case.delete)(&db, &marker);
     counts.deleted = heap::copies(needle);
     db.compact().expect("compact()");
@@ -559,6 +591,8 @@ fn every_shape() -> Vec<(&'static str, Case)> {
             vector_index(Some("binary")),
         ));
     }
+    #[cfg(all(feature = "vector-index", feature = "mmap"))]
+    shapes.push(("spilled vector column", spilled_vectors()));
     #[cfg(all(feature = "triple-store", feature = "sparql"))]
     shapes.push(("RDF literal", rdf_literal()));
     #[cfg(feature = "cdc")]
@@ -780,6 +814,27 @@ fn a_vector_index_frees_deleted_vectors() {
 #[test]
 fn a_binary_quantized_vector_index_frees_deleted_vectors() {
     compact_frees(&vector_index(Some("binary")));
+}
+
+/// Vectors that went to the spill file before their delete are gone from it, and from memory,
+/// after `compact()`: the spill file is one of the database's files.
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+#[test]
+fn spilled_vectors_are_freed_by_compact() {
+    let counts = counts(&spilled_vectors());
+    assert!(
+        counts.files_spilled > 0,
+        "the positive control: the spill folder holds the written vectors: {counts:?}"
+    );
+    assert_eq!(
+        (
+            counts.compacted,
+            counts.files_compacted,
+            counts.files_closed
+        ),
+        (0, 0, 0),
+        "after compact(): {counts:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1354,6 +1409,15 @@ fn vector_index(quantization: Option<&'static str>) -> Case {
         },
         write,
         ..Case::text(Open::File, 0)
+    }
+}
+
+/// The vector index's shape, its column spilled once the vectors are written.
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+fn spilled_vectors() -> Case {
+    Case {
+        open: Open::Spilled,
+        ..vector_index(None)
     }
 }
 

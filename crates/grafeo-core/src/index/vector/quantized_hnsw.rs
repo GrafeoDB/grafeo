@@ -326,6 +326,7 @@ impl QuantizedHnswIndex {
     /// which changes every member's code: every member is noted changed.
     fn member_vectors(&self, accessor: &impl VectorAccessor) -> Vec<(NodeId, Arc<[f32]>)> {
         let members = self.hnsw.member_ids();
+        // No test kills dropping this: a fit changes the quantizer stream, which stops all reuse.
         self.hnsw.note_changed(&members);
         members
             .into_iter()

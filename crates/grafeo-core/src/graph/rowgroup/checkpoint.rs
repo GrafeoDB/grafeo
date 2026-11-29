@@ -188,6 +188,10 @@ pub(super) struct GraphMarks {
     pub(super) next_edge_id: u64,
     /// The next ids of the label, edge type and property key dictionaries.
     pub(super) next_names: [u32; 3],
+    /// The graph's vector indexes, each with the row groups its writes
+    /// touched since the checkpoint before (none for a copy).
+    #[cfg(feature = "vector-index")]
+    pub(super) vectors: Vec<super::index::TakenVectorIndex>,
 }
 
 /// A graph of a [`CheckpointSnapshot`].
@@ -307,6 +311,16 @@ impl CheckpointSnapshot {
         self.epoch
     }
 
+    /// Whether a graph it took has a vector index: only then does the image
+    /// get a `VectorStore` section.
+    #[cfg(feature = "vector-index")]
+    #[must_use]
+    pub fn has_vector_indexes(&self) -> bool {
+        self.graphs
+            .iter()
+            .any(|graph| !graph.marks.vectors.is_empty())
+    }
+
     /// The image holding the section is written and active as `image`:
     /// every graph's chunks are from now on those of `image`, and the marks
     /// its writes set since the snapshot are what changed since.
@@ -378,6 +392,10 @@ impl RowGroupStore {
         }
         inner.account.moved_line(Line::NodeTables, node_marks, 0);
         inner.account.moved_line(Line::EdgeTables, edge_marks, 0);
+        #[cfg(feature = "vector-index")]
+        {
+            marks.vectors = inner.taken_vector_indexes(true);
+        }
         inner.settle();
         marks
     }
@@ -396,6 +414,8 @@ impl RowGroupStore {
                 inner.edge_types.next_id(),
                 inner.keys.next_id(),
             ],
+            #[cfg(feature = "vector-index")]
+            vectors: inner.taken_vector_indexes(false),
             ..GraphMarks::default()
         }
     }

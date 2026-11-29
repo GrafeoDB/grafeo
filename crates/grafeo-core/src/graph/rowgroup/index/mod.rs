@@ -44,6 +44,8 @@ mod vector;
 
 #[cfg(feature = "text-index")]
 pub(super) use text::TextLimit;
+#[cfg(feature = "vector-index")]
+pub(super) use vector::TakenVectorIndex;
 
 use std::fmt;
 use std::sync::OnceLock;

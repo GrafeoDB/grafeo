@@ -1334,6 +1334,7 @@ impl HnswIndex {
                 nodes_map.insert(id, node);
                 *entry_point = Some(id);
                 *max_level = level;
+                // No test kills dropping this: an empty index has no pieces to reuse.
                 self.note_changed(&changed);
                 self.publish(&nodes, duplicate_bytes);
                 return;

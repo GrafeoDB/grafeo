@@ -13,10 +13,13 @@
 //! the root, its named graphs and the transaction manager to one epoch
 //! ([`continue_row_group_epochs`]).
 //!
-//! No vector or text index section is written: the row-group store's text
-//! and vector indexes hold each node's newest text and vector, open
-//! transactions' included, so the load builds them from the rows at the
-//! checkpoint's epoch instead. A property index is built from the rows too.
+//! A checkpoint also saves the vector indexes, in the `VectorStore` section
+//! (version 4, written after the LPG section from the same snapshot); the
+//! open does not read it yet. No text index section is written: the
+//! row-group store's text and vector indexes hold each node's newest text and
+//! vector, open transactions' included, so the load builds them from the rows
+//! at the checkpoint's epoch instead. A property index is built from the
+//! rows too.
 //!
 //! A database that keeps history (H2c) checkpoints it from its history
 //! floor: the LPG section's `History` chunks and the `TIME_INDEX` section.

@@ -38,6 +38,8 @@
 //! `[code length u32]` and the code, of the length the quantization fixes.
 //! All little-endian.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +54,9 @@ use crate::index::vector::{
 };
 
 use super::super::ROWS_PER_GROUP;
+
+mod section;
+pub use section::{VectorIndexRecord, VectorIndexSection};
 
 /// The version of the `VectorStore` section this module writes and reads.
 pub const VECTOR_INDEX_SECTION_VERSION: u8 = 4;
@@ -104,19 +109,21 @@ pub struct SavedIndexMeta {
     pub quantizer_column: Option<u32>,
     /// The definition it was built by.
     pub definition: SavedDefinition,
-    /// The members its pieces hold (a vector index's aliases included),
-    /// listed nodes included.
-    pub members: u64,
+    /// By node row group, strictly ascending: the members its pieces in the
+    /// group hold (a vector index's aliases and listed nodes included), at
+    /// least 1. Every group with a piece is here, and no other.
+    pub groups: Vec<(u64, u64)>,
     /// A vector index's entry point and top level when its pieces were
     /// written; `None` when it had no node.
     pub entry: Option<(u64, u32)>,
 }
 
 /// What one index's pieces and streams held, for its metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenIndex {
-    /// The members written.
-    pub members: u64,
+    /// The members written, by node row group (see
+    /// [`SavedIndexMeta::groups`]).
+    pub groups: Vec<(u64, u64)>,
     /// The entry point and top level, read after the pieces.
     pub entry: Option<(u64, u32)>,
 }
@@ -218,6 +225,9 @@ pub fn read_meta(source: &dyn SectionSource) -> Result<SavedMeta> {
     if let Some(&[column, ..]) = columns.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(corrupt(format!("column {column} is given twice")));
     }
+    for index in &meta.indexes {
+        check_groups(index)?;
+    }
     for chunk in rest {
         let owned = meta.indexes.iter().any(|index| {
             index.graph_id == chunk.graph_id
@@ -237,6 +247,29 @@ pub fn read_meta(source: &dyn SectionSource) -> Result<SavedMeta> {
         }
     }
     Ok(meta)
+}
+
+/// Checks `index`'s member counts by row group: groups strictly ascending,
+/// each count from 1 to the rows of a group.
+fn check_groups(index: &SavedIndexMeta) -> Result<()> {
+    if let Some(pair) = index.groups.windows(2).find(|pair| pair[0].0 >= pair[1].0) {
+        return Err(corrupt(format!(
+            "column {} counts row group {} after row group {}, but groups ascend",
+            index.column, pair[1].0, pair[0].0
+        )));
+    }
+    if let Some((group, count)) = index
+        .groups
+        .iter()
+        .find(|(_, count)| *count == 0 || *count > ROWS_PER_GROUP)
+    {
+        return Err(corrupt(format!(
+            "column {} counts {count} members in row group {group}, where a group with \
+             pieces holds 1 to {ROWS_PER_GROUP}",
+            index.column
+        )));
+    }
+    Ok(())
 }
 
 // ── Pieces ──────────────────────────────────────────────────────────
@@ -428,59 +461,72 @@ fn decode_piece(
     Ok(entries)
 }
 
-/// The pieces of `entries` (ascending ids): per row group, cut at node
-/// boundaries once a piece passes `max_bytes`, each with its first row, its
-/// row count and its bytes.
-fn cut_pieces(entries: &[PieceEntry], max_bytes: usize) -> Result<Vec<(u64, u32, Vec<u8>)>> {
-    // The piece being cut: its first row, its last, its nodes and their bytes.
-    struct Open {
-        row_start: u64,
-        last: u64,
-        nodes: u32,
-        body: Vec<u8>,
+/// One row group's pieces, cut as its entries come (ascending ids) at node boundaries once a
+/// piece would pass `max_bytes`: a writer holds the piece being cut, not the group.
+struct PieceCutter {
+    max_bytes: usize,
+    /// The piece being cut: its first row, its last, its nodes and their bytes.
+    open: Option<OpenPiece>,
+    /// One entry's bytes, kept for its allocation.
+    one: Vec<u8>,
+}
+
+struct OpenPiece {
+    row_start: u64,
+    last: u64,
+    nodes: u32,
+    body: Vec<u8>,
+}
+
+/// A piece cut: its first row, its row count and its bytes.
+type Piece = (u64, u32, Vec<u8>);
+
+impl PieceCutter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            open: None,
+            one: Vec::new(),
+        }
     }
-    let close = |open: Open| -> Result<(u64, u32, Vec<u8>)> {
-        let mut bytes = Vec::with_capacity(4 + open.body.len());
-        bytes.extend_from_slice(&open.nodes.to_le_bytes());
-        bytes.extend_from_slice(&open.body);
-        let rows = within_group(open.last - open.row_start + 1)?;
-        Ok((open.row_start, rows, bytes))
-    };
-    let mut pieces = Vec::new();
-    let mut open: Option<Open> = None;
-    let mut one = Vec::new();
-    for entry in entries {
+
+    /// Adds `entry`, which follows the entries before it in the same row group; returns the
+    /// piece it closed, when it starts a new one.
+    fn push(&mut self, entry: &PieceEntry) -> Result<Option<Piece>> {
         let id = entry.0.as_u64();
-        let continues = open
-            .as_ref()
-            .is_some_and(|piece| piece.row_start / ROWS_PER_GROUP == id / ROWS_PER_GROUP);
-        if continues {
-            let piece = open.as_mut().expect("continues");
-            one.clear();
-            encode_entry(&mut one, within_group(id - piece.row_start)?, entry)?;
-            if 4 + piece.body.len() + one.len() <= max_bytes {
-                piece.body.extend_from_slice(&one);
+        if let Some(piece) = self.open.as_mut() {
+            self.one.clear();
+            encode_entry(&mut self.one, within_group(id - piece.row_start)?, entry)?;
+            if 4 + piece.body.len() + self.one.len() <= self.max_bytes {
+                piece.body.extend_from_slice(&self.one);
                 piece.nodes += 1;
                 piece.last = id;
-                continue;
+                return Ok(None);
             }
-        }
-        if let Some(piece) = open.take() {
-            pieces.push(close(piece)?);
         }
         let mut body = Vec::new();
         encode_entry(&mut body, 0, entry)?;
-        open = Some(Open {
+        let closed = self.open.replace(OpenPiece {
             row_start: id,
             last: id,
             nodes: 1,
             body,
         });
+        closed.map(Self::close).transpose()
     }
-    if let Some(piece) = open {
-        pieces.push(close(piece)?);
+
+    /// The last piece, if any entry came.
+    fn finish(self) -> Result<Option<Piece>> {
+        self.open.map(Self::close).transpose()
     }
-    Ok(pieces)
+
+    fn close(open: OpenPiece) -> Result<Piece> {
+        let mut bytes = Vec::with_capacity(4 + open.body.len());
+        bytes.extend_from_slice(&open.nodes.to_le_bytes());
+        bytes.extend_from_slice(&open.body);
+        let rows = within_group(open.last - open.row_start + 1)?;
+        Ok((open.row_start, rows, bytes))
+    }
 }
 
 // ── Streams ─────────────────────────────────────────────────────────
@@ -708,10 +754,10 @@ fn quantizer_kind(index: &VectorIndexKind) -> Option<u8> {
 
 // ── One index ───────────────────────────────────────────────────────
 
-/// Writes `index` into `sink` as column `column` of graph `graph_id`: its
-/// pieces, its list stream with `listed` (ascending), and for a quantized
-/// index its quantizer as stream `quantizer_column`. The entry point is
-/// read after the pieces.
+/// Writes `index` into `sink` as column `column` of graph `graph_id`, every
+/// piece anew: its pieces, its list stream with `listed` (ascending), and
+/// for a quantized index its quantizer as stream `quantizer_column`. The
+/// entry point is read after the pieces.
 ///
 /// # Errors
 ///
@@ -726,56 +772,237 @@ pub fn write_vector_index(
     listed: &[NodeId],
     caps: ChunkCaps,
 ) -> Result<WrittenIndex> {
-    caps.validate()?;
-    let hnsw = index.hnsw();
-    let quantized = index.as_quantized();
-    let saved_quantizer = quantized.map(crate::index::vector::QuantizedHnswIndex::saved_quantizer);
-    let entries: Vec<PieceEntry> = hnsw
-        .member_ids()
-        .into_iter()
-        .filter_map(|id| {
-            let node = hnsw.saved_form(id)?;
-            let code = quantized.and_then(|quantized| quantized.code_of(id));
-            Some((id, node, code))
+    let saving = index.hnsw().begin_saving();
+    let target = IndexColumns {
+        graph_id,
+        column,
+        quantizer_column,
+    };
+    write_index(sink, target, index, listed.to_vec(), saving, None, caps)
+}
+
+/// Where an index's chunks go: its graph, its column and its quantizer
+/// stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IndexColumns {
+    pub(super) graph_id: u32,
+    pub(super) column: u32,
+    pub(super) quantizer_column: Option<u32>,
+}
+
+/// What a write of an index may take from the image it follows, read out of
+/// that image's section before the write: the index's entry there, the
+/// positions of its pieces by node row group, its list and its quantizer
+/// stream.
+pub(super) struct Reusable {
+    meta: SavedIndexMeta,
+    pieces: BTreeMap<u64, Vec<usize>>,
+    listed: Vec<NodeId>,
+    quantizer: Option<(Vec<u8>, Vec<usize>)>,
+}
+
+impl Reusable {
+    /// What `source`, a section of the image followed, holds of the index
+    /// `meta` describes; `None` when its streams do not read (a damaged
+    /// section is not reused).
+    pub(super) fn of(source: &dyn SectionSource, meta: &SavedIndexMeta) -> Option<Self> {
+        let mut pieces: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let mut quantizer_chunks = Vec::new();
+        for (position, chunk) in source.chunks().iter().enumerate() {
+            if chunk.graph_id != meta.graph_id {
+                continue;
+            }
+            match chunk.kind {
+                ChunkKind::Column if chunk.column_id == meta.column => {
+                    pieces
+                        .entry(chunk.row_start / ROWS_PER_GROUP)
+                        .or_default()
+                        .push(position);
+                }
+                ChunkKind::Stream if Some(chunk.column_id) == meta.quantizer_column => {
+                    quantizer_chunks.push(position);
+                }
+                _ => {}
+            }
+        }
+        let listed = read_stream(source, meta.graph_id, meta.column)
+            .and_then(|bytes| decode_list(&bytes))
+            .ok()?;
+        let quantizer = match meta.quantizer_column {
+            Some(stream) => Some((
+                read_stream(source, meta.graph_id, stream).ok()?.to_vec(),
+                quantizer_chunks,
+            )),
+            None => None,
+        };
+        Some(Self {
+            meta: meta.clone(),
+            pieces,
+            listed,
+            quantizer,
         })
-        .collect();
-    // A member written while its quantizer is fitted has a code, one before
-    // has none: a piece holds codes for all its nodes or for none.
-    let code_length = quantized.and_then(crate::index::vector::QuantizedHnswIndex::code_length);
-    let mut entries = entries;
-    for entry in &mut entries {
-        if code_length.is_none() {
-            entry.2 = None;
-        } else if entry.2.as_ref().map(Vec::len) != code_length {
+    }
+}
+
+/// Writes `index` as `target` while `saving` lists what writes change in
+/// it. With `reusable` (and `changed`, the node row groups whose content
+/// for the index changed since that image), a group that did not change,
+/// and whose count that image's entry holds, reuses its pieces there while
+/// the quantizer is the one saved there (the stream reused then too); every
+/// other group's members are written, read a group at a time. The list
+/// stream holds `listed`, the previous list's nodes in reused groups, the
+/// members of a fitted index without a code, and every node a write
+/// changed meanwhile.
+pub(super) fn write_index(
+    sink: &mut dyn SectionSink,
+    target: IndexColumns,
+    index: &VectorIndexKind,
+    mut listed: Vec<NodeId>,
+    saving: crate::index::vector::SavingGuard<'_>,
+    reusable: Option<(Reusable, &dyn Fn(u64) -> bool)>,
+    caps: ChunkCaps,
+) -> Result<WrittenIndex> {
+    caps.validate()?;
+    if let Some((reusable, _)) = &reusable {
+        let meta = &reusable.meta;
+        let theirs = IndexColumns {
+            graph_id: meta.graph_id,
+            column: meta.column,
+            quantizer_column: meta.quantizer_column,
+        };
+        if theirs != target {
             return Err(Error::Internal(format!(
-                "vector index member {} has no code of the index's {} bytes",
-                entry.0.as_u64(),
-                code_length.unwrap_or(0)
+                "{target:?} reuses the chunks of {theirs:?}"
             )));
         }
     }
-    for (row_start, row_count, bytes) in cut_pieces(&entries, caps.max_bytes as usize)? {
-        sink.write_chunk(
-            ChunkMeta::column(graph_id, column, row_start, row_count, 0),
-            &bytes,
-        )?;
+    let hnsw = index.hnsw();
+    let quantized = index.as_quantized();
+    // Read while saving: no fit changes it, or the codes, until the end.
+    let quantizer = match (quantizer_kind(index), quantized) {
+        (Some(kind), Some(quantized)) => {
+            let stream = target.quantizer_column.ok_or_else(|| {
+                Error::Internal("a quantized vector index without a quantizer column".to_string())
+            })?;
+            Some((
+                stream,
+                encode_quantizer(kind, &quantized.saved_quantizer())?,
+            ))
+        }
+        _ => None,
+    };
+    // The pieces and the stream of the image followed are of the same
+    // quantizer: a fit since rewrites them all.
+    let reusable = reusable.filter(|(reusable, _)| match (&quantizer, &reusable.quantizer) {
+        (Some((_, now)), Some((saved, _))) => now == saved,
+        (None, None) => true,
+        _ => false,
+    });
+    let code_length = quantized.and_then(crate::index::vector::QuantizedHnswIndex::code_length);
+    let members = hnsw.member_ids();
+    let mut to_write: Vec<u64> = members
+        .iter()
+        .map(|id| id.as_u64() / ROWS_PER_GROUP)
+        .collect();
+    if let Some((reusable, _)) = &reusable {
+        to_write.extend(reusable.meta.groups.iter().map(|(group, _)| *group));
     }
-    write_stream(sink, graph_id, column, &encode_list(listed), caps)?;
-    if let (Some(kind), Some(saved)) = (quantizer_kind(index), saved_quantizer) {
-        let stream = quantizer_column.ok_or_else(|| {
-            Error::Internal("a quantized vector index without a quantizer column".to_string())
-        })?;
-        write_stream(
-            sink,
-            graph_id,
-            stream,
-            &encode_quantizer(kind, &saved)?,
-            caps,
-        )?;
+    to_write.sort_unstable();
+    to_write.dedup();
+    let mut groups: Vec<(u64, u64)> = Vec::new();
+    for group in to_write {
+        // The count the image followed holds for an unchanged group.
+        let saved = reusable.as_ref().and_then(|(reusable, changed)| {
+            let at = reusable
+                .meta
+                .groups
+                .binary_search_by_key(&group, |(group, _)| *group)
+                .ok()?;
+            (!changed(group) && reusable.pieces.contains_key(&group))
+                .then_some((reusable, reusable.meta.groups[at].1))
+        });
+        if let Some((reusable, count)) = saved {
+            for &position in reusable.pieces.get(&group).into_iter().flatten() {
+                sink.reuse_chunk(position)?;
+            }
+            listed.extend(
+                reusable
+                    .listed
+                    .iter()
+                    .filter(|id| id.as_u64() / ROWS_PER_GROUP == group),
+            );
+            groups.push((group, count));
+            continue;
+        }
+        let first = members.partition_point(|id| id.as_u64() / ROWS_PER_GROUP < group);
+        // Each piece written once it is full: a checkpoint holds one piece, not a group.
+        let mut cutter = PieceCutter::new(caps.max_bytes as usize);
+        let mut count: u64 = 0;
+        let write_piece = |sink: &mut dyn SectionSink, (row_start, row_count, bytes): Piece| {
+            sink.write_chunk(
+                ChunkMeta::column(target.graph_id, target.column, row_start, row_count, 0),
+                &bytes,
+            )
+        };
+        for &id in members[first..]
+            .iter()
+            .take_while(|id| id.as_u64() / ROWS_PER_GROUP == group)
+        {
+            let member = match quantized {
+                Some(quantized) => quantized.saved_member(id),
+                None => hnsw.saved_form(id).map(|node| (node, None)),
+            };
+            // A member a write took out since `member_ids` is in the saving
+            // list.
+            let Some((node, code)) = member else { continue };
+            let entry = match (code_length, code) {
+                (None, _) => (id, node, None),
+                (Some(length), Some(code)) if code.len() == length => (id, node, Some(code)),
+                // A piece holds codes for all its nodes or for none: a member
+                // of a fitted index without a code is derived again instead.
+                (Some(_), _) => {
+                    listed.push(id);
+                    continue;
+                }
+            };
+            if let Some(piece) = cutter.push(&entry)? {
+                write_piece(sink, piece)?;
+            }
+            count += 1;
+        }
+        if let Some(piece) = cutter.finish()? {
+            write_piece(sink, piece)?;
+        }
+        if count > 0 {
+            groups.push((group, count));
+        }
     }
     let (entry, top) = hnsw.entry_and_top();
+    listed.extend(saving.finish().into_iter().map(NodeId::new));
+    listed.sort_unstable();
+    listed.dedup();
+    write_stream(
+        sink,
+        target.graph_id,
+        target.column,
+        &encode_list(&listed),
+        caps,
+    )?;
+    if let Some((stream, bytes)) = quantizer {
+        match reusable
+            .as_ref()
+            .and_then(|(reusable, _)| reusable.quantizer.as_ref())
+        {
+            Some((_, chunks)) => {
+                for &position in chunks {
+                    sink.reuse_chunk(position)?;
+                }
+            }
+            None => write_stream(sink, target.graph_id, stream, &bytes, caps)?,
+        }
+    }
     Ok(WrittenIndex {
-        members: entries.len() as u64,
+        groups,
         entry: entry
             .map(|entry| Ok::<_, Error>((entry.as_u64(), count_u32(top, "levels")?)))
             .transpose()?,
@@ -802,7 +1029,8 @@ fn write_stream(
 /// the caller derives again from the rows.
 ///
 /// Checks every rule of the format: pieces ascending and apart, each within
-/// one row group, the members as many as `meta` says, every neighbor at a
+/// one row group and in a group `meta` counts, each group's members as many
+/// as `meta` says, every neighbor at a
 /// level a graph node with more levels or a listed node, every alias's
 /// representative a graph node, the entry point a graph node with the top
 /// level, or a listed node (then the graph node with the most levels, the
@@ -836,7 +1064,8 @@ pub fn read_vector_index(
         }
     }
     let code_length = quantized.and_then(crate::index::vector::QuantizedHnswIndex::code_length);
-    let mut members = 0_u64;
+    // The members decoded, by row group in the order the pieces come.
+    let mut decoded: Vec<(u64, u64)> = Vec::new();
     let mut end: Option<u64> = None;
     for (position, chunk) in source.chunks().iter().enumerate() {
         if chunk.kind != ChunkKind::Column
@@ -858,7 +1087,19 @@ pub fn read_vector_index(
             )));
         }
         end = rows_end;
+        let group = chunk.row_start / ROWS_PER_GROUP;
+        if meta
+            .groups
+            .binary_search_by_key(&group, |(group, _)| *group)
+            .is_err()
+        {
+            return Err(corrupt(format!(
+                "column {} has a piece in row group {group}, which its metadata does not count",
+                meta.column
+            )));
+        }
         let bytes: Bytes = source.fetch(position)?;
+        let mut members: u64 = 0;
         for (id, node, code) in decode_piece(&bytes, chunk.row_start, chunk.row_count, code_length)?
         {
             hnsw.restore_saved(id, node);
@@ -867,11 +1108,19 @@ pub fn read_vector_index(
             }
             members += 1;
         }
+        match decoded.last_mut() {
+            Some((last, count)) if *last == group => {
+                *count = count
+                    .checked_add(members)
+                    .ok_or_else(|| corrupt("a member count past u64"))?;
+            }
+            _ => decoded.push((group, members)),
+        }
     }
-    if members != meta.members {
+    if decoded != meta.groups {
         return Err(corrupt(format!(
-            "column {} holds {members} members, where its metadata says {}",
-            meta.column, meta.members
+            "column {} holds the members {decoded:?} by row group, where its metadata says {:?}",
+            meta.column, meta.groups
         )));
     }
     let listed = decode_list(&read_stream(source, meta.graph_id, meta.column)?)?;

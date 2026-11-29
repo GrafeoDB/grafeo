@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use grafeo_common::types::{ArcStr, NodeId, PropertyKey, ReadView, Value};
+use grafeo_common::utils::hash::FxHashSet;
 
-use super::super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
+use super::super::{ABSENT, Inner, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
 use super::IndexSearch;
 use super::key::{SearchKey, search_key};
 use crate::index::ranking::by_ascending_distance;
@@ -47,6 +48,27 @@ impl VectorEntry {
     }
 }
 
+/// A vector index as a checkpoint took it while commits were held off: what
+/// it indexes, the index, and the node row groups whose content in it its
+/// writes changed since it was taken before (`take_touched`); none for a
+/// copy, which writes every group.
+pub(in crate::graph::rowgroup) struct TakenVectorIndex {
+    pub(in crate::graph::rowgroup) label: String,
+    pub(in crate::graph::rowgroup) property: String,
+    pub(in crate::graph::rowgroup) index: Arc<VectorIndexKind>,
+    pub(in crate::graph::rowgroup) touched: FxHashSet<u64>,
+}
+
+impl std::fmt::Debug for TakenVectorIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakenVectorIndex")
+            .field("label", &self.label)
+            .field("property", &self.property)
+            .field("touched", &self.touched)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The vectors of one key as the store holds them now, the newest in
 /// place: what its vector indexes hold and measure.
 struct NewestVectors<'a> {
@@ -65,6 +87,70 @@ impl VectorAccessor for NewestVectors<'_> {
 }
 
 impl Inner {
+    /// The vector indexes by label and property, each with the row groups
+    /// its writes touched since it was taken before: taken from it when
+    /// `take`, none otherwise.
+    pub(in crate::graph::rowgroup) fn taken_vector_indexes(
+        &self,
+        take: bool,
+    ) -> Vec<TakenVectorIndex> {
+        let mut taken: Vec<TakenVectorIndex> = self
+            .indexes
+            .vector
+            .iter()
+            .map(|(key, entry)| TakenVectorIndex {
+                label: key.label.clone(),
+                property: key.property.clone(),
+                index: Arc::clone(&entry.index),
+                touched: if take {
+                    entry.index.hnsw().take_touched()
+                } else {
+                    FxHashSet::default()
+                },
+            })
+            .collect();
+        taken.sort_by(|a, b| (&a.label, &a.property).cmp(&(&b.label, &b.property)));
+        taken
+    }
+
+    /// The node rows, ascending, whose state as an index on `property`
+    /// reads it may differ from their state at `epoch`: their create, a
+    /// write over their value of the key, or a write over their labels is
+    /// pending or after `epoch`, or they are deleted and not yet collected.
+    /// A deleted node stays in the index until the collect takes its row
+    /// out (`unindex`), while the rows at `epoch` hold no deleted row; a
+    /// value or a label removed leaves the index at once
+    /// (`sync_vector_entry`). Only a row with a stamp or a chain can (see
+    /// [`unsettled_rows`](Self::unsettled_rows)).
+    pub(in crate::graph::rowgroup) fn rows_changed_after(
+        &self,
+        property: &str,
+        epoch: u64,
+    ) -> Vec<NodeId> {
+        let key = self.keys.get_id(property);
+        let after = |stamp: u64| stamp != ABSENT && (stamp & PENDING != 0 || stamp > epoch);
+        let mut rows = Vec::new();
+        for (index, group) in &self.nodes {
+            let base = index * ROWS_PER_GROUP;
+            for row in Self::unsettled_rows(group, key) {
+                let version = group.versions.get(row);
+                let changed = after(version.created)
+                    || version.deleted != ABSENT
+                    || key.is_some_and(|key| {
+                        group.columns.kept(key, row).any(|(stamp, _)| after(stamp))
+                    })
+                    || group
+                        .label_updates
+                        .kept_stamped(row)
+                        .any(|(stamp, _)| after(stamp));
+                if changed {
+                    rows.push(NodeId::new(base + row as u64));
+                }
+            }
+        }
+        rows
+    }
+
     /// The newest vectors of `property`.
     fn newest_vectors(&self, property: &str) -> NewestVectors<'_> {
         NewestVectors {

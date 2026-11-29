@@ -197,7 +197,7 @@ fn written(index: &VectorIndexKind, listed: &[NodeId], max_bytes: u32) -> (Chunk
             ef_construction: 200,
             quantization: QuantizationRecord::None,
         }),
-        members: written.members,
+        groups: written.groups,
         entry: written.entry,
     };
     let section = SavedMeta {
@@ -578,6 +578,74 @@ fn a_piece_that_breaks_the_rules_is_refused() {
     }
 }
 
+/// Member counts by row group that break the rules are refused: groups out
+/// of order or given twice, a count of 0 or past a group's rows (by the
+/// metadata), a piece in a group the metadata does not count, and a group
+/// whose pieces hold another count than its entry (by the restore).
+#[test]
+fn member_counts_that_break_the_rules_are_refused() {
+    let (index, _) = built(Build::Plain);
+    let (chunks, _) = written(&index, &[], 512);
+    let groups = read_meta(&chunks).unwrap().indexes[0].groups.clone();
+    assert_eq!(
+        groups.iter().map(|(group, _)| *group).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "the build spans three row groups"
+    );
+    let with_groups = |groups: Vec<(u64, u64)>| {
+        let mut tampered = chunks.clone();
+        let mut meta = read_meta(&chunks).unwrap();
+        meta.indexes[0].groups = groups;
+        let last = tampered.metas.len() - 1;
+        tampered.bytes[last] = Bytes::from(encode_meta(&meta).unwrap());
+        tampered
+    };
+    let (first, second, third) = (groups[0], groups[1], groups[2]);
+    for (case, tampered, says) in [
+        (
+            "groups out of order",
+            with_groups(vec![second, first, third]),
+            "groups ascend",
+        ),
+        (
+            "a group given twice",
+            with_groups(vec![first, first, second, third]),
+            "groups ascend",
+        ),
+        (
+            "a count of 0",
+            with_groups(vec![(first.0, 0), second, third]),
+            "1 to 65536",
+        ),
+        (
+            "a count past a group's rows",
+            with_groups(vec![(first.0, ROWS_PER_GROUP + 1), second, third]),
+            "1 to 65536",
+        ),
+        (
+            "a piece in a group not counted",
+            with_groups(vec![first, third]),
+            "does not count",
+        ),
+        (
+            "a group whose pieces hold another count",
+            with_groups(vec![first, (second.0, second.1 + 1), third]),
+            "by row group",
+        ),
+        (
+            "a group counted without pieces",
+            with_groups(vec![first, second, third, (9, 1)]),
+            "by row group",
+        ),
+    ] {
+        let error = restored(Build::Plain, &tampered).map(drop).unwrap_err();
+        assert!(
+            matches!(error, Error::Corruption(_)) && error.to_string().contains(says),
+            "{case}: {error}"
+        );
+    }
+}
+
 /// Sections whose pieces, members, aliases or quantizer break the rules.
 #[test]
 fn an_index_that_breaks_the_rules_is_refused() {
@@ -850,7 +918,7 @@ fn metadata_with_level_draws_is_refused() {
         column: meta.column,
         quantizer_column: meta.quantizer_column,
         definition: meta.definition.clone(),
-        members: meta.members,
+        members: meta.groups.iter().map(|(_, count)| count).sum(),
         entry: meta.entry,
         level_draws,
     };

@@ -53,6 +53,13 @@ pub use graph_handle::GraphHandle;
 pub use hybrid_search_options::HybridSearchOptions;
 #[cfg(feature = "gql")]
 pub use upsert::{EdgeUpsertOptions, UpsertSummary};
+#[cfg(all(
+    test,
+    feature = "gql",
+    feature = "grafeo-file",
+    feature = "testing-crash-injection"
+))]
+mod background_drop_tests;
 #[cfg(all(test, feature = "gql", feature = "grafeo-file"))]
 mod history_limit_tests;
 #[cfg(feature = "hybrid-search")]

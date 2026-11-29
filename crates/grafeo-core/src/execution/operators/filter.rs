@@ -2432,6 +2432,11 @@ impl ExpressionPredicate {
             // elements and nested lists stay elements, and a null operand gives null.
             BinaryFilterOp::Concat => match (left, right) {
                 (Value::List(a), Value::List(b)) => Some(joined(a, b)),
+                // A path has no text form (a node and an edge, which evaluate to their ids,
+                // are refused where their shape is known, see `entity_beside_a_string`).
+                (Value::String(_), Value::Path { .. }) | (Value::Path { .. }, Value::String(_)) => {
+                    self.fail(wrong_kinds(left, BinaryFilterOp::Concat, right))
+                }
                 (Value::String(a), Value::String(b)) => {
                     let mut s = String::with_capacity(a.len() + b.len());
                     s.push_str(a);
@@ -4791,12 +4796,17 @@ impl ExpressionPredicate {
         chunk: &DataChunk,
         row: usize,
     ) -> Option<Value> {
-        if op == BinaryFilterOp::Add
+        if matches!(op, BinaryFilterOp::Add | BinaryFilterOp::Concat)
             && let Some(entity) =
                 self.entity_beside_a_string(left, left_val, right, right_val, chunk, row)
         {
             return self.fail(OperatorError::wrong_kind(format!(
-                "no sum of {} and a string: {}",
+                "no {} of {} and a string: {}",
+                if op == BinaryFilterOp::Add {
+                    "sum"
+                } else {
+                    "concatenation"
+                },
                 entity.name(),
                 binary_text(left_val, op, right_val)
             )));
@@ -5020,9 +5030,10 @@ impl ExpressionPredicate {
             .then_some((left_kind, right_kind))
     }
 
-    /// The kind of the node or edge that a `+` adds to a string, on either side: it evaluates to
-    /// its id, an integer, which `+` would write as text, so only its shape tells it apart; `None`
-    /// for any other operands.
+    /// The kind of the node or edge that a `+` or a `||` joins to a string, on either side: it
+    /// evaluates to its id, an integer, or (taken from a path, `nodes(p)[0]`) to its record,
+    /// a map, which the operator would write as text, so only its shape tells it apart;
+    /// `None` for any other operands.
     fn entity_beside_a_string(
         &self,
         left: &FilterExpression,
@@ -5033,8 +5044,8 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<OperandKind> {
         let beside = match (left_val, right_val) {
-            (Value::String(_), Value::Int64(_)) => right,
-            (Value::Int64(_), Value::String(_)) => left,
+            (Value::String(_), Value::Int64(_) | Value::Map(_)) => right,
+            (Value::Int64(_) | Value::Map(_), Value::String(_)) => left,
             _ => return None,
         };
         let kind = self.operand_kind(beside, chunk, row);

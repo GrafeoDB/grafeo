@@ -3790,7 +3790,8 @@ for case_id, query in [
 #     gave its id: a list comprehension's items, indexed and unwound (ER1 to ER3), a CASE (ER4),
 #     coalesce (ER5), the item `+` adds to a list (ER6) and what reduce collects (ER7); and with
 #     GQL's list concatenation `||`, a list of nodes (ER8), a list of mixed items (ER9), a chain
-#     (ER10), joins nested on both sides (ER11) and a side of mixed items (ER12)
+#     (ER10), joins nested on both sides (ER11) and a side of mixed items (ER12); a node joined to
+#     a string with `||` is refused (ER13)
 case("ER1", "MATCH p = (a:Person {name: 'Alix'})-[:LIVES_IN]->(c) RETURN [x IN nodes(p) | x][0] AS m")
 case("ER2", "MATCH (a:Person {name: 'Gus'}) WITH collect(a) AS l RETURN [x IN l | x] AS m")
 case("ER3", "MATCH p = (a:Person {name: 'Mia'})-[:LIVES_IN]->(c) UNWIND [x IN relationships(p) | x] AS y RETURN y")
@@ -3803,6 +3804,7 @@ case("ER9", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a] || [1]
 case("ER10", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a] || [1] || [r] AS m")
 case("ER11", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN ([a] || [1]) || ([2] || [r]) AS m")
 case("ER12", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a, 1] || [c] AS m")
+case("ER13", "MATCH (a:Person {name: 'Alix'}) RETURN a || 'x' AS v")
 
 # ES: null as openCypher and GQL's three-valued logic give it (0.6.4): a quantifier over a list with
 #     a null item is null where that item could decide it (ES1 to ES4), a slice with a null bound is

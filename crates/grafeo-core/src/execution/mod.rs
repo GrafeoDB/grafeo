@@ -84,7 +84,7 @@ pub use path_queue::INDEX_SLOT_BYTES as PATH_QUEUE_INDEX_SLOT_BYTES;
 /// full size, for capacity accounting and tests.
 pub use path_queue::SMALL_BUDGET_BYTES as PATH_QUEUE_SMALL_BUDGET_BYTES;
 pub use pipeline::{ChunkCollector, ChunkSizeHint, Pipeline, PushOperator, Sink, Source};
-pub use profile::{ProfileStats, ProfiledOperator, SharedProfileStats};
+pub use profile::{ProfileStats, ProfiledOperator, ProfiledPushOperator, SharedProfileStats};
 pub use selection::SelectionVector;
 pub use sink::{CollectorSink, CountingSink, LimitingSink, MaterializingSink, NullSink};
 pub use source::{ChunkSource, EmptySource, GeneratorSource, OperatorSource, VectorSource};

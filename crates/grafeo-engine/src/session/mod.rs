@@ -4594,28 +4594,7 @@ impl SessionInner {
 
             // Execute the plan via push-based pipeline when possible
             let executor = self.make_executor(&planner, physical_plan.columns.clone());
-            let (mut source, push_ops) = {
-                #[cfg(feature = "spill")]
-                {
-                    grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
-                        physical_plan.into_operator(),
-                        grafeo_core::execution::current_operator_memory(),
-                    )
-                }
-                #[cfg(not(feature = "spill"))]
-                {
-                    grafeo_core::execution::pipeline_convert::convert_to_pipeline(
-                        physical_plan.into_operator(),
-                    )
-                }
-            };
-            let result = if push_ops.is_empty() {
-                // Pure source query: use traditional pull-based execution
-                executor.execute(source.as_mut())?
-            } else {
-                // Pipeline execution: push data from source through operators
-                executor.execute_pipeline(source, push_ops)?
-            };
+            let result = Self::run_in_pipeline(&executor, physical_plan.into_operator())?;
 
             // Add execution metrics (the executor set `rows_scanned`).
             let result = QueryResult {
@@ -4790,21 +4769,7 @@ impl SessionInner {
         // Streaming only supports the pure pull path. Reject plans that would
         // require push operators (Sort, Aggregate, Distinct, etc.) so we never
         // silently materialize under the hood.
-        let (source, push_ops) = {
-            #[cfg(feature = "spill")]
-            {
-                grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
-                    physical_plan.into_operator(),
-                    grafeo_core::execution::current_operator_memory(),
-                )
-            }
-            #[cfg(not(feature = "spill"))]
-            {
-                grafeo_core::execution::pipeline_convert::convert_to_pipeline(
-                    physical_plan.into_operator(),
-                )
-            }
-        };
+        let (source, push_ops) = Self::pipeline_of(physical_plan.into_operator());
         if !push_ops.is_empty() {
             return Err(grafeo_common::utils::error::Error::from(
                 grafeo_common::utils::error::QueryError::new(
@@ -7150,7 +7115,12 @@ impl SessionInner {
             )?;
             let (mut physical_plan, entries) = planner.plan_profiled(plan)?;
             let executor = self.make_executor(&planner, physical_plan.columns.clone());
-            let _result = executor.execute(physical_plan.operator.as_mut())?;
+            // As the statement runs: a GQL one in a pipeline, the other languages pulled
+            let _result = if language == grafeo_common::types::StatementLanguage::Gql {
+                Self::run_in_pipeline(&executor, physical_plan.into_operator())?
+            } else {
+                executor.execute(physical_plan.operator.as_mut())?
+            };
             let total_time_ms = started.elapsed().as_secs_f64() * 1000.0;
             let profile_tree = crate::query::profile::build_profile_tree(&plan.root, entries)?;
             Ok(crate::query::profile::profile_result(
@@ -7160,6 +7130,44 @@ impl SessionInner {
             )
             .with_warnings(planner.warnings().raised()))
         }))
+    }
+
+    /// Runs `operator` as a GQL statement runs: its sort, grouping, distinct, skip and limit as a
+    /// push pipeline (spilling ones under the statement's memory), pulled when it has none of them.
+    /// `PROFILE` of a GQL statement runs its plan here too, so it profiles what the run executes.
+    #[cfg(lpg_language)]
+    fn run_in_pipeline(
+        executor: &crate::query::executor::Executor,
+        operator: Box<dyn grafeo_core::execution::operators::Operator>,
+    ) -> Result<QueryResult> {
+        let (mut source, push_ops) = Self::pipeline_of(operator);
+        if push_ops.is_empty() {
+            executor.execute(source.as_mut())
+        } else {
+            executor.execute_pipeline(source, push_ops)
+        }
+    }
+
+    /// `operator` as a pipeline: its source and its push operators, the spilling ones under the
+    /// statement's memory.
+    #[cfg(lpg_language)]
+    fn pipeline_of(
+        operator: Box<dyn grafeo_core::execution::operators::Operator>,
+    ) -> (
+        Box<dyn grafeo_core::execution::operators::Operator>,
+        Vec<Box<dyn grafeo_core::execution::pipeline::PushOperator>>,
+    ) {
+        #[cfg(feature = "spill")]
+        {
+            grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
+                operator,
+                grafeo_core::execution::current_operator_memory(),
+            )
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            grafeo_core::execution::pipeline_convert::convert_to_pipeline(operator)
+        }
     }
 
     /// Creates a planner with transaction context and constraint validator.

@@ -454,3 +454,51 @@ fn a_hit_in_the_sessions_own_map_counts_once() {
     .map(|work| repeat.get(work));
     assert_eq!(cache, [0, 1, 0, 1], "{}", repeat.describe());
 }
+
+/// `PROFILE` runs the plan a plain run runs, so the work of its lines in the classes of execution
+/// adds up to the run's: the rows, chunks, compares and reads of the pipeline's sort, grouping,
+/// distinct, skip and limit.
+#[cfg(grafeo_work_counters)]
+#[test]
+fn profile_does_the_work_of_the_run() {
+    use grafeo_common::work::Work;
+    let db = people();
+    let classes = [
+        Work::RowBuilt,
+        Work::ChunkBuilt,
+        Work::ValueCompare,
+        Work::ValueHash,
+        Work::ColumnRead,
+        Work::RowGroupLookup,
+        Work::VisibilityTest,
+    ];
+    for query in [
+        "MATCH (n:P) RETURN n.x ORDER BY n.x",
+        "MATCH (n:P) RETURN n.g AS g, count(*) AS c ORDER BY g",
+        "MATCH (n:P) RETURN DISTINCT n.g AS g ORDER BY g SKIP 1",
+        "MATCH (n:P) RETURN n.name LIMIT 3",
+    ] {
+        let run = work_of(&db, query);
+        let text = profile(&db, query);
+        for class in classes {
+            // Each operator's line holds its own work, the Total line the work outside them
+            let named = format!("{}=", class.name());
+            let profiled: u64 = text
+                .lines()
+                .filter_map(|line| line.split("work: ").nth(1))
+                .filter_map(|work| {
+                    work.split(' ')
+                        .find_map(|item| item.strip_prefix(named.as_str()))
+                })
+                .map(|count| count.parse::<u64>().unwrap())
+                .sum();
+            assert_eq!(
+                profiled,
+                run.get(class),
+                "{query}: {} in PROFILE\n{text}\nagainst the run {}",
+                class.name(),
+                run.describe()
+            );
+        }
+    }
+}

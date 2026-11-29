@@ -317,6 +317,8 @@ pub struct SpillableAggregatePushOperator {
     spill_threshold: usize,
     /// Whether we've switched to partitioned mode.
     using_partitioned: bool,
+    /// What it spilled, for `PROFILE`.
+    spilled: super::spill_state::Spilled,
     /// Memory context for pressure-aware spilling.
     memory_ctx: Option<crate::execution::memory::OperatorMemoryContext>,
     /// Shared state with the registered MemoryConsumer adapter.
@@ -374,6 +376,7 @@ impl SpillableAggregatePushOperator {
             global_state,
             spill_threshold: DEFAULT_AGGREGATE_SPILL_THRESHOLD,
             using_partitioned: false,
+            spilled: super::spill_state::Spilled::default(),
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
             registration: None,
@@ -416,6 +419,7 @@ impl SpillableAggregatePushOperator {
             global_state,
             spill_threshold: threshold,
             using_partitioned: true,
+            spilled: super::spill_state::Spilled::default(),
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
             registration: None,
@@ -478,6 +482,7 @@ impl SpillableAggregatePushOperator {
             global_state,
             spill_threshold: DEFAULT_AGGREGATE_SPILL_THRESHOLD,
             using_partitioned,
+            spilled: super::spill_state::Spilled::default(),
             memory_ctx: Some(ctx),
             grant: crate::execution::memory::OperatorGrant::default(),
             registration: Some(registration),
@@ -536,9 +541,10 @@ impl SpillableAggregatePushOperator {
         };
 
         if should_spill && let Some(ref mut partitioned) = self.partitioned_groups {
-            partitioned
+            let bytes = partitioned
                 .spill_largest()
                 .map_err(crate::execution::spill::spill_error)?;
+            self.spilled.add(bytes);
             // The grant stays: the estimate counts the spilled groups too
             // (see `groups_counted`), so the next chunk would take it again.
         }
@@ -551,9 +557,10 @@ impl SpillableAggregatePushOperator {
         // If using partitioned state, check if we need to spill
         if let Some(ref mut partitioned) = self.partitioned_groups {
             if partitioned.total_size() >= self.spill_threshold {
-                partitioned
+                let bytes = partitioned
                     .spill_largest()
                     .map_err(crate::execution::spill::spill_error)?;
+                self.spilled.add(bytes);
             }
         } else if self.groups.len() >= self.spill_threshold {
             // Not using partitioned state yet, but reached threshold
@@ -825,6 +832,10 @@ impl PushOperator for SpillableAggregatePushOperator {
 
     fn name(&self) -> &'static str {
         "SpillableAggregatePush"
+    }
+
+    fn profile_note(&self) -> Option<String> {
+        self.spilled.note("partition")
     }
 }
 

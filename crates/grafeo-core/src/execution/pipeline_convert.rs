@@ -127,6 +127,34 @@ fn decompose_skip(
     source
 }
 
+/// A profiled operator (`PROFILE`) converted as the operator it wraps: what that becomes, a push
+/// operator of the pipeline or a pull source, records into the same stats. A plain plan has none,
+/// so this changes nothing of its conversion.
+fn decompose_profiled(
+    op: Box<dyn Operator>,
+    push_ops: &mut Vec<Box<dyn PushOperator>>,
+    decompose: impl FnOnce(Box<dyn Operator>, &mut Vec<Box<dyn PushOperator>>) -> Box<dyn Operator>,
+) -> Box<dyn Operator> {
+    let (inner, stats) = op
+        .into_any()
+        .downcast::<super::profile::ProfiledOperator>()
+        .expect("is_profiled() returned true but the downcast failed")
+        .into_parts();
+    let at = push_ops.len();
+    let source = decompose(inner, push_ops);
+    if push_ops.len() == at {
+        // It stayed a pull operator, over its own converted input
+        return Box::new(super::profile::ProfiledOperator::new(source, stats));
+    }
+    // It became the push operator at `at` (a decomposition pushes itself before its input)
+    let pushed = push_ops.remove(at);
+    push_ops.insert(
+        at,
+        Box::new(super::profile::ProfiledPushOperator::new(pushed, stats)),
+    );
+    source
+}
+
 /// Recursively decomposes operators with memory-aware spillable variants.
 #[cfg(feature = "spill")]
 fn decompose_recursive_memory(
@@ -136,6 +164,11 @@ fn decompose_recursive_memory(
 ) -> Box<dyn Operator> {
     use super::operators::{SpillableAggregatePushOperator, SpillableSortPushOperator};
 
+    if op.is_profiled() {
+        return decompose_profiled(op, push_ops, |inner, push_ops| {
+            decompose_recursive_memory(inner, push_ops, ctx)
+        });
+    }
     match op.name() {
         "Filter" => {
             let any = op.into_any();
@@ -246,6 +279,9 @@ fn decompose_recursive(
     op: Box<dyn Operator>,
     push_ops: &mut Vec<Box<dyn PushOperator>>,
 ) -> Box<dyn Operator> {
+    if op.is_profiled() {
+        return decompose_profiled(op, push_ops, decompose_recursive);
+    }
     match op.name() {
         "Filter" => {
             let any = op.into_any();

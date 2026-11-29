@@ -216,6 +216,17 @@ fn tree_of(
         ))
     })?;
 
+    // A push operator recorded its own time; its line holds its input's too, as a pull one's
+    {
+        let mut stats = entry.stats.lock();
+        if stats.pushed {
+            stats.time_ns += built
+                .iter()
+                .map(|child| child.stats.lock().time_ns)
+                .sum::<u64>();
+        }
+    }
+
     // An operator planned as its input has no line: the input takes its
     // place.
     if entry.folded && built.len() == 1 {

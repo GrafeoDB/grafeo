@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::operators::{Operator, OperatorResult};
+use super::chunk::DataChunk;
+use super::operators::{Operator, OperatorError, OperatorResult};
+use super::pipeline::{ChunkSizeHint, PushOperator, Sink};
 
 /// Runtime statistics for a single operator in a profiled query.
 #[derive(Debug, Clone, Default)]
@@ -26,6 +28,9 @@ pub struct ProfileStats {
     /// The operator's note on a choice it made while it ran (see
     /// [`Operator::profile_note`]), as of its last call.
     pub note: Option<String>,
+    /// Whether the operator ran in a push pipeline: `time_ns` is then its own time, without its
+    /// input's, and the profile tree adds its children's (see [`ProfiledPushOperator`]).
+    pub pushed: bool,
 }
 
 /// Shared handle to profile stats, written by `ProfiledOperator` during
@@ -46,6 +51,11 @@ impl ProfiledOperator {
     /// Creates a new profiled wrapper around the given operator.
     pub fn new(inner: Box<dyn Operator>, stats: SharedProfileStats) -> Self {
         Self { inner, stats }
+    }
+
+    /// The operator it wraps and its stats.
+    pub fn into_parts(self) -> (Box<dyn Operator>, SharedProfileStats) {
+        (self.inner, self.stats)
     }
 }
 
@@ -106,8 +116,133 @@ impl Operator for ProfiledOperator {
         self.inner.profile_note()
     }
 
+    fn is_profiled(&self) -> bool {
+        true
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self
+    }
+}
+
+/// Wraps a [`PushOperator`] of a pipeline to collect its runtime statistics into the stats of the
+/// pull operator it was converted from: calls (`push` and `finalize`), the rows it hands on, and
+/// its own time and work.
+///
+/// An operator hands its rows on inside `push` and `finalize` (a breaker emits in `finalize`), so
+/// the sink it is given is wrapped too: while the sink runs, the clock pauses and the work counts
+/// go to the outer tally, so the operator's line holds neither its parents' time nor their work.
+/// Its time is its own (`ProfileStats::pushed`); the profile tree adds its children's.
+///
+/// It assumes one thread per pipeline, as every pipeline the engine runs has: a parallel pipeline
+/// would have to keep a tally per worker.
+pub struct ProfiledPushOperator {
+    inner: Box<dyn PushOperator>,
+    stats: SharedProfileStats,
+}
+
+impl ProfiledPushOperator {
+    /// Wraps `inner`, recording into `stats`.
+    pub fn new(inner: Box<dyn PushOperator>, stats: SharedProfileStats) -> Self {
+        stats.lock().pushed = true;
+        Self { inner, stats }
+    }
+
+    /// Runs `call` of the wrapped operator into `sink`, recording it.
+    fn run<R>(
+        &mut self,
+        sink: &mut dyn Sink,
+        call: impl FnOnce(&mut dyn PushOperator, &mut dyn Sink) -> R,
+    ) -> R {
+        let mut pausing = PausingSink {
+            inner: sink,
+            paused_ns: 0,
+            rows: 0,
+            downstream: grafeo_common::work::WorkCounts::empty(),
+        };
+        let own_work = OwnWork {
+            outer: grafeo_common::work::take(),
+            stats: &self.stats,
+        };
+        let start = grafeo_common::clock::Instant::now();
+        let result = call(self.inner.as_mut(), &mut pausing);
+        let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        drop(own_work);
+        // What the sink did is the outer operator's work, as it would be without the wrapper
+        let mut outer = grafeo_common::work::take();
+        outer.add(&pausing.downstream);
+        let _ = grafeo_common::work::swap(outer);
+        let mut stats = self.stats.lock();
+        stats.calls += 1;
+        stats.time_ns += elapsed.saturating_sub(pausing.paused_ns);
+        stats.rows_out += pausing.rows;
+        if let Some(note) = self.inner.profile_note() {
+            stats.note = Some(note);
+        }
+        result
+    }
+}
+
+impl PushOperator for ProfiledPushOperator {
+    fn push(&mut self, chunk: DataChunk, sink: &mut dyn Sink) -> Result<bool, OperatorError> {
+        self.run(sink, |inner, sink| inner.push(chunk, sink))
+    }
+
+    fn finalize(&mut self, sink: &mut dyn Sink) -> Result<(), OperatorError> {
+        self.run(sink, |inner, sink| inner.finalize(sink))
+    }
+
+    fn preferred_chunk_size(&self) -> ChunkSizeHint {
+        self.inner.preferred_chunk_size()
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn profile_note(&self) -> Option<String> {
+        self.inner.profile_note()
+    }
+}
+
+/// The sink a [`ProfiledPushOperator`] hands its rows to: it counts them, and while the sink it
+/// wraps runs, it stops the operator's clock and keeps that sink's work out of the operator's tally.
+struct PausingSink<'a> {
+    inner: &'a mut dyn Sink,
+    paused_ns: u64,
+    rows: u64,
+    downstream: grafeo_common::work::WorkCounts,
+}
+
+impl PausingSink<'_> {
+    fn paused<R>(&mut self, call: impl FnOnce(&mut dyn Sink) -> R) -> R {
+        let own = grafeo_common::work::take();
+        let start = grafeo_common::clock::Instant::now();
+        let result = call(&mut *self.inner);
+        self.paused_ns += u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let theirs = grafeo_common::work::swap(own);
+        self.downstream.add(&theirs);
+        result
+    }
+}
+
+impl Sink for PausingSink<'_> {
+    fn consume(&mut self, chunk: DataChunk) -> Result<bool, OperatorError> {
+        self.rows += chunk.row_count() as u64;
+        self.paused(|sink| sink.consume(chunk))
+    }
+
+    fn finalize(&mut self) -> Result<(), OperatorError> {
+        self.paused(|sink| sink.finalize())
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        // It lives inside one `push` or `finalize` call and is never taken apart
+        unreachable!("a profiling sink is never boxed or taken apart")
     }
 }
 
@@ -316,6 +451,73 @@ mod tests {
             "the outer tally is back, without the child's work"
         );
         assert_eq!(stats.lock().work.get(Work::RowBuilt), 4);
+    }
+
+    /// A push operator that counts `own` rows built per push and hands the chunk on.
+    #[cfg(grafeo_work_counters)]
+    struct Passing {
+        own: u64,
+    }
+
+    #[cfg(grafeo_work_counters)]
+    impl PushOperator for Passing {
+        fn push(&mut self, chunk: DataChunk, sink: &mut dyn Sink) -> Result<bool, OperatorError> {
+            grafeo_common::work::count(grafeo_common::work::Work::RowBuilt, self.own);
+            sink.consume(chunk)
+        }
+        fn finalize(&mut self, _sink: &mut dyn Sink) -> Result<(), OperatorError> {
+            Ok(())
+        }
+        fn name(&self) -> &'static str {
+            "Passing"
+        }
+    }
+
+    /// A sink that counts `own` rows built per chunk it consumes, as an unwrapped parent would.
+    #[cfg(grafeo_work_counters)]
+    struct CountingSink {
+        own: u64,
+    }
+
+    #[cfg(grafeo_work_counters)]
+    impl Sink for CountingSink {
+        fn consume(&mut self, _chunk: DataChunk) -> Result<bool, OperatorError> {
+            grafeo_common::work::count(grafeo_common::work::Work::RowBuilt, self.own);
+            Ok(true)
+        }
+        fn finalize(&mut self) -> Result<(), OperatorError> {
+            Ok(())
+        }
+        fn name(&self) -> &'static str {
+            "CountingSink"
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    /// A pushed operator's line holds its own work, not the work of the sink it pushes into; that
+    /// work goes to the thread's tally, with what was counted before, as without the wrapper.
+    #[cfg(grafeo_work_counters)]
+    #[test]
+    fn a_pushed_operator_hands_its_sinks_work_to_the_outer_tally() {
+        use grafeo_common::work::{Work, count, take};
+
+        let _ = take();
+        let stats = Arc::new(Mutex::new(ProfileStats::default()));
+        let mut operator =
+            ProfiledPushOperator::new(Box::new(Passing { own: 3 }), Arc::clone(&stats));
+        let mut sink = CountingSink { own: 5 };
+        count(Work::RowBuilt, 1);
+        let chunk = MockOperator::new(1, 4).next().unwrap().unwrap();
+        assert!(operator.push(chunk, &mut sink).unwrap());
+        assert_eq!(stats.lock().work.get(Work::RowBuilt), 3, "its own work");
+        assert_eq!(stats.lock().rows_out, 4);
+        assert_eq!(
+            take().get(Work::RowBuilt),
+            1 + 5,
+            "the sink's work and the work before it are the thread's"
+        );
     }
 
     #[test]

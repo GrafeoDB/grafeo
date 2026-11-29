@@ -631,6 +631,13 @@ pub trait Operator: Send + Sync {
         None
     }
 
+    /// Whether this is a [`ProfiledOperator`](crate::execution::ProfiledOperator), whose `name`
+    /// is the operator it wraps: the pipeline conversion converts that operator and profiles what
+    /// it becomes.
+    fn is_profiled(&self) -> bool {
+        false
+    }
+
     /// Converts this boxed operator into `Box<dyn Any>` for type-based dispatch.
     ///
     /// Used by the pipeline converter to decompose pull-based operator trees

@@ -400,15 +400,35 @@ fn a_repeat_with_an_empty_parameter_map_parses_nothing() {
     }
 }
 
-/// The memory classes wait for the operators' memory parameter (their own patch): until then they
-/// read 0.
+/// A grant grown past what it holds checks the statement's memory budget and counts its growth:
+/// the scan's list of ids, the sort and the result each take their bytes, and the sort's line
+/// names its own.
 #[cfg(grafeo_work_counters)]
 #[test]
-fn the_memory_classes_read_nothing_yet() {
+fn a_grant_grown_checks_the_budget_and_counts_its_growth() {
     use grafeo_common::work::Work;
     let work = work_of(&people(), "MATCH (n:P) RETURN n.x ORDER BY n.x");
-    assert_eq!(work.get(Work::BudgetCheck), 0);
-    assert_eq!(work.get(Work::GrantGrowth), 0);
+    assert!(work.get(Work::BudgetCheck) > 0, "{}", work.describe());
+    assert!(work.get(Work::GrantGrowth) > 0, "{}", work.describe());
+    let text = profile(&five(), "MATCH (n:N) RETURN n.x ORDER BY n.x");
+    let sort = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("Sort"))
+        .unwrap_or_else(|| panic!("a Sort line:\n{text}"));
+    assert!(sort.contains("budget_checks="), "{text}");
+    assert!(sort.contains("grant_growths="), "{text}");
+}
+
+/// A forced grant is counted as any other: a plain scan holds only forced grants (its list of ids
+/// and the result, which bind at the query memory limit and are never refused by the memory
+/// limit), and its checks and growths are counted.
+#[cfg(grafeo_work_counters)]
+#[test]
+fn a_forced_grant_checks_the_budget_and_counts_its_growth() {
+    use grafeo_common::work::Work;
+    let work = work_of(&people(), "MATCH (n:P) RETURN n.x");
+    assert!(work.get(Work::BudgetCheck) > 0, "{}", work.describe());
+    assert!(work.get(Work::GrantGrowth) > 0, "{}", work.describe());
 }
 
 /// A statement repeated in one session finds its plan in the session's own map: that lookup

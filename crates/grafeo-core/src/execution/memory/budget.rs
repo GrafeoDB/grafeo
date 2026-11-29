@@ -60,6 +60,7 @@ impl QueryMemory {
     /// Counts `bytes` more if the cap allows them; the refusal names its
     /// bound with the statement's figures.
     fn take(&self, bytes: usize) -> Result<(), LimitRefusal> {
+        grafeo_common::work::count(grafeo_common::work::Work::BudgetCheck, 1);
         let as_u64 = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {

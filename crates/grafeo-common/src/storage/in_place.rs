@@ -19,19 +19,27 @@ use serde::de::{
     VariantAccess, Visitor,
 };
 
-/// Decodes a `T` from `data` with bincode's standard configuration, as
-/// `bincode::serde::decode_from_slice` does, with every string and byte
-/// buffer read in place (see the module documentation). Bytes after the
-/// value are left unread.
+/// Decodes a `T` from `data` with `config`, as `bincode::serde::decode_from_slice`
+/// does, returning the value and the bytes read, with every string and byte
+/// buffer read in place (see the module documentation).
 ///
 /// # Errors
 ///
 /// The bincode error of data that does not decode as a `T`, a length past the
 /// bytes present among them.
-pub fn decode_in_place<T: DeserializeOwned>(data: &[u8]) -> Result<T, bincode::error::DecodeError> {
-    let mut decoder =
-        bincode::serde::BorrowedSerdeDecoder::from_slice(data, bincode::config::standard(), ());
-    T::deserialize(InPlace(decoder.as_deserializer()))
+pub fn decode_in_place<T: DeserializeOwned, C: bincode::config::Config>(
+    data: &[u8],
+    config: C,
+) -> Result<(T, usize), bincode::error::DecodeError> {
+    struct Owned<T>(T);
+    impl<'de, T: DeserializeOwned> serde::Deserialize<'de> for Owned<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            T::deserialize(InPlace(deserializer)).map(Owned)
+        }
+    }
+    let (Owned(value), read) =
+        bincode::serde::borrow_decode_from_slice::<Owned<T>, C>(data, config)?;
+    Ok((value, read))
 }
 
 /// A deserializer that reads strings and byte buffers in place and wraps
@@ -411,14 +419,17 @@ mod tests {
         }
     }
 
-    /// The adapter decodes what bincode decodes, at every depth.
+    /// The adapter decodes what bincode decodes, at every depth, and reads as
+    /// many bytes, leaving what follows the value.
     #[test]
     fn it_decodes_as_bincode_does() {
-        let bytes = encode(&nest());
-        let (plain, _): (Nest, _) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-        assert_eq!(decode_in_place::<Nest>(&bytes).unwrap(), plain);
-        assert_eq!(plain, nest());
+        let config = bincode::config::standard();
+        let mut bytes = encode(&nest());
+        let len = bytes.len();
+        bytes.extend_from_slice(b"Hooli");
+        let plain: (Nest, usize) = bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(decode_in_place::<Nest, _>(&bytes, config).unwrap(), plain);
+        assert_eq!(plain, (nest(), len));
     }
 
     /// A string claiming more than the bytes present is refused at every
@@ -442,7 +453,7 @@ mod tests {
             let crafted = claiming_too_much(&bytes, text);
             assert!(
                 matches!(
-                    decode_in_place::<Nest>(&crafted),
+                    decode_in_place::<Nest, _>(&crafted, bincode::config::standard()),
                     Err(bincode::error::DecodeError::UnexpectedEnd { .. })
                 ),
                 "{text}"
@@ -455,7 +466,10 @@ mod tests {
     fn truncated_data_is_refused() {
         let bytes = encode(&nest());
         for end in 0..bytes.len() {
-            assert!(decode_in_place::<Nest>(&bytes[..end]).is_err(), "{end}");
+            assert!(
+                decode_in_place::<Nest, _>(&bytes[..end], bincode::config::standard()).is_err(),
+                "{end}"
+            );
         }
     }
 }

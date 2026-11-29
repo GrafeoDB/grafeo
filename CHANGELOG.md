@@ -171,7 +171,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Security
 
-- **A crafted snapshot cannot exhaust memory**: `import_snapshot` and `restore_snapshot` in every binding refuse a snapshot whose lengths do not match its data with a serialization error, before allocating for them.
+- **A crafted snapshot or database file cannot exhaust memory**: `import_snapshot` and `restore_snapshot` in every binding refuse a snapshot whose lengths do not match its data with a serialization error, and an open refuses such a database file or WAL with a corruption error, before allocating for them.
 
 ## [0.6.3] - 2026-11-15
 

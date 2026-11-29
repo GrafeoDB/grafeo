@@ -843,6 +843,28 @@ fn a_snapshot_that_claims_a_huge_string_allocates_only_for_what_it_holds() {
     );
 }
 
+/// A vector index topology whose node claims `u32::MAX` levels is refused
+/// as truncated, reserving only for the level headers it holds: a decode that
+/// trusted the count would ask for about 100 GB at once, which a machine with
+/// a large page file can grant.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_topology_that_claims_every_level_allocates_only_for_what_it_holds() {
+    use grafeo_core::index::vector::paged_topology::{deserialize_topology, serialize_topology};
+    let mut bytes = serialize_topology(None, 0, &[(NodeId::new(1), vec![vec![]])]);
+    // The node's level count: after the 32-byte header and its 16-byte index entry.
+    bytes[48..52].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let _turn = measuring();
+    let (decoded, measured) = measure(|| deserialize_topology(bytes::Bytes::from(bytes)));
+    assert!(decoded.is_err(), "the levels end before what it claims");
+    assert!(
+        measured.largest < 1 << 20,
+        "the decode asked for {} bytes at once",
+        measured.largest
+    );
+}
+
 /// What an import holds at its peak beyond the snapshot it is given: the
 /// database it builds and, while it builds it, the decoded snapshot, at most
 /// twice the snapshot's size (the WebAssembly reference states it). Two

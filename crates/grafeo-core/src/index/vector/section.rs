@@ -373,7 +373,7 @@ fn deserialize_v2(data: &[u8], indexes: &mut [(String, Arc<VectorIndexKind>)]) -
 
         let meta_bytes = &data[meta_off_usize..meta_end];
         let (meta, _): (IndexMetaV2, _) =
-            bincode::serde::decode_from_slice(meta_bytes, bincode_config).map_err(|e| {
+            grafeo_common::storage::decode_in_place(meta_bytes, bincode_config).map_err(|e| {
                 Error::corruption(format!("Vector Store v2 meta deserialization failed: {e}"))
             })?;
 
@@ -404,8 +404,10 @@ fn deserialize_v2(data: &[u8], indexes: &mut [(String, Arc<VectorIndexKind>)]) -
 /// Restores indexes from a v1 bincode envelope (legacy fallback).
 fn deserialize_v1(data: &[u8], indexes: &mut [(String, Arc<VectorIndexKind>)]) -> Result<()> {
     let config = bincode::config::standard();
-    let (snapshot, _): (VectorStoreSnapshotV1, _) = bincode::serde::decode_from_slice(data, config)
-        .map_err(|e| Error::corruption(format!("Vector Store v1 deserialization failed: {e}")))?;
+    let (snapshot, _): (VectorStoreSnapshotV1, _) =
+        grafeo_common::storage::decode_in_place(data, config).map_err(|e| {
+            Error::corruption(format!("Vector Store v1 deserialization failed: {e}"))
+        })?;
 
     for idx_snap in snapshot.indexes {
         if let Some((_, index)) = indexes.iter().find(|(k, _)| *k == idx_snap.key) {
@@ -1126,6 +1128,35 @@ mod tests {
         assert_eq!(ep, Some(NodeId::new(1)));
         assert_eq!(ml, 0);
         assert_eq!(nodes.len(), 3);
+    }
+
+    /// A section's lengths are read in place: a damaged one is refused
+    /// without its allocation, wherever it is, in a v1 and a v2 section, and
+    /// so is a section cut short.
+    #[test]
+    fn a_damaged_length_in_a_vector_section_is_refused_without_its_allocation() {
+        use grafeo_common::testing::lengths::{check_cuts, check_damaged_lengths};
+        let key = "Item:embedding";
+        let load = |data: &[u8]| {
+            let config = HnswConfig::new(4, DistanceMetric::Cosine);
+            let fresh = Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(config)));
+            VectorStoreSection::new(vec![(key.to_string(), Arc::clone(&fresh))])
+                .deserialize(data)
+                .map(|()| fresh)
+        };
+        let v1 = make_v1_snapshot_bytes(key);
+        let loaded = load(&v1).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert!(check_damaged_lengths(&v1, load) >= 1, "v1 names its index");
+        check_cuts(&v1, &[], load);
+
+        let v2 = VectorStoreSection::new(vec![(key.to_string(), loaded)])
+            .serialize()
+            .unwrap();
+        assert_eq!(&v2[0..4], V2_MAGIC);
+        assert_eq!(load(&v2).unwrap().len(), 3);
+        assert!(check_damaged_lengths(&v2, load) >= 1, "v2 names its index");
+        check_cuts(&v2, &[], load);
     }
 
     /// After a v1 read + a re-serialize, the new buffer is v2.

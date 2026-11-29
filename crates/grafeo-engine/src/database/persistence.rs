@@ -120,14 +120,16 @@ fn decode_snapshot(data: &[u8], action: &str) -> Result<DecodedSnapshot> {
     };
     match version {
         SNAPSHOT_V4 => {
-            let snapshot: Snapshot = decode_in_place(data).map_err(failed)?;
+            let (snapshot, _): (Snapshot, _) =
+                decode_in_place(data, bincode::config::standard()).map_err(failed)?;
             Ok(DecodedSnapshot {
                 snapshot,
                 records: Vec::new(),
             })
         }
         SNAPSHOT_VERSION => {
-            let snapshot: SnapshotV5 = decode_in_place(data).map_err(failed)?;
+            let (snapshot, _): (SnapshotV5, _) =
+                decode_in_place(data, bincode::config::standard()).map_err(failed)?;
             let mut records = Vec::new();
             grafeo_common::storage::read_catalog_records(
                 &mut &snapshot.catalog[..],
@@ -636,9 +638,10 @@ pub(super) fn load_snapshot_into_store<S: super::root_store::RootStore>(
 ) -> grafeo_common::utils::error::Result<super::catalog_section::GraphIndexes> {
     use grafeo_common::utils::error::Error;
 
-    let snapshot: Snapshot = grafeo_common::storage::decode_in_place(data).map_err(|e| {
-        Error::corruption(format!("failed to decode snapshot from .grafeo file: {e}"))
-    })?;
+    let (snapshot, _): (Snapshot, _) =
+        grafeo_common::storage::decode_in_place(data, bincode::config::standard()).map_err(
+            |e| Error::corruption(format!("failed to decode snapshot from .grafeo file: {e}")),
+        )?;
     #[cfg(feature = "triple-store")]
     let rdf_graphs = read_rdf_snapshot(&snapshot.rdf_triples, &snapshot.rdf_named_graphs)?;
     #[cfg(not(feature = "triple-store"))]
@@ -3079,13 +3082,15 @@ mod tests {
         fn a_snapshot_reads_in_place_as_bincode_reads_it() {
             let config = bincode::config::standard();
             let data = v5();
-            let in_place: SnapshotV5 = grafeo_common::storage::decode_in_place(&data).unwrap();
+            let (in_place, _): (SnapshotV5, _) =
+                grafeo_common::storage::decode_in_place(&data, config).unwrap();
             let (plain, _): (SnapshotV5, _) =
                 bincode::serde::decode_from_slice(&data, config).unwrap();
             assert_eq!(encode(&in_place), encode(&plain));
             assert_eq!(encode(&in_place), data);
             let data = v4();
-            let in_place: Snapshot = grafeo_common::storage::decode_in_place(&data).unwrap();
+            let (in_place, _): (Snapshot, _) =
+                grafeo_common::storage::decode_in_place(&data, config).unwrap();
             let (plain, _): (Snapshot, _) =
                 bincode::serde::decode_from_slice(&data, config).unwrap();
             assert_eq!(encode(&in_place), encode(&plain));

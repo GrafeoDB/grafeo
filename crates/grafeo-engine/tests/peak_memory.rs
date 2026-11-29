@@ -846,6 +846,50 @@ fn a_snapshot_that_claims_a_huge_string_allocates_only_for_what_it_holds() {
     );
 }
 
+/// The same crafted snapshot given to `restore_snapshot`: refused with a serialization error
+/// before allocating for the claimed string, and the database keeps what it held.
+#[test]
+fn a_restore_of_a_snapshot_that_claims_a_huge_string_allocates_only_for_what_it_holds() {
+    const CLAIMED: u64 = 1 << 28;
+    const BOUND: usize = 1 << 20;
+    fn encode<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+        bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap()
+    }
+
+    let _turn = measuring();
+    let source = GrafeoDB::new_in_memory();
+    source.create_node(&["Hooli"]).unwrap();
+    let snapshot = source.export_snapshot().unwrap();
+    let label = encode("Hooli");
+    let at = snapshot
+        .windows(label.len())
+        .position(|window| window == label)
+        .expect("the label is in the snapshot");
+    let crafted = [&snapshot[..at], &encode(&CLAIMED)[..], &snapshot[at + 1..]].concat();
+
+    let db = GrafeoDB::new_in_memory();
+    db.create_node(&["PiedPiper"]).unwrap();
+    db.create_node(&["PiedPiper"]).unwrap();
+    let (restored, measured) = measure(|| db.restore_snapshot(&crafted));
+    assert!(
+        matches!(
+            restored,
+            Err(grafeo_common::utils::error::Error::Serialization(_))
+        ),
+        "a serialization error: {restored:?}"
+    );
+    assert!(
+        measured.largest < BOUND,
+        "the restore asked for {} bytes at once",
+        measured.largest
+    );
+    assert_eq!(
+        db.node_count().unwrap(),
+        2,
+        "the refused restore changed nothing"
+    );
+}
+
 /// A vector index topology whose node claims `u32::MAX` levels is refused
 /// as truncated, reserving only for the level headers it holds: a decode that
 /// trusted the count would ask for about 100 GB at once, which a machine with

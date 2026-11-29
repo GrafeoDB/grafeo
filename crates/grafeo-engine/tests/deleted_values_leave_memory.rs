@@ -590,6 +590,10 @@ fn every_shape() -> Vec<(&'static str, Case)> {
             "binary-quantized vector index",
             vector_index(Some("binary")),
         ));
+        shapes.push((
+            "product-quantized vector index",
+            vector_index(Some("product")),
+        ));
     }
     #[cfg(all(feature = "vector-index", feature = "mmap"))]
     shapes.push(("spilled vector column", spilled_vectors()));
@@ -816,6 +820,13 @@ fn a_binary_quantized_vector_index_frees_deleted_vectors() {
     compact_frees(&vector_index(Some("binary")));
 }
 
+/// A product-quantized vector index frees the deleted vectors and their codes.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_product_quantized_vector_index_frees_deleted_vectors() {
+    compact_frees(&vector_index(Some("product")));
+}
+
 /// Vectors that went to the spill file before their delete are gone from it, and from memory,
 /// after `compact()`: the spill file is one of the database's files.
 #[cfg(all(feature = "vector-index", feature = "mmap"))]
@@ -835,6 +846,28 @@ fn spilled_vectors_are_freed_by_compact() {
         (0, 0, 0),
         "after compact(): {counts:?}"
     );
+}
+
+/// The shapes that keep a deleted value in memory after `compact()`, each one a structure the
+/// docs list as keeping values while the database is open.
+const KEPT_WHILE_OPEN: &[&str] = &["RDF literal", "CDC on"];
+
+/// After `compact()` no shape keeps a deleted value in memory, except the structures the docs
+/// list, which do: a new shape frees its values unless it is added to [`KEPT_WHILE_OPEN`] with
+/// the docs.
+#[test]
+fn only_the_documented_structures_keep_a_deleted_value_after_compact() {
+    for (shape, case) in every_shape() {
+        let counts = counts(&case);
+        if KEPT_WHILE_OPEN.contains(&shape) {
+            assert!(
+                counts.compacted > 0,
+                "{shape} keeps it while open: {counts:?}"
+            );
+        } else {
+            assert_eq!(counts.compacted, 0, "{shape}, after compact(): {counts:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1405,6 +1438,7 @@ fn vector_index(quantization: Option<&'static str>) -> Case {
             None => |db| setup(db, None),
             Some("scalar") => |db| setup(db, Some("scalar")),
             Some("binary") => |db| setup(db, Some("binary")),
+            Some("product") => |db| setup(db, Some("product")),
             Some(other) => panic!("no case for {other} quantization"),
         },
         write,

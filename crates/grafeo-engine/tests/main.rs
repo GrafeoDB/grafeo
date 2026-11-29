@@ -138,6 +138,7 @@ mod default_memory_budget;
 mod degree_estimates;
 mod delete_of_an_unbound_variable;
 mod delete_without_backward_edges;
+mod deleted_rows_stay_deleted;
 mod delimited_identifiers;
 mod detach_delete;
 mod direct_api;

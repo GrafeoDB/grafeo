@@ -306,6 +306,14 @@ const snapshot = db.exportSnapshot();
 const db2 = Database.importSnapshot(snapshot);
 ```
 
+`importSnapshot(data, options)` and `importSnapshotSigned(data, key, options)` take the constructor's options and `maxSnapshotBytes`, the most bytes the snapshot may have: by default the memory limit (`memoryLimit`, or its 768 MiB default). A bigger snapshot is refused, naming the option, before any of it is read:
+
+```javascript
+const db3 = Database.importSnapshot(snapshot, { memoryLimit: 256 * 1024 * 1024, maxSnapshotBytes: 512 * 1024 * 1024 });
+```
+
+At its peak an import holds the snapshot, the database it builds and, for a graph of many small values, about as much again as the snapshot (the snapshot decoded); long texts move into the database without that copy. A snapshot is often smaller than the database it builds.
+
 ## Supported Query Languages
 
 The WASM build supports query languages based on compile-time features:

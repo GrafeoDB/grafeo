@@ -807,3 +807,89 @@ fn a_text_index_stream_that_claims_huge_counts_allocates_only_for_what_it_holds(
         );
     }
 }
+
+/// A snapshot whose label claims 256 MiB allocates only for what it holds:
+/// an import that trusted the length would ask for the 256 MiB at once,
+/// which a machine that commits memory lazily grants without a sign.
+#[test]
+fn a_snapshot_that_claims_a_huge_string_allocates_only_for_what_it_holds() {
+    const CLAIMED: u64 = 1 << 28;
+    const BOUND: usize = 1 << 20;
+    fn encode<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+        bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap()
+    }
+
+    let db = GrafeoDB::new_in_memory();
+    db.create_node(&["Hooli"]).unwrap();
+    let snapshot = db.export_snapshot().unwrap();
+    let label = encode("Hooli");
+    let at = snapshot
+        .windows(label.len())
+        .position(|window| window == label)
+        .expect("the label is in the snapshot");
+    let crafted = [&snapshot[..at], &encode(&CLAIMED)[..], &snapshot[at + 1..]].concat();
+
+    let _turn = measuring();
+    let (imported, measured) = measure(|| GrafeoDB::import_snapshot(&crafted));
+    eprintln!(
+        "a label of {CLAIMED} bytes: largest request {} bytes",
+        measured.largest
+    );
+    assert!(imported.is_err(), "the label ends before what it claims");
+    assert!(
+        measured.largest < BOUND,
+        "the import asked for {} bytes at once",
+        measured.largest
+    );
+}
+
+/// What an import holds at its peak beyond the snapshot it is given: the
+/// database it builds and, while it builds it, the decoded snapshot, at most
+/// twice the snapshot's size (the WebAssembly reference states it). Two
+/// shapes: a graph of people, and a snapshot past 128 MiB of long texts.
+/// Measured on Windows with all features: a snapshot of 11.13 MiB built a
+/// database of 14.44 MiB and held 12.28 MiB more at its peak; one of
+/// 136 MiB, a database of 136.05 MiB and 0.02 MiB more (its texts move
+/// into the database).
+#[test]
+fn an_import_holds_the_snapshot_and_the_database_it_builds() {
+    fn measured_import(snapshot: &[u8]) -> (GrafeoDB, Measured) {
+        let _turn = measuring();
+        let (imported, measured) = measure(|| GrafeoDB::import_snapshot(snapshot).unwrap());
+        eprintln!(
+            "snapshot {}, database {}, peak above the snapshot {}, above the database {}",
+            mib(snapshot.len()),
+            mib(measured.kept()),
+            mib(measured.above_before()),
+            mib(measured.above_after()),
+        );
+        assert!(
+            measured.above_after() <= 2 * snapshot.len(),
+            "beyond the database it built, the import held {} for a snapshot of {}",
+            mib(measured.above_after()),
+            mib(snapshot.len())
+        );
+        (imported, measured)
+    }
+
+    let db = GrafeoDB::new_in_memory();
+    add_people(&db, 20_000, 512);
+    let snapshot = db.export_snapshot().unwrap();
+    drop(db);
+    let (imported, _) = measured_import(&snapshot);
+    check_people(&imported, 20_000, 512);
+    drop(imported);
+
+    let db = GrafeoDB::new_in_memory();
+    for index in 0..136 {
+        let text = format!("{index:08}{}", "x".repeat((1 << 20) - 8));
+        let node = db.create_node(&["Blob"]).unwrap();
+        db.set_node_property(node, "text", Value::from(text))
+            .unwrap();
+    }
+    let snapshot = db.export_snapshot().unwrap();
+    drop(db);
+    assert!(snapshot.len() > 128 << 20);
+    let (imported, _) = measured_import(&snapshot);
+    assert_eq!(imported.node_count().unwrap(), 136);
+}

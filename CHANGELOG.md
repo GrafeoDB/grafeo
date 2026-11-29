@@ -96,6 +96,7 @@ Performance and memory release, in progress: this section lists what has landed 
 ### Fixed
 
 - **A large `LIMIT` over a large grouped or sorted result returns its rows**: a `LIMIT` above 65,535 over a grouped or sorted result of more than 65,535 rows panicked in 0.6.3, and now returns its rows.
+- **A WASM snapshot over 128 MiB imports again**: `importSnapshot` and `importSnapshotSigned` take snapshots up to the memory limit, and the `maxSnapshotBytes` option sets another cap.
 - **GraphQL over RDF finds types and fields in any namespace**: `{ Person { name } }` matches the class and the predicate of the data whose local name is `Person` and `name` (such as `schema:Person` and `schema:name`), in the namespaces its predicates use, where only `http://example.org/` was searched. A name two IRIs of the data share is an error naming both; a name the data lacks, or holds under `http://example.org/`, reads `http://example.org/<name>` as before.
 - **GraphQL over RDF names nested columns as over a property graph**: a nested field's column is `<field>_<column>` (`{ person { name knows { name } } }` gives `name` and `knows_name`), where a nested field that repeated a parent field's name was refused with `GRAFEO-Q002` and an aliased one kept only its alias.
 - **GraphQL `EXPLAIN` returns the plan**: `EXPLAIN { ... }` ran the query in GraphQL over a property graph and was a syntax error in GraphQL over RDF.
@@ -167,6 +168,10 @@ Performance and memory release, in progress: this section lists what has landed 
 - **PROFILE shows the top-k that runs**: an `ORDER BY ... LIMIT` is one `TopK` line naming its sort, where PROFILE showed a full sort the statement does not run.
 - **Change data capture timestamps keep rising across reopens**: the clock is stored at each checkpoint, so a reopen, with or without a WAL, never hands out a timestamp below one already given; 0.6.3 started again from the wall clock.
 - **A damaged spill file fails the statement instead of aborting the process**: a length or count in a spill file that claims more than the file holds, or values nested deeper than 130 lists, maps and paths, such as in a cut or overwritten file, fail the sort or grouping that reads them back with an error, where the read could allocate past the machine's memory or overflow the stack. A sort or grouping that would spill a value nested that deep, which the store refuses too, now fails with an error.
+
+### Security
+
+- **A crafted snapshot cannot exhaust memory**: `import_snapshot` and `restore_snapshot` in every binding refuse a snapshot whose lengths do not match its data with a serialization error, before allocating for them.
 
 ## [0.6.3] - 2026-11-15
 

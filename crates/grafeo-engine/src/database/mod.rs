@@ -3042,8 +3042,19 @@ impl Open {
                 self.spill_account.clone(),
                 #[cfg(all(feature = "wal", feature = "vector-index"))]
                 Some({
-                    let manager = Arc::clone(&self.transaction_manager);
-                    Arc::new(move || manager.collect_horizon())
+                    // Weakly: the buffer manager holds the consumer, and the
+                    // store's account holds the buffer manager, so a strong
+                    // manager would keep a commit that did not complete, and
+                    // through its changes the store, past the database. Gone,
+                    // it collects nothing.
+                    let manager = Arc::downgrade(&self.transaction_manager);
+                    Arc::new(move || {
+                        manager
+                            .upgrade()
+                            .map_or(grafeo_common::types::EpochId::new(0), |manager| {
+                                manager.collect_horizon()
+                            })
+                    })
                 }),
             );
         }

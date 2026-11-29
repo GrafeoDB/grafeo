@@ -482,3 +482,53 @@ fn every_engine_index_draws_levels_with_the_default_seed() {
         assert_eq!(seed_of(&db, label), default, "{label} after a reopen");
     }
 }
+
+/// A value that is not a vector leaves its node out of the index across a reopen, and a vector
+/// written after the reopen brings it back: the index an open builds skips what a write skips.
+#[test]
+fn a_placeholder_stays_out_of_the_index_across_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("papers.grafeo");
+    let found = |db: &GrafeoDB| {
+        let mut ids: Vec<_> = db
+            .vector_search("Paper", "emb", &[1.0, 0.0, 0.0], 10, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let db = GrafeoDB::open(&path).unwrap();
+    db.create_vector_index("Paper", "emb", Some(3), Some("cosine"), None, None, None)
+        .unwrap();
+    let alix = db.create_node(&["Paper"]).unwrap();
+    db.set_node_property(alix, "emb", vec3(1.0, 0.0, 0.0))
+        .unwrap();
+    let django = db.create_node(&["Paper"]).unwrap();
+    db.set_node_property(django, "emb", vec3(0.9, 0.1, 0.0))
+        .unwrap();
+    let gus = db.create_node(&["Paper"]).unwrap();
+    db.set_node_property(gus, "emb", Value::from("pending"))
+        .unwrap();
+    db.set_node_property(alix, "emb", Value::from("pending"))
+        .unwrap();
+    assert_eq!(found(&db), [django], "before the close");
+    db.close().unwrap();
+
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_eq!(found(&db), [django], "after the reopen");
+    assert_eq!(
+        db.get_node(alix).unwrap().unwrap().get_property("emb"),
+        Some(&Value::from("pending")),
+        "the placeholder is kept"
+    );
+    db.set_node_property(alix, "emb", vec3(1.0, 0.0, 0.0))
+        .unwrap();
+    assert_eq!(found(&db), [alix, django], "a vector again");
+    db.close().unwrap();
+
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_eq!(found(&db), [alix, django], "after the second reopen");
+    db.close().unwrap();
+}

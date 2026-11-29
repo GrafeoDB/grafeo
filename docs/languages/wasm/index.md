@@ -196,6 +196,8 @@ With `filters`, the search keeps only the matching nodes before fusion, so up to
     `CREATE VECTOR INDEX` queries via `db.execute()` are supported. The edge build (`@grafeo-db/wasm-lite`) has no
     vector index: compare embeddings in a query with `cosine_similarity()` instead.
 
+A node whose property holds no vector (a string such as `'pending'`, a number, a map, null) is left out of the index and of search results; a list with an element that is not a number is refused. See [What the Index Takes](../../model-and-query/search/hnsw-index.md#what-the-index-takes).
+
 ## Batch Import
 
 Load structured data in a single call, avoiding per-row query overhead.

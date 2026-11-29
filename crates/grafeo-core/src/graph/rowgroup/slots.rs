@@ -10,25 +10,12 @@
 
 use super::versions::VECTOR_ROWS;
 
-/// The first row of the vector that holds `row`.
-pub(super) const fn vector_start(row: usize) -> usize {
-    row - row % VECTOR_ROWS
-}
-
-/// Whether a structure that holds rows from `first_row` on gives back the
-/// rows below `head`, the group's first vector with a row in any version:
-/// once at least one whole vector below it is dead (both are multiples of
-/// [`VECTOR_ROWS`]), so the dead slots it keeps stay under one vector. The
-/// trim copies the rows it keeps, at most a group's. Adjacency offsets are
-/// held so.
-pub(super) const fn trims(first_row: usize, head: usize) -> bool {
-    head > first_row
-}
-
 /// Values by row of one row group, a page per vector of [`VECTOR_ROWS`]
 /// rows: page `v` holds the rows of vector `v` from its first row up to the
 /// highest row put in it, and an empty page holds none and costs nothing.
-#[derive(Debug, Clone)]
+/// Not `Clone`: a clone's pages get new capacities, which `bytes` would not
+/// follow.
+#[derive(Debug)]
 pub(super) struct GroupRows<T> {
     pages: Vec<Vec<T>>,
     /// The heap bytes of the page list and the pages, kept as they change.
@@ -284,20 +271,6 @@ mod tests {
         assert_eq!(rows.pages.len(), 1, "the trailing empty pages go");
         assert_eq!(rows.get(1), Some(&1));
         assert_eq!(rows.heap_bytes(), walked(&rows));
-    }
-
-    #[test]
-    fn a_dead_head_trims_once_one_whole_vector_is_dead() {
-        assert!(!trims(0, 0), "no dead head");
-        assert!(
-            trims(0, VECTOR_ROWS),
-            "one dead vector, whatever lives above"
-        );
-        assert!(trims(VECTOR_ROWS, 3 * VECTOR_ROWS));
-        assert!(
-            !trims(2 * VECTOR_ROWS, 2 * VECTOR_ROWS),
-            "the start is the head"
-        );
     }
 
     #[test]

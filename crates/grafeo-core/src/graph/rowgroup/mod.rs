@@ -368,22 +368,19 @@ impl NodeGroup {
     }
 
     /// Gives back what the group's vectors without a row in any version
-    /// hold: each hot column's pages of them, wherever they are, and the
-    /// adjacency offsets below the first vector with a row, where they are
-    /// due (see [`trims`](slots::trims)). No reader sees a row there. Called
-    /// by the collect, after the rows it collected are taken out.
+    /// hold, wherever they are: each hot column's pages of them and both
+    /// adjacencies' offsets of them. No reader sees a row there. Called by
+    /// the collect, after the rows it collected are taken out.
     fn trim_head(&mut self) {
         // The lists of the rows the collect took out leave once they are
-        // most of the lists, which also starts the offsets at the lowest
-        // row left with a list.
+        // most of the lists, and the merge gives offsets only to the
+        // vectors left with a list.
         self.outgoing.merge_if_removed_dominate();
         self.incoming.merge_if_removed_dominate();
-        self.columns.free_pages(!self.versions.held_vectors());
-        let Some(head) = self.versions.first_vector_row() else {
-            return;
-        };
-        self.outgoing.trim_dead_head(head);
-        self.incoming.trim_dead_head(head);
+        let empty = !self.versions.held_vectors();
+        self.columns.free_pages(empty);
+        self.outgoing.free_pages(empty);
+        self.incoming.free_pages(empty);
     }
 
     /// The row's newest label ids, ascending.

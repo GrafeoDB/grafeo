@@ -43,9 +43,9 @@ use crate::codec::column_chunk::{
 /// stays small to encode and its zone map tight.
 const SPILL_CHUNK_ROWS: usize = VECTOR_ROWS;
 
-/// The values of a column's rows, by row, from the vector of the group's
-/// first row with a value (see [`GroupRows`]).
-#[derive(Debug, Clone)]
+/// The values of a column's rows, by row, a page per vector of rows (see
+/// [`GroupRows`]).
+#[derive(Debug)]
 enum Data {
     Int64(GroupRows<i64>),
     Float64(GroupRows<f64>),

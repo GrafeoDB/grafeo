@@ -84,7 +84,6 @@ Performance and memory release, in progress: this section lists what has landed 
 - **A prepared statement with a pinned start skips physical planning**: a cached statement such as `MATCH (p:Person {id: $id})-[:KNOWS]->(f) RETURN f.name`, keyed by an integer or string, reuses its plan on every call, also with `ORDER BY` on properties, `LIMIT` and `SKIP` (literal counts or parameters), an aggregate of properties, and conditions over its hops. Graph-bench's IS1-, IS2- and IS3-shaped statements run 12 to 15% fewer instructions per call, the triangle, common-friends and four-cycle counts 24%, 19% and 13%, and the two-hop count 4% (Callgrind).
 - **A quantized vector index keeps no copy of its vectors**: with scalar, binary or product quantization the index reads the full-precision vectors from the nodes' properties instead of a copy of its own. At 20,000 nodes of 64 values the index takes 10.3 MB instead of 15.4 (scalar; binary and product 9.1 instead of 14.3) and builds in 8.3 to 8.6 s instead of 11.7 to 13.0, and a search runs 54 to 69% fewer instructions (Callgrind).
 - **A `DISTINCT` on nodes holds less memory**: a distinct on one node column keeps 9 bytes per node instead of 120 against the query memory limit.
-- **Rows cleared between live ones give their memory back**: the collect now frees the property values and edge ends of each 2,048-row block a clear leaves without rows, wherever it lies, where it freed only the blocks below the first live row. Clearing and rewriting 2,400 nodes and 4,800 edges ten times beside two that stay keeps the edge ends at 320 KiB, where they grew to 1.25 MiB.
 
 ### Deprecated
 
@@ -94,6 +93,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Fixed
 
+- **Rows cleared between live ones give their memory back**: the collect now frees the property values, edge ends and adjacency offsets of each 2,048-row block a clear leaves without rows, wherever it lies, where 0.6.3 freed only the blocks below the first live row. Clearing and rewriting 2,400 nodes and 4,800 edges ten times beside two that stay keeps the edge ends at 320 KiB and the adjacency at 359 KiB, where they grew to 1.25 MiB and 692 KiB.
 - **A checkpoint reports success once its header is durable**: a failed file trim or WAL segment removal after the new image was safely written made the checkpoint report an error, and the next one could then write over that image's header slot. A failure while the header is written leaves the outcome to the next open (`GRAFEO-S008`).
 - **A large `LIMIT` over a large grouped or sorted result returns its rows**: a `LIMIT` above 65,535 over a grouped or sorted result of more than 65,535 rows panicked in 0.6.3, and now returns its rows.
 - **A WASM snapshot over 128 MiB imports again**: `importSnapshot` and `importSnapshotSigned` take snapshots up to the memory limit, and the `maxSnapshotBytes` option sets another cap.

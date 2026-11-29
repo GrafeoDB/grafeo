@@ -162,7 +162,12 @@ echo "  Gzip:   $(( GZ_SIZE / 1024 )) KB"
 # history retention limits (in every binding) and the query memory limit in
 # every build took lite to 1442 KB (1,476,588 bytes), +32 KB (+2.3%) over
 # 0.6.3, after boxing the expired snapshot's error saved 9 KB; the release
-# measures again at its end.
+# measures again at its end. Two copies stay, as they cost more than they
+# weigh: the shortest path search keyed by node and by state, about 3 KB
+# gzipped (one key would hold about 1.5x the memory in a search of one edge
+# pattern and slow the plain shortest path), and the sort of a chunk's
+# adjacency entries by node beside the merge's sort of entries, about 3 KB
+# raw (one sort would allocate per node on the write path).
 if [[ "$FEATURES" == *"full"* ]]; then
     WARN_THRESHOLD=2228224   # 2176 KB
     FAIL_THRESHOLD=2359296   # 2304 KB

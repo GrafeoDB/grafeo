@@ -247,8 +247,9 @@ impl Inner {
             group.listed = mask;
             self.account.moved(&held, &group.lines());
         }
-        // The rows taken out may leave a dead head: its slots go back, now
-        // that the collected edges are unlinked (which reads their ends).
+        // The rows taken out may leave vectors without rows: their pages go
+        // back, now that the collected edges are unlinked (which reads their
+        // ends).
         for index in &edges {
             if let Some(group) = self.edges.get_mut(index) {
                 let held = group.lines();
@@ -333,7 +334,7 @@ impl Inner {
                 changed || dropped > 0 || mask_of(|vector| group.unsettled(vector)) != unsettled;
         }
         // A row group without rows goes whole, as a load would not make it;
-        // the others give back the slots of a dead head.
+        // the others give back the pages of their vectors without rows.
         self.edges.retain(|_, group| !group.versions.is_empty());
         self.nodes.retain(|_, group| !group.versions.is_empty());
         for group in self.edges.values_mut() {

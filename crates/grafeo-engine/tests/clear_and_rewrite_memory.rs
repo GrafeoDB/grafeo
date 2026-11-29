@@ -364,6 +364,62 @@ fn within_a_session_the_store_stays_flat() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A node and an edge at row 0 live on while the rest of their row groups is cleared and written
+/// back ten times: the edge ends and the property values give back the pages of the vectors the
+/// clears left without rows, between live rows, so after each round they stay within one vector
+/// (and a vector of each key's values) of the first round's, in a session and after a reopen.
+/// Adjacency offsets keep their head trim, so they are not measured here.
+#[test]
+fn a_live_row_at_zero_keeps_the_rewritten_slots_flat() {
+    let within = |after: Figures, first: Figures| {
+        let bound = first.bound(true);
+        after.edges <= bound.edges
+            && after.node_properties <= bound.node_properties
+            && after.edge_properties <= bound.edge_properties
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lyon.grafeo");
+    let db = GrafeoDB::open(&path).unwrap();
+    db.execute("INSERT (:Anchor {name: 'Alix'})-[:KNOWS {since: 2020}]->(:Anchor {name: 'Gus'})")
+        .unwrap();
+    write(&db);
+    let mut first = None;
+    let mut wrong = Vec::new();
+    for round in 1..=ROUNDS {
+        clear(&db, Clear::Gql);
+        write(&db);
+        db.gc();
+        let after = Figures::of(&db);
+        let first = *first.get_or_insert(after);
+        if !within(after, first) {
+            wrong.push(format!("round {round}: {after:?}, first {first:?}"));
+        }
+    }
+    db.close().unwrap();
+    drop(db);
+    let db = GrafeoDB::open(&path).unwrap();
+    let reopened = Figures::of(&db);
+    if !within(reopened, first.unwrap()) {
+        wrong.push(format!("after a reopen: {reopened:?}, first {first:?}"));
+    }
+    assert_eq!(
+        db.execute("MATCH (:Anchor {name: 'Alix'})-[k:KNOWS]->(g:Anchor) RETURN g.name, k.since")
+            .unwrap()
+            .rows(),
+        [vec![Value::from("Gus"), Value::Int64(2020)]],
+        "the anchors live on"
+    );
+    db.close().unwrap();
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+}
+
 /// A clear rolled back changes nothing: the figures and the answers are what they were.
 #[test]
 fn a_clear_rolled_back_changes_nothing() {

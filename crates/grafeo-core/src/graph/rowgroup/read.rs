@@ -1230,14 +1230,15 @@ impl Inner {
         }
         for (index, group) in &self.edges {
             let base = index * ROWS_PER_GROUP;
-            let first = group.dst.first_row();
-            for (offset, &dst) in group.dst.as_slice().iter().enumerate() {
-                let row = first + offset;
-                if dst == raw && group.versions.visible(row, read) {
-                    seen(
-                        NodeId::new(*group.src.at(row)),
-                        EdgeId::new(base + row as u64),
-                    );
+            for (first, page) in group.dst.pages() {
+                for (offset, &dst) in page.iter().enumerate() {
+                    let row = first + offset;
+                    if dst == raw && group.versions.visible(row, read) {
+                        seen(
+                            NodeId::new(*group.src.at(row)),
+                            EdgeId::new(base + row as u64),
+                        );
+                    }
                 }
             }
         }

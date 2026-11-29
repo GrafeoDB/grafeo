@@ -230,7 +230,8 @@ fn every_write_that_grows_a_part_is_refused_at_the_limit() {
         ),
         (
             "a node with nulls and NaN",
-            "UNWIND range(1, 40000) AS i INSERT (:N {a: null, b: $nan, c: i})".to_string(),
+            // Two eight-byte columns: enough rows to pass what `fill` leaves (under 2 MiB).
+            "UNWIND range(1, 200000) AS i INSERT (:N {a: null, b: $nan, c: i})".to_string(),
         ),
         (
             "an edge insert",

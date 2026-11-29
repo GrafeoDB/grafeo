@@ -759,6 +759,21 @@ impl Versions {
             .map(|index| index * VECTOR_ROWS)
     }
 
+    /// A bit per vector that holds a row in any version (as
+    /// [`first_vector_row`](Self::first_vector_row) counts one): a vector
+    /// without its bit holds no row any reader can see.
+    pub(super) fn held_vectors(&self) -> u32 {
+        debug_assert!(self.vectors.len() <= u32::BITS as usize);
+        self.vectors
+            .iter()
+            .enumerate()
+            .filter(|(_, vector)| match vector {
+                Vector::Flat(exists) => !exists.is_empty(),
+                Vector::Stamped(stamped) => !stamped.exists.is_empty(),
+            })
+            .fold(0, |held, (index, _)| held | 1 << index)
+    }
+
     /// The rows that exist, ascending, each with its version.
     pub(super) fn rows(&self) -> impl Iterator<Item = (usize, RowVersion)> + '_ {
         self.vectors.iter().enumerate().flat_map(|(index, vector)| {

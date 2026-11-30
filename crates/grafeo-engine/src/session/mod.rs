@@ -832,6 +832,12 @@ impl SessionInner {
         crate::transaction::CommitGuard<'a>,
         Option<crate::database::wal_log::Logged>,
     )> {
+        // A session that reports to change data capture reserves its
+        // commit's timestamps with its group, under the commit lock.
+        #[cfg(feature = "cdc")]
+        let clock = self.records_cdc.then(|| self.cdc_log.clock().as_ref());
+        #[cfg(not(feature = "cdc"))]
+        let clock = None;
         match (self.wal(), changes) {
             (Some(wal), Some(changes)) => crate::database::wal_log::write_commit(
                 wal,
@@ -840,6 +846,7 @@ impl SessionInner {
                 changes,
                 schema,
                 grafeo_common::storage::log_record::Origin::Transaction,
+                clock,
             ),
             _ => Ok((commit, None)),
         }
@@ -2868,6 +2875,15 @@ impl SessionInner {
             }
             SchemaStatement::CreateIndex(stmt) => {
                 use grafeo_adapters::query::gql::ast::IndexKind;
+                // No ordered index exists yet (#715): refused before anything is made, so no
+                // hash index stands in for it. A file that declares one still opens.
+                if stmt.index_kind == IndexKind::BTree {
+                    return Err(grafeo_common::utils::error::Error::from(
+                        grafeo_common::utils::error::QueryError::unsupported(
+                            "USING BTREE: an ordered index is not available yet; create the index without USING for equality lookups",
+                        ),
+                    ));
+                }
                 // A name stands for one index definition, as `DROP INDEX`
                 // drops it; each graph may have that index.
                 if self.index_name_in_use(
@@ -3817,7 +3833,14 @@ impl SessionInner {
                 change.hold(grant);
             }
             let index = crate::database::index::vector_index_from_data(
-                &*store, label, property, dimensions, metric, None, None, None,
+                &*store,
+                label,
+                property,
+                dimensions,
+                metric,
+                None,
+                None,
+                grafeo_core::index::vector::QuantizationType::None,
             )?;
             let record = crate::database::index::vector_index_record(
                 graph.as_deref(),
@@ -4580,28 +4603,7 @@ impl SessionInner {
 
             // Execute the plan via push-based pipeline when possible
             let executor = self.make_executor(&planner, physical_plan.columns.clone());
-            let (mut source, push_ops) = {
-                #[cfg(feature = "spill")]
-                {
-                    grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
-                        physical_plan.into_operator(),
-                        grafeo_core::execution::current_operator_memory(),
-                    )
-                }
-                #[cfg(not(feature = "spill"))]
-                {
-                    grafeo_core::execution::pipeline_convert::convert_to_pipeline(
-                        physical_plan.into_operator(),
-                    )
-                }
-            };
-            let result = if push_ops.is_empty() {
-                // Pure source query: use traditional pull-based execution
-                executor.execute(source.as_mut())?
-            } else {
-                // Pipeline execution: push data from source through operators
-                executor.execute_pipeline(source, push_ops)?
-            };
+            let result = Self::run_in_pipeline(&executor, physical_plan.into_operator())?;
 
             // Add execution metrics (the executor set `rows_scanned`).
             let result = QueryResult {
@@ -4776,21 +4778,7 @@ impl SessionInner {
         // Streaming only supports the pure pull path. Reject plans that would
         // require push operators (Sort, Aggregate, Distinct, etc.) so we never
         // silently materialize under the hood.
-        let (source, push_ops) = {
-            #[cfg(feature = "spill")]
-            {
-                grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
-                    physical_plan.into_operator(),
-                    grafeo_core::execution::current_operator_memory(),
-                )
-            }
-            #[cfg(not(feature = "spill"))]
-            {
-                grafeo_core::execution::pipeline_convert::convert_to_pipeline(
-                    physical_plan.into_operator(),
-                )
-            }
-        };
+        let (source, push_ops) = Self::pipeline_of(physical_plan.into_operator());
         if !push_ops.is_empty() {
             return Err(grafeo_common::utils::error::Error::from(
                 grafeo_common::utils::error::QueryError::new(
@@ -5178,7 +5166,6 @@ impl SessionInner {
     fn execute_graphql_untimed(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{binder::Binder, processor::substitute_params, translators::graphql};
 
-        #[cfg(feature = "metrics")]
         let start_time = Instant::now();
 
         let mut logical_plan =
@@ -5200,6 +5187,14 @@ impl SessionInner {
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
+        }
+        if let Some(answer) = self.explain_or_profile(
+            &optimized_plan,
+            &active,
+            grafeo_common::types::StatementLanguage::GraphQl,
+            start_time,
+        ) {
+            return answer;
         }
 
         let result = self.with_auto_commit(writes, || {
@@ -5246,7 +5241,6 @@ impl SessionInner {
     ) -> Result<QueryResult> {
         use crate::query::{binder::Binder, processor::substitute_params, translators::graphql};
 
-        #[cfg(feature = "metrics")]
         let start_time = Instant::now();
 
         // Parse and translate the query to a logical plan
@@ -5276,6 +5270,14 @@ impl SessionInner {
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
+        }
+        if let Some(answer) = self.explain_or_profile(
+            &optimized_plan,
+            &active,
+            grafeo_common::types::StatementLanguage::GraphQl,
+            start_time,
+        ) {
+            return answer;
         }
 
         let result = self.with_auto_commit(writes, || {
@@ -5797,9 +5799,21 @@ impl SessionInner {
         // unpublished, which poisons the database until a reopen decides from
         // the log.
         #[cfg(feature = "wal")]
-        if let (Some(wal), Some(logged)) = (self.wal(), logged) {
+        if let (Some(wal), Some(logged)) = (self.wal(), &logged) {
             crate::database::wal_log::sync_commit(wal, logged)?;
         }
+
+        // The timestamps the commit reserved with its group, if it wrote one,
+        // with the image rule's verdicts.
+        #[cfg(all(feature = "cdc", feature = "wal"))]
+        let captured = logged
+            .as_ref()
+            .and_then(|logged| logged.clock.map(|first| (first, logged.refused.clone())));
+        #[cfg(all(feature = "cdc", not(feature = "wal")))]
+        let captured: Option<(
+            grafeo_common::types::HlcTimestamp,
+            Vec<(usize, grafeo_common::storage::log_record::ImageLogged)>,
+        )> = None;
 
         // In the commit's turn, after every commit below it is published:
         // what must follow the epochs.
@@ -5856,9 +5870,10 @@ impl SessionInner {
                 && let Some(changes) = &changes
             {
                 changes.read(|set| {
-                    if let Some(stamps) = self.cdc_log.reserve_for(set) {
-                        self.cdc_log.record_commit(set, commit_epoch, stamps);
-                    }
+                    let logged = captured
+                        .as_ref()
+                        .map(|(first, refused)| (*first, refused.as_slice()));
+                    self.cdc_log.record_commit_at(set, commit_epoch, logged);
                 });
             }
 
@@ -6330,9 +6345,12 @@ impl SessionInner {
                 &self.plan_options.parse_limits,
             )?,
             #[cfg(all(feature = "graphql", feature = "triple-store"))]
+            // Whether it writes, which no name changes.
             "graphql-rdf" => crate::query::translators::graphql_rdf::translate(
                 query,
-                "http://example.org/",
+                &crate::query::translators::graphql_rdf::Namespace(
+                    crate::query::translators::graphql_rdf::DEFAULT_NAMESPACE,
+                ),
                 &self.plan_options.parse_limits,
             )?,
             #[cfg(feature = "sql-pgq")]
@@ -6807,11 +6825,13 @@ impl SessionInner {
         &self,
     ) -> Option<grafeo_core::execution::OperatorMemoryContext> {
         let bm = self.buffer_manager.as_ref()?;
-        let query_limit = self
-            .query_memory_limit
-            .map_or_else(|| bm.budget(), |query| query.min(bm.budget()));
-        let context = grafeo_core::execution::OperatorMemoryContext::new(std::sync::Arc::clone(bm))
-            .with_query_limit(query_limit);
+        // Without a set query memory limit the cap is the budget, and its
+        // refusal names the memory limit.
+        let context = grafeo_core::execution::OperatorMemoryContext::new(std::sync::Arc::clone(bm));
+        let context = match self.query_memory_limit {
+            Some(query_limit) => context.with_query_limit(query_limit),
+            None => context,
+        };
         #[cfg(feature = "spill")]
         let context = context.with_spill_manager(self.make_spill_manager(bm));
         Some(context)
@@ -7019,7 +7039,7 @@ impl SessionInner {
             .with_equal_across_kinds(language.equal_across_kinds())
     }
 
-    #[cfg(any(feature = "gql", feature = "gremlin"))]
+    #[cfg(any(feature = "gql", feature = "gremlin", feature = "graphql"))]
     /// Plans `plan` physically and drops the operators without running them, so `EXPLAIN` refuses
     /// what planning refuses (a procedure's arguments, a `YIELD` column) as the statement would.
     /// It plans in a read context at the session's snapshot: it begins no transaction, also for
@@ -7061,7 +7081,7 @@ impl SessionInner {
     /// prefixes answers them here. `language` is the statement's (see
     /// [`create_planner_for_store`](Self::create_planner_for_store)), and
     /// `started` when the statement began, for the profile's total time.
-    #[cfg(any(feature = "gql", feature = "gremlin"))]
+    #[cfg(any(feature = "gql", feature = "gremlin", feature = "graphql"))]
     fn explain_or_profile(
         &self,
         plan: &crate::query::plan::LogicalPlan,
@@ -7104,7 +7124,12 @@ impl SessionInner {
             )?;
             let (mut physical_plan, entries) = planner.plan_profiled(plan)?;
             let executor = self.make_executor(&planner, physical_plan.columns.clone());
-            let _result = executor.execute(physical_plan.operator.as_mut())?;
+            // As the statement runs: a GQL one in a pipeline, the other languages pulled
+            let _result = if language == grafeo_common::types::StatementLanguage::Gql {
+                Self::run_in_pipeline(&executor, physical_plan.into_operator())?
+            } else {
+                executor.execute(physical_plan.operator.as_mut())?
+            };
             let total_time_ms = started.elapsed().as_secs_f64() * 1000.0;
             let profile_tree = crate::query::profile::build_profile_tree(&plan.root, entries)?;
             Ok(crate::query::profile::profile_result(
@@ -7114,6 +7139,44 @@ impl SessionInner {
             )
             .with_warnings(planner.warnings().raised()))
         }))
+    }
+
+    /// Runs `operator` as a GQL statement runs: its sort, grouping, distinct, skip and limit as a
+    /// push pipeline (spilling ones under the statement's memory), pulled when it has none of them.
+    /// `PROFILE` of a GQL statement runs its plan here too, so it profiles what the run executes.
+    #[cfg(lpg_language)]
+    fn run_in_pipeline(
+        executor: &crate::query::executor::Executor,
+        operator: Box<dyn grafeo_core::execution::operators::Operator>,
+    ) -> Result<QueryResult> {
+        let (mut source, push_ops) = Self::pipeline_of(operator);
+        if push_ops.is_empty() {
+            executor.execute(source.as_mut())
+        } else {
+            executor.execute_pipeline(source, push_ops)
+        }
+    }
+
+    /// `operator` as a pipeline: its source and its push operators, the spilling ones under the
+    /// statement's memory.
+    #[cfg(lpg_language)]
+    fn pipeline_of(
+        operator: Box<dyn grafeo_core::execution::operators::Operator>,
+    ) -> (
+        Box<dyn grafeo_core::execution::operators::Operator>,
+        Vec<Box<dyn grafeo_core::execution::pipeline::PushOperator>>,
+    ) {
+        #[cfg(feature = "spill")]
+        {
+            grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
+                operator,
+                grafeo_core::execution::current_operator_memory(),
+            )
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            grafeo_core::execution::pipeline_convert::convert_to_pipeline(operator)
+        }
     }
 
     /// Creates a planner with transaction context and constraint validator.

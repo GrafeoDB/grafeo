@@ -906,11 +906,10 @@ impl TripleRing {
     ///
     /// Returns an I/O error if reading fails or the data is malformed.
     pub fn load(mut reader: impl std::io::Read) -> std::io::Result<Self> {
-        let ring: Self =
-            bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        ring.validate()?;
-        Ok(ring)
+        // The bytes first, so their strings decode in place.
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        Self::load_from_bytes(&data)
     }
 
     /// Saves the Ring to a file path.
@@ -956,7 +955,7 @@ impl TripleRing {
     /// Returns an I/O error if the data is malformed.
     pub fn load_from_bytes(data: &[u8]) -> std::io::Result<Self> {
         let (ring, _bytes_read): (Self, _) =
-            bincode::serde::decode_from_slice(data, bincode::config::standard())
+            grafeo_common::storage::decode_in_place(data, bincode::config::standard())
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         ring.validate()?;
         Ok(ring)
@@ -1674,6 +1673,36 @@ mod tests {
         ring.save(&mut buf).unwrap();
         let loaded = TripleRing::load(&buf[..]).unwrap();
         assert_eq!(loaded.len(), ring.len());
+    }
+
+    /// A ring's lengths are read in place: a damaged one is refused without
+    /// its allocation, wherever it is, and so is a ring cut short.
+    #[test]
+    fn a_damaged_length_in_a_ring_is_refused_without_its_allocation() {
+        let triples = vec![
+            make_triple("Richard", "founded", "Pied Piper"),
+            make_triple("Gavin", "runs", "Hooli"),
+        ];
+        let ring = TripleRing::from_triples(triples.into_iter());
+        let bytes = ring.save_to_bytes().unwrap();
+        // Its dictionary is a hash map, so the ring is compared by what it holds.
+        let loaded = TripleRing::load_from_bytes(&bytes).unwrap();
+        let all = TriplePattern {
+            subject: None,
+            predicate: None,
+            object: None,
+        };
+        assert_eq!(
+            (loaded.len(), loaded.num_terms(), loaded.count(&all)),
+            (ring.len(), ring.num_terms(), ring.count(&all))
+        );
+        let strings = grafeo_common::testing::lengths::check_damaged_lengths(
+            &bytes,
+            TripleRing::load_from_bytes,
+        );
+        grafeo_common::testing::lengths::check_cuts(&bytes, &[], TripleRing::load_from_bytes);
+        assert!(strings >= 6, "{strings} strings");
+        assert!(TripleRing::load(&bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]

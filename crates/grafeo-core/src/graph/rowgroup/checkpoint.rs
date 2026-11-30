@@ -105,28 +105,51 @@ impl ColumnMarks {
     }
 }
 
+/// Which adjacency of a row group's nodes changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AdjacencyMarks {
+    /// The nodes' outgoing adjacency changed.
+    outgoing: bool,
+    /// The nodes' incoming adjacency changed.
+    incoming: bool,
+}
+
 /// What changed in a row group since its store's baseline image.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Marks {
     /// Rows were created or deleted: every chunk of the group changes.
     pub(super) rows: bool,
-    /// The nodes' outgoing adjacency changed.
-    pub(super) outgoing: bool,
-    /// The nodes' incoming adjacency changed.
-    pub(super) incoming: bool,
+    /// The nodes' adjacency that changed.
+    adjacency: AdjacencyMarks,
     /// The property keys whose values changed, by key id.
     pub(super) keys: ColumnMarks,
     /// The labels whose rows changed, by label id (node groups only).
     pub(super) labels: ColumnMarks,
+    /// A collect settled a vector of the group, took rows out of it or
+    /// dropped what its chains kept, since the baseline (node groups only):
+    /// the index sections write its pieces again, so no collected node stays
+    /// in one. The LPG section's state at its epoch is the same, so it
+    /// ignores this (see [`lpg_unchanged`](Self::lpg_unchanged)).
+    pub(super) settled: bool,
 }
 
 impl Marks {
     /// Marks the nodes' outgoing (`outgoing`) or incoming adjacency changed.
     pub(super) fn mark_adjacency(&mut self, outgoing: bool) {
         if outgoing {
-            self.outgoing = true;
+            self.adjacency.outgoing = true;
         } else {
-            self.incoming = true;
+            self.adjacency.incoming = true;
+        }
+    }
+
+    /// Whether the nodes' outgoing (`outgoing`) or incoming adjacency
+    /// changed.
+    pub(super) fn adjacency_changed(&self, outgoing: bool) -> bool {
+        if outgoing {
+            self.adjacency.outgoing
+        } else {
+            self.adjacency.incoming
         }
     }
 
@@ -135,11 +158,16 @@ impl Marks {
         self.keys.heap_bytes() + self.labels.heap_bytes()
     }
 
-    /// Whether nothing changed.
+    /// Whether nothing changed, for the LPG section or the index sections.
     pub(super) fn is_empty(&self) -> bool {
+        self.lpg_unchanged() && !self.settled
+    }
+
+    /// Whether nothing the LPG section writes changed: a collect that
+    /// settled the group leaves its state at every later epoch as it was.
+    pub(super) fn lpg_unchanged(&self) -> bool {
         !self.rows
-            && !self.outgoing
-            && !self.incoming
+            && self.adjacency == AdjacencyMarks::default()
             && self.keys.is_empty()
             && self.labels.is_empty()
     }
@@ -160,6 +188,10 @@ pub(super) struct GraphMarks {
     pub(super) next_edge_id: u64,
     /// The next ids of the label, edge type and property key dictionaries.
     pub(super) next_names: [u32; 3],
+    /// The graph's vector indexes, each with the row groups its writes
+    /// touched since the checkpoint before (none for a copy).
+    #[cfg(feature = "vector-index")]
+    pub(super) vectors: Vec<super::index::TakenVectorIndex>,
 }
 
 /// A graph of a [`CheckpointSnapshot`].
@@ -279,6 +311,16 @@ impl CheckpointSnapshot {
         self.epoch
     }
 
+    /// Whether a graph it took has a vector index: only then does the image
+    /// get a `VectorStore` section.
+    #[cfg(feature = "vector-index")]
+    #[must_use]
+    pub fn has_vector_indexes(&self) -> bool {
+        self.graphs
+            .iter()
+            .any(|graph| !graph.marks.vectors.is_empty())
+    }
+
     /// The image holding the section is written and active as `image`:
     /// every graph's chunks are from now on those of `image`, and the marks
     /// its writes set since the snapshot are what changed since.
@@ -350,6 +392,10 @@ impl RowGroupStore {
         }
         inner.account.moved_line(Line::NodeTables, node_marks, 0);
         inner.account.moved_line(Line::EdgeTables, edge_marks, 0);
+        #[cfg(feature = "vector-index")]
+        {
+            marks.vectors = inner.taken_vector_indexes(true);
+        }
         inner.settle();
         marks
     }
@@ -368,6 +414,8 @@ impl RowGroupStore {
                 inner.edge_types.next_id(),
                 inner.keys.next_id(),
             ],
+            #[cfg(feature = "vector-index")]
+            vectors: inner.taken_vector_indexes(false),
             ..GraphMarks::default()
         }
     }
@@ -416,8 +464,8 @@ impl Inner {
     fn mark_edge_and_ends(&mut self, id: u64, ends: Option<(u64, u64)>) {
         self.mark_edge(id, |marks| marks.rows = true);
         if let Some((src, dst)) = ends {
-            self.mark_node(src, |marks| marks.outgoing = true);
-            self.mark_node(dst, |marks| marks.incoming = true);
+            self.mark_node(src, |marks| marks.mark_adjacency(true));
+            self.mark_node(dst, |marks| marks.mark_adjacency(false));
         }
     }
 
@@ -498,8 +546,8 @@ impl Inner {
                     }
                 }
                 for (src, dst) in ends {
-                    self.mark_node(src, |marks| marks.outgoing = true);
-                    self.mark_node(dst, |marks| marks.incoming = true);
+                    self.mark_node(src, |marks| marks.mark_adjacency(true));
+                    self.mark_node(dst, |marks| marks.mark_adjacency(false));
                 }
             }
         }

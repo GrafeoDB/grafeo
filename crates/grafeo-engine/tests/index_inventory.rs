@@ -90,7 +90,13 @@ fn named_ddl_metadata_is_preserved_without_duplicate_physical_rows() {
     assert_show(&db, &[["NULL", "Hash", "NULL", "email"]]);
     db.execute("CREATE INDEX doc_email FOR (d:Doc) ON (d.email)")
         .unwrap();
-    db.execute("CREATE INDEX doc_rank FOR (d:Doc) ON (d.rank) USING BTREE")
+    // `USING BTREE` is refused until the ordered index exists (#715), so `doc_rank` is a hash
+    // index here; the BTREE form comes back with the index.
+    assert!(
+        db.execute("CREATE INDEX doc_rank FOR (d:Doc) ON (d.rank) USING BTREE")
+            .is_err()
+    );
+    db.execute("CREATE INDEX doc_rank FOR (d:Doc) ON (d.rank)")
         .unwrap();
     assert!(db.has_property_index("email"));
     assert!(db.has_property_index("rank"));
@@ -101,7 +107,7 @@ fn named_ddl_metadata_is_preserved_without_duplicate_physical_rows() {
         &db,
         &[
             ["doc_email", "Hash", "Doc", "email"],
-            ["doc_rank", "BTree", "Doc", "rank"],
+            ["doc_rank", "Hash", "Doc", "rank"],
             ["NULL", "Hash", "NULL", "rank"],
         ],
     );
@@ -112,7 +118,7 @@ fn named_ddl_metadata_is_preserved_without_duplicate_physical_rows() {
         &db,
         &[
             ["doc_email", "Hash", "Doc", "email"],
-            ["doc_rank", "BTree", "Doc", "rank"],
+            ["doc_rank", "Hash", "Doc", "rank"],
             ["NULL", "Hash", "NULL", "rank"],
             ["other_email", "Hash", "Other", "email"],
         ],

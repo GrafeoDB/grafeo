@@ -555,7 +555,7 @@ impl Value {
     ///
     /// Returns an error if the bytes do not represent a valid Value.
     pub fn deserialize(bytes: &[u8]) -> Result<Self, bincode::error::DecodeError> {
-        let (value, _) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())?;
+        let (value, _) = crate::storage::decode_in_place(bytes, bincode::config::standard())?;
         Ok(value)
     }
 
@@ -2469,6 +2469,39 @@ mod tests {
         let (decoded, _): (Value, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(decoded, Value::GCounter(forward));
+    }
+
+    /// A value's lengths are read in place: a damaged one is refused without
+    /// its allocation, wherever it is, and so is a value cut short.
+    #[test]
+    fn a_damaged_length_is_refused_without_its_allocation() {
+        use crate::testing::lengths::{check_cuts, check_damaged_lengths};
+        let counts = Arc::new(std::collections::HashMap::from([(
+            "Richard".to_string(),
+            3,
+        )]));
+        let value = Value::List(Arc::from(vec![
+            Value::GCounter(Arc::clone(&counts)),
+            Value::OnCounter {
+                pos: Arc::clone(&counts),
+                neg: Arc::new(std::collections::HashMap::from([(
+                    "Gilfoyle".to_string(),
+                    1,
+                )])),
+            },
+            Value::RdfTerm(Arc::new(Term::typed_literal("Hooli", "http://ex/Company"))),
+            Value::from("Pied Piper"),
+            Value::Bytes(Arc::from(&b"middle out"[..])),
+        ]));
+        let bytes = value.serialize().unwrap();
+        let (plain, _): (Value, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(Value::deserialize(&bytes).unwrap(), plain);
+        assert_eq!(plain, value);
+
+        let strings = check_damaged_lengths(&bytes, Value::deserialize);
+        check_cuts(&bytes, &[], Value::deserialize);
+        assert!(strings >= 6, "{strings} strings");
     }
 }
 

@@ -136,4 +136,28 @@ public sealed class CloseTests : IDisposable
         using var reopened = GrafeoDB.Open(Path.Combine(_dir, "amsterdam.grafeo"));
         Assert.Equal(2, reopened.NodeCount); // the transaction open across Dispose left nothing
     }
+
+    /// <summary>Opens the database and a stream on it, reads one row, and lets go of both
+    /// without disposing either.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void OpenAndAbandon()
+    {
+        var db = OpenPersistent();
+        var stream = db.ExecuteStream("MATCH (p:Person) RETURN p.name");
+        Assert.NotNull(stream.Next());
+    }
+
+    [Fact]
+    public void FinalizersFreeAStreamAndItsDatabaseThatWereNeverDisposed()
+    {
+        OpenAndAbandon();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+
+        // The database's file is free again only once nothing holds the store.
+        using var reopened = GrafeoDB.Open(Path.Combine(_dir, "amsterdam.grafeo"));
+        Assert.Equal(2, reopened.NodeCount);
+    }
 }

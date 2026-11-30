@@ -724,8 +724,8 @@ impl Section for TextIndexSection {
 
     fn deserialize(&mut self, data: &[u8]) -> Result<()> {
         let config = bincode::config::standard();
-        let (snapshot, _): (TextIndexSnapshot, _) = bincode::serde::decode_from_slice(data, config)
-            .map_err(|e| {
+        let (snapshot, _): (TextIndexSnapshot, _) =
+            grafeo_common::storage::decode_in_place(data, config).map_err(|e| {
                 Error::corruption(format!("Text Index section deserialization failed: {e}"))
             })?;
 
@@ -1936,6 +1936,34 @@ mod tests {
         assert_eq!(fresh_arc.read().len(), 3);
         // 8 unique terms: rust, graph, database, python, web, framework, systems, programming
         assert!(fresh_arc.read().term_count() > 0);
+    }
+
+    /// A section's lengths are read in place: a damaged one is refused
+    /// without its allocation, wherever it is, and so is a section cut short.
+    #[test]
+    fn a_damaged_length_in_a_text_section_is_refused_without_its_allocation() {
+        let key = "Company:pitch".to_string();
+        let mut index = InvertedIndex::new(BM25Config::default());
+        index.insert(NodeId::new(1), "middle out compression");
+        index.insert(NodeId::new(2), "Hooli nucleus platform");
+        let terms = index.term_count();
+        let section = TextIndexSection::new(vec![(key.clone(), Arc::new(RwLock::new(index)))]);
+        let bytes = section.serialize().unwrap();
+        let load = |data: &[u8]| {
+            let fresh = Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default())));
+            TextIndexSection::new(vec![(key.clone(), Arc::clone(&fresh))])
+                .deserialize(data)
+                .map(|()| fresh)
+        };
+        // Its postings are hash maps, so the index is compared by what it holds.
+        let loaded = load(&bytes).unwrap();
+        assert_eq!(
+            (loaded.read().len(), loaded.read().term_count()),
+            (2, terms)
+        );
+        let strings = grafeo_common::testing::lengths::check_damaged_lengths(&bytes, load);
+        grafeo_common::testing::lengths::check_cuts(&bytes, &[], load);
+        assert!(strings >= 6, "{strings} strings");
     }
 
     #[test]

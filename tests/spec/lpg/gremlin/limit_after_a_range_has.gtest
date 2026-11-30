@@ -1,0 +1,36 @@
+# A limit after a range has and a traversal keeps every row it should
+#
+# In has('k', gt(0)).out('KNOWS').has('k', gt(900)).limit(3) the limit
+# applies to the traversal's rows, not to the scan of k: the scan was cut to
+# 3 nodes, here the targets, which know nobody, so the limit gave no rows.
+
+meta:
+  language: gremlin
+  model: lpg
+  section: filter
+  title: Limit after a range has
+  dataset: empty
+  requires: [gremlin]
+
+tests:
+
+  - name: the_limit_takes_the_traversals_rows
+    setup_gql:
+      - "INSERT (:T {k: 901}), (:T {k: 902}), (:T {k: 903}), (:T {k: 904}), (:T {k: 905})"
+      - "MATCH (t:T) INSERT (:S {k: 1})-[:KNOWS]->(t)"
+    query: "g.V().has('k', gt(0)).out('KNOWS').has('k', gt(900)).limit(3).values('k')"
+    expect:
+      count: 3
+
+  - name: without_the_limit_every_row
+    setup_gql:
+      - "INSERT (:T {k: 901}), (:T {k: 902}), (:T {k: 903}), (:T {k: 904}), (:T {k: 905})"
+      - "MATCH (t:T) INSERT (:S {k: 1})-[:KNOWS]->(t)"
+    query: "g.V().has('k', gt(0)).out('KNOWS').has('k', gt(900)).values('k')"
+    expect:
+      rows:
+        - [901]
+        - [902]
+        - [903]
+        - [904]
+        - [905]

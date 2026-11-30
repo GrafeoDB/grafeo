@@ -107,6 +107,7 @@ impl MemoryGrant {
             return false;
         }
         self.size.fetch_add(bytes, Ordering::Relaxed);
+        crate::work::count(crate::work::Work::GrantGrowth, 1);
         true
     }
 
@@ -117,6 +118,7 @@ impl MemoryGrant {
         }
         self.releaser.reserve_forced_raw(bytes, self.region);
         self.size.fetch_add(bytes, Ordering::Relaxed);
+        crate::work::count(crate::work::Work::GrantGrowth, 1);
     }
 
     /// Returns `bytes` of the grant (at most its size) to the manager.

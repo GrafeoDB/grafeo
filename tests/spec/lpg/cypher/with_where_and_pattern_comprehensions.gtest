@@ -1,0 +1,64 @@
+# The WHERE of a WITH, and pattern comprehensions in a WHERE
+#
+# The WHERE of a WITH reads the variables bound before the WITH; after it they
+# are out of scope. A pattern comprehension runs in the WHERE of MATCH,
+# OPTIONAL MATCH and WITH; in ORDER BY it is not supported yet (GRAFEO-Q004).
+
+meta:
+  language: cypher
+  model: lpg
+  section: clauses
+  title: WITH WHERE scope and pattern comprehensions in WHERE
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: a_with_where_reads_a_variable_bound_before
+    setup:
+      - "CREATE (:P {name: 'Alix', age: 35}), (:P {name: 'Gus', age: 25})"
+    query: "MATCH (a:P) WITH a.name AS name WHERE a.age > 30 RETURN name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: after_the_with_the_variable_is_out_of_scope
+    setup:
+      - "CREATE (:P {name: 'Alix', age: 35}), (:P {name: 'Gus', age: 25})"
+    query: "MATCH (a:P) WITH a.name AS name WHERE a.age > 30 RETURN a"
+    expect:
+      gql_status: "42"
+
+  - name: a_pattern_comprehension_in_a_match_where
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:T]->(:P {name: 'Gus'}), (:P {name: 'Vincent'})"
+    query: "MATCH (n:P) WHERE size([(n)-->(m) | m]) > 0 RETURN n.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_pattern_comprehension_in_an_optional_match_where
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:T]->(:P {name: 'Gus'}), (:P {name: 'Vincent'})"
+    query: "MATCH (n:P) OPTIONAL MATCH (n)-->(m) WHERE size([(m)-->(x) | x]) = 0 RETURN n.name, m.name"
+    expect:
+      rows:
+        - [Alix, Gus]
+        - [Gus, null]
+        - [Vincent, null]
+
+  - name: a_pattern_comprehension_in_a_with_where
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:T]->(:P {name: 'Gus'}), (:P {name: 'Vincent'})"
+    query: "MATCH (n:P) WITH n WHERE size([(n)-->(m) | m]) = 0 RETURN n.name"
+    expect:
+      rows:
+        - [Gus]
+        - [Vincent]
+
+  - name: a_pattern_comprehension_in_order_by_is_not_supported_yet
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:T]->(:P {name: 'Gus'}), (:P {name: 'Vincent'})"
+    query: "MATCH (n:P) RETURN n.name ORDER BY size([(n)-->(m) | m])"
+    expect:
+      error: "GRAFEO-Q004"

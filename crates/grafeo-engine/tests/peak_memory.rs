@@ -42,8 +42,10 @@
 //! databases of a million rows to see past it, so it runs in release builds
 //! only, before a release.
 //!
-//! The counters are global, so the tests that measure take turns (nextest
-//! runs each test in a process of its own anyway).
+//! The counters count every thread, so each test holds its turn for its
+//! whole body, building included: a test that builds while another measures
+//! adds its bytes to that measurement (`every_test_takes_its_turn_first`
+//! checks it). nextest runs each test in a process of its own anyway.
 //!
 //! The tests build their databases in batches of 1,000 entities ([`BATCH`]),
 //! one commit each: what a checkpoint and an open hold does not depend on
@@ -175,7 +177,8 @@ mod counting {
 #[global_allocator]
 static COUNTING: counting::Counting = counting::Counting;
 
-/// The counters are global: the tests that measure take turns.
+/// The counters count every thread: each test holds its turn from its first
+/// statement to its end.
 static MEASURING: Mutex<()> = Mutex::new(());
 
 fn measuring() -> MutexGuard<'static, ()> {
@@ -749,6 +752,7 @@ fn a_text_index_stream_that_claims_huge_counts_allocates_only_for_what_it_holds(
         stream.extend_from_slice(&3_u32.to_le_bytes());
     }
 
+    let _turn = measuring();
     // The metadata chunk a checkpoint writes for an index on `Doc.body`.
     let written = TextIndexSection::new(vec![("Doc:body".to_string(), index("Paris"))]);
     let image = MemoryImage::from_sections(&[&written as &dyn Section]).unwrap();
@@ -774,7 +778,6 @@ fn a_text_index_stream_that_claims_huge_counts_allocates_only_for_what_it_holds(
     term.extend_from_slice(&HUGE_LENGTH.to_le_bytes());
     term.extend_from_slice(b"paris");
 
-    let _measuring = measuring();
     for (what, claimed, stream) in [
         ("a document count", HUGE_COUNT, documents),
         ("a posting count", HUGE_COUNT, postings),
@@ -806,4 +809,214 @@ fn a_text_index_stream_that_claims_huge_counts_allocates_only_for_what_it_holds(
             measured.largest
         );
     }
+}
+
+/// A snapshot whose label claims 256 MiB allocates only for what it holds:
+/// an import that trusted the length would ask for the 256 MiB at once,
+/// which a machine that commits memory lazily grants without a sign.
+#[test]
+fn a_snapshot_that_claims_a_huge_string_allocates_only_for_what_it_holds() {
+    const CLAIMED: u64 = 1 << 28;
+    const BOUND: usize = 1 << 20;
+    fn encode<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+        bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap()
+    }
+
+    let _turn = measuring();
+    let db = GrafeoDB::new_in_memory();
+    db.create_node(&["Hooli"]).unwrap();
+    let snapshot = db.export_snapshot().unwrap();
+    let label = encode("Hooli");
+    let at = snapshot
+        .windows(label.len())
+        .position(|window| window == label)
+        .expect("the label is in the snapshot");
+    let crafted = [&snapshot[..at], &encode(&CLAIMED)[..], &snapshot[at + 1..]].concat();
+
+    let (imported, measured) = measure(|| GrafeoDB::import_snapshot(&crafted));
+    eprintln!(
+        "a label of {CLAIMED} bytes: largest request {} bytes",
+        measured.largest
+    );
+    assert!(imported.is_err(), "the label ends before what it claims");
+    assert!(
+        measured.largest < BOUND,
+        "the import asked for {} bytes at once",
+        measured.largest
+    );
+}
+
+/// The same crafted snapshot given to `restore_snapshot`: refused with a serialization error
+/// before allocating for the claimed string, and the database keeps what it held.
+#[test]
+fn a_restore_of_a_snapshot_that_claims_a_huge_string_allocates_only_for_what_it_holds() {
+    const CLAIMED: u64 = 1 << 28;
+    const BOUND: usize = 1 << 20;
+    fn encode<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+        bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap()
+    }
+
+    let _turn = measuring();
+    let source = GrafeoDB::new_in_memory();
+    source.create_node(&["Hooli"]).unwrap();
+    let snapshot = source.export_snapshot().unwrap();
+    let label = encode("Hooli");
+    let at = snapshot
+        .windows(label.len())
+        .position(|window| window == label)
+        .expect("the label is in the snapshot");
+    let crafted = [&snapshot[..at], &encode(&CLAIMED)[..], &snapshot[at + 1..]].concat();
+
+    let db = GrafeoDB::new_in_memory();
+    db.create_node(&["PiedPiper"]).unwrap();
+    db.create_node(&["PiedPiper"]).unwrap();
+    let (restored, measured) = measure(|| db.restore_snapshot(&crafted));
+    assert!(
+        matches!(
+            restored,
+            Err(grafeo_common::utils::error::Error::Serialization(_))
+        ),
+        "a serialization error: {restored:?}"
+    );
+    assert!(
+        measured.largest < BOUND,
+        "the restore asked for {} bytes at once",
+        measured.largest
+    );
+    assert_eq!(
+        db.node_count().unwrap(),
+        2,
+        "the refused restore changed nothing"
+    );
+}
+
+/// A vector index topology whose node claims `u32::MAX` levels is refused
+/// as truncated, reserving only for the level headers it holds: a decode that
+/// trusted the count would ask for about 100 GB at once, which a machine with
+/// a large page file can grant.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_topology_that_claims_every_level_allocates_only_for_what_it_holds() {
+    use grafeo_core::index::vector::paged_topology::{deserialize_topology, serialize_topology};
+    let _turn = measuring();
+    let mut bytes = serialize_topology(None, 0, &[(NodeId::new(1), vec![vec![]])]);
+    // The node's level count: after the 32-byte header and its 16-byte index entry.
+    bytes[48..52].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let (decoded, measured) = measure(|| deserialize_topology(bytes::Bytes::from(bytes)));
+    assert!(decoded.is_err(), "the levels end before what it claims");
+    assert!(
+        measured.largest < 1 << 20,
+        "the decode asked for {} bytes at once",
+        measured.largest
+    );
+}
+
+/// What an import holds at its peak beyond the snapshot it is given: the
+/// database it builds and, while it builds it, the decoded snapshot, at most
+/// twice the snapshot's size (the WebAssembly reference states it). Two
+/// shapes: a graph of people, and a snapshot past 128 MiB of long texts.
+/// Measured on Windows with all features: a snapshot of 11.13 MiB built a
+/// database of 14.44 MiB and held 12.28 MiB more at its peak; one of
+/// 136 MiB, a database of 136.05 MiB and 0.02 MiB more (its texts move
+/// into the database).
+#[test]
+fn an_import_holds_the_snapshot_and_the_database_it_builds() {
+    fn measured_import(snapshot: &[u8]) -> (GrafeoDB, Measured) {
+        let (imported, measured) = measure(|| GrafeoDB::import_snapshot(snapshot).unwrap());
+        eprintln!(
+            "snapshot {}, database {}, peak above the snapshot {}, above the database {}",
+            mib(snapshot.len()),
+            mib(measured.kept()),
+            mib(measured.above_before()),
+            mib(measured.above_after()),
+        );
+        assert!(
+            measured.above_after() <= 2 * snapshot.len(),
+            "beyond the database it built, the import held {} for a snapshot of {}",
+            mib(measured.above_after()),
+            mib(snapshot.len())
+        );
+        (imported, measured)
+    }
+
+    let _turn = measuring();
+    let db = GrafeoDB::new_in_memory();
+    add_people(&db, 20_000, 512);
+    let snapshot = db.export_snapshot().unwrap();
+    drop(db);
+    let (imported, _) = measured_import(&snapshot);
+    check_people(&imported, 20_000, 512);
+    drop(imported);
+
+    let db = GrafeoDB::new_in_memory();
+    for index in 0..136 {
+        let text = format!("{index:08}{}", "x".repeat((1 << 20) - 8));
+        let node = db.create_node(&["Blob"]).unwrap();
+        db.set_node_property(node, "text", Value::from(text))
+            .unwrap();
+    }
+    let snapshot = db.export_snapshot().unwrap();
+    drop(db);
+    assert!(snapshot.len() > 128 << 20);
+    let (imported, _) = measured_import(&snapshot);
+    assert_eq!(imported.node_count().unwrap(), 136);
+}
+
+/// `body` past its leading items and comments (`use`, `const`, `fn`).
+fn first_statement(mut body: &str) -> &str {
+    loop {
+        body = body.trim_start();
+        let end = if body.starts_with("//") {
+            body.find('\n').unwrap()
+        } else if body.starts_with("use ") || body.starts_with("const ") {
+            body.find(';').unwrap()
+        } else if body.starts_with("fn ") {
+            let mut depth = 0;
+            body.char_indices()
+                .find(|&(_, c)| {
+                    depth += match c {
+                        '{' => 1,
+                        '}' => -1,
+                        _ => 0,
+                    };
+                    c == '}' && depth == 0
+                })
+                .unwrap()
+                .0
+        } else {
+            return body;
+        };
+        body = &body[end + 1..];
+    }
+}
+
+/// Every test takes its turn in its first statement (through [`assert_flat`]
+/// or [`measuring`]) and holds it to its end. The counters count every
+/// thread, so a test that builds before its turn adds its bytes to the
+/// measurement of whichever test holds it: an import test that built its
+/// snapshots first made the smaller RDF database's open keep 24 MiB instead
+/// of 6, and the RDF bound fail.
+#[test]
+fn every_test_takes_its_turn_first() {
+    let _turn = measuring();
+    let source = include_str!("peak_memory.rs");
+    let mut tests = 0;
+    let mut late = Vec::new();
+    // Split on the attribute without writing it whole, so this test's own
+    // text does not split.
+    for test in source.split(concat!("#[", "test]")).skip(1) {
+        let signature = &test[test.find("fn ").unwrap() + 3..];
+        let name = &signature[..signature.find('(').unwrap()];
+        let body = first_statement(&signature[signature.find('{').unwrap() + 1..]);
+        tests += 1;
+        if !(body.starts_with("let _turn = measuring();") || body.starts_with("assert_flat(")) {
+            late.push(name);
+        }
+    }
+    assert!(tests >= 10, "found {tests} tests in the source");
+    assert!(
+        late.is_empty(),
+        "tests that allocate before their turn: {late:?}"
+    );
 }

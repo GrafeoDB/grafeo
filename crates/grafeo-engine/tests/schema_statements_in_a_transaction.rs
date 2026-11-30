@@ -29,7 +29,6 @@ const SCHEMAS: &str = "SHOW SCHEMAS";
 const PROCEDURE: &str = "CALL p1()";
 
 const HASH_INDEX: &str = "CREATE INDEX i1 FOR (n:Person) ON (n.age)";
-const BTREE_INDEX: &str = "CREATE INDEX i1 FOR (n:Person) ON (n.age) USING BTREE";
 const TEXT_INDEX: &str = "CREATE INDEX i1 FOR (n:Person) ON (n.name) USING TEXT";
 const VECTOR_INDEX: &str =
     "CREATE VECTOR INDEX i1 ON :Person(embedding) DIMENSION 2 METRIC 'cosine'";
@@ -91,18 +90,10 @@ fn kinds() -> Vec<Kind> {
             SCHEMAS,
         ),
         kind("create hash index", Gql, None, HASH_INDEX, INDEXES),
-        kind("create btree index", Gql, None, BTREE_INDEX, INDEXES),
         kind(
             "drop hash index",
             Gql,
             Some(HASH_INDEX),
-            "DROP INDEX i1",
-            INDEXES,
-        ),
-        kind(
-            "drop btree index",
-            Gql,
-            Some(BTREE_INDEX),
             "DROP INDEX i1",
             INDEXES,
         ),

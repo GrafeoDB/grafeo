@@ -2438,13 +2438,16 @@ fn an_index_finds_what_a_scan_finds() {
         session.execute("INSERT (:T {name: 'Butch'})").unwrap();
         db
     };
+    // `USING BTREE` is refused until the ordered index exists (#715); its arm comes back with it.
+    assert!(
+        GrafeoDB::new_in_memory()
+            .execute("CREATE INDEX i FOR (n:T) ON (n.id) USING BTREE")
+            .is_err(),
+        "USING BTREE is refused"
+    );
     let dbs = [
         ("no index", build(None)),
         ("hash", build(Some("CREATE INDEX i FOR (n:T) ON (n.id)"))),
-        (
-            "btree",
-            build(Some("CREATE INDEX i FOR (n:T) ON (n.id) USING BTREE")),
-        ),
     ];
     let answer = |session: &Session, filter: &str| -> Result<Vec<String>, String> {
         let query = format!("MATCH (n:T) WHERE {filter} RETURN n.name");

@@ -624,6 +624,20 @@ pub trait Operator: Send + Sync {
     /// Returns a name for debugging/explain output.
     fn name(&self) -> &'static str;
 
+    /// What PROFILE shows of a choice the operator made while it ran (a join
+    /// that chose to hash, and after how many rows); `None` for an operator
+    /// that makes none.
+    fn profile_note(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether this is a [`ProfiledOperator`](crate::execution::ProfiledOperator), whose `name`
+    /// is the operator it wraps: the pipeline conversion converts that operator and profiles what
+    /// it becomes.
+    fn is_profiled(&self) -> bool {
+        false
+    }
+
     /// Converts this boxed operator into `Box<dyn Any>` for type-based dispatch.
     ///
     /// Used by the pipeline converter to decompose pull-based operator trees

@@ -426,3 +426,109 @@ mod after_a_reopen {
         db.close().unwrap();
     }
 }
+
+/// Every vector index the engine builds draws its node levels with the
+/// default seed (the API with each quantization, DDL, a rebuild, the build
+/// at open), so a saved index needs no seed of its own to be restored.
+#[test]
+fn every_engine_index_draws_levels_with_the_default_seed() {
+    use grafeo_core::index::vector::{DistanceMetric, HnswConfig, HnswIndex};
+
+    let default = HnswIndex::new(HnswConfig::new(3, DistanceMetric::Cosine)).seed();
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("seeds.grafeo");
+    let seed_of = |db: &GrafeoDB, label: &str| {
+        db.store()
+            .unwrap()
+            .get_vector_index(label, "emb")
+            .unwrap_or_else(|| panic!("no index on {label}"))
+            .hnsw()
+            .seed()
+    };
+    let labels = ["Plain", "Scalar", "Binary", "Product"];
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        for (i, label) in labels.iter().chain(["Ddl"].iter()).enumerate() {
+            let node = db.create_node(&[label]).unwrap();
+            db.set_node_property(node, "emb", vec3(1.0, i as f32, 0.5))
+                .unwrap();
+        }
+        for (label, quantization) in
+            labels
+                .iter()
+                .zip([None, Some("scalar"), Some("binary"), Some("product")])
+        {
+            db.create_vector_index(
+                label,
+                "emb",
+                Some(3),
+                Some("cosine"),
+                None,
+                None,
+                quantization,
+            )
+            .unwrap();
+            assert_eq!(seed_of(&db, label), default, "{label}");
+        }
+        db.execute("CREATE VECTOR INDEX ddl_emb ON :Ddl(emb) DIMENSION 3 METRIC 'cosine'")
+            .unwrap();
+        assert_eq!(seed_of(&db, "Ddl"), default, "DDL");
+        db.rebuild_vector_index("Scalar", "emb").unwrap();
+        assert_eq!(seed_of(&db, "Scalar"), default, "a rebuild");
+        db.close().unwrap();
+    }
+    let db = GrafeoDB::open(&path).unwrap();
+    for label in labels.iter().chain(["Ddl"].iter()) {
+        assert_eq!(seed_of(&db, label), default, "{label} after a reopen");
+    }
+}
+
+/// A value that is not a vector leaves its node out of the index across a reopen, and a vector
+/// written after the reopen brings it back: the index an open builds skips what a write skips.
+#[test]
+fn a_placeholder_stays_out_of_the_index_across_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("papers.grafeo");
+    let found = |db: &GrafeoDB| {
+        let mut ids: Vec<_> = db
+            .vector_search("Paper", "emb", &[1.0, 0.0, 0.0], 10, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let db = GrafeoDB::open(&path).unwrap();
+    db.create_vector_index("Paper", "emb", Some(3), Some("cosine"), None, None, None)
+        .unwrap();
+    let alix = db.create_node(&["Paper"]).unwrap();
+    db.set_node_property(alix, "emb", vec3(1.0, 0.0, 0.0))
+        .unwrap();
+    let django = db.create_node(&["Paper"]).unwrap();
+    db.set_node_property(django, "emb", vec3(0.9, 0.1, 0.0))
+        .unwrap();
+    let gus = db.create_node(&["Paper"]).unwrap();
+    db.set_node_property(gus, "emb", Value::from("pending"))
+        .unwrap();
+    db.set_node_property(alix, "emb", Value::from("pending"))
+        .unwrap();
+    assert_eq!(found(&db), [django], "before the close");
+    db.close().unwrap();
+
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_eq!(found(&db), [django], "after the reopen");
+    assert_eq!(
+        db.get_node(alix).unwrap().unwrap().get_property("emb"),
+        Some(&Value::from("pending")),
+        "the placeholder is kept"
+    );
+    db.set_node_property(alix, "emb", vec3(1.0, 0.0, 0.0))
+        .unwrap();
+    assert_eq!(found(&db), [alix, django], "a vector again");
+    db.close().unwrap();
+
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_eq!(found(&db), [alix, django], "after the second reopen");
+    db.close().unwrap();
+}

@@ -98,11 +98,18 @@ impl Random {
 /// 1,000 persons in clusters of 50, each knowing up to `per_person` others in
 /// their cluster, and person 0 knowing 571: the database and its edges.
 fn hub_graph(per_person: usize) -> (GrafeoDB, Vec<(usize, usize)>) {
+    hub_graph_within(per_person, MEMORY_LIMIT)
+}
+
+/// [`hub_graph`] under `memory_limit`, its path searches still at [`BUDGET`]: room for a
+/// result of every path, which counts against the query memory limit.
+fn hub_graph_within(per_person: usize, memory_limit: usize) -> (GrafeoDB, Vec<(usize, usize)>) {
     // These tests are about the memory budget: their paths are many on purpose, and a slow build
     // must not make them a test of the query timeout, while a bad plan still fails by name.
     let db = GrafeoDB::with_config(
         Config::in_memory()
-            .with_memory_limit(MEMORY_LIMIT)
+            .with_memory_limit(memory_limit)
+            .with_path_search_budget(BUDGET)
             .with_query_timeout(Duration::from_secs(600)),
     )
     .unwrap();
@@ -231,10 +238,10 @@ const HUB_QUERIES: [(&str, &str, bool); 2] = [
 ];
 
 /// About 87,000 paths from the hub, fewer than 0.6.0 held under the budget:
-/// the search returns them all.
+/// the search returns them all (the database has room for the result of every path).
 #[test]
 fn a_hub_search_returns_its_paths_within_the_budget() {
-    let (db, edges) = hub_graph(6);
+    let (db, edges) = hub_graph_within(6, 4 * MEMORY_LIMIT);
     for (language, query, acyclic) in HUB_QUERIES {
         let want = count_paths(&edges, 0, acyclic);
         assert!(

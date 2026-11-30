@@ -31,8 +31,8 @@ use parking_lot::Mutex;
 use super::Read;
 use super::account::{ThawGrant, ThawSink, granted_chunk};
 use super::bitset::Bitset;
-use super::slots::{GroupRows, vector_start};
-use super::updates::Updates;
+use super::slots::GroupRows;
+use super::updates::{Updates, VECTORS};
 use super::versions::VECTOR_ROWS;
 use crate::codec::column_chunk::{
     ColumnChunk, DictView, PointView, ZoneMap, decode_checked_chunk, decode_column_chunk_bytes,
@@ -43,9 +43,9 @@ use crate::codec::column_chunk::{
 /// stays small to encode and its zone map tight.
 const SPILL_CHUNK_ROWS: usize = VECTOR_ROWS;
 
-/// The values of a column's rows, by row, from the vector of the group's
-/// first row with a value (see [`GroupRows`]).
-#[derive(Debug, Clone)]
+/// The values of a column's rows, by row, a page per vector of rows (see
+/// [`GroupRows`]).
+#[derive(Debug)]
 enum Data {
     Int64(GroupRows<i64>),
     Float64(GroupRows<f64>),
@@ -153,10 +153,14 @@ impl Data {
     fn payload_bytes(&self) -> usize {
         match self {
             Self::Int64(_) | Self::Float64(_) | Self::Bool(_) => 0,
-            Self::String(values) => values.as_slice().iter().map(|value| value.len()).sum(),
+            Self::String(values) => values
+                .pages()
+                .flat_map(|(_, page)| page)
+                .map(|value| value.len())
+                .sum(),
             Self::Values(values) => values
-                .as_slice()
-                .iter()
+                .pages()
+                .flat_map(|(_, page)| page)
                 .map(Value::estimated_size_bytes)
                 .sum(),
         }
@@ -467,15 +471,16 @@ impl Hot {
         self.get(row)
     }
 
-    /// Gives back the value slots below `head` when they are due (see
-    /// [`trims`](super::slots::trims)); the presence bits stay.
-    fn trim_dead_head(&mut self, head: usize) -> usize {
+    /// Gives back the value pages of the vectors `vectors` names (see
+    /// [`GroupRows::free_pages`]), which hold no value; the presence bits
+    /// stay.
+    fn free_pages(&mut self, vectors: u32) -> usize {
         match &mut self.data {
-            Data::Int64(values) => values.trim_dead_head(head),
-            Data::Float64(values) => values.trim_dead_head(head),
+            Data::Int64(values) => values.free_pages(vectors),
+            Data::Float64(values) => values.free_pages(vectors),
             Data::Bool(_) => 0,
-            Data::String(values) => values.trim_dead_head(head),
-            Data::Values(values) => values.trim_dead_head(head),
+            Data::String(values) => values.free_pages(vectors),
+            Data::Values(values) => values.free_pages(vectors),
         }
     }
 
@@ -563,6 +568,30 @@ impl Growth {
     }
 }
 
+/// How a [`GroupRows`] grows as rows are put in it in order: its page list
+/// to the highest vector, and each page to its highest row (see
+/// [`GroupRows::put`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct PagedGrowth {
+    list: Growth,
+    pages: [Growth; VECTORS],
+}
+
+impl PagedGrowth {
+    fn put(&mut self, row: usize) {
+        let (vector, at) = (row / VECTOR_ROWS, row % VECTOR_ROWS);
+        self.list.to(vector + 1);
+        // A put past a page's end fills to the row, then pushes it.
+        self.pages[vector].to(at);
+        self.pages[vector].to(at + 1);
+    }
+
+    /// The heap bytes, for values of `slot` bytes.
+    fn bytes(&self, slot: usize, list_slot: usize) -> usize {
+        self.list.cap * list_slot + self.pages.iter().map(|page| page.cap * slot).sum::<usize>()
+    }
+}
+
 /// What a chunk's `values` (its rows' offsets from `first_row`, in order,
 /// none null) take decoded in a column of their own, as
 /// [`Hot::counted_bytes`] counts a [`Hot::decode`] of the chunk: the
@@ -591,19 +620,11 @@ pub(super) fn decoded_size(first_row: usize, values: &[(u32, Value)]) -> usize {
         _ => 0,
     };
     let mut kind: Option<Kind> = None;
-    let mut data = Growth::default();
+    // The pages of a typed column, or the bits of a column of booleans.
+    let mut data = PagedGrowth::default();
+    let mut bits = Growth::default();
     let mut present = Growth::default();
     let mut payload = 0;
-    // A typed column's values start at the vector of its first row with a
-    // value (see [`GroupRows::put`]): a put past the end fills to the row,
-    // then pushes it.
-    let start = values
-        .first()
-        .map_or(0, |(offset, _)| vector_start(first_row + *offset as usize));
-    let put = |data: &mut Growth, row: usize| {
-        data.to(row - start);
-        data.to(row - start + 1);
-    };
     for (index, (offset, value)) in values.iter().enumerate() {
         let row = first_row + *offset as usize;
         let this = kind_of(value);
@@ -613,9 +634,9 @@ pub(super) fn decoded_size(first_row: usize, values: &[(u32, Value)]) -> usize {
             // Another type: the rows so far move to a column of any values,
             // rebuilt row by row.
             Some(_) => {
-                data = Growth::default();
+                data = PagedGrowth::default();
                 for (offset, _) in &values[..index] {
-                    put(&mut data, first_row + *offset as usize);
+                    data.put(first_row + *offset as usize);
                 }
                 payload = values[..index]
                     .iter()
@@ -629,23 +650,24 @@ pub(super) fn decoded_size(first_row: usize, values: &[(u32, Value)]) -> usize {
             // A false is a bit left unset: nothing grows.
             Kind::Bool => {
                 if matches!(value, Value::Bool(true)) {
-                    data.to(row / 64 + 1);
+                    bits.to(row / 64 + 1);
                 }
             }
-            _ => put(&mut data, row),
+            _ => data.put(row),
         }
         payload += held(current, value);
         present.to(row / 64 + 1);
     }
-    let slot = match kind {
-        Some(Kind::Int64) => std::mem::size_of::<i64>(),
-        Some(Kind::Float64) => std::mem::size_of::<f64>(),
-        Some(Kind::Bool) => std::mem::size_of::<u64>(),
-        Some(Kind::String) => std::mem::size_of::<ArcStr>(),
-        Some(Kind::Any) => std::mem::size_of::<Value>(),
+    let paged = |slot: usize, list_slot: usize| data.bytes(slot, list_slot);
+    let held = match kind {
+        Some(Kind::Int64) => paged(size_of::<i64>(), size_of::<Vec<i64>>()),
+        Some(Kind::Float64) => paged(size_of::<f64>(), size_of::<Vec<f64>>()),
+        Some(Kind::Bool) => bits.cap * size_of::<u64>(),
+        Some(Kind::String) => paged(size_of::<ArcStr>(), size_of::<Vec<ArcStr>>()),
+        Some(Kind::Any) => paged(size_of::<Value>(), size_of::<Vec<Value>>()),
         None => 0,
     };
-    present.cap * std::mem::size_of::<u64>() + data.cap * slot + payload
+    present.cap * size_of::<u64>() + held + payload
 }
 
 /// The heap bytes of a cold column's chunk list and point views, besides
@@ -1908,18 +1930,18 @@ impl Columns {
 
     /// Takes every value at `row` out, with what any chain kept of it. A
     /// cold column without a value at the row stays cold.
-    /// Gives back each hot column's value slots below `head`, the row
-    /// group's first vector with a row in any version, when they are due (see
-    /// [`trims`](super::slots::trims)). A cold column holds only the chunks of
-    /// its rows and stays as it is. Returns the heap bytes freed.
-    pub(super) fn trim_dead_head(&mut self, head: usize) -> usize {
+    /// Gives back each hot column's value pages of the vectors `vectors`
+    /// names, a bit per vector: the row group's vectors without a row in any
+    /// version, wherever they are in the group. A cold column holds only the
+    /// chunks of its rows and stays as it is. Returns the heap bytes freed.
+    pub(super) fn free_pages(&mut self, vectors: u32) -> usize {
         let mut freed = 0;
         for column in self.by_key.values_mut() {
             if column.hot.get().is_none() {
                 continue;
             }
             let (hot, before) = column.hot_counted();
-            freed += hot.trim_dead_head(head);
+            freed += hot.free_pages(vectors);
             let (_, after) = column.hot_counted();
             self.counted.moved(before, after);
         }

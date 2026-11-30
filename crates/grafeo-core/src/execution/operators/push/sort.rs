@@ -376,6 +376,8 @@ pub struct SpillableSortPushOperator {
     spill_manager: Option<Arc<SpillManager>>,
     /// The sorted runs, in input order (from the first spill).
     runs: Option<SortedRuns<GqlRowOrder>>,
+    /// What it spilled, for `PROFILE`.
+    spilled: super::spill_state::Spilled,
     /// Threshold to trigger spill (row count, used by fallback mode).
     spill_threshold: usize,
     /// Memory context for pressure-aware spilling.
@@ -407,6 +409,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: None,
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: DEFAULT_SPILL_THRESHOLD,
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -427,6 +430,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: Some(manager),
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: threshold,
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -463,6 +467,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: None,
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: DEFAULT_SPILL_THRESHOLD,
             memory_ctx: Some(ctx),
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -548,6 +553,7 @@ impl SpillableSortPushOperator {
             return Ok(()); // No spilling configured
         };
 
+        self.spilled.add(self.estimated_bytes);
         // A stable sort: ties keep input order within the run.
         let keys = &self.keys;
         let temporal = self.temporal;
@@ -703,6 +709,10 @@ impl PushOperator for SpillableSortPushOperator {
 
     fn name(&self) -> &'static str {
         "SpillableSortPush"
+    }
+
+    fn profile_note(&self) -> Option<String> {
+        self.spilled.note("run")
     }
 }
 

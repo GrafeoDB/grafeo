@@ -98,6 +98,8 @@ pub use self::compress::CompressReport;
 pub use self::diagnostics::RowGroupMemory;
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 pub use self::index::IndexSearch;
+#[cfg(feature = "vector-index")]
+pub use self::index::saved;
 pub use self::key_column::KeyColumnQuery;
 pub use self::spill::{ColumnSpill, ColumnSpillReport};
 use self::updates::Updates;
@@ -365,22 +367,20 @@ impl NodeGroup {
         self.versions.get(row)
     }
 
-    /// Gives back the slots below the group's first vector with a row in any
-    /// version, in each structure where they are due (see
-    /// [`trims`](slots::trims)): no reader sees a row below it. Called by the
-    /// collect, after the rows it collected are taken out.
+    /// Gives back what the group's vectors without a row in any version
+    /// hold, wherever they are: each hot column's pages of them and both
+    /// adjacencies' offsets of them. No reader sees a row there. Called by
+    /// the collect, after the rows it collected are taken out.
     fn trim_head(&mut self) {
         // The lists of the rows the collect took out leave once they are
-        // most of the lists, which also starts the offsets at the lowest
-        // row left with a list.
+        // most of the lists, and the merge gives offsets only to the
+        // vectors left with a list.
         self.outgoing.merge_if_removed_dominate();
         self.incoming.merge_if_removed_dominate();
-        let Some(head) = self.versions.first_vector_row() else {
-            return;
-        };
-        self.columns.trim_dead_head(head);
-        self.outgoing.trim_dead_head(head);
-        self.incoming.trim_dead_head(head);
+        let empty = !self.versions.held_vectors();
+        self.columns.free_pages(empty);
+        self.outgoing.free_pages(empty);
+        self.incoming.free_pages(empty);
     }
 
     /// The row's newest label ids, ascending.
@@ -571,18 +571,16 @@ impl EdgeGroup {
         self.edge_type.put(row, edge_type, 0);
     }
 
-    /// Gives back the slots below the group's first vector with a row in any
-    /// version, in each structure where they are due (see
-    /// [`trims`](slots::trims)): no reader sees a row below it. Called by the
-    /// collect, after the rows it collected are taken out and unlinked.
+    /// Gives back the pages of the group's vectors without a row in any
+    /// version, in its ends and its hot columns, wherever they are in the
+    /// group: no reader sees a row there. Called by the collect, after the
+    /// rows it collected are taken out and unlinked.
     fn trim_head(&mut self) {
-        let Some(head) = self.versions.first_vector_row() else {
-            return;
-        };
-        self.src.trim_dead_head(head);
-        self.dst.trim_dead_head(head);
-        self.edge_type.trim_dead_head(head);
-        self.columns.trim_dead_head(head);
+        let empty = !self.versions.held_vectors();
+        self.src.free_pages(empty);
+        self.dst.free_pages(empty);
+        self.edge_type.free_pages(empty);
+        self.columns.free_pages(empty);
     }
 
     fn remove(&mut self, row: usize) {
@@ -1435,13 +1433,14 @@ impl Inner {
     /// every edge row group.
     fn incoming_by_scan(&self, node: u64) -> impl Iterator<Item = Adjacent> + '_ {
         self.edges.iter().flat_map(move |(index, group)| {
-            let first = group.dst.first_row();
             group
                 .dst
-                .as_slice()
-                .iter()
-                .enumerate()
-                .map(move |(offset, dst)| (first + offset, dst))
+                .pages()
+                .flat_map(|(first, page)| {
+                    page.iter()
+                        .enumerate()
+                        .map(move |(offset, dst)| (first + offset, dst))
+                })
                 .filter(move |(row, dst)| **dst == node && group.versions.exists(*row))
                 .map(move |(row, _)| Adjacent {
                     edge_type: *group.edge_type.at(row),

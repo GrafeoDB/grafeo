@@ -117,7 +117,7 @@ An isolation level that also detects read-write conflicts, which prevents write 
 Index structure for O(1) equality lookups. Best for unique identifiers like email addresses.
 
 ### B-Tree Index
-Index structure for O(log n) range queries. Best for sortable data like timestamps or ages.
+An ordered index for range queries. Not available yet: `CREATE INDEX ... USING BTREE` fails with a not-supported error, so a range filter reads the property's column, using zone maps to skip chunks.
 
 ### Adjacency Index
 Specialized index for graph traversal. Stores outgoing/incoming edges per node for fast neighbor lookups.

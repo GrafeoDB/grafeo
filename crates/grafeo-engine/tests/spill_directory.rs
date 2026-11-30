@@ -143,11 +143,12 @@ fn a_spilling_query_of_a_read_only_open_leaves_nothing() {
     let before = modified();
     // Past a one-second timestamp resolution (FAT, HFS+, some network mounts).
     std::thread::sleep(std::time::Duration::from_millis(1100));
+    // The skip keeps the result under the limit, which it counts against too.
     let rows = db
-        .execute("UNWIND range(1, 3000) AS i RETURN i ORDER BY i DESC")
+        .execute("UNWIND range(1, 3000) AS i RETURN i ORDER BY i DESC SKIP 2990")
         .unwrap();
-    assert_eq!(rows.rows().len(), 3000);
-    assert_eq!(rows.rows()[0][0], Value::Int64(3000));
+    assert_eq!(rows.rows().len(), 10);
+    assert_eq!(rows.rows()[0][0], Value::Int64(10));
     assert!(
         modified() > before,
         "the query spilled into {}",

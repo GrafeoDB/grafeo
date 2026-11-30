@@ -11,6 +11,7 @@
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
 use grafeo_common::types::{LogicalType, PropertyKey, Value};
+use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::database::QueryResult;
 use grafeo_engine::{Config, GrafeoDB};
 
@@ -310,6 +311,247 @@ fn expressions_built_from_typed_parts_keep_their_types() {
             );
             assert_eq!(typed, shaped(&result), "{language}: {query}");
         }
+    }
+}
+
+/// GQL's list concatenation `||` builds what `+` builds, with the same types:
+/// a list of nodes or edges, with an empty side, a list of mixed items (of a
+/// fixed length, or typed per row) and what `reduce` collects with it. `||`
+/// gave the ids.
+#[test]
+fn a_list_concatenation_keeps_its_nodes_and_edges() {
+    let db = three_edges();
+    // The rows in an order the two languages share.
+    let sorted = |result: &QueryResult| {
+        let mut rows: Vec<String> = result.rows().iter().map(|row| format!("{row:?}")).collect();
+        rows.sort();
+        rows
+    };
+    let sorted_typed = |result: &QueryResult| {
+        let mut rows = typed(result);
+        rows.sort();
+        rows
+    };
+    for concatenation in [
+        "MATCH p = (a)-[r]->(b) RETURN nodes(p) || [a] AS m",
+        "MATCH p = (a)-[r]->(b) RETURN [] || relationships(p) AS m",
+        "MATCH p = (a)-[r]->(b) RETURN relationships(p) || [] AS m",
+        "MATCH (a)-[r]->(b) RETURN [a] || [b] AS m",
+        "MATCH (a)-[r]->(b) RETURN [a] || [1] AS m",
+        "MATCH (a)-[r]->(b) RETURN [1, 2] || [r] AS m",
+        "MATCH p = (a)-[r]->(b) RETURN nodes(p) || [1] AS m",
+        "MATCH p = (a)-[r]->(b) RETURN [1] || relationships(p) AS m",
+        "MATCH p = (a)-[r]->(b) RETURN reduce(acc = [], x IN nodes(p) | acc || [x]) AS m",
+    ] {
+        let concatenated = run(&db, "gql", concatenation);
+        let typed_rows = typed(&concatenated);
+        assert!(
+            typed_rows.len() == 3 && typed_rows.iter().all(|row| !row.is_empty()),
+            "{concatenation}: {typed_rows:?} {:?}",
+            concatenated.rows()
+        );
+        assert_eq!(typed_rows, shaped(&concatenated), "{concatenation}");
+        let added = run(&db, "cypher", &concatenation.replace(" || ", " + "));
+        assert_eq!(sorted(&concatenated), sorted(&added), "{concatenation}");
+        assert_eq!(
+            sorted_typed(&concatenated),
+            sorted_typed(&added),
+            "{concatenation}"
+        );
+    }
+}
+
+/// A join of lists whose lengths the query fixes (list literals, and joins of
+/// them) holds each item as the side it came from holds it, also in a chain
+/// and with a side of mixed items, for `||` and `+` alike: each gave the ids
+/// of the nodes and edges in a side of mixed items.
+#[test]
+fn a_join_of_fixed_lists_keeps_its_nodes_and_edges() {
+    let db = three_edges();
+    for (concatenation, per_row) in [
+        ("MATCH (a)-[r]->(b) RETURN [a] || [1] || [r] AS m", 2),
+        ("MATCH (a)-[r]->(b) RETURN [1] || ([a] || [r]) AS m", 2),
+        ("MATCH (a)-[r]->(b) RETURN [a, 1] || [2] AS m", 1),
+        ("MATCH (a)-[r]->(b) RETURN [a, 1] || [r, b] AS m", 3),
+        (
+            "MATCH (a)-[r]->(b) RETURN [a] || [1] || [r] || [b, 2] AS m",
+            3,
+        ),
+    ] {
+        let plus = concatenation.replace(" || ", " + ");
+        for (language, query) in [
+            ("gql", concatenation),
+            ("gql", plus.as_str()),
+            ("cypher", plus.as_str()),
+        ] {
+            let result = run(&db, language, query);
+            let typed_rows = typed(&result);
+            assert!(
+                typed_rows.len() == 3 && typed_rows.iter().all(|row| row.len() == per_row),
+                "{language}: {query}: {typed_rows:?} {:?}",
+                result.rows()
+            );
+            assert_eq!(typed_rows, shaped(&result), "{language}: {query}");
+        }
+    }
+}
+
+/// A strict expected failure that pins what happens instead: `observed`
+/// must be `wrong`, the outcome until `issue` fixes it. When it is `right`
+/// the test fails so the mark is removed, and so does any other outcome.
+fn xfail<T: PartialEq + std::fmt::Debug>(spec: &str, issue: &str, observed: T, right: T, wrong: T) {
+    assert_ne!(
+        observed, right,
+        "XPASS: {spec} ({issue}) holds now; remove the xfail"
+    );
+    assert_eq!(
+        observed, wrong,
+        "{spec} ({issue}): neither the known outcome nor the right one"
+    );
+}
+
+fn list(items: impl IntoIterator<Item = Value>) -> Value {
+    Value::List(items.into_iter().collect::<Vec<_>>().into())
+}
+
+/// Each item a chain of list joins takes from a node or an edge is that node
+/// or edge as `RETURN a` and `RETURN r` give it, for GQL's `||` and for `+`
+/// in GQL and Cypher: in a chain, nested on both sides, with an empty list
+/// inside, and read through a literal index. A null side makes the join
+/// null in GQL, and Cypher's `+` keeps it as an item.
+#[test]
+fn a_chain_of_joins_gives_the_node_and_edge_values() {
+    let db = three_edges();
+    // (the join with `{op}` for its operator, what it gives in Cypher or not,
+    // from a, r and b)
+    type Expected = fn(bool, &Value, &Value, &Value) -> Value;
+    let cases: [(&str, Expected); 7] = [
+        ("[a] {op} [1] {op} [r]", |_, a, r, _| {
+            list([a.clone(), Value::Int64(1), r.clone()])
+        }),
+        ("([a] {op} [1]) {op} ([2] {op} [r])", |_, a, r, _| {
+            list([a.clone(), Value::Int64(1), Value::Int64(2), r.clone()])
+        }),
+        ("[a] {op} [] {op} [r]", |_, a, r, _| {
+            list([a.clone(), r.clone()])
+        }),
+        ("[] {op} [a, 1] {op} []", |_, a, _, _| {
+            list([a.clone(), Value::Int64(1)])
+        }),
+        ("[a, 1] {op} [r, b]", |_, a, r, b| {
+            list([a.clone(), Value::Int64(1), r.clone(), b.clone()])
+        }),
+        ("([a] {op} [1] {op} [r])[2]", |_, _, r, _| r.clone()),
+        ("[a] {op} null {op} [r]", |cypher, a, r, _| {
+            if cypher {
+                list([a.clone(), Value::Null, r.clone()])
+            } else {
+                Value::Null
+            }
+        }),
+    ];
+    for (join, expected) in cases {
+        for (language, op) in [("gql", "||"), ("gql", "+"), ("cypher", "+")] {
+            let query = format!(
+                "MATCH (a)-[r]->(b) RETURN {} AS m, a, r, b",
+                join.replace("{op}", op)
+            );
+            let result = run(&db, language, &query);
+            assert_eq!(result.row_count(), 3, "{language}: {query}");
+            for row in result.rows() {
+                assert_eq!(
+                    row[0],
+                    expected(language == "cypher", &row[1], &row[2], &row[3]),
+                    "{language}: {query}"
+                );
+            }
+        }
+    }
+}
+
+/// GQL's `+` appends no value to a list (openCypher's `+` does): a chain that
+/// adds a number or a node gives what the same chain of plain values gives
+/// (a null or the same error, of the same type), not a list with the node in
+/// it.
+#[test]
+fn gql_plus_appends_no_value_to_a_list_in_a_chain() {
+    let db = three_edges();
+    // Each row's value and cell type, or the error's status.
+    let outcome = |query: String| match db.execute(&query) {
+        Ok(result) => Ok((0..result.row_count())
+            .map(|row| {
+                (
+                    result.rows()[row][0].clone(),
+                    result.cell_type(row, 0).clone(),
+                )
+            })
+            .collect::<Vec<_>>()),
+        Err(error) => Err(GqlStatus::from(&error).as_str().to_string()),
+    };
+    for (join, plain) in [
+        ("[a] + 1 + [r]", "[a.n] + 1 + [r.w]"),
+        ("[a] + b + [r]", "[a.n] + b.n + [r.w]"),
+    ] {
+        let joined = outcome(format!("MATCH (a)-[r]->(b) RETURN {join} AS m"));
+        if let Ok(rows) = &joined {
+            assert!(
+                rows.len() == 3 && rows.iter().all(|(value, _)| value.is_null()),
+                "{join}: {rows:?}"
+            );
+        }
+        assert_eq!(
+            joined,
+            outcome(format!("MATCH (a)-[r]->(b) RETURN {plain} AS m")),
+            "{join}"
+        );
+    }
+}
+
+/// A chain whose first join has a side of a length known only when the query
+/// runs and items of another kind gives the nodes of that side as values, but
+/// not typed as nodes: the per-row type of a join has one boundary, so only
+/// the items after it (the edge) have their kind.
+#[test]
+fn a_chain_with_a_side_of_run_time_length_gives_its_nodes() {
+    let db = three_edges();
+    for (language, op) in [("gql", "||"), ("cypher", "+")] {
+        let join = format!("nodes(p) {op} [1] {op} [r]");
+        let result = run(
+            &db,
+            language,
+            &format!("MATCH p = (a)-[r]->(b) RETURN {join} AS m, a, b, r"),
+        );
+        for row in result.rows() {
+            let right = list([
+                row[1].clone(),
+                row[2].clone(),
+                Value::Int64(1),
+                row[3].clone(),
+            ]);
+            assert_eq!(row[0], right, "{language}: {join}");
+        }
+        let alone = run(
+            &db,
+            language,
+            &format!("MATCH p = (a)-[r]->(b) RETURN {join} AS m"),
+        );
+        let shapes = shaped(&alone);
+        let edges_only = shapes
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .filter(|found| found.starts_with("w="))
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        xfail(
+            "a node built into a value is the node (typed result values)",
+            "fix in 0.6.4",
+            typed(&alone),
+            shapes,
+            edges_only,
+        );
     }
 }
 

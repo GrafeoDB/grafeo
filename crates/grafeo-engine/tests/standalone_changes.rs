@@ -509,7 +509,7 @@ mod replay {
             db,
             &[
                 "CREATE INDEX person_name FOR (p:Person) ON (p.name)",
-                "CREATE INDEX person_city FOR (p:Person) ON (p.city) USING BTREE",
+                "CREATE INDEX person_city FOR (p:Person) ON (p.city)",
                 "CREATE INDEX person_bio FOR (p:Person) ON (p.bio) USING TEXT",
                 "CREATE VECTOR INDEX note_emb ON :Note(emb) DIMENSION 3 METRIC 'manhattan'",
                 "CREATE GRAPH model",
@@ -589,7 +589,7 @@ mod replay {
                 ["NULL", "Vector", "Doc", "emb"],
                 ["note_emb", "Vector", "Note", "emb"],
                 ["person_bio", "FullText", "Person", "bio"],
-                ["person_city", "BTree", "Person", "city"],
+                ["person_city", "Hash", "Person", "city"],
                 ["person_name", "Hash", "Person", "name"],
             ]
             .map(|row| row.map(str::to_string).to_vec()),

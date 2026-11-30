@@ -26,13 +26,6 @@ pub(crate) const TAG_LEN: usize = 32;
 /// Minimum legal length for a signed snapshot: header + tag with empty payload.
 pub(crate) const MIN_LEN: usize = MAGIC.len() + TAG_LEN;
 
-/// Upper bound on bytes accepted by import paths.
-///
-/// WASM tabs already run into heap pressure well before this limit; the
-/// cap keeps a malicious payload from triggering an out-of-memory abort
-/// inside bincode deserialisation.
-pub(crate) const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
-
 type HmacSha256 = Hmac<Sha256>;
 
 /// Returns `true` if `data` starts with the `GSN1` signed-snapshot magic.

@@ -597,3 +597,56 @@ fn a_file_row_group_across_two_store_row_groups_is_written_once() {
         );
     }
 }
+
+/// A collect that settles a node group marks it settled for the index
+/// sections, and the LPG section still reuses the group: its state at the
+/// next epoch is the one written. A collect that settles nothing marks
+/// nothing. With history kept, a group the LPG does not reuse is written
+/// anew, so that case shows the reuse.
+#[test]
+fn a_collect_marks_the_groups_it_settles_and_the_lpg_reuses_them() {
+    for (walk_all, with_history) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (root, vincent, _) = people_in_two_groups();
+        // History from before the change, so the window holds its old value.
+        let history_from = with_history.then(|| root.current_epoch());
+        let mut tx = Tx::begin(&*root, 33);
+        tx.set_node(vincent, "age", Value::Int64(61)).unwrap();
+        tx.commit().unwrap();
+        let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, history_from);
+        let collect = |root: &RowGroupStore| {
+            if walk_all {
+                root.collect_all(root.current_epoch())
+            } else {
+                root.collect(root.current_epoch())
+            }
+        };
+        collect(&root);
+        let marks = root.take_checkpoint_marks();
+        let second = marks.nodes.get(&1).expect("the second group is marked");
+        assert!(second.settled, "walk_all {walk_all}: settled");
+        assert!(
+            second.lpg_unchanged(),
+            "walk_all {walk_all}: nothing else changed"
+        );
+        root.inner.write().nodes.get_mut(&1).unwrap().marks = second.clone();
+        let next = checkpoint_with(
+            &root,
+            Some((image_id(1), &first.image)),
+            2,
+            ChunkCaps::DEFAULT,
+            history_from,
+        );
+        assert_eq!(
+            data(&next),
+            Vec::<ChunkMeta>::new(),
+            "walk_all {walk_all}, history {with_history}: the LPG reuses it"
+        );
+        assert_eq!(committed(&loaded(&next.image)), committed(&*root));
+
+        collect(&root);
+        assert!(
+            root.take_checkpoint_marks().nodes.is_empty(),
+            "walk_all {walk_all}: a collect that settles nothing marks nothing"
+        );
+    }
+}

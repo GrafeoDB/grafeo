@@ -654,20 +654,18 @@ fn words_to_read(within: Option<&[&Bitset]>, words: Range<usize>, mut read: impl
 }
 
 /// The bits of word `word` of `values` whose key is among `targets`, sorted. A column's values
-/// start at a vector and end at its highest row with a value, so a word below the start holds
-/// none and the last word may be short.
+/// are a page per vector, each up to its highest row with a value, so a word in a vector
+/// without a page holds none and the last word of a page may be short.
 fn among<T: Copy, K: Copy + Ord>(
     values: &GroupRows<T>,
     word: usize,
     targets: &[K],
     key: impl Fn(T) -> K,
 ) -> u64 {
-    let Some(rest) = (word * 64)
-        .checked_sub(values.first_row())
-        .and_then(|from| values.as_slice().get(from..))
-    else {
+    let rest = values.run_from(word * 64);
+    if rest.is_empty() {
         return 0;
-    };
+    }
     bits_among(&rest[..rest.len().min(64)], targets, key)
 }
 

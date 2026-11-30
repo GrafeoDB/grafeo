@@ -12,6 +12,39 @@ use grafeo_common::memory::buffer::{MemoryConsumer, MemoryRegion, SpillError, pr
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// What an operator spilled, for `PROFILE`: how many times, and the bytes it held each time.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Spilled {
+    times: usize,
+    bytes: u64,
+}
+
+impl Spilled {
+    /// One spill of `bytes`.
+    pub(crate) fn add(&mut self, bytes: usize) {
+        self.times += 1;
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
+    /// `spilled 3 runs (4.0 MiB)`, with `what` for one spill (`run`); `None` when it never spilled.
+    pub(crate) fn note(self, what: &str) -> Option<String> {
+        const MIB: u64 = 1024 * 1024;
+        // Tenths of a MiB, rounded
+        let tenths = self.bytes.saturating_mul(10).saturating_add(MIB / 2) / MIB;
+        let plural = if self.times == 1 { "" } else { "s" };
+        (self.times > 0).then(|| {
+            format!(
+                "spilled {} {what}{plural} ({}.{} MiB)",
+                self.times,
+                tenths / 10,
+                tenths % 10
+            )
+        })
+    }
+}
+
 /// Shared state between a spill-capable operator and its `MemoryConsumer` adapter.
 ///
 /// Uses lock-free atomics so the eviction thread (which calls `evict()` via
@@ -218,5 +251,28 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), 0);
         assert_eq!(state.take_eviction_request(), Some(2048));
+    }
+
+    /// The note names the spills and their bytes in MiB to a tenth, rounded; none without a spill.
+    #[test]
+    fn the_spill_note_names_the_spills_and_their_size() {
+        let mut spilled = Spilled::default();
+        assert_eq!(spilled.note("run"), None);
+        spilled.add(3 << 19);
+        spilled.add(3 << 19);
+        assert_eq!(
+            spilled.note("run").as_deref(),
+            Some("spilled 2 runs (3.0 MiB)")
+        );
+        let mut small = Spilled::default();
+        small.add(52_429);
+        assert_eq!(
+            small.note("partition").as_deref(),
+            Some("spilled 1 partition (0.1 MiB)")
+        );
+        let mut huge = Spilled::default();
+        huge.add(usize::MAX);
+        huge.add(usize::MAX);
+        assert!(huge.note("run").is_some(), "saturates, never wraps");
     }
 }

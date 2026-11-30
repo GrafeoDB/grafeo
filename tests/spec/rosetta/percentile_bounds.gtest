@@ -1,0 +1,70 @@
+# Rosetta: a percentile outside 0 to 1 fails the statement
+#
+# The percentile of percentile_disc and percentile_cont (percentileDisc and
+# percentileCont in Cypher) is a number from 0 to 1: one outside fails with
+# 22003, a null or a value that is no number with 22G03, and a percentile that
+# reads the rows with 42000. It was moved to the nearest end.
+
+meta:
+  model: lpg
+  section: rosetta
+  title: Percentile bounds
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: a_percentile_above_one_is_out_of_range
+    setup:
+      - "INSERT (:I {v: 1}), (:I {v: 2}), (:I {v: 3})"
+    variants:
+      gql: "MATCH (i:I) RETURN percentile_disc(i.v, 1.5) AS p"
+      cypher: "MATCH (i:I) RETURN percentileDisc(i.v, 1.5) AS p"
+    expect:
+      gql_status: "22003"
+
+  - name: a_negative_percentile_is_out_of_range
+    setup:
+      - "INSERT (:I {v: 1}), (:I {v: 2}), (:I {v: 3})"
+    variants:
+      gql: "MATCH (i:I) RETURN percentile_cont(i.v, -0.1) AS p"
+      cypher: "MATCH (i:I) RETURN percentileCont(i.v, -0.1) AS p"
+    expect:
+      gql_status: "22003"
+
+  - name: a_null_percentile_is_no_number
+    setup:
+      - "INSERT (:I {v: 1}), (:I {v: 2}), (:I {v: 3})"
+    variants:
+      gql: "MATCH (i:I) RETURN percentile_disc(i.v, null) AS p"
+      cypher: "MATCH (i:I) RETURN percentileDisc(i.v, null) AS p"
+    expect:
+      gql_status: "22G03"
+
+  - name: a_string_percentile_is_no_number
+    setup:
+      - "INSERT (:I {v: 1}), (:I {v: 2}), (:I {v: 3})"
+    variants:
+      gql: "MATCH (i:I) RETURN percentile_disc(i.v, 'a') AS p"
+      cypher: "MATCH (i:I) RETURN percentileDisc(i.v, 'a') AS p"
+    expect:
+      gql_status: "22G03"
+
+  - name: a_percentile_that_reads_the_rows_is_refused
+    setup:
+      - "INSERT (:I {v: 1}), (:I {v: 2}), (:I {v: 3})"
+    variants:
+      gql: "MATCH (i:I) RETURN percentile_disc(i.v, i.v / 10.0) AS p"
+      cypher: "MATCH (i:I) RETURN percentileDisc(i.v, i.v / 10.0) AS p"
+    expect:
+      gql_status: "42000"
+
+  - name: the_bounds_themselves_are_taken
+    setup:
+      - "INSERT (:I {v: 1}), (:I {v: 2}), (:I {v: 3})"
+    variants:
+      gql: "MATCH (i:I) RETURN percentile_disc(i.v, 0) AS lo, percentile_disc(i.v, 1) AS hi"
+      cypher: "MATCH (i:I) RETURN percentileDisc(i.v, 0) AS lo, percentileDisc(i.v, 1) AS hi"
+    expect:
+      rows:
+        - [1, 3]

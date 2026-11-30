@@ -151,6 +151,29 @@ fn in_memory_config(options: Option<&js_sys::Object>) -> Result<grafeo_engine::C
     Ok(config)
 }
 
+/// Refuses, for `call`, a snapshot of `len` bytes past `options.maxSnapshotBytes`, by default
+/// the import's memory limit (`memoryLimit`, or its default), before any of it is decoded.
+fn check_snapshot_size(
+    call: &str,
+    len: usize,
+    options: Option<&js_sys::Object>,
+) -> Result<(), JsValue> {
+    let (cap, source) = match positive_bytes(options, "maxSnapshotBytes")? {
+        Some(bytes) => (bytes, "maxSnapshotBytes"),
+        None => (
+            positive_bytes(options, "memoryLimit")?
+                .unwrap_or_else(|| grafeo_common::memory::detect_memory().default_budget()),
+            "the memory limit, the default for maxSnapshotBytes",
+        ),
+    };
+    if len > cap {
+        return Err(js_error(&format!(
+            "{call}: the snapshot is {len} bytes, past {source} ({cap} bytes); set the maxSnapshotBytes option to import it"
+        )));
+    }
+    Ok(())
+}
+
 /// A JS `Error` with `message` and the GQLSTATUS `status` as `gqlStatus`,
 /// for an error the binding raises itself about the state of the database
 /// or of the data it is given.
@@ -677,7 +700,8 @@ impl Database {
     /// database opens with them, or with the defaults, never with the
     /// settings of the database that exported the snapshot. Data past the
     /// memory limit opens and reads; writes that need memory throw
-    /// `GRAFEO-S001`.
+    /// `GRAFEO-S001`. `options.maxSnapshotBytes` caps the snapshot's size,
+    /// by default at the memory limit.
     ///
     /// ```js
     /// const db = Database.importSnapshot(bytes, { memoryLimit: 256 * 1024 * 1024 });
@@ -685,26 +709,22 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns `JsError` if `data` is not a valid snapshot or deserialisation fails.
+    /// Returns `JsError` if `data` is past `maxSnapshotBytes`, is not a valid
+    /// snapshot or does not decode, or an option is not valid.
     #[wasm_bindgen(js_name = "importSnapshot")]
     pub fn import_snapshot(
         data: &[u8],
         options: Option<js_sys::Object>,
     ) -> Result<Database, JsValue> {
         utils::set_panic_hook();
-        if data.len() > signed_snapshot::MAX_SNAPSHOT_BYTES {
-            return Err(js_error(&format!(
-                "importSnapshot: snapshot exceeds {} MiB limit",
-                signed_snapshot::MAX_SNAPSHOT_BYTES / (1024 * 1024)
-            )));
-        }
+        let config = in_memory_config(options.as_ref())?;
+        check_snapshot_size("importSnapshot", data.len(), options.as_ref())?;
         if signed_snapshot::looks_signed(data) {
             return Err(js_error(
                 "importSnapshot: this snapshot was produced by exportSnapshotSigned. \
                  Use importSnapshotSigned(data, key) to verify and restore it.",
             ));
         }
-        let config = in_memory_config(options.as_ref())?;
         let inner = GrafeoDB::import_snapshot_with_config(data, config).map_err(database_error)?;
         Ok(Database::from_engine(inner))
     }
@@ -715,7 +735,8 @@ impl Database {
     /// constant time before deserialising. Rejects snapshots that are
     /// truncated, tagged with a different key, or missing the `GSN1` header.
     ///
-    /// `options` take the constructor's keys, as `importSnapshot`'s do.
+    /// `options` take the constructor's keys and `maxSnapshotBytes`, as
+    /// `importSnapshot`'s do.
     ///
     /// ```js
     /// const restored = Database.importSnapshotSigned(signed, key, { memoryLimit: 256 * 1024 * 1024 });
@@ -723,8 +744,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns `JsError` if the key is empty, the data exceeds the size
-    /// limit, the header is missing, the MAC does not verify, or
+    /// Returns `JsError` if the key is empty, the data is past
+    /// `maxSnapshotBytes`, the header is missing, the MAC does not verify, or
     /// deserialisation fails.
     #[wasm_bindgen(js_name = "importSnapshotSigned")]
     pub fn import_snapshot_signed(
@@ -736,18 +757,13 @@ impl Database {
         if key.is_empty() {
             return Err(js_error("importSnapshotSigned: key must not be empty"));
         }
-        if data.len() > signed_snapshot::MAX_SNAPSHOT_BYTES {
-            return Err(js_error(&format!(
-                "importSnapshotSigned: snapshot exceeds {} MiB limit",
-                signed_snapshot::MAX_SNAPSHOT_BYTES / (1024 * 1024)
-            )));
-        }
+        let config = in_memory_config(options.as_ref())?;
+        check_snapshot_size("importSnapshotSigned", data.len(), options.as_ref())?;
         // A snapshot that does not verify is data that is not what it should
         // be (GQLSTATUS 22000, as a damaged file is).
         let payload = signed_snapshot::unwrap(key, data).map_err(|message| {
             js_error_with_status(&message, &grafeo_common::utils::GqlStatus::DATA_EXCEPTION)
         })?;
-        let config = in_memory_config(options.as_ref())?;
         let inner =
             GrafeoDB::import_snapshot_with_config(payload, config).map_err(database_error)?;
         Ok(Database::from_engine(inner))

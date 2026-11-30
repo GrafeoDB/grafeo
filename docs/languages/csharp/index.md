@@ -298,6 +298,8 @@ db.Save("/path/to/backup.grafeo");
 
 ### Vector Search
 
+A node whose property holds no vector (a string such as `'pending'`, a number, a map, null) is left out of the index and of search results; a list with an element that is not a number is refused. See [What the Index Takes](../../model-and-query/search/hnsw-index.md#what-the-index-takes).
+
 ```csharp
 // Create a vector index via GQL
 db.Execute("CREATE VECTOR INDEX document_embedding ON :Document(embedding) DIMENSION 384");

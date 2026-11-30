@@ -14,7 +14,7 @@
 use grafeo_common::utils::hash::{FxHashMap, FxHashSet};
 
 use super::bitset::Bitset;
-use super::slots::vector_start;
+use super::versions::VECTOR_ROWS;
 
 /// The longest run compared entry by entry along a delta, whose comparisons take far
 /// less than a search of the run.
@@ -196,12 +196,12 @@ fn gallop(sorted: &[Adjacent], from: usize, other: u64) -> (usize, usize) {
 /// One direction of a node row group's adjacency.
 #[derive(Debug, Default)]
 pub(super) struct Adjacency {
-    /// The row `offsets` starts at: the first row of the vector of the
-    /// lowest row with a sorted list, so the rows below cost nothing.
-    first_row: usize,
-    /// Row `first_row + i` (for `i` below `offsets.len() - 1`) has the
-    /// sorted list `sorted[offsets[i]..offsets[i + 1]]`.
-    offsets: Vec<usize>,
+    /// The rows' offsets into `sorted`, a page per vector of
+    /// [`VECTOR_ROWS`] rows: a vector without lists holds an empty page,
+    /// wherever it lies, so a clear between live rows gives its offsets back.
+    pages: Vec<OffsetsPage>,
+    /// The lists, a page's rows in order. A freed page's entries stay until
+    /// the next merge; no reader reaches them (they go through `pages`).
     sorted: Vec<Adjacent>,
     /// Edges taken out of the sorted lists since they were built.
     removed: FxHashSet<u64>,
@@ -216,6 +216,56 @@ pub(super) struct Adjacency {
     delta_bytes: usize,
 }
 
+/// One vector's offsets into the sorted lists: row `at` of the vector, for
+/// `at` below `ends.len()`, has the list `sorted[from..ends[at]]`, where
+/// `from` is `start` for the vector's first row and the end of the row
+/// before it after. Rows at or past `ends.len()` have none.
+#[derive(Debug, Default)]
+struct OffsetsPage {
+    start: usize,
+    ends: Vec<usize>,
+}
+
+impl OffsetsPage {
+    /// Row `at`'s list in the sorted lists, `None` past the page's rows.
+    fn range(&self, at: usize) -> Option<std::ops::Range<usize>> {
+        let end = *self.ends.get(at)?;
+        let from = match at {
+            0 => self.start,
+            _ => self.ends[at - 1],
+        };
+        Some(from..end)
+    }
+
+    /// Where the page's last row's list ends, `None` for an empty page.
+    fn end(&self) -> Option<usize> {
+        self.ends.last().copied()
+    }
+}
+
+/// Sets row `row`'s list to `sorted[from..end]`, rows set ascending: the
+/// rows of its vector below it with no list yet get empty ones.
+fn set_list(pages: &mut Vec<OffsetsPage>, row: usize, from: usize, end: usize) {
+    let (vector, at) = (row / VECTOR_ROWS, row % VECTOR_ROWS);
+    if pages.len() <= vector {
+        pages.resize_with(vector + 1, OffsetsPage::default);
+    }
+    let page = &mut pages[vector];
+    let filler = match page.end() {
+        Some(last) => {
+            debug_assert_eq!(last, from, "a page's lists are contiguous");
+            last
+        }
+        None => {
+            page.start = from;
+            from
+        }
+    };
+    debug_assert!(at >= page.ends.len(), "rows set ascending");
+    page.ends.resize(at, filler);
+    page.ends.push(end);
+}
+
 /// The heap bytes of a list of adjacency entries.
 fn list_bytes(list: &Vec<Adjacent>) -> usize {
     list.capacity() * std::mem::size_of::<Adjacent>()
@@ -224,13 +274,23 @@ fn list_bytes(list: &Vec<Adjacent>) -> usize {
 impl Adjacency {
     /// The row's sorted list, removed edges included.
     fn sorted_of(&self, row: usize) -> &[Adjacent] {
-        let Some(at) = row.checked_sub(self.first_row) else {
-            return &[];
-        };
-        match (self.offsets.get(at), self.offsets.get(at + 1)) {
-            (Some(start), Some(end)) => &self.sorted[*start..*end],
-            _ => &[],
-        }
+        self.pages
+            .get(row / VECTOR_ROWS)
+            .and_then(|page| page.range(row % VECTOR_ROWS))
+            .map_or(&[], |range| &self.sorted[range])
+    }
+
+    /// The last row with an offset (its list may be empty), and where its
+    /// list ends.
+    fn last_row(&self) -> Option<(usize, usize)> {
+        self.pages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(vector, page)| {
+                let end = page.end()?;
+                Some((vector * VECTOR_ROWS + page.ends.len() - 1, end))
+            })
     }
 
     /// Whether `adjacent` was taken out of a sorted list.
@@ -311,52 +371,74 @@ impl Adjacency {
             .copied()
     }
 
+    /// The heap bytes of the rows' offsets into the sorted lists, the page
+    /// list and each page's ends: the one figure of the offsets' size the
+    /// walk and the account read.
+    fn offsets_bytes(&self) -> usize {
+        self.pages.capacity() * std::mem::size_of::<OffsetsPage>()
+            + self
+                .pages
+                .iter()
+                .map(|page| page.ends.capacity() * std::mem::size_of::<usize>())
+                .sum::<usize>()
+    }
+
     /// Sets the sorted list of `row`, after the rows set before it, as a
     /// load reads them chunk by chunk: rows ascending, each list sorted,
     /// nothing in the delta.
-    /// The heap bytes of the rows' offsets into the sorted lists: the one
-    /// figure of the offsets' size the walk and the account read.
-    fn offsets_bytes(&self) -> usize {
-        self.offsets.capacity() * std::mem::size_of::<usize>()
-    }
-
     pub(super) fn push_sorted(&mut self, row: usize, list: impl IntoIterator<Item = Adjacent>) {
-        if self.offsets.is_empty() {
-            self.first_row = vector_start(row);
-            self.offsets.push(0);
-        }
-        debug_assert!(row >= self.first_row, "a load sets rows ascending");
-        while self.first_row + self.offsets.len() <= row {
-            self.offsets.push(self.sorted.len());
-        }
+        debug_assert!(
+            self.last_row().is_none_or(|(last, _)| row > last),
+            "a load sets rows ascending"
+        );
+        let from = self.sorted.len();
         self.sorted.extend(list);
-        self.offsets.push(self.sorted.len());
+        set_list(&mut self.pages, row, from, self.sorted.len());
     }
 
     /// Adds `list` at the end of the last row's sorted list: the next piece
     /// of a list a load reads over several chunks.
     pub(super) fn extend_last_sorted(&mut self, list: impl IntoIterator<Item = Adjacent>) {
+        debug_assert!(
+            self.last_row()
+                .is_none_or(|(_, end)| end == self.sorted.len()),
+            "the last row's list ends the sorted lists"
+        );
         self.sorted.extend(list);
-        if let Some(end) = self.offsets.last_mut() {
-            *end = self.sorted.len();
+        let end = self.sorted.len();
+        if let Some(last) = self
+            .pages
+            .iter_mut()
+            .rev()
+            .find_map(|page| page.ends.last_mut())
+        {
+            *last = end;
         }
     }
 
-    /// The last entry of the sorted lists: the end of the last row's list.
+    /// The last entry before the end of the last row's list: the last entry
+    /// of the sorted lists while a load sets them.
     pub(super) fn last_sorted(&self) -> Option<&Adjacent> {
-        self.sorted.last()
+        let (_, end) = self.last_row()?;
+        self.sorted.get(end.checked_sub(1)?)
     }
 
     /// The rows with a sorted list, ascending, each with it.
     pub(super) fn sorted_rows(&self) -> impl Iterator<Item = (usize, &[Adjacent])> + '_ {
-        self.offsets
-            .windows(2)
+        self.pages
+            .iter()
             .enumerate()
-            .filter(|(_, ends)| ends[0] < ends[1])
-            .map(|(at, ends)| (self.first_row + at, &self.sorted[ends[0]..ends[1]]))
+            .flat_map(move |(vector, page)| {
+                (0..page.ends.len()).filter_map(move |at| {
+                    let range = page.range(at)?;
+                    (!range.is_empty()).then(|| (vector * VECTOR_ROWS + at, &self.sorted[range]))
+                })
+            })
     }
 
-    /// The entries of the sorted lists.
+    /// The entries of the sorted lists, a freed page's included until the
+    /// next merge: equal to the listed entries after a load, which frees
+    /// nothing.
     pub(super) fn sorted_len(&self) -> usize {
         self.sorted.len()
     }
@@ -364,7 +446,10 @@ impl Adjacency {
     /// Gives back the room the sorted lists grew past their entries, once a
     /// load set every row.
     pub(super) fn shrink_to_fit(&mut self) {
-        self.offsets.shrink_to_fit();
+        self.pages.shrink_to_fit();
+        for page in &mut self.pages {
+            page.ends.shrink_to_fit();
+        }
         self.sorted.shrink_to_fit();
     }
 
@@ -391,16 +476,14 @@ impl Adjacency {
         let Some(&(start, first)) = run.first() else {
             return;
         };
-        let last_row = self
-            .offsets
-            .len()
-            .checked_sub(2)
-            .map(|at| self.first_row + at);
-        let past_the_end = match last_row {
-            // No row has a sorted list, but a trim may have moved the rows' start up:
-            // a row below it has no offset to take.
-            None => self.offsets.is_empty() || start >= self.first_row,
-            Some(last) => {
+        let last = self.last_row();
+        let last_row = last.map(|(row, _)| row);
+        let past_the_end = match last {
+            None => true,
+            // A freed page's entries after the last row's list: a list set
+            // now would not follow it, so the run waits in the delta.
+            Some((_, end)) if end != self.sorted.len() => false,
+            Some((last, _)) => {
                 start > last
                     || (start == last
                         && self
@@ -491,12 +574,18 @@ impl Adjacency {
         self.delta_len == 0 && self.removed.is_empty()
     }
 
-    /// Merges the delta into the sorted lists and drops the removed edges.
-    /// The offsets start again at the vector of the lowest row left with a
-    /// list, so the rows below a dead head give their offsets back.
+    /// Merges the delta into the sorted lists and drops the removed edges
+    /// and a freed page's entries. Only the vectors left with a list get
+    /// offsets, so a vector a clear emptied gives its offsets back.
     pub(super) fn merge(&mut self) {
-        let held = (!self.offsets.is_empty())
-            .then(|| (self.first_row, self.first_row + self.offsets.len() - 1));
+        let first = self
+            .pages
+            .iter()
+            .position(|page| !page.ends.is_empty())
+            .map(|vector| vector * VECTOR_ROWS);
+        let held = first
+            .zip(self.last_row())
+            .map(|(low, (last, _))| (low, last + 1));
         let added = self
             .delta
             .keys()
@@ -510,10 +599,10 @@ impl Adjacency {
             (Some(range), None) | (None, Some(range)) => range,
             (None, None) => (0, 0),
         };
-        let mut offsets = Vec::new();
-        let mut first_row = 0;
+        let mut pages = Vec::new();
         // The removed edges are entries of the sorted lists (`remove` and `clear` take only
-        // those), so the merged lists hold exactly the rest and the delta.
+        // those), so the merged lists hold at most the rest and the delta: exactly, unless a
+        // freed page's entries were among the rest.
         let mut sorted = Vec::with_capacity(
             self.sorted.len().saturating_sub(self.removed.len()) + self.delta_len,
         );
@@ -537,20 +626,16 @@ impl Adjacency {
                 };
                 sorted.extend(next);
             }
-            if offsets.is_empty() {
-                if sorted.len() == before {
-                    // Below the lowest row with a list: no offset yet.
-                    continue;
-                }
-                first_row = vector_start(row);
-                // The rows of its vector below it have empty lists.
-                offsets.resize(row - first_row + 1, 0);
+            // A row without a list needs no offset: the rows of a vector
+            // below its first list, and past its last, read as empty.
+            if sorted.len() > before {
+                set_list(&mut pages, row, before, sorted.len());
             }
-            offsets.push(sorted.len());
         }
-        offsets.shrink_to_fit();
-        self.first_row = first_row;
-        self.offsets = offsets;
+        if sorted.capacity() > sorted.len() {
+            sorted.shrink_to_fit();
+        }
+        self.pages = pages;
         self.sorted = sorted;
         // New, empty: a clear would keep the room the removed edges and the delta took.
         self.removed = FxHashSet::default();
@@ -560,44 +645,24 @@ impl Adjacency {
         self.delta_bytes = 0;
     }
 
-    /// Gives back the offsets of the rows below `row` (a multiple of
-    /// [`VECTOR_ROWS`](super::versions::VECTOR_ROWS)), whose lists are empty
-    /// or removed: their sorted entries go at the next merge, as a removed
-    /// edge's do. Returns the heap bytes freed.
-    pub(super) fn trim_front(&mut self, row: usize) -> usize {
-        let cut = row
-            .saturating_sub(self.first_row)
-            .min(self.offsets.len().saturating_sub(1));
-        if cut == 0 {
-            // Only the end is left: the rows start at `row`, so the same
-            // dead head is not due again.
-            if self.offsets.len() == 1 && row > self.first_row {
-                self.first_row = row;
+    /// Gives back the offsets of the vectors whose bit `vectors` sets (bit
+    /// `v` for vector `v`), whose rows have no list any reader reaches:
+    /// their sorted entries go at the next merge, as a removed edge's do.
+    /// Returns the heap bytes freed.
+    pub(super) fn free_pages(&mut self, vectors: u32) -> usize {
+        let before = self.offsets_bytes();
+        for (vector, page) in self.pages.iter_mut().enumerate() {
+            if vector < u32::BITS as usize && vectors & (1 << vector) != 0 {
+                *page = OffsetsPage::default();
             }
-            return 0;
         }
-        let before = self.offsets.capacity();
-        let mut kept = Vec::with_capacity(self.offsets.len() - cut);
-        kept.extend(self.offsets.drain(cut..));
-        self.offsets = kept;
-        // With only the end left, no row below `row` has a list: the rows
-        // start there (a dead head is due only past it).
-        self.first_row = if self.offsets.len() == 1 {
-            row
-        } else {
-            self.first_row + cut
-        };
-        (before - self.offsets.capacity()) * std::mem::size_of::<usize>()
-    }
-
-    /// Gives back the offsets of the rows below `head` when they are due
-    /// (see [`trims`](super::slots::trims)); returns the heap bytes freed.
-    pub(super) fn trim_dead_head(&mut self, head: usize) -> usize {
-        if super::slots::trims(self.first_row, head) {
-            self.trim_front(head)
-        } else {
-            0
+        while self.pages.last().is_some_and(|page| page.ends.is_empty()) {
+            self.pages.pop();
         }
+        if self.pages.is_empty() {
+            self.pages = Vec::new();
+        }
+        before - self.offsets_bytes()
     }
 
     /// The heap bytes it holds: its offsets, sorted lists, removed edges,
@@ -635,7 +700,9 @@ impl Adjacency {
 
 #[cfg(test)]
 mod tests {
-    use super::{Adjacency, Adjacent, MERGE_MIN};
+    use std::collections::BTreeMap;
+
+    use super::{Adjacency, Adjacent, MERGE_MIN, VECTOR_ROWS};
 
     fn edge(edge_type: u32, other: u64, edge: u64) -> Adjacent {
         Adjacent {
@@ -822,42 +889,56 @@ mod tests {
         }
     }
 
-    /// After a trim past every list, the rows start at the trimmed row: a run below it
-    /// goes to the delta and reads back on its own rows, as pushes of its entries do.
+    /// A run after a later vector's page was freed waits in the delta (the freed entries
+    /// end the sorted lists, so a list set now would not follow the last one); a run after
+    /// every page was freed goes straight to the lists. Either way it reads back as pushes
+    /// of its entries do.
     #[test]
-    fn a_run_below_a_trimmed_start_goes_to_the_delta() {
-        use super::super::versions::VECTOR_ROWS;
-
-        let mut pushed = Adjacency::default();
-        let mut chunked = Adjacency::default();
-        for adjacency in [&mut pushed, &mut chunked] {
-            // Rows a load set with empty lists, then trimmed as a dead head.
-            adjacency.push_sorted(3, std::iter::empty());
-            adjacency.trim_front(2 * VECTOR_ROWS);
-            assert!(adjacency.is_merged());
-            assert_eq!(adjacency.offsets.len(), 1, "only the end is left");
-            assert_eq!(adjacency.first_row, 2 * VECTOR_ROWS);
-        }
+    fn a_run_after_freed_pages_reads_as_pushes() {
         let entries = [
             (5, edge(0, 1, 10)),
             (5, edge(1, 2, 11)),
             (9, edge(0, 3, 12)),
         ];
-        for (row, entry) in entries {
-            pushed.push(row, entry);
+        let rows = 0..3 * VECTOR_ROWS;
+        for (what, freed, straight) in [
+            ("a later page freed", 1 << 2, false),
+            ("every page freed", u32::MAX, true),
+        ] {
+            let mut pushed = Adjacency::default();
+            let mut chunked = Adjacency::default();
+            for adjacency in [&mut pushed, &mut chunked] {
+                adjacency.push_sorted(1, [edge(0, 7, 1)]);
+                adjacency.push_sorted(2 * VECTOR_ROWS + 1, [edge(0, 8, 2)]);
+                adjacency.free_pages(freed);
+                assert!(adjacency.is_merged(), "{what}");
+            }
+            for (row, entry) in entries {
+                pushed.push(row, entry);
+            }
+            chunked.push_run(&run(&entries));
+            let expected_delta = if straight { 0 } else { entries.len() };
+            assert_eq!(chunked.delta_len, expected_delta, "{what}");
+            assert_eq!(
+                lists(&chunked, rows.clone()),
+                lists(&pushed, rows.clone()),
+                "{what}"
+            );
+            assert_eq!(edges(&chunked, 5), [10, 11], "{what}");
+            assert_eq!(edges(&chunked, 9), [12], "{what}");
+            assert_eq!(
+                edges(&chunked, 2 * VECTOR_ROWS + 1),
+                Vec::<u64>::new(),
+                "{what}"
+            );
+            chunked.merge();
+            pushed.merge();
+            assert_eq!(
+                lists(&chunked, rows.clone()),
+                lists(&pushed, rows.clone()),
+                "{what}: merged"
+            );
         }
-        chunked.push_run(&run(&entries));
-        assert_eq!(
-            chunked.delta_len,
-            entries.len(),
-            "below the start: to the delta"
-        );
-        assert_eq!(lists(&chunked, 0..12), lists(&pushed, 0..12));
-        assert_eq!(edges(&chunked, 5), [10, 11]);
-        assert_eq!(edges(&chunked, 9), [12]);
-        chunked.merge();
-        pushed.merge();
-        assert_eq!(lists(&chunked, 0..12), lists(&pushed, 0..12), "merged");
     }
 
     /// A run with removed edges waiting goes to the delta, and a run large
@@ -995,24 +1076,126 @@ mod tests {
         assert_eq!(adjacency.sorted.len(), MERGE_MIN + 1);
     }
 
-    /// A trim past every row with a list leaves only the end, and the rows
-    /// start at the trimmed row: the same dead head is not due again.
-    #[test]
-    fn a_trim_past_every_list_starts_the_rows_at_the_trimmed_row() {
-        use super::super::versions::VECTOR_ROWS;
+    /// The rows the tests set lists on: row 0, the two rows on either side of the first
+    /// vector's end, rows of a vector two past an empty one, and a partial last vector.
+    const EDGE_ROWS: [usize; 6] = [
+        0,
+        VECTOR_ROWS - 1,
+        VECTOR_ROWS,
+        3 * VECTOR_ROWS + 5,
+        3 * VECTOR_ROWS + 6,
+        5 * VECTOR_ROWS + 7,
+    ];
 
+    /// An adjacency with a list of two edges on each of `rows`, set as a load sets them,
+    /// and the oracle: each row's list by row, as a flat offsets array over every row reads.
+    fn loaded(rows: &[usize]) -> (Adjacency, BTreeMap<usize, Vec<u64>>) {
         let mut adjacency = Adjacency::default();
-        for row in 0..4 {
-            adjacency.push(row, edge(0, row as u64, row as u64));
+        let mut oracle = BTreeMap::new();
+        for (at, &row) in rows.iter().enumerate() {
+            let id = 10 * at as u64;
+            adjacency.push_sorted(row, [edge(0, 1, id), edge(1, 2, id + 1)]);
+            oracle.insert(row, vec![id, id + 1]);
         }
-        adjacency.merge();
-        let head = 2 * VECTOR_ROWS;
-        assert!(adjacency.trim_dead_head(head) > 0, "the offsets went");
-        assert_eq!(adjacency.offsets.len(), 1, "only the end is left");
-        assert_eq!(adjacency.first_row, head);
-        assert!(!super::super::slots::trims(adjacency.first_row, head));
-        assert_eq!(adjacency.trim_dead_head(head), 0);
-        assert_eq!(edges(&adjacency, 3), Vec::<u64>::new());
+        (adjacency, oracle)
+    }
+
+    /// The adjacency reads as `oracle` on every row of the group's first `vectors` vectors
+    /// and past them, `sorted_rows` lists the oracle's rows, and its heap measure counts
+    /// the page list and every page's ends.
+    fn assert_reads(adjacency: &Adjacency, oracle: &BTreeMap<usize, Vec<u64>>, what: &str) {
+        let span = (adjacency.pages.len() + 1) * VECTOR_ROWS;
+        for row in 0..span {
+            let expected = oracle.get(&row).cloned().unwrap_or_default();
+            assert_eq!(edges(adjacency, row), expected, "{what}: row {row}");
+        }
+        let listed: Vec<(usize, Vec<u64>)> = adjacency
+            .sorted_rows()
+            .map(|(row, list)| (row, list.iter().map(|entry| entry.edge).collect()))
+            .collect();
+        let expected: Vec<(usize, Vec<u64>)> = oracle
+            .iter()
+            .map(|(row, list)| (*row, list.clone()))
+            .collect();
+        assert_eq!(listed, expected, "{what}: sorted_rows");
+        let walked = adjacency.pages.capacity() * std::mem::size_of::<super::OffsetsPage>()
+            + adjacency
+                .pages
+                .iter()
+                .map(|page| page.ends.capacity() * std::mem::size_of::<usize>())
+                .sum::<usize>();
+        assert_eq!(adjacency.offsets_bytes(), walked, "{what}: offsets bytes");
+        assert_eq!(adjacency.heap_bytes(), adjacency.counted_bytes(), "{what}");
+    }
+
+    /// Lists on row 0, both sides of a vector's end, past an empty vector and in a partial
+    /// last vector read back as the flat oracle does, rows at or past a page's last row
+    /// read empty, and the empty vector holds no offsets.
+    #[test]
+    fn paged_offsets_read_as_the_flat_oracle() {
+        let (adjacency, oracle) = loaded(&EDGE_ROWS);
+        assert_reads(&adjacency, &oracle, "loaded");
+        assert_eq!(adjacency.pages.len(), 6);
+        assert_eq!(adjacency.pages[1].ends.len(), 1, "row 2,048 only");
+        for empty in [2, 4] {
+            assert_eq!(adjacency.pages[empty].ends.capacity(), 0, "vector {empty}");
+        }
+        assert_eq!(adjacency.pages[3].ends.len(), 7, "up to row 6 of vector 3");
+        assert_eq!(edges(&adjacency, 3 * VECTOR_ROWS + 7), Vec::<u64>::new());
+        assert_eq!(edges(&adjacency, 9 * VECTOR_ROWS), Vec::<u64>::new());
+        assert_eq!(adjacency.last_sorted().map(|entry| entry.edge), Some(51));
+    }
+
+    /// `free_pages` of no vector changes nothing; of one vector gives back its offsets and
+    /// only its lists; of every vector leaves no page. A merge after it drops the freed
+    /// entries from the sorted lists and reads as the oracle without them.
+    #[test]
+    fn freed_pages_read_empty_and_a_merge_drops_their_entries() {
+        let cases: [(&str, u32, &[usize]); 4] = [
+            ("none", 0, &[]),
+            ("one between two", 1 << 3, &[3]),
+            ("the last", 1 << 5, &[5]),
+            ("every", u32::MAX, &[0, 1, 2, 3, 4, 5]),
+        ];
+        for (what, vectors, freed) in cases {
+            let (mut adjacency, mut oracle) = loaded(&EDGE_ROWS);
+            let before = adjacency.offsets_bytes();
+            let gave = adjacency.free_pages(vectors);
+            oracle.retain(|row, _| !freed.contains(&(row / VECTOR_ROWS)));
+            assert_eq!(before - adjacency.offsets_bytes(), gave, "{what}");
+            assert_eq!(gave > 0, !freed.is_empty(), "{what}");
+            assert_reads(&adjacency, &oracle, what);
+            if what == "every" {
+                assert_eq!(adjacency.pages.capacity(), 0, "no page list left");
+            }
+            adjacency.merge();
+            assert_reads(&adjacency, &oracle, &format!("{what}, merged"));
+            let entries: usize = oracle.values().map(Vec::len).sum();
+            assert_eq!(
+                adjacency.sorted.len(),
+                entries,
+                "{what}: freed entries dropped"
+            );
+            assert_eq!(adjacency.sorted.capacity(), entries, "{what}: no room kept");
+        }
+    }
+
+    /// Lists set into sparse vectors (a row of vector 0, one of vector 3, the first of
+    /// vector 7) take a page each, the vectors between take none, and the lists read back.
+    #[test]
+    fn push_sorted_into_sparse_vectors_takes_a_page_per_vector_with_lists() {
+        let rows = [10, 3 * VECTOR_ROWS + 5, 7 * VECTOR_ROWS];
+        let (adjacency, oracle) = loaded(&rows);
+        assert_reads(&adjacency, &oracle, "sparse");
+        let held: Vec<usize> = adjacency
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.ends.capacity() > 0)
+            .map(|(vector, _)| vector)
+            .collect();
+        assert_eq!(held, [0, 3, 7]);
+        assert_eq!(adjacency.pages[7].ends.len(), 1, "its first row");
     }
 
     /// Two adjacencies that took the same pushes and removes report the same

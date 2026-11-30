@@ -550,6 +550,9 @@ impl Run<'_> {
             }
 
             self.shared.counts.attempts.fetch_add(1, Ordering::AcqRel);
+            // A test that drops the database while this thread works pauses here, holding no
+            // lock (a no-op without crash injection).
+            grafeo_common::testing::pause::maybe_pause("checkpoint_timer:before_checkpoint");
             let result = (self.job.checkpoint)();
             let now = Instant::now();
             let next_mark = match result {

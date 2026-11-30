@@ -381,7 +381,7 @@ What Grafeo removes when data is deleted (`DELETE`, `DETACH DELETE`, `REMOVE`, a
     - history retention, as on disk;
     - the change feed (CDC), which keeps every change event; it is not written to the file;
     - the RDF term dictionary, which keeps a deleted literal until `close()`;
-    - the query plan cache, which keeps the literals of the statements it planned until `close()`.
+    - the query plan cache, which keeps the literals of the statements it planned until `compact()` or `close()` empties it.
 
 ### Outside Grafeo
 

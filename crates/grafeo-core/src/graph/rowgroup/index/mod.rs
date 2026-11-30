@@ -35,6 +35,8 @@
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 mod key;
 mod property;
+#[cfg(feature = "vector-index")]
+pub mod saved;
 #[cfg(feature = "text-index")]
 mod text;
 #[cfg(feature = "vector-index")]
@@ -42,6 +44,8 @@ mod vector;
 
 #[cfg(feature = "text-index")]
 pub(super) use text::TextLimit;
+#[cfg(feature = "vector-index")]
+pub(super) use vector::TakenVectorIndex;
 
 use std::fmt;
 use std::sync::OnceLock;

@@ -8,6 +8,12 @@
 //! refuses too). The order is SPARQL 1.1's (section 15.1) and does not change. A build without
 //! `spill` spills nothing, so there every case with a spill path refuses as without one.
 //!
+//! The result counts against the query memory limit too, and SPARQL has no streamed result, so
+//! a spilled full sort is read through an `OFFSET` that leaves its last five rows (no `LIMIT`,
+//! so no top-k): the sort holds every row, the result five. That the sort spilled is shown by
+//! its pair, the same query under the same limit without a spill path, which refuses. A result
+//! that alone passes the limit refuses with a spill path too, and answers under a higher limit.
+//!
 //! The oracle is the same query on the same data without a limit.
 //!
 //! ```bash
@@ -107,6 +113,16 @@ fn database(triples: &[Triple], limit: Option<usize>, spill: Option<&std::path::
     db
 }
 
+/// `order` (a full sort) through an `OFFSET` that leaves the last five of its `rows` rows.
+fn tail(order: &str, rows: usize) -> String {
+    format!("{order} OFFSET {}", rows - 5)
+}
+
+/// The last five of `rows`.
+fn last_five(rows: &[String]) -> Vec<String> {
+    rows[rows.len() - 5..].to_vec()
+}
+
 /// The rows of `query`, in their order, as text.
 fn ordered(db: &GrafeoDB, query: &str) -> Result<Vec<String>, String> {
     db.execute_sparql(&format!("{PREFIXES}{query}"))
@@ -158,7 +174,7 @@ fn spilled_as(result: &Result<Vec<String>, String>, want: &[String]) -> bool {
 
 /// The sweep's three cases: the two top-k answer as the unlimited run; the full sort over the
 /// limit refuses naming it without a spill path, and with one spills and answers as the unlimited
-/// run, leaving no file behind.
+/// run (its last five rows), leaving no file behind.
 #[test]
 fn the_sweeps_cases_under_the_limit() {
     let small = numbers(3_000);
@@ -177,21 +193,19 @@ fn the_sweeps_cases_under_the_limit() {
         "a top-k of 3 over 20,000 triples under 1 MiB"
     );
 
-    let query = "SELECT ?s ?o WHERE { ?s ex:v ?o } ORDER BY ?o";
-    assert_eq!(
-        unlimited(&large, query).len(),
-        20_000,
-        "without a limit the full sort answers"
-    );
+    let order = "SELECT ?s ?o WHERE { ?s ex:v ?o } ORDER BY ?o";
+    let full = unlimited(&large, order);
+    assert_eq!(full.len(), 20_000, "without a limit the full sort answers");
+    let query = tail(order, full.len());
     assert_refused(
-        ordered(&database(&large, Some(MIB), None), query),
+        ordered(&database(&large, Some(MIB), None), &query),
         "a full sort of 20,000 triples under 1 MiB",
     );
     let dir = tempfile::tempdir().unwrap();
     let spilling = database(&large, Some(MIB), Some(dir.path()));
     assert_spilled(
-        ordered(&spilling, query),
-        &unlimited(&large, query),
+        ordered(&spilling, &query),
+        &last_five(&full),
         "a full sort of 20,000 triples under 1 MiB, with a spill path",
     );
     assert_eq!(files_under(dir.path()), 0, "no spill file is left");
@@ -241,11 +255,12 @@ const CLASS_LIMITS: [usize; 9] = [
 
 /// The top-k and the spilled full sort order every key kind as the full sort in memory does.
 /// Each order runs under a limit of its own from [`CLASS_LIMITS`]: the smallest at least a
-/// quarter above the smallest its pattern fits in without `ORDER BY` (an `OPTIONAL` needs more
-/// than a single pattern), so the top-k has room for its rows and a chunk. There, with no spill
-/// path, the full sort must be past the limit (refused), so neither the order's top 5 after 17
-/// rows nor the full sort with a spill path, which must equal the unlimited sort (its slice, or
-/// all of it), ties included, can come from a full sort that happened to fit in memory.
+/// quarter above the smallest its pattern fits in without `ORDER BY` (read through the same
+/// `OFFSET`, so its result is five rows; an `OPTIONAL` needs more than a single pattern), so the
+/// top-k has room for its rows and a chunk. There, with no spill path, the full sort must be past
+/// the limit (refused), so neither the order's top 5 after 17 rows nor the full sort with a spill
+/// path, which must equal the unlimited sort's last five rows, ties included, can come from a
+/// full sort that happened to fit in memory.
 #[test]
 fn every_key_kind_orders_as_in_memory_in_a_top_k_and_spilled() {
     let triples = every_kind(12_000);
@@ -268,10 +283,11 @@ fn every_key_kind_orders_as_in_memory_in_a_top_k_and_spilled() {
     let mut wrong = Vec::new();
     for order in ORDERS {
         let full = unlimited(&triples, order);
-        let pattern = order.split(" ORDER BY").next().unwrap();
+        let pattern = tail(order.split(" ORDER BY").next().unwrap(), full.len());
+        let sorted = tail(order, full.len());
         let Some(fits) = capped
             .iter()
-            .find(|(_, db)| ordered(db, pattern).is_ok())
+            .find(|(_, db)| ordered(db, &pattern).is_ok())
             .map(|(limit, _)| *limit)
         else {
             wrong.push(format!(
@@ -289,18 +305,17 @@ fn every_key_kind_orders_as_in_memory_in_a_top_k_and_spilled() {
             continue;
         };
         let (limit, db) = &capped[position];
-        match ordered(db, order) {
+        match ordered(db, &sorted) {
             Err(error) if error.starts_with("GRAFEO-S001") => {}
             other => wrong.push(format!(
                 "{order}: the full sort is not past {limit} bytes, where the pattern fits: {:?}",
                 other.map(|rows| rows.len())
             )),
         }
-        let spilled = ordered(&spilling[position], order);
-        if !spilled_as(&spilled, &full) {
+        let spilled = ordered(&spilling[position], &sorted);
+        if !spilled_as(&spilled, &last_five(&full)) {
             wrong.push(format!(
-                "{order} spilled under {limit} bytes: {:?}, want the {} rows in memory",
-                spilled.map(|rows| rows.len()),
+                "{sorted} spilled under {limit} bytes: {spilled:?}, want the last five of the {} rows in memory",
                 full.len()
             ));
         }
@@ -331,13 +346,18 @@ const TOP_K_ORDERS: &[&str] = &[
 /// top-k needs none). A `k` near the row count, at it or past it, outgrows the limit: without a
 /// spill path it refuses as the full sort does, offsets at and past the row count included; with
 /// one its kept rows and the rest of its input spill, and it answers as the slice, as it does with
-/// no limit. In the order of ties only, the switch to the spill falls inside a run of ties.
+/// no limit, when the slice is small (an offset near the row count). A slice of every row is a
+/// result past the limit, which refuses with a spill path too (it counts while it is produced),
+/// and under a raised limit is the slice.
+/// In the order of ties only, the switch to the spill falls inside a run of ties.
 #[test]
 fn a_top_k_equals_the_full_sort_and_the_slice() {
     let triples = every_kind(6_000);
     let capped = database(&triples, Some(128 * KIB), None);
     let dir = tempfile::tempdir().unwrap();
     let capped_with_a_spill_path = database(&triples, Some(128 * KIB), Some(dir.path()));
+    let raised_dir = tempfile::tempdir().unwrap();
+    let raised = database(&triples, Some(16 * MIB), Some(raised_dir.path()));
     let free = database(&triples, None, None);
     let mut wrong = Vec::new();
     for order in TOP_K_ORDERS {
@@ -386,10 +406,22 @@ fn a_top_k_equals_the_full_sort_and_the_slice() {
                     other.map(|rows| rows.len())
                 )),
             }
-            if !spilled_as(
-                &ordered(&capped_with_a_spill_path, &query),
-                &slice(limit, offset),
-            ) {
+            let spilled = ordered(&capped_with_a_spill_path, &query);
+            if slice(limit, offset).len() > 5 {
+                if !spilled
+                    .as_ref()
+                    .is_err_and(|error| error.starts_with("GRAFEO-S001"))
+                {
+                    wrong.push(format!(
+                        "{query} under the limit with a spill path: {:?}, want S001 (the result)",
+                        spilled.map(|rows| rows.len())
+                    ));
+                }
+                // Under a raised limit the same query gives the whole slice.
+                if ordered(&raised, &query).as_ref() != Ok(&slice(limit, offset)) {
+                    wrong.push(format!("{query} under a raised limit: not the slice"));
+                }
+            } else if !spilled_as(&spilled, &slice(limit, offset)) {
                 wrong.push(format!(
                     "{query} under the limit with a spill path: not the slice"
                 ));
@@ -404,11 +436,15 @@ fn a_top_k_equals_the_full_sort_and_the_slice() {
 
 /// A full sort past the limit refuses with `GRAFEO-S001` naming the query memory limit and its
 /// setting without a spill path (GQL's sort of as many rows is the reference refusal), spills
-/// with one and room on it, and past the spill limit refuses naming that.
+/// with one and room on it (its last five rows), and past the spill limit refuses naming that.
+/// Its whole result, 20,000 rows, is past the limit alone: it refuses with the spill path too,
+/// naming the query memory limit, and a higher limit lets it through (SPARQL has no streamed
+/// result to read it without holding it).
 #[test]
 fn a_full_sort_past_the_limit_spills_or_refuses() {
     let triples = numbers(20_000);
-    let query = "SELECT ?s ?o WHERE { ?s ex:v ?o } ORDER BY ?o";
+    let order = "SELECT ?s ?o WHERE { ?s ex:v ?o } ORDER BY ?o";
+    let query = &tail(order, 20_000);
     let db = database(&triples, Some(MIB), None);
     #[cfg(feature = "gql")]
     {
@@ -430,9 +466,17 @@ fn a_full_sort_past_the_limit_spills_or_refuses() {
     .unwrap();
     db.batch_insert_rdf(triples.iter().cloned()).unwrap();
     let higher = database(&triples, Some(512 * MIB), None);
-    let want = ordered(&higher, query).expect("a higher limit lets the same sort through");
-    assert_eq!(want.len(), 20_000);
-    assert_spilled(ordered(&db, query), &want, "a spill path with room");
+    let whole = ordered(&higher, order).expect("a higher limit lets the whole result through");
+    assert_eq!(whole.len(), 20_000);
+    assert_spilled(
+        ordered(&db, query),
+        &last_five(&whole),
+        "a spill path with room",
+    );
+    assert_refused(
+        ordered(&db, order),
+        "the whole result under 1 MiB, with a spill path",
+    );
     a_full_sort_past_the_spill_limit_refuses(&triples, query);
 }
 

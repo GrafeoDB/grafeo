@@ -5,10 +5,12 @@
 //! compiled: the storage layer takes its database locks through it,
 //! uncontended outside tests. `chunk_caps` is always compiled too: sections
 //! read their chunk caps through it when they are built, unset outside tests.
+//! `lengths` makes damaged lengths for decode tests.
 
 pub mod child_process;
 pub mod chunk_caps;
 pub mod commit_hook;
 pub mod crash;
+pub mod lengths;
 pub mod pause;
 pub mod statement_failure;

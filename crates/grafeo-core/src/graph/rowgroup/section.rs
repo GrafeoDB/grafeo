@@ -1074,12 +1074,7 @@ impl Inner {
             if !adjacency.holds(outgoing) {
                 continue;
             }
-            let changed = if outgoing {
-                marks.outgoing
-            } else {
-                marks.incoming
-            };
-            if changed {
+            if marks.adjacency_changed(outgoing) {
                 parts.push(Part::Adjacency(
                     namespace,
                     self.written_lists(written, group_start, outgoing, window),
@@ -1248,7 +1243,7 @@ fn decide<'m>(
         .iter()
         .any(|index| chunks[*index].kind == ChunkKind::History);
     if window.has_history() {
-        return if marks.is_empty() {
+        return if marks.lpg_unchanged() {
             Decision::Reuse
         } else {
             Decision::Write
@@ -1257,7 +1252,7 @@ fn decide<'m>(
     if history_held || count != rows {
         return Decision::Write;
     }
-    if marks.is_empty() {
+    if marks.lpg_unchanged() {
         Decision::Reuse
     } else if marks.rows {
         Decision::Write

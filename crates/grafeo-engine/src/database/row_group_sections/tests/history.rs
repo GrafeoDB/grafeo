@@ -142,6 +142,7 @@ fn reopen(path: &Path, retention: HistoryRetention) -> FileDatabase {
                 #[cfg(feature = "triple-store")]
                 &database.rdf_store,
             )
+            .map(|mut loaded| loaded.take_history())
         })
         .unwrap();
     database

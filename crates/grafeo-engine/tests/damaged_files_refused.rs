@@ -16,8 +16,14 @@
 //!   to half, given trailing bytes, a byte flipped, zeroed. Such a chunk can be a valid encoding
 //!   (no records, or another value), so a reader cannot always tell; the rule is no panic and no
 //!   internal error. An error that names the section (`Serialization`, "written by another
-//!   version") is a refusal: the reader cannot tell damage from a newer release's bytes. A refused
-//!   file is left as it was.
+//!   version") is a refusal: the reader cannot tell damage from a newer release's bytes.
+//!
+//! What may write the file: a read-only open never does, and neither does an open that fails or a
+//! read-write open whose read is refused (`Error::Corruption`, or `Serialization` from a section).
+//! A read-write open that succeeds and meets no refusal may save what it rebuilt (a vector index
+//! the file did not hold) at its close, also when a read fails otherwise (a catalog decoded
+//! behind a valid checksum that lost an index fails with `InvalidValue`). Each open is compared
+//! with the bytes it found.
 //! - **In 0.5.x bytes**, which every build still reads: a catalog held as one raw chunk, and a
 //!   0.5.x WAL beside its file, with a string length past their data behind a valid checksum. The
 //!   open must fail with `Error::Corruption` before allocating for the length, and leave the file
@@ -74,7 +80,7 @@ enum Kind {
     ReleasedLpg(&'static str),
 }
 
-const KINDS: [Kind; 5] = [
+const KINDS: [Kind; 6] = [
     Kind::Lpg,
     Kind::Compacted,
     Kind::Rdf,
@@ -82,6 +88,9 @@ const KINDS: [Kind; 5] = [
     Kind::ReleasedLpg("released/0.5.44/compacted.grafeo"),
     // The vector and text index sections, which 0.6.0 development builds wrote.
     Kind::ReleasedLpg("search-indexes/0.6.0-dev/documents.grafeo"),
+    // A vector index without its saved section, which the read-write open builds and its close
+    // saves.
+    Kind::ReleasedLpg("released/0.6.3/vectors.grafeo"),
 ];
 
 fn config(kind: Kind, path: &Path) -> Config {
@@ -370,41 +379,51 @@ impl Found {
     }
 }
 
+/// Opens `path` read-only, then read-write, and reads it whole each time. Per open: what it found,
+/// and whether it changed the file where it must not (see the module docs).
 fn open_and_read(
     path: &Path,
     kind: Kind,
     early: EpochId,
     whole: &[String],
-) -> Vec<(&'static str, Found)> {
+) -> Vec<(&'static str, Found, bool)> {
     let mut found = Vec::new();
     for mode in ["read-only", "read-write"] {
+        let before = std::fs::read(path).unwrap();
+        let mut opened = false;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let db = match mode {
                 "read-only" => GrafeoDB::open_read_only(path)?,
                 _ => GrafeoDB::with_config(config(kind, path))?,
             };
+            opened = true;
             read_whole(&db, kind, early)
         }));
-        found.push((
-            mode,
-            match outcome {
-                Ok(Ok(read)) if read == whole => Found::Same,
-                Ok(Ok(read)) => Found::Other(read),
-                Ok(Err(Error::Corruption(corruption)))
-                    if corruption.file.as_deref() == Some(path) =>
-                {
-                    Found::Refused
-                }
-                Ok(Err(error)) => Found::Failed(error),
-                Err(panic) => Found::Panicked(
-                    panic
-                        .downcast_ref::<String>()
-                        .cloned()
-                        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                        .unwrap_or_default(),
-                ),
-            },
-        ));
+        let found_here = match outcome {
+            Ok(Ok(read)) if read == whole => Found::Same,
+            Ok(Ok(read)) => Found::Other(read),
+            Ok(Err(Error::Corruption(corruption))) if corruption.file.as_deref() == Some(path) => {
+                Found::Refused
+            }
+            Ok(Err(error)) => Found::Failed(error),
+            Err(panic) => Found::Panicked(
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_default(),
+            ),
+        };
+        // A refusal: a corruption, or a section's bytes that do not decode
+        // (`Serialization`), which a reader cannot tell from a newer release's.
+        let kept = mode == "read-only"
+            || !opened
+            || matches!(
+                found_here,
+                Found::Refused | Found::Failed(Error::Serialization(_))
+            );
+        let wrote = kept && std::fs::read(path).unwrap() != before;
+        found.push((mode, found_here, wrote));
     }
     found
 }
@@ -489,8 +508,15 @@ fn a_damaged_file_is_refused_or_reads_the_same() {
             ] {
                 std::fs::write(&copy, &pristine).unwrap();
                 damage_on_disk(&copy, chunk, damage);
-                for (mode, found) in open_and_read(&copy, file.kind, file.early, &file.whole) {
+                for (mode, found, wrote) in open_and_read(&copy, file.kind, file.early, &file.whole)
+                {
                     checked += 1;
+                    if wrote {
+                        wrong.push(format!(
+                            "{at}, {damage:?} on disk, {mode}: {}, and the file changed",
+                            found.show()
+                        ));
+                    }
                     if !matches!(found, Found::Same | Found::Refused) {
                         wrong.push(format!(
                             "{at}, {damage:?} on disk, {mode}: {}",
@@ -513,12 +539,12 @@ fn a_damaged_file_is_refused_or_reads_the_same() {
                 }
                 std::fs::write(&copy, &pristine).unwrap();
                 damage_decoded(&copy, chunk.section, chunk.index, damage);
-                let damaged = std::fs::read(&copy).unwrap();
-                for (mode, found) in open_and_read(&copy, file.kind, file.early, &file.whole) {
-                    let refused = matches!(found, Found::Refused | Found::Failed(_));
-                    if refused && std::fs::read(&copy).unwrap() != damaged {
+                for (mode, found, wrote) in open_and_read(&copy, file.kind, file.early, &file.whole)
+                {
+                    if wrote {
                         wrong.push(format!(
-                            "{at}, {damage:?} behind its checksum, {mode}: refused, and the file changed"
+                            "{at}, {damage:?} behind its checksum, {mode}: {}, and the file changed",
+                            found.show()
                         ));
                     }
                     checked += 1;
@@ -587,14 +613,10 @@ fn a_string_length_past_the_data_of_a_raw_catalog_is_refused() {
         rewrite_section(&path, SectionType::Catalog, |target| {
             target.chunks = vec![(ChunkMeta::raw(), blob)];
         });
-        let written = std::fs::read(&path).unwrap();
-        for (mode, found) in open_and_read(&path, Kind::Lpg, early, &[]) {
+        for (mode, found, wrote) in open_and_read(&path, Kind::Lpg, early, &[]) {
             if is_damaged {
                 assert!(matches!(found, Found::Refused), "{mode}: {}", found.show());
-                assert!(
-                    std::fs::read(&path).unwrap() == written,
-                    "{mode}: the file changed"
-                );
+                assert!(!wrote, "{mode}: the file changed");
             } else {
                 assert!(
                     !matches!(

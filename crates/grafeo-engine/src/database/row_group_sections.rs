@@ -41,6 +41,8 @@ use crate::catalog::Catalog;
 use crate::config::Config;
 use crate::transaction::{HistoryImage, TransactionManager};
 
+use super::sections::LoadedSections;
+
 #[cfg(feature = "vector-index")]
 mod saved_indexes;
 /// Without vector indexes no index section is read: every index is built from the rows.
@@ -98,7 +100,7 @@ pub(super) fn load_row_group_sections(
     root: &Arc<RowGroupStore>,
     catalog: &Arc<Catalog>,
     #[cfg(feature = "triple-store")] rdf_store: &Arc<grafeo_core::graph::rdf::RdfStore>,
-) -> Result<Option<HistoryImage>> {
+) -> Result<LoadedSections> {
     let (indexes, catalog_epoch) = super::sections::read_catalog(image, file, root, catalog)?;
     let history = super::time_index_section::read_history(image)?;
     // The epoch the LPG section was written at, which a saved index is tied to.
@@ -121,8 +123,8 @@ pub(super) fn load_row_group_sections(
     }
     root.sync_epoch(EpochId::new(catalog_epoch));
     let saved = SavedIndexes::read(image, file, lpg_epoch);
-    restore_row_group_indexes(root, indexes, &saved);
-    Ok(history)
+    let built = restore_row_group_indexes(root, indexes, &saved);
+    Ok(LoadedSections::new(history, built))
 }
 
 /// Makes `image`, the active image of the database file `root` and its named
@@ -161,7 +163,8 @@ pub(super) fn restore_row_group_history(
 /// the root does not hold is skipped, as `restore_indexes` skips it. An
 /// index that cannot be built is left out with a warning, as
 /// `GrafeoDB::finish_load` leaves it: the data is intact, and creating the
-/// index builds it again.
+/// index builds it again. Returns whether it built a vector index from the
+/// rows that `saved` did not give, for the next checkpoint to save.
 #[cfg_attr(
     not(feature = "vector-index"),
     expect(
@@ -173,7 +176,15 @@ pub(super) fn restore_row_group_indexes(
     root: &Arc<RowGroupStore>,
     graphs: Vec<GraphIndexes>,
     saved: &SavedIndexes<'_>,
-) {
+) -> bool {
+    #[cfg_attr(
+        not(feature = "vector-index"),
+        expect(
+            unused_mut,
+            reason = "only a vector index is built in place of a saved one"
+        )
+    )]
+    let mut built = false;
     for graph in graphs {
         let target = match &graph.graph {
             None => Arc::clone(root),
@@ -206,7 +217,10 @@ pub(super) fn restore_row_group_indexes(
                 Some(def.ef_construction),
                 quantization,
             ) {
-                Ok(index) => target.add_vector_index(&def.label, &def.property, Arc::new(index)),
+                Ok(index) => {
+                    target.add_vector_index(&def.label, &def.property, Arc::new(index));
+                    built = true;
+                }
                 Err(err) => grafeo_common::grafeo_warn!(
                     "vector index :{}({}) not rebuilt: {err}",
                     def.label,
@@ -235,6 +249,7 @@ pub(super) fn restore_row_group_indexes(
             }
         }
     }
+    built
 }
 
 /// Moves `root`, every named graph and `transaction_manager` to one epoch,

@@ -478,6 +478,17 @@ pub(crate) struct LoadedSections {
     /// The history the image holds (its `TIME_INDEX` section), `None` for a
     /// database that keeps none.
     history: Option<crate::transaction::HistoryImage>,
+    /// Whether the load built a vector index from the rows that the image
+    /// did not give (#711): the next checkpoint saves it, so an open that
+    /// completes counts it as a change.
+    #[cfg_attr(
+        not(feature = "grafeo-file"),
+        expect(
+            dead_code,
+            reason = "only a database with a file has a checkpoint to save the index"
+        )
+    )]
+    built_unsaved: bool,
 }
 
 impl LoadedSections {
@@ -489,17 +500,28 @@ impl LoadedSections {
         &mut self.unbuilt
     }
 
+    /// Whether the load built a vector index the image did not give.
+    #[cfg(feature = "grafeo-file")]
+    pub(super) fn built_unsaved(&self) -> bool {
+        self.built_unsaved
+    }
+
     /// The history the image held, for the transaction manager.
     pub(super) fn take_history(&mut self) -> Option<crate::transaction::HistoryImage> {
         self.history.take()
     }
 
     /// What a load that built every index of its sections leaves: the
-    /// history it read.
-    pub(super) fn with_history(history: Option<crate::transaction::HistoryImage>) -> Self {
+    /// history it read, and whether it built a vector index the image did
+    /// not give.
+    pub(super) fn new(
+        history: Option<crate::transaction::HistoryImage>,
+        built_unsaved: bool,
+    ) -> Self {
         Self {
             unbuilt: Vec::new(),
             history,
+            built_unsaved,
         }
     }
 }
@@ -731,15 +753,14 @@ pub(super) fn load_sections(
     catalog: &Arc<crate::catalog::Catalog>,
     #[cfg(feature = "triple-store")] rdf_store: &Arc<grafeo_core::graph::rdf::RdfStore>,
 ) -> Result<LoadedSections> {
-    let history = super::row_group_sections::load_row_group_sections(
+    super::row_group_sections::load_row_group_sections(
         image,
         file,
         store,
         catalog,
         #[cfg(feature = "triple-store")]
         rdf_store,
-    )?;
-    Ok(LoadedSections::with_history(history))
+    )
 }
 
 /// Reads the catalog section of `image`, the database file `file` (`None`

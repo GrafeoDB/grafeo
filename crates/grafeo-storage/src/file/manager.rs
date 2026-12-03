@@ -158,6 +158,9 @@ pub struct GrafeoFileManager {
     /// a reopen knows which image the file holds (see
     /// [`write_checkpoint`](Self::write_checkpoint)).
     outcome_unknown: Mutex<Option<(std::io::ErrorKind, String)>>,
+    /// A read of the image met damage, once: see
+    /// [`corruption_met`](Self::corruption_met).
+    corruption_met: AtomicBool,
     /// Registers the file as open in this process while the manager lives,
     /// so a second open of it can say so (see [`holder`](super::holder)).
     _open_here: OpenHere,
@@ -272,6 +275,7 @@ impl GrafeoFileManager {
             checkpoint_headroom: AtomicU64::new(0),
             space_probe_warned: AtomicBool::new(false),
             outcome_unknown: Mutex::new(None),
+            corruption_met: AtomicBool::new(false),
             _open_here: open_here,
         })
     }
@@ -375,6 +379,7 @@ impl GrafeoFileManager {
             checkpoint_headroom: AtomicU64::new(0),
             space_probe_warned: AtomicBool::new(false),
             outcome_unknown: Mutex::new(None),
+            corruption_met: AtomicBool::new(false),
             _open_here: open_here,
         })
     }
@@ -802,13 +807,33 @@ impl GrafeoFileManager {
     /// long as it takes to read its root) is the order of `write_checkpoint`.
     ///
     /// Damage found in the image, by the reader or by `read`, names this
-    /// file.
+    /// file; it and an undecodable section set
+    /// [`corruption_met`](Self::corruption_met).
     fn with_active_reader<T>(&self, read: impl FnOnce(&ImageReader<'_>) -> Result<T>) -> Result<T> {
         let file = self.file.lock();
         let root = self.active.lock().header.root;
-        let reader = ImageReader::open(&file, root, self.cipher.as_ref())
-            .map_err(|error| error.in_file(&self.path))?;
-        read(&reader).map_err(|error| error.in_file(&self.path))
+        ImageReader::open(&file, root, self.cipher.as_ref())
+            .and_then(|reader| read(&reader))
+            .map_err(|error| {
+                if matches!(error, Error::Corruption(_) | Error::Serialization(_)) {
+                    self.corruption_met.store(true, Ordering::Release);
+                }
+                error.in_file(&self.path)
+            })
+    }
+
+    /// Whether a read of the image met damage since the manager opened the
+    /// file: a [`Corruption`], or a [`Serialization`] error from a section
+    /// whose bytes do not decode (damage behind a valid checksum, which a
+    /// reader cannot tell from a newer release's bytes). It stays set:
+    /// whoever writes what it rebuilt on its own, rather than what a user
+    /// changed, holds off.
+    ///
+    /// [`Corruption`]: grafeo_common::utils::error::Error::Corruption
+    /// [`Serialization`]: grafeo_common::utils::error::Error::Serialization
+    #[must_use]
+    pub fn corruption_met(&self) -> bool {
+        self.corruption_met.load(Ordering::Acquire)
     }
 
     /// Returns the path for the sidecar WAL directory.
@@ -3699,5 +3724,52 @@ mod tests {
         let chunks = stored_chunks(&reopened);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].1, vec![7u8; 3 * 4096]);
+    }
+
+    #[test]
+    fn a_corruption_a_read_meets_latches_the_manager() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &[fixed(SectionType::Catalog, "Gus")], 1).unwrap();
+        assert!(!manager.corruption_met());
+        manager.read_image(|_| Ok(())).unwrap();
+        manager
+            .read_image(|_| Err::<(), _>(Error::Internal("not damage".to_string())))
+            .unwrap_err();
+        assert!(!manager.corruption_met(), "only damage latches");
+        manager
+            .read_image(|_| Err::<(), _>(Error::corruption("damage")))
+            .unwrap_err();
+        assert!(manager.corruption_met());
+
+        // A section's bytes that do not decode: damage behind a valid
+        // checksum, or a newer release's bytes, which a reader cannot tell
+        // apart.
+        let fresh = test_dir();
+        let fresh_path = fresh.path().join("lyon.grafeo");
+        let fresh_manager = GrafeoFileManager::create(&fresh_path, None).unwrap();
+        fresh_manager
+            .read_image(|_| {
+                Err::<(), _>(Error::Serialization(
+                    "a chunk that does not decode".to_string(),
+                ))
+            })
+            .unwrap_err();
+        assert!(
+            fresh_manager.corruption_met(),
+            "an undecodable section latches"
+        );
+        manager.read_image(|_| Ok(())).unwrap();
+        assert!(manager.corruption_met(), "it stays");
+        drop(manager);
+
+        // A damaged chunk, met by a read of the reopened file.
+        let chunk = page_holding(&fs::read(&path).unwrap(), b"Gus");
+        overwrite(&path, chunk, b"g");
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert!(!reopened.corruption_met(), "the open read no chunk");
+        raw_section(&reopened, SectionType::Catalog).unwrap_err();
+        assert!(reopened.corruption_met());
     }
 }

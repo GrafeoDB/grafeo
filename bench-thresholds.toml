@@ -52,6 +52,13 @@ benchmarks = [
     "regression_fan_out_*",
 ]
 
+[categories.open]
+threshold_pct = 15
+fail_ci = false
+benchmarks = [
+    "regression_open_*",
+]
+
 [categories.wal]
 threshold_pct = 10
 fail_ci = false

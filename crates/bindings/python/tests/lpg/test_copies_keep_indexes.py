@@ -1,5 +1,7 @@
 """to_memory() and reopening a file keep indexes and constraints."""
 
+import random
+
 import pytest
 from grafeo import GrafeoDB
 
@@ -54,3 +56,22 @@ def test_to_memory_keeps_vector_and_text_indexes():
     query = [2.0, 0.0, 0.0]
     assert copy.vector_search("Doc", "emb", query, 2) == db.vector_search("Doc", "emb", query, 2)
     assert len(copy.text_search("Doc", "body", "graph", 10)) == 1
+
+
+@pytest.mark.requires("vector-index")
+@pytest.mark.parametrize("quantization", [None, "scalar", "binary", "product"])
+def test_reopening_a_file_keeps_vector_search_results(tmp_path, quantization):
+    path = str(tmp_path / "docs.grafeo")
+    rng = random.Random(711)
+    queries = [[rng.random() for _ in range(8)] for _ in range(5)]
+    db = GrafeoDB(path)
+    for n in range(300):
+        db.create_node(["Doc"], {"n": n, "emb": [rng.random() for _ in range(8)]})
+    db.create_vector_index(
+        "Doc", "emb", dimensions=8, metric="euclidean", quantization=quantization
+    )
+    before = [db.vector_search("Doc", "emb", query, 10) for query in queries]
+    db.close()
+    db = GrafeoDB(path)
+    assert [db.vector_search("Doc", "emb", query, 10) for query in queries] == before
+    db.close()

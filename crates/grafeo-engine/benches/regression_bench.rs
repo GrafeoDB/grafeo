@@ -8,6 +8,9 @@
 //! 2. Repeated execution: parser overhead compounding across many queries
 //! 3. Edge type filtering: MVCC edge_type_versioned lookup overhead
 //!
+//! 4. Open: a database file with a vector index opened, and its first search,
+//!    with the index restored from the file and built from the vectors (#711)
+//!
 //! A case that times a path another case already times is left out (one-hop
 //! and two-hop patterns: query_bench; the same paths at larger sizes or
 //! counts), which keeps CodSpeed's run short.
@@ -24,6 +27,13 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 use grafeo_engine::GrafeoDB;
+
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+mod support;
+
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+#[path = "../tests/common/rewrite.rs"]
+mod rewrite;
 
 // ============================================================================
 // Setup helpers
@@ -237,6 +247,118 @@ fn bench_edge_filter_any(c: &mut Criterion) {
 }
 
 // ============================================================================
+// Open benchmarks
+// ============================================================================
+
+/// The nodes of the open benchmarks' file. The release notes' figure is measured once, natively,
+/// with this set to 100,000 (`cargo bench --all-features -p grafeo-engine --bench
+/// regression_bench -- regression_open_`); CI keeps 2,000, where a build from the vectors still
+/// stands out against the open and CodSpeed's run stays short.
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+const OPEN_NODES: usize = 2_000;
+
+/// The dimensions of each vector of the open benchmarks.
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+const OPEN_DIMENSIONS: usize = 128;
+
+/// A database file at `path` of [`OPEN_NODES`] `:Doc` nodes with seeded vectors under a vector
+/// index, closed, so its last checkpoint saved the index.
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+fn write_vector_file(path: &std::path::Path) {
+    let db = GrafeoDB::open(path).unwrap();
+    let mut random = support::Xorshift::new(0x0BE7_5EED_0711);
+    let vectors: Vec<Vec<f32>> = (0..OPEN_NODES)
+        .map(|_| {
+            (0..OPEN_DIMENSIONS)
+                .map(|_| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "a value below 2^24 is exact in an f32"
+                    )]
+                    let value = random.below(1 << 24) as f32 / 16_777_216.0;
+                    value
+                })
+                .collect()
+        })
+        .collect();
+    db.batch_create_nodes("Doc", "embedding", vectors).unwrap();
+    db.create_vector_index(
+        "Doc",
+        "embedding",
+        Some(OPEN_DIMENSIONS),
+        Some("euclidean"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    db.close().unwrap();
+}
+
+/// Moves the saved vector index of the file at `path` to another epoch, so an open builds the
+/// index from the vectors instead of restoring it.
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+fn unsave_vector_index(path: &std::path::Path) {
+    use grafeo_common::storage::SectionType;
+    use grafeo_core::graph::rowgroup::saved::{encode_meta, read_meta};
+
+    let manager = grafeo_storage::file::GrafeoFileManager::open(path, None).unwrap();
+    let mut meta = manager
+        .read_image(|image| {
+            read_meta(
+                image
+                    .section_source(SectionType::VectorStore)
+                    .expect("a VectorStore section")
+                    .as_ref(),
+            )
+        })
+        .unwrap();
+    manager.close().unwrap();
+    meta.epoch += 1;
+    let bytes = encode_meta(&meta).unwrap();
+    rewrite::rewrite_section(path, SectionType::VectorStore, |section| {
+        section
+            .chunks
+            .last_mut()
+            .expect("the metadata chunk, last")
+            .1 = bytes;
+    });
+}
+
+/// A read-only open of the file at `path` and its first search; read-only, so no iteration
+/// writes the file.
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+fn open_and_search(path: &std::path::Path, query: &[f32]) -> GrafeoDB {
+    let db = GrafeoDB::open_read_only(path).unwrap();
+    black_box(
+        db.vector_search("Doc", "embedding", query, 10, None, None)
+            .unwrap(),
+    );
+    db
+}
+
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+fn bench_open_vector_index(c: &mut Criterion) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("saved.grafeo");
+    let rebuilt = dir.path().join("rebuilt.grafeo");
+    write_vector_file(&saved);
+    std::fs::copy(&saved, &rebuilt).unwrap();
+    unsave_vector_index(&rebuilt);
+    let query = vec![0.5_f32; OPEN_DIMENSIONS];
+
+    let mut group = c.benchmark_group("open");
+    group.sample_size(10);
+    group.bench_function("regression_open_saved_vector_index_2k", |b| {
+        b.iter_with_large_drop(|| open_and_search(&saved, &query));
+    });
+    group.bench_function("regression_open_rebuilt_vector_index_2k", |b| {
+        b.iter_with_large_drop(|| open_and_search(&rebuilt, &query));
+    });
+    group.finish();
+}
+
+// ============================================================================
 // Groups and main
 // ============================================================================
 
@@ -255,4 +377,15 @@ criterion_group!(
     bench_edge_filter_any,
 );
 
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+criterion_group!(open_benches, bench_open_vector_index);
+
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+criterion_main!(
+    multihop_benches,
+    repeated_benches,
+    edge_filter_benches,
+    open_benches
+);
+#[cfg(not(all(feature = "vector-index", feature = "grafeo-file")))]
 criterion_main!(multihop_benches, repeated_benches, edge_filter_benches);

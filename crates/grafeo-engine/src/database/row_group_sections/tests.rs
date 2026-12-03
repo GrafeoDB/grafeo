@@ -196,7 +196,8 @@ impl Database {
             &database.catalog,
             #[cfg(feature = "triple-store")]
             &database.rdf_store,
-        )?;
+        )?
+        .take_history();
         restore_row_group_history(&database.root, &database.transaction_manager, history);
         continue_row_group_epochs(&database.root, &database.transaction_manager);
         Ok(database)

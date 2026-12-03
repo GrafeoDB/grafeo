@@ -632,7 +632,8 @@ mod file {
                         &database.catalog,
                         #[cfg(feature = "triple-store")]
                         &database.rdf_store,
-                    )?;
+                    )?
+                    .take_history();
                     assert_eq!(history, None, "no history is kept");
                     Ok(database)
                 })

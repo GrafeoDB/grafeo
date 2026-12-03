@@ -1028,6 +1028,10 @@ pub struct TransactionManager {
     /// file lacks.
     #[cfg(feature = "grafeo-file")]
     checkpointed_count: AtomicU64,
+    /// The `change_count` the open's own change made it (see
+    /// [`count_open_change`](Self::count_open_change)), 0 when it made none.
+    #[cfg(feature = "grafeo-file")]
+    open_change: AtomicU64,
     /// Number of currently active transactions (for fast-path conflict skip).
     active_count: AtomicU64,
     /// The open transactions and the claim indexes (see [`Registry`]).
@@ -2133,6 +2137,24 @@ impl TransactionManager {
         self.change_count.load(Ordering::Acquire) > self.checkpointed_count.load(Ordering::Acquire)
     }
 
+    /// Counts a change a completed open made itself: a vector index it
+    /// built from the rows because its file did not give it, which the next
+    /// checkpoint saves (#711). Taken in the publish turn, as a commit counts
+    /// its change.
+    pub(crate) fn count_open_change(&self) {
+        let _turn = self.publish_turn.lock();
+        let count = self.change_count.fetch_add(1, Ordering::AcqRel) + 1;
+        self.open_change.store(count, Ordering::Release);
+    }
+
+    /// Whether the open's own change is the only one no checkpoint covers:
+    /// no commit with changes came after it, and no checkpoint since.
+    pub(crate) fn only_the_open_changed(&self) -> bool {
+        let count = self.change_count.load(Ordering::Acquire);
+        count == self.open_change.load(Ordering::Acquire)
+            && count > self.checkpointed_count.load(Ordering::Acquire)
+    }
+
     /// The committed changes counted so far: what a checkpoint taken now
     /// covers, read while it holds commits off.
     pub(crate) fn change_count(&self) -> u64 {
@@ -2201,6 +2223,8 @@ impl TransactionManager {
             change_count: AtomicU64::new(0),
             #[cfg(feature = "grafeo-file")]
             checkpointed_count: AtomicU64::new(0),
+            #[cfg(feature = "grafeo-file")]
+            open_change: AtomicU64::new(0),
             active_count: AtomicU64::new(0),
             transactions: RwLock::new(registry),
             idle_gate: Mutex::new(()),

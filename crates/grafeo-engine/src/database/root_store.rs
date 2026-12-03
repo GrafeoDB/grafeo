@@ -256,15 +256,14 @@ impl RootStore for RowGroupStore {
             grafeo_core::graph::rdf::RdfStore,
         >,
     ) -> grafeo_common::utils::error::Result<super::sections::LoadedSections> {
-        let history = super::row_group_sections::load_row_group_sections(
+        super::row_group_sections::load_row_group_sections(
             image,
             file,
             store,
             catalog,
             #[cfg(feature = "triple-store")]
             rdf_store,
-        )?;
-        Ok(super::sections::LoadedSections::with_history(history))
+        )
     }
 
     /// Each replayed commit gets an epoch of its own, as a commit of the

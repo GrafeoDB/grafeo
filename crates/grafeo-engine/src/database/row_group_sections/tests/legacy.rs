@@ -130,7 +130,7 @@ fn read_0_6(path: &Path) -> Result<Database> {
             #[cfg(feature = "triple-store")]
             &database.rdf_store,
         )
-        .map(|history| assert_eq!(history, None, "a fixture keeps no history"))
+        .map(|mut loaded| assert_eq!(loaded.take_history(), None, "a fixture keeps no history"))
     })?;
     database
         .root

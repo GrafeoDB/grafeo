@@ -1096,6 +1096,8 @@ impl Open {
         // They run unrefused: an open never refuses (O1), and a rebuild's
         // reads of cold columns thaw them whatever the limit.
         #[cfg(feature = "grafeo-file")]
+        let built_unsaved = loaded_sections.built_unsaved();
+        #[cfg(feature = "grafeo-file")]
         match db.store.clone() {
             Some(store) => store.with_unrefused(|| db.finish_load(loaded_sections)),
             None => db.finish_load(loaded_sections),
@@ -1211,6 +1213,13 @@ impl Open {
         db.open_warnings = db.open_warnings_after_open(undetected_memory(budget, detected_memory));
         for warning in &db.open_warnings {
             grafeo_common::grafeo_warn!("{warning}");
+        }
+        // A vector index the open built in place of a saved one is a change
+        // the next read-write close or checkpoint saves, counted once the
+        // open has completed: an open that fails writes nothing.
+        #[cfg(feature = "grafeo-file")]
+        if built_unsaved {
+            db.transaction_manager.count_open_change();
         }
         Ok(db)
     }
@@ -1595,6 +1604,19 @@ impl Open {
         }
         self.wal = Some(wal);
         Ok(())
+    }
+
+    /// Whether the file lacks a committed change: one no checkpoint covers,
+    /// except the open's own (a vector index it built) once a read met
+    /// damage in the file, so that a damaged file is left as it was. A user's
+    /// change is saved as always.
+    #[cfg(feature = "grafeo-file")]
+    fn has_unsaved_changes(
+        transaction_manager: &TransactionManager,
+        fm: &GrafeoFileManager,
+    ) -> bool {
+        transaction_manager.changed_since_checkpoint()
+            && !(fm.corruption_met() && transaction_manager.only_the_open_changed())
     }
 
     /// Whether a cursor needs the sidecar WAL of `fm` after `close()`: it
@@ -2802,7 +2824,7 @@ impl Open {
             #[cfg(not(feature = "wal"))]
             let log_ahead = false;
             let nothing_new = !log_ahead
-                && !self.transaction_manager.changed_since_checkpoint()
+                && !Self::has_unsaved_changes(&self.transaction_manager, fm)
                 && self.transaction_manager.active_count() == 0
                 && !self.cursor_needs_wal(fm);
             let (flush_result, _held) = if nothing_new {
@@ -3255,7 +3277,10 @@ impl Open {
             // checkpoint is the interval's work.
             let changed: Option<Box<dyn Fn() -> bool + Send>> = if log.is_none() {
                 let changed_tm = Arc::clone(&self.transaction_manager);
-                Some(Box::new(move || changed_tm.changed_since_checkpoint()))
+                let changed_fm = Arc::clone(fm);
+                Some(Box::new(move || {
+                    Self::has_unsaved_changes(&changed_tm, &changed_fm)
+                }))
             } else {
                 None
             };

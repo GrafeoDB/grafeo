@@ -130,11 +130,15 @@ public sealed class CloseTests : IDisposable
 
         view.Dispose();
         stream.Dispose();
-        transaction.Dispose();
         graph.Dispose();
 
-        using var reopened = GrafeoDB.Open(Path.Combine(_dir, "amsterdam.grafeo"));
-        Assert.Equal(2, reopened.NodeCount); // the transaction open across Dispose left nothing
+        // The transaction stays alive on purpose: Dispose revoked it, so it holds nothing, and
+        // the file reopens while it is held, with nothing it wrote.
+        var held = Assert.ThrowsAny<GrafeoException>(() => transaction.Execute(query));
+        Assert.Contains("GRAFEO-T007", held.Message);
+        using (var reopened = GrafeoDB.Open(Path.Combine(_dir, "amsterdam.grafeo")))
+            Assert.Equal(2, reopened.NodeCount); // the transaction open across Dispose left nothing
+        transaction.Dispose();
     }
 
     /// <summary>Opens the database and a stream on it, reads one row, and lets go of both

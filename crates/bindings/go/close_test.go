@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -254,6 +253,27 @@ func TestWhatAClosedDatabaseHandedOutFailsWithT007(t *testing.T) {
 	}
 	stream.Close()
 	view.Close()
+	graph.Close()
+
+	// The transaction stays alive on purpose: Close revoked it, so it holds
+	// nothing, and the file reopens while it is held, with nothing it wrote.
+	if _, err := tx.Execute(query); !isClosedError(err) {
+		t.Fatalf("the held transaction: %s", errorText(err))
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count, err := reopened.NodeCount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Errorf("the transaction open across Close left %d nodes, want 2", count)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	// The refused commit kept the C transaction; the finalizer frees it once.
 	if tx.handle == nil {
@@ -264,18 +284,4 @@ func TestWhatAClosedDatabaseHandedOutFailsWithT007(t *testing.T) {
 		t.Fatal("the transaction still holds its C handle")
 	}
 	tx.free()
-	runtime.GC()
-
-	reopened, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	count, err := reopened.NodeCount()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if count != 2 {
-		t.Errorf("the transaction open across Close left %d nodes, want 2", count)
-	}
 }

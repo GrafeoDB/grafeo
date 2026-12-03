@@ -499,63 +499,105 @@ fn a_released_file_with_a_damaged_later_chunk_is_refused_and_left_as_it_was() {
     );
 }
 
-/// Meets a corruption through the file's own read path, as a read after the open does that
-/// finds a damaged chunk.
-fn meet_a_corruption(db: &GrafeoDB, path: &Path) {
+/// The two kinds of damage a read after the open meets, the kinds that keep the file as it was.
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    /// A chunk damaged on disk, which its checksum sees: an `Error::Corruption`.
+    OnDisk,
+    /// A section whose bytes pass their checksums but do not decode: an `Error::Serialization`.
+    Undecodable,
+}
+
+const DAMAGES: [Damage; 2] = [Damage::OnDisk, Damage::Undecodable];
+
+/// A file whose saved index is of another epoch, so the open reads only its metadata chunk and
+/// builds the index from the rows, holding the damage the read after the open meets: for
+/// `OnDisk`, a piece of the saved index damaged on disk.
+fn file_with(damage: Damage) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docs.grafeo");
+    write_docs(&path, false);
+    rewrite_vector_meta(&path, |meta| meta.epoch += 1);
+    if let Damage::OnDisk = damage {
+        damage_a_piece_on_disk(&path);
+    }
+    (dir, path)
+}
+
+/// Reads the `VectorStore` section through the file's own read path, after the open, and meets
+/// `damage`: the damaged piece fails its checksum, or every chunk fetches and the reader refuses
+/// the section's bytes, as it does a section of another version's.
+fn meet(db: &GrafeoDB, path: &Path, damage: Damage) {
+    use grafeo_common::utils::error::Error;
+
     #[expect(
         deprecated,
         reason = "the read path of the file is the manager's alone"
     )]
     let manager = db.file_manager().expect("a database with a file");
     let error = manager
-        .read_image(|_| {
-            Err::<(), _>(grafeo_common::utils::error::Error::corruption(
-                "a damaged chunk met after the open",
+        .read_image(|image| {
+            let source = image
+                .section_source(SectionType::VectorStore)
+                .expect("a VectorStore section");
+            for at in 0..source.chunks().len() {
+                source.fetch(at)?;
+            }
+            Err::<(), _>(Error::Serialization(
+                "section VectorStore: written by another version".to_string(),
             ))
         })
         .unwrap_err();
-    let grafeo_common::utils::error::Error::Corruption(corruption) = &error else {
-        panic!("a corruption: {error}")
-    };
-    assert_eq!(corruption.file.as_deref(), Some(path), "it names the file");
+    match (damage, &error) {
+        (Damage::OnDisk, Error::Corruption(corruption)) => {
+            assert_eq!(corruption.file.as_deref(), Some(path), "it names the file");
+        }
+        (Damage::Undecodable, Error::Serialization(_)) => {}
+        _ => panic!("{damage:?}: {error:?}"),
+    }
 }
 
-/// A read-write open of a released file builds its index; a corruption met at a read after the
-/// open keeps the close from saving it, so the file stays byte for byte as it was.
+/// An open that builds the index; damage met at a read after the open, of either kind, keeps the
+/// close from saving it, so the file stays byte for byte as it was.
 #[test]
-fn a_corruption_met_at_a_read_keeps_the_close_from_saving_the_built_index() {
-    let (_dir, path) = released();
-    let before = std::fs::read(&path).unwrap();
-    let db = open(&path);
-    assert!(searches(&db, "emb").iter().all(|hits| hits.len() == 5));
-    meet_a_corruption(&db, &path);
-    db.close().unwrap();
-    drop(db);
-    assert!(
-        std::fs::read(&path).unwrap() == before,
-        "the close saved the index after a corruption"
-    );
+fn damage_met_at_a_read_keeps_the_close_from_saving_the_built_index() {
+    for damage in DAMAGES {
+        let (_dir, path) = file_with(damage);
+        let before = std::fs::read(&path).unwrap();
+        let db = open(&path);
+        assert!(searches(&db, "emb").iter().all(|hits| hits.len() == 5));
+        meet(&db, &path, damage);
+        db.close().unwrap();
+        drop(db);
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "{damage:?}: the close saved the index after the read met damage"
+        );
+    }
 }
 
-/// After a corruption, a write the user makes still reaches the file at the close, as any
-/// write does.
+/// After a read meets damage, of either kind, a write the user makes still reaches the file at
+/// the close, as any write does.
 #[test]
-fn after_a_corruption_a_write_still_reaches_the_file() {
-    let (_dir, path) = released();
-    let db = open(&path);
-    meet_a_corruption(&db, &path);
-    db.execute("INSERT (:Doc {n: 1000, emb: vector([1.0, 2.0, 3.0])})")
-        .unwrap();
-    db.close().unwrap();
-    drop(db);
-    let reopened = GrafeoDB::open_read_only(&path).unwrap();
-    assert_eq!(
-        reopened
-            .execute("MATCH (d:Doc {n: 1000}) RETURN count(d)")
-            .unwrap()
-            .rows()[0][0],
-        grafeo_common::types::Value::Int64(1)
-    );
+fn after_damage_a_write_still_reaches_the_file() {
+    for damage in DAMAGES {
+        let (_dir, path) = file_with(damage);
+        let db = open(&path);
+        meet(&db, &path, damage);
+        db.execute("INSERT (:Doc {n: 1000, emb: vector([1.0, 2.0, 3.0])})")
+            .unwrap();
+        db.close().unwrap();
+        drop(db);
+        let reopened = GrafeoDB::open_read_only(&path).unwrap();
+        assert_eq!(
+            reopened
+                .execute("MATCH (d:Doc {n: 1000}) RETURN count(d)")
+                .unwrap()
+                .rows()[0][0],
+            grafeo_common::types::Value::Int64(1),
+            "{damage:?}"
+        );
+    }
 }
 
 /// An open that fails, at any point failure injection reaches, leaves the file as it was,

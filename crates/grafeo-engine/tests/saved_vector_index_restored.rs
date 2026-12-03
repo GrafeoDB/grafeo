@@ -5,6 +5,9 @@
 //! is dropped. `compact()` collects before it checkpoints, so its section holds no node the
 //! collect took out. Crashes run in a child process that exits without `close()`.
 //!
+//! The scenarios with a transaction open while a checkpoint writes need the
+//! `testing-statement-injection` hook `during_next_checkpoint_write`, a no-op without it.
+//!
 //! The oracle of "restored, not built": every member's lists equal the lists before the close.
 //! A build from the rows gives other lists, because the vectors of some nodes changed after
 //! the index was built ([`a_build_from_the_rows_gives_other_lists`]).
@@ -31,7 +34,7 @@ use grafeo_core::graph::rowgroup::saved::{
     SavedDefinition, SavedMeta, encode_meta, read_meta, read_vector_index,
 };
 use grafeo_core::index::vector::{
-    DistanceMetric, HnswConfig, HnswIndex, SavedNode, VectorIndexKind, compute_distance,
+    DistanceMetric, HnswConfig, HnswIndex, SavedNode, VectorIndexKind,
 };
 use grafeo_engine::{Config, GrafeoDB};
 use grafeo_storage::file::GrafeoFileManager;
@@ -125,7 +128,10 @@ fn assert_links_whole(forms: &BTreeMap<u64, SavedNode>) {
 
 /// The five docs nearest to `embedding(n, 0)` for each `n` below `DOCS`, by a scan of every
 /// doc's vector: what `nearest` finds where the index search is exact.
+#[cfg(feature = "testing-statement-injection")]
 fn exact_nearest(db: &GrafeoDB) -> Vec<Vec<u64>> {
+    use grafeo_core::index::vector::compute_distance;
+
     let result = db.execute("MATCH (d:Doc) RETURN id(d), d.emb").unwrap();
     let docs: Vec<(u64, Vec<f32>)> = result
         .rows()
@@ -305,6 +311,7 @@ fn crash_after(scenario: &str, path: &Path) {
 }
 
 /// Where a child writes the saved forms it saw.
+#[cfg(feature = "testing-statement-injection")]
 fn forms_file(path: &Path) -> PathBuf {
     path.with_extension("forms")
 }
@@ -333,6 +340,7 @@ fn crash_child() {
         // it; doc 3's vector set before it, so the checkpoint writes the docs' row group with
         // the links to the insert. The forms the index held after the checkpoint go to the
         // forms file.
+        #[cfg(feature = "testing-statement-injection")]
         "rolled_back" | "committed" => {
             db.execute(&format!(
                 "MATCH (d:Doc {{n: 3}}) SET d.emb = {}",
@@ -376,6 +384,7 @@ fn crash_child() {
         }
         // Doc 5's vector set in an open transaction while the second checkpoint writes,
         // rolled back after it.
+        #[cfg(feature = "testing-statement-injection")]
         "set_rolled_back" => {
             let session = std::rc::Rc::new(std::cell::RefCell::new(db.session()));
             let writer = std::rc::Rc::clone(&session);
@@ -393,6 +402,7 @@ fn crash_child() {
         }
         // The vectors of docs 0 to K - 1 set in an open transaction while the second
         // checkpoint writes, committed after it.
+        #[cfg(feature = "testing-statement-injection")]
         other if other.starts_with("set_window:") => {
             let count: u64 = other["set_window:".len()..].parse().unwrap();
             let session = std::rc::Rc::new(std::cell::RefCell::new(db.session()));
@@ -537,6 +547,7 @@ fn a_definition_changed_after_the_checkpoint_is_built_from_the_rows() {
 }
 
 /// The saved forms the child wrote: id and `SavedNode` debug text.
+#[cfg(feature = "testing-statement-injection")]
 fn written_forms(path: &Path) -> BTreeMap<u64, String> {
     std::fs::read_to_string(forms_file(path))
         .unwrap()
@@ -549,11 +560,13 @@ fn written_forms(path: &Path) -> BTreeMap<u64, String> {
 }
 
 /// Whether `text`, a saved form's debug text, names one of `ids`.
+#[cfg(feature = "testing-statement-injection")]
 fn names_any(text: &str, ids: &[u64]) -> bool {
     ids.iter().any(|id| text.contains(&format!("NodeId({id})")))
 }
 
 /// A copy of everything in `from` (a database and its WAL directory) in `to`.
+#[cfg(feature = "testing-statement-injection")]
 fn copy_files(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -572,6 +585,7 @@ fn copy_files(from: &Path, to: &Path) {
 /// is reachable), keeps every other node with no listed neighbour as saved, and searches as
 /// a scan of the rows does; the same file opened twice gives the same index; a checkpoint and
 /// another open then restore that index again, not one built from the rows.
+#[cfg(feature = "testing-statement-injection")]
 #[test]
 fn a_rollback_during_a_checkpoint_leaves_no_link_to_its_insert() {
     let dir = tempfile::tempdir().unwrap();
@@ -632,6 +646,7 @@ fn a_rollback_during_a_checkpoint_leaves_no_link_to_its_insert() {
 
 /// An insert a checkpoint saw while it wrote and that committed after it: replay inserts it,
 /// so the reopened index holds it, finds it, and every link leads to a member.
+#[cfg(feature = "testing-statement-injection")]
 #[test]
 fn an_insert_committed_after_the_checkpoint_is_linked_after_replay() {
     let dir = tempfile::tempdir().unwrap();
@@ -746,6 +761,7 @@ fn after_a_failed_checkpoint_the_next_one_reopens_as_saved() {
 /// A vector set while a checkpoint wrote and rolled back after it: the saved index holds the
 /// new vector's place, the rows the old vector, so the open takes the node again from the
 /// rows and the index holds the old vector.
+#[cfg(feature = "testing-statement-injection")]
 #[test]
 fn a_vector_set_and_rolled_back_during_a_checkpoint_is_taken_from_the_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -858,6 +874,7 @@ fn a_saved_index_of_another_definition_is_built_from_the_rows() {
 /// opens with every link leading to a member, every member reachable, the new vectors held,
 /// the searches exact, and the same index as a copy of the file; after a checkpoint and a
 /// reopen as well.
+#[cfg(feature = "testing-statement-injection")]
 #[test]
 fn a_file_just_below_and_just_above_the_listed_share_opens_whole() {
     let window = |count: u64| {

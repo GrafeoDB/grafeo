@@ -311,7 +311,7 @@ fn the_registered_consumers_report_the_store_and_its_indexes() {
         )),
     );
     let manager = BufferManager::with_budget(1 << 30);
-    super::register_row_group_consumers(
+    let _consumers = super::register_row_group_consumers(
         &manager,
         &database.root,
         #[cfg(feature = "vector-index")]
@@ -475,7 +475,7 @@ mod consumers {
         assert!(newest.iter().all(|id| id.as_u64() >= ROW_GROUP));
         assert_eq!(database.root.append_node_group(), Some(1));
         let manager = BufferManager::with_budget(1 << 20);
-        register_row_group_consumers(
+        let _consumers = register_row_group_consumers(
             &manager,
             &database.root,
             Some(std::sync::Arc::new(

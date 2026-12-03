@@ -237,34 +237,6 @@ impl std::fmt::Debug for Attached {
     }
 }
 
-/// The memory consumers registered for a store, each by its manager and
-/// name: unregistered when the store drops, so a consumer that reads the
-/// store (weakly) leaves the manager with it.
-#[derive(Default)]
-pub(super) struct Registered(Mutex<Vec<(Arc<BufferManager>, &'static str)>>);
-
-impl Registered {
-    /// Notes the consumer `name` of `manager`.
-    pub(super) fn add(&self, manager: &Arc<BufferManager>, name: &'static str) {
-        self.0.lock().push((Arc::clone(manager), name));
-    }
-}
-
-impl Drop for Registered {
-    fn drop(&mut self) {
-        for (manager, name) in self.0.get_mut().drain(..) {
-            manager.unregister_consumer(name);
-        }
-    }
-}
-
-impl std::fmt::Debug for Registered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<&str> = self.0.lock().iter().map(|(_, name)| *name).collect();
-        f.debug_tuple("Registered").field(&names).finish()
-    }
-}
-
 /// The bytes the store's cold columns gained and freed as reads decoded
 /// them, since the account last folded them in (see the module docs), with
 /// the grant those thaws took.

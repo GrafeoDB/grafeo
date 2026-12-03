@@ -1489,9 +1489,6 @@ pub struct RowGroupStore {
     /// The buffer manager its grants come from, once a database attaches
     /// one (`account`).
     memory: account::Attached,
-    /// The memory consumers a database registered for it, unregistered when
-    /// it drops.
-    registered: account::Registered,
     /// The database's planning generation, which a large move of a count
     /// moves, once a database attaches it.
     planning: std::sync::OnceLock<Arc<AtomicU64>>,
@@ -1601,13 +1598,6 @@ impl RowGroupStore {
     /// The planning generation, for a named graph built for this store.
     fn planning_generation(&self) -> Option<&Arc<AtomicU64>> {
         self.planning.get()
-    }
-
-    /// Unregisters the memory consumer `name` from `manager` when the store
-    /// drops: a consumer that reads the store holds it weakly, and leaves
-    /// with it.
-    pub fn unregister_on_drop(&self, manager: &Arc<BufferManager>, name: &'static str) {
-        self.registered.add(manager, name);
     }
 
     /// Runs `f` with this store's reads' thaws, and its named graphs',

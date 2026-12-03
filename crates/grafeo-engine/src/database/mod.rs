@@ -172,6 +172,9 @@ pub(crate) struct Open {
     pub(super) transaction_manager: Arc<TransactionManager>,
     /// Unified buffer manager.
     pub(super) buffer_manager: Arc<BufferManager>,
+    /// The consumers of the stores' memory it registered with the buffer
+    /// manager, which holds them weakly: they go with the database.
+    consumers: Vec<Arc<dyn grafeo_common::memory::MemoryConsumer>>,
     /// Write-ahead log manager (if durability is enabled).
     #[cfg(feature = "wal")]
     pub(super) wal: Option<Arc<grafeo_storage::wal::Wal>>,
@@ -1031,6 +1034,7 @@ impl Open {
             rdf_store,
             transaction_manager,
             buffer_manager,
+            consumers: Vec::new(),
             #[cfg(feature = "wal")]
             wal,
             query_cache,
@@ -1264,6 +1268,7 @@ impl Open {
             rdf_store,
             transaction_manager,
             buffer_manager,
+            consumers: Vec::new(),
             #[cfg(feature = "wal")]
             wal: None,
             query_cache,
@@ -1377,6 +1382,7 @@ impl Open {
             rdf_store,
             transaction_manager,
             buffer_manager,
+            consumers: Vec::new(),
             #[cfg(feature = "wal")]
             wal: None,
             query_cache,
@@ -3033,7 +3039,7 @@ impl Open {
         // vector indexes, whose embedding columns spill into the open's
         // vector cache, and its text indexes.
         if let Some(store) = self.store.as_ref() {
-            row_group_spill::register_row_group_consumers(
+            self.consumers = row_group_spill::register_row_group_consumers(
                 &self.buffer_manager,
                 store,
                 #[cfg(all(feature = "wal", feature = "vector-index"))]
@@ -3064,9 +3070,10 @@ impl Open {
         #[cfg(feature = "triple-store")]
         {
             let rdf = grafeo_core::graph::rdf::RdfStoreSection::new(Arc::clone(&self.rdf_store));
-            self.buffer_manager.register_consumer(Arc::new(
-                section_consumer::SectionConsumer::new(Arc::new(rdf)),
-            ));
+            let consumer: Arc<dyn grafeo_common::memory::MemoryConsumer> =
+                Arc::new(section_consumer::SectionConsumer::new(Arc::new(rdf)));
+            self.buffer_manager.register_consumer(Arc::clone(&consumer));
+            self.consumers.push(consumer);
         }
 
         // Ring index: always too, as a ring may be built after the open; it
@@ -3078,9 +3085,10 @@ impl Open {
             // the mapped bytes back onto the heap, so a spill would free
             // nothing. The consumer reports it cannot spill until the ring
             // reads from a file.
-            self.buffer_manager.register_consumer(Arc::new(
-                section_consumer::SectionConsumer::new(Arc::new(ring)),
-            ));
+            let consumer: Arc<dyn grafeo_common::memory::MemoryConsumer> =
+                Arc::new(section_consumer::SectionConsumer::new(Arc::new(ring)));
+            self.buffer_manager.register_consumer(Arc::clone(&consumer));
+            self.consumers.push(consumer);
         }
 
         // CDC log: register as memory consumer so the buffer manager can
@@ -3674,16 +3682,9 @@ impl Drop for Open {
         if let Err(e) = self.close() {
             grafeo_error!("Error closing database: {}", e);
         }
-        // The RDF and CDC consumers hold their stores, whose grants hold the
-        // buffer manager: unregistered here, so the manager, and the spill
-        // directory it removes when it drops, go with the database.
-        #[cfg(feature = "triple-store")]
-        {
-            self.buffer_manager.unregister_consumer("section:RdfStore");
-            self.buffer_manager.unregister_consumer("section:RdfRing");
-        }
-        #[cfg(feature = "cdc")]
-        self.buffer_manager.unregister_consumer("cdc_log");
+        // The buffer manager holds its consumers weakly, so they, the stores
+        // they hold and the manager with its spill directory go with the
+        // database's fields.
     }
 }
 

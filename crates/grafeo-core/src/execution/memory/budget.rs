@@ -117,12 +117,15 @@ impl Drop for OperatorGrant {
 /// An operator's memory consumer, registered with the buffer manager under a
 /// name of its own (see [`OperatorMemoryContext::consumer_name`]) and
 /// unregistered when this drops: one operator's end, or its failure, never
-/// unregisters another's.
+/// unregisters another's. It owns the consumer, which the manager holds
+/// weakly.
 pub struct ConsumerRegistration {
     /// The manager it is registered with.
     buffer_manager: Arc<BufferManager>,
     /// The consumer's name, its own.
     name: String,
+    /// The consumer, alive while the operator is.
+    _consumer: Arc<dyn grafeo_common::memory::buffer::MemoryConsumer>,
 }
 
 impl ConsumerRegistration {
@@ -560,10 +563,11 @@ impl OperatorMemoryContext {
         consumer: Arc<dyn grafeo_common::memory::buffer::MemoryConsumer>,
     ) -> ConsumerRegistration {
         let name = consumer.name().to_string();
-        self.buffer_manager.register_consumer(consumer);
+        self.buffer_manager.register_consumer(Arc::clone(&consumer));
         ConsumerRegistration {
             buffer_manager: Arc::clone(&self.buffer_manager),
             name,
+            _consumer: consumer,
         }
     }
 

@@ -4870,7 +4870,8 @@ impl GrafeoDB {
     /// # Deprecated
     ///
     /// Its writes skip the WAL, transactions and change capture, so a crash
-    /// or a rollback loses them unnoticed. Write through a session or the
+    /// or a rollback loses them unnoticed, and reads through the database see
+    /// such a write only after the database's next commit. Write through a session or the
     /// direct API and read through [`snapshot`](Self::snapshot). Code that
     /// denies deprecated items no longer builds with it:
     ///

@@ -507,6 +507,7 @@ mod statement_memory_scope;
 mod statement_without_a_result;
 mod statement_writes;
 mod storage_tier_overrides;
+mod store_writes_publish_at_the_next_commit;
 mod stored_config;
 mod stored_procedure_arguments;
 mod stored_procedure_bodies;

@@ -167,7 +167,9 @@ echo "  Gzip:   $(( GZ_SIZE / 1024 )) KB"
 # gzipped (one key would hold about 1.5x the memory in a search of one edge
 # pattern and slow the plain shortest path), and the sort of a chunk's
 # adjacency entries by node beside the merge's sort of entries, about 3 KB
-# raw (one sort would allocate per node on the write path).
+# raw (one sort would allocate per node on the write path). Moving the
+# type-independent part of the path budget's map and set growth out of its
+# generic code saved 2,147 bytes raw (343 gzipped).
 if [[ "$FEATURES" == *"full"* ]]; then
     WARN_THRESHOLD=2228224   # 2176 KB
     FAIL_THRESHOLD=2359296   # 2304 KB

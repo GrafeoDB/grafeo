@@ -392,6 +392,7 @@ mod rows_scanned;
 mod rules_against_open_writers;
 mod same_value_deciders;
 mod sampled_degrees;
+mod saved_vector_index_restored;
 mod saved_vector_index_written;
 mod savepoint_undo;
 mod scalar_similarity_functions;

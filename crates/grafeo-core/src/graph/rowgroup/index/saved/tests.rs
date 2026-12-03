@@ -217,7 +217,7 @@ fn written(index: &VectorIndexKind, listed: &[NodeId], max_bytes: u32) -> (Chunk
 fn restored(build: Build, chunks: &Chunks) -> Result<(VectorIndexKind, Vec<NodeId>)> {
     let meta = read_meta(chunks)?;
     let index = empty(build);
-    let listed = read_vector_index(chunks, &meta.indexes[0], &index)?;
+    let listed = read_vector_index(chunks, &meta.indexes[0], &index, None)?;
     Ok((index, listed))
 }
 
@@ -380,8 +380,10 @@ fn pieces_keep_to_their_row_group_and_their_cap() {
     }
 }
 
-/// A listed node's links need not hold: the open derives it again. The
-/// list comes back as written.
+/// A link to a node the image does not hold is accepted only when both
+/// ends are listed: the open takes both again from the rows. One from an
+/// unlisted node is refused as damage, whether its target is listed or
+/// not. The list comes back as written.
 #[test]
 fn links_to_listed_nodes_are_accepted_and_the_list_comes_back() {
     let (index, _) = built(Build::Plain);
@@ -407,15 +409,26 @@ fn links_to_listed_nodes_are_accepted_and_the_list_comes_back() {
         };
         edited.hnsw().restore_saved(id, node);
     }
-    let (chunks, _) = written(&edited, &[gone], 1 << 20);
-    let refused = restored(Build::Plain, &chunks)
-        .map(drop)
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("9999999"), "{refused}");
-    let (chunks, _) = written(&edited, &[gone, NodeId::new(9_999_999)], 1 << 20);
+    let absent = NodeId::new(9_999_999);
+    for (case, listed) in [
+        ("neither end listed", vec![gone]),
+        ("only the target listed", vec![gone, absent]),
+    ] {
+        let (chunks, _) = written(&edited, &listed, 1 << 20);
+        let refused = restored(Build::Plain, &chunks).map(drop).unwrap_err();
+        assert!(
+            matches!(refused, Error::Corruption(_))
+                && refused
+                    .to_string()
+                    .contains(&format!("node {} lists node 9999999", keeper.as_u64())),
+            "{case}: {refused}"
+        );
+    }
+    let mut both = vec![gone, keeper, absent];
+    both.sort_unstable();
+    let (chunks, _) = written(&edited, &both, 1 << 20);
     let (_, listed) = restored(Build::Plain, &chunks).unwrap();
-    assert_eq!(listed, vec![gone, NodeId::new(9_999_999)]);
+    assert_eq!(listed, both);
 }
 
 /// An entry point that is listed and no longer the top node gives way to
@@ -739,10 +752,18 @@ fn an_index_that_breaks_the_rules_is_refused() {
             stray.hnsw().restore_saved(id, hnsw.saved_form(id).unwrap());
         }
     }
+    // The representative, the entry point and the nodes that link to the
+    // representative are listed (as a write that took it out lists them);
+    // the alias is not.
     let listed: Vec<NodeId> = hnsw
         .member_ids()
         .into_iter()
-        .filter(|&id| id == representative || entry == Some(id))
+        .filter(|&id| {
+            id == representative
+                || entry == Some(id)
+                || matches!(hnsw.saved_form(id), Some(SavedNode::Graph { levels, .. })
+                    if levels.iter().flatten().any(|&neighbor| neighbor == representative))
+        })
         .collect();
     let (chunks, _) = written(&stray, &listed, 1 << 20);
     refuse(
@@ -954,6 +975,77 @@ fn metadata_with_level_draws_is_refused() {
             matches!(error, Error::Corruption(_)),
             "{} indexes, {level_draws} draws: {error}",
             indexes.len()
+        );
+    }
+}
+
+/// `chunks` with chunk `at` holding `bytes`.
+fn with_chunk(chunks: &Chunks, at: usize, bytes: &[u8]) -> Chunks {
+    let mut copy = chunks.clone();
+    copy.bytes[at] = Bytes::copy_from_slice(bytes);
+    copy
+}
+
+/// The metadata chunk with a length far past any input, or cut short, is refused before
+/// anything is allocated for it: every string length (the label, the key) refused, every
+/// other varint refused or read.
+#[test]
+fn crafted_lengths_in_the_metadata_are_refused_without_an_allocation() {
+    let (index, _store) = built(Build::Plain);
+    let (chunks, _) = written(&index, &[ids()[5]], 1 << 12);
+    let at = chunks.metas.len() - 1;
+    let bytes = chunks.bytes[at].clone();
+    let strings = grafeo_common::testing::lengths::check_damaged_lengths(&bytes, |damaged| {
+        read_meta(&with_chunk(&chunks, at, damaged))
+    });
+    assert!(strings >= 2, "the label and the key: {strings}");
+    grafeo_common::testing::lengths::check_cuts(&bytes, &[], |cut| {
+        read_meta(&with_chunk(&chunks, at, cut))
+    });
+}
+
+/// Every piece, the list stream and the quantizer stream with a fixed-width or LEB128 count
+/// far past any input, at every offset: refused or read, never allocated for. The list
+/// stream's own count is refused.
+#[test]
+fn crafted_counts_in_the_pieces_and_streams_are_refused_without_an_allocation() {
+    use grafeo_common::testing::lengths::{check_huge_counts, with_huge_u64};
+    let builds = [
+        Build::Plain,
+        Build::Quantized {
+            quantization: QuantizationType::Product { num_subvectors: 4 },
+            threshold: 10,
+        },
+    ];
+    for build in builds {
+        let (index, _store) = built(build);
+        let (chunks, meta) = written(&index, &[ids()[5], ids()[7]], 1 << 12);
+        let code_length = index
+            .as_quantized()
+            .and_then(crate::index::vector::QuantizedHnswIndex::code_length);
+        for (at, chunk) in chunks.metas[..chunks.metas.len() - 1].iter().enumerate() {
+            let bytes = &chunks.bytes[at];
+            let refused = match chunk.kind {
+                ChunkKind::Column => check_huge_counts(bytes, |damaged| {
+                    decode_piece(damaged, chunk.row_start, chunk.row_count, code_length)
+                }),
+                ChunkKind::Stream if chunk.column_id == meta.column => {
+                    check_huge_counts(bytes, decode_list)
+                }
+                ChunkKind::Stream => {
+                    let kind = quantizer_kind(&index).expect("a quantized index");
+                    check_huge_counts(bytes, |damaged| decode_quantizer(damaged, kind))
+                }
+                other => panic!("{build:?}: a chunk of kind {other:?}"),
+            };
+            assert!(refused > 0, "{build:?} {chunk:?}: no crafted count refused");
+        }
+        let list = chunks
+            .position(|chunk| chunk.kind == ChunkKind::Stream && chunk.column_id == meta.column);
+        let damaged = with_huge_u64(&chunks.bytes[list], 0).expect("a count");
+        assert!(
+            matches!(decode_list(&damaged), Err(Error::Corruption(_))),
+            "{build:?}: the list's count"
         );
     }
 }

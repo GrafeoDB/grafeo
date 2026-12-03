@@ -76,6 +76,10 @@ use grafeo_engine::database::BatchEdge;
 use grafeo_engine::{Config, DurabilityMode, GrafeoDB};
 use grafeo_storage::file::GrafeoFileManager;
 
+#[cfg(feature = "vector-index")]
+#[path = "common/rewrite.rs"]
+mod rewrite;
+
 // --- Counting ---------------------------------------------------------------------
 
 /// Counts the bytes held through the global allocator, the most held since
@@ -910,6 +914,72 @@ fn a_topology_that_claims_every_level_allocates_only_for_what_it_holds() {
         "the decode asked for {} bytes at once",
         measured.largest
     );
+}
+
+/// A saved vector index whose metadata claims 64 full row groups (4,194,304 members) allocates
+/// only for what the file holds, and the open builds the index from the rows: an open that sized
+/// the index by the claimed count would ask for hundreds of MiB at once, before any piece is
+/// checked and outside the memory account.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_saved_vector_index_that_claims_huge_groups_allocates_only_for_what_it_holds() {
+    use grafeo_common::storage::SectionType;
+    use grafeo_core::graph::rowgroup::ROWS_PER_GROUP;
+    use grafeo_core::graph::rowgroup::saved::{encode_meta, read_meta};
+
+    const BOUND: usize = 16 << 20;
+
+    let _turn = measuring();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docs.grafeo");
+    {
+        let db = GrafeoDB::with_config(Config::persistent(&path)).unwrap();
+        for (name, emb) in [("Gilfoyle", "[1.0, 0.0]"), ("Dinesh", "[0.0, 1.0]")] {
+            db.execute(&format!(
+                "INSERT (:Doc {{name: '{name}', emb: vector({emb})}})"
+            ))
+            .unwrap();
+        }
+        db.execute("CREATE VECTOR INDEX doc_emb ON :Doc(emb) DIMENSION 2 METRIC 'euclidean'")
+            .unwrap();
+        db.close().unwrap();
+    }
+    let manager = GrafeoFileManager::open(&path, None).unwrap();
+    let mut meta = manager
+        .read_image(|image| {
+            read_meta(
+                image
+                    .section_source(SectionType::VectorStore)
+                    .expect("a VectorStore section")
+                    .as_ref(),
+            )
+        })
+        .unwrap();
+    manager.close().unwrap();
+    meta.indexes[0].groups = (0..64).map(|group| (group, ROWS_PER_GROUP)).collect();
+    let bytes = encode_meta(&meta).unwrap();
+    rewrite::rewrite_section(&path, SectionType::VectorStore, |section| {
+        section
+            .chunks
+            .last_mut()
+            .expect("the metadata chunk, last")
+            .1 = bytes;
+    });
+
+    let (db, measured) = measure(|| GrafeoDB::with_config(Config::persistent(&path)).unwrap());
+    eprintln!("largest request {} bytes", measured.largest);
+    assert!(
+        measured.largest < BOUND,
+        "the open asked for {} at once",
+        mib(measured.largest)
+    );
+    let index = db
+        .store()
+        .unwrap()
+        .get_vector_index("Doc", "emb")
+        .expect("the vector index, built from the rows");
+    assert_eq!(index.len(), 2, "both docs are in the index");
+    db.close().unwrap();
 }
 
 /// What an import holds at its peak beyond the snapshot it is given: the

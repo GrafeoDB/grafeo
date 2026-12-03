@@ -1,8 +1,8 @@
 //! The `VectorStore` section (version 4) a checkpoint writes (#711): every
 //! vector index of every graph, tied to the catalog's record of it, reusing
 //! the pieces of an index that did not change, encrypted as every chunk, and
-//! written by a save and a full backup too. The open does not read it yet:
-//! it builds the indexes from the rows as before.
+//! written by a save and a full backup too. The open restores the indexes
+//! from it: `saved_vector_index_restored.rs`.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main saved_vector_index_written::

@@ -39,10 +39,12 @@
 //! All little-endian.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use grafeo_common::memory::buffer::BufferManager;
 use grafeo_common::storage::catalog_record::IndexKindRecord;
 use grafeo_common::storage::section::{ChunkKind, ChunkMeta, SectionSink, SectionSource};
 use grafeo_common::storage::{ChunkCaps, ChunkStreamWriter, read_stream};
@@ -778,7 +780,15 @@ pub fn write_vector_index(
         column,
         quantizer_column,
     };
-    write_index(sink, target, index, listed.to_vec(), saving, None, caps)
+    write_index(
+        sink,
+        target,
+        index,
+        listed.to_vec(),
+        || saving.finish(),
+        None,
+        caps,
+    )
 }
 
 /// Where an index's chunks go: its graph, its column and its quantizer
@@ -844,9 +854,10 @@ impl Reusable {
     }
 }
 
-/// Writes `index` as `target` while `saving` lists what writes change in
-/// it. With `reusable` (and `changed`, the node row groups whose content
-/// for the index changed since that image), a group that did not change,
+/// Writes `index` as `target` while a save lists what writes change in
+/// it, until `finish_saving` ends it. With `reusable` (and `changed`, the
+/// node row groups whose content for the index changed since that image),
+/// a group that did not change,
 /// and whose count that image's entry holds, reuses its pieces there while
 /// the quantizer is the one saved there (the stream reused then too); every
 /// other group's members are written, read a group at a time. The list
@@ -858,7 +869,7 @@ pub(super) fn write_index(
     target: IndexColumns,
     index: &VectorIndexKind,
     mut listed: Vec<NodeId>,
-    saving: crate::index::vector::SavingGuard<'_>,
+    finish_saving: impl FnOnce() -> Vec<u64>,
     reusable: Option<(Reusable, &dyn Fn(u64) -> bool)>,
     caps: ChunkCaps,
 ) -> Result<WrittenIndex> {
@@ -978,7 +989,7 @@ pub(super) fn write_index(
         }
     }
     let (entry, top) = hnsw.entry_and_top();
-    listed.extend(saving.finish().into_iter().map(NodeId::new));
+    listed.extend(finish_saving().into_iter().map(NodeId::new));
     listed.sort_unstable();
     listed.dedup();
     write_stream(
@@ -1024,15 +1035,52 @@ fn write_stream(
     writer.finish().map(|_| ())
 }
 
+/// The listed nodes of the index `meta` describes, ascending: the nodes a
+/// restore takes again from the rows. The stream is counted against
+/// `memory` while it decodes.
+///
+/// # Errors
+///
+/// [`Error::Corruption`] when the list does not decode, or the fetch's
+/// error.
+pub fn read_listed(
+    source: &dyn SectionSource,
+    meta: &SavedIndexMeta,
+    memory: Option<&Arc<BufferManager>>,
+) -> Result<Vec<NodeId>> {
+    let bytes = read_stream(source, meta.graph_id, meta.column)?;
+    decode_list(&super::super::account::granted_chunk(bytes, memory))
+}
+
 /// Restores the index `meta` describes from `source` into `index`, a fresh
 /// index of its definition, and returns its listed nodes (ascending), which
-/// the caller derives again from the rows.
+/// the caller derives again from the rows. Each piece and stream it fetches
+/// is counted against `memory` while it decodes.
+///
+/// # Errors
+///
+/// The errors of [`read_listed`] and [`read_vector_index_listing`].
+pub fn read_vector_index(
+    source: &dyn SectionSource,
+    meta: &SavedIndexMeta,
+    index: &VectorIndexKind,
+    memory: Option<&Arc<BufferManager>>,
+) -> Result<Vec<NodeId>> {
+    let listed = read_listed(source, meta, memory)?;
+    read_vector_index_listing(source, meta, index, memory, &listed)?;
+    Ok(listed)
+}
+
+/// [`read_vector_index`] with the listed nodes already read
+/// ([`read_listed`]).
 ///
 /// Checks every rule of the format: pieces ascending and apart, each within
 /// one row group and in a group `meta` counts, each group's members as many
 /// as `meta` says, every neighbor at a
-/// level a graph node with more levels or a listed node, every alias's
-/// representative a graph node, the entry point a graph node with the top
+/// level a graph node with more levels, or a listed node in a listed node's
+/// list, every alias's
+/// representative a graph node unless both are listed (the restore takes
+/// such an alias from the rows), the entry point a graph node with the top
 /// level, or a listed node (then the graph node with the most levels, the
 /// lowest id among them, becomes it).
 ///
@@ -1040,18 +1088,21 @@ fn write_stream(
 ///
 /// [`Error::Corruption`] naming what is wrong, or the fetch's error. The
 /// index is then left part restored: the caller drops it.
-pub fn read_vector_index(
+pub fn read_vector_index_listing(
     source: &dyn SectionSource,
     meta: &SavedIndexMeta,
     index: &VectorIndexKind,
-) -> Result<Vec<NodeId>> {
+    memory: Option<&Arc<BufferManager>>,
+    listed: &[NodeId],
+) -> Result<()> {
+    let counted = |bytes: Bytes| super::super::account::granted_chunk(bytes, memory);
     let hnsw = index.hnsw();
     let quantized = index.as_quantized();
     let top = meta.entry.map_or(0, |(_, top)| top as usize);
     hnsw.begin_restore(meta.entry.map(|(id, _)| NodeId::new(id)), top, 0);
     match (quantized, quantizer_kind(index), meta.quantizer_column) {
         (Some(quantized), Some(kind), Some(stream)) => {
-            let bytes = read_stream(source, meta.graph_id, stream)?;
+            let bytes = counted(read_stream(source, meta.graph_id, stream)?);
             quantized.restore_quantizer(decode_quantizer(&bytes, kind)?)?;
         }
         (_, None, None) => {}
@@ -1098,7 +1149,7 @@ pub fn read_vector_index(
                 meta.column
             )));
         }
-        let bytes: Bytes = source.fetch(position)?;
+        let bytes = counted(source.fetch(position)?);
         let mut members: u64 = 0;
         for (id, node, code) in decode_piece(&bytes, chunk.row_start, chunk.row_count, code_length)?
         {
@@ -1123,7 +1174,6 @@ pub fn read_vector_index(
             meta.column, meta.groups
         )));
     }
-    let listed = decode_list(&read_stream(source, meta.graph_id, meta.column)?)?;
     let is_listed = |id: NodeId| listed.binary_search(&id).is_ok();
     if let Some(broken) = hnsw.first_broken_link_unless(is_listed) {
         return Err(corrupt(format!(
@@ -1133,7 +1183,7 @@ pub fn read_vector_index(
             broken.level
         )));
     }
-    if let Some((alias, representative)) = hnsw.first_stray_alias() {
+    if let Some((alias, representative)) = hnsw.first_stray_alias_unless(is_listed) {
         return Err(corrupt(format!(
             "alias {} has representative {}, which is no graph node",
             alias.as_u64(),
@@ -1167,7 +1217,7 @@ pub fn read_vector_index(
             }
         }
     }
-    Ok(listed)
+    Ok(())
 }
 
 #[cfg(test)]

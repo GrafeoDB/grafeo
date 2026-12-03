@@ -5,12 +5,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use grafeo_common::storage::SectionSource;
 use grafeo_common::types::{ArcStr, NodeId, PropertyKey, ReadView, Value};
+use grafeo_common::utils::error::Result;
 use grafeo_common::utils::hash::FxHashSet;
 
+use super::super::account::Line;
 use super::super::{ABSENT, Inner, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
 use super::IndexSearch;
 use super::key::{SearchKey, search_key};
+use super::saved::{SavedDefinition, SavedIndexMeta, SavedMeta};
 use crate::index::ranking::by_ascending_distance;
 use crate::index::vector::{
     DistanceMetric, HnswConfig, VectorAccessor, VectorIndexKind, brute_force_knn, compute_distance,
@@ -19,6 +23,25 @@ use crate::index::vector::{
 
 /// The search beam width of a search through an index, as `LpgStore`'s.
 const EF: usize = 64;
+
+/// The share of an index's saved members past which a restore costs more than a build from
+/// the rows, as (part, whole): a listed node is removed from the saved graph and inserted
+/// again, about 4.4 times the cost of a node of a build. Measured on 2026-12-03 on an AMD
+/// Ryzen 7 7800X3D, release build, 12,000 docs of 16 dimensions all listed: a build from the
+/// rows 0.70 to 0.75 s (59 to 63 us a node), the restore 3.13 to 3.36 s (261 to 280 us a
+/// listed node). At this share both cost the same, so an open never costs more than a build.
+/// A cost switch, not a setting.
+const RESTORE_LISTED_SHARE: (u64, u64) = (2, 9);
+
+/// Whether a build from the rows costs less than a restore of an index with `members` saved
+/// members, `listed` of its nodes listed ([`RESTORE_LISTED_SHARE`]).
+pub(crate) fn built_cheaper(listed: usize, members: u64) -> bool {
+    let (part, whole) = RESTORE_LISTED_SHARE;
+    u64::try_from(listed)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(whole)
+        > members.saturating_mul(part)
+}
 
 /// A vector index of the store, with the label and key it indexes.
 pub(super) struct VectorEntry {
@@ -31,14 +54,16 @@ pub(super) struct VectorEntry {
 }
 
 impl VectorEntry {
-    /// The index's heap bytes as the writes keep them: one load.
+    /// The index's heap bytes as the writes keep them, with the lists of
+    /// the saves in progress: two loads.
     pub(super) fn counted_bytes(&self) -> usize {
-        self.counted.load(Ordering::Relaxed)
+        self.counted.load(Ordering::Relaxed) + self.index.hnsw().saving_bytes()
     }
 
-    /// The index's heap bytes by a walk of its topology: the oracle.
+    /// The index's heap bytes by a walk of its topology and of the saves in
+    /// progress: the oracle.
     pub(super) fn walk_bytes(&self) -> usize {
-        self.index.heap_memory_bytes()
+        self.index.heap_memory_bytes() + self.index.hnsw().saving_walk_bytes()
     }
 
     /// Notes what the index holds now, after a write to it.
@@ -57,6 +82,49 @@ pub(in crate::graph::rowgroup) struct TakenVectorIndex {
     pub(in crate::graph::rowgroup) property: String,
     pub(in crate::graph::rowgroup) index: Arc<VectorIndexKind>,
     pub(in crate::graph::rowgroup) touched: FxHashSet<u64>,
+    /// The save of the index begun as it was taken: every member a write
+    /// changes after the epoch is listed, until the section finishes it or
+    /// the snapshot is dropped.
+    pub(in crate::graph::rowgroup) saving: SnapshotSaving,
+}
+
+/// A save of a vector index from a checkpoint's snapshot until its section
+/// is written: it owns the index, and the snapshot ends it when it is dropped,
+/// written or not ([`RowGroupStore::end_vector_save`]).
+pub(in crate::graph::rowgroup) struct SnapshotSaving {
+    index: Arc<VectorIndexKind>,
+    token: u64,
+}
+
+impl SnapshotSaving {
+    fn begin(index: &Arc<VectorIndexKind>) -> Self {
+        Self {
+            index: Arc::clone(index),
+            token: index.hnsw().start_saving(),
+        }
+    }
+
+    /// Ends the save: the raw ids of the members a write changed since the
+    /// snapshot, ascending, each once; none once it has ended.
+    fn finish(&self) -> Vec<u64> {
+        self.index.hnsw().finish_saving(self.token)
+    }
+}
+
+impl RowGroupStore {
+    /// Ends `saving`, with the bytes of its list out of the account: the raw
+    /// ids of the members a write changed since the snapshot, ascending,
+    /// each once; none once it has ended.
+    pub(in crate::graph::rowgroup) fn end_vector_save(&self, saving: &SnapshotSaving) -> Vec<u64> {
+        let mut inner = self.inner.write();
+        // Counted on its own: the writes' bracket closes first.
+        inner.close_bracket();
+        let before = inner.vector_saving_bytes();
+        let listed = saving.finish();
+        let after = inner.vector_saving_bytes();
+        inner.account.moved_line(Line::VectorIndexes, before, after);
+        listed
+    }
 }
 
 impl std::fmt::Debug for TakenVectorIndex {
@@ -91,26 +159,46 @@ impl Inner {
     /// its writes touched since it was taken before: taken from it when
     /// `take`, none otherwise.
     pub(in crate::graph::rowgroup) fn taken_vector_indexes(
-        &self,
+        &mut self,
         take: bool,
     ) -> Vec<TakenVectorIndex> {
+        // The saves begun come into the account on their own.
+        self.close_bracket();
+        let before = self.vector_saving_bytes();
         let mut taken: Vec<TakenVectorIndex> = self
             .indexes
             .vector
             .iter()
-            .map(|(key, entry)| TakenVectorIndex {
-                label: key.label.clone(),
-                property: key.property.clone(),
-                index: Arc::clone(&entry.index),
-                touched: if take {
-                    entry.index.hnsw().take_touched()
-                } else {
-                    FxHashSet::default()
-                },
+            .map(|(key, entry)| {
+                // Begun before the touched groups are taken: a write between
+                // the two is both listed and touched.
+                let saving = SnapshotSaving::begin(&entry.index);
+                TakenVectorIndex {
+                    label: key.label.clone(),
+                    property: key.property.clone(),
+                    index: Arc::clone(&entry.index),
+                    touched: if take {
+                        entry.index.hnsw().take_touched()
+                    } else {
+                        FxHashSet::default()
+                    },
+                    saving,
+                }
             })
             .collect();
         taken.sort_by(|a, b| (&a.label, &a.property).cmp(&(&b.label, &b.property)));
+        let after = self.vector_saving_bytes();
+        self.account.moved_line(Line::VectorIndexes, before, after);
         taken
+    }
+
+    /// The bytes the saves of its vector indexes in progress hold.
+    fn vector_saving_bytes(&self) -> usize {
+        self.indexes
+            .vector
+            .values()
+            .map(|entry| entry.index.hnsw().saving_bytes())
+            .sum()
     }
 
     /// The node rows, ascending, whose state as an index on `property`
@@ -477,6 +565,90 @@ impl RowGroupStore {
                 .insert(SearchKey::new(label, property), entry);
         });
         inner.settle();
+    }
+
+    /// The index of this graph with `definition` that `meta`, a `VectorStore` section's
+    /// metadata, holds: the one [`restore_vector_index`](Self::restore_vector_index) takes.
+    #[must_use]
+    pub fn saved_vector_index<'m>(
+        &self,
+        meta: &'m SavedMeta,
+        definition: &SavedDefinition,
+    ) -> Option<&'m SavedIndexMeta> {
+        let graph_id = self.graph_id();
+        meta.indexes
+            .iter()
+            .find(|index| index.graph_id == graph_id && index.definition == *definition)
+    }
+
+    /// Restores the vector index on `label` and `property` from the saved section `source`
+    /// holds, and returns `true`. `index`, a fresh index of the definition `meta` was saved
+    /// with, takes the saved graph, aliases, quantizer and codes
+    /// ([`read_vector_index`](super::saved::read_vector_index)), then every listed node from
+    /// the rows: the listed members are removed, with their lists and the links to them, and
+    /// each listed row is inserted, all in ascending id order. The store then keeps the index
+    /// as [`add_vector_index`](Self::add_vector_index) keeps one it built.
+    ///
+    /// Returns `false`, the store unchanged, when the section lists more of the index's
+    /// members than a restore takes again cheaper than a build from the rows (2 in 9): the
+    /// caller builds it. The section alone decides, so a file
+    /// takes the same path at every open.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `read_vector_index`: the store is then unchanged, and the caller builds
+    /// the index from the rows.
+    pub fn restore_vector_index(
+        &self,
+        label: &str,
+        property: &str,
+        index: Arc<VectorIndexKind>,
+        source: &dyn SectionSource,
+        meta: &SavedIndexMeta,
+    ) -> Result<bool> {
+        let memory = self.memory_manager();
+        let listed = super::saved::read_listed(source, meta, memory)?;
+        let members = meta
+            .groups
+            .iter()
+            .fold(0u64, |sum, (_, count)| sum.saturating_add(*count));
+        if built_cheaper(listed.len(), members) {
+            return Ok(false);
+        }
+        super::saved::read_vector_index_listing(source, meta, &index, memory, &listed)?;
+        let mut inner = self.inner.write();
+        let entry = VectorEntry {
+            label: ArcStr::from(label),
+            property: PropertyKey::new(property),
+            counted: AtomicUsize::new(index.counted_bytes()),
+            index,
+        };
+        inner.counting(Touched::none(), |inner| {
+            // Every listed node comes from the rows: the members leave at the
+            // levels the image gives them, with their lists and the links to
+            // them, and the rows' come in at their own levels, all in
+            // ascending id order. A link to a listed node the image does not
+            // hold sits only in a listed node's list (any list that gained it
+            // was noted changed), so the removals take it out; the reader
+            // refuses one in an unlisted node's list.
+            let vectors = inner.newest_vectors(entry.property.as_str());
+            for &id in &listed {
+                if entry.index.contains(id) {
+                    entry.index.remove(id, &vectors);
+                }
+            }
+            for id in &listed {
+                inner.sync_vector_entry(id.as_u64(), &entry, false);
+            }
+            entry.note();
+            inner.reconcile_vectors(&entry);
+            inner
+                .indexes
+                .vector
+                .insert(SearchKey::new(label, property), entry);
+        });
+        inner.settle();
+        Ok(true)
     }
 
     /// The nodes `view` sees nearest to `query`, nearest first, through the

@@ -1443,8 +1443,9 @@ impl Open {
 
     pub(crate) fn compact(&self) -> Result<crate::admin::CompactReport> {
         let started = grafeo_common::clock::Instant::now();
-        let checkpointed = self.checkpoint_now()?;
+        // Collect first, so the checkpoint's saved indexes hold no node the collect took out.
         let versions_collected = u64::try_from(self.collect_garbage()).unwrap_or(u64::MAX);
+        let checkpointed = self.checkpoint_now()?;
         self.clear_plan_cache();
         let rows_compressed = match self.root_store() {
             Some(store) => store.compress()?.rows,
@@ -4569,10 +4570,11 @@ impl GrafeoDB {
         Open::with_read_store(store, config).map(Self::from_open)
     }
 
-    /// Compacts the database: writes a checkpoint of a persistent database
-    /// (as [`wal_checkpoint()`](Self::wal_checkpoint) does), drops the old
-    /// versions no open transaction can see any more, in every graph (as
-    /// [`gc()`](Self::gc) does), then compresses the property values every
+    /// Compacts the database: drops the old versions no open transaction can
+    /// see any more, in every graph (as [`gc()`](Self::gc) does), writes a
+    /// checkpoint of a persistent database (as
+    /// [`wal_checkpoint()`](Self::wal_checkpoint) does), whose saved vector
+    /// indexes then hold no node the collect took out, then compresses the property values every
     /// graph holds decoded in memory, in a persistent database and in memory
     /// alike, and reports what it did. An in-memory or read-only database
     /// writes no checkpoint.
@@ -4598,8 +4600,8 @@ impl GrafeoDB {
     ///
     /// The errors of [`wal_checkpoint()`](Self::wal_checkpoint): a failed
     /// checkpoint, a commit that did not complete, and the database-closed
-    /// error after `close()`. No version is dropped
-    /// and nothing is compressed when the checkpoint fails. A value the
+    /// error after `close()`. When the checkpoint fails, the versions the
+    /// collect dropped stay dropped and nothing is compressed. A value the
     /// encoder cannot hold fails the compression; the row groups compressed
     /// before it stay so.
     pub fn compact(&mut self) -> Result<crate::admin::CompactReport> {

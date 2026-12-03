@@ -354,6 +354,13 @@ impl Drop for CheckpointSnapshot {
         if !self.written.load(Ordering::Acquire) {
             self.failed();
         }
+        // The saves its vector indexes began end, the section written or not.
+        #[cfg(feature = "vector-index")]
+        for graph in &self.graphs {
+            for taken in &graph.marks.vectors {
+                graph.store.end_vector_save(&taken.saving);
+            }
+        }
     }
 }
 
@@ -404,6 +411,8 @@ impl RowGroupStore {
     /// for a copy that writes every chunk (see
     /// [`CheckpointSnapshot::take_copy`]): the row groups keep their marks.
     fn copy_marks(&self) -> GraphMarks {
+        #[cfg(feature = "vector-index")]
+        let vectors = self.inner.write().taken_vector_indexes(false);
         let inner = self.inner.read();
         GraphMarks {
             baseline: None,
@@ -415,7 +424,7 @@ impl RowGroupStore {
                 inner.keys.next_id(),
             ],
             #[cfg(feature = "vector-index")]
-            vectors: inner.taken_vector_indexes(false),
+            vectors,
             ..GraphMarks::default()
         }
     }

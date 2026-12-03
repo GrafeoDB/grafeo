@@ -1502,7 +1502,11 @@ pub(super) mod row_groups {
         restore_schema_from_snapshot(root, parts.catalog, &snapshot.schema)?;
         let mut indexes = vec![indexes_of_v4(snapshot.indexes)];
         indexes.extend(apply_catalog_records(root, parts.catalog, records)?);
-        super::super::row_group_sections::restore_row_group_indexes(root, indexes);
+        super::super::row_group_sections::restore_row_group_indexes(
+            root,
+            indexes,
+            &super::super::row_group_sections::SavedIndexes::none(),
+        );
         Ok(())
     }
 }

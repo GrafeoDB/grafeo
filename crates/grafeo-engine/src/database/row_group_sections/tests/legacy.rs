@@ -103,7 +103,11 @@ fn read_0_5(path: &Path) -> Result<Database> {
             false,
         )?;
     }
-    restore_row_group_indexes(&database.root, std::mem::take(loaded.unbuilt_mut()));
+    restore_row_group_indexes(
+        &database.root,
+        std::mem::take(loaded.unbuilt_mut()),
+        &super::super::SavedIndexes::none(),
+    );
     continue_row_group_epochs(&database.root, &database.transaction_manager);
     Ok(database)
 }

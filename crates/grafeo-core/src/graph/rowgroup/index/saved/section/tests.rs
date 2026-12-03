@@ -14,7 +14,7 @@ use grafeo_common::storage::catalog_record::{
 };
 use grafeo_common::storage::section::{ChunkKind, ChunkMeta, Section, SectionSink, SectionSource};
 use grafeo_common::storage::{ChunkCaps, ImageId};
-use grafeo_common::types::{EpochId, NodeId, PropertyKey, Value};
+use grafeo_common::types::{EpochId, NodeId, PropertyKey, ReadView, Value};
 use grafeo_common::utils::error::Result;
 
 use super::{VectorIndexRecord, VectorIndexSection};
@@ -24,6 +24,7 @@ use crate::graph::rowgroup::index::saved::{
     SavedMeta, VECTOR_INDEX_SECTION_VERSION, read_meta, read_vector_index,
 };
 use crate::graph::rowgroup::{CheckpointSnapshot, ROWS_PER_GROUP, RowGroupStore};
+use crate::graph::traits::GraphStore;
 use crate::index::vector::{
     DistanceMetric, HnswConfig, HnswIndex, QuantizationType, QuantizedHnswIndex, SavedNode,
     VectorIndexKind,
@@ -289,7 +290,7 @@ fn restored(image: &Image, build: Build) -> (SavedMeta, VectorIndexKind, Vec<Nod
     let meta = read_meta(image).unwrap();
     assert_eq!(meta.indexes.len(), 1, "{meta:?}");
     let index = empty(build, 4);
-    let listed = read_vector_index(image, &meta.indexes[0], &index).unwrap();
+    let listed = read_vector_index(image, &meta.indexes[0], &index, None).unwrap();
     (meta, index, listed)
 }
 
@@ -769,6 +770,319 @@ fn a_member_whose_row_is_gone_at_the_epoch_is_listed() {
     }
 }
 
+/// The aliases of `index`, each with its representative, by alias.
+fn alias_sets(index: &VectorIndexKind) -> Vec<(u64, u64)> {
+    let hnsw = index.hnsw();
+    hnsw.member_ids()
+        .into_iter()
+        .filter_map(|id| match hnsw.saved_form(id) {
+            Some(SavedNode::Alias { representative }) => {
+                Some((id.as_u64(), representative.as_u64()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The eight nearest docs of `store` to the vectors of `seeds`, through its
+/// index on `emb`.
+fn nearest(store: &RowGroupStore, seeds: &[u64]) -> Vec<Vec<(u64, f64)>> {
+    seeds
+        .iter()
+        .map(|&seed| {
+            let Value::Vector(query) = vector(seed) else {
+                unreachable!("a vector")
+            };
+            store
+                .vector_search(
+                    Some("Doc"),
+                    "emb",
+                    &query,
+                    8,
+                    DistanceMetric::Euclidean,
+                    ReadView::latest(),
+                )
+                .unwrap()
+                .into_iter()
+                .map(|(id, distance)| (id.as_u64(), distance))
+                .collect()
+        })
+        .collect()
+}
+
+/// The docs of [`docs`] with the vector of doc 65,543 set to that of seed
+/// 106, then `more` (doc and seed) in order, in a store with an index on
+/// `emb` built as they are written when `indexed`, else without one.
+fn doc_rows(indexed: bool, more: &[(u64, u64)]) -> Arc<RowGroupStore> {
+    let store = Arc::new(RowGroupStore::new());
+    if indexed {
+        store.add_vector_index("Doc", "emb", Arc::new(empty(Build::Plain, 4)));
+    }
+    for i in 0..40 {
+        insert(&store, 1 + i, i);
+        insert(&store, SECOND_GROUP + i, 100 + i);
+    }
+    set(&store, SECOND_GROUP + 6, 106);
+    for &(id, seed) in more {
+        insert(&store, id, seed);
+    }
+    store
+}
+
+/// `image`'s index restored into `rows` (which then holds it), with what the
+/// restore built: every link leads to a graph node with the level, and every
+/// graph node is reachable from the entry point.
+fn restored_into(rows: &RowGroupStore, image: &Image) -> Arc<VectorIndexKind> {
+    let meta = read_meta(image).unwrap();
+    let index = Arc::new(empty(Build::Plain, 4));
+    let taken = rows
+        .restore_vector_index("Doc", "emb", Arc::clone(&index), image, &meta.indexes[0])
+        .unwrap();
+    assert!(taken, "restored, not left to a build from the rows");
+    assert_eq!(index.hnsw().first_broken_link(), None);
+    assert_eq!(index.hnsw().first_unreachable(), None);
+    index
+}
+
+/// A listed alias whose representative the restore leaves out: doc 41 and doc 65,582 get one
+/// vector while the second checkpoint writes, 41 first (so 65,582 is its alias), and only
+/// 65,582 commits. The first group is reused, so the image holds no 41; the second is
+/// written with 65,582 as 41's alias. Restored into rows without 41, the index holds 65,582
+/// with its vector, not 41, every link leads to a member, and searches and aliases equal an
+/// index built live on those rows; the same image restored twice builds the same index.
+#[test]
+fn a_listed_alias_of_a_representative_left_out_is_taken_from_the_rows() {
+    let (root, _) = docs(Build::Plain);
+    let first = checkpoint(&root, None, 1);
+    set(&root, SECOND_GROUP + 6, 106);
+    let alias = SECOND_GROUP + 45;
+    let second = checkpoint_with(&root, Some((image_id(1), &first.image)), 2, || {
+        insert(&root, 41, 4100);
+        insert(&root, alias, 4100);
+    });
+    assert!(
+        !second.written_groups().contains(&0),
+        "the first group is reused"
+    );
+    let target = doc_rows(false, &[(alias, 4100)]);
+    let index = restored_into(&target, &second.image);
+    let Value::Vector(shared) = vector(4100) else {
+        unreachable!("a vector")
+    };
+    assert!(!index.contains(NodeId::new(41)));
+    assert!(index.contains(NodeId::new(alias)));
+    assert!(index.hnsw().holds_vector(NodeId::new(alias), &shared));
+    assert!(index.hnsw().first_broken_link().is_none());
+
+    let live = doc_rows(true, &[(alias, 4100)]);
+    let seeds = [4100, 106, 3, 120];
+    assert_eq!(nearest(&target, &seeds), nearest(&live, &seeds));
+    assert_eq!(alias_sets(&index), Vec::<(u64, u64)>::new());
+
+    let again = doc_rows(false, &[(alias, 4100)]);
+    assert_eq!(
+        content(&restored_into(&again, &second.image)),
+        content(&index),
+        "the same image restores to the same index"
+    );
+}
+
+/// A representative whose vector changes while a checkpoint writes promotes
+/// its first alias: doc 65,584 and its alias 65,582 commit before the epoch,
+/// doc 41 joins them as an alias while the section is written, and 65,584 then
+/// gets another vector, so 41 (of the reused first group, which the image
+/// holds no piece of) becomes the representative of 65,582. (A delete would
+/// promote only at its collect, which the read the checkpoint holds at its
+/// epoch keeps back.) Both are listed, so the image reads, and the restore
+/// gives the live index's aliases and searches: 41 and 65,582 at the old
+/// vector's distance. The same image restored twice gives each alias set the
+/// same representative.
+#[test]
+fn a_representative_changed_during_a_checkpoint_promotes_an_alias_that_reopens() {
+    let (root, index) = docs(Build::Plain);
+    let first = checkpoint(&root, None, 1);
+    set(&root, SECOND_GROUP + 6, 106);
+    let (representative, alias) = (SECOND_GROUP + 47, SECOND_GROUP + 45);
+    insert(&root, representative, 4200);
+    insert(&root, alias, 4200);
+    let second = checkpoint_with(&root, Some((image_id(1), &first.image)), 2, || {
+        insert(&root, 41, 4200);
+        set(&root, representative, 4300);
+    });
+    assert!(
+        !second.written_groups().contains(&0),
+        "the first group is reused"
+    );
+    assert_eq!(
+        alias_sets(&index),
+        [(alias, 41)],
+        "41 is promoted in 65,584's place"
+    );
+    let Value::Vector(changed) = vector(4300) else {
+        unreachable!("a vector")
+    };
+    let (_, _, listed) = restored(&second.image, Build::Plain);
+    for id in [41, alias, representative] {
+        assert!(listed.contains(&NodeId::new(id)), "{id} in {listed:?}");
+    }
+
+    let target = doc_rows(false, &[(representative, 4300), (alias, 4200), (41, 4200)]);
+    let restored_index = restored_into(&target, &second.image);
+    assert!(restored_index.hnsw().first_broken_link().is_none());
+    assert!(
+        restored_index
+            .hnsw()
+            .holds_vector(NodeId::new(representative), &changed)
+    );
+    assert_eq!(alias_sets(&restored_index), alias_sets(&index));
+    let seeds = [4200, 106, 3, 120];
+    assert_eq!(nearest(&target, &seeds), nearest(&root, &seeds));
+    let found = &nearest(&target, &[4200])[0];
+    for id in [41, alias] {
+        assert!(
+            found.contains(&(id, 0.0)),
+            "{id} at distance 0 in {found:?}"
+        );
+    }
+
+    let again = doc_rows(false, &[(representative, 4300), (alias, 4200), (41, 4200)]);
+    assert_eq!(
+        alias_sets(&restored_into(&again, &second.image)),
+        alias_sets(&restored_index),
+        "the same image gives each alias set the same representative"
+    );
+}
+
+/// Panics unless every member `image` does not list is saved there as
+/// `live` holds it now, and every member of `live` it does not list is in
+/// it: what an open takes on trust is the index at the write's end.
+fn assert_unlisted_members_are_live(image: &Image, live: &VectorIndexKind) {
+    let (_, back, listed) = restored(image, Build::Plain);
+    for id in back.hnsw().member_ids() {
+        if listed.binary_search(&id).is_err() {
+            assert_eq!(
+                back.hnsw().saved_form(id),
+                live.hnsw().saved_form(id),
+                "{id:?} is not listed and saved as it was"
+            );
+        }
+    }
+    for id in live.hnsw().member_ids() {
+        assert!(
+            listed.binary_search(&id).is_ok() || back.contains(id),
+            "{id:?} is neither listed nor saved"
+        );
+    }
+}
+
+/// A write after the snapshot that relinks a node of a reused group (a value
+/// change in the second group whose new neighbours mend lists in the first)
+/// lists that node: the members the image does not list are saved as the
+/// live index holds them, and the restore searches as the live index does.
+#[test]
+fn a_relink_of_a_reused_group_after_the_snapshot_is_listed() {
+    let (root, index) = docs(Build::Plain);
+    let first = checkpoint(&root, None, 1);
+    set(&root, SECOND_GROUP + 6, 106);
+    let second = checkpoint_with(&root, Some((image_id(1), &first.image)), 2, || {
+        set(&root, SECOND_GROUP + 8, 666);
+    });
+    assert!(
+        !second.written_groups().contains(&0),
+        "the first group is reused"
+    );
+    assert!(
+        index.hnsw().take_touched().contains(&0),
+        "the write after the snapshot reached the first group"
+    );
+    assert_unlisted_members_are_live(&second.image, &index);
+    let target = doc_rows(false, &[]);
+    set(&target, SECOND_GROUP + 8, 666);
+    restored_into(&target, &second.image);
+    let seeds = [666, 106, 3, 120];
+    assert_eq!(nearest(&target, &seeds), nearest(&root, &seeds));
+}
+
+/// An insert after the snapshot whose links reach a reused group (a doc of
+/// the second group with a vector among the first group's) lists the nodes
+/// of the first group it links back from, as the relink above.
+#[test]
+fn an_insert_linking_into_a_reused_group_after_the_snapshot_is_listed() {
+    let (root, index) = docs(Build::Plain);
+    let first = checkpoint(&root, None, 1);
+    set(&root, SECOND_GROUP + 6, 106);
+    let second = checkpoint_with(&root, Some((image_id(1), &first.image)), 2, || {
+        insert(&root, SECOND_GROUP + 50, 55);
+    });
+    assert!(
+        !second.written_groups().contains(&0),
+        "the first group is reused"
+    );
+    assert!(
+        index.hnsw().take_touched().contains(&0),
+        "the insert after the snapshot reached the first group"
+    );
+    assert_unlisted_members_are_live(&second.image, &index);
+    let target = doc_rows(false, &[(SECOND_GROUP + 50, 55)]);
+    restored_into(&target, &second.image);
+    let seeds = [55, 106, 3, 120];
+    assert_eq!(nearest(&target, &seeds), nearest(&root, &seeds));
+}
+
+/// A snapshot dropped without its section (a checkpoint or a copy that
+/// failed before it) ends the save it began, the bytes its list held in the
+/// store's account until then, and the next checkpoint, which follows the
+/// image before, and the next copy restore as the live index.
+#[test]
+fn a_snapshot_dropped_without_its_section_ends_its_save() {
+    let no_mismatch = Vec::<(String, usize, usize)>::new();
+    let (root, index) = docs(Build::Plain);
+    let first = checkpoint(&root, None, 1);
+    assert_eq!(root.account_mismatches(), no_mismatch);
+    let snapshot = CheckpointSnapshot::take(&root, root.current_epoch(), None);
+    assert!(index.hnsw().is_saving());
+    insert(&root, 42, 4242);
+    assert!(index.hnsw().saving_bytes() > 0, "the list is counted");
+    assert_eq!(
+        index.hnsw().saving_bytes(),
+        index.hnsw().saving_walk_bytes()
+    );
+    assert_eq!(root.account_mismatches(), no_mismatch, "during the save");
+    drop(snapshot);
+    assert!(!index.hnsw().is_saving());
+    assert_eq!(index.hnsw().saving_bytes(), 0);
+    assert_eq!(root.account_mismatches(), no_mismatch, "after the save");
+    let copy = CheckpointSnapshot::take_copy(&root, root.current_epoch(), None);
+    assert!(index.hnsw().is_saving());
+    insert(&root, 43, 4343);
+    drop(copy);
+    assert!(!index.hnsw().is_saving());
+    assert_eq!(index.hnsw().saving_bytes(), 0);
+    assert_eq!(
+        root.account_mismatches(),
+        no_mismatch,
+        "after the copy's save"
+    );
+    insert(&root, 44, 4444);
+    let third = checkpoint(&root, Some((image_id(1), &first.image)), 3);
+    let (_, back, _) = restored(&third.image, Build::Plain);
+    assert_eq!(content(&back), content(&index));
+    let copy = Arc::new(CheckpointSnapshot::take_copy(
+        &root,
+        root.current_epoch(),
+        None,
+    ));
+    let mut sink = Following::new(None);
+    VectorIndexSection::from_snapshot(Arc::clone(&copy), record())
+        .with_caps(CAPS)
+        .write_to(&mut sink)
+        .unwrap();
+    drop(copy);
+    let (_, back, _) = restored(&sink.image, Build::Plain);
+    assert_eq!(content(&back), content(&index), "the next copy");
+    assert_eq!(index.hnsw().saving_bytes(), 0);
+}
+
 /// A node the image followed lists in a group the next checkpoint reuses
 /// stays listed: its content there is still not to be trusted.
 #[test]
@@ -808,36 +1122,35 @@ fn a_write_while_the_section_is_written_is_listed() {
     }
 }
 
-/// A fit after the epoch changes every code: the next checkpoint writes
-/// every piece and the quantizer stream anew, and the image reads back with
-/// codes.
+/// No fit while a checkpoint saves the index (from its snapshot to its
+/// section): a fit changes every code. The first insert after it fits, and
+/// the next checkpoint writes every piece and the quantizer stream anew,
+/// and the image reads back with codes.
 #[test]
 fn a_fit_after_the_epoch_writes_every_piece_and_the_quantizer() {
     let build = Build::Scalar { threshold: 100 };
     let (root, index) = docs(build);
+    let fitted = || index.as_quantized().and_then(|q| q.code_length()).is_some();
     let first = checkpoint(&root, None, 1);
-    assert!(
-        index.as_quantized().and_then(|q| q.code_length()).is_none(),
-        "not fitted yet"
-    );
+    assert!(!fitted(), "not fitted yet");
     let second = checkpoint_with(&root, Some((image_id(1), &first.image)), 2, || {
         for i in 0..20 {
             insert(&root, SECOND_GROUP + 40 + i, 200 + i);
         }
     });
-    assert!(
-        index.as_quantized().and_then(|q| q.code_length()).is_some(),
-        "fitted"
-    );
-    assert!(second.reused.is_empty(), "{:?}", second.reused);
-    assert_eq!(second.written_groups(), vec![0, 1]);
-    let streams = second
+    assert!(!fitted(), "no fit while the checkpoint saves the index");
+    insert(&root, SECOND_GROUP + 60, 220);
+    assert!(fitted(), "the first insert after it fits");
+    let third = checkpoint(&root, Some((image_id(2), &second.image)), 3);
+    assert!(third.reused.is_empty(), "{:?}", third.reused);
+    assert_eq!(third.written_groups(), vec![0, 1]);
+    let streams = third
         .written
         .iter()
         .filter(|meta| meta.kind == ChunkKind::Stream)
         .count();
     assert_eq!(streams, 2, "the list stream and the quantizer stream");
-    let (_, restored, _) = restored(&second.image, build);
+    let (_, restored, _) = restored(&third.image, build);
     assert!(
         restored
             .as_quantized()
@@ -903,6 +1216,138 @@ fn an_index_made_again_with_another_definition_gets_a_new_column() {
     assert_ne!(after.indexes[0].column, before.indexes[0].column);
     assert_eq!(after.next_column, before.next_column + 1);
     let restored = empty(Build::Plain, 6);
-    read_vector_index(&second.image, &after.indexes[0], &restored).unwrap();
+    read_vector_index(&second.image, &after.indexes[0], &restored, None).unwrap();
     assert_eq!(content(&restored), content(&index));
+}
+
+/// The rows of [`docs`] with the vectors of docs 1 to `set_docs` those of seeds 50 onwards,
+/// in a store without an index.
+fn docs_set(set_docs: u64) -> Arc<RowGroupStore> {
+    let store = Arc::new(RowGroupStore::new());
+    for i in 0..40 {
+        insert(&store, 1 + i, if i < set_docs { 50 + i } else { i });
+        insert(&store, SECOND_GROUP + i, 100 + i);
+    }
+    store
+}
+
+/// The image of a first checkpoint of [`docs`] while docs 1 to `set_docs` get new vectors.
+fn window_image(set_docs: u64) -> Following<'static> {
+    let (root, _) = docs(Build::Plain);
+    checkpoint_with(&root, None, 1, || {
+        for i in 0..set_docs {
+            set(&root, 1 + i, 50 + i);
+        }
+    })
+}
+
+/// The ids of the eight docs nearest to `query` among the rows of [`docs_set`], by an exact
+/// scan.
+fn exact_ids(set_docs: u64, query: &[f32]) -> Vec<u64> {
+    let rows: Vec<(NodeId, Vec<f32>)> = (0..40)
+        .flat_map(|i| {
+            let first = if i < set_docs { 50 + i } else { i };
+            [(1 + i, first), (SECOND_GROUP + i, 100 + i)]
+        })
+        .map(|(id, seed)| {
+            let Value::Vector(values) = vector(seed) else {
+                unreachable!("a vector")
+            };
+            (NodeId::new(id), values.to_vec())
+        })
+        .collect();
+    crate::index::vector::brute_force_knn(
+        rows.iter().map(|(id, values)| (*id, values.as_slice())),
+        query,
+        8,
+        DistanceMetric::Euclidean,
+    )
+    .into_iter()
+    .map(|(id, _)| id.as_u64())
+    .collect()
+}
+
+/// A build from the rows is cheaper than a restore past 2 listed nodes in 9 saved members.
+#[test]
+fn a_build_is_cheaper_past_two_listed_in_nine_members() {
+    use crate::graph::rowgroup::index::vector::built_cheaper;
+    assert!(!built_cheaper(0, 0));
+    assert!(built_cheaper(1, 0));
+    assert!(!built_cheaper(200, 900));
+    assert!(built_cheaper(201, 900));
+}
+
+/// The restore takes an index whose section lists up to 2 in 9 of its members, and leaves
+/// one that lists more to a build from the rows. Of two checkpoints whose windows set one
+/// vector apart, the first lists just below the share and restores as an index whose links
+/// lead to members, every member reachable, searches exact, the same at a second restore;
+/// the second lists just above and leaves the store without the index.
+#[test]
+fn a_restore_lists_at_most_two_in_nine_members_and_a_build_takes_more() {
+    let listed_of = |image: &Image| {
+        let (meta, _, listed) = restored(image, Build::Plain);
+        let members: u64 = meta.indexes[0].groups.iter().map(|(_, count)| count).sum();
+        (u64::try_from(listed.len()).unwrap(), members)
+    };
+    let restores = |set_docs: u64, image: &Image| {
+        let meta = read_meta(image).unwrap();
+        docs_set(set_docs)
+            .restore_vector_index(
+                "Doc",
+                "emb",
+                Arc::new(empty(Build::Plain, 4)),
+                image,
+                &meta.indexes[0],
+            )
+            .unwrap()
+    };
+    let above = (1..=40)
+        .find(|&set_docs| !restores(set_docs, &window_image(set_docs).image))
+        .expect("a window past the share");
+    let below = above - 1;
+    assert!(below >= 1, "a window below the share lists some node");
+    let (below_image, above_image) = (window_image(below), window_image(above));
+    let ((below_listed, members), (above_listed, above_members)) =
+        (listed_of(&below_image.image), listed_of(&above_image.image));
+    assert_eq!(members, above_members);
+    assert!(
+        below_listed > 0 && below_listed * 9 <= members * 2 && above_listed * 9 > members * 2,
+        "{below_listed} and {above_listed} listed of {members}"
+    );
+
+    let rows = docs_set(below);
+    let index = restored_into(&rows, &below_image.image);
+    let seeds = [3, 51, 106, 120];
+    for (seed, found) in seeds.iter().zip(nearest(&rows, &seeds)) {
+        let Value::Vector(query) = vector(*seed) else {
+            unreachable!("a vector")
+        };
+        let ids: Vec<u64> = found.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, exact_ids(below, &query), "seed {seed}");
+    }
+    assert_eq!(
+        content(&restored_into(&docs_set(below), &below_image.image)),
+        content(&index),
+        "the same image restores to the same index"
+    );
+
+    let rows = docs_set(above);
+    assert!(!restores(above, &above_image.image));
+    let meta = read_meta(&above_image.image).unwrap();
+    assert!(
+        !rows
+            .restore_vector_index(
+                "Doc",
+                "emb",
+                Arc::new(empty(Build::Plain, 4)),
+                &above_image.image,
+                &meta.indexes[0],
+            )
+            .unwrap()
+    );
+    assert!(rows.get_vector_index("Doc", "emb").is_none());
+    assert_eq!(
+        rows.account_mismatches(),
+        Vec::<(String, usize, usize)>::new()
+    );
 }

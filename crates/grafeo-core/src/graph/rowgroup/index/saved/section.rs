@@ -119,9 +119,11 @@ impl VectorIndexSection {
         Ok(Some((planned, next_column)))
     }
 
-    /// Writes one planned index: under its saving list, with the rows that
-    /// changed after E, reusing what the image followed holds of it when
-    /// the graph's chunks are that image's.
+    /// Writes one planned index: with its saving list, begun at the snapshot
+    /// (so every member a write changed after E is listed, the side effects
+    /// of a write in other rows too), and the rows that changed after E,
+    /// reusing what the image followed holds of it when the graph's chunks
+    /// are that image's.
     fn write_one(
         &self,
         sink: &mut dyn SectionSink,
@@ -136,7 +138,6 @@ impl VectorIndexSection {
             ..
         } = planned;
         let index = &taken.index;
-        let saving = index.hnsw().begin_saving();
         let listed = graph
             .store
             .inner
@@ -174,7 +175,7 @@ impl VectorIndexSection {
             *columns,
             index,
             listed,
-            saving,
+            || graph.store.end_vector_save(&taken.saving),
             reusable.map(|reusable| (reusable, &changed as &dyn Fn(u64) -> bool)),
             self.caps,
         )?;

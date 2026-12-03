@@ -97,9 +97,93 @@ pub fn check_cuts<T, E>(
     }
 }
 
+/// `bytes` with the little-endian `u64` at `at` set to [`HUGE`], or `None` where fewer than 8
+/// bytes are left: a fixed-width count far past any input.
+#[must_use]
+pub fn with_huge_u64(bytes: &[u8], at: usize) -> Option<Vec<u8>> {
+    let end = at.checked_add(8).filter(|&end| end <= bytes.len())?;
+    let mut copy = bytes.to_vec();
+    copy[at..end].copy_from_slice(&HUGE.to_le_bytes());
+    Some(copy)
+}
+
+/// `bytes` with the LEB128 integer at `at` replaced by [`HUGE`]'s LEB128 form, or `None` where
+/// no whole LEB128 of at most ten bytes starts.
+#[must_use]
+pub fn with_huge_leb128(bytes: &[u8], at: usize) -> Option<Vec<u8>> {
+    let width = bytes
+        .get(at..)?
+        .iter()
+        .take(10)
+        .position(|byte| byte & 0x80 == 0)?
+        + 1;
+    let mut copy = Vec::with_capacity(bytes.len() + 9);
+    copy.extend_from_slice(&bytes[..at]);
+    let mut value = HUGE;
+    loop {
+        let low = value.to_le_bytes()[0] & 0x7f;
+        value >>= 7;
+        if value == 0 {
+            copy.push(low);
+            break;
+        }
+        copy.push(low | 0x80);
+    }
+    copy.extend_from_slice(&bytes[at + width..]);
+    Some(copy)
+}
+
+/// Decodes every copy [`with_huge_u64`] and [`with_huge_leb128`] make of `bytes`, one per
+/// offset, and returns how many `decode` refused: a fixed-width or LEB128 count far past any
+/// input is refused or read, never allocated for (an abort fails the test).
+pub fn check_huge_counts<T, E>(
+    bytes: &[u8],
+    mut decode: impl FnMut(&[u8]) -> Result<T, E>,
+) -> usize {
+    let mut refused = 0;
+    for at in 0..bytes.len() {
+        for damaged in [with_huge_u64(bytes, at), with_huge_leb128(bytes, at)]
+            .into_iter()
+            .flatten()
+        {
+            refused += usize::from(decode(&damaged).is_err());
+        }
+    }
+    refused
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fixed_width_count_is_set_huge() {
+        let huge = HUGE.to_le_bytes();
+        assert_eq!(
+            with_huge_u64(&[1; 9], 0).unwrap(),
+            [&huge[..], &[1]].concat()
+        );
+        assert_eq!(
+            with_huge_u64(&[1; 9], 1).unwrap(),
+            [&[1], &huge[..]].concat()
+        );
+        assert_eq!(with_huge_u64(&[1; 9], 2), None, "cut short");
+    }
+
+    #[test]
+    fn an_leb128_count_is_replaced_whatever_its_width() {
+        let huge = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10];
+        assert_eq!(
+            with_huge_leb128(&[0x81, 0x01, 7], 0).unwrap(),
+            [&huge[..], &[7]].concat()
+        );
+        assert_eq!(
+            with_huge_leb128(&[5, 7], 1).unwrap(),
+            [&[5], &huge[..]].concat()
+        );
+        assert_eq!(with_huge_leb128(&[0x80], 0), None, "no last byte");
+        assert_eq!(with_huge_leb128(&[0x80; 11], 0), None, "past ten bytes");
+    }
 
     #[test]
     fn a_length_is_replaced_whatever_its_width() {

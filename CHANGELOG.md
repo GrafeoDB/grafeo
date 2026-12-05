@@ -177,6 +177,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Security
 
+- **`compact()` overwrites the file's unused pages** ([#712](https://github.com/GrafeoDB/grafeo/issues/712)): after `compact()` the database file holds no deleted value in pages left over from an earlier checkpoint.
 - **A crafted snapshot or database file cannot exhaust memory**: `import_snapshot` and `restore_snapshot` in every binding refuse a snapshot whose lengths do not match its data with a serialization error, and an open refuses such a database file or WAL with a corruption error, before allocating for them.
 
 ## [0.6.3] - 2026-11-15

@@ -499,84 +499,91 @@ fn a_released_file_with_a_damaged_later_chunk_is_refused_and_left_as_it_was() {
     );
 }
 
-/// The two kinds of damage a read after the open meets, the kinds that keep the file as it was.
+/// The two ways a read after the open meets damage in the saved index. Both are refused as an
+/// `Error::Corruption` naming the file, which keeps the close from saving what the open built.
 #[derive(Clone, Copy, Debug)]
 enum Damage {
-    /// A chunk damaged on disk, which its checksum sees: an `Error::Corruption`.
+    /// A piece damaged on disk, which its checksum sees.
     OnDisk,
-    /// A section whose bytes pass their checksums but do not decode: an `Error::Serialization`.
+    /// A piece cut to half and written again behind a recomputed checksum: it fetches, and the
+    /// format's reader refuses its bytes.
     Undecodable,
 }
 
 const DAMAGES: [Damage; 2] = [Damage::OnDisk, Damage::Undecodable];
 
 /// A file whose saved index is of another epoch, so the open reads only its metadata chunk and
-/// builds the index from the rows, holding the damage the read after the open meets: for
-/// `OnDisk`, a piece of the saved index damaged on disk.
+/// builds the index from the rows, holding `damage` in a piece of the saved index.
 fn file_with(damage: Damage) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("docs.grafeo");
     write_docs(&path, false);
     rewrite_vector_meta(&path, |meta| meta.epoch += 1);
-    if let Damage::OnDisk = damage {
-        damage_a_piece_on_disk(&path);
+    match damage {
+        Damage::OnDisk => damage_a_piece_on_disk(&path),
+        Damage::Undecodable => rewrite_section(&path, SectionType::VectorStore, |section| {
+            let piece = &mut section.chunks.first_mut().expect("a piece, first").1;
+            piece.truncate(piece.len() / 2);
+        }),
     }
     (dir, path)
 }
 
-/// Reads the `VectorStore` section through the file's own read path, after the open, and meets
-/// `damage`: the damaged piece fails its checksum, or every chunk fetches and the reader refuses
-/// the section's bytes, as it does a section of another version's.
+/// Reads the saved index through the file's own read path after the open, with the format's
+/// reader, and meets `damage`: a corruption that names the file.
 fn meet(db: &GrafeoDB, path: &Path, damage: Damage) {
-    use grafeo_common::utils::error::Error;
-
     #[expect(
         deprecated,
         reason = "the read path of the file is the manager's alone"
     )]
     let manager = db.file_manager().expect("a database with a file");
+    let index = VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
+        3,
+        DistanceMetric::Euclidean,
+    )));
     let error = manager
         .read_image(|image| {
             let source = image
                 .section_source(SectionType::VectorStore)
                 .expect("a VectorStore section");
-            for at in 0..source.chunks().len() {
-                source.fetch(at)?;
-            }
-            Err::<(), _>(Error::Serialization(
-                "section VectorStore: written by another version".to_string(),
-            ))
+            let meta = read_meta(source.as_ref())?;
+            read_vector_index(source.as_ref(), &meta.indexes[0], &index, None)
         })
         .unwrap_err();
-    match (damage, &error) {
-        (Damage::OnDisk, Error::Corruption(corruption)) => {
-            assert_eq!(corruption.file.as_deref(), Some(path), "it names the file");
-        }
-        (Damage::Undecodable, Error::Serialization(_)) => {}
-        _ => panic!("{damage:?}: {error:?}"),
-    }
+    let grafeo_common::utils::error::Error::Corruption(corruption) = &error else {
+        panic!("{damage:?}: a corruption, not {error:?}")
+    };
+    assert_eq!(
+        corruption.file.as_deref(),
+        Some(path),
+        "{damage:?}: it names the file"
+    );
 }
 
-/// An open that builds the index; damage met at a read after the open, of either kind, keeps the
+/// An open that builds the index; damage met at a read after the open, either way, keeps the
 /// close from saving it, so the file stays byte for byte as it was.
 #[test]
 fn damage_met_at_a_read_keeps_the_close_from_saving_the_built_index() {
-    for damage in DAMAGES {
-        let (_dir, path) = file_with(damage);
-        let before = std::fs::read(&path).unwrap();
-        let db = open(&path);
-        assert!(searches(&db, "emb").iter().all(|hits| hits.len() == 5));
-        meet(&db, &path, damage);
-        db.close().unwrap();
-        drop(db);
-        assert!(
-            std::fs::read(&path).unwrap() == before,
-            "{damage:?}: the close saved the index after the read met damage"
-        );
-    }
+    let saved: Vec<Damage> = DAMAGES
+        .into_iter()
+        .filter(|&damage| {
+            let (_dir, path) = file_with(damage);
+            let before = std::fs::read(&path).unwrap();
+            let db = open(&path);
+            assert!(searches(&db, "emb").iter().all(|hits| hits.len() == 5));
+            meet(&db, &path, damage);
+            db.close().unwrap();
+            drop(db);
+            std::fs::read(&path).unwrap() != before
+        })
+        .collect();
+    assert!(
+        saved.is_empty(),
+        "the close saved the index after the read met damage: {saved:?}"
+    );
 }
 
-/// After a read meets damage, of either kind, a write the user makes still reaches the file at
+/// After a read meets damage, either way, a write the user makes still reaches the file at
 /// the close, as any write does.
 #[test]
 fn after_damage_a_write_still_reaches_the_file() {

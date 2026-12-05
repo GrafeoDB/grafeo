@@ -22,9 +22,11 @@ The database went through these steps, in a persistent database (`Config::persis
 6. No `close()`: the writes of step 5 are in the WAL only.
 
 Write it again (after a change of the file format, which `the_fixture_holds_five_saved_vector_indexes_and_a_wal`
-reports) with the test that runs these steps, into an empty directory:
+reports) with the test that runs these steps. It writes a new database, so the old file and its WAL go first:
 
 ```bash
-GRAFEO_WRITE_SAVED_VECTOR_INDEX_FIXTURE=$PWD/crates/grafeo-engine/tests/fixtures/saved-vector-indexes/0.6.4/vectors.grafeo \
+FIXTURE=$PWD/crates/grafeo-engine/tests/fixtures/saved-vector-indexes/0.6.4/vectors.grafeo
+rm -rf "$FIXTURE" "$FIXTURE.wal"
+GRAFEO_WRITE_SAVED_VECTOR_INDEX_FIXTURE=$FIXTURE \
   cargo test -p grafeo-engine --all-features --test main saved_vector_index_fixture::write_the_fixture
 ```

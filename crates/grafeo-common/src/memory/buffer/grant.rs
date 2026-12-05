@@ -80,6 +80,7 @@ impl MemoryGrant {
                 let diff = new_size - current;
                 if self.releaser.try_allocate_raw(diff, self.region) {
                     self.size.store(new_size, Ordering::Relaxed);
+                    crate::work::count(crate::work::Work::GrantGrowth, 1);
                     true
                 } else {
                     false
@@ -335,9 +336,16 @@ mod tests {
             MemoryRegion::ExecutionBuffers,
         );
 
+        let _ = crate::work::take();
         assert!(grant.resize(2048));
         assert_eq!(grant.size(), 2048);
         assert_eq!(releaser.allocated.load(Ordering::Relaxed), 1024);
+        // A growth counts as `try_grow`'s does; a shrink does not.
+        assert!(grant.resize(1024));
+        assert_eq!(
+            crate::work::take().get(crate::work::Work::GrantGrowth),
+            u64::from(crate::work::ENABLED)
+        );
     }
 
     #[test]

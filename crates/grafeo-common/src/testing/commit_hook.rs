@@ -17,7 +17,9 @@
 //! and recorded ([`after_next_data_write`]), at a step of the next RDF
 //! commit's apply under the dataset guard ([`during_next_rdf_apply`]), or
 //! while the next RDF load builds the write set that the transactions open
-//! across it check their commits against ([`during_next_load_writes`]).
+//! across it check their commits against ([`during_next_load_writes`]), or
+//! once a GraphQL query over RDF has resolved its names and before it runs
+//! ([`after_next_graphql_names`]).
 //! [`fail_next_change_record`]
 //! makes the recording of a direct write's change fail.
 //! [`checkpoints_started`] counts the checkpoints started on a database
@@ -62,6 +64,22 @@ mod inner {
         static DURING_RDF_APPLY: RefCell<Option<(super::RdfApplyStep, Hook)>> =
             const { RefCell::new(None) };
         static DURING_LOAD_WRITES: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_GRAPHQL_NAMES: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Arms `hook` to run once, in the next GraphQL query over RDF on this
+    /// thread, once it has resolved its names and before it runs.
+    pub fn after_next_graphql_names(hook: impl FnOnce() + 'static) {
+        AFTER_GRAPHQL_NAMES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the [`after_next_graphql_names`] hook armed on this thread, if
+    /// any. Called by a GraphQL query over RDF between its names and its run.
+    #[inline]
+    pub fn run_after_graphql_names() {
+        if let Some(hook) = AFTER_GRAPHQL_NAMES.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 
     /// Arms `hook` to run once, inside the next RDF load on this thread,
@@ -497,6 +515,10 @@ mod inner {
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_load_writes() {}
+
+    /// No-op when injection is disabled.
+    #[inline]
+    pub fn run_after_graphql_names() {}
 }
 
 pub use inner::*;

@@ -486,8 +486,12 @@ impl SparqlTranslator {
         // Check if projection contains aggregates (handles both explicit GROUP BY and implicit aggregation)
         let has_aggregates = Self::has_aggregates_in_projection(&select.projection);
 
-        // Apply GROUP BY if present, OR create aggregate for implicit aggregation
-        if has_aggregates || select.solution_modifiers.group_by.is_some() {
+        // Apply GROUP BY if present, OR create aggregate for implicit aggregation: an aggregate
+        // in the SELECT or a HAVING alone groups the solutions into one group (18.2.4.1).
+        if has_aggregates
+            || select.solution_modifiers.group_by.is_some()
+            || select.solution_modifiers.having.is_some()
+        {
             let (aggregates, _group_exprs) = self.extract_aggregates_for_select(select)?;
 
             // Get explicit GROUP BY expressions, or empty vec for whole-dataset aggregation

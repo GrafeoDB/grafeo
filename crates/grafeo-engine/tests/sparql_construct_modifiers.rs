@@ -123,3 +123,22 @@ fn a_trailing_values_joins_the_groups() {
         ["a"]
     );
 }
+
+/// A HAVING alone groups the solutions into one group (18.2.4.1): the template is written once
+/// when it holds, and not at all when it does not. It was ignored, so the template was written
+/// once per solution.
+#[test]
+fn a_having_alone_makes_one_group() {
+    let db = shuffled();
+    let construct = |having: &str| {
+        subjects(
+            &db,
+            &format!(
+                "CONSTRUCT {{ <http://x/z> <http://x/many> true }} WHERE {{ ?s ?p ?o }} \
+                 HAVING ({having})"
+            ),
+        )
+    };
+    assert_eq!(construct("COUNT(*) > 4"), ["z"]);
+    assert_eq!(construct("COUNT(*) > 5"), Vec::<String>::new());
+}

@@ -320,6 +320,12 @@ impl Operator for TripleLookupOperator {
                         return Ok(None);
                     };
                     self.look_up(&chunk)?;
+                    // Its rows are let go: the grant falls with them, for the operators after.
+                    if self.memory.counts() {
+                        let freed = grafeo_core::execution::memory::chunk_bytes(&chunk);
+                        self.memory.lower(self.memory.bytes().saturating_sub(freed));
+                        self.memory.trim_to(0);
+                    }
                 }
             }
         }
@@ -385,5 +391,80 @@ impl Operator for Prepended {
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grafeo_common::memory::buffer::BufferManager;
+    use grafeo_core::execution::memory::{self, OperatorMemoryContext, StatementMemory};
+    use grafeo_core::execution::vector::ValueVector;
+
+    /// Its chunks, in order.
+    struct Chunks(VecDeque<DataChunk>);
+
+    impl Operator for Chunks {
+        fn next(&mut self) -> OperatorResult {
+            Ok(self.0.pop_front())
+        }
+
+        fn reset(&mut self) {}
+
+        fn name(&self) -> &'static str {
+            "Chunks"
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+            self
+        }
+    }
+
+    /// The rows held go as they are looked up: the grant falls with them, chunk by chunk, not
+    /// only once the last is looked up. A left join without patterns hands each row on as it is.
+    #[test]
+    fn the_grant_falls_as_the_rows_held_are_looked_up() {
+        const CHUNKS: usize = 16;
+        const ROWS: usize = 4096;
+        let chunks = (0..CHUNKS)
+            .map(|chunk| {
+                let values: Vec<Value> = (0..ROWS)
+                    .map(|row| Value::Int64(i64::try_from(chunk * ROWS + row).unwrap()))
+                    .collect();
+                DataChunk::new(vec![ValueVector::from_values(&values)])
+            })
+            .collect();
+        let ctx = OperatorMemoryContext::new(BufferManager::with_budget(256 << 20));
+        let _scope = memory::enter(StatementMemory::Budgeted(ctx));
+        let mut operator = TripleLookupOperator::new(
+            Box::new(Chunks(chunks)),
+            TripleLookupParts {
+                full: Box::new(Chunks(VecDeque::new())),
+                full_columns: Vec::new(),
+                full_types: Vec::new(),
+                lookups: Vec::new(),
+                added_names: Vec::new(),
+                limit: CHUNKS * ROWS,
+            },
+            HashJoinInputs {
+                columns: vec!["n".to_string()],
+                types: vec![LogicalType::Int64],
+                cardinalities: None,
+                left: true,
+            },
+            Arc::default(),
+            ROWS,
+        );
+        let mut granted = Vec::new();
+        let mut rows = 0;
+        while let Some(chunk) = operator.next().unwrap() {
+            rows += chunk.row_count();
+            granted.push(operator.memory.granted());
+        }
+        assert_eq!(rows, CHUNKS * ROWS);
+        let (first, late) = (granted[0], granted[CHUNKS * 3 / 4]);
+        assert!(first > 0, "the rows held count");
+        assert!(late < first, "{late} still granted of {first} at the start");
+        assert_eq!(operator.memory.granted(), 0, "all of it back at the end");
     }
 }

@@ -106,18 +106,20 @@ impl SessionInner {
     fn execute_graphql_rdf_untimed(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{optimizer::Optimizer, translators::graphql_rdf};
 
-        let mut logical_plan = self.translated(self.with_rdf_view(|view| {
-            graphql_rdf::translate(
+        // One view for the names and the run: a commit between cannot give a field another meaning.
+        self.with_rdf_view(|view| {
+            let mut logical_plan = self.translated(graphql_rdf::translate(
                 query,
                 &graphql_rdf::StoreNames::new(&self.rdf_store, view),
                 &self.plan_options.parse_limits,
-            )
-        })?)?;
-        crate::query::processor::substitute_with_defaults(&mut logical_plan, None)?;
-        let active = self.active_store();
-        let optimizer = Optimizer::from_graph_store(&*active);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
-        self.run_rdf_plan(&optimized_plan, "graphql")
+            )?)?;
+            grafeo_common::testing::commit_hook::run_after_graphql_names();
+            crate::query::processor::substitute_with_defaults(&mut logical_plan, None)?;
+            let active = self.active_store();
+            let optimizer = Optimizer::from_graph_store(&*active);
+            let optimized_plan = optimizer.optimize(logical_plan)?;
+            self.run_rdf_plan_at(&optimized_plan, "graphql", Some(view.clone()))
+        })
     }
 
     #[cfg(feature = "graphql")]
@@ -140,22 +142,22 @@ impl SessionInner {
             optimizer::Optimizer, processor::substitute_with_defaults, translators::graphql_rdf,
         };
 
-        // Parse and translate the query to a logical plan
-        let mut logical_plan = self.translated(self.with_rdf_view(|view| {
-            graphql_rdf::translate(
+        // One view for the names and the run (see `execute_graphql_rdf_untimed`)
+        self.with_rdf_view(|view| {
+            let mut logical_plan = self.translated(graphql_rdf::translate(
                 query,
                 &graphql_rdf::StoreNames::new(&self.rdf_store, view),
                 &self.plan_options.parse_limits,
-            )
-        })?)?;
+            )?)?;
+            grafeo_common::testing::commit_hook::run_after_graphql_names();
 
-        // The query's own defaults, then the parameters given
-        substitute_with_defaults(&mut logical_plan, Some(&params))?;
+            // The query's own defaults, then the parameters given
+            substitute_with_defaults(&mut logical_plan, Some(&params))?;
 
-        // Optimize the plan
-        let optimizer = Optimizer::for_rdf_plan(&self.rdf_store, &logical_plan);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
-        self.run_rdf_plan(&optimized_plan, "graphql")
+            let optimizer = Optimizer::for_rdf_plan(&self.rdf_store, &logical_plan);
+            let optimized_plan = optimizer.optimize(logical_plan)?;
+            self.run_rdf_plan_at(&optimized_plan, "graphql", Some(view.clone()))
+        })
     }
 
     #[cfg(feature = "sparql")]
@@ -224,6 +226,17 @@ impl SessionInner {
         optimized_plan: &crate::query::plan::LogicalPlan,
         language: &'static str,
     ) -> Result<QueryResult> {
+        self.run_rdf_plan_at(optimized_plan, language, None)
+    }
+
+    /// [`run_rdf_plan`](Self::run_rdf_plan) reading at `view` when given (a GraphQL query's,
+    /// taken where it resolved its names, inside the read that holds it), else at the session's.
+    fn run_rdf_plan_at(
+        &self,
+        optimized_plan: &crate::query::plan::LogicalPlan,
+        language: &'static str,
+        view: Option<grafeo_core::graph::rdf::RdfView>,
+    ) -> Result<QueryResult> {
         let start_time = Instant::now();
         // In a transaction the session opened, later statements read what a
         // `COPY`, `MOVE` or `ADD` wrote; a statement's own transaction
@@ -259,7 +272,10 @@ impl SessionInner {
             // is planned.
             let _memory = self.enter_statement_memory();
             // Held while the statement runs (see `rdf_view`).
-            let (view, _read) = self.rdf_view()?;
+            let (view, _read) = match view {
+                Some(view) => (view, None),
+                None => self.rdf_view()?,
+            };
             let planner = self
                 .make_rdf_planner(deadline, view, expands_copies)?
                 .with_query_values(language == "graphql");

@@ -696,10 +696,14 @@ def rdf_sort_limit(grafeo):
     return db
 
 
+# Where the file fixtures write; the run removes it once their databases are closed.
+SCRATCH = tempfile.TemporaryDirectory(prefix="difftest-")
+
+
 def sort_spill(grafeo):
     """An empty file database under a per-query memory limit of 1 MiB, so a sort past it
     spills (an in-memory database spills nothing)."""
-    path = os.path.join(tempfile.mkdtemp(prefix="difftest-"), "sort.grafeo")
+    path = os.path.join(SCRATCH.name, "sort.grafeo")
     return grafeo.GrafeoDB(path, query_memory_limit=1 << 20)
 
 
@@ -3966,5 +3970,13 @@ case("FI2", "RETURN 'Alix ' || true AS v", GQL)
 case("FI3", "RETURN 'on ' || date('2026-11-29') AS v", GQL)
 case("FI4", "RETURN 'Alix: ' || {city: 'Amsterdam'} AS v", GQL)
 case("FI5", "RETURN 'Alix' || [' and ', 'Gus'] AS v", GQL)
+
+# FJ: a SPARQL HAVING without a GROUP BY or an aggregate in the SELECT makes the solutions one group
+#     (18.2.4.1), kept when the HAVING holds (0.6.4; it was ignored, a row per solution): it holds
+#     (FJ1), it does not (FJ2), over no solutions (FJ3), and in a CONSTRUCT (FJ4)
+case("FJ1", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+case("FJ2", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 3)", SPARQL, "rdf")
+case("FJ3", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:none ?a } HAVING (COUNT(*) = 0)", SPARQL, "rdf")
+case("FJ4", RDF_PREFIXES + "CONSTRUCT { ex:people ex:many true } WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
 
 # fmt: on

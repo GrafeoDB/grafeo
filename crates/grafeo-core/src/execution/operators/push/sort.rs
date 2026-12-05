@@ -542,6 +542,10 @@ impl SpillableSortPushOperator {
     ///
     /// Without one it does nothing (the caller's limit check then refuses).
     fn spill_buffer(&mut self) -> Result<(), OperatorError> {
+        // Nothing to write: no run, and nothing for the profile to count.
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
         // Get SpillManager: prefer memory_ctx, fall back to self.spill_manager
         let manager = self
             .memory_ctx
@@ -993,6 +997,24 @@ mod tests {
         for i in 0..10 {
             assert_eq!(col.get_value(i), Some(Value::Int64((i + 1) as i64)));
         }
+    }
+
+    /// Each push spills its five rows and leaves the buffer empty, so the finish writes no
+    /// third run, and PROFILE names the two the pushes wrote.
+    #[test]
+    #[cfg(feature = "spill")]
+    fn a_spill_that_empties_the_buffer_is_the_last_run() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(SpillManager::new(temp_dir.path()).unwrap());
+        let mut sort = SpillableSortPushOperator::ascending_with_spilling(0, manager, 5);
+        let mut sink = CollectorSink::new();
+        sort.push(create_test_chunk(&[10, 8, 6, 4, 2]), &mut sink)
+            .unwrap();
+        sort.push(create_test_chunk(&[9, 7, 5, 3, 1]), &mut sink)
+            .unwrap();
+        sort.finalize(&mut sink).unwrap();
+        let note = sort.profile_note().unwrap();
+        assert!(note.starts_with("spilled 2 runs "), "{note}");
     }
 
     #[test]

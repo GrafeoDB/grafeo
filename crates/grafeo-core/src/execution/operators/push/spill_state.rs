@@ -31,8 +31,8 @@ impl Spilled {
     /// `spilled 3 runs (4.0 MiB)`, with `what` for one spill (`run`); `None` when it never spilled.
     pub(crate) fn note(self, what: &str) -> Option<String> {
         const MIB: u64 = 1024 * 1024;
-        // Tenths of a MiB, rounded
-        let tenths = self.bytes.saturating_mul(10).saturating_add(MIB / 2) / MIB;
+        // Tenths of a MiB, rounded; whole MiB first, so no total overflows
+        let tenths = (self.bytes / MIB) * 10 + ((self.bytes % MIB) * 10 + MIB / 2) / MIB;
         let plural = if self.times == 1 { "" } else { "s" };
         (self.times > 0).then(|| {
             format!(
@@ -273,6 +273,10 @@ mod tests {
         let mut huge = Spilled::default();
         huge.add(usize::MAX);
         huge.add(usize::MAX);
-        assert!(huge.note("run").is_some(), "saturates, never wraps");
+        // The total saturates at u64::MAX bytes, just under 2^44 MiB, and the note reads that.
+        assert_eq!(
+            huge.note("run").as_deref(),
+            Some("spilled 2 runs (17592186044416.0 MiB)")
+        );
     }
 }

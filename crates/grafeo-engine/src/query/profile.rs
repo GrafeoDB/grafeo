@@ -216,17 +216,6 @@ fn tree_of(
         ))
     })?;
 
-    // A push operator recorded its own time; its line holds its input's too, as a pull one's
-    {
-        let mut stats = entry.stats.lock();
-        if stats.pushed {
-            stats.time_ns += built
-                .iter()
-                .map(|child| child.stats.lock().time_ns)
-                .sum::<u64>();
-        }
-    }
-
     // An operator planned as its input has no line: the input takes its
     // place.
     if entry.folded && built.len() == 1 {
@@ -252,6 +241,18 @@ fn tree_of(
             children.extend(child.children);
         } else {
             children.push(child);
+        }
+    }
+
+    // A push operator recorded its own time; its line holds its inputs' too, as a pull one's,
+    // also those of a child it absorbed
+    {
+        let mut stats = entry.stats.lock();
+        if stats.pushed {
+            stats.time_ns += children
+                .iter()
+                .map(|child| child.stats.lock().time_ns)
+                .sum::<u64>();
         }
     }
 
@@ -408,6 +409,38 @@ mod tests {
         assert_eq!(self_time_ns(filter), 150);
         // Leaf has no children, so self = own time.
         assert_eq!(self_time_ns(scan), 100);
+    }
+
+    /// A push operator's line holds its input's time, also when its child was
+    /// absorbed: the absorbed entry has no time, and its children, which
+    /// become the operator's, bring theirs.
+    #[test]
+    fn a_pushed_operator_adds_the_time_of_the_inputs_of_an_absorbed_child() {
+        let plan = three_level_plan();
+        let (scan_entry, scan_stats) = ProfileEntry::new("NodeScan", "n:Person".to_string());
+        let (return_entry, return_stats) = ProfileEntry::new("Return", "n".to_string());
+        scan_stats.lock().time_ns = 100;
+        return_stats.lock().time_ns = 150;
+        return_stats.lock().pushed = true;
+
+        let root = build_profile_tree(
+            &plan,
+            vec![
+                scan_entry,
+                ProfileEntry::absorbed("Filter", "true".to_string()),
+                return_entry,
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].name, "NodeScan");
+        assert_eq!(
+            root.stats.lock().time_ns,
+            250,
+            "its own 150 and the scan's 100"
+        );
+        assert_eq!(self_time_ns(&root), 150);
     }
 
     /// An operator planned as its input has no node: its input takes its

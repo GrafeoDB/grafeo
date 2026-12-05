@@ -141,22 +141,30 @@ def run_corpus(out: Path) -> None:
     # Imported here, so that comparing results works without grafeo installed.
     import grafeo
 
-    from corpus import CASES, FIXTURES
+    from corpus import CASES, FIXTURES, SCRATCH
 
     databases = {}
     results = {}
-    for case in CASES:
-        if case.fixture not in databases:
-            databases[case.fixture] = FIXTURES[case.fixture](grafeo)
-        for language in case.languages:
-            params = dict(case.params)
-            result = run_case(databases[case.fixture], language, case.query, params)
-            results[f"{case.id}|{language}"] = {
-                "query": case.query,
-                "ordered": case.ordered,
-                **({"params": params} if params else {}),
-                **result,
-            }
+    try:
+        for case in CASES:
+            if case.fixture not in databases:
+                databases[case.fixture] = FIXTURES[case.fixture](grafeo)
+            for language in case.languages:
+                params = dict(case.params)
+                result = run_case(databases[case.fixture], language, case.query, params)
+                results[f"{case.id}|{language}"] = {
+                    "query": case.query,
+                    "ordered": case.ordered,
+                    **({"params": params} if params else {}),
+                    **result,
+                }
+    finally:
+        # Closed first: an open database holds its files (on Windows they cannot be removed).
+        for db in databases.values():
+            close = getattr(db, "close", None)
+            if close is not None:
+                close()
+        SCRATCH.cleanup()
     build_info = getattr(grafeo, "build_info", None)
     meta = {
         "version": grafeo.__version__,

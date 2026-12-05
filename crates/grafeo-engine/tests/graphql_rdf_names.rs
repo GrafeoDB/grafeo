@@ -292,3 +292,53 @@ fn a_nested_column_is_named_after_its_field_as_over_lpg() {
         ]
     );
 }
+
+/// A query reads the data at the view it resolved its names at: a person another session commits
+/// once the names are resolved, before the run, is not in the answer (plain and with parameters).
+#[cfg(feature = "testing-statement-injection")]
+#[test]
+fn a_query_reads_at_the_view_of_its_names() {
+    use grafeo_common::testing::commit_hook::after_next_graphql_names;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let db = Arc::new(db_with(PEOPLE));
+    for (before, person, with_params) in [(2, "dinesh", false), (3, "jared", true)] {
+        let in_hook = Arc::clone(&db);
+        after_next_graphql_names(move || {
+            let (done, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                let turtle = format!(
+                    "@prefix schema: <https://schema.org/> .\n\
+                     <https://docs.grafeo.dev/datasets/silicon-valley/id#{person}> \
+                     a schema:Person ; schema:name \"{person}\" ."
+                );
+                in_hook
+                    .load_rdf_text(&turtle, RdfFormat::Turtle, None)
+                    .unwrap();
+                let _ = done.send(());
+            });
+            finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the commit does not wait for the query");
+        });
+        let session = db.session();
+        let query = "{ person { name } }";
+        let result = if with_params {
+            session.execute_graphql_rdf_with_params(query, std::collections::HashMap::new())
+        } else {
+            session.execute_graphql_rdf(query)
+        }
+        .unwrap();
+        assert_eq!(result.rows().len(), before, "{person}: {:?}", result.rows());
+        assert_eq!(
+            db.session()
+                .execute_graphql_rdf(query)
+                .unwrap()
+                .rows()
+                .len(),
+            before + 1,
+            "the next query reads {person}"
+        );
+    }
+}

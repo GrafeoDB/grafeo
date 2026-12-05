@@ -962,6 +962,7 @@ svr:erlich-bachman sv:owns svr:hacker-hostel .
 svr:hooli sv:owns svr:hooli-campus .
 svr:hooli sv:owns svr:hooli-rooftop .
 svr:jian-yang sv:owns svr:jian-yangs-fridge .
+svr:raviga sv:owns svr:fiona .
 svr:russ-hanneman sv:owns svr:russ-car .
 svr:bertram-gilfoyle sv:rivalOf svr:dinesh-chugtai .
 svr:dinesh-chugtai sv:rivalOf svr:bertram-gilfoyle .

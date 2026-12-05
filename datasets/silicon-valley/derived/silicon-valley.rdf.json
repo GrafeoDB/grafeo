@@ -2117,6 +2117,11 @@
       "object": "https://docs.grafeo.dev/datasets/silicon-valley/id#jian-yangs-fridge"
     },
     {
+      "subject": "https://docs.grafeo.dev/datasets/silicon-valley/id#raviga",
+      "predicate": "https://docs.grafeo.dev/datasets/silicon-valley/vocab#owns",
+      "object": "https://docs.grafeo.dev/datasets/silicon-valley/id#fiona"
+    },
+    {
       "subject": "https://docs.grafeo.dev/datasets/silicon-valley/id#russ-hanneman",
       "predicate": "https://docs.grafeo.dev/datasets/silicon-valley/vocab#owns",
       "object": "https://docs.grafeo.dev/datasets/silicon-valley/id#russ-car"

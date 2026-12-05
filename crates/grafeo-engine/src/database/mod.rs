@@ -1183,13 +1183,6 @@ impl Open {
             cdc_cursor::follow_setting(wal.dir(), stored, fm.active_header().checkpoint_lsn)?;
         }
 
-        // Start the automatic checkpointer if a trigger is configured.
-        #[cfg(feature = "grafeo-file")]
-        {
-            *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
-            db.start_checkpoint_timer();
-        }
-
         // Phase 8a: apply per-section ForceDisk overrides. Each section
         // type configured as ForceDisk triggers a targeted spill of its
         // matching consumer; sections with Auto/ForceRam are left alone.
@@ -1226,6 +1219,14 @@ impl Open {
         #[cfg(feature = "grafeo-file")]
         if built_unsaved {
             db.transaction_manager.count_open_change();
+        }
+        // Start the automatic checkpointer if a trigger is configured, after
+        // the count: the interval saves the open's own change as it saves a
+        // commit's.
+        #[cfg(feature = "grafeo-file")]
+        {
+            *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
+            db.start_checkpoint_timer();
         }
         Ok(db)
     }
@@ -3287,17 +3288,21 @@ impl Open {
             let checkpoint_fm = Arc::clone(fm);
             let hopeless_fm = Arc::clone(fm);
             let transaction_manager = Arc::clone(&self.transaction_manager);
-            // Without a WAL, a commit with changes after the file's last
-            // checkpoint is the interval's work.
-            let changed: Option<Box<dyn Fn() -> bool + Send>> = if log.is_none() {
-                let changed_tm = Arc::clone(&self.transaction_manager);
-                let changed_fm = Arc::clone(fm);
-                Some(Box::new(move || {
-                    Self::has_unsaved_changes(&changed_tm, &changed_fm)
-                }))
-            } else {
-                None
-            };
+            // The interval's work is what the close would save: log records
+            // past the file's checkpoint, or a change no checkpoint covers.
+            let changed_tm = Arc::clone(&self.transaction_manager);
+            let changed_fm = Arc::clone(fm);
+            #[cfg(feature = "wal")]
+            let changed_wal = self.wal.clone();
+            let changed: Option<Box<dyn Fn() -> bool + Send>> = Some(Box::new(move || {
+                #[cfg(feature = "wal")]
+                let log_ahead = changed_wal
+                    .as_ref()
+                    .is_some_and(|wal| wal.end_lsn() > changed_fm.active_header().checkpoint_lsn);
+                #[cfg(not(feature = "wal"))]
+                let log_ahead = false;
+                log_ahead || Self::has_unsaved_changes(&changed_tm, &changed_fm)
+            }));
             let job = checkpoint_timer::Job {
                 checkpoint: Box::new(move || flush::flush(&checkpoint_fm, &sources).map(|_| ())),
                 hopeless: Box::new(move || {

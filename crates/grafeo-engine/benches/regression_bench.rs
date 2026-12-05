@@ -24,6 +24,8 @@
 use std::hint::black_box;
 use std::time::Duration;
 
+#[cfg(all(feature = "vector-index", feature = "grafeo-file"))]
+use criterion::BatchSize;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 use grafeo_engine::GrafeoDB;
@@ -350,10 +352,18 @@ fn bench_open_vector_index(c: &mut Criterion) {
     let mut group = c.benchmark_group("open");
     group.sample_size(10);
     group.bench_function("regression_open_saved_vector_index_2k", |b| {
-        b.iter_with_large_drop(|| open_and_search(&saved, &query));
+        b.iter_batched(
+            || (),
+            |()| open_and_search(&saved, &query),
+            BatchSize::PerIteration,
+        );
     });
     group.bench_function("regression_open_rebuilt_vector_index_2k", |b| {
-        b.iter_with_large_drop(|| open_and_search(&rebuilt, &query));
+        b.iter_batched(
+            || (),
+            |()| open_and_search(&rebuilt, &query),
+            BatchSize::PerIteration,
+        );
     });
     group.finish();
 }

@@ -65,7 +65,8 @@ def test_reopening_a_file_keeps_vector_search_results(tmp_path, quantization):
     rng = random.Random(711)
     queries = [[rng.random() for _ in range(8)] for _ in range(5)]
     db = GrafeoDB(path)
-    for n in range(300):
+    # 1000 rows: scalar and product quantization train once the index holds that many.
+    for n in range(1000):
         db.create_node(["Doc"], {"n": n, "emb": [rng.random() for _ in range(8)]})
     db.create_vector_index(
         "Doc", "emb", dimensions=8, metric="euclidean", quantization=quantization

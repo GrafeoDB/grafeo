@@ -122,10 +122,12 @@ pub(super) struct Job {
     /// The size a WAL segment grows to: after a failed checkpoint the size
     /// trigger waits for this much more log.
     pub segment_bytes: u64,
-    /// Without a WAL: whether a commit with changes came after the last
-    /// checkpoint. An interval tick without one writes nothing, so a
-    /// read-only workload never checkpoints. `None` with a WAL, whose
-    /// position tells.
+    /// Whether there is something to save: what the close would save (log
+    /// records past the last checkpoint, or a change no checkpoint covers,
+    /// the open's own included). An interval tick without it writes nothing,
+    /// so a read-only workload never checkpoints, and the arming starts the
+    /// thread at once with it. `None` in tests, where the log's position
+    /// tells.
     pub changed: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
@@ -370,10 +372,13 @@ impl CheckpointTimer {
         // Work already waiting starts the thread at once: a log past the size
         // mark, or, with an interval, changes since the last checkpoint.
         let unflushed = triggers.interval.is_some()
-            && job
-                .log
-                .as_deref()
-                .is_some_and(|log| log.end_lsn() > log.checkpoint_lsn());
+            && match &job.changed {
+                Some(changed) => changed(),
+                None => job
+                    .log
+                    .as_deref()
+                    .is_some_and(|log| log.end_lsn() > log.checkpoint_lsn()),
+            };
         let crossed = match (&job.log, mark) {
             (Some(log), Some(mark)) => log.arm_wake(mark),
             _ => false,

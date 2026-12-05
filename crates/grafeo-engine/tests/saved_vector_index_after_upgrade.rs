@@ -640,6 +640,238 @@ fn an_open_that_fails_anywhere_leaves_the_file_as_it_was() {
     panic!("the open still reaches a failure point after 200");
 }
 
+/// A copy of `from`, a file or a directory with its files, at `to`.
+fn copy_database(from: &Path, to: &Path) {
+    if from.is_file() {
+        std::fs::copy(from, to).unwrap();
+        return;
+    }
+    std::fs::create_dir(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        copy_database(&entry.path(), &to.join(entry.file_name()));
+    }
+}
+
+/// A database 0.5.44 wrote, a single file or a WAL directory, is migrated by its first
+/// read-write open, which builds its vector index from the rows; the close saves the index, and
+/// the open after that loads it. The file keeps the index's Euclidean distance; a WAL record of
+/// 0.5.x holds none, so the directory's index has the default, cosine.
+#[test]
+fn a_migrated_0_5_database_saves_its_vector_index_at_the_close() {
+    for (name, euclidean) in [("vectors.grafeo", true), ("vectors-directory", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        copy_database(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/released/0.5.44")
+                .join(name),
+            &path,
+        );
+        let db = open(&path);
+        // By `n` and distance (the two databases number their nodes differently), against
+        // the exact distances of the 50 docs (`n % 7`, `n % 11`, `n % 5`), ties in any order.
+        let query = [1.0_f32, 2.0, 3.0];
+        let distance = |n: i64| {
+            #[expect(clippy::cast_precision_loss, reason = "n is below 50")]
+            let doc = [(n % 7) as f32, (n % 11) as f32, (n % 5) as f32];
+            let dot: f32 = doc.iter().zip(query).map(|(a, b)| a * b).sum();
+            let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if euclidean {
+                doc.iter()
+                    .zip(query)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    .sqrt()
+            } else if norm(&doc) == 0.0 {
+                1.0
+            } else {
+                1.0 - dot / (norm(&doc) * norm(&query))
+            }
+        };
+        let mut exact: Vec<f32> = (0..50).map(distance).collect();
+        exact.sort_by(f32::total_cmp);
+        let nearest: Vec<(i64, f32)> = db
+            .vector_search("Doc", "emb", &query, 3, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(id, found)| {
+                let node = db.get_node(id).unwrap().expect("a member");
+                let Some(grafeo_common::types::Value::Int64(n)) = node.get_property("n") else {
+                    panic!("{name}: a doc without n")
+                };
+                (*n, found)
+            })
+            .collect();
+        assert_eq!(nearest.len(), 3, "{name}");
+        for (rank, &(n, found)) in nearest.iter().enumerate() {
+            assert!(
+                (found - exact[rank]).abs() < 1e-5 && (distance(n) - found).abs() < 1e-5,
+                "{name}: {nearest:?}, exact {:?}",
+                &exact[..3]
+            );
+        }
+        let found = searches(&db, "emb");
+        db.close().unwrap();
+        drop(db);
+        assert_eq!(
+            saved_section(&path),
+            Some((4, 1)),
+            "{name}: the close saved the index"
+        );
+        assert_loads(&path, &found, name);
+    }
+}
+
+const INTERVAL_PATH: &str = "GRAFEO_SAVED_VECTOR_INDEX_INTERVAL_PATH";
+const INTERVAL_WAL: &str = "GRAFEO_SAVED_VECTOR_INDEX_INTERVAL_WAL";
+
+/// The interval child's exit code when no checkpoint came.
+const NO_INTERVAL_CHECKPOINT: i32 = 4;
+
+const INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The two ways a database runs, for the interval cases.
+const WITH_A_WAL: [bool; 2] = [false, true];
+
+/// A read-write open of `path` with a short interval, with or without a WAL.
+fn open_with_interval(path: &Path, wal: bool) -> GrafeoDB {
+    let config = Config::persistent(path).with_checkpoint_interval(INTERVAL);
+    GrafeoDB::with_config(if wal { config } else { config.without_wal() }).unwrap()
+}
+
+/// The checkpoints the file holds: its active header's iteration.
+fn iteration(db: &GrafeoDB) -> u64 {
+    #[expect(deprecated, reason = "the header is the manager's alone")]
+    let manager = db.file_manager().expect("a database with a file");
+    manager.active_header().iteration
+}
+
+/// Waits up to twenty seconds, polling (a loaded machine runs the checkpointer late).
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Opens the file at the path it is given with a short interval, with or without a WAL as it
+/// is told, makes no change, waits for a checkpoint and ends with no close, as a crash does.
+#[test]
+fn interval_child() {
+    let (Some(path), Some(wal)) = (
+        std::env::var_os(INTERVAL_PATH),
+        std::env::var_os(INTERVAL_WAL),
+    ) else {
+        return;
+    };
+    let db = open_with_interval(Path::new(&path), wal == "wal");
+    let opened = iteration(&db);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while iteration(&db) == opened {
+        if std::time::Instant::now() > deadline {
+            std::process::exit(NO_INTERVAL_CHECKPOINT);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::process::exit(0);
+}
+
+/// With an interval, the index an open built from the rows is a change the next tick saves, as
+/// it saves a commit's, with or without a WAL: after a crash with no write and no close, the
+/// reopen loads it.
+#[test]
+fn an_interval_saves_the_index_the_open_built() {
+    for wal in WITH_A_WAL {
+        let (_dir, path) = released();
+        let mut child = grafeo_common::child_test!("interval_child");
+        child
+            .env(INTERVAL_PATH, &path)
+            .env(INTERVAL_WAL, if wal { "wal" } else { "none" });
+        let status = grafeo_common::testing::child_process::run(&mut child).unwrap();
+        match status.code() {
+            Some(0) => {}
+            Some(NO_INTERVAL_CHECKPOINT) => {
+                panic!("WAL {wal}: no interval checkpoint within 20 s of the open")
+            }
+            _ => panic!("WAL {wal}: the child failed: {status}"),
+        }
+        assert_eq!(
+            saved_section(&path),
+            Some((4, 1)),
+            "WAL {wal}: the tick saved the index"
+        );
+        let reader = GrafeoDB::open_read_only(&path).unwrap();
+        let found = searches(&reader, "emb");
+        drop(reader);
+        assert_loads(&path, &found, &format!("WAL {wal}: after the crash"));
+    }
+}
+
+/// After a read met damage, an interval whose only change to save is the open's own build
+/// writes nothing, with or without a WAL, and the close saves nothing either.
+#[cfg(feature = "testing-crash-injection")]
+#[test]
+fn after_damage_an_interval_saves_nothing_the_open_built() {
+    use grafeo_engine::admin::CheckpointTriggers;
+
+    for wal in WITH_A_WAL {
+        let (_dir, path) = file_with(Damage::OnDisk);
+        let before = std::fs::read(&path).unwrap();
+        let db = GrafeoDB::with_config(if wal {
+            Config::persistent(&path)
+        } else {
+            Config::persistent(&path).without_wal()
+        })
+        .unwrap();
+        meet(&db, &path, Damage::OnDisk);
+        let opened = iteration(&db);
+        db.set_checkpoint_triggers(CheckpointTriggers::none().with_interval(INTERVAL))
+            .unwrap();
+        if wal {
+            // Nothing to save: the thread never starts.
+            assert_eq!(db.checkpoint_thread_counts().starts, 0, "WAL {wal}");
+        } else {
+            wait_until("a tick", || db.checkpoint_thread_counts().wakes >= 1);
+            assert_eq!(db.checkpoint_thread_counts().attempts, 0, "WAL {wal}");
+        }
+        assert_eq!(iteration(&db), opened, "WAL {wal}: no checkpoint");
+        db.close().unwrap();
+        drop(db);
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "WAL {wal}: the file changed"
+        );
+    }
+}
+
+/// After a read met damage, a write makes the next tick checkpoint, with or without a WAL.
+#[test]
+fn after_damage_a_write_makes_the_interval_checkpoint() {
+    use grafeo_engine::admin::CheckpointTriggers;
+
+    for wal in WITH_A_WAL {
+        let (_dir, path) = file_with(Damage::OnDisk);
+        let db = GrafeoDB::with_config(if wal {
+            Config::persistent(&path)
+        } else {
+            Config::persistent(&path).without_wal()
+        })
+        .unwrap();
+        meet(&db, &path, Damage::OnDisk);
+        db.execute("INSERT (:Doc {n: 1000, emb: vector([1.0, 2.0, 3.0])})")
+            .unwrap();
+        let opened = iteration(&db);
+        db.set_checkpoint_triggers(CheckpointTriggers::none().with_interval(INTERVAL))
+            .unwrap();
+        wait_until(&format!("WAL {wal}: a checkpoint"), || {
+            iteration(&db) > opened
+        });
+        db.close().unwrap();
+    }
+}
+
 #[cfg(feature = "testing-crash-injection")]
 mod crash {
     use std::path::{Path, PathBuf};

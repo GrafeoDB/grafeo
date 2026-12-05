@@ -505,10 +505,10 @@ mod tests {
             assert_eq!(held(&ctx), (0, 0));
         }
 
-        /// A row group with label chains gives the rest of the group as one
-        /// page: the buffer grows, and the grant follows it exactly.
+        /// A row group with label chains pages like any other: the buffer
+        /// stays at the page charged before it was allocated.
         #[test]
-        fn a_page_grown_by_chained_labels_is_counted() {
+        fn a_page_of_chained_labels_stays_within_its_charge() {
             let store = persons(PERSONS);
             let open = TransactionId::new(88);
             let epoch: EpochId = store.current_epoch();
@@ -525,7 +525,7 @@ mod tests {
             });
             assert_eq!(ids, store.nodes_by_label("Person", view).unwrap());
             assert_eq!(ids.len(), PERSONS - 3);
-            assert!(largest > PAGE, "the page grew: {largest}");
+            assert_eq!(largest, PAGE, "the page did not grow");
             assert_eq!(held(&ctx), (0, 0));
         }
 

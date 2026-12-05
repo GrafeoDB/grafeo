@@ -32,7 +32,13 @@ fn a_store_write_reads_back_after_the_next_commit() {
     let company = node(&db, "MATCH (c:Company) RETURN id(c) AS n");
     #[expect(deprecated, reason = "the store's own writes are what this pins")]
     let store = db.store().unwrap();
+    let old = one(&db, "MATCH (c:Company) RETURN c.valuation AS v");
     store.set_node_property(company, "valuation", Value::Float64(2.0));
+    assert_eq!(
+        one(&db, "MATCH (c:Company) RETURN c.valuation AS v"),
+        old,
+        "before the next commit, the old value"
+    );
     db.execute("INSERT (:Tick)").unwrap();
     assert_eq!(
         one(&db, "MATCH (c:Company) RETURN c.valuation AS v"),
@@ -50,6 +56,13 @@ fn a_store_write_of_an_indexed_vector_is_found_after_the_next_commit() {
     db.create_vector_index("Product", "emb", Some(2), None, None, None, None)
         .unwrap();
     let product = node(&db, "MATCH (p:Product) RETURN id(p) AS n");
+    let distance = || {
+        let found = db
+            .vector_search("Product", "emb", &[1.0, 0.0], 1, None, None)
+            .unwrap();
+        assert_eq!(found.first().map(|(id, _)| *id), Some(product));
+        found[0].1
+    };
     #[expect(deprecated, reason = "the store's own writes are what this pins")]
     let store = db.store().unwrap();
     store.set_node_property(
@@ -57,19 +70,25 @@ fn a_store_write_of_an_indexed_vector_is_found_after_the_next_commit() {
         "emb",
         Value::Vector(Arc::from([1.0_f32, 0.0].as_slice())),
     );
+    assert_eq!(
+        one(&db, "MATCH (p:Product) RETURN p.emb AS e"),
+        Value::Vector(Arc::from([0.0_f32, 1.0].as_slice())),
+        "before the next commit, the old value"
+    );
+    let before = distance();
+    assert!(
+        before > 0.5,
+        "before the next commit, the search finds the old vector: distance {before}"
+    );
     db.execute("INSERT (:Tick)").unwrap();
     assert_eq!(
         one(&db, "MATCH (p:Product) RETURN p.emb AS e"),
         Value::Vector(Arc::from([1.0_f32, 0.0].as_slice())),
         "the value reads back"
     );
-    let found = db
-        .vector_search("Product", "emb", &[1.0, 0.0], 1, None, None)
-        .unwrap();
-    assert_eq!(found.first().map(|(id, _)| *id), Some(product));
+    let after = distance();
     assert!(
-        found[0].1.abs() < 1e-6,
-        "the search finds the new vector, not the old one: distance {}",
-        found[0].1
+        after.abs() < 1e-6,
+        "the search finds the new vector, not the old one: distance {after}"
     );
 }

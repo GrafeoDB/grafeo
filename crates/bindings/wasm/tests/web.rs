@@ -743,24 +743,40 @@ fn test_the_snapshot_cap_follows_the_memory_limit() {
     assert_eq!(db.node_count().unwrap(), 3);
 }
 
-/// With no options the cap is the default memory limit, 768 MiB: data of
-/// 768 MiB passes the cap (and fails as no snapshot), a byte more is refused
-/// before it is read.
+/// With no options the cap is the default memory limit, 768 MiB. The
+/// boundary is taken at a 64 KiB `memoryLimit` instead, without allocating
+/// 768 MiB: data of the cap passes it (and fails as no snapshot), a byte more
+/// is refused before it is read.
 #[wasm_bindgen_test]
-fn test_the_default_snapshot_cap_is_768_mib() {
-    let mut data = Vec::with_capacity(768 * MIB + 1);
-    data.resize(768 * MIB, 0);
-    let message = error_message(Database::import_snapshot(&data, None).err().unwrap());
+fn test_the_default_snapshot_cap_is_the_memory_limit() {
+    assert_eq!(
+        grafeo_common::memory::detect_memory().default_budget(),
+        768 * MIB
+    );
+    let message = error_message(Database::import_snapshot(&[0; 16], None).err().unwrap());
     assert!(!message.contains("maxSnapshotBytes"), "{message}");
-    data.push(0);
-    let message = error_message(Database::import_snapshot(&data, None).err().unwrap());
-    assert!(message.contains("805306368 bytes"), "{message}");
+
+    let capped = import_options(&[("memoryLimit", 65_536.0)]);
+    let mut data = vec![0; 65_536];
     let message = error_message(
-        Database::import_snapshot_signed(&data, b"k", None)
+        Database::import_snapshot(&data, Some(capped.clone()))
             .err()
             .unwrap(),
     );
-    assert!(message.contains("805306368 bytes"), "{message}");
+    assert!(!message.contains("maxSnapshotBytes"), "{message}");
+    data.push(0);
+    let message = error_message(
+        Database::import_snapshot(&data, Some(capped.clone()))
+            .err()
+            .unwrap(),
+    );
+    assert!(message.contains("65537 bytes"), "{message}");
+    let message = error_message(
+        Database::import_snapshot_signed(&data, b"k", Some(capped))
+            .err()
+            .unwrap(),
+    );
+    assert!(message.contains("65537 bytes"), "{message}");
 }
 
 /// A `maxSnapshotBytes` that is not a positive whole number of bytes is

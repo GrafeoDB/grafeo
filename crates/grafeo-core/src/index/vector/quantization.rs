@@ -73,6 +73,18 @@ pub enum QuantizationType {
 }
 
 impl QuantizationType {
+    /// The bytes of one vector's code at `dimensions`: none without
+    /// quantization.
+    #[must_use]
+    pub fn code_bytes(&self, dimensions: usize) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Scalar => dimensions,
+            Self::Binary => BinaryQuantizer::bytes_needed(dimensions),
+            Self::Product { num_subvectors } => *num_subvectors,
+        }
+    }
+
     /// Returns the compression ratio (memory reduction factor).
     ///
     /// For Product quantization, this depends on dimensions and num_subvectors.
@@ -1008,6 +1020,37 @@ impl ProductQuantizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A code's bytes, as `code_bytes` states them, are the length of what each quantizer
+    /// produces: what an index build reserves per node is what the index then keeps.
+    #[test]
+    fn code_bytes_is_the_length_of_each_quantizers_code() {
+        let dims = 100;
+        let vectors: Vec<Vec<f32>> = (0..40u16)
+            .map(|n| {
+                (0..100u16)
+                    .map(|d| f32::from(n) + f32::from(d) * 0.5)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        assert_eq!(QuantizationType::None.code_bytes(dims), 0);
+        assert_eq!(
+            QuantizationType::Scalar.code_bytes(dims),
+            ScalarQuantizer::train(&refs).quantize(refs[0]).len()
+        );
+        assert_eq!(
+            QuantizationType::Binary.code_bytes(dims),
+            BinaryQuantizer::quantize(refs[0]).len() * 8
+        );
+        let product = QuantizationType::Product { num_subvectors: 10 };
+        assert_eq!(
+            product.code_bytes(dims),
+            ProductQuantizer::train(&refs, 10, 16, 3)
+                .quantize(refs[0])
+                .len()
+        );
+    }
 
     #[test]
     fn test_quantization_type_compression_ratio() {

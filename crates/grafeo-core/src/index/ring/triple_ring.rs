@@ -900,7 +900,10 @@ impl TripleRing {
         Ok(())
     }
 
-    /// Deserializes a Ring from a reader.
+    /// Deserializes a Ring from a reader, which it reads to the end: the
+    /// reader holds one saved Ring and nothing after it. For a Ring inside
+    /// other bytes, take its bytes and use
+    /// [`load_from_bytes`](Self::load_from_bytes).
     ///
     /// # Errors
     ///

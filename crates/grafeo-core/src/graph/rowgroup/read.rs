@@ -394,9 +394,8 @@ impl Inner {
     /// Appends the nodes `read` sees from id `start` to below `end` with at
     /// least one of `label_ids` (every node for `None`), ascending and each
     /// once, until `into` holds `target`: a word of rows at a time, so a page
-    /// passes `target` by at most 63, but in a row group with label chains,
-    /// which gives the rest of the group (its rows are collected, sorted and
-    /// deduplicated). Returns whether it stopped at `target` before `end`.
+    /// passes `target` by at most 63. Returns whether it stopped at `target`
+    /// before `end`.
     fn node_ids_after(
         &self,
         label_ids: Option<&[u32]>,
@@ -437,26 +436,50 @@ impl Inner {
                     let _stopped =
                         versions.for_each_visible_word(words, |_| u64::MAX, from, read, push);
                 }
-                Some(label_ids) if group.label_updates.is_empty() => {
-                    let mut rows: SmallVec<[&super::bitset::Bitset; 4]> = SmallVec::new();
+                Some(label_ids) => {
+                    // Each label's bitmap, fetched once: `None` for a label the group lacks.
+                    let mut bitmaps: SmallVec<[Option<&super::bitset::Bitset>; 4]> =
+                        SmallVec::new();
                     for label in label_ids {
-                        rows.extend(group.label(*label)?);
+                        bitmaps.push(group.label(*label)?);
                     }
-                    let words = rows
+                    // A row a label chain holds is read at the view, the others
+                    // from the newest bitmaps.
+                    let chained = group.label_updates.rows().unwrap_or_default();
+                    let words = bitmaps
                         .iter()
+                        .flatten()
                         .map(|rows| rows.words().len())
+                        .chain([chained.words().len()])
                         .max()
                         .unwrap_or(0)
                         .min(stop.div_ceil(64));
-                    let asked =
-                        |word: usize| rows.iter().fold(0, |any, rows| any | rows.word(word));
+                    let asked = |word: usize| {
+                        let newest = bitmaps
+                            .iter()
+                            .flatten()
+                            .fold(0, |any, rows| any | rows.word(word));
+                        let mut rest = chained.word(word);
+                        let mut asked = newest & !rest;
+                        while rest != 0 {
+                            let bit = rest.trailing_zeros();
+                            rest &= rest - 1;
+                            let row = word * 64 + bit as usize;
+                            // The row's labels at the view, as `has_label_at` reads them.
+                            let labelled = match group.label_updates.saved(row, read) {
+                                Some(kept) => label_ids
+                                    .iter()
+                                    .any(|label| kept.binary_search(label).is_ok()),
+                                None => bitmaps.iter().flatten().any(|rows| rows.get(row)),
+                            };
+                            if labelled {
+                                asked |= 1 << bit;
+                            }
+                        }
+                        asked
+                    };
                     let _stopped = versions.for_each_visible_word(words, asked, from, read, push);
                 }
-                Some(label_ids) => for_each_row_with_labels(group, label_ids, read, |row| {
-                    if (from..stop).contains(&row) {
-                        into.push(NodeId::new(base + row as u64));
-                    }
-                })?,
             }
             if into.len() >= target {
                 return Ok(true);
@@ -1921,8 +1944,7 @@ impl GraphStore for RowGroupStore {
     }
 
     /// A word of rows at a time from the cursor, so a page holds at most
-    /// `want + 63` ids, but in a row group with label chains (the rest of
-    /// the group); the end is the next node id at the first call.
+    /// `want + 63` ids; the end is the next node id at the first call.
     fn node_ids_after(
         &self,
         labels: &[&str],
@@ -2918,13 +2940,13 @@ mod tests {
 
         /// Every page of `labels` at `view`, `want` at a time, `between` run
         /// with the last id of each: each page above the one before, of at
-        /// most `most` ids when given, and short of `want` only at the end.
+        /// most `most` ids, and short of `want` only at the end.
         fn paged(
             store: &RowGroupStore,
             labels: &[&str],
             view: ReadView,
             want: usize,
-            most: Option<usize>,
+            most: usize,
             mut between: impl FnMut(NodeId),
         ) -> Vec<NodeId> {
             let shape = format!("{labels:?}, want {want}");
@@ -2942,11 +2964,7 @@ mod tests {
                 };
                 assert!(!short, "{shape}: a page after a short one");
                 short = page.len() < want;
-                assert!(
-                    most.is_none_or(|most| page.len() <= most),
-                    "{shape}: a page of {}",
-                    page.len()
-                );
+                assert!(page.len() <= most, "{shape}: a page of {}", page.len());
                 assert!(page.windows(2).all(|pair| pair[0] < pair[1]), "{shape}");
                 assert!(
                     all.last().is_none_or(|prior| page[0] > *prior),
@@ -2973,7 +2991,7 @@ mod tests {
                 let one = listed(&store, labels, view);
                 for want in WANTS {
                     assert_eq!(
-                        paged(&store, labels, view, want, Some(want + 63), |_| {}),
+                        paged(&store, labels, view, want, want + 63, |_| {}),
                         one,
                         "{labels:?}, want {want}"
                     );
@@ -2992,7 +3010,7 @@ mod tests {
 
         /// Rows with label chains (an open transaction's label changes in
         /// both row groups) page as one call lists, at that transaction's
-        /// view and at a committed one.
+        /// view and at a committed one, a page passing `want` by at most 63.
         #[test]
         fn pages_of_chained_labels_list_what_one_call_lists() {
             let (store, _) = store();
@@ -3016,7 +3034,7 @@ mod tests {
                     let one = listed(&store, labels, view);
                     for want in WANTS {
                         assert_eq!(
-                            paged(&store, labels, view, want, None, |_| {}),
+                            paged(&store, labels, view, want, want + 63, |_| {}),
                             one,
                             "{view:?}, {labels:?}, want {want}"
                         );
@@ -3057,9 +3075,7 @@ mod tests {
                         let one = listed(&store, labels, view);
                         let latest = listed(&store, labels, ReadView::latest());
                         let mut wrote = false;
-                        // The label writes give the first group a label chain, so its next
-                        // page is the rest of the group: no bound past the first page.
-                        let pages = paged(&store, labels, view, 64, None, |last| {
+                        let pages = paged(&store, labels, view, 64, 64 + 63, |last| {
                             if wrote || last.as_u64() < RESERVED {
                                 return;
                             }
@@ -3106,7 +3122,7 @@ mod tests {
             let view = ReadView::transaction(tx.id, tx.snapshot);
             let one = listed(&store, &["Person"], view);
             let mut created = 0;
-            let pages = paged(&store, &["Person"], view, 1, Some(64), |_| {
+            let pages = paged(&store, &["Person"], view, 1, 64, |_| {
                 tx.create_node(&["Person"], &[]).unwrap();
                 created += 1;
             });

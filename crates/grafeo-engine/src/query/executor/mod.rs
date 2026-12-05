@@ -301,7 +301,9 @@ impl ResultSink {
     }
 
     /// Adds up to `limit` rows of `chunk` to the result, the rows its
-    /// selection keeps, and counts them.
+    /// selection keeps, and counts them first: the rows and the list's
+    /// growth are charged before either is allocated, so a refusal adds
+    /// nothing.
     fn collect(
         &mut self,
         chunk: &DataChunk,
@@ -311,9 +313,31 @@ impl ResultSink {
             note_column_types(chunk, &mut self.result);
         }
         let col_count = chunk.column_count();
-        let heap = HeapColumns::counted(&self.memory, chunk, None);
-        let mut collected: usize = 0;
-        let mut held: usize = 0;
+        let adding = chunk.row_count().min(limit);
+        if self.memory.counts() {
+            // The selection read in place: a boxed `selected_indices` allocates.
+            let heap = HeapColumns::of(chunk, None);
+            let held = match chunk.selection() {
+                Some(selection) => heap.rows_bytes(selection.iter().take(limit)),
+                None => heap.rows_bytes(0..adding),
+            };
+            let slots = adding
+                .saturating_mul(col_count)
+                .saturating_mul(std::mem::size_of::<Value>());
+            let rows = &mut self.result.rows;
+            let needed = rows.len().saturating_add(adding);
+            // The capacity a push would grow the list to: doubled, or the rows.
+            let capacity = if needed > rows.capacity() {
+                needed.max(rows.capacity().saturating_mul(2))
+            } else {
+                rows.capacity()
+            };
+            let rows_bytes = self.rows_bytes.saturating_add(slots).saturating_add(held);
+            let list = capacity.saturating_mul(std::mem::size_of::<Vec<Value>>());
+            self.memory.set(list.saturating_add(rows_bytes))?;
+            self.rows_bytes = rows_bytes;
+            rows.reserve_exact(capacity - rows.len());
+        }
         for row_idx in chunk.selected_indices().take(limit) {
             let mut row = Vec::with_capacity(col_count);
             for col_idx in 0..col_count {
@@ -323,23 +347,9 @@ impl ResultSink {
                     .unwrap_or(Value::Null);
                 row.push(value);
             }
-            held += heap.row_bytes(row_idx);
             self.result.rows.push(row);
-            collected += 1;
         }
-        if self.memory.counts() {
-            let slots = collected
-                .saturating_mul(col_count)
-                .saturating_mul(std::mem::size_of::<Value>());
-            self.rows_bytes = self.rows_bytes.saturating_add(slots).saturating_add(held);
-            let list = self
-                .result
-                .rows
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Vec<Value>>());
-            self.memory.set(list.saturating_add(self.rows_bytes))?;
-        }
-        Ok(collected)
+        Ok(adding)
     }
 }
 
@@ -498,6 +508,45 @@ mod tests {
 
         fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
             self
+        }
+    }
+
+    /// A collect that would grow the result past the statement's limit is
+    /// refused before the result's list grows: a refusal allocates none of
+    /// the chunk's rows and leaves the list's capacity as it was, and after
+    /// each collect the count covers the list's whole capacity and its rows.
+    #[test]
+    fn a_collect_past_the_limit_is_refused_before_the_list_grows() {
+        use grafeo_common::memory::buffer::BufferManager;
+        use grafeo_core::execution::memory::{OperatorMemory, OperatorMemoryContext};
+
+        let ctx = OperatorMemoryContext::new(BufferManager::with_budget(256 << 20))
+            .with_query_limit(64 << 10);
+        let mut sink = ResultSink::new(
+            QueryResult::new(vec!["value".to_string()]).unwrap(),
+            OperatorMemory::new(ctx).forced(),
+        );
+        let mut op = MockIntOperator::new((0..100_000).collect(), 256);
+        loop {
+            let chunk = op.next().unwrap().expect("the rows outgrow the limit");
+            let (len, capacity) = (sink.result.rows.len(), sink.result.rows.capacity());
+            if sink.collect(&chunk, usize::MAX).is_err() {
+                assert_eq!(sink.result.rows.len(), len, "no row was added");
+                assert_eq!(
+                    sink.result.rows.capacity(),
+                    capacity,
+                    "the list did not grow"
+                );
+                assert!(len > 0, "rows fit before the refusal");
+                break;
+            }
+            let list = sink.result.rows.capacity() * std::mem::size_of::<Vec<Value>>();
+            assert!(
+                sink.memory.bytes() >= list + sink.rows_bytes,
+                "the count covers the list and its rows: {} of {list} and {}",
+                sink.memory.bytes(),
+                sink.rows_bytes
+            );
         }
     }
 

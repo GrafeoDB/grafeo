@@ -3828,7 +3828,10 @@ impl SessionInner {
             if let Some(grant) = crate::database::index::reserve_index_build(
                 &store,
                 label,
-                crate::database::index::vector_index_bytes_per_node(dimensions),
+                crate::database::index::vector_index_bytes_per_node(
+                    dimensions,
+                    grafeo_core::index::vector::QuantizationType::None,
+                ),
             )? {
                 change.hold(grant);
             }

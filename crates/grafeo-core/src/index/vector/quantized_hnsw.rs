@@ -217,15 +217,14 @@ impl QuantizedHnswIndex {
     /// codes (no quantization, or a quantizer not fitted yet).
     #[must_use]
     pub fn code_length(&self) -> Option<usize> {
-        let dimensions = self.config().dimensions;
-        match self.quantization_type {
-            QuantizationType::None => None,
-            QuantizationType::Scalar => (*self.quantizer_trained.read()).then_some(dimensions),
-            QuantizationType::Binary => Some(BinaryQuantizer::bytes_needed(dimensions)),
-            QuantizationType::Product { num_subvectors } => {
-                (*self.quantizer_trained.read()).then_some(num_subvectors)
+        let keeps_codes = match self.quantization_type {
+            QuantizationType::None => false,
+            QuantizationType::Binary => true,
+            QuantizationType::Scalar | QuantizationType::Product { .. } => {
+                *self.quantizer_trained.read()
             }
-        }
+        };
+        keeps_codes.then(|| self.quantization_type.code_bytes(self.config().dimensions))
     }
 
     /// Returns the memory usage estimate in bytes: the members' codes.

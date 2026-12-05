@@ -560,12 +560,17 @@ fn vector_index_at(
 pub(crate) const TEXT_INDEX_BYTES_PER_NODE: usize = 256;
 
 /// About the heap bytes a vector index of `dimensions` takes per node it
-/// holds: its copy of the vector and its graph's neighbours.
+/// holds: its graph's neighbours and, under `quantization`, the node's code.
+/// The vectors stay in the rows, where the index reads them.
 #[cfg(feature = "vector-index")]
-pub(crate) fn vector_index_bytes_per_node(dimensions: Option<usize>) -> usize {
-    dimensions.map_or(1_024, |dimensions| {
-        dimensions.saturating_mul(4).saturating_add(256)
-    })
+pub(crate) fn vector_index_bytes_per_node(
+    dimensions: Option<usize>,
+    quantization: grafeo_core::index::vector::QuantizationType,
+) -> usize {
+    // Without dimensions yet, a code of 192 (the guess of the estimate before).
+    quantization
+        .code_bytes(dimensions.unwrap_or(192))
+        .saturating_add(256)
 }
 
 /// A grant of what an index build over the nodes of `label` in `store`
@@ -987,8 +992,11 @@ impl super::Open {
         let (graph, store) = self.index_target(key.as_deref())?;
         self.convert_vector_lists(&store, key.as_deref(), label, property, dimensions)?;
         // Held until the index is in: the store counts it then.
-        let _reserved =
-            reserve_index_build(&store, label, vector_index_bytes_per_node(dimensions))?;
+        let _reserved = reserve_index_build(
+            &store,
+            label,
+            vector_index_bytes_per_node(dimensions, quantization),
+        )?;
         let index = vector_index_from_data(
             &*graph,
             label,
@@ -1606,5 +1614,26 @@ impl super::GrafeoDB {
     #[cfg(feature = "text-index")]
     pub fn rebuild_text_index(&self, label: &str, property: &str) -> Result<()> {
         self.live()?.rebuild_text_index(label, property)
+    }
+}
+
+#[cfg(all(test, feature = "vector-index"))]
+mod tests {
+    use grafeo_core::index::vector::QuantizationType;
+
+    use super::vector_index_bytes_per_node;
+
+    /// A vector index build reserves the code its quantization keeps per node and the graph's
+    /// neighbours, not a full-precision vector: the index reads the vectors from the rows.
+    #[test]
+    fn a_vector_index_build_reserves_its_code_not_the_vector() {
+        let per_node = |quantization| vector_index_bytes_per_node(Some(768), quantization);
+        assert_eq!(per_node(QuantizationType::None), 256);
+        assert_eq!(per_node(QuantizationType::Scalar), 768 + 256);
+        assert_eq!(per_node(QuantizationType::Binary), 96 + 256);
+        assert_eq!(
+            per_node(QuantizationType::Product { num_subvectors: 16 }),
+            16 + 256
+        );
     }
 }

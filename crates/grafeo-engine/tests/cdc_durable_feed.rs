@@ -964,6 +964,36 @@ fn a_removed_wal_directory_restarts_the_feed_with_s006() {
     );
 }
 
+/// A read-only open of a database whose WAL directory went while it was closed writes no
+/// cursor, and its read fails with the same S006 a read-write open gives, naming the same
+/// position, not with a missing file.
+#[test]
+fn a_read_only_open_with_the_wal_directory_removed_reads_s006() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, db) = file_with_cdc(&dir);
+    three_groups(&db);
+    db.close().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(sidecar_wal(&path)).unwrap();
+
+    let reader = GrafeoDB::open_read_only(&path).unwrap();
+    let read_only = truncated_at(reader.read_cdc_feed(ALL));
+    let message = reader.read_cdc_feed(ALL).unwrap_err().to_string();
+    assert!(
+        message.contains("removed while the database was closed")
+            && message.contains(&format!("resume position {read_only}")),
+        "the message names this cause and the position: {message}"
+    );
+    drop(reader);
+    assert!(
+        !sidecar_wal(&path).exists(),
+        "the read-only open wrote nothing"
+    );
+    let reopened = open(&path);
+    assert_eq!(truncated_at(reopened.read_cdc_feed(ALL)), read_only);
+    reopened.close().unwrap();
+}
+
 /// A feed that `set_cdc(true)` starts, and one a reopen finds with its cursor, is not restarted:
 /// its reads give the commits.
 #[test]

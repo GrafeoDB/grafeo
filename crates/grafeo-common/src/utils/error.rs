@@ -100,8 +100,9 @@ pub enum ErrorCode {
     /// An incremental backup cannot continue its chain: the log it starts
     /// from was removed. A new full backup starts a new chain.
     BackupChainBroken,
-    /// The durable change feed cannot go on from its cursor: a checkpoint
-    /// removed the log there (the retention limit cut it).
+    /// The durable change feed cannot go on from its cursor: the log there is
+    /// gone (a checkpoint past the retention limit cut it, or it was removed
+    /// while the database was closed).
     CdcFeedTruncated,
     /// The change data capture setting is stored, but its cursor step
     /// failed: the next open, or the same call again, completes it.
@@ -706,14 +707,15 @@ pub enum StorageError {
     /// follows): only a new full backup helps, not a retry.
     BackupChainBroken(String),
 
-    /// The durable change feed's cursor is behind the log that is left: a
-    /// checkpoint removed the log below the first commit still there,
-    /// because it passed the retention limit. Acknowledging that commit's
-    /// position (`first_available:epoch`) goes on from it.
+    /// The durable change feed cannot go on from its cursor: the log there is
+    /// gone, cut by a checkpoint because it passed the retention limit, or
+    /// removed while the database was closed. Acknowledging the position the
+    /// feed resumes from (`first_available:epoch`: the first commit still
+    /// there, or the file's checkpoint when none is) goes on from it.
     CdcFeedTruncated {
-        /// The log position the first commit still there starts at.
+        /// The log position the feed resumes from.
         first_available: u64,
-        /// That commit's epoch.
+        /// The epoch of the commit there, 0 when there is none.
         epoch: u64,
     },
 
@@ -763,10 +765,10 @@ impl fmt::Display for StorageError {
                 epoch,
             } => write!(
                 f,
-                "The change feed's cursor is behind the log that is left: a checkpoint removed \
-                 the log before the commit at position {first_available}:{epoch}, past the \
-                 retention limit (Config::with_wal_retention_limit); acknowledging that \
-                 position goes on from it"
+                "The change feed cannot go on from its cursor: the log there is gone, cut by \
+                 a checkpoint past the retention limit (Config::with_wal_retention_limit) or \
+                 removed while the database was closed; acknowledging the resume position \
+                 {first_available}:{epoch} goes on from it"
             ),
             StorageError::CdcCursorPending(msg) => write!(
                 f,

@@ -1698,6 +1698,8 @@ pub(crate) fn events_for_ops<'a>(
         labels.iter().map(ToString::to_string).collect()
     };
     let mut events = Vec::with_capacity(writes);
+    // Per event: an update whose before-image the log refused.
+    let mut unknown_before = Vec::with_capacity(writes);
     let mut timestamp = first;
     for (graph, op, before, logged) in ops {
         let stamp = timestamp;
@@ -1723,6 +1725,7 @@ pub(crate) fn events_for_ops<'a>(
                     epoch,
                     stamp,
                 ));
+                unknown_before.push(false);
                 continue;
             }
             #[cfg(feature = "triple-store")]
@@ -1734,12 +1737,14 @@ pub(crate) fn events_for_ops<'a>(
                     epoch,
                     stamp,
                 ));
+                unknown_before.push(false);
                 continue;
             }
             // A build without the triple store records no triple.
             #[cfg(not(feature = "triple-store"))]
             DataOp::InsertTriple { .. } | DataOp::DeleteTriple { .. } => continue,
         };
+        unknown_before.push(kind == ChangeKind::Update && matches!(before, Before::Absent));
         let mut event = ChangeEvent {
             entity_id,
             graph: graph.map(ToString::to_string),
@@ -1845,7 +1850,7 @@ pub(crate) fn events_for_ops<'a>(
         }
         events.push(event);
     }
-    net_changes(events)
+    net_changes(events, &unknown_before)
 }
 
 /// The event of a triple entry of the graph with storage key `graph`
@@ -1891,6 +1896,9 @@ enum Earlier {
     Updated(Vec<usize>),
     /// It deleted the entity: the delete's place.
     Deleted(usize),
+    /// It wrote the entity with a before-image the log refused: nothing of
+    /// the entity folds from there on.
+    Unfolded,
 }
 
 /// Folds a transaction's events into its net changes.
@@ -1908,18 +1916,27 @@ enum Earlier {
 ///   triple, there before and after.
 /// - Updates to an entity that exists before and after the transaction are
 ///   not folded: each write reports its own update.
+/// - An update whose before-image the log refused (`unknown_before`, by
+///   event) left what the entity held before it unknown, which is not the
+///   same as nothing: it and the entity's later events are not folded.
 ///
 /// Entity ids repeat across graphs, so the folding stays within one graph. A
 /// triple's id is a 64-bit hash of its terms, so two events of one id fold
 /// only when their terms are equal too: two triples whose ids collide stay
 /// two.
-fn net_changes(events: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
+fn net_changes(events: Vec<ChangeEvent>, unknown_before: &[bool]) -> Vec<ChangeEvent> {
     let mut net: Vec<Option<ChangeEvent>> = Vec::with_capacity(events.len());
     let mut earlier: HashMap<(Option<String>, EntityId), Earlier> = HashMap::new();
-    for mut event in events {
+    for (index, mut event) in events.into_iter().enumerate() {
         let key = (event.graph.clone(), event.entity_id);
         let at = net.len();
+        if unknown_before.get(index).copied().unwrap_or(false) {
+            earlier.insert(key, Earlier::Unfolded);
+            net.push(Some(event));
+            continue;
+        }
         match (earlier.get_mut(&key), &event.kind) {
+            (Some(Earlier::Unfolded), _) => net.push(Some(event)),
             (Some(Earlier::Created(create)), ChangeKind::Update) => {
                 if let Some(create) = net[*create].as_mut() {
                     fold_update(create, event);
@@ -2067,7 +2084,7 @@ mod tests {
         let gus = "<http://ex.org/gus>";
         let mia = "<http://ex.org/mia>";
         let kept = |events: Vec<ChangeEvent>| {
-            net_changes(events)
+            net_changes(events, &[])
                 .into_iter()
                 .map(|event| (event.kind, event.triple_object.unwrap()))
                 .collect::<Vec<_>>()
@@ -2794,13 +2811,13 @@ mod tests {
     fn a_delete_without_its_properties_keeps_them_left_out_after_updates() {
         let update = valued_node_event(ChangeKind::Update, Some(1), Some(2), None);
         let left_out = valued_node_event(ChangeKind::Delete, None, None, Some(&["Person"]));
-        let net = net_changes(vec![update.clone(), left_out]);
+        let net = net_changes(vec![update.clone(), left_out], &[]);
         assert_eq!(net.len(), 1, "{net:?}");
         assert_eq!(net[0].kind, ChangeKind::Delete);
         assert_eq!(net[0].before, None, "the properties stay left out");
         assert_eq!(net[0].labels, Some(vec!["Person".to_string()]));
         let whole = valued_node_event(ChangeKind::Delete, Some(2), None, Some(&["Person"]));
-        let net = net_changes(vec![update, whole]);
+        let net = net_changes(vec![update, whole], &[]);
         assert_eq!(
             net[0].before,
             Some(HashMap::from([("x".to_string(), Value::Int64(1))])),
@@ -2841,6 +2858,68 @@ mod tests {
         );
     }
 
+    /// A write whose before-image the log refused leaves its entity's events unfolded: what
+    /// the entity held before it is unknown, which is not the same as nothing. A delete after
+    /// such a set keeps what the entity held when it was deleted (not the key removed as if it
+    /// had been absent), and a create before such a remove keeps its own event (the removed
+    /// value is not reported as created).
+    #[test]
+    fn a_write_without_its_image_is_not_folded() {
+        use grafeo_common::change::{Before, DataOp, NodeImage};
+        use grafeo_common::storage::log_record::ImageLogged;
+        let set = DataOp::SetNodeProperty {
+            id: NodeId::new(3),
+            key: "x".into(),
+            value: Value::Int64(2),
+        };
+        let delete = DataOp::DeleteNode { id: NodeId::new(3) };
+        let held = Before::Node(Box::new(NodeImage {
+            labels: vec!["Person".into()].into(),
+            properties: vec![("x".into(), Value::Int64(2))],
+        }));
+        let create = DataOp::CreateNode {
+            id: NodeId::new(4),
+            labels: vec!["Person".into()].into(),
+            properties: vec![("x".into(), Value::Int64(1))],
+        };
+        let remove = DataOp::RemoveNodeProperty {
+            id: NodeId::new(4),
+            key: "x".into(),
+        };
+        let absent = Before::Absent;
+        let ops = [
+            (None, &set, &absent, ImageLogged::Nothing),
+            (None, &delete, &held, ImageLogged::Whole),
+            (None, &create, &absent, ImageLogged::Whole),
+            (None, &remove, &absent, ImageLogged::Nothing),
+        ];
+        let events = events_for_ops(ops.into_iter(), 4, EpochId(7), HlcTimestamp::new(1, 0));
+        let kinds: Vec<(ChangeKind, u64)> = events
+            .iter()
+            .map(|event| (event.kind.clone(), event.entity_id.as_u64()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (ChangeKind::Update, 3),
+                (ChangeKind::Delete, 3),
+                (ChangeKind::Create, 4),
+                (ChangeKind::Update, 4)
+            ],
+            "{events:?}"
+        );
+        assert_eq!(
+            events[1].before,
+            Some(HashMap::from([("x".to_string(), Value::Int64(2))])),
+            "the delete keeps what the node held when it was deleted"
+        );
+        assert_eq!(
+            events[2].after,
+            Some(HashMap::from([("x".to_string(), Value::Int64(1))])),
+            "the create keeps what it created"
+        );
+    }
+
     /// The fold keys on the graph as well as the id: a create in one graph and a delete of the
     /// same id in another are two changes; an LPG delete followed by a create of its id (which
     /// the store never does) is not folded away, as a triple's is.
@@ -2852,10 +2931,13 @@ mod tests {
                 .map(|event| (event.kind, event.graph))
                 .collect()
         };
-        let folded = net_changes(vec![
-            node_event(ChangeKind::Create, Some("g1"), 5),
-            node_event(ChangeKind::Delete, Some("g2"), 5),
-        ]);
+        let folded = net_changes(
+            vec![
+                node_event(ChangeKind::Create, Some("g1"), 5),
+                node_event(ChangeKind::Delete, Some("g2"), 5),
+            ],
+            &[],
+        );
         assert_eq!(
             kinds(folded),
             [
@@ -2863,10 +2945,13 @@ mod tests {
                 (ChangeKind::Delete, Some("g2".to_string()))
             ]
         );
-        let folded = net_changes(vec![
-            node_event(ChangeKind::Delete, None, 7),
-            node_event(ChangeKind::Create, None, 7),
-        ]);
+        let folded = net_changes(
+            vec![
+                node_event(ChangeKind::Delete, None, 7),
+                node_event(ChangeKind::Create, None, 7),
+            ],
+            &[],
+        );
         assert_eq!(
             kinds(folded),
             [(ChangeKind::Delete, None), (ChangeKind::Create, None)]

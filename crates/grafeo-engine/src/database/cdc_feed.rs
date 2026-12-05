@@ -133,6 +133,14 @@ impl FeedLog<'_> {
     /// The position a feed whose log was cut goes on from: the first group
     /// still in the log, or the log's first position before any group.
     fn restart(&self) -> Result<CdcPosition> {
+        // No log at all (gone, seen by a read-only open): an open that can
+        // write starts it again at the file's checkpoint.
+        if !self.dir.exists() {
+            return Ok(CdcPosition::new(
+                self.file.active_header().checkpoint_lsn,
+                EpochId::new(0),
+            ));
+        }
         let Some(first) = self.first_lsn()? else {
             return Ok(CdcPosition::new(0, EpochId::new(0)));
         };
@@ -182,6 +190,12 @@ impl Open {
     pub(crate) fn read_cdc_feed(&self, limit: NonZeroUsize) -> Result<Vec<CdcBatch>> {
         let _open = self.hold_open()?;
         let log = self.feed_log()?;
+        // A read-only open writes no cursor: none, with the setting stored on,
+        // means the WAL went while the database was closed, which an open
+        // that can write marks restarted at the file's checkpoint.
+        if self.read_only && !cdc_cursor::default_exists(&log.dir) {
+            return Err(log.truncated());
+        }
         let cursor = cdc_cursor::read_default(&log.dir)?;
         // A feed restarted at an open lost the commits before: say so.
         if cursor.restarted {

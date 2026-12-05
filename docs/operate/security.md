@@ -387,6 +387,7 @@ What Grafeo removes when data is deleted (`DELETE`, `DETACH DELETE`, `REMOVE`, a
 
 - The host language's own objects: a Python or JavaScript string you passed as a parameter, or a value a query returned to you, lives until that language frees it.
 - Freed memory: Grafeo frees what it no longer needs, but the memory allocator does not overwrite a freed block until it reuses it, so a scan of the process can still find deleted values there. Grafeo does not claim that the process memory is clean. To keep freed memory free of values, run with an allocator that overwrites what it frees (on Linux with glibc, `MALLOC_PERTURB_`), or end the process.
+- Storage below the file: a copy-on-write file system, a file system snapshot or an SSD's remapping of blocks can keep old blocks that no write to the file reaches; `compact()` overwrites the file's pages, not the device's blocks.
 
 ## Network Security
 

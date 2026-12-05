@@ -1467,6 +1467,13 @@ impl Open {
         // Collect first, so the checkpoint's saved indexes hold no node the collect took out.
         let versions_collected = u64::try_from(self.collect_garbage()).unwrap_or(u64::MAX);
         let checkpointed = self.checkpoint_now()?;
+        // The pages of earlier images still hold what this checkpoint left out.
+        #[cfg(feature = "grafeo-file")]
+        if checkpointed && let Some(fm) = &self.file_manager {
+            let _open = self.hold_open()?;
+            let _checkpoint = fm.checkpoint_guard();
+            fm.zero_unused_pages()?;
+        }
         self.clear_plan_cache();
         let rows_compressed = match self.root_store() {
             Some(store) => store.compress()?.rows,

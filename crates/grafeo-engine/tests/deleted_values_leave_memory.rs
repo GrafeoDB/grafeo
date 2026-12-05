@@ -343,6 +343,9 @@ struct Case {
     rolls_back: bool,
     /// Checks the database after `compact()`, before `close()`.
     after_compact: fn(&GrafeoDB, &Marker),
+    /// A checkpoint between the write and the delete, so the values are in the file's image
+    /// before they are deleted (#712).
+    checkpointed: bool,
 }
 
 impl Case {
@@ -357,6 +360,7 @@ impl Case {
             delete: delete_items,
             rolls_back: false,
             after_compact: |_, _| {},
+            checkpointed: false,
         }
     }
 }
@@ -535,6 +539,10 @@ fn counts(case: &Case) -> Counts {
             counts.files_spilled = in_files(&spilled, needle).0;
         }
     }
+    if case.checkpointed {
+        db.wal_checkpoint()
+            .expect("the checkpoint between the write and the delete");
+    }
     (case.delete)(&db, &marker);
     counts.deleted = heap::copies(needle);
     db.compact().expect("compact()");
@@ -608,11 +616,61 @@ fn every_shape() -> Vec<(&'static str, Case)> {
     shapes
 }
 
+/// The shapes whose values a checkpoint wrote into the file before they were deleted (#712):
+/// the previous image's pages still held them after `compact()`'s checkpoint.
+fn checkpointed_shapes() -> Vec<(&'static str, Case)> {
+    let checkpointed = |case: Case| Case {
+        checkpointed: true,
+        ..case
+    };
+    Vec::from([
+        ("checkpointed", checkpointed(Case::text(Open::File, 1000))),
+        (
+            "checkpointed, property index on the text",
+            checkpointed(property_index()),
+        ),
+        (
+            "checkpointed, an edge to the item",
+            checkpointed(Case {
+                write: |db, marker| {
+                    write_texts(db, marker);
+                    run(
+                        db,
+                        "MATCH (m:Item {id: 'M0'}) INSERT (:Person {name: 'Mia'})-[:LIVES_IN]->(m)",
+                        vec![],
+                    );
+                },
+                ..Case::text(Open::File, 100)
+            }),
+        ),
+        (
+            "checkpointed, the property removed",
+            checkpointed(Case {
+                delete: |db, _| {
+                    run(
+                        db,
+                        "MATCH (n:Item) WHERE n.id IN ['M0', 'M1', 'M2'] REMOVE n.text",
+                        vec![],
+                    );
+                },
+                ..Case::text(Open::File, 100)
+            }),
+        ),
+        ("checkpointed, overwritten", checkpointed(overwritten())),
+        #[cfg(feature = "encryption")]
+        (
+            "checkpointed, encrypted",
+            checkpointed(Case::text(Open::Encrypted, 100)),
+        ),
+    ])
+}
+
 /// After `compact()` the database's files hold no deleted value, not even a cut prefix of one
-/// (the marker first in its value, so a zone map's prefix would hold part of it).
+/// (the marker first in its value, so a zone map's prefix would hold part of it), also a value
+/// a checkpoint wrote into the file before it was deleted.
 #[test]
 fn the_files_hold_no_deleted_value_after_compact() {
-    for (shape, case) in every_shape() {
+    for (shape, case) in every_shape().into_iter().chain(checkpointed_shapes()) {
         let counts = counts(&case);
         assert_eq!(
             (

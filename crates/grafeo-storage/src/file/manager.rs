@@ -37,6 +37,9 @@ use std::sync::Arc;
 /// Size of a page (and of each header) in bytes, as a `usize`.
 const PAGE_BYTES: usize = 4096;
 
+/// Pages [`GrafeoFileManager::zero_unused_pages`] writes per call.
+const ZERO_BLOCK_PAGES: usize = 64;
+
 /// The values a checkpoint records in its database header. The manager adds
 /// the iteration, the root of the new image and the time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -811,6 +814,77 @@ impl GrafeoFileManager {
             );
         }
         Ok(stats)
+    }
+
+    /// Overwrites with zeros every page of the file that the active image
+    /// does not use, and returns the number of bytes it wrote that way.
+    ///
+    /// A checkpoint writes its image next to the previous one, so the pages
+    /// of earlier images keep their bytes, deleted values among them, until a
+    /// later image reuses them. This removes them.
+    ///
+    /// The active database header is first copied into the other slot and
+    /// synced: the other slot describes the previous image, whose pages are
+    /// about to be zeroed, and a reopen that finds the active slot damaged
+    /// falls back to it. A crash at any point leaves both slots describing
+    /// the active image, or the other slot still describing the previous one
+    /// with none of its pages zeroed yet, so the reopen finds a whole image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manager is read-only, when a checkpoint
+    /// failed with an unknown outcome (see
+    /// [`check_checkpoint_allowed`](Self::check_checkpoint_allowed)), or when
+    /// a write or a sync fails.
+    pub fn zero_unused_pages(&self) -> Result<u64> {
+        if self.read_only {
+            return Err(Error::Internal(
+                "cannot zero unused pages: the database is open in read-only mode".to_string(),
+            ));
+        }
+        let _io = self.io.lock();
+        let file: &File = &self.file.file;
+        self.check_checkpoint_allowed()?;
+        let (header, slot, runs) = {
+            let active = self.active.lock();
+            (active.header.clone(), active.slot, active.runs.clone())
+        };
+
+        write_page(file, slot_offset(1 - slot), &header.encode())?;
+        maybe_crash("zero_unused:after_header_copy");
+        maybe_fail("zero_unused:after_header_copy")?;
+        file.sync_all()?;
+        maybe_crash("zero_unused:after_header_sync");
+
+        let used = PageAllocator::from_used(runs)?;
+        let mut unused = used.free_runs();
+        let length = file.metadata()?.len();
+        let length_pages = length.div_ceil(PAGE_SIZE);
+        if length_pages > used.end_page() {
+            unused.push(PageRun {
+                first: used.end_page(),
+                count: length_pages - used.end_page(),
+            });
+        }
+        let block = vec![0u8; ZERO_BLOCK_PAGES * PAGE_BYTES];
+        let mut zeroed = 0u64;
+        for run in unused {
+            let mut offset = run.offset()?;
+            // The last page of the file may be short: never grow the file.
+            let end = (run.end()? * PAGE_SIZE).min(length);
+            while offset < end {
+                let bytes =
+                    usize::try_from(end - offset).map_or(block.len(), |left| left.min(block.len()));
+                write_page(file, offset, &block[..bytes])?;
+                maybe_crash("zero_unused:after_write");
+                maybe_fail("zero_unused:after_write")?;
+                offset += bytes as u64;
+                zeroed += bytes as u64;
+            }
+        }
+        file.sync_all()?;
+        maybe_crash("zero_unused:after_sync");
+        Ok(zeroed)
     }
 
     /// Refuses a checkpoint after one whose outcome is unknown (it failed
@@ -1605,7 +1679,6 @@ mod tests {
 
     /// The bytes of the database file, read through the locked handle
     /// (reading the path directly fails on Windows while it is locked).
-    #[cfg(feature = "testing-crash-injection")]
     fn file_bytes(manager: &GrafeoFileManager, dir: &TempDir) -> Vec<u8> {
         let copy = dir.path().join("copy.bin");
         manager.copy_to(&copy).unwrap();
@@ -1613,7 +1686,6 @@ mod tests {
     }
 
     /// The pages the image rooted at `root` uses, read from a copy of the file.
-    #[cfg(feature = "testing-crash-injection")]
     fn image_runs(
         bytes: &[u8],
         root: super::super::v3::header::BlockRef,
@@ -1643,7 +1715,6 @@ mod tests {
 
     /// Asserts that every page of `runs` holds the same bytes in `now` as in
     /// `before` (a file cut inside a run fails too).
-    #[cfg(feature = "testing-crash-injection")]
     fn assert_runs_unchanged(now: &[u8], before: &[u8], runs: &[PageRun], what: &str) {
         for run in runs {
             let start = usize::try_from(run.offset().unwrap()).unwrap();
@@ -4198,5 +4269,228 @@ mod tests {
         let error = load(&reader).unwrap_err();
         assert!(matches!(error, Error::Corruption(_)), "{error}");
         assert!(reopened.corruption_met(), "the reader's load latches");
+    }
+
+    /// Whether `needle` occurs anywhere in `bytes`.
+    fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+        bytes.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// An image whose pages the next one leaves behind: a large section, and
+    /// a name only it holds.
+    fn earlier_image() -> [Fixed; 2] {
+        [
+            fixed(SectionType::Catalog, "Shosanna"),
+            fixed(SectionType::LpgStore, vec![88u8; 300 * 1024]),
+        ]
+    }
+
+    fn later_image() -> [Fixed; 2] {
+        [
+            fixed(SectionType::Catalog, "Gus"),
+            fixed(SectionType::LpgStore, "Paris"),
+        ]
+    }
+
+    #[test]
+    fn zeroing_the_unused_pages_leaves_no_byte_of_an_earlier_image() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &earlier_image(), 1).unwrap();
+        checkpoint(&manager, &later_image(), 2).unwrap();
+        let before = file_bytes(&manager, &dir);
+        assert!(
+            holds(&before, b"Shosanna"),
+            "the earlier image's pages keep their bytes after a checkpoint"
+        );
+
+        let zeroed = manager.zero_unused_pages().unwrap();
+        let after = file_bytes(&manager, &dir);
+        assert!(!holds(&after, b"Shosanna"), "the earlier image is gone");
+        assert!(zeroed >= 300 * 1024, "zeroed {zeroed} bytes");
+        assert_eq!(after.len(), before.len(), "the file keeps its length");
+        let (slot, header) = active_slot_of(&after);
+        assert_eq!(header, manager.active_header());
+        let runs = image_runs(&before, header.root, &dir);
+        assert_runs_unchanged(&after, &before, &runs, "the active image");
+        let active = usize::try_from(slot_offset(slot)).unwrap();
+        assert_eq!(
+            after[active..active + PAGE_BYTES],
+            before[active..active + PAGE_BYTES],
+            "the active slot is not written"
+        );
+        for section in later_image() {
+            assert_eq!(
+                read(&manager, section.section_type).as_deref(),
+                Some(section.data.as_slice())
+            );
+        }
+        drop(manager);
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert_eq!(
+            read(&reopened, SectionType::Catalog).as_deref(),
+            Some(&b"Gus"[..])
+        );
+    }
+
+    #[test]
+    fn after_zeroing_both_header_slots_open_the_active_image() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &earlier_image(), 1).unwrap();
+        checkpoint(&manager, &later_image(), 2).unwrap();
+        manager.zero_unused_pages().unwrap();
+        let bytes = file_bytes(&manager, &dir);
+        let (slot, header) = active_slot_of(&bytes);
+        let other = DbHeaderV3::decode(slot_bytes(&bytes, 1 - slot));
+        assert!(
+            matches!(&other, HeaderSlot::Valid(copy) if *copy == header),
+            "the other slot describes the active image: {other:?}"
+        );
+        drop(manager);
+
+        overwrite(&path, slot_offset(slot) + 8, &[0xA5; 16]);
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert_eq!(
+            read(&reopened, SectionType::Catalog).as_deref(),
+            Some(&b"Gus"[..])
+        );
+        assert_eq!(
+            read(&reopened, SectionType::LpgStore).as_deref(),
+            Some(&b"Paris"[..])
+        );
+    }
+
+    #[test]
+    fn a_read_only_manager_zeroes_nothing() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &earlier_image(), 1).unwrap();
+        checkpoint(&manager, &later_image(), 2).unwrap();
+        drop(manager);
+        let before = fs::read(&path).unwrap();
+        let reader = GrafeoFileManager::open_read_only(&path, None).unwrap();
+        assert!(reader.zero_unused_pages().is_err());
+        drop(reader);
+        assert!(fs::read(&path).unwrap() == before, "the file is unchanged");
+    }
+
+    /// A checkpoint whose cut fails leaves the previous image's pages after
+    /// the new image's end: they are zeroed too, and the file keeps its
+    /// length.
+    #[cfg(feature = "testing-crash-injection")]
+    #[test]
+    fn zeroing_reaches_the_pages_after_the_image_a_failed_cut_left() {
+        use grafeo_common::testing::crash::with_failure_at_point;
+
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(
+            &manager,
+            &[fixed(SectionType::LpgStore, vec![19u8; 100 * 1024])],
+            1,
+        )
+        .unwrap();
+        checkpoint(&manager, &earlier_image(), 2).unwrap();
+        // The checkpoint fails before its cut.
+        with_failure_at_point("checkpoint:before_trim", || {
+            checkpoint(&manager, &later_image(), 3)
+        })
+        .unwrap();
+        let before = file_bytes(&manager, &dir);
+        let (_, header) = active_slot_of(&before);
+        let end = image_end(&image_runs(&before, header.root, &dir)).unwrap();
+        let end = usize::try_from(end).unwrap();
+        assert!(
+            before.len() > end && before[end..].iter().any(|&byte| byte != 0),
+            "earlier images lie after the new one's end"
+        );
+
+        manager.zero_unused_pages().unwrap();
+        let after = file_bytes(&manager, &dir);
+        assert!(
+            after[end..].iter().all(|&byte| byte == 0),
+            "the tail is zeroed"
+        );
+        assert!(!holds(&after, b"Shosanna"));
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            read(&manager, SectionType::Catalog).as_deref(),
+            Some(&b"Gus"[..])
+        );
+    }
+
+    /// A crash at any point of the zeroing leaves a file that opens the
+    /// active image, from either header slot. The database is built outside
+    /// the crash, and the on-disk state is checked before the reopen.
+    ///
+    /// In-process injection keeps every write in the page cache, so this
+    /// checks the order of the writes, not their durability.
+    #[cfg(feature = "testing-crash-injection")]
+    #[test]
+    fn a_crash_while_zeroing_leaves_a_file_that_opens_the_active_image() {
+        use grafeo_common::testing::crash::{CrashResult, with_crash_at};
+
+        let mut crash_after = 1;
+        loop {
+            let what = format!("crash at point {crash_after}");
+            let dir = test_dir();
+            let path = dir.path().join("lyon.grafeo");
+            let manager = GrafeoFileManager::create(&path, None).unwrap();
+            checkpoint(&manager, &earlier_image(), 1).unwrap();
+            checkpoint(&manager, &later_image(), 2).unwrap();
+            let before = file_bytes(&manager, &dir);
+            let (slot, header) = active_slot_of(&before);
+            let runs = image_runs(&before, header.root, &dir);
+
+            let target = AssertUnwindSafe(&manager);
+            let completed = match with_crash_at(crash_after, move || target.zero_unused_pages()) {
+                CrashResult::Crashed => false,
+                CrashResult::Completed(outcome) => {
+                    outcome.unwrap();
+                    true
+                }
+                _ => unreachable!(),
+            };
+            drop(manager);
+
+            let now = fs::read(&path).unwrap();
+            assert_eq!(now.len(), before.len(), "{what}: the length");
+            assert!(
+                slot_bytes(&now, slot) == slot_bytes(&before, slot),
+                "{what}: the active slot was written"
+            );
+            assert_runs_unchanged(&now, &before, &runs, &what);
+            let other = DbHeaderV3::decode(slot_bytes(&now, 1 - slot));
+            assert!(
+                matches!(&other, HeaderSlot::Valid(copy) if *copy == header),
+                "{what}: the other slot is copied before any page is zeroed"
+            );
+            // Either slot alone opens the active image.
+            for damaged in [slot, 1 - slot] {
+                let copy = dir.path().join(format!("damaged-{damaged}.grafeo"));
+                fs::write(&copy, &now).unwrap();
+                overwrite(&copy, slot_offset(damaged) + 8, &[0xA5; 16]);
+                let reopened = GrafeoFileManager::open(&copy, None).unwrap();
+                assert_eq!(
+                    read(&reopened, SectionType::Catalog).as_deref(),
+                    Some(&b"Gus"[..]),
+                    "{what}, slot {damaged} damaged"
+                );
+            }
+            if completed {
+                assert!(
+                    crash_after > 3,
+                    "{what}: the zeroing has more than three points"
+                );
+                assert!(!holds(&now, b"Shosanna"), "{what}");
+                break;
+            }
+            crash_after += 1;
+        }
     }
 }

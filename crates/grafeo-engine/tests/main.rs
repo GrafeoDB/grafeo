@@ -96,6 +96,7 @@ mod compact_sessions;
 mod compact_transactions;
 mod compact_unlabeled_nodes;
 mod compact_whole_state;
+mod compact_zeroes_unused_pages;
 mod compacted_file_labels;
 mod compacted_search_skips_deleted;
 mod comparison_across_kinds;

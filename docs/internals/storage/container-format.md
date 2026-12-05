@@ -929,6 +929,15 @@ write, the new header may or may not have reached the disk: the next checkpoint
 spares the pages of both images, and the WAL is kept until a later checkpoint
 succeeds.
 
+**Unused pages after `compact()`:** the pages of earlier images keep their
+bytes until a later image reuses them, deleted values among them. After its
+checkpoint, `compact()` copies the active database header into the other
+slot and syncs it, then overwrites with zeros every page from page 3 to the
+end of the file that the active image does not use, and syncs again. The other
+slot described the previous image, whose pages the zeroing overwrites; once it
+holds the copy, a torn active slot still opens the active image, so a crash at
+any step leaves a file that opens whole.
+
 ### Copies and Full Backups
 
 A full backup, `save()` and `to_memory()` write a complete image of the

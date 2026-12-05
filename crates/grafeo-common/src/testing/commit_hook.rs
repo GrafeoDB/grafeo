@@ -26,7 +26,10 @@
 //! With the `testing-statement-injection` feature, the `run_*` functions run
 //! the hook armed on the calling thread, once. Hooks are thread-local, so only
 //! a commit or checkpoint on the thread that armed one runs it. Without the
-//! feature all functions are no-ops (and nothing is counted).
+//! feature only the `run_*` functions and [`count_checkpoint`] exist, as
+//! no-ops for the code that calls them (nothing is counted): a test that arms
+//! a hook or reads the count needs the feature, or it does not compile, so it
+//! cannot pass without its hook.
 
 #[cfg(feature = "testing-statement-injection")]
 mod inner {
@@ -407,31 +410,16 @@ mod inner {
     use std::path::Path;
 
     /// No-op when injection is disabled.
-    pub fn during_next_checkpoint_arm(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_checkpoint_arm() {}
-
-    /// No-op when injection is disabled.
-    pub fn before_next_first_commit_arming(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_before_first_commit_arming() {}
 
     /// No-op when injection is disabled.
-    pub fn after_next_first_commit_arming(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_first_commit_arming() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_data_write(
-        _hook: impl FnOnce() -> Result<(), crate::testing::statement_failure::InjectedFailure> + 'static,
-    ) {
-    }
 
     /// No-op when injection is disabled.
     ///
@@ -444,9 +432,6 @@ mod inner {
         Ok(())
     }
 
-    /// No-op when injection is disabled.
-    pub fn fail_next_change_record() {}
-
     /// Always `false` when injection is disabled.
     #[inline]
     #[must_use]
@@ -455,76 +440,40 @@ mod inner {
     }
 
     /// No-op when injection is disabled.
-    pub fn after_next_commit_epoch(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_epoch() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_commit_written(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_written() {}
 
     /// No-op when injection is disabled.
-    pub fn after_next_commit_stamped(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_stamped() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_commit_logged(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_logged() {}
 
     /// No-op when injection is disabled.
-    pub fn after_next_backup_state_read(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_backup_state_read() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_backup_segment_copied(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_backup_segment_copied() {}
 
     /// No-op when injection is disabled.
-    pub fn before_next_backup_wait(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_before_backup_wait() {}
-
-    /// No-op when injection is disabled.
-    pub fn during_next_checkpoint(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
-    pub fn during_next_held_change(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
-    pub fn during_next_checkpoint_write(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_checkpoint_write() {}
 
     /// No-op when injection is disabled.
-    pub fn during_next_restore_window(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_restore_window() {}
-
-    /// No-op when injection is disabled.
-    pub fn during_next_restore_refill(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
@@ -541,21 +490,9 @@ mod inner {
     #[inline]
     pub fn run_during_checkpoint() {}
 
-    /// Always 0 when injection is disabled.
-    #[must_use]
-    pub fn checkpoints_started(_path: &Path) -> usize {
-        0
-    }
-
-    /// No-op when injection is disabled.
-    pub fn during_next_rdf_apply(_step: super::RdfApplyStep, _hook: impl FnOnce() + 'static) {}
-
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_rdf_apply(_step: super::RdfApplyStep) {}
-
-    /// No-op when injection is disabled.
-    pub fn during_next_load_writes(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]

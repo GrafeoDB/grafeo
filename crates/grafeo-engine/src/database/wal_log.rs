@@ -325,15 +325,22 @@ pub(crate) fn write_commit<'a>(
         }
     };
     match group.finish_unsynced() {
-        Ok(end) => Ok((
-            commit,
-            Some(Logged {
-                end_lsn: end.end_lsn,
-                sync_due: wal.sync_due(),
-                clock: first,
-                refused,
-            }),
-        )),
+        Ok(end) => {
+            // Under the commit lock, before any checkpoint's cut can follow
+            // it: a checkpoint moves the feed's cursor only past the mark.
+            if first.is_some() {
+                wal.raise_mark(end.end_lsn);
+            }
+            Ok((
+                commit,
+                Some(Logged {
+                    end_lsn: end.end_lsn,
+                    sync_due: wal.sync_due(),
+                    clock: first,
+                    refused,
+                }),
+            ))
+        }
         Err(error) => {
             commit.abort();
             Err(commit_error(error))

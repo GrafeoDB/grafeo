@@ -244,6 +244,9 @@ for batch in db.read_cdc_feed(limit)? {
   position the feed did not give is refused with GQLSTATUS `22023` (an invalid
   parameter value), and the cursor stays. A database opened read-only reads the
   feed and refuses an acknowledgement.
+- A checkpoint moves the feed past commits that hold no events (imports, graph
+  and catalog changes) when no later commit holds one, so a consumer that is
+  idle keeps no log for them.
 - A position's token, `CdcPosition::to_token()` (`<lsn>:<epoch>`), is what a
   consumer keeps between runs; `CdcPosition::from_token` reads it back.
 - When a checkpoint removed the log at the cursor (past

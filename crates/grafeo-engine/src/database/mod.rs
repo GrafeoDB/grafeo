@@ -274,10 +274,6 @@ pub(crate) struct Open {
     /// Whether this database is open in read-only mode.
     /// When true, sessions automatically enforce read-only transactions.
     read_only: bool,
-    /// Held by an acknowledgement of the durable change feed while it moves
-    /// the cursor: acknowledgements are serialized, and the highest wins.
-    #[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
-    cdc_ack: parking_lot::Mutex<()>,
     /// The recorder of the direct calls that commit at once (while no
     /// transaction is open), made on the first one.
     immediate_writes: std::sync::OnceLock<Arc<direct::ImmediateRecorder>>,
@@ -1087,8 +1083,6 @@ impl Open {
             current_schema: RwLock::new(None),
             current_time_zone: RwLock::new(None),
             read_only: is_read_only,
-            #[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
-            cdc_ack: parking_lot::Mutex::new(()),
             projections: Arc::new(RwLock::new(std::collections::HashMap::new())),
             immediate_writes: std::sync::OnceLock::new(),
             open_warnings: Vec::new(),
@@ -1181,6 +1175,8 @@ impl Open {
         {
             let stored = db.catalog.cdc_config().is_some_and(|record| record.enabled);
             cdc_cursor::follow_setting(wal.dir(), stored, fm.active_header().checkpoint_lsn)?;
+            // Commits raise the mark from here on.
+            wal.set_mark(if stored { db.feed_events_end() } else { 0 });
         }
 
         // Phase 8a: apply per-section ForceDisk overrides. Each section
@@ -1331,8 +1327,6 @@ impl Open {
             current_schema: RwLock::new(None),
             current_time_zone: RwLock::new(None),
             read_only: false,
-            #[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
-            cdc_ack: parking_lot::Mutex::new(()),
             projections: Arc::new(RwLock::new(std::collections::HashMap::new())),
             immediate_writes: std::sync::OnceLock::new(),
             open_warnings: memory_warning.into_iter().collect(),
@@ -1445,8 +1439,6 @@ impl Open {
             current_schema: RwLock::new(None),
             current_time_zone: RwLock::new(None),
             read_only: true,
-            #[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
-            cdc_ack: parking_lot::Mutex::new(()),
             projections: Arc::new(RwLock::new(std::collections::HashMap::new())),
             immediate_writes: std::sync::OnceLock::new(),
             open_warnings: memory_warning.into_iter().collect(),

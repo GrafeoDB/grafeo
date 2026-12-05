@@ -7,7 +7,9 @@
 //! The default consumer's cursor (`cdc_cursor_default.json`, see
 //! [`cdc_cursor`]) says where the feed reads from. A read does not move it;
 //! an acknowledgement of a commit's position moves it past that commit, so
-//! checkpoints keep the WAL from there on (within the retention limit).
+//! checkpoints keep the WAL from there on (within the retention limit). A
+//! checkpoint moves it past commits without events when no later commit
+//! holds one ([`cdc_cursor::move_past_quiet_log`]).
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -187,6 +189,38 @@ impl Open {
         }
     }
 
+    /// Where the WAL's mark starts at an open that can write (see
+    /// [`move_past_quiet_log`](cdc_cursor::move_past_quiet_log)): the end of
+    /// the last group after the default cursor that reports change events,
+    /// from each group's first frame, or 0 without one. `u64::MAX` when the
+    /// log cannot be read from the cursor, so no checkpoint moves it.
+    pub(super) fn feed_events_end(&self) -> u64 {
+        let end = || -> Result<u64> {
+            grafeo_common::testing::crash::maybe_fail("cdc:open_scan")?;
+            let log = self.feed_log()?;
+            let cursor = cdc_cursor::read_default(&log.dir)?;
+            let mut scan = log.scan(cursor.lsn).map_err(Error::from)?;
+            let mut end = 0;
+            while let Some(mut frames) = scan.next_group().map_err(Error::from)? {
+                let group_end = frames.end_lsn();
+                let mut clocked = false;
+                if let Some(payload) = frames.next_payload().map_err(Error::from)? {
+                    read_log_records(payload, &mut |record| {
+                        if let LogRecord::GroupBegin(begin) = record {
+                            clocked = begin.clock.is_some();
+                        }
+                        Ok(())
+                    })?;
+                }
+                if clocked {
+                    end = group_end;
+                }
+            }
+            Ok(end)
+        };
+        end().unwrap_or(u64::MAX)
+    }
+
     pub(crate) fn read_cdc_feed(&self, limit: NonZeroUsize) -> Result<Vec<CdcBatch>> {
         let _open = self.hold_open()?;
         let log = self.feed_log()?;
@@ -245,7 +279,7 @@ impl Open {
             )));
         }
         // Acknowledgements one at a time: the highest wins.
-        let _ack = self.cdc_ack.lock();
+        let _ack = self.wal_retention.cdc_ack();
         let cursor = cdc_cursor::read_default(&log.dir)?;
         let pin = self.wal_retention.pin(cursor.lsn.min(position.lsn()));
         if cursor.restarted

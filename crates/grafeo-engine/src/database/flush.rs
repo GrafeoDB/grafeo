@@ -405,6 +405,16 @@ fn release_covered_log(
         .iter()
         .map(|(first_lsn, _)| *first_lsn)
         .collect();
+    // A cursor with no event after it keeps nothing: it moves first.
+    #[cfg(feature = "cdc")]
+    if cdc_stored_on {
+        super::cdc_cursor::move_past_quiet_log(
+            wal,
+            retention,
+            lsn,
+            segment_starts.first().copied(),
+        )?;
+    }
     #[cfg(feature = "cdc")]
     let cdc_cursors = if cdc_stored_on {
         super::cdc_cursor::positions(&listing.others, retention)

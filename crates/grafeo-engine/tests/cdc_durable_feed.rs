@@ -16,6 +16,9 @@
 //! - off and in memory: both calls refuse; off then on starts a fresh feed;
 //! - a crash during an acknowledgement leaves the old position or the new one;
 //! - past the retention limit the read fails with `GRAFEO-S006`;
+//! - a checkpoint moves an idle cursor past commits without events (imports), so their log is
+//!   released and no false `GRAFEO-S006` comes; an event commit not yet acknowledged keeps the
+//!   cursor, also across a reopen, and a read-only open moves nothing;
 //! - a delete too large for its whole image reads back with its identity and without its
 //!   properties, as live;
 //! - the live events carry the timestamps each commit reserved with its group, which the feed
@@ -1013,4 +1016,227 @@ fn an_ordinary_start_is_not_a_restart() {
         3,
         "after a reopen with the cursor there"
     );
+}
+
+/// Commits that report no events (imports, graph and catalog changes) after the last
+/// acknowledged commit: a checkpoint moves the cursor past them when no later commit holds an
+/// event, so an idle consumer keeps no log for them and meets no false `GRAFEO-S006`.
+mod idle {
+    use super::*;
+
+    const LIMIT: u64 = 64 * 1024;
+    const PATH_VAR: &str = "GRAFEO_CDC_FEED_IDLE_PATH";
+
+    /// A database with the retention limit [`LIMIT`].
+    fn limited(path: &Path) -> GrafeoDB {
+        GrafeoDB::with_config(Config::persistent(path).with_wal_retention_limit(LIMIT)).unwrap()
+    }
+
+    /// An import of 2,000 roads, round `round`'s own: a commit with no events.
+    fn import(db: &GrafeoDB, round: i64) {
+        use std::fmt::Write as _;
+        let mut tsv = String::new();
+        for i in 0..2_000 {
+            let from = round * 10_000 + i;
+            writeln!(tsv, "{from}\t{}", from + 1).unwrap();
+        }
+        db.import_tsv_str(&tsv, "ROAD", true).unwrap();
+    }
+
+    /// Imports with a checkpoint after each, past the retention limit, with no read between.
+    fn imports_past_the_limit(db: &GrafeoDB) {
+        for round in 1..=30 {
+            import(db, round);
+            db.wal_checkpoint().unwrap();
+        }
+    }
+
+    /// Three event commits, all read and acknowledged.
+    fn all_acknowledged(db: &GrafeoDB) {
+        three_groups(db);
+        let batches = db.read_cdc_feed(ALL).unwrap();
+        assert_eq!(batches.len(), 3);
+        db.acknowledge_cdc_feed(batches[2].position).unwrap();
+    }
+
+    fn cursor_bytes(path: &Path) -> Vec<u8> {
+        std::fs::read(sidecar_wal(path).join("cdc_cursor_default.json")).unwrap()
+    }
+
+    /// The WAL segments of the database at `path`.
+    fn segments(path: &Path) -> usize {
+        std::fs::read_dir(sidecar_wal(path))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("wal_") && name.ends_with(".log")
+            })
+            .count()
+    }
+
+    /// After the last event commit is acknowledged, imports and a checkpoint: the checkpoint
+    /// releases their log, and the read is empty, also after a reopen.
+    #[test]
+    fn a_checkpoint_moves_an_idle_cursor_past_imports_and_releases_their_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, db) = file_with_cdc(&dir);
+        all_acknowledged(&db);
+        for round in 1..=3 {
+            import(&db, round);
+            db.wal_checkpoint().unwrap();
+        }
+        assert_eq!(segments(&path), 1, "only the segment written to is left");
+        assert!(db.read_cdc_feed(ALL).unwrap().is_empty());
+        db.close().unwrap();
+        drop(db);
+        assert!(open(&path).read_cdc_feed(ALL).unwrap().is_empty());
+    }
+
+    /// An idle consumer: imports and checkpoints past the retention limit with no read between,
+    /// and the next read is empty, without `GRAFEO-S006`.
+    #[test]
+    fn an_idle_consumer_past_the_retention_limit_reads_no_s006() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("people.grafeo");
+        let db = limited(&path);
+        db.set_cdc(true).unwrap();
+        all_acknowledged(&db);
+        imports_past_the_limit(&db);
+        assert!(db.read_cdc_feed(ALL).unwrap().is_empty());
+    }
+
+    /// The same after a crash before any checkpoint: the reopen's checkpoints move the cursor
+    /// past the imports the replay found.
+    #[test]
+    fn after_a_crash_an_idle_consumer_past_the_limit_reads_no_s006() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("people.grafeo");
+        crashed_after_imports(&path);
+        let db = limited(&path);
+        imports_past_the_limit(&db);
+        assert!(db.read_cdc_feed(ALL).unwrap().is_empty());
+    }
+
+    /// An event commit right after an import is read and acknowledged as before.
+    #[test]
+    fn an_event_commit_after_an_import_is_read_and_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db) = file_with_cdc(&dir);
+        all_acknowledged(&db);
+        import(&db, 1);
+        db.execute("INSERT (:Person {name: 'Django'})").unwrap();
+        db.wal_checkpoint().unwrap();
+        let batches = db.read_cdc_feed(ALL).unwrap();
+        assert_eq!(batches.len(), 1, "the event commit");
+        assert_eq!(batches[0].events.len(), 1);
+        db.acknowledge_cdc_feed(batches[0].position).unwrap();
+        assert!(db.read_cdc_feed(ALL).unwrap().is_empty());
+    }
+
+    /// An open that cannot scan the log for events leaves the mark unknown: a checkpoint keeps
+    /// the cursor, and the unacknowledged events are still read.
+    #[cfg(feature = "testing-crash-injection")]
+    #[test]
+    fn after_a_failed_open_scan_an_unacknowledged_event_is_still_read() {
+        use grafeo_common::testing::crash::{fired_failure, with_failure_at_point};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (path, db) = file_with_cdc(&dir);
+        three_groups(&db);
+        let batches = db.read_cdc_feed(ALL).unwrap();
+        db.acknowledge_cdc_feed(batches[0].position).unwrap();
+        import(&db, 1);
+        db.close().unwrap();
+        drop(db);
+        let reopened = with_failure_at_point("cdc:open_scan", || open(&path));
+        assert!(
+            fired_failure().is_some_and(|point| point.contains("cdc:open_scan")),
+            "the open's scan did not fail"
+        );
+        let before = cursor_bytes(&path);
+        import(&reopened, 2);
+        reopened.wal_checkpoint().unwrap();
+        assert_eq!(cursor_bytes(&path), before, "a checkpoint moved the cursor");
+        assert_eq!(
+            positions(&reopened.read_cdc_feed(ALL).unwrap()),
+            positions(&batches[1..])
+        );
+    }
+
+    /// A read-only open moves no cursor; a read-write open's checkpoint moves the same one.
+    #[test]
+    fn a_read_only_open_moves_no_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("people.grafeo");
+        crashed_after_imports(&path);
+        let before = cursor_bytes(&path);
+        let reader = GrafeoDB::open_read_only(&path).unwrap();
+        assert!(reader.read_cdc_feed(ALL).unwrap().is_empty());
+        drop(reader);
+        assert_eq!(cursor_bytes(&path), before, "the read-only open moved it");
+        let db = open(&path);
+        db.wal_checkpoint().unwrap();
+        assert_ne!(cursor_bytes(&path), before, "a checkpoint moves it");
+    }
+
+    /// An event commit not yet acknowledged before the imports keeps the log from the cursor,
+    /// and a checkpoint past the limit still cuts it with `GRAFEO-S006`.
+    #[test]
+    fn an_unacknowledged_event_keeps_the_pin_and_a_cut_gives_s006() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("people.grafeo");
+        let db = limited(&path);
+        db.set_cdc(true).unwrap();
+        three_groups(&db);
+        let batches = db.read_cdc_feed(ALL).unwrap();
+        db.acknowledge_cdc_feed(batches[0].position).unwrap();
+        imports_past_the_limit(&db);
+        truncated_at(db.read_cdc_feed(ALL));
+    }
+
+    /// An event commit not acknowledged before an import and a close is still read after the
+    /// reopen and its checkpoint: the open finds the event in the log after the cursor.
+    #[test]
+    fn after_a_reopen_an_unacknowledged_event_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, db) = file_with_cdc(&dir);
+        three_groups(&db);
+        let batches = db.read_cdc_feed(ALL).unwrap();
+        db.acknowledge_cdc_feed(batches[0].position).unwrap();
+        import(&db, 1);
+        db.close().unwrap();
+        drop(db);
+        let reopened = open(&path);
+        import(&reopened, 2);
+        reopened.wal_checkpoint().unwrap();
+        assert_eq!(
+            positions(&reopened.read_cdc_feed(ALL).unwrap()),
+            positions(&batches[1..])
+        );
+    }
+
+    /// A child acknowledges three event commits, imports and exits without closing.
+    fn crashed_after_imports(path: &Path) {
+        let status =
+            child_process::run(grafeo_common::child_test!("idle_child").env(PATH_VAR, path))
+                .unwrap();
+        assert!(status.success(), "the child failed");
+        assert!(sidecar_wal(path).exists(), "the crash left the WAL");
+    }
+
+    /// Child-process entry for the tests above; a no-op when run directly.
+    #[test]
+    fn idle_child() {
+        let Some(path) = std::env::var_os(PATH_VAR) else {
+            return;
+        };
+        let db = open(Path::new(&path));
+        db.set_cdc(true).unwrap();
+        all_acknowledged(&db);
+        import(&db, 0);
+        // Exit without closing: no checkpoint, the WAL stays.
+        std::process::exit(0);
+    }
 }

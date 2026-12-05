@@ -95,6 +95,39 @@ pub(super) fn move_default(wal_dir: &Path, cursor: CdcCursor) -> Result<()> {
     super::backup::sync_backup_entry(&path, "cdc:cursor_directory_sync")
 }
 
+/// Moves the default cursor of `wal` to `lsn`, the end of the log a
+/// checkpoint covers, when no group from the cursor on reports change events
+/// (the cursor is at or past the WAL's mark, the end of the last one that
+/// does): the commits there (imports, graph and catalog changes) hold nothing
+/// for the consumer, so the checkpoint releases their log as an
+/// acknowledgement would. A cursor that is restarted, cut off, unreadable or
+/// at `lsn` already stays; `first_segment` is where the log starts.
+///
+/// # Errors
+///
+/// The cursor cannot be written.
+pub(super) fn move_past_quiet_log(
+    wal: &grafeo_storage::wal::Wal,
+    retention: &WalRetention,
+    lsn: u64,
+    first_segment: Option<u64>,
+) -> Result<()> {
+    // Under the acknowledgements' lock: the highest position wins.
+    let _ack = retention.cdc_ack();
+    let Ok(cursor) = read_default(wal.dir()) else {
+        return Ok(());
+    };
+    if cursor.restarted
+        || cursor.lsn >= lsn
+        || cursor.lsn < wal.mark()
+        || first_segment.is_none_or(|first| cursor.lsn < first)
+        || retention.pin(cursor.lsn).is_none()
+    {
+        return Ok(());
+    }
+    move_default(wal.dir(), CdcCursor { lsn, ..cursor })
+}
+
 /// The cursor in the file `path`.
 ///
 /// # Errors

@@ -111,8 +111,29 @@ fn checkpoint_with<'p>(
         reused: 0,
     };
     write_lpg_snapshot(&snapshot, caps, &mut sink).unwrap();
-    snapshot.written_as(image_id(iteration));
+    snapshot
+        .written_as(&published(image_id(iteration)))
+        .unwrap();
     sink
+}
+
+/// An image published without chunk places (a sink in memory): no part
+/// gets chunks.
+pub(in crate::graph::rowgroup) fn published(
+    image: grafeo_common::storage::ImageId,
+) -> grafeo_common::storage::PublishedImage<'static> {
+    fn no_chunks(
+        _: grafeo_common::storage::SectionType,
+    ) -> Vec<(
+        grafeo_common::storage::ChunkMeta,
+        grafeo_common::storage::ChunkPlace,
+    )> {
+        Vec::new()
+    }
+    grafeo_common::storage::PublishedImage {
+        image,
+        chunks: &no_chunks,
+    }
 }
 
 /// A root loaded from `written`.
@@ -331,7 +352,7 @@ fn a_commit_after_the_snapshot_waits_for_the_next_checkpoint() {
         reused: 0,
     };
     write_lpg_snapshot(&snapshot, ChunkCaps::DEFAULT, &mut sink).unwrap();
-    snapshot.written_as(image_id(2));
+    snapshot.written_as(&published(image_id(2))).unwrap();
     assert_eq!(data(&sink), Vec::<ChunkMeta>::new(), "nothing changed by E");
     assert_eq!(
         committed(&loaded(&sink.image)),
@@ -357,6 +378,57 @@ fn a_transaction_committed_after_the_snapshot_is_marked_for_the_next() {
     let third = checkpoint(&root, Some((image_id(2), &second.image)), 3);
     assert_eq!(data(&third).len(), 1, "the age chunk of the second group");
     assert_eq!(committed(&loaded(&third.image)), committed(&*root));
+}
+
+/// A group whose rows changed after the snapshot names none of the image's
+/// chunks for its versions once the image is written: they hold its rows
+/// before the change. A group whose rows did not change names its own.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_group_whose_rows_changed_after_the_snapshot_names_no_versions_chunk() {
+    let (root, vincent, jules) = people_in_two_groups();
+    let first = checkpoint(&root, None, 1);
+    let named = |table: &str, group: u64, part: &str| {
+        root.part_refs()
+            .iter()
+            .any(|refs| refs.table == table && refs.group == group && refs.part == part)
+    };
+    let snapshot = CheckpointSnapshot::take(&root, root.current_epoch(), None);
+    let mut tx = Tx::begin(&*root, 33);
+    tx.delete_node(jules).unwrap();
+    tx.create_edge(vincent, vincent, "KNOWS", &[]).unwrap();
+    tx.commit().unwrap();
+    let mut sink = Following {
+        previous: Some((image_id(1), &first.image)),
+        image: Written::default(),
+        written: Vec::new(),
+        reused: 0,
+    };
+    write_lpg_snapshot(&snapshot, ChunkCaps::DEFAULT, &mut sink).unwrap();
+    // The image's chunks at places of their own, so the remap can name them.
+    let chunks = |_: grafeo_common::storage::SectionType| {
+        (0_u64..)
+            .zip(&sink.image.metas)
+            .map(|(offset, meta)| {
+                let place = grafeo_common::storage::ChunkPlace {
+                    offset,
+                    length: 1,
+                    crc: 0,
+                };
+                (*meta, place)
+            })
+            .collect()
+    };
+    snapshot
+        .written_as(&grafeo_common::storage::PublishedImage {
+            image: image_id(2),
+            chunks: &chunks,
+        })
+        .unwrap();
+    assert!(named("nodes", 0, "versions"), "unchanged rows");
+    assert!(!named("nodes", 1, "versions"), "a node deleted");
+    assert!(!named("edges", 0, "versions"), "an edge created");
+    assert!(!named("edges", 0, "ends"), "an edge created");
 }
 
 /// A rolled-back write marks nothing, and its image is the previous one.
@@ -649,4 +721,44 @@ fn a_collect_marks_the_groups_it_settles_and_the_lpg_reuses_them() {
             "walk_all {walk_all}: a collect that settles nothing marks nothing"
         );
     }
+}
+
+/// A publish that would leave a part on file with no chunk to read refuses (#713): the image
+/// lacks that part's chunks, so `written_as` names the part, and the part keeps the chunks it
+/// is read from.
+#[test]
+fn a_publish_without_an_on_file_parts_chunks_keeps_its_refs() {
+    use grafeo_common::storage::section::ChunkPlace;
+
+    use crate::graph::rowgroup::residency::{ChunkRef, ChunkRefs};
+
+    let (root, _, _) = people_in_two_groups();
+    let snapshot = CheckpointSnapshot::take(&root, root.current_epoch(), None);
+    let refs: ChunkRefs = smallvec::smallvec![ChunkRef {
+        meta: ChunkMeta::meta(),
+        place: ChunkPlace {
+            offset: 4096,
+            length: 8,
+            crc: 1,
+        },
+    }];
+    {
+        let mut inner = root.inner.write();
+        let versions = &mut inner.nodes.get_mut(&0).unwrap().versions;
+        versions.set_refs(refs.clone());
+        assert!(versions.evict().is_some(), "the versions go to the file");
+    }
+    // `published` holds no chunk at all: the image lacks every part's.
+    let error = snapshot
+        .written_as(&published(image_id(2)))
+        .expect_err("the publish refuses");
+    assert!(
+        error.contains("the versions of node row group 0"),
+        "names the part: {error}"
+    );
+    assert_eq!(
+        root.inner.read().nodes[&0].versions.refs(),
+        &refs,
+        "the part keeps its chunks"
+    );
 }

@@ -332,10 +332,19 @@ pub(super) struct CheckpointImage {
 
 #[cfg(feature = "grafeo-file")]
 impl CheckpointImage {
-    /// The image is written and active as `image`: each graph's marks are
-    /// relative to it from now on.
-    pub fn written_as(&self, image: grafeo_common::storage::ImageId) {
-        self.lpg.written_as(image);
+    /// The image is written and active as `published` says: each graph's
+    /// marks are relative to it from now on, and its parts are read from its
+    /// chunks.
+    ///
+    /// # Errors
+    ///
+    /// As `CheckpointSnapshot::written_as`: a part on file the image holds
+    /// no chunks for.
+    pub fn written_as(
+        &self,
+        published: &grafeo_common::storage::PublishedImage<'_>,
+    ) -> std::result::Result<(), String> {
+        self.lpg.written_as(published)
     }
 
     /// The image was not written: the next checkpoint writes every chunk.

@@ -145,11 +145,8 @@ impl super::Open {
         epoch: EpochId,
     ) -> Result<Option<Value>> {
         let (_pin, epoch) = self.pin_epoch(epoch)?;
-        Ok(self.property_history_store()?.get_node_property_at_epoch(
-            id,
-            &PropertyKey::new(key),
-            epoch,
-        ))
+        self.property_history_store()?
+            .get_node_property_at_epoch(id, &PropertyKey::new(key), epoch)
     }
 
     /// The store whose property versions the property history reads: the
@@ -176,7 +173,7 @@ impl super::Open {
         let epoch = self.read_epoch();
         let mut history = self
             .property_history_store()?
-            .node_property_history_for_key(id, key);
+            .node_property_history_for_key(id, key)?;
         history.retain(|(at, _)| *at <= epoch);
         Ok(history)
     }
@@ -188,7 +185,7 @@ impl super::Open {
         // A snapshot restore waits for it, or it for the restore.
         let _read = self.transaction_manager.hold_direct_read();
         let epoch = self.read_epoch();
-        let mut history = self.property_history_store()?.node_property_history(id);
+        let mut history = self.property_history_store()?.node_property_history(id)?;
         for (_, versions) in &mut history {
             versions.retain(|(at, _)| *at <= epoch);
         }

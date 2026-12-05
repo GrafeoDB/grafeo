@@ -300,6 +300,15 @@ pub(super) struct ThawSink {
 }
 
 impl ThawSink {
+    /// A sink of thaws of its own, which nothing folds: for a group built
+    /// outside the store, whose install counts what it holds by its walk.
+    pub(super) fn scratch(table: Table) -> Self {
+        Self {
+            thaws: Arc::default(),
+            table,
+        }
+    }
+
     /// The grant of `bytes` a read's thaw needs: refused when the memory
     /// limit has no room for them (no eviction runs under the store's
     /// lock), granted whatever the limit while the store is
@@ -776,7 +785,7 @@ impl StoreAccount {
     /// Folds the thaws since the last fold into the lines, and their grant
     /// into the storage grant. Under the store's write lock: no read thaws
     /// meanwhile.
-    fn fold_thaws(&mut self) {
+    pub(super) fn fold_thaws(&mut self) {
         if !self.thaws.pending.load(Ordering::Acquire) {
             return;
         }

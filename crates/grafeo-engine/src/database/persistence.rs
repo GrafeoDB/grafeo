@@ -870,7 +870,7 @@ impl super::Open {
             &target.transaction_manager,
             loaded.take_history(),
         );
-        Self::continue_epochs(&target_root, &target.transaction_manager);
+        Self::continue_epochs(&target_root, &target.transaction_manager)?;
         target.finish_load(loaded);
         Ok(target)
     }
@@ -1042,7 +1042,7 @@ impl super::Open {
         db.apply_force_disk_overrides();
         // The database continues at the snapshot's epoch, and its history
         // starts there: a snapshot carries none.
-        Self::continue_epochs(&root, &db.transaction_manager);
+        Self::continue_epochs(&root, &db.transaction_manager)?;
         db.transaction_manager.restart_history();
         // What the open would say of the database as imported: its data, past the limit or not,
         // came after the empty open's warnings.
@@ -1119,7 +1119,7 @@ impl super::Open {
         // it had committed further (epochs never go back). Its history
         // starts there: a snapshot carries none, and what the database kept
         // before is of the state the restore replaced.
-        Self::continue_epochs(&root, &self.transaction_manager);
+        Self::continue_epochs(&root, &self.transaction_manager)?;
         self.transaction_manager.restart_history();
         // Its graphs, indexes and types are the snapshot's now: no cached
         // plan was made for them, and their counts anchor the next.
@@ -1355,16 +1355,30 @@ pub(super) mod row_groups {
         let (rdf_triples, rdf_named_graphs) = super::rdf_snapshot(&rdf.0, &rdf.1)?;
         #[cfg(not(feature = "triple-store"))]
         let (rdf_triples, rdf_named_graphs) = (Vec::new(), Vec::new());
-        let nodes = root.nodes_at(epoch).map(snapshot_node).collect();
-        let edges = root.edges_at(epoch).map(snapshot_edge).collect();
+        let nodes = root
+            .nodes_at(epoch)
+            .map(|node| node.map(snapshot_node))
+            .collect::<Result<_>>()?;
+        let edges = root
+            .edges_at(epoch)
+            .map(|edge| edge.map(snapshot_edge))
+            .collect::<Result<_>>()?;
         let named_graphs = named
             .into_iter()
-            .map(|(name, graph)| NamedGraphSnapshot {
-                name,
-                nodes: graph.nodes_at(epoch).map(snapshot_node).collect(),
-                edges: graph.edges_at(epoch).map(snapshot_edge).collect(),
+            .map(|(name, graph)| {
+                Ok(NamedGraphSnapshot {
+                    name,
+                    nodes: graph
+                        .nodes_at(epoch)
+                        .map(|node| node.map(snapshot_node))
+                        .collect::<Result<_>>()?,
+                    edges: graph
+                        .edges_at(epoch)
+                        .map(|edge| edge.map(snapshot_edge))
+                        .collect::<Result<_>>()?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let snapshot = SnapshotV5 {
             version: SNAPSHOT_VERSION,
             nodes,
@@ -1739,7 +1753,8 @@ impl super::GrafeoDB {
     ///
     /// The read is pinned at its epoch while the iterator lives, so a
     /// collect between two steps keeps every node it still reads. Holding it keeps the graph alive
-    /// past `close()`, and the spill files it reads stay until it drops.
+    /// past `close()`, and the database file (locked) and the spill files it reads stay until
+    /// it drops.
     ///
     /// # Errors
     ///
@@ -2056,7 +2071,7 @@ mod tests {
             let store = copy.live().unwrap().lpg_store().unwrap();
             let ids = store.node_ids(ReadView::latest()).unwrap();
             assert_eq!(ids.len(), 1, "{what}: Alix");
-            let mut history = store.node_property_history(ids[0]);
+            let mut history = store.node_property_history(ids[0]).unwrap();
             history.sort_by(|(a, _), (b, _)| a.cmp(b));
             let keys: Vec<&str> = history.iter().map(|(key, _)| key.as_str()).collect();
             assert_eq!(keys, ["age", "name"], "{what}: the committed keys only");
@@ -2691,6 +2706,7 @@ mod tests {
             "checkpoint:after_data_sync",
             "checkpoint:after_header",
             "checkpoint:header_sync",
+            "checkpoint:read_back",
         ];
         for (count, point) in (1..).zip(points) {
             let error =
@@ -2709,7 +2725,7 @@ mod tests {
             );
             assert!(!path.exists(), "{point}: the failed image is removed");
         }
-        for (count, point) in [(5, "checkpoint:before_trim"), (6, "checkpoint:trim")] {
+        for (count, point) in [(6, "checkpoint:before_trim"), (7, "checkpoint:trim")] {
             with_failure_at(count, || db.live().unwrap().write_image(&path)).unwrap();
             assert_eq!(
                 grafeo_common::testing::crash::fired_failure().as_deref(),

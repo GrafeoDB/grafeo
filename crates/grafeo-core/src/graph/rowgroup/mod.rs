@@ -69,7 +69,11 @@ mod history;
 mod index;
 mod key_column;
 mod load;
+mod missing_for;
+mod part_load;
 mod read;
+mod remap;
+mod residency;
 pub mod section;
 mod slots;
 mod spill;
@@ -101,6 +105,10 @@ pub use self::index::IndexSearch;
 #[cfg(feature = "vector-index")]
 pub use self::index::saved;
 pub use self::key_column::KeyColumnQuery;
+#[cfg(feature = "testing-residency")]
+pub use self::part_load::PartRefs;
+pub use self::residency::ResidencyCounts;
+use self::residency::{ChunkRefs, Missing, Part, PartKind};
 pub use self::spill::{ColumnSpill, ColumnSpillReport};
 use self::updates::Updates;
 #[cfg(test)]
@@ -208,49 +216,49 @@ fn grow<T: Clone>(values: &mut Vec<T>, row: usize, filler: T) {
 type LabelIds = SmallVec<[u32; 4]>;
 
 /// The ids of the labels whose bitmaps hold `row`, ascending, as a label
-/// chain keeps them.
-fn kept_label_ids(labels: &FxHashMap<u32, Bitset>, row: usize) -> LabelIds {
+/// chain keeps them. Called by a write, which loaded every label part of the
+/// group first (`missing_for`).
+fn kept_label_ids(labels: &FxHashMap<u32, Part<Bitset>>, row: usize) -> LabelIds {
     let mut ids: LabelIds = labels
         .iter()
-        .filter(|(_, rows)| rows.get(row))
+        .filter(|(_, part)| part.get().is_some_and(|rows| rows.get(row)))
         .map(|(id, _)| *id)
         .collect();
     ids.sort_unstable();
     ids
 }
 
-/// The ids of the labels whose bitmaps hold `row`, ascending.
-fn label_ids(labels: &FxHashMap<u32, Bitset>, row: usize) -> Vec<u32> {
-    let mut ids: Vec<u32> = labels
-        .iter()
-        .filter(|(_, rows)| rows.get(row))
-        .map(|(id, _)| *id)
-        .collect();
-    ids.sort_unstable();
-    ids
-}
-
-/// A row group of the node table.
-#[derive(Debug, Default)]
+/// A row group of the node table. Its parts (versions, label bitmaps,
+/// adjacency) are in memory or on file (#713): the accessors give a part in
+/// memory, or the [`Missing`] that names it.
+#[derive(Debug)]
 struct NodeGroup {
-    versions: Versions,
+    /// Its key in the node table (see [`NodeGroup::new`]).
+    index: u64,
+    versions: Part<Versions>,
     /// The rows of each label, by label id: the rows' newest labels.
-    labels: FxHashMap<u32, Bitset>,
+    labels: FxHashMap<u32, Part<Bitset>>,
     /// The label ids rows had before the label writes some readers must not
     /// see, ascending.
     label_updates: Updates<LabelIds>,
     columns: Columns,
     /// The rows' outgoing edges.
-    outgoing: Adjacency,
+    outgoing: Part<Adjacency>,
     /// The rows' incoming edges.
-    incoming: Adjacency,
+    incoming: Part<Adjacency>,
     /// The vectors the store lists, a bit each (`collect`).
     listed: u32,
     /// What changed since the store's baseline image (`checkpoint`).
     marks: Marks,
-    /// The heap bytes of the label bitmaps' words, kept as the labels
-    /// change (`account`).
+    /// The heap bytes of the label bitmaps' words in memory, kept as the
+    /// labels change (`account`).
     label_bytes: usize,
+    /// For a group the file holds `History` chunks of: every chunk of it, as
+    /// one part (`PartKind::Whole`); its other parts list none of their own.
+    whole: Option<ChunkRefs>,
+    /// A checkpoint took its marks and has not published its image yet: its
+    /// parts are not their chunks, so none is evicted (`checkpoint`).
+    diverged: bool,
 }
 
 /// `count` less `bytes`, for a count a part keeps of what it holds, which
@@ -262,6 +270,32 @@ fn sub_count(count: usize, bytes: usize) -> usize {
     count.saturating_sub(bytes)
 }
 
+/// A row group that knows its key in its table (see [`NodeGroup::new`]).
+trait Indexed {
+    fn index(&self) -> u64;
+}
+
+impl Indexed for NodeGroup {
+    fn index(&self) -> u64 {
+        self.index
+    }
+}
+
+impl Indexed for EdgeGroup {
+    fn index(&self) -> u64 {
+        self.index
+    }
+}
+
+/// The group at `index` of `groups`, its own index checked against the key:
+/// a borrow of the map alone, beside other fields of the store.
+#[inline]
+fn group_in<G: Indexed>(groups: &BTreeMap<u64, G>, index: u64) -> Option<&G> {
+    let group = groups.get(&index)?;
+    debug_assert_eq!(group.index(), index, "a row group under another key");
+    Some(group)
+}
+
 /// The heap bytes of a row group's entry in its table: its index and its
 /// struct.
 const fn table_entry_bytes<G>() -> usize {
@@ -271,13 +305,97 @@ const fn table_entry_bytes<G>() -> usize {
 /// The heap bytes of the map of a node row group's label bitmaps, without
 /// their words: its whole table as hashbrown allocates it (buckets, padded
 /// entries, control bytes), not its capacity times an entry's fields.
-fn label_map_bytes(labels: &FxHashMap<u32, Bitset>) -> usize {
+fn label_map_bytes(labels: &FxHashMap<u32, Part<Bitset>>) -> usize {
     labels.allocation_size()
 }
 
 impl NodeGroup {
+    /// An empty row group at `index` of the node table: the one way to make
+    /// one, so its index is never left out.
+    fn new(index: u64) -> Self {
+        Self {
+            index,
+            versions: Part::in_memory(Versions::default()),
+            labels: FxHashMap::default(),
+            label_updates: Updates::default(),
+            columns: Columns::new(Table::Nodes, index),
+            outgoing: Part::in_memory(Adjacency::default()),
+            incoming: Part::in_memory(Adjacency::default()),
+            listed: 0,
+            marks: Marks::default(),
+            label_bytes: 0,
+            whole: None,
+            diverged: false,
+        }
+    }
+
+    /// The [`Missing`] of its part `kind`.
+    fn missing(&self, kind: PartKind) -> Missing {
+        Missing::new(Table::Nodes, self.index, kind)
+    }
+
+    /// Whether every part is in memory: what a collect needs to take a row
+    /// out whole.
+    fn all_resident(&self) -> bool {
+        self.versions.is_resident()
+            && self.outgoing.is_resident()
+            && self.incoming.is_resident()
+            && self.labels.values().all(Part::is_resident)
+            && self.columns.all_resident()
+    }
+
+    /// The rows' versions.
+    #[inline]
+    fn versions(&self) -> Result<&Versions, Missing> {
+        self.versions
+            .get()
+            .ok_or_else(|| self.missing(PartKind::Versions))
+    }
+
+    /// The rows' versions, to change.
+    #[inline]
+    fn versions_mut(&mut self) -> Result<&mut Versions, Missing> {
+        let missing = self.missing(PartKind::Versions);
+        self.versions.get_mut().ok_or(missing)
+    }
+
+    /// The bitmap of label `label`: `Ok(None)` when no row of the group has
+    /// it.
+    #[inline]
+    fn label(&self, label: u32) -> Result<Option<&Bitset>, Missing> {
+        match self.labels.get(&label) {
+            None => Ok(None),
+            Some(part) => part
+                .get()
+                .map(Some)
+                .ok_or_else(|| self.missing(PartKind::Label(label))),
+        }
+    }
+
+    /// Every label bitmap with its label id, in the map's order: all in
+    /// memory, or the first on file.
+    fn label_bitmaps(&self) -> Result<impl Iterator<Item = (u32, &Bitset)>, Missing> {
+        if let Some((&label, _)) = self.labels.iter().find(|(_, part)| !part.is_resident()) {
+            return Err(self.missing(PartKind::Label(label)));
+        }
+        Ok(self
+            .labels
+            .iter()
+            .filter_map(|(&label, part)| Some((label, part.get()?))))
+    }
+
+    /// The bitmap of label `label` to change, made when the group has none.
+    fn label_mut(&mut self, label: u32) -> Result<&mut Bitset, Missing> {
+        let missing = self.missing(PartKind::Label(label));
+        self.labels
+            .entry(label)
+            .or_insert_with(|| Part::in_memory(Bitset::default()))
+            .get_mut()
+            .ok_or(missing)
+    }
+
     /// What it holds, line by line, as the account counts it: a few loads
-    /// per part (see `account`).
+    /// per part, a part on file counting 0 (see `account`).
     fn lines(&self) -> Lines {
         let mut lines = [0; LINES];
         self.add_lines_to(&mut lines);
@@ -301,7 +419,8 @@ impl NodeGroup {
         add(
             Line::NodeVersions,
             self.versions
-                .counted_bytes()
+                .get()
+                .map_or(0, Versions::counted_bytes)
                 .wrapping_add(columns.updates)
                 .wrapping_add(self.label_updates.counted_bytes()),
         );
@@ -309,20 +428,26 @@ impl NodeGroup {
             Line::LabelBitmaps,
             self.label_bytes + label_map_bytes(&self.labels),
         );
-        add(Line::Outgoing, self.outgoing.counted_bytes());
-        add(Line::Incoming, self.incoming.counted_bytes());
+        add(
+            Line::Outgoing,
+            self.outgoing.get().map_or(0, Adjacency::counted_bytes),
+        );
+        add(
+            Line::Incoming,
+            self.incoming.get().map_or(0, Adjacency::counted_bytes),
+        );
     }
 
-    /// What it holds, line by line, by a walk of its parts: the oracle of
-    /// [`lines`](Self::lines), and what a row group dropped whole takes out
-    /// of the account.
+    /// What it holds, line by line, by a walk of its parts in memory: the
+    /// oracle of [`lines`](Self::lines), and what a row group dropped whole
+    /// takes out of the account.
     fn walk_lines(&self) -> Lines {
         let mut lines = [0; LINES];
         lines[Line::NodeTables.index()] = table_entry_bytes::<Self>() + self.marks.heap_bytes();
         lines[Line::NodeColumns.index()] = self.columns.hot_bytes();
         lines[Line::NodeCold.index()] = self.columns.cold_meta_bytes();
         lines[Line::NodeColdChunks.index()] = self.columns.cold_chunk_bytes();
-        lines[Line::NodeVersions.index()] = self.versions.heap_bytes()
+        lines[Line::NodeVersions.index()] = self.versions.get().map_or(0, Versions::heap_bytes)
             + self.columns.updates_bytes()
             + self.label_updates.heap_bytes(|ids| {
                 if ids.spilled() {
@@ -331,178 +456,221 @@ impl NodeGroup {
                     0
                 }
             });
-        lines[Line::LabelBitmaps.index()] =
-            self.labels.values().map(Bitset::heap_bytes).sum::<usize>()
-                + label_map_bytes(&self.labels);
-        lines[Line::Outgoing.index()] = self.outgoing.heap_bytes();
-        lines[Line::Incoming.index()] = self.incoming.heap_bytes();
+        lines[Line::LabelBitmaps.index()] = self
+            .labels
+            .values()
+            .filter_map(Part::get)
+            .map(Bitset::heap_bytes)
+            .sum::<usize>()
+            + label_map_bytes(&self.labels);
+        lines[Line::Outgoing.index()] = self.outgoing.get().map_or(0, Adjacency::heap_bytes);
+        lines[Line::Incoming.index()] = self.incoming.get().map_or(0, Adjacency::heap_bytes);
         lines
     }
 
-    /// Sets the counts its parts keep to what they hold: after a load that
-    /// built them without counting.
+    /// Sets the counts its parts in memory keep to what they hold: after a
+    /// load that built them without counting.
     fn retally(&mut self) {
-        self.versions.retally();
+        if let Some(versions) = self.versions.get_mut() {
+            versions.retally();
+        }
         self.columns.retally();
-        self.outgoing.retally();
-        self.incoming.retally();
-        self.label_bytes = self.labels.values().map(Bitset::heap_bytes).sum();
+        for adjacency in [&mut self.outgoing, &mut self.incoming] {
+            if let Some(adjacency) = adjacency.get_mut() {
+                adjacency.retally();
+            }
+        }
+        self.label_bytes = self.label_bytes_now();
+    }
+
+    /// The heap bytes its label bitmaps in memory hold now (`label_bytes`
+    /// is kept to this as the labels change).
+    fn label_bytes_now(&self) -> usize {
+        self.labels
+            .values()
+            .filter_map(Part::get)
+            .map(Bitset::heap_bytes)
+            .sum()
     }
 
     /// Drops the bitmap of label `label`, for a label no row has.
     fn forget_label(&mut self, label: u32) {
-        if let Some(rows) = self.labels.remove(&label) {
+        if let Some(rows) = self.labels.remove(&label)
+            && let Some(rows) = rows.get()
+        {
             self.label_bytes = sub_count(self.label_bytes, rows.heap_bytes());
         }
     }
 
     /// Sets (`add`) or clears row `row` in the bitmap of label `label`.
-    fn put_label(&mut self, label: u32, row: usize, add: bool) {
-        let rows = self.labels.entry(label).or_default();
+    fn put_label(&mut self, label: u32, row: usize, add: bool) -> Result<(), Missing> {
+        let rows = self.label_mut(label)?;
         let before = rows.heap_bytes();
         rows.put(row, add);
-        self.label_bytes += rows.heap_bytes().saturating_sub(before);
+        let grown = rows.heap_bytes().saturating_sub(before);
+        self.label_bytes += grown;
+        Ok(())
     }
-    fn version(&self, row: usize) -> RowVersion {
-        self.versions.get(row)
+
+    #[inline]
+    fn version(&self, row: usize) -> Result<RowVersion, Missing> {
+        Ok(self.versions()?.get(row))
     }
 
     /// Gives back what the group's vectors without a row in any version
     /// hold, wherever they are: each hot column's pages of them and both
     /// adjacencies' offsets of them. No reader sees a row there. Called by
     /// the collect, after the rows it collected are taken out.
-    fn trim_head(&mut self) {
+    fn trim_head(&mut self) -> Result<(), Missing> {
         // The lists of the rows the collect took out leave once they are
         // most of the lists, and the merge gives offsets only to the
         // vectors left with a list.
-        self.outgoing.merge_if_removed_dominate();
-        self.incoming.merge_if_removed_dominate();
-        let empty = !self.versions.held_vectors();
+        self.adjacency_mut(true)?.merge_if_removed_dominate();
+        self.adjacency_mut(false)?.merge_if_removed_dominate();
+        let empty = !self.versions()?.held_vectors();
         self.columns.free_pages(empty);
-        self.outgoing.free_pages(empty);
-        self.incoming.free_pages(empty);
+        self.adjacency_mut(true)?.free_pages(empty);
+        self.adjacency_mut(false)?.free_pages(empty);
+        Ok(())
     }
 
     /// The row's newest label ids, ascending.
-    fn labels_of(&self, row: usize) -> Vec<u32> {
-        label_ids(&self.labels, row)
+    fn labels_of(&self, row: usize) -> Result<Vec<u32>, Missing> {
+        let mut ids = Vec::new();
+        for (&label, part) in &self.labels {
+            let rows = part
+                .get()
+                .ok_or_else(|| self.missing(PartKind::Label(label)))?;
+            if rows.get(row) {
+                ids.push(label);
+            }
+        }
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// The row's label ids as `read` sees them, ascending.
-    fn labels_at(&self, row: usize, read: Read) -> Vec<u32> {
+    fn labels_at(&self, row: usize, read: Read) -> Result<Vec<u32>, Missing> {
         if !self.label_updates.is_empty()
             && let Some(kept) = self.label_updates.saved(row, read)
         {
-            return kept.to_vec();
+            return Ok(kept.to_vec());
         }
         self.labels_of(row)
     }
 
     /// The row's labels as `read` sees them as a bit mask (bit `i` for
-    /// label id `i`), `None` for a label id of 64 or more. Reads the label
-    /// bitmaps without listing the ids.
-    fn label_mask_at(&self, row: usize, read: Read) -> Option<u64> {
+    /// label id `i`), `Ok(None)` for a label id of 64 or more. Reads the
+    /// label bitmaps without listing the ids.
+    fn label_mask_at(&self, row: usize, read: Read) -> Result<Option<u64>, Missing> {
         let bit = |id: u32| (id < 64).then(|| 1_u64 << id);
         if !self.label_updates.is_empty()
             && let Some(kept) = self.label_updates.saved(row, read)
         {
-            return kept.iter().try_fold(0, |mask, &id| Some(mask | bit(id)?));
+            return Ok(kept.iter().try_fold(0, |mask, &id| Some(mask | bit(id)?)));
         }
         let mut mask = 0;
-        for (&id, rows) in &self.labels {
+        for (&id, part) in &self.labels {
+            let rows = part
+                .get()
+                .ok_or_else(|| self.missing(PartKind::Label(id)))?;
             if rows.get(row) {
-                mask |= bit(id)?;
+                let Some(bit) = bit(id) else {
+                    return Ok(None);
+                };
+                mask |= bit;
             }
         }
-        Some(mask)
+        Ok(Some(mask))
     }
 
     /// Whether the row has label id `label` as `read` sees it.
-    fn has_label_at(&self, row: usize, label: u32, read: Read) -> bool {
+    fn has_label_at(&self, row: usize, label: u32, read: Read) -> Result<bool, Missing> {
         if !self.label_updates.is_empty()
             && let Some(kept) = self.label_updates.saved(row, read)
         {
-            return kept.binary_search(&label).is_ok();
+            return Ok(kept.binary_search(&label).is_ok());
         }
-        self.labels.get(&label).is_some_and(|rows| rows.get(row))
+        Ok(self.label(label)?.is_some_and(|rows| rows.get(row)))
     }
 
     /// Gives the row exactly the labels `ids`.
-    fn set_labels(&mut self, row: usize, ids: &[u32]) {
+    fn set_labels(&mut self, row: usize, ids: &[u32]) -> Result<(), Missing> {
+        if let Some((&label, _)) = self.labels.iter().find(|(_, part)| !part.is_resident()) {
+            return Err(self.missing(PartKind::Label(label)));
+        }
         let mut grown = 0;
-        for (id, rows) in &mut self.labels {
-            let before = rows.heap_bytes();
-            rows.put(row, ids.contains(id));
-            grown += rows.heap_bytes() - before;
+        for (id, part) in &mut self.labels {
+            if let Some(rows) = part.get_mut() {
+                let before = rows.heap_bytes();
+                rows.put(row, ids.contains(id));
+                grown += rows.heap_bytes() - before;
+            }
         }
         for id in ids {
-            let rows = self.labels.entry(*id).or_default();
+            let rows = self.label_mut(*id)?;
             let before = rows.heap_bytes();
             rows.set(row);
             grown += rows.heap_bytes() - before;
         }
         self.label_bytes += grown;
+        Ok(())
     }
 
     /// One direction of the group's adjacency.
-    fn adjacency(&self, outgoing: bool) -> &Adjacency {
-        if outgoing {
+    #[inline]
+    fn adjacency(&self, outgoing: bool) -> Result<&Adjacency, Missing> {
+        let part = if outgoing {
             &self.outgoing
         } else {
             &self.incoming
-        }
+        };
+        part.get()
+            .ok_or_else(|| self.missing(PartKind::Adjacency { outgoing }))
     }
 
-    fn adjacency_mut(&mut self, outgoing: bool) -> &mut Adjacency {
-        if outgoing {
+    fn adjacency_mut(&mut self, outgoing: bool) -> Result<&mut Adjacency, Missing> {
+        let missing = self.missing(PartKind::Adjacency { outgoing });
+        let part = if outgoing {
             &mut self.outgoing
         } else {
             &mut self.incoming
-        }
+        };
+        part.get_mut().ok_or(missing)
     }
 
     /// Takes the row out whole: its version, labels, values and adjacency.
-    fn remove(&mut self, row: usize) {
-        self.versions.remove(row);
-        self.clear(row);
+    fn remove(&mut self, row: usize) -> Result<(), Missing> {
+        self.versions_mut()?.remove(row);
+        self.clear(row)
     }
 
     /// Takes out what a row that is gone held: labels, values, adjacency,
     /// and what the chains kept of them.
-    fn clear(&mut self, row: usize) {
-        self.set_labels(row, &[]);
+    fn clear(&mut self, row: usize) -> Result<(), Missing> {
+        self.set_labels(row, &[])?;
         if !self.label_updates.is_empty() {
             self.label_updates.remove_row(row);
         }
-        self.columns.clear_row(row);
-        self.outgoing.clear(row);
-        self.incoming.clear(row);
+        self.columns.clear_row(row)?;
+        self.adjacency_mut(true)?.clear(row);
+        self.adjacency_mut(false)?.clear(row);
+        Ok(())
     }
 }
 
-/// A row group of the edge table.
+/// The rows' ends and types of an edge group, from the vector of the
+/// group's first row (see [`GroupRows`](slots::GroupRows)): one part.
 #[derive(Debug, Default)]
-struct EdgeGroup {
-    versions: Versions,
-    /// The rows' ends and types, from the vector of the group's first row
-    /// (see [`GroupRows`](slots::GroupRows)).
+struct EdgeEnds {
     src: slots::GroupRows<u64>,
     dst: slots::GroupRows<u64>,
     edge_type: slots::GroupRows<u32>,
-    columns: Columns,
-    /// The vectors the store lists, a bit each (`collect`).
-    listed: u32,
-    /// What changed since the store's baseline image (`checkpoint`).
-    marks: Marks,
 }
 
-impl EdgeGroup {
-    fn version(&self, row: usize) -> RowVersion {
-        self.versions.get(row)
-    }
-
+impl EdgeEnds {
     /// The row's source, target and type id; the row exists.
-    fn ends(&self, row: usize) -> (u64, u64, u32) {
+    fn at(&self, row: usize) -> (u64, u64, u32) {
         (
             *self.src.at(row),
             *self.dst.at(row),
@@ -510,10 +678,112 @@ impl EdgeGroup {
         )
     }
 
-    /// The heap bytes of its rows' ends and types: the one figure of their
-    /// size the walk and the account read.
-    fn ends_bytes(&self) -> usize {
+    /// The heap bytes of its rows' ends and types.
+    fn heap_bytes(&self) -> usize {
         self.src.heap_bytes() + self.dst.heap_bytes() + self.edge_type.heap_bytes()
+    }
+
+    fn put(&mut self, row: usize, src: u64, dst: u64, edge_type: u32) {
+        self.src.put(row, src, 0);
+        self.dst.put(row, dst, 0);
+        self.edge_type.put(row, edge_type, 0);
+    }
+
+    /// Gives back the pages of the vectors `vectors` names, a bit per vector.
+    fn free_pages(&mut self, vectors: u32) {
+        self.src.free_pages(vectors);
+        self.dst.free_pages(vectors);
+        self.edge_type.free_pages(vectors);
+    }
+}
+
+/// A row group of the edge table. Its parts (versions, ends) are in memory
+/// or on file (#713), as a node group's are.
+#[derive(Debug)]
+struct EdgeGroup {
+    /// Its key in the edge table (see [`EdgeGroup::new`]).
+    index: u64,
+    versions: Part<Versions>,
+    ends: Part<EdgeEnds>,
+    columns: Columns,
+    /// The vectors the store lists, a bit each (`collect`).
+    listed: u32,
+    /// What changed since the store's baseline image (`checkpoint`).
+    marks: Marks,
+    /// As [`NodeGroup`]'s: every chunk of a group with `History` chunks.
+    whole: Option<ChunkRefs>,
+    /// As [`NodeGroup`]'s.
+    diverged: bool,
+}
+
+impl EdgeGroup {
+    /// An empty row group at `index` of the edge table: the one way to make
+    /// one, so its index is never left out.
+    fn new(index: u64) -> Self {
+        Self {
+            index,
+            versions: Part::in_memory(Versions::default()),
+            ends: Part::in_memory(EdgeEnds::default()),
+            columns: Columns::new(Table::Edges, index),
+            listed: 0,
+            marks: Marks::default(),
+            whole: None,
+            diverged: false,
+        }
+    }
+
+    /// The [`Missing`] of its part `kind`.
+    fn missing(&self, kind: PartKind) -> Missing {
+        Missing::new(Table::Edges, self.index, kind)
+    }
+
+    /// Whether every part is in memory (see [`NodeGroup::all_resident`]).
+    fn all_resident(&self) -> bool {
+        self.versions.is_resident() && self.ends.is_resident() && self.columns.all_resident()
+    }
+
+    /// The rows' versions.
+    #[inline]
+    fn versions(&self) -> Result<&Versions, Missing> {
+        self.versions
+            .get()
+            .ok_or_else(|| self.missing(PartKind::Versions))
+    }
+
+    /// The rows' versions, to change.
+    #[inline]
+    fn versions_mut(&mut self) -> Result<&mut Versions, Missing> {
+        let missing = self.missing(PartKind::Versions);
+        self.versions.get_mut().ok_or(missing)
+    }
+
+    /// The rows' ends and types, to change.
+    fn ends_mut(&mut self) -> Result<&mut EdgeEnds, Missing> {
+        let missing = self.missing(PartKind::Ends);
+        self.ends.get_mut().ok_or(missing)
+    }
+
+    #[inline]
+    fn version(&self, row: usize) -> Result<RowVersion, Missing> {
+        Ok(self.versions()?.get(row))
+    }
+
+    /// The rows' ends and types.
+    #[inline]
+    fn all_ends(&self) -> Result<&EdgeEnds, Missing> {
+        self.ends.get().ok_or_else(|| self.missing(PartKind::Ends))
+    }
+
+    /// The row's source, target and type id; the row exists.
+    #[inline]
+    fn ends(&self, row: usize) -> Result<(u64, u64, u32), Missing> {
+        Ok(self.all_ends()?.at(row))
+    }
+
+    /// The heap bytes of its rows' ends and types in memory: the one figure
+    /// of their size the walk and the account read.
+    fn ends_bytes(&self) -> usize {
+        self.ends.get().map_or(0, EdgeEnds::heap_bytes)
     }
 
     /// What it holds, line by line, as the account counts it (see
@@ -540,11 +810,14 @@ impl EdgeGroup {
         add(Line::EdgeColdChunks, columns.chunks);
         add(
             Line::EdgeVersions,
-            self.versions.counted_bytes().wrapping_add(columns.updates),
+            self.versions
+                .get()
+                .map_or(0, Versions::counted_bytes)
+                .wrapping_add(columns.updates),
         );
     }
 
-    /// What it holds, line by line, by a walk of its parts (see
+    /// What it holds, line by line, by a walk of its parts in memory (see
     /// [`NodeGroup::walk_lines`]).
     fn walk_lines(&self) -> Lines {
         let mut lines = [0; LINES];
@@ -554,38 +827,38 @@ impl EdgeGroup {
         lines[Line::EdgeCold.index()] = self.columns.cold_meta_bytes();
         lines[Line::EdgeColdChunks.index()] = self.columns.cold_chunk_bytes();
         lines[Line::EdgeVersions.index()] =
-            self.versions.heap_bytes() + self.columns.updates_bytes();
+            self.versions.get().map_or(0, Versions::heap_bytes) + self.columns.updates_bytes();
         lines
     }
 
-    /// Sets the counts its parts keep to what they hold (see
+    /// Sets the counts its parts in memory keep to what they hold (see
     /// [`NodeGroup::retally`]).
     fn retally(&mut self) {
-        self.versions.retally();
+        if let Some(versions) = self.versions.get_mut() {
+            versions.retally();
+        }
         self.columns.retally();
     }
 
-    fn set_ends(&mut self, row: usize, src: u64, dst: u64, edge_type: u32) {
-        self.src.put(row, src, 0);
-        self.dst.put(row, dst, 0);
-        self.edge_type.put(row, edge_type, 0);
+    fn set_ends(&mut self, row: usize, src: u64, dst: u64, edge_type: u32) -> Result<(), Missing> {
+        self.ends_mut()?.put(row, src, dst, edge_type);
+        Ok(())
     }
 
     /// Gives back the pages of the group's vectors without a row in any
     /// version, in its ends and its hot columns, wherever they are in the
     /// group: no reader sees a row there. Called by the collect, after the
     /// rows it collected are taken out and unlinked.
-    fn trim_head(&mut self) {
-        let empty = !self.versions.held_vectors();
-        self.src.free_pages(empty);
-        self.dst.free_pages(empty);
-        self.edge_type.free_pages(empty);
+    fn trim_head(&mut self) -> Result<(), Missing> {
+        let empty = !self.versions()?.held_vectors();
+        self.ends_mut()?.free_pages(empty);
         self.columns.free_pages(empty);
+        Ok(())
     }
 
-    fn remove(&mut self, row: usize) {
-        self.versions.remove(row);
-        self.columns.clear_row(row);
+    fn remove(&mut self, row: usize) -> Result<(), Missing> {
+        self.versions_mut()?.remove(row);
+        self.columns.clear_row(row)
     }
 }
 
@@ -769,7 +1042,17 @@ struct Inner {
     /// The row groups the writes since the account last settled touched,
     /// with what they held before (`Bracket`).
     bracket: Bracket,
+    /// How many parts only the file holds: with none, `missing_for` is one
+    /// compare. Kept by the load and the eviction.
+    on_file: usize,
+    /// The row cap of the image its parts are read from (the bound of an
+    /// adjacency chunk's entries); 0 before a section gives it one.
+    file_max_rows: u32,
 }
+
+/// How often a read loads the same part again before it reports a bug: an
+/// eviction between the load and the read costs one more.
+const READ_RELOADS: u32 = 64;
 
 /// The row groups a bracket holds at most: an op touches three at most (an
 /// edge's row group and its ends'), and the writes of one row or one
@@ -928,11 +1211,11 @@ impl Inner {
         let mut lines = self.shared_lines();
         let Touched { nodes, edge } = touched;
         for index in nodes.into_iter().flatten() {
-            if let Some(group) = self.nodes.get(&index) {
+            if let Some(group) = self.node_group(index) {
                 group.add_lines_to(&mut lines);
             }
         }
-        if let Some(group) = edge.and_then(|index| self.edges.get(&index)) {
+        if let Some(group) = edge.and_then(|index| self.edge_group(index)) {
             group.add_lines_to(&mut lines);
         }
         lines
@@ -986,12 +1269,12 @@ impl Inner {
             }
             match table {
                 Table::Nodes => {
-                    if let Some(group) = self.nodes.get(&index) {
+                    if let Some(group) = group_in(&self.nodes, index) {
                         group.add_lines_to(&mut self.bracket.before);
                     }
                 }
                 Table::Edges => {
-                    if let Some(group) = self.edges.get(&index) {
+                    if let Some(group) = group_in(&self.edges, index) {
                         group.add_lines_to(&mut self.bracket.before);
                     }
                 }
@@ -1039,12 +1322,12 @@ impl Inner {
         for &(table, index) in self.bracket.groups[..self.bracket.len].iter().flatten() {
             match table {
                 Table::Nodes => {
-                    if let Some(group) = self.nodes.get(&index) {
+                    if let Some(group) = group_in(&self.nodes, index) {
                         group.add_lines_to(&mut self.bracket.after);
                     }
                 }
                 Table::Edges => {
-                    if let Some(group) = self.edges.get(&index) {
+                    if let Some(group) = group_in(&self.edges, index) {
                         group.add_lines_to(&mut self.bracket.after);
                     }
                 }
@@ -1183,10 +1466,10 @@ impl Inner {
         let mut lines = self.shared_lines();
         for &(nodes, index) in groups {
             if nodes {
-                if let Some(group) = self.nodes.get(&index) {
+                if let Some(group) = self.node_group(index) {
                     group.add_lines_to(&mut lines);
                 }
-            } else if let Some(group) = self.edges.get(&index) {
+            } else if let Some(group) = self.edge_group(index) {
                 group.add_lines_to(&mut lines);
             }
         }
@@ -1247,65 +1530,143 @@ impl Inner {
 }
 
 impl Inner {
+    /// The node group at `index`, its own index checked against the key.
+    #[inline]
+    fn node_group(&self, index: u64) -> Option<&NodeGroup> {
+        group_in(&self.nodes, index)
+    }
+
+    /// The node group at `index`, to change.
+    #[inline]
+    fn node_group_mut(&mut self, index: u64) -> Option<&mut NodeGroup> {
+        let group = self.nodes.get_mut(&index)?;
+        debug_assert_eq!(group.index, index, "a node group under another key");
+        Some(group)
+    }
+
+    /// The edge group at `index`, its own index checked against the key.
+    #[inline]
+    fn edge_group(&self, index: u64) -> Option<&EdgeGroup> {
+        group_in(&self.edges, index)
+    }
+
+    /// The edge group at `index`, to change.
+    #[inline]
+    fn edge_group_mut(&mut self, index: u64) -> Option<&mut EdgeGroup> {
+        let group = self.edges.get_mut(&index)?;
+        debug_assert_eq!(group.index, index, "an edge group under another key");
+        Some(group)
+    }
+
+    /// Every node group with its index, ascending, each index checked.
+    fn node_groups(&self) -> impl Iterator<Item = (u64, &NodeGroup)> {
+        self.nodes.iter().map(|(&index, group)| {
+            debug_assert_eq!(group.index, index, "a node group under another key");
+            (index, group)
+        })
+    }
+
+    /// Every edge group with its index, ascending, each index checked.
+    fn edge_groups(&self) -> impl Iterator<Item = (u64, &EdgeGroup)> {
+        self.edges.iter().map(|(&index, group)| {
+            debug_assert_eq!(group.index, index, "an edge group under another key");
+            (index, group)
+        })
+    }
+
     /// The node's group and row, if the row exists.
-    fn node(&self, id: u64) -> Option<(&NodeGroup, usize)> {
-        let (group, row) = locate(id);
-        let group = self.nodes.get(&group)?;
-        group.versions.exists(row).then_some((group, row))
+    #[expect(
+        clippy::inline_always,
+        reason = "Callgrind (#713 p1, store_apply rows): not inlined, its Result with a Missing returns through memory, and the point reads (read_node_property, read_node, expand, in_degree) cost 3 to 20% more"
+    )]
+    #[inline(always)]
+    fn node(&self, id: u64) -> Result<Option<(&NodeGroup, usize)>, Missing> {
+        let (index, row) = locate(id);
+        let Some(group) = self.node_group(index) else {
+            return Ok(None);
+        };
+        Ok(group.versions()?.exists(row).then_some((group, row)))
     }
 
-    fn node_mut(&mut self, id: u64) -> Option<(&mut NodeGroup, usize)> {
-        let (group, row) = locate(id);
-        let group = self.nodes.get_mut(&group)?;
-        if group.versions.exists(row) {
-            Some((group, row))
-        } else {
-            None
-        }
+    fn node_mut(&mut self, id: u64) -> Result<Option<(&mut NodeGroup, usize)>, Missing> {
+        let (index, row) = locate(id);
+        let Some(group) = self.node_group_mut(index) else {
+            return Ok(None);
+        };
+        let exists = group.versions()?.exists(row);
+        Ok(exists.then_some((group, row)))
     }
 
-    fn edge(&self, id: u64) -> Option<(&EdgeGroup, usize)> {
-        let (group, row) = locate(id);
-        let group = self.edges.get(&group)?;
-        group.versions.exists(row).then_some((group, row))
+    #[expect(
+        clippy::inline_always,
+        reason = "Callgrind (#713 p1, store_apply rows): not inlined, its Result with a Missing returns through memory, and the point reads (read_node_property, read_node, expand, in_degree) cost 3 to 20% more"
+    )]
+    #[inline(always)]
+    fn edge(&self, id: u64) -> Result<Option<(&EdgeGroup, usize)>, Missing> {
+        let (index, row) = locate(id);
+        let Some(group) = self.edge_group(index) else {
+            return Ok(None);
+        };
+        Ok(group.versions()?.exists(row).then_some((group, row)))
     }
 
-    fn edge_mut(&mut self, id: u64) -> Option<(&mut EdgeGroup, usize)> {
-        let (group, row) = locate(id);
-        let group = self.edges.get_mut(&group)?;
-        if group.versions.exists(row) {
-            Some((group, row))
-        } else {
-            None
-        }
+    fn edge_mut(&mut self, id: u64) -> Result<Option<(&mut EdgeGroup, usize)>, Missing> {
+        let (index, row) = locate(id);
+        let Some(group) = self.edge_group_mut(index) else {
+            return Ok(None);
+        };
+        let exists = group.versions()?.exists(row);
+        Ok(exists.then_some((group, row)))
     }
 
     /// The node's group and row, if `read` sees the node: one lookup of
     /// its vector's versions, a bit test while the vector is flat.
-    #[inline]
-    fn node_seen(&self, id: u64, read: Read) -> Option<(&NodeGroup, usize)> {
+    #[expect(
+        clippy::inline_always,
+        reason = "Callgrind (#713 p1, store_apply rows): not inlined, its Result with a Missing returns through memory, and the point reads (read_node_property, read_node, expand, in_degree) cost 3 to 20% more"
+    )]
+    #[inline(always)]
+    fn node_seen(&self, id: u64, read: Read) -> Result<Option<(&NodeGroup, usize)>, Missing> {
         grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
-        let (group, row) = locate(id);
-        let group = self.nodes.get(&group)?;
-        group.versions.visible(row, read).then_some((group, row))
+        let (index, row) = locate(id);
+        let Some(group) = self.node_group(index) else {
+            return Ok(None);
+        };
+        Ok(group.versions()?.visible(row, read).then_some((group, row)))
     }
 
     /// The edge's group and row, if `read` sees the edge (see
     /// [`node_seen`](Self::node_seen)).
-    #[inline]
-    fn edge_seen(&self, id: u64, read: Read) -> Option<(&EdgeGroup, usize)> {
+    #[expect(
+        clippy::inline_always,
+        reason = "Callgrind (#713 p1, store_apply rows): not inlined, its Result with a Missing returns through memory, and the point reads (read_node_property, read_node, expand, in_degree) cost 3 to 20% more"
+    )]
+    #[inline(always)]
+    fn edge_seen(&self, id: u64, read: Read) -> Result<Option<(&EdgeGroup, usize)>, Missing> {
         grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
-        let (group, row) = locate(id);
-        let group = self.edges.get(&group)?;
-        group.versions.visible(row, read).then_some((group, row))
+        let (index, row) = locate(id);
+        let Some(group) = self.edge_group(index) else {
+            return Ok(None);
+        };
+        Ok(group.versions()?.visible(row, read).then_some((group, row)))
     }
 
-    fn node_visible(&self, id: u64, read: Read) -> bool {
-        self.node_seen(id, read).is_some()
+    #[expect(
+        clippy::inline_always,
+        reason = "Callgrind (#713 p1, store_apply rows): not inlined, its Result with a Missing returns through memory, and the point reads (read_node_property, read_node, expand, in_degree) cost 3 to 20% more"
+    )]
+    #[inline(always)]
+    fn node_visible(&self, id: u64, read: Read) -> Result<bool, Missing> {
+        Ok(self.node_seen(id, read)?.is_some())
     }
 
-    fn edge_visible(&self, id: u64, read: Read) -> bool {
-        self.edge_seen(id, read).is_some()
+    #[expect(
+        clippy::inline_always,
+        reason = "Callgrind (#713 p1, store_apply rows): not inlined, its Result with a Missing returns through memory, and the point reads (read_node_property, read_node, expand, in_degree) cost 3 to 20% more"
+    )]
+    #[inline(always)]
+    fn edge_visible(&self, id: u64, read: Read) -> Result<bool, Missing> {
+        Ok(self.edge_seen(id, read)?.is_some())
     }
 
     /// The names of label ids, in their order.
@@ -1316,98 +1677,122 @@ impl Inner {
     }
 
     /// The newest values of a row's columns, sorted by key name.
-    fn values(&self, columns: &Columns, row: usize) -> Properties {
+    fn values(&self, columns: &Columns, row: usize) -> Result<Properties, Missing> {
         self.named(columns.row(row))
     }
 
     /// The values of a row's columns as `read` sees them, sorted by key
     /// name.
-    fn values_at(&self, columns: &Columns, row: usize, read: Read) -> Properties {
+    fn values_at(&self, columns: &Columns, row: usize, read: Read) -> Result<Properties, Missing> {
         self.named(columns.row_at(row, read))
     }
 
-    /// Values by key id as values by key name, sorted by it.
-    fn named(&self, values: impl Iterator<Item = (u32, Value)>) -> Properties {
-        let mut values: Properties = values
-            .filter_map(|(key, value)| {
-                self.keys
-                    .get_name(key)
-                    .map(|name| (PropertyKey::new(name.clone()), value))
-            })
-            .collect();
-        values.sort_by(|(a, _), (b, _)| a.cmp(b));
-        values
+    /// Values by key id as values by key name, sorted by it; the first chunk
+    /// on file stops it.
+    fn named(
+        &self,
+        values: impl Iterator<Item = Result<(u32, Value), Missing>>,
+    ) -> Result<Properties, Missing> {
+        let mut named = Properties::new();
+        for found in values {
+            let (key, value) = found?;
+            if let Some(name) = self.keys.get_name(key) {
+                named.push((PropertyKey::new(name.clone()), value));
+            }
+        }
+        named.sort_by(|(a, _), (b, _)| a.cmp(b));
+        Ok(named)
     }
 
     /// The node's labels and values as they are now.
-    fn node_image(&self, id: u64) -> Option<NodeImage> {
-        let (group, row) = self.node(id)?;
-        Some(NodeImage {
-            labels: self.label_names(&group.labels_of(row)),
-            properties: self.values(&group.columns, row),
-        })
+    fn node_image(&self, id: u64) -> Result<Option<NodeImage>, Missing> {
+        let Some((group, row)) = self.node(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(NodeImage {
+            labels: self.label_names(&group.labels_of(row)?),
+            properties: self.values(&group.columns, row)?,
+        }))
     }
 
     /// The edge's ends, type and values as they are now.
-    fn edge_image(&self, id: u64) -> Option<EdgeImage> {
-        let (group, row) = self.edge(id)?;
-        let (src, dst, edge_type) = group.ends(row);
-        Some(EdgeImage {
-            src: NodeId::new(src),
-            dst: NodeId::new(dst),
-            edge_type: self.edge_types.get_name(edge_type)?.clone(),
-            properties: self.values(&group.columns, row),
-            deleted_with: None,
-        })
+    fn edge_image(&self, id: u64) -> Result<Option<EdgeImage>, Missing> {
+        let Some((group, row)) = self.edge(id)? else {
+            return Ok(None);
+        };
+        let (src, dst, edge_type) = group.ends(row)?;
+        let properties = self.values(&group.columns, row)?;
+        Ok(self
+            .edge_types
+            .get_name(edge_type)
+            .map(|edge_type| EdgeImage {
+                src: NodeId::new(src),
+                dst: NodeId::new(dst),
+                edge_type: edge_type.clone(),
+                properties,
+                deleted_with: None,
+            }))
     }
 
     /// The node as `read` sees it.
-    fn read_node(&self, id: u64, read: Read) -> Option<Node> {
-        let (group, row) = self.node(id)?;
-        if !group.version(row).visible(read) {
-            return None;
+    fn read_node(&self, id: u64, read: Read) -> Result<Option<Node>, Missing> {
+        let Some((group, row)) = self.node(id)? else {
+            return Ok(None);
+        };
+        if !group.version(row)?.visible(read) {
+            return Ok(None);
         }
-        Some(Node {
+        Ok(Some(Node {
             id: NodeId::new(id),
-            labels: self.label_names(&group.labels_at(row, read)),
-            properties: PropertyMap::from_distinct(self.values_at(&group.columns, row, read)),
-        })
+            labels: self.label_names(&group.labels_at(row, read)?),
+            properties: PropertyMap::from_distinct(self.values_at(&group.columns, row, read)?),
+        }))
     }
 
     /// The edge as `read` sees it.
-    fn read_edge(&self, id: u64, read: Read) -> Option<Edge> {
-        let (group, row) = self.edge(id)?;
-        if !group.version(row).visible(read) {
-            return None;
+    fn read_edge(&self, id: u64, read: Read) -> Result<Option<Edge>, Missing> {
+        let Some((group, row)) = self.edge(id)? else {
+            return Ok(None);
+        };
+        if !group.version(row)?.visible(read) {
+            return Ok(None);
         }
-        let (src, dst, edge_type) = group.ends(row);
-        Some(Edge {
+        let (src, dst, edge_type) = group.ends(row)?;
+        let properties = PropertyMap::from_distinct(self.values_at(&group.columns, row, read)?);
+        Ok(self.edge_types.get_name(edge_type).map(|edge_type| Edge {
             id: EdgeId::new(id),
             src: NodeId::new(src),
             dst: NodeId::new(dst),
-            edge_type: self.edge_types.get_name(edge_type)?.clone(),
-            properties: PropertyMap::from_distinct(self.values_at(&group.columns, row, read)),
-        })
+            edge_type: edge_type.clone(),
+            properties,
+        }))
     }
 
     /// Whether `read` sees an edge of node `id`, either way: without the
     /// incoming edges kept, its incoming ones by a scan of the edge table.
-    fn sees_an_edge_of(&self, id: u64, read: Read) -> bool {
-        self.node(id).is_some_and(|(group, row)| {
-            group
-                .outgoing
-                .of(row)
-                .any(|adjacent| self.edge_visible(adjacent.edge, read))
-                || if self.keeps_incoming() {
-                    group
-                        .incoming
-                        .of(row)
-                        .any(|adjacent| self.edge_visible(adjacent.edge, read))
-                } else {
-                    self.incoming_by_scan(id)
-                        .any(|adjacent| self.edge_visible(adjacent.edge, read))
+    fn sees_an_edge_of(&self, id: u64, read: Read) -> Result<bool, Missing> {
+        let Some((group, row)) = self.node(id)? else {
+            return Ok(false);
+        };
+        for adjacent in group.adjacency(true)?.of(row) {
+            if self.edge_visible(adjacent.edge, read)? {
+                return Ok(true);
+            }
+        }
+        if self.keeps_incoming() {
+            for adjacent in group.adjacency(false)?.of(row) {
+                if self.edge_visible(adjacent.edge, read)? {
+                    return Ok(true);
                 }
-        })
+            }
+        } else {
+            for adjacent in self.incoming_by_scan(id)? {
+                if self.edge_visible(adjacent.edge, read)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the nodes' incoming edges are kept.
@@ -1431,23 +1816,34 @@ impl Inner {
     /// keeps no incoming edges reads them so (`LpgStore` without backward
     /// adjacency scans its edges alike): one pass over the target column of
     /// every edge row group.
-    fn incoming_by_scan(&self, node: u64) -> impl Iterator<Item = Adjacent> + '_ {
-        self.edges.iter().flat_map(move |(index, group)| {
-            group
-                .dst
-                .pages()
-                .flat_map(|(first, page)| {
-                    page.iter()
-                        .enumerate()
-                        .map(move |(offset, dst)| (first + offset, dst))
-                })
-                .filter(move |(row, dst)| **dst == node && group.versions.exists(*row))
-                .map(move |(row, _)| Adjacent {
-                    edge_type: *group.edge_type.at(row),
-                    other: *group.src.at(row),
-                    edge: index * ROWS_PER_GROUP + row as u64,
-                })
-        })
+    fn incoming_by_scan(&self, node: u64) -> Result<impl Iterator<Item = Adjacent> + '_, Missing> {
+        // Every edge group's versions and ends in memory first, so the walk
+        // below meets no part on file.
+        for (_, group) in self.edge_groups() {
+            group.versions()?;
+            group.all_ends()?;
+        }
+        Ok(self.edge_groups().flat_map(move |(index, group)| {
+            let versions = group.versions.get();
+            let ends = group.ends.get();
+            ends.into_iter().flat_map(move |ends| {
+                ends.dst
+                    .pages()
+                    .flat_map(|(first, page)| {
+                        page.iter()
+                            .enumerate()
+                            .map(move |(offset, dst)| (first + offset, dst))
+                    })
+                    .filter(move |(row, dst)| {
+                        **dst == node && versions.is_some_and(|versions| versions.exists(*row))
+                    })
+                    .map(move |(row, _)| Adjacent {
+                        edge_type: *ends.edge_type.at(row),
+                        other: *ends.src.at(row),
+                        edge: index * ROWS_PER_GROUP + row as u64,
+                    })
+            })
+        }))
     }
 
     /// The label id of `name`, which every name a node had keeps (the
@@ -1494,6 +1890,12 @@ pub struct RowGroupStore {
     planning: std::sync::OnceLock<Arc<AtomicU64>>,
     /// Which store this is, for the edge type filters it resolves (`read`).
     identity: StoreIdentity,
+    /// The database file its parts on file are read from, once a database
+    /// attaches it (`part_load`); a store without one never has a part on
+    /// file.
+    files: residency::Files,
+    /// What its loads did (`residency_counts`).
+    residency: residency::ResidencyCounters,
 }
 
 /// A number no other row-group store of the process has: a filter one store
@@ -1522,6 +1924,82 @@ impl RowGroupStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Runs `read` under the read lock (#713): a read that meets a part on
+    /// file stops with its [`Missing`] before it returns anything, and runs
+    /// again once that part is loaded. So `read` changes nothing outside
+    /// itself, or puts it back as it was when it starts (a paged scan
+    /// truncates its page, `node_ids_after`).
+    ///
+    /// # Errors
+    ///
+    /// The load's error, or an internal error when the same part misses
+    /// again after [`READ_RELOADS`] loads in a row.
+    #[inline]
+    fn read_with<T>(
+        &self,
+        mut read: impl FnMut(&Inner) -> Result<T, Missing>,
+    ) -> grafeo_common::utils::error::Result<T> {
+        // The first attempt inline, its lock released before a load.
+        let first = read(&self.inner.read());
+        match first {
+            Ok(value) => Ok(value),
+            Err(missing) => self.read_again(missing, |inner| {
+                read(inner).map_err(residency::ReadError::from)
+            }),
+        }
+    }
+
+    /// [`read_with`](Self::read_with) for a read that can also fail on its
+    /// own: its error is returned as it is.
+    ///
+    /// # Errors
+    ///
+    /// The read's own error, or those of `read_with`.
+    #[inline]
+    fn read_or_fail<T>(
+        &self,
+        mut read: impl FnMut(&Inner) -> Result<T, residency::ReadError>,
+    ) -> grafeo_common::utils::error::Result<T> {
+        let first = read(&self.inner.read());
+        match first {
+            Ok(value) => Ok(value),
+            Err(residency::ReadError::Failed(error)) => Err(error),
+            Err(residency::ReadError::OnFile(missing)) => self.read_again(missing, read),
+        }
+    }
+
+    /// Loads `missing` and runs `read` again, until it returns: the path of
+    /// a read that met a part on file.
+    #[cold]
+    #[inline(never)]
+    fn read_again<T>(
+        &self,
+        mut missing: Missing,
+        mut read: impl FnMut(&Inner) -> Result<T, residency::ReadError>,
+    ) -> grafeo_common::utils::error::Result<T> {
+        // The same part missed again right after its load: an eviction took
+        // it meanwhile, which a read survives; one that never stops is a bug.
+        let mut again = (None, 0_u32);
+        loop {
+            again = match again {
+                (Some(last), count) if last == missing => (Some(missing), count + 1),
+                _ => (Some(missing), 1),
+            };
+            if again.1 > READ_RELOADS {
+                return Err(grafeo_common::utils::error::Error::Internal(format!(
+                    "{missing}, again after {READ_RELOADS} loads"
+                )));
+            }
+            self.load(missing)?;
+            let next = read(&self.inner.read());
+            missing = match next {
+                Ok(value) => return Ok(value),
+                Err(residency::ReadError::Failed(error)) => return Err(error),
+                Err(residency::ReadError::OnFile(missing)) => missing,
+            };
+        }
     }
 
     /// An empty store that keeps each node's incoming edges, or with
@@ -1558,6 +2036,24 @@ impl RowGroupStore {
                 graph.attach_memory(Arc::clone(&manager));
             }
         }
+    }
+
+    /// Reads its parts on file, and those of its named graphs, from `files`,
+    /// the database file it was read from. A store keeps the first it gets.
+    pub fn attach_files(&self, files: Arc<dyn grafeo_common::storage::ChunkFetch>) {
+        if self.files.0.set(Arc::clone(&files)).is_err() {
+            return;
+        }
+        for name in self.graph_names() {
+            if let Some(graph) = self.graph(&name) {
+                graph.attach_files(Arc::clone(&files));
+            }
+        }
+    }
+
+    /// The database file it reads its parts on file from, once attached.
+    pub(super) fn files(&self) -> Option<&Arc<dyn grafeo_common::storage::ChunkFetch>> {
+        self.files.0.get()
     }
 
     /// Moves `generation`, the database's planning generation, when a commit
@@ -1641,15 +2137,14 @@ impl RowGroupStore {
     #[cfg(test)]
     pub(crate) fn stamped_vectors(&self) -> usize {
         let inner = self.inner.read();
+        // Every part is in memory in the stores the tests read.
         inner
-            .nodes
-            .values()
-            .map(|group| group.versions.stamped())
+            .node_groups()
+            .map(|(_, group)| group.versions().expect("in memory").stamped())
             .sum::<usize>()
             + inner
-                .edges
-                .values()
-                .map(|group| group.versions.stamped())
+                .edge_groups()
+                .map(|(_, group)| group.versions().expect("in memory").stamped())
                 .sum::<usize>()
     }
 
@@ -1717,24 +2212,24 @@ mod tests {
             let inner = store.inner.read();
             let nodes = &inner.nodes[&0];
             assert_eq!(
-                nodes.labels_of(mia).len(),
+                nodes.labels_of(mia).unwrap().len(),
                 1,
                 "Mia is a Person until the collect"
             );
-            assert_eq!(nodes.outgoing.of(gus).count(), 1);
+            assert_eq!(nodes.adjacency(true).unwrap().of(gus).count(), 1);
         }
         assert_eq!(store.collect(epoch), 2);
         let inner = store.inner.read();
         let nodes = &inner.nodes[&0];
-        assert_eq!(nodes.labels_of(mia), Vec::<u32>::new());
+        assert_eq!(nodes.labels_of(mia).unwrap(), Vec::<u32>::new());
         assert_eq!(
             nodes.columns.row(mia).count(),
             0,
             "no value of Mia's is left"
         );
-        assert_eq!(nodes.incoming.of(mia).count(), 0);
+        assert_eq!(nodes.adjacency(false).unwrap().of(mia).count(), 0);
         assert_eq!(
-            nodes.outgoing.of(gus).count(),
+            nodes.adjacency(true).unwrap().of(gus).count(),
             0,
             "nor Gus's entry of the edge"
         );

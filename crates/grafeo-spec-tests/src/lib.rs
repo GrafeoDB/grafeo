@@ -323,7 +323,7 @@ pub fn value_to_string(value: &Value) -> String {
             format!("path[{} nodes, {} edges]", nodes.len(), edges.len())
         }
         Value::GCounter(counts) => {
-            let total: u64 = counts.values().sum();
+            let total: u128 = counts.values().copied().map(u128::from).sum();
             format!("{total}")
         }
         Value::OnCounter { pos, neg } => {

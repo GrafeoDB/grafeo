@@ -128,7 +128,8 @@ pub(super) fn flush_covering(
 
 /// Whether `error` is the outcome-unknown error (`GRAFEO-S008`): a
 /// checkpoint failed between its header write and the header's sync, so the
-/// next open finds either image. The caller keeps its new state.
+/// next open finds either image, or its image could not be read back, so the
+/// parts keep the chunks they read. The caller keeps its new state.
 pub(super) fn is_outcome_unknown(error: &grafeo_common::utils::error::Error) -> bool {
     use grafeo_common::utils::error::{Error, StorageError};
 
@@ -306,17 +307,20 @@ fn write_sections(
         grafeo_common::testing::commit_hook::run_during_checkpoint_write();
         maybe_crash("flush:after_snapshot");
     };
+    // Once the new image is active, before the old one's pages go: every
+    // part is read from the new image's chunks from here on (#713).
+    let published = |published: &grafeo_common::storage::PublishedImage<'_>| match &image {
+        Some(image) => image.written_as(published),
+        None => Ok(()),
+    };
     match fm.write_checkpoint_releasing(
         sections,
         held,
         release,
+        published,
         &context.checkpoint_header(checkpoint_lsn),
     ) {
-        Ok(_) => {
-            if let Some(image) = image {
-                image.written_as(fm.active_image());
-            }
-        }
+        Ok(_) => {}
         Err(error) => {
             if let Some(image) = image {
                 image.failed();
@@ -584,10 +588,12 @@ fn write_copy_into(
         grafeo_common::testing::commit_hook::run_during_checkpoint_write();
         maybe_crash("copy:after_release");
     };
+    // A copy's chunks are another file's: the store's parts keep theirs.
     fm.write_checkpoint_releasing(
         &section_refs,
         image.held,
         release,
+        |_| Ok(()),
         &image.context.checkpoint_header(checkpoint_lsn),
     )?;
     maybe_crash("copy:after_write");

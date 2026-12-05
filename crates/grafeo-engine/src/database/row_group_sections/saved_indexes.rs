@@ -110,6 +110,16 @@ impl<'a> SavedIndexes<'a> {
                 );
                 false
             }
+            // A bug, not the section: reads as one.
+            Err(err @ grafeo_common::utils::error::Error::Internal(_)) => {
+                grafeo_common::grafeo_warn!(
+                    "the saved vector index :{}({}) was not restored, an internal error \
+                     ({err}): built from the data",
+                    def.label,
+                    def.property
+                );
+                false
+            }
             Err(err) => {
                 grafeo_common::grafeo_warn!(
                     "the saved vector index :{}({}) in the VectorStore section{named} cannot \

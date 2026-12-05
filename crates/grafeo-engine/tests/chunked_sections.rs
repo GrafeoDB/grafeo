@@ -1181,13 +1181,14 @@ mod crash_during_close {
 
     /// The crash points of `close()` with the WAL turned off, in order (the
     /// `WAL_DISABLED_CLOSE_POINTS` of `crash_injection_single_file.rs`).
-    const CLOSE_POINTS: [&str; 9] = [
+    const CLOSE_POINTS: [&str; 10] = [
         "flush:before_serialize",
         "flush:after_rotate",
         "flush:after_snapshot",
         "checkpoint:after_chunks",
         "checkpoint:after_data_sync",
         "checkpoint:after_header",
+        "checkpoint:read_back",
         "checkpoint:before_trim",
         "flush:after_write",
         "close:before_remove_sidecar_wal",

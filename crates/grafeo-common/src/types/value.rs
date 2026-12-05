@@ -669,7 +669,8 @@ impl fmt::Debug for Value {
                 write!(f, "Path({} nodes, {} edges)", nodes.len(), edges.len())
             }
             Value::GCounter(counts) => {
-                let total: u64 = counts.values().sum();
+                // In u128, as `OnCounter`'s: the counts of several replicas can pass u64.
+                let total: u128 = counts.values().copied().map(u128::from).sum();
                 write!(f, "GCounter(total={total}, replicas={})", counts.len())
             }
             Value::OnCounter { pos, neg } => {
@@ -749,7 +750,8 @@ impl fmt::Display for Value {
                 write!(f, ">")
             }
             Value::GCounter(counts) => {
-                let total: u64 = counts.values().sum();
+                // In u128: the counts of several replicas can pass u64.
+                let total: u128 = counts.values().copied().map(u128::from).sum();
                 write!(f, "GCounter({total})")
             }
             Value::OnCounter { pos, neg } => {
@@ -2095,6 +2097,19 @@ mod tests {
         counts.insert("node-b".to_string(), 5u64);
         let v = Value::GCounter(Arc::new(counts));
         assert_eq!(format!("{v}"), "GCounter(15)");
+    }
+
+    /// The total of a counter whose replicas' counts pass u64 together prints whole, in both
+    /// forms, where a u64 sum overflowed (a panic in a debug build).
+    #[test]
+    fn a_gcounter_past_u64_prints_its_whole_total() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("node-a".to_string(), u64::MAX);
+        counts.insert("node-b".to_string(), 2);
+        let v = Value::GCounter(Arc::new(counts));
+        let whole = u128::from(u64::MAX) + 2;
+        assert_eq!(format!("{v}"), format!("GCounter({whole})"));
+        assert!(format!("{v:?}").contains(&format!("total={whole}")));
     }
 
     #[test]

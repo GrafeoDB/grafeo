@@ -618,6 +618,61 @@ pub trait SectionSource {
     /// The section version every chunk of the section was written with (0
     /// for 0.5.x bytes).
     fn section_version(&self) -> u8;
+
+    /// Where the chunk at `index` is stored, for a reader that fetches it
+    /// again later through a [`ChunkFetch`] (#713). `None` for a source that
+    /// is not a file's image (in memory, 0.5.x bytes): such a section is read
+    /// whole at once.
+    fn place(&self, _index: usize) -> Option<ChunkPlace> {
+        None
+    }
+}
+
+/// Where a chunk's bytes are in a database file, as its directory entry
+/// says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkPlace {
+    /// Byte offset of the stored chunk in the file.
+    pub offset: u64,
+    /// Length of the stored chunk in bytes.
+    pub length: u64,
+    /// CRC-32 of the stored chunk.
+    pub crc: u32,
+}
+
+/// Fetches chunks of a database file after its section was read (#713): the
+/// lazy load of the row-group store. Whoever holds one keeps the file and its
+/// lock.
+pub trait ChunkFetch: Send + Sync {
+    /// The bytes of chunk `meta` of `section_type` stored at `place`, read
+    /// with a positioned read, checked against the CRC and decrypted, as
+    /// [`SectionSource::fetch`] returns them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corruption`] at the offset for a file that ends within the
+    /// chunk, a failed checksum or decryption; [`Error::Io`] for a failed
+    /// read.
+    fn fetch(
+        &self,
+        section_type: SectionType,
+        meta: &ChunkMeta,
+        place: ChunkPlace,
+    ) -> Result<bytes::Bytes>;
+
+    /// `error`, naming the file it read (see [`Error::in_file`]): a load's
+    /// last step once it failed for good, where the reader may also note
+    /// damage.
+    fn in_file(&self, error: Error) -> Error;
+}
+
+/// What a checkpoint made active: the new image's id and, per section, every
+/// chunk with its place, in directory order.
+pub struct PublishedImage<'a> {
+    /// The new image.
+    pub image: ImageId,
+    /// The chunks of a section in the new image, with their places.
+    pub chunks: &'a dyn Fn(SectionType) -> Vec<(ChunkMeta, ChunkPlace)>,
 }
 
 /// The bytes of a section stored as exactly one raw chunk without a codec

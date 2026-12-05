@@ -78,6 +78,11 @@ impl ColumnMarks {
         self.0.is_empty()
     }
 
+    /// Whether column `id` changed.
+    pub(super) fn contains(&self, id: u32) -> bool {
+        self.0.get(id as usize).is_some_and(|vectors| *vectors != 0)
+    }
+
     /// The heap bytes of its marks.
     pub(super) fn heap_bytes(&self) -> usize {
         self.0.capacity() * std::mem::size_of::<u32>()
@@ -321,19 +326,48 @@ impl CheckpointSnapshot {
             .any(|graph| !graph.marks.vectors.is_empty())
     }
 
-    /// The image holding the section is written and active as `image`:
+    /// The image holding the section is written and active as `published`
+    /// says:
     /// every graph's chunks are from now on those of `image`, and the marks
     /// its writes set since the snapshot are what changed since.
-    pub fn written_as(&self, image: ImageId) {
-        self.written.store(true, Ordering::Release);
+    ///
+    /// Each part nothing changed since the snapshot is read from `image`'s
+    /// chunks from now on, a part changed since from none (#713).
+    ///
+    /// # Errors
+    ///
+    /// Names a part on file the image holds no chunks for, which the remap
+    /// would leave unreadable: that graph keeps every part's chunks (the
+    /// graphs before it took the image's), and the caller takes no more
+    /// checkpoints, so the chunks they read stay where they are.
+    pub fn written_as(
+        &self,
+        published: &grafeo_common::storage::PublishedImage<'_>,
+    ) -> Result<(), String> {
         if !self.took_marks {
             // A copy's image is another file's: the graphs stay relative to
             // their own.
-            return;
+            self.written.store(true, Ordering::Release);
+            return Ok(());
         }
+        let chunks = (published.chunks)(grafeo_common::storage::SectionType::LpgStore);
+        let hidden = grafeo_common::testing::residency::take_hidden_graph();
         for graph in &self.graphs {
-            graph.store.inner.write().baseline = Some(image);
+            let placed = if hidden == Some(graph.id) {
+                super::remap::place_chunks(&[], graph.id)
+            } else {
+                super::remap::place_chunks(&chunks, graph.id)
+            };
+            let mut inner = graph.store.inner.write();
+            // Checked under the lock the remap holds, before any part changes.
+            if let Some(part) = inner.unplaced_on_file(&placed) {
+                return Err(format!("graph {} holds none for {part}", graph.id));
+            }
+            inner.baseline = Some(published.image);
+            inner.remap(placed);
         }
+        self.written.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// The checkpoint failed: the marks it took are gone, so no graph knows
@@ -389,12 +423,16 @@ impl RowGroupStore {
             if !group.marks.is_empty() {
                 node_marks += group.marks.heap_bytes();
                 marks.nodes.insert(*index, std::mem::take(&mut group.marks));
+                // Its parts are not their chunks until the image this
+                // checkpoint writes is published (`written_as`).
+                group.diverged = true;
             }
         }
         for (index, group) in &mut inner.edges {
             if !group.marks.is_empty() {
                 edge_marks += group.marks.heap_bytes();
                 marks.edges.insert(*index, std::mem::take(&mut group.marks));
+                group.diverged = true;
             }
         }
         inner.account.moved_line(Line::NodeTables, node_marks, 0);
@@ -493,10 +531,11 @@ impl Inner {
                 (0, 0)
             }
             DataOp::DeleteEdge { id } => {
-                let ends = self.edge(id.as_u64()).map(|(group, row)| {
-                    let (src, dst, _) = group.ends(row);
-                    (src, dst)
-                });
+                // The delete loaded the edge's parts (`missing_for`).
+                let ends = match self.edge(id.as_u64()) {
+                    Ok(Some((group, row))) => group.ends(row).ok().map(|(src, dst, _)| (src, dst)),
+                    _ => None,
+                };
                 self.mark_edge_and_ends(id.as_u64(), ends);
                 (0, 0)
             }
@@ -546,10 +585,16 @@ impl Inner {
                 for (index, group) in self.edges.range_mut(first..=last) {
                     group.marks.rows = true;
                     let base = index * ROWS_PER_GROUP;
-                    for (row, _) in group.versions.rows() {
+                    // The bulk write made these parts: they are in memory.
+                    let (Some(versions), Some(group_ends)) =
+                        (group.versions.get(), group.ends.get())
+                    else {
+                        continue;
+                    };
+                    for (row, _) in versions.rows() {
                         let id = base + row as u64;
                         if range.ids.contains(&id) {
-                            let (src, dst, _) = group.ends(row);
+                            let (src, dst, _) = group_ends.at(row);
                             ends.push((src, dst));
                         }
                     }
@@ -564,4 +609,4 @@ impl Inner {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

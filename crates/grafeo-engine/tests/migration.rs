@@ -481,13 +481,14 @@ fn assert_migrated_with(
 /// commits, the checkpoint, then the rename into place), then the steps of
 /// the migration, with a point after each rename (named by its target).
 #[cfg(feature = "testing-crash-injection")]
-const MIGRATION_POINTS: [&str; 15] = [
+const MIGRATION_POINTS: [&str; 16] = [
     "create:after_write",
     "copy:after_snapshot",
     "copy:after_release",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "copy:after_write",
     "copy:before_rename",
@@ -502,13 +503,14 @@ const MIGRATION_POINTS: [&str; 15] = [
 /// The same for a file with a pending checkpoint image and no sidecar WAL
 /// ([`pending_kept`]): the image moves instead of the WAL.
 #[cfg(feature = "testing-crash-injection")]
-const PENDING_MIGRATION_POINTS: [&str; 15] = [
+const PENDING_MIGRATION_POINTS: [&str; 16] = [
     "create:after_write",
     "copy:after_snapshot",
     "copy:after_release",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "copy:after_write",
     "copy:before_rename",
@@ -523,13 +525,14 @@ const PENDING_MIGRATION_POINTS: [&str; 15] = [
 /// The same for a WAL directory ([`directory_kept`]): it has no side files,
 /// and the whole directory moves to `<p>.pre-0.6`.
 #[cfg(feature = "testing-crash-injection")]
-const DIRECTORY_MIGRATION_POINTS: [&str; 14] = [
+const DIRECTORY_MIGRATION_POINTS: [&str; 15] = [
     "create:after_write",
     "copy:after_snapshot",
     "copy:after_release",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "copy:after_write",
     "copy:before_rename",
@@ -543,13 +546,14 @@ const DIRECTORY_MIGRATION_POINTS: [&str; 14] = [
 /// The same for a file closed while spilled ([`spilled_kept`]): its spill
 /// directory moves after the file.
 #[cfg(feature = "testing-crash-injection")]
-const SPILLED_MIGRATION_POINTS: [&str; 15] = [
+const SPILLED_MIGRATION_POINTS: [&str; 16] = [
     "create:after_write",
     "copy:after_snapshot",
     "copy:after_release",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "copy:after_write",
     "copy:before_rename",

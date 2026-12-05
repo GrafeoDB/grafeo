@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use grafeo_common::storage::SectionSource;
 use grafeo_common::types::{ArcStr, NodeId, PropertyKey, ReadView, Value};
-use grafeo_common::utils::error::Result;
 use grafeo_common::utils::hash::FxHashSet;
 
 use super::super::account::Line;
+use super::super::residency::{Missing, ReadError};
 use super::super::{ABSENT, Inner, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
 use super::IndexSearch;
 use super::key::{SearchKey, search_key};
@@ -146,8 +146,17 @@ struct NewestVectors<'a> {
 
 impl VectorAccessor for NewestVectors<'_> {
     fn get_vector(&self, id: NodeId) -> Option<Arc<[f32]>> {
-        let (group, row) = self.inner.node(id.as_u64())?;
-        match group.columns.get(self.key?, row)? {
+        // Every caller has the index's vector parts in memory: a write through
+        // `missing_for`'s superset, a search and a removal (`unindex`) by
+        // `vector_members_on_file` before they start, a restore at the open,
+        // which holds every part. A miss here is a bug, read as an unknown
+        // vector, so it lowers recall and never breaks the graph.
+        let found = self.inner.node(id.as_u64());
+        debug_assert!(found.is_ok(), "a vector index member's part is on file");
+        let (group, row) = found.ok()??;
+        let value = group.columns.get(self.key?, row);
+        debug_assert!(value.is_ok(), "a vector index member's chunk is on file");
+        match value.ok()?? {
             Value::Vector(vector) => Some(vector),
             _ => None,
         }
@@ -219,9 +228,15 @@ impl Inner {
         let after = |stamp: u64| stamp != ABSENT && (stamp & PENDING != 0 || stamp > epoch);
         let mut rows = Vec::new();
         for (index, group) in &self.nodes {
+            // Versions on file hold no stamp, and a chain keeps its group's
+            // parts in memory (it lists the group): nothing there changed.
+            let Some(versions) = group.versions.get() else {
+                continue;
+            };
             let base = index * ROWS_PER_GROUP;
-            for row in Self::unsettled_rows(group, key) {
-                let version = group.versions.get(row);
+            let unsettled = Self::unsettled_rows(group, key).expect("its versions are in memory");
+            for row in unsettled {
+                let version = versions.get(row);
                 let changed = after(version.created)
                     || version.deleted != ABSENT
                     || key.is_some_and(|key| {
@@ -250,30 +265,41 @@ impl Inner {
     /// The vector `entry`'s index holds for node `raw`: the node's newest
     /// value of the key, when it is a vector the index can measure and the
     /// node has the label now.
-    fn newest_vector(&self, raw: u64, entry: &VectorEntry) -> Option<Arc<[f32]>> {
-        let (group, row) = self.node(raw)?;
-        let label = self.label_id(&entry.label)?;
-        if !group.labels.get(&label).is_some_and(|rows| rows.get(row)) {
-            return None;
+    fn newest_vector(&self, raw: u64, entry: &VectorEntry) -> Result<Option<Arc<[f32]>>, Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(None);
+        };
+        let Some(label) = self.label_id(&entry.label) else {
+            return Ok(None);
+        };
+        if !group.label(label)?.is_some_and(|rows| rows.get(row)) {
+            return Ok(None);
         }
-        match group
-            .columns
-            .get(self.keys.get_id(entry.property.as_str())?, row)?
-        {
-            Value::Vector(vector) if is_indexable(&vector, entry.index.config().dimensions) => {
+        let Some(key) = self.keys.get_id(entry.property.as_str()) else {
+            return Ok(None);
+        };
+        Ok(match group.columns.get(key, row)? {
+            Some(Value::Vector(vector))
+                if is_indexable(&vector, entry.index.config().dimensions) =>
+            {
                 Some(vector)
             }
             _ => None,
-        }
+        })
     }
 
     /// Brings `entry`'s index in line with node `raw`'s newest state: it
     /// holds the node's vector, taken again when `value_changed` or when it
     /// lacks it, or it does not hold the node.
-    fn sync_vector_entry(&self, raw: u64, entry: &VectorEntry, value_changed: bool) {
+    fn sync_vector_entry(
+        &self,
+        raw: u64,
+        entry: &VectorEntry,
+        value_changed: bool,
+    ) -> Result<(), Missing> {
         let id = NodeId::new(raw);
         let vectors = self.newest_vectors(entry.property.as_str());
-        match self.newest_vector(raw, entry) {
+        match self.newest_vector(raw, entry)? {
             Some(vector) => {
                 if value_changed || !entry.index.contains(id) {
                     entry.index.insert(id, &vector, &vectors);
@@ -287,6 +313,7 @@ impl Inner {
                 }
             }
         }
+        Ok(())
     }
 
     /// Brings the vector indexes on key `key` (`None`: any) and of label
@@ -298,15 +325,16 @@ impl Inner {
         key: Option<&str>,
         label: Option<&str>,
         value_changed: bool,
-    ) {
+    ) -> Result<(), Missing> {
         for entry in self.indexes.vector.values() {
             if key.is_some_and(|key| key != entry.property.as_str())
                 || label.is_some_and(|label| label != entry.label.as_str())
             {
                 continue;
             }
-            self.sync_vector_entry(raw, entry, value_changed);
+            self.sync_vector_entry(raw, entry, value_changed)?;
         }
+        Ok(())
     }
 
     /// Takes node `id` out of every vector index, mending the links of the
@@ -325,32 +353,44 @@ impl Inner {
     /// Brings a vector index the store takes in line with the newest state
     /// of the nodes whose versions readers may tell apart (see
     /// `reconcile_text`).
-    fn reconcile_vectors(&self, entry: &VectorEntry) {
+    fn reconcile_vectors(&self, entry: &VectorEntry) -> Result<(), Missing> {
         let key = self.keys.get_id(entry.property.as_str());
         // Only the listed row groups hold stamps or chains (`collect`).
         for (number, group) in self.listed_node_groups() {
             let base = number * ROWS_PER_GROUP;
-            for row in Self::unsettled_rows(group, key) {
+            for row in Self::unsettled_rows(group, key)? {
                 let value_changed =
                     key.is_some_and(|key| group.columns.kept(key, row).next().is_some());
-                self.sync_vector_entry(base + row as u64, entry, value_changed);
+                self.sync_vector_entry(base + row as u64, entry, value_changed)?;
             }
         }
+        Ok(())
     }
 
     /// Node `raw`'s vector of key `key` as `read` sees the node, when the
     /// node has label id `label` (`None`: any label) at the view.
-    fn vector_at(&self, raw: u64, label: Option<u32>, key: u32, read: Read) -> Option<Arc<[f32]>> {
-        let (group, row) = self.node(raw)?;
-        if !group.version(row).visible(read)
-            || label.is_some_and(|label| !group.has_label_at(row, label, read))
+    fn vector_at(
+        &self,
+        raw: u64,
+        label: Option<u32>,
+        key: u32,
+        read: Read,
+    ) -> Result<Option<Arc<[f32]>>, Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(None);
+        };
+        if !group.version(row)?.visible(read) {
+            return Ok(None);
+        }
+        if let Some(label) = label
+            && !group.has_label_at(row, label, read)?
         {
-            return None;
+            return Ok(None);
         }
-        match group.columns.get_at(key, row, read)? {
-            Value::Vector(vector) => Some(vector),
+        Ok(match group.columns.get_at(key, row, read)? {
+            Some(Value::Vector(vector)) => Some(vector),
             _ => None,
-        }
+        })
     }
 
     /// The vectors of `property` of the nodes `read` sees with `label`
@@ -360,28 +400,28 @@ impl Inner {
         label: Option<&str>,
         property: &str,
         read: Read,
-    ) -> Vec<(NodeId, Arc<[f32]>)> {
+    ) -> Result<Vec<(NodeId, Arc<[f32]>)>, Missing> {
         let Some(key) = self.keys.get_id(property) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let label = match label {
             Some(name) => match self.label_id(name) {
                 Some(label) => Some(label),
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             },
             None => None,
         };
         let mut found = Vec::new();
-        for (number, group) in &self.nodes {
+        for (number, group) in self.node_groups() {
             let base = number * ROWS_PER_GROUP;
-            for (row, _) in group.versions.rows() {
+            for (row, _) in group.versions()?.rows() {
                 let raw = base + row as u64;
-                if let Some(vector) = self.vector_at(raw, label, key, read) {
+                if let Some(vector) = self.vector_at(raw, label, key, read)? {
                     found.push((NodeId::new(raw), vector));
                 }
             }
         }
-        found
+        Ok(found)
     }
 
     /// The `k` nodes `read` sees nearest to `query` by `metric`, nearest
@@ -396,7 +436,7 @@ impl Inner {
         k: usize,
         metric: DistanceMetric,
         read: Read,
-    ) -> grafeo_common::utils::error::Result<Vec<(NodeId, f64)>> {
+    ) -> Result<Vec<(NodeId, f64)>, ReadError> {
         if let Some(name) = label
             && let Some(entry) = self.indexes.vector.get(&search_key(name, property))
             && entry.index.config().metric == metric
@@ -412,7 +452,7 @@ impl Inner {
                 .map(|(id, distance)| (id, f64::from(distance)))
                 .collect());
         }
-        let vectors = self.scanned_vectors(label, property, read);
+        let vectors = self.scanned_vectors(label, property, read)?;
         Ok(brute_force_knn(
             vectors.iter().map(|(id, vector)| (*id, vector.as_ref())),
             query,
@@ -438,7 +478,7 @@ impl Inner {
         query: &[f32],
         search: IndexSearch<'_>,
         read: Read,
-    ) -> grafeo_common::utils::error::Result<Vec<(NodeId, f32)>> {
+    ) -> Result<Vec<(NodeId, f32)>, ReadError> {
         // The running query's deadline, a unit of work per fetch, per node the index search
         // expands, per candidate and per changed row.
         let mut ticker = crate::execution::deadline::Ticker::new();
@@ -447,6 +487,10 @@ impl Inner {
                 grafeo_common::utils::error::QueryError::timeout(),
             )
         };
+        // The walk measures members anywhere in the index: their parts load first.
+        if let Some(missing) = self.vector_members_on_file(&entry.label, entry.property.as_str()) {
+            return Err(ReadError::OnFile(missing));
+        }
         let IndexSearch { k, ef, allowed } = search;
         let key = self.keys.get_id(entry.property.as_str());
         let changed = self.changed_rows(key);
@@ -463,7 +507,7 @@ impl Inner {
             let mut kept: Vec<(NodeId, f32)> = Vec::with_capacity(nearest.len());
             for (id, distance) in nearest {
                 ticker.tick().map_err(timeout)?;
-                if !changed.contains(&id.as_u64()) && self.node_visible(id.as_u64(), read) {
+                if !changed.contains(&id.as_u64()) && self.node_visible(id.as_u64(), read)? {
                     kept.push((id, distance));
                 }
             }
@@ -484,7 +528,7 @@ impl Inner {
                 if allowed.is_some_and(|allowed| !allowed.contains(&NodeId::new(raw))) {
                     continue;
                 }
-                if let Some(vector) = self.vector_at(raw, Some(label), key, read)
+                if let Some(vector) = self.vector_at(raw, Some(label), key, read)?
                     && vector.len() == query.len()
                 {
                     found.push((NodeId::new(raw), compute_distance(query, &vector, metric)));
@@ -507,9 +551,9 @@ impl Inner {
         threshold: f64,
         metric: DistanceMetric,
         read: Read,
-    ) -> Vec<(NodeId, f64)> {
+    ) -> Result<Vec<(NodeId, f64)>, Missing> {
         let mut found: Vec<(NodeId, f64)> = self
-            .scanned_vectors(label, property, read)
+            .scanned_vectors(label, property, read)?
             .into_iter()
             .filter(|(_, vector)| vector.len() == query.len())
             .filter_map(|(id, vector)| {
@@ -518,7 +562,7 @@ impl Inner {
             })
             .collect();
         found.sort_by(by_ascending_distance);
-        found
+        Ok(found)
     }
 
     /// Whether a vector index on `property` exists, for any label.
@@ -549,6 +593,12 @@ impl RowGroupStore {
     /// brings the index in line with the newest state of the nodes whose
     /// versions readers may tell apart (see
     /// [`add_text_index`](Self::add_text_index)).
+    ///
+    /// # Panics
+    ///
+    /// When a part it reads is on file: a build without the `testing-residency`
+    /// feature holds every part in memory, and a test that drops them loads
+    /// them back first.
     pub fn add_vector_index(&self, label: &str, property: &str, index: Arc<VectorIndexKind>) {
         let mut inner = self.inner.write();
         let entry = VectorEntry {
@@ -558,7 +608,10 @@ impl RowGroupStore {
             index,
         };
         inner.counting(Touched::none(), |inner| {
-            inner.reconcile_vectors(&entry);
+            // Every part is in memory here (see `# Panics`).
+            inner
+                .reconcile_vectors(&entry)
+                .expect("no part is on file before parts load");
             inner
                 .indexes
                 .vector
@@ -597,7 +650,8 @@ impl RowGroupStore {
     /// # Errors
     ///
     /// The errors of `read_vector_index`: the store is then unchanged, and the caller builds
-    /// the index from the rows.
+    /// the index from the rows. The same for a part of the rows on file, an internal error:
+    /// the open restores its indexes before any part goes to file.
     pub fn restore_vector_index(
         &self,
         label: &str,
@@ -605,7 +659,7 @@ impl RowGroupStore {
         index: Arc<VectorIndexKind>,
         source: &dyn SectionSource,
         meta: &SavedIndexMeta,
-    ) -> Result<bool> {
+    ) -> grafeo_common::utils::error::Result<bool> {
         let memory = self.memory_manager();
         let listed = super::saved::read_listed(source, meta, memory)?;
         let members = meta
@@ -623,7 +677,7 @@ impl RowGroupStore {
             counted: AtomicUsize::new(index.counted_bytes()),
             index,
         };
-        inner.counting(Touched::none(), |inner| {
+        let restored = inner.counting(Touched::none(), |inner| {
             // Every listed node comes from the rows: the members leave at the
             // levels the image gives them, with their lists and the links to
             // them, and the rows' come in at their own levels, all in
@@ -638,16 +692,18 @@ impl RowGroupStore {
                 }
             }
             for id in &listed {
-                inner.sync_vector_entry(id.as_u64(), &entry, false);
+                inner.sync_vector_entry(id.as_u64(), &entry, false)?;
             }
             entry.note();
-            inner.reconcile_vectors(&entry);
+            inner.reconcile_vectors(&entry)?;
             inner
                 .indexes
                 .vector
                 .insert(SearchKey::new(label, property), entry);
+            Ok(())
         });
         inner.settle();
+        restored.map_err(Missing::unexpected)?;
         Ok(true)
     }
 
@@ -673,13 +729,14 @@ impl RowGroupStore {
         search: IndexSearch<'_>,
         view: ReadView,
     ) -> grafeo_common::utils::error::Result<Option<Vec<(NodeId, f32)>>> {
-        let inner = self.inner.read();
-        let Some(entry) = inner.indexes.vector.get(&search_key(label, property)) else {
-            return Ok(None);
-        };
-        inner
-            .indexed_nearest(entry, query, search, Read::view(view))
-            .map(Some)
+        self.read_or_fail(|inner| {
+            let Some(entry) = inner.indexes.vector.get(&search_key(label, property)) else {
+                return Ok(None);
+            };
+            inner
+                .indexed_nearest(entry, query, search, Read::view(view))
+                .map(Some)
+        })
     }
 
     /// [`vector_index_search_at`](Self::vector_index_search_at) for each of
@@ -697,26 +754,36 @@ impl RowGroupStore {
         search: IndexSearch<'_>,
         view: ReadView,
     ) -> grafeo_common::utils::error::Result<Option<Vec<Vec<(NodeId, f32)>>>> {
-        let inner = self.inner.read();
-        let Some(entry) = inner.indexes.vector.get(&search_key(label, property)) else {
-            return Ok(None);
-        };
         let read = Read::view(view);
-        crate::index::vector::batch::map(queries, |query| {
-            inner.indexed_nearest(entry, query, search, read)
+        self.read_or_fail(|inner| {
+            let Some(entry) = inner.indexes.vector.get(&search_key(label, property)) else {
+                return Ok(None);
+            };
+            crate::index::vector::batch::map(queries, |query| {
+                inner.indexed_nearest(entry, query, search, read)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, ReadError>>()
+            .map(Some)
         })
-        .into_iter()
-        .collect::<grafeo_common::utils::error::Result<Vec<_>>>()
-        .map(Some)
     }
 
     /// Node `id`'s vector of `property` as `view` sees it (any label), for
     /// a reranking of search results at the view.
-    #[must_use]
-    pub fn vector_at(&self, id: NodeId, property: &str, view: ReadView) -> Option<Arc<[f32]>> {
-        let inner = self.inner.read();
-        let key = inner.keys.get_id(property)?;
-        inner.vector_at(id.as_u64(), None, key, Read::view(view))
+    ///
+    /// # Errors
+    ///
+    /// Fails when a part the node's row needs is on file.
+    pub fn vector_at(
+        &self,
+        id: NodeId,
+        property: &str,
+        view: ReadView,
+    ) -> grafeo_common::utils::error::Result<Option<Arc<[f32]>>> {
+        self.read_with(|inner| match inner.keys.get_id(property) {
+            Some(key) => inner.vector_at(id.as_u64(), None, key, Read::view(view)),
+            None => Ok(None),
+        })
     }
 
     /// Retrieves the vector index for a label and a property.

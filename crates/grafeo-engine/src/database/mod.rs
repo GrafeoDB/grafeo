@@ -385,8 +385,9 @@ impl Drop for Taken<'_> {
 
 impl Drop for GrafeoDB {
     /// `close()` releases everything and every later call fails with `GRAFEO-T007`; dropping
-    /// the database without `close()` persists, refuses writes and releases the file, and
-    /// what a still-held session, stream or view holds is released when it drops.
+    /// the database without `close()` persists and refuses writes, and what a still-held
+    /// session, stream or view holds, the database file and its lock included, is released
+    /// when it drops.
     fn drop(&mut self) {
         if let Some(open) = self.state.get_mut().take()
             && let Err(e) = open.close()
@@ -696,6 +697,9 @@ impl Open {
                     #[cfg(not(feature = "wal"))]
                     Self::refuse_unreplayable_sidecar_wal(db_path)?;
                     {
+                        // Its parts read back from the file (#713): the
+                        // store holds the file, never the manager.
+                        store.attach_files(Arc::new(fm.chunk_reader()));
                         // Refused when it holds data this build cannot
                         // read: it would show the database without it.
                         loaded_sections = fm.read_image(|image| {
@@ -854,6 +858,8 @@ impl Open {
             }
 
             {
+                // Its parts read back from the file (#713).
+                store.attach_files(Arc::new(fm.chunk_reader()));
                 // Refused when it holds data this build cannot read: the
                 // next checkpoint would write the file without it.
                 loaded_sections = fm.read_image(|image| {
@@ -984,7 +990,7 @@ impl Open {
         // highest epoch the file, its WAL or any graph reached, collected at
         // the collect horizon; the history goes on from here: a read at a
         // time from now on finds its epoch.
-        Self::continue_epochs(&store, &transaction_manager);
+        Self::continue_epochs(&store, &transaction_manager)?;
         // The counts the planner reads, as the open found them, anchor the
         // plans; a large move of one from now on moves the planning
         // generation.
@@ -1452,6 +1458,11 @@ impl Open {
 
     pub(crate) fn compact(&self) -> Result<crate::admin::CompactReport> {
         let started = grafeo_common::clock::Instant::now();
+        // A collect never fetches (#713): what the rows deleted by its horizon need loads
+        // first, so they go, and their values leave as compact() promises.
+        if let Some(store) = self.root_store() {
+            store.load_for_collect(self.transaction_manager.collect_horizon())?;
+        }
         // Collect first, so the checkpoint's saved indexes hold no node the collect took out.
         let versions_collected = u64::try_from(self.collect_garbage()).unwrap_or(u64::MAX);
         let checkpointed = self.checkpoint_now()?;
@@ -1516,8 +1527,11 @@ impl Open {
     /// ahead of the root store). Reads then see every loaded and replayed
     /// version, a checkpoint records that epoch, and new commits continue
     /// above it.
-    fn continue_epochs(store: &RowGroupStore, transaction_manager: &TransactionManager) {
-        row_group_sections::continue_row_group_epochs(store, transaction_manager);
+    fn continue_epochs(
+        store: &RowGroupStore,
+        transaction_manager: &TransactionManager,
+    ) -> Result<()> {
+        row_group_sections::continue_row_group_epochs(store, transaction_manager)
     }
 
     /// Raises the root store to the epoch of the file's last checkpoint, which
@@ -4625,7 +4639,8 @@ impl GrafeoDB {
     ///
     /// The errors of [`wal_checkpoint()`](Self::wal_checkpoint): a failed
     /// checkpoint, a commit that did not complete, and the database-closed
-    /// error after `close()`. When the checkpoint fails, the versions the
+    /// error after `close()`; and a failed read of what the collect takes
+    /// out, which leaves the database as it was. When the checkpoint fails, the versions the
     /// collect dropped stay dropped and nothing is compressed. A value the
     /// encoder cannot hold fails the compression; the row groups compressed
     /// before it stay so.
@@ -4878,6 +4893,36 @@ impl GrafeoDB {
         }
     }
 
+    /// The chunks of `section` in the active image of its database file,
+    /// with their places, in directory order; empty without a file (#713,
+    /// for tests).
+    #[cfg(all(feature = "testing-residency", feature = "grafeo-file"))]
+    #[must_use]
+    pub fn active_section_chunks(
+        &self,
+        section: grafeo_common::storage::SectionType,
+    ) -> Vec<(
+        grafeo_common::storage::ChunkMeta,
+        grafeo_common::storage::ChunkPlace,
+    )> {
+        let Some(fm) = self.live_if().and_then(|open| open.file_manager().cloned()) else {
+            return Vec::new();
+        };
+        fm.read_image(|image| {
+            Ok(image
+                .section_source(section)
+                .map_or_else(Vec::new, |source| {
+                    source
+                        .chunks()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, meta)| source.place(index).map(|place| (*meta, place)))
+                        .collect()
+                }))
+        })
+        .unwrap_or_default()
+    }
+
     /// Returns the underlying (default) row-group store, for admin work
     /// (index management, schema introspection, MVCC internals) and its own
     /// writes, which bypass the WAL, transactions and change capture.
@@ -5029,7 +5074,8 @@ impl GrafeoDB {
     /// graph when they select none), as a committed reader at the current
     /// epoch sees it: the graph the direct API and graph algorithms read.
     /// Every read through it sees that one state while it lives. Holding it keeps the graph alive
-    /// past `close()`, and the spill files it reads stay until it drops.
+    /// past `close()`, and the database file (locked) and the spill files it reads stay until
+    /// it drops.
     ///
     /// # Errors
     ///
@@ -5124,8 +5170,9 @@ impl GrafeoDB {
     /// [`AsOfView::snapshot`](crate::AsOfView::snapshot), and the store
     /// [`Snapshot::shared`](crate::Snapshot::shared) hands out) and the iterators of
     /// [`iter_nodes`](Self::iter_nodes) and [`iter_edges`](Self::iter_edges) read on: holding one
-    /// keeps the graph alive past `close()`, and the spill files it reads stay until it drops.
-    /// They fail with `GRAFEO-T007` from 0.7.0.
+    /// keeps the graph alive past `close()`, and the database file (locked) and the spill files
+    /// it reads stay until it drops. They fail with `GRAFEO-T007` from 0.7.0. What `close()`
+    /// revokes (sessions, transactions, streams, views) holds nothing past it.
     ///
     /// `close()` waits for the statements and calls already in flight, which complete and are
     /// in the final checkpoint. A transaction still open is rolled back and left out of the
@@ -5133,9 +5180,10 @@ impl GrafeoDB {
     /// vector and text indexes are left out and the next open builds them from the data), and
     /// its commit then fails.
     ///
-    /// Dropping the database without `close()` persists it the same way, releases the file
-    /// and, on a persistent database, refuses writes; a session, stream or view still held
-    /// reads on until it is dropped.
+    /// Dropping the database without `close()` persists it the same way and, on a persistent
+    /// database, refuses writes; a session, stream or view still held reads on until it is
+    /// dropped, and keeps the database file locked until then (a second open fails as
+    /// locked).
     ///
     /// # Errors
     ///

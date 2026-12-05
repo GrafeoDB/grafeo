@@ -641,7 +641,7 @@ mod file {
             database
                 .root
                 .sync_epoch(EpochId::new(fm.active_header().epoch));
-            continue_row_group_epochs(&database.root, &database.transaction_manager);
+            continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
             Self { database, fm }
         }
 
@@ -734,13 +734,14 @@ mod file {
     feature = "vector-index",
     feature = "testing-crash-injection"
 ))]
-const CHECKPOINT_POINTS: [&str; 8] = [
+const CHECKPOINT_POINTS: [&str; 9] = [
     "flush:before_serialize",
     "flush:after_rotate",
     "flush:after_snapshot",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "flush:after_write",
 ];

@@ -108,7 +108,7 @@ fn read_0_5(path: &Path) -> Result<Database> {
         std::mem::take(loaded.unbuilt_mut()),
         &super::super::SavedIndexes::none(),
     );
-    continue_row_group_epochs(&database.root, &database.transaction_manager);
+    continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
     Ok(database)
 }
 
@@ -135,7 +135,7 @@ fn read_0_6(path: &Path) -> Result<Database> {
     database
         .root
         .sync_epoch(EpochId::new(fm.active_header().epoch));
-    continue_row_group_epochs(&database.root, &database.transaction_manager);
+    continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
     Ok(database)
 }
 
@@ -441,7 +441,7 @@ fn snapshot_fixtures_import_into_row_groups() {
         else {
             continue;
         };
-        continue_row_group_epochs(&database.root, &database.transaction_manager);
+        continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
         assert_same_database(&db, &database, relative);
     }
 }
@@ -466,7 +466,7 @@ fn a_snapshot_export_during_open_writes_round_trips() {
 
     let imported = Database::new();
     row_groups::restore(&parts(&imported), &data, "import").unwrap();
-    continue_row_group_epochs(&imported.root, &imported.transaction_manager);
+    continue_row_group_epochs(&imported.root, &imported.transaction_manager).unwrap();
     assert_holds(&imported, &committed, "the import");
     assert!(
         imported.transaction_manager.current_epoch() >= database.root.current_epoch(),

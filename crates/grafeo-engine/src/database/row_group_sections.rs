@@ -268,7 +268,7 @@ pub(super) fn restore_row_group_indexes(
 pub(super) fn continue_row_group_epochs(
     root: &RowGroupStore,
     transaction_manager: &TransactionManager,
-) {
+) -> Result<()> {
     let graphs: Vec<Arc<RowGroupStore>> = root
         .graph_names()
         .iter()
@@ -286,10 +286,11 @@ pub(super) fn continue_row_group_epochs(
     // What the load restored and the replay kept, counted before the collect below, so a limit
     // smaller than the history the file holds drops its oldest part at the open.
     if transaction_manager.history_counts_bytes() {
-        transaction_manager.count_kept_history(root.kept_superseded());
+        transaction_manager.count_kept_history(root.kept_superseded()?);
     }
     root.gc_versions(transaction_manager.collect_horizon());
     transaction_manager.anchor_history();
+    Ok(())
 }
 
 #[cfg(test)]

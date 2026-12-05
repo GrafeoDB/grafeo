@@ -4,6 +4,7 @@
 //! groups, and the nodes a write changed while it wrote), copies, failed
 //! checkpoints and a definition made again. Each image reads back.
 
+use crate::graph::rowgroup::checkpoint::tests::published;
 use std::sync::Arc;
 
 use arcstr::ArcStr;
@@ -272,7 +273,9 @@ fn checkpoint_with<'p>(
         .with_caps(CAPS)
         .write_to(&mut sink)
         .unwrap();
-    snapshot.written_as(image_id(iteration));
+    snapshot
+        .written_as(&published(image_id(iteration)))
+        .unwrap();
     sink
 }
 
@@ -1175,7 +1178,7 @@ fn a_copy_writes_every_piece() {
         .with_caps(CAPS)
         .write_to(&mut copy)
         .unwrap();
-    snapshot.written_as(image_id(50));
+    snapshot.written_as(&published(image_id(50))).unwrap();
     assert!(copy.reused.is_empty(), "{:?}", copy.reused);
     assert_eq!(copy.written_groups(), vec![0, 1]);
     let next = checkpoint(&root, Some((image_id(1), &first.image)), 2);
@@ -1350,4 +1353,148 @@ fn a_restore_lists_at_most_two_in_nine_members_and_a_build_takes_more() {
         rows.account_mismatches(),
         Vec::<(String, usize, usize)>::new()
     );
+}
+
+/// A part of the rows on file while a restore runs is a bug: an open restores its indexes
+/// before any part goes to the file (#713). The restore refuses with an internal error and
+/// adds no index, so the open builds it from the rows, and that build answers as an index
+/// built live. Doc 65,543's vector is set while the section is written, so it is listed, and
+/// the label part of its group is on file: the removals read only versions and vectors, and
+/// the restore meets the label when it takes the listed doc from the rows.
+#[test]
+fn a_restore_that_meets_a_part_on_file_refuses_and_the_build_answers() {
+    use grafeo_common::storage::section::ChunkPlace;
+    use grafeo_common::utils::error::Error;
+
+    use crate::graph::rowgroup::residency::{ChunkRef, ChunkRefs, Installed};
+
+    let (root, _) = docs(Build::Plain);
+    let first = checkpoint(&root, None, 1);
+    let second = checkpoint_with(&root, Some((image_id(1), &first.image)), 2, || {
+        set(&root, SECOND_GROUP + 6, 106);
+    });
+    let (meta, _, listed) = restored(&second.image, Build::Plain);
+    assert!(
+        listed.contains(&NodeId::new(SECOND_GROUP + 6)),
+        "{listed:?}"
+    );
+
+    let target = doc_rows(false, &[]);
+    // A stand-in chunk: the restore never loads the part.
+    let refs: ChunkRefs = smallvec::smallvec![ChunkRef {
+        meta: ChunkMeta::meta(),
+        place: ChunkPlace {
+            offset: 4096,
+            length: 8,
+            crc: 1,
+        },
+    }];
+    let label = target.inner.read().label_id("Doc").unwrap();
+    let on_file = {
+        let mut inner = target.inner.write();
+        let part = inner
+            .nodes
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .get_mut(&label)
+            .unwrap();
+        part.set_refs(refs.clone());
+        part.evict().expect("the label part goes to the file")
+    };
+    let error = target
+        .restore_vector_index(
+            "Doc",
+            "emb",
+            Arc::new(empty(Build::Plain, 4)),
+            &second.image,
+            &meta.indexes[0],
+        )
+        .expect_err("the restore refuses");
+    assert!(matches!(error, Error::Internal(_)), "{error}");
+    assert!(target.inner.read().indexes.vector.is_empty(), "no index");
+
+    {
+        let mut inner = target.inner.write();
+        let part = inner
+            .nodes
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .get_mut(&label)
+            .unwrap();
+        assert!(matches!(part.install(&refs, on_file), Installed::Done));
+    }
+    target.add_vector_index("Doc", "emb", Arc::new(empty(Build::Plain, 4)));
+    let seeds = [106, 3, 120];
+    assert_eq!(
+        nearest(&target, &seeds),
+        nearest(&doc_rows(true, &[]), &seeds)
+    );
+}
+
+/// A collect that takes a member out of a vector index mends its neighbours' links with their
+/// vectors, in any group, and a collect never fetches (#713): while a group of the index holds
+/// its versions on file, the row waits and the index keeps it. Once the part is back, the next
+/// collect takes it out, and the index holds what a collect with every part in memory leaves.
+#[test]
+fn a_collected_member_waits_while_the_index_has_a_part_on_file() {
+    use grafeo_common::storage::section::ChunkPlace;
+
+    use crate::graph::rowgroup::residency::{ChunkRef, ChunkRefs, Installed};
+
+    let deleted = NodeId::new(SECOND_GROUP + 3);
+    let delete_and_collect = |root: &RowGroupStore| {
+        root.collect(root.current_epoch());
+        immediately(root, &DataOp::DeleteNode { id: deleted });
+    };
+    let (resident, resident_index) = docs(Build::Plain);
+    delete_and_collect(&resident);
+    resident.collect(resident.current_epoch());
+    assert!(!resident_index.contains(deleted), "a collect takes it out");
+
+    let (root, index) = docs(Build::Plain);
+    delete_and_collect(&root);
+    // A stand-in chunk: the collect never loads the part.
+    let refs: ChunkRefs = smallvec::smallvec![ChunkRef {
+        meta: ChunkMeta::meta(),
+        place: ChunkPlace {
+            offset: 4096,
+            length: 8,
+            crc: 1,
+        },
+    }];
+    // Counted in `on_file` as an eviction counts it, and uncounted by the install as a load is.
+    let versions = {
+        let mut inner = root.inner.write();
+        let part = &mut inner.nodes.get_mut(&0).unwrap().versions;
+        part.set_refs(refs.clone());
+        let versions = part
+            .evict()
+            .expect("the first group's versions go to the file");
+        inner.on_file += 1;
+        versions
+    };
+    root.collect(root.current_epoch());
+    assert!(index.contains(deleted), "the row waits");
+
+    let installed = {
+        let mut inner = root.inner.write();
+        inner.on_file -= 1;
+        inner
+            .nodes
+            .get_mut(&0)
+            .unwrap()
+            .versions
+            .install(&refs, versions)
+    };
+    assert_eq!(installed, Installed::Done);
+    root.collect(root.current_epoch());
+    assert!(
+        !index.contains(deleted),
+        "the row goes once the part is back"
+    );
+    assert_eq!(content(&index), content(&resident_index));
+    let seeds = [3, 103, 120];
+    assert_eq!(nearest(&root, &seeds), nearest(&resident, &seeds));
 }

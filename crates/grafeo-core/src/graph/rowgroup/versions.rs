@@ -782,95 +782,80 @@ impl Versions {
     /// `horizon`: its rows deleted by then are gone, the others become rows
     /// every reader sees. Returns the rows that are gone, ascending; the
     /// caller takes their data out.
+    #[cfg(test)]
     pub(super) fn collapse(&mut self, horizon: u64) -> Vec<usize> {
         let mut gone = Vec::new();
         for index in 0..self.vectors.len() {
-            let before = self.vector_bytes(index);
-            self.collapse_into(index, horizon, &mut gone);
-            self.recount_vector(index, before);
+            if let Some(rows) = self.collapsible(index, horizon, false) {
+                self.apply_collapse(index, &rows);
+                gone.extend(rows);
+            }
         }
         gone
     }
 
-    /// [`collapse`](Self::collapse) of vector `index` alone, in what its
-    /// writes cost: whether it is settled reads the rows its creates and
-    /// deletes stamped (`Stamped::settled_by_written`), and the vector keeps
-    /// its bits and clears the rows deleted, where `collapse` builds them
-    /// anew from every row (the reference this must equal, which the collect
-    /// of every vector keeps).
-    pub(super) fn collapse_vector(&mut self, index: usize, horizon: u64) -> Vec<usize> {
-        let before = self.vector_bytes(index);
-        let gone = self.collapse_vector_uncounted(index, horizon);
-        self.recount_vector(index, before);
-        gone
-    }
-
-    /// [`collapse_vector`](Self::collapse_vector), leaving the count to it.
-    fn collapse_vector_uncounted(&mut self, index: usize, horizon: u64) -> Vec<usize> {
+    /// The rows a collapse of vector `index` at `horizon` takes out, without
+    /// changing anything: `None` when it holds no stamps or is not settled
+    /// by `horizon` (by the rows its writes stamped with `written`, by every
+    /// stamp else). A collect clears these rows first and then applies them
+    /// ([`apply_collapse`](Self::apply_collapse)), so the two cannot differ.
+    pub(super) fn collapsible(
+        &self,
+        index: usize,
+        horizon: u64,
+        written: bool,
+    ) -> Option<Vec<usize>> {
+        let Some(Vector::Stamped(stamped)) = self.vectors.get(index) else {
+            return None;
+        };
+        let settled = if written {
+            stamped.settled_by_written(horizon)
+        } else {
+            stamped.settled_by(horizon)
+        };
+        if !settled {
+            return None;
+        }
         let mut gone = Vec::new();
-        let Some(vector) = self.vectors.get_mut(index) else {
-            return gone;
-        };
-        let Vector::Stamped(stamped) = vector else {
-            return gone;
-        };
-        if !stamped.settled_by_written(horizon) {
-            return gone;
-        }
-        let mut exists = std::mem::take(&mut stamped.exists);
         if let Some(deletes) = &stamped.deleted {
             let base = index * VECTOR_ROWS;
             for (at, rows) in deletes.rows.iter().enumerate() {
-                let mut bits = rows & exists.word(at);
+                let mut bits = rows & stamped.exists.word(at);
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     if deletes.get(at * 64 + bit) != ABSENT {
-                        exists.clear(at * 64 + bit);
                         gone.push(base + at * 64 + bit);
                     }
                 }
             }
         }
-        // As the rebuild leaves it: no word past the last row.
-        exists.trim();
-        *vector = Vector::Flat(exists);
-        gone
+        Some(gone)
     }
 
-    /// Collapses vector `index` if its stamps are all committed at or before
-    /// `horizon`, pushing its rows that are gone onto `gone`.
-    fn collapse_into(&mut self, index: usize, horizon: u64, gone: &mut Vec<usize>) {
-        let Some(vector) = self.vectors.get_mut(index) else {
-            return;
-        };
-        let Vector::Stamped(stamped) = vector else {
-            return;
-        };
-        if !stamped.settled_by(horizon) {
-            return;
-        }
-        // Built anew, a word at a time in ascending order as a load sets
-        // its rows, so it holds what a load would; the rows with a delete
-        // stamp alone are looked at.
-        let mut exists = Bitset::default();
-        let base = index * VECTOR_ROWS;
-        for (at, word) in stamped.exists.words().iter().enumerate() {
-            let mut kept = *word;
-            if let Some(deletes) = &stamped.deleted {
-                let mut bits = kept & deletes.rows[at];
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if deletes.get(at * 64 + bit) != ABSENT {
-                        kept &= !(1 << bit);
-                        gone.push(base + at * 64 + bit);
-                    }
-                }
+    /// Collapses vector `index` as [`collapsible`](Self::collapsible) found
+    /// it, `gone` the rows it found gone (nothing written to the vector
+    /// since): the vector becomes flat, without them.
+    pub(super) fn apply_collapse(&mut self, index: usize, gone: &[usize]) {
+        let before = self.vector_bytes(index);
+        if let Some(vector) = self.vectors.get_mut(index)
+            && let Vector::Stamped(stamped) = vector
+        {
+            let mut exists = std::mem::take(&mut stamped.exists);
+            let base = index * VECTOR_ROWS;
+            for &row in gone {
+                exists.clear(row - base);
             }
-            exists.set_word(at, kept);
+            // As a load leaves it: no word past the last row.
+            exists.trim();
+            *vector = Vector::Flat(exists);
         }
-        *vector = Vector::Flat(exists);
+        self.recount_vector(index, before);
+    }
+
+    /// How many vectors of rows it holds.
+    pub(super) fn vector_count(&self) -> usize {
+        self.vectors.len()
     }
 
     /// Whether vector `index` holds stamps.

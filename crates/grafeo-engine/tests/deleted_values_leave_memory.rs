@@ -341,6 +341,8 @@ struct Case {
     /// The write rolls its values back: it takes the positive control itself, before the
     /// rollback, and nothing holds the values after it.
     rolls_back: bool,
+    /// Checks the database after `compact()`, before `close()`.
+    after_compact: fn(&GrafeoDB, &Marker),
 }
 
 impl Case {
@@ -354,6 +356,7 @@ impl Case {
             write: write_texts,
             delete: delete_items,
             rolls_back: false,
+            after_compact: |_, _| {},
         }
     }
 }
@@ -537,6 +540,7 @@ fn counts(case: &Case) -> Counts {
     db.compact().expect("compact()");
     counts.compacted = heap::copies(needle);
     (counts.files_compacted, counts.prefix_in_files_compacted) = in_files(dir.path(), needle);
+    (case.after_compact)(&db, &marker);
     db.close().expect("close()");
     counts.closed = heap::copies(needle);
     counts.files_closed = in_files(dir.path(), needle).0;
@@ -774,6 +778,29 @@ fn a_text_with_a_larger_one_written_after_it_is_freed_by_compact() {
     });
 }
 
+/// A text whose row group was on file before the delete (#713): checkpointed and dropped to the
+/// file, the delete loads the group's parts back, and `compact()` frees the deleted values.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_text_whose_row_group_was_on_file_before_the_delete_is_freed_by_compact() {
+    compact_frees(&Case {
+        delete: |db, marker| {
+            // A commit in a graph of its own, then a collect: the writes' stamps collapse, so
+            // their row group's parts are clean, take the checkpoint's chunks and can drop.
+            run(db, "CREATE GRAPH IF NOT EXISTS settle", vec![]);
+            run(db, "USE settle INSERT (:Tick)", vec![]);
+            db.gc();
+            db.wal_checkpoint().expect("the checkpoint");
+            #[expect(deprecated, reason = "only the store drops its parts to the file")]
+            let store = db.store().expect("the store");
+            assert!(store.drop_every_part() > 0, "the parts go to the file");
+            drop(store);
+            delete_items(db, marker);
+        },
+        ..Case::text(Open::File, 1000)
+    });
+}
+
 /// An edge property, the graph's only edge.
 #[test]
 fn an_edge_property_is_freed_by_compact() {
@@ -825,6 +852,25 @@ fn a_binary_quantized_vector_index_frees_deleted_vectors() {
 #[test]
 fn a_product_quantized_vector_index_frees_deleted_vectors() {
     compact_frees(&vector_index(Some("product")));
+}
+
+/// A vector-indexed item deleted while another member's row group is on file (#713): `compact()`
+/// loads the members before its collect, so no search returns the item, and neither its vector
+/// nor its name stays in memory or in the files.
+#[cfg(all(feature = "vector-index", feature = "testing-residency"))]
+#[test]
+fn a_vector_member_deleted_while_a_neighbours_group_is_on_file_is_freed_by_compact() {
+    for needle in [Needle::Vector, Needle::Word] {
+        let counts = counts(&Case {
+            needle,
+            ..neighbour_on_file()
+        });
+        assert_eq!(
+            (counts.compacted, counts.files_compacted),
+            (0, 0),
+            "after compact(): {counts:?}"
+        );
+    }
 }
 
 /// Vectors that went to the spill file before their delete are gone from it, and from memory,
@@ -1443,6 +1489,64 @@ fn vector_index(quantization: Option<&'static str>) -> Case {
         },
         write,
         ..Case::text(Open::File, 0)
+    }
+}
+
+/// The vector index's shape, the deleted items in the second row group and the other members
+/// in the first, which is on file when `compact()` collects; the items hold the marker in a
+/// name too.
+#[cfg(all(feature = "vector-index", feature = "testing-residency"))]
+fn neighbour_on_file() -> Case {
+    Case {
+        setup: |db| {
+            (vector_index(None).setup)(db);
+            // 65,536 rows to a row group: the items written after these are in the second.
+            run(db, "UNWIND range(1, 66000) AS i INSERT (:Filler)", vec![]);
+        },
+        write: |db, marker| {
+            for item in 0..3 {
+                run(
+                    db,
+                    "INSERT (:Item {id: $id, emb: $emb, name: $name})",
+                    vec![
+                        ("id", Value::from(format!("M{item}"))),
+                        ("emb", Value::Vector(marker.vector.to_vec().into())),
+                        ("name", text_value(item, marker)),
+                    ],
+                );
+            }
+        },
+        delete: |db, marker| {
+            // A commit in a graph of its own, then a collect: the writes' stamps collapse, so
+            // the checkpoint leaves the first group's parts clean.
+            run(db, "CREATE GRAPH IF NOT EXISTS settle", vec![]);
+            run(db, "USE settle INSERT (:Tick)", vec![]);
+            db.gc();
+            db.wal_checkpoint().expect("the checkpoint");
+            delete_items(db, marker);
+            #[expect(deprecated, reason = "only the store drops its parts to the file")]
+            let store = db.store().expect("the store");
+            store.drop_clean_parts();
+            assert!(
+                store.part_refs().iter().any(|part| part.graph.is_none()
+                    && part.table == "nodes"
+                    && part.group == 0
+                    && !part.resident),
+                "a part of the members' first group is on file"
+            );
+        },
+        after_compact: |db, marker| {
+            let found = db
+                .vector_search("Item", "emb", &marker.vector, 10, None, None)
+                .expect("the search");
+            assert!(
+                found
+                    .iter()
+                    .all(|(id, _)| db.get_node(*id).expect("the read").is_some()),
+                "the search returns no deleted node: {found:?}"
+            );
+        },
+        ..vector_index(None)
     }
 }
 

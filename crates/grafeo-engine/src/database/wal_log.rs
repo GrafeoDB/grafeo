@@ -221,7 +221,7 @@ pub(crate) fn write_copy(
     change: &StandaloneChange,
     epoch: EpochId,
     dest: &str,
-    copied: impl Iterator<Item = grafeo_common::change::DataOp>,
+    copied: impl Iterator<Item = Result<grafeo_common::change::DataOp>>,
 ) -> Result<()> {
     let mut encoder = Encoder::new(group);
     encoder.begin(epoch, Origin::Schema, None, None)?;
@@ -229,6 +229,8 @@ pub(crate) fn write_copy(
         encoder.push(&LogRecordRef::Standalone(op))?;
     }
     for op in copied {
+        // A read the source cannot do fails the group before it finishes.
+        let op = op?;
         encoder.push(&LogRecordRef::Data {
             graph: Some(dest),
             op: &op,

@@ -199,7 +199,7 @@ impl Database {
         )?
         .take_history();
         restore_row_group_history(&database.root, &database.transaction_manager, history);
-        continue_row_group_epochs(&database.root, &database.transaction_manager);
+        continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
         Ok(database)
     }
 }
@@ -665,7 +665,7 @@ mod file {
             database
                 .root
                 .sync_epoch(EpochId::new(fm.active_header().epoch));
-            continue_row_group_epochs(&database.root, &database.transaction_manager);
+            continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
             Ok(Self { database, fm })
         }
 
@@ -764,13 +764,14 @@ mod file {
 /// and the file manager reach them; the new header is on disk from the
 /// sixth on.
 #[cfg(all(feature = "grafeo-file", feature = "testing-crash-injection"))]
-const CHECKPOINT_POINTS: [&str; 8] = [
+const CHECKPOINT_POINTS: [&str; 9] = [
     "flush:before_serialize",
     "flush:after_rotate",
     "flush:after_snapshot",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "flush:after_write",
 ];

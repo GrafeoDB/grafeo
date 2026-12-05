@@ -37,10 +37,11 @@ use grafeo_common::utils::hash::FxHashSet;
 use super::account::{Line, Needed};
 use super::checkpoint::Marks;
 use super::column::Columns;
+use super::residency::Missing;
 use super::versions::VECTOR_ROWS;
 use super::{
-    ABSENT, Adjacent, Inner, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched, kept_label_ids,
-    locate,
+    ABSENT, Adjacent, EdgeGroup, Inner, NodeGroup, PENDING, ROWS_PER_GROUP, Read, RowGroupStore,
+    Touched, kept_label_ids, locate,
 };
 use crate::graph::apply::{
     Applied, ApplyError, BackendTransaction, GraphBackend, Writer, check_bulk_row, check_chunk,
@@ -339,20 +340,23 @@ impl Inner {
         mode: Mode,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.node(raw).is_some() {
+        if self.node(raw)?.is_some() {
             return Err(ApplyError::Exists(Entity::Node(id)));
         }
         let label_ids = self.label_ids_for(labels);
         let values = self.key_ids_for(properties);
-        let (group, row) = locate(raw);
-        let group = self.nodes.entry(group).or_default();
-        group.versions.set_created(row, mode.stamp);
+        let (index, row) = locate(raw);
+        let group = self
+            .nodes
+            .entry(index)
+            .or_insert_with(|| NodeGroup::new(index));
+        group.versions_mut()?.set_created(row, mode.stamp);
         // Stamped at once, readers see it now: the next checkpoint writes
         // it (a transaction's write is marked when `stamp` commits it).
         group.marks.rows |= mode.stamped();
-        group.set_labels(row, &label_ids);
+        group.set_labels(row, &label_ids)?;
         for (key, value) in values {
-            if group.columns.set(key, row, value) {
+            if group.columns.set(key, row, value)? {
                 self.account.column_made(Table::Nodes, key);
             }
         }
@@ -363,7 +367,7 @@ impl Inner {
             }
         }
         if !self.indexes.is_empty() {
-            self.index_created(raw);
+            self.index_created(raw)?;
         }
         Ok(mode.applied(|| Before::Absent, PendingVersion::Created))
     }
@@ -378,24 +382,27 @@ impl Inner {
         mut chunk: Option<&mut ChunkEntries>,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.edge(raw).is_some() {
+        if self.edge(raw)?.is_some() {
             return Err(ApplyError::Exists(Entity::Edge(id)));
         }
         for end in [src, dst] {
-            if !self.node_visible(end.as_u64(), mode.read) {
+            if !self.node_visible(end.as_u64(), mode.read)? {
                 return Err(ApplyError::Missing(Entity::Node(end)));
             }
         }
         let (type_id, grown) = self.edge_types.get_or_create_counted(edge_type);
         self.account.grown(Line::EdgeTypes, grown);
         let values = self.key_ids_for(properties);
-        let (group, row) = locate(raw);
-        let group = self.edges.entry(group).or_default();
-        group.versions.set_created(row, mode.stamp);
+        let (index, row) = locate(raw);
+        let group = self
+            .edges
+            .entry(index)
+            .or_insert_with(|| EdgeGroup::new(index));
+        group.versions_mut()?.set_created(row, mode.stamp);
         group.marks.rows |= mode.stamped();
-        group.set_ends(row, src.as_u64(), dst.as_u64(), type_id);
+        group.set_ends(row, src.as_u64(), dst.as_u64(), type_id)?;
         for (key, value) in values {
-            if group.columns.set(key, row, value) {
+            if group.columns.set(key, row, value)? {
                 self.account.column_made(Table::Edges, key);
             }
         }
@@ -412,10 +419,9 @@ impl Inner {
             }
             let (group, row) = locate(node);
             let group = self
-                .nodes
-                .get_mut(&group)
+                .node_group_mut(group)
                 .ok_or(ApplyError::Missing(Entity::Node(NodeId::new(node))))?;
-            group.adjacency_mut(outgoing).push(row, adjacent);
+            group.adjacency_mut(outgoing)?.push(row, adjacent);
             if mode.stamped() {
                 group.marks.mark_adjacency(outgoing);
             }
@@ -429,10 +435,10 @@ impl Inner {
 
     fn delete_node(&mut self, id: NodeId, mode: Mode) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        let Some((group, row)) = self.node(raw) else {
+        let Some((group, row)) = self.node(raw)? else {
             return mode.writer.unseen(Entity::Node(id));
         };
-        let version = group.version(row);
+        let version = group.version(row)?;
         if !version.visible(mode.read) {
             return mode.writer.unseen(Entity::Node(id));
         }
@@ -440,19 +446,19 @@ impl Inner {
             // Another transaction deletes it: the claims never let two.
             return Err(ApplyError::Missing(Entity::Node(id)));
         }
-        if self.sees_an_edge_of(raw, mode.read) {
+        if self.sees_an_edge_of(raw, mode.read)? {
             return Err(ApplyError::HasEdges(id));
         }
-        let labels = group.labels_of(row);
+        let labels = group.labels_of(row)?;
         let image = if mode.images {
-            self.node_image(raw)
+            self.node_image(raw)?
         } else {
             None
         };
         let (group, row) = self
-            .node_mut(raw)
+            .node_mut(raw)?
             .ok_or(ApplyError::Missing(Entity::Node(id)))?;
-        group.versions.set_deleted(row, mode.stamp);
+        group.versions_mut()?.set_deleted(row, mode.stamp);
         group.marks.rows |= mode.stamped();
         if mode.stamped() {
             self.counts.nodes -= 1;
@@ -468,26 +474,26 @@ impl Inner {
 
     fn delete_edge(&mut self, id: EdgeId, mode: Mode) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        let Some((group, row)) = self.edge(raw) else {
+        let Some((group, row)) = self.edge(raw)? else {
             return mode.writer.unseen(Entity::Edge(id));
         };
-        let version = group.version(row);
+        let version = group.version(row)?;
         if !version.visible(mode.read) {
             return mode.writer.unseen(Entity::Edge(id));
         }
         if version.deleted != ABSENT {
             return Err(ApplyError::Missing(Entity::Edge(id)));
         }
-        let (_, _, type_id) = group.ends(row);
+        let (_, _, type_id) = group.ends(row)?;
         let image = if mode.images {
-            self.edge_image(raw)
+            self.edge_image(raw)?
         } else {
             None
         };
         let (group, row) = self
-            .edge_mut(raw)
+            .edge_mut(raw)?
             .ok_or(ApplyError::Missing(Entity::Edge(id)))?;
-        group.versions.set_deleted(row, mode.stamp);
+        group.versions_mut()?.set_deleted(row, mode.stamp);
         if mode.stamped() {
             self.counts.edges -= 1;
             self.count_edge_type(type_id, -1);
@@ -548,18 +554,18 @@ impl Inner {
             refuse_the_largest_id(op)?;
             match op {
                 DataOp::CreateNode { id, .. } => {
-                    if self.node(id.as_u64()).is_some() {
+                    if self.node(id.as_u64())?.is_some() {
                         return Err(ApplyError::Exists(Entity::Node(*id)));
                     }
                     ids.push(id.as_u64());
                 }
                 DataOp::CreateEdge { id, src, dst, .. } => {
-                    if self.edge(id.as_u64()).is_some() {
+                    if self.edge(id.as_u64())?.is_some() {
                         return Err(ApplyError::Exists(Entity::Edge(*id)));
                     }
                     for end in [src, dst] {
                         if !seen_ends.contains(end) {
-                            if !self.node_visible(end.as_u64(), read) {
+                            if !self.node_visible(end.as_u64(), read)? {
                                 return Err(ApplyError::Missing(Entity::Node(*end)));
                             }
                             seen_ends.insert(*end);
@@ -660,12 +666,11 @@ impl Inner {
                     edge: None,
                 });
                 let group = self
-                    .nodes
-                    .get_mut(&index)
+                    .node_group_mut(index)
                     .ok_or(ApplyError::Missing(Entity::Node(NodeId::new(run[0].0))))?;
                 rows.clear();
                 rows.extend(run.iter().map(|(node, entry)| (locate(*node).1, *entry)));
-                group.adjacency_mut(outgoing).push_run(&rows);
+                group.adjacency_mut(outgoing)?.push_run(&rows);
                 if mode.stamped() {
                     group.marks.mark_adjacency(outgoing);
                 }
@@ -725,12 +730,17 @@ fn refuse_the_largest_id(op: &DataOp) -> Result<(), ApplyError> {
 impl RowGroupStore {
     /// Applies `op` as `writer` once: admitted first (a refusal changes
     /// nothing), counted, and the account settled after.
-    fn apply_once(&self, op: &DataOp, writer: Writer) -> Result<Applied, ApplyError> {
+    fn apply_once(&self, op: &DataOp, writer: Writer) -> Result<Attempt<Applied>, ApplyError> {
         let mode = Mode::of(writer, self.keeps_history())?;
         self.refuse_if_dropped()?;
         refuse_the_largest_id(op)?;
         let (applied, moved) = {
             let mut inner = self.inner.write();
+            // Every part the op touches is in memory before it changes
+            // anything (#713): else the part loads and the op runs again.
+            if let Some(missing) = inner.missing_for(op) {
+                return Ok(Attempt::Load(missing));
+            }
             // Admitted before any change, so a refusal changes nothing.
             if mode.refusable() {
                 let payload = op.payload_bytes();
@@ -798,7 +808,7 @@ impl RowGroupStore {
             }
             _ => {}
         }
-        Ok(applied)
+        Ok(Attempt::Done(applied))
     }
 
     /// Applies a chunk of creates (see [`GraphBackend::apply_chunk`]) once,
@@ -806,11 +816,15 @@ impl RowGroupStore {
     /// before the first write, so a refusal or a bad row changes nothing;
     /// each create then applies and is listed as [`apply_once`](Self::apply_once)
     /// applies it, and the chunk's adjacency goes to the lists at its end.
-    fn apply_chunk_once(&self, ops: &[DataOp], writer: Writer) -> Result<(), ApplyError> {
+    fn apply_chunk_once(&self, ops: &[DataOp], writer: Writer) -> Result<Attempt<()>, ApplyError> {
         let mode = Mode::of(writer, self.keeps_history())?;
         self.refuse_if_dropped()?;
         let moved = {
             let mut inner = self.inner.write();
+            // As `apply_once`: every op's parts in memory before the first write.
+            if let Some(missing) = ops.iter().find_map(|op| inner.missing_for(op)) {
+                return Ok(Attempt::Load(missing));
+            }
             inner.check_chunk_rows(ops, mode.read)?;
             if mode.refusable() {
                 let (payload, thaw, indexes) = inner.chunk_admission(ops);
@@ -867,7 +881,37 @@ impl RowGroupStore {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(Attempt::Done(()))
+    }
+
+    /// Runs `attempt` until it meets no part on file: each part it names
+    /// loads outside the store's lock, then it runs again, nothing changed
+    /// before. Bounded: a part a concurrent eviction drops again after its
+    /// load costs one more try, and a write that keeps losing its parts is
+    /// refused instead of running on.
+    fn with_parts<T>(
+        &self,
+        attempt: impl Fn() -> Result<Attempt<T>, ApplyError>,
+    ) -> Result<T, ApplyError> {
+        for _ in 0..MAX_PART_LOADS {
+            match attempt()? {
+                Attempt::Done(done) => return Ok(done),
+                Attempt::Load(missing) => self.load_for_write(missing)?,
+            }
+        }
+        Err(ApplyError::Refused(format!(
+            "a write's parts left memory again {MAX_PART_LOADS} times while it loaded them"
+        )))
+    }
+
+    /// Loads `missing` for a write, outside the store's lock.
+    ///
+    /// # Errors
+    ///
+    /// The load's error ([`ApplyError::Load`]): nothing changed.
+    fn load_for_write(&self, missing: Missing) -> Result<(), ApplyError> {
+        self.load(missing)
+            .map_err(|error| ApplyError::Load(crate::graph::apply::LoadFailure::new(error)))
     }
 
     /// Runs `attempt`; when the memory limit refuses it before any change,
@@ -891,6 +935,19 @@ impl RowGroupStore {
         }
     }
 }
+
+/// What one try of a write did: it ran, or it met a part on file and changed
+/// nothing.
+enum Attempt<T> {
+    /// It ran.
+    Done(T),
+    /// Load this part and run it again.
+    Load(Missing),
+}
+
+/// The loads one write may make: every part an op names is one load, and the
+/// vector index's superset names a part per row group holding the label.
+const MAX_PART_LOADS: usize = 1 << 16;
 
 /// The refusal of `needed` more bytes against the memory limit.
 fn memory_refused(manager: &BufferManager, needed: usize) -> ApplyError {
@@ -918,7 +975,7 @@ impl GraphBackend for RowGroupStore {
     /// change, frees what it can outside the store's lock and applies it once
     /// more (see `account`).
     fn apply(&self, op: &DataOp, writer: Writer) -> Result<Applied, ApplyError> {
-        self.with_room(|| self.apply_once(op, writer))
+        self.with_parts(|| self.with_room(|| self.apply_once(op, writer)))
     }
 
     /// Checks every row and admits the whole chunk before its first write,
@@ -934,7 +991,7 @@ impl GraphBackend for RowGroupStore {
                 check_bulk_row(op, writer)?;
             }
         }
-        self.with_room(|| self.apply_chunk_once(ops, writer))
+        self.with_parts(|| self.with_room(|| self.apply_chunk_once(ops, writer)))
     }
 
     /// The row-group store's pending versions need no opening: the handle
@@ -986,7 +1043,7 @@ impl GraphBackend for RowGroupStore {
                     }
                     Change::Bulk(range) => {
                         settled += bulk_vectors(range);
-                        inner.stamp_bulk(range, pending, at);
+                        inner.stamp_bulk(range, pending, at)?;
                         inner.mark_bulk(range);
                     }
                     // An RDF graph operation is the RDF store's; a commit
@@ -1054,16 +1111,29 @@ impl GraphBackend for RowGroupStore {
 impl RowGroupStore {
     /// Undoes `transaction`'s `entries`, last to first: drops the version an
     /// entry created, writes the before-image back into one it replaced; a
-    /// bulk range drops its pending ids.
+    /// bulk range drops its pending ids. Every part the undo reads is in
+    /// memory before it changes anything, loaded as a write's are (#713).
     fn undo(
         &self,
         transaction: TransactionId,
         entries: &mut dyn DoubleEndedIterator<Item = &Change>,
     ) -> Result<(), ApplyError> {
         let pending = pending_stamp(transaction)?;
+        let entries: Vec<&Change> = entries.collect();
+        self.with_parts(|| self.undo_once(pending, &entries))
+    }
+
+    /// Undoes `entries` once, or names a part on file and changes nothing.
+    fn undo_once(&self, pending: u64, entries: &[&Change]) -> Result<Attempt<()>, ApplyError> {
         let mut inner = self.inner.write();
+        if let Some(missing) = entries
+            .iter()
+            .find_map(|change| inner.missing_for_undo(change))
+        {
+            return Ok(Attempt::Load(missing));
+        }
         let mut undone = Ok(());
-        while let Some(change) = entries.next_back() {
+        for change in entries.iter().rev() {
             match change {
                 Change::Data {
                     op,
@@ -1074,7 +1144,7 @@ impl RowGroupStore {
                     inner.touch(Touched::of(op));
                     undone = inner.undo_op(op, before, *version, pending);
                 }
-                Change::Bulk(range) => inner.undo_bulk(range, pending),
+                Change::Bulk(range) => undone = inner.undo_bulk(range, pending),
                 // The RDF store's, never a backend's (see `commit`).
                 Change::RdfGraph { .. } => {}
             }
@@ -1083,7 +1153,7 @@ impl RowGroupStore {
             }
         }
         inner.close_bracket();
-        undone
+        undone.map(Attempt::Done)
     }
 }
 
@@ -1097,16 +1167,16 @@ impl Inner {
         match entity {
             Entity::Node(id) => {
                 let (group, row) = self
-                    .node_mut(id.as_u64())
+                    .node_mut(id.as_u64())?
                     .ok_or(ApplyError::Missing(entity))?;
-                let created = group.version(row).created;
+                let created = group.version(row)?.created;
                 Ok((&mut group.columns, row, created, &mut group.marks))
             }
             Entity::Edge(id) => {
                 let (group, row) = self
-                    .edge_mut(id.as_u64())
+                    .edge_mut(id.as_u64())?
                     .ok_or(ApplyError::Missing(entity))?;
-                let created = group.version(row).created;
+                let created = group.version(row)?.created;
                 Ok((&mut group.columns, row, created, &mut group.marks))
             }
         }
@@ -1126,8 +1196,8 @@ impl Inner {
         let set = value.is_some();
         let value = value.filter(|value| !value.is_null());
         let seen = match entity {
-            Entity::Node(id) => self.node_visible(id.as_u64(), mode.read),
-            Entity::Edge(id) => self.edge_visible(id.as_u64(), mode.read),
+            Entity::Node(id) => self.node_visible(id.as_u64(), mode.read)?,
+            Entity::Edge(id) => self.edge_visible(id.as_u64(), mode.read)?,
         };
         if !seen {
             return mode.writer.unseen(entity);
@@ -1150,19 +1220,19 @@ impl Inner {
             marks.keys.mark(key, row);
         }
         let old = if mode.images || value.is_none() || indexed {
-            columns.get(key, row)
+            columns.get(key, row)?
         } else {
             None
         };
         if value.is_none() && old.is_none() {
             return absent();
         }
-        let (version, made) = columns.write(key, row, value, mode.keeps(created));
+        let (version, made) = columns.write(key, row, value, mode.keeps(created))?;
         if made {
             self.account.column_made(table_of(entity), key);
         }
         if let (true, Entity::Node(id)) = (indexed, entity) {
-            self.index_value(id.as_u64(), key, old.as_ref());
+            self.index_value(id.as_u64(), key, old.as_ref())?;
         }
         Ok(mode.applied(|| Before::Value(old), version))
     }
@@ -1176,7 +1246,7 @@ impl Inner {
         mode: Mode,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if !self.node_visible(raw, mode.read) {
+        if !self.node_visible(raw, mode.read)? {
             return mode.writer.unseen(Entity::Node(id));
         }
         let label_id = if add {
@@ -1190,12 +1260,9 @@ impl Inner {
             }
         };
         let (group, row) = self
-            .node(raw)
+            .node(raw)?
             .ok_or(ApplyError::Missing(Entity::Node(id)))?;
-        let has = group
-            .labels
-            .get(&label_id)
-            .is_some_and(|rows| rows.get(row));
+        let has = group.label(label_id)?.is_some_and(|rows| rows.get(row));
         if has == add {
             let error = if add {
                 ApplyError::Exists(Entity::Node(id))
@@ -1204,14 +1271,14 @@ impl Inner {
             };
             return mode.writer.no_op(error);
         }
-        let created = group.version(row).created;
+        let created = group.version(row)?.created;
         let before = if mode.images {
-            self.label_names(&group.labels_of(row))
+            self.label_names(&group.labels_of(row)?)
         } else {
             Labels::new()
         };
         let (group, row) = self
-            .node_mut(raw)
+            .node_mut(raw)?
             .ok_or(ApplyError::Missing(Entity::Node(id)))?;
         let version = match mode.keeps(created) {
             Some((stamp, snapshot)) => {
@@ -1227,13 +1294,13 @@ impl Inner {
             }
             None => PendingVersion::Created,
         };
-        group.put_label(label_id, row, add);
+        group.put_label(label_id, row, add)?;
         if mode.stamped() {
             group.marks.labels.mark(label_id, row);
             self.count_label(label_id, if add { 1 } else { -1 });
         }
         if !self.indexes.is_empty() {
-            self.index_labels(raw, Some(label.as_str()));
+            self.index_labels(raw, Some(label.as_str()))?;
         }
         Ok(mode.applied(|| Before::Labels(before), version))
     }
@@ -1254,7 +1321,7 @@ impl Inner {
         let (columns, row, created, _) = self
             .columns_mut(entity)
             .map_err(|_| not_pending(entity, "value"))?;
-        let kept = columns.stamp(key, row, pending, at);
+        let kept = columns.stamp(key, row, pending, at)?;
         check_kept(entity, kept, created, pending, at, "value")
     }
 
@@ -1270,10 +1337,10 @@ impl Inner {
             DataOp::CreateNode { id, labels, .. } => {
                 let label_ids = self.known_label_ids(labels)?;
                 let (group, row) = self
-                    .node_mut(id.as_u64())
+                    .node_mut(id.as_u64())?
                     .ok_or_else(|| not_pending(Entity::Node(*id), "create"))?;
                 if group
-                    .versions
+                    .versions_mut()?
                     .commit_created(row..row + 1, pending, at)
                     .is_empty()
                 {
@@ -1290,12 +1357,12 @@ impl Inner {
                 };
                 let label_ids = self.known_label_ids(&image.labels)?;
                 let (group, row) = self
-                    .node_mut(id.as_u64())
+                    .node_mut(id.as_u64())?
                     .ok_or_else(|| not_pending(Entity::Node(*id), "delete"))?;
-                if group.versions.deleted(row) != pending {
+                if group.versions_mut()?.deleted(row) != pending {
                     return Err(not_pending(Entity::Node(*id), "delete"));
                 }
-                group.versions.set_deleted(row, at);
+                group.versions_mut()?.set_deleted(row, at);
                 self.counts.nodes -= 1;
                 for label in label_ids {
                     self.count_label(label, -1);
@@ -1303,11 +1370,11 @@ impl Inner {
             }
             DataOp::CreateEdge { id, .. } => {
                 let (group, row) = self
-                    .edge_mut(id.as_u64())
+                    .edge_mut(id.as_u64())?
                     .ok_or_else(|| not_pending(Entity::Edge(*id), "create"))?;
-                let (_, _, type_id) = group.ends(row);
+                let (_, _, type_id) = group.ends(row)?;
                 if group
-                    .versions
+                    .versions_mut()?
                     .commit_created(row..row + 1, pending, at)
                     .is_empty()
                 {
@@ -1318,13 +1385,13 @@ impl Inner {
             }
             DataOp::DeleteEdge { id } => {
                 let (group, row) = self
-                    .edge_mut(id.as_u64())
+                    .edge_mut(id.as_u64())?
                     .ok_or_else(|| not_pending(Entity::Edge(*id), "delete"))?;
-                let (_, _, type_id) = group.ends(row);
-                if group.versions.deleted(row) != pending {
+                let (_, _, type_id) = group.ends(row)?;
+                if group.versions_mut()?.deleted(row) != pending {
                     return Err(not_pending(Entity::Edge(*id), "delete"));
                 }
-                group.versions.set_deleted(row, at);
+                group.versions_mut()?.set_deleted(row, at);
                 self.counts.edges -= 1;
                 self.count_edge_type(type_id, -1);
             }
@@ -1334,9 +1401,9 @@ impl Inner {
                 })?;
                 let entity = Entity::Node(*id);
                 let (group, row) = self
-                    .node_mut(id.as_u64())
+                    .node_mut(id.as_u64())?
                     .ok_or_else(|| not_pending(entity, "label"))?;
-                let created = group.version(row).created;
+                let created = group.version(row)?.created;
                 let kept = group.label_updates.stamp(row, pending, at);
                 check_kept(entity, kept, created, pending, at, "label")?;
                 let delta = if matches!(op, DataOp::AddNodeLabel { .. }) {
@@ -1363,9 +1430,9 @@ impl Inner {
     /// vector at a time (change target R7; one constant stamp for a vector
     /// the transaction filled): the row groups the range has no rows in
     /// cost nothing, absent ids are skipped.
-    fn stamp_bulk(&mut self, range: &BulkRange, pending: u64, at: u64) {
+    fn stamp_bulk(&mut self, range: &BulkRange, pending: u64, at: u64) -> Result<(), ApplyError> {
         if range.ids.is_empty() {
-            return;
+            return Ok(());
         }
         let (first, _) = locate(range.ids.start);
         let (last, _) = locate(range.ids.end - 1);
@@ -1386,58 +1453,65 @@ impl Inner {
         match range.table {
             Table::Nodes => {
                 for (index, group) in self.nodes.range_mut(first..=last) {
-                    let runs = group.versions.commit_created(rows_in(*index), pending, at);
+                    let runs = group
+                        .versions_mut()?
+                        .commit_created(rows_in(*index), pending, at);
                     let rows: usize = runs.iter().map(ExactSizeIterator::len).sum();
                     self.counts.nodes += i64::try_from(rows).expect("rows of a row group");
-                    for (label, members) in &group.labels {
+                    for (label, members) in group.label_bitmaps()? {
                         let labeled: usize =
                             runs.iter().map(|run| members.count_in(run.clone())).sum();
                         if labeled > 0 {
-                            grown += self.counts.label(
-                                *label,
-                                i64::try_from(labeled).expect("rows of a row group"),
-                            );
+                            grown += self
+                                .counts
+                                .label(label, i64::try_from(labeled).expect("rows of a row group"));
                         }
                     }
                 }
             }
             Table::Edges => {
                 for (index, group) in self.edges.range_mut(first..=last) {
-                    for run in group.versions.commit_created(rows_in(*index), pending, at) {
+                    for run in group
+                        .versions_mut()?
+                        .commit_created(rows_in(*index), pending, at)
+                    {
                         for row in run {
                             self.counts.edges += 1;
-                            grown += self.counts.edge_type(group.ends(row).2, 1);
+                            grown += self.counts.edge_type(group.ends(row)?.2, 1);
                         }
                     }
                 }
             }
         }
         self.account.grown(line, grown);
+        Ok(())
     }
 
     /// Takes a node row out whole, and first out of every index.
-    fn remove_node_row(&mut self, raw: u64) {
+    fn remove_node_row(&mut self, raw: u64) -> Result<(), ApplyError> {
         if !self.indexes.is_empty() {
-            self.unindex(raw);
+            self.unindex(raw)?;
         }
-        if let Some((group, row)) = self.node_mut(raw) {
-            group.remove(row);
+        if let Some((group, row)) = self.node_mut(raw)? {
+            group.remove(row)?;
         }
+        Ok(())
     }
 
     /// Takes an edge row out with its adjacency entries.
-    pub(super) fn remove_edge_row(&mut self, raw: u64) {
-        let Some((group, row)) = self.edge_mut(raw) else {
-            return;
+    pub(super) fn remove_edge_row(&mut self, raw: u64) -> Result<(), ApplyError> {
+        let Some((group, row)) = self.edge_mut(raw)? else {
+            return Ok(());
         };
-        let (src, dst, _) = group.ends(row);
-        group.remove(row);
+        let (src, dst, _) = group.ends(row)?;
+        group.remove(row)?;
         for (node, _, outgoing) in self.kept_ends(src, dst) {
             let (group, row) = locate(node);
-            if let Some(group) = self.nodes.get_mut(&group) {
-                group.adjacency_mut(outgoing).remove(row, raw);
+            if let Some(group) = self.node_group_mut(group) {
+                group.adjacency_mut(outgoing)?.remove(row, raw);
             }
         }
+        Ok(())
     }
 
     /// Undoes one entry of transaction `pending`, which did `version` to the
@@ -1451,40 +1525,42 @@ impl Inner {
     ) -> Result<(), ApplyError> {
         match (op, before) {
             (DataOp::CreateNode { id, .. }, Before::Absent) => {
-                let created = self
-                    .node(id.as_u64())
-                    .map(|(group, row)| group.version(row).created);
+                let created = match self.node(id.as_u64())? {
+                    Some((group, row)) => Some(group.version(row)?.created),
+                    None => None,
+                };
                 if created != Some(pending) {
                     return Err(not_pending(Entity::Node(*id), "create"));
                 }
-                self.remove_node_row(id.as_u64());
+                self.remove_node_row(id.as_u64())?;
             }
             (DataOp::CreateEdge { id, .. }, Before::Absent) => {
-                let created = self
-                    .edge(id.as_u64())
-                    .map(|(group, row)| group.version(row).created);
+                let created = match self.edge(id.as_u64())? {
+                    Some((group, row)) => Some(group.version(row)?.created),
+                    None => None,
+                };
                 if created != Some(pending) {
                     return Err(not_pending(Entity::Edge(*id), "create"));
                 }
-                self.remove_edge_row(id.as_u64());
+                self.remove_edge_row(id.as_u64())?;
             }
             (DataOp::DeleteNode { id }, Before::Node(_)) => {
                 let (group, row) = self
-                    .node_mut(id.as_u64())
+                    .node_mut(id.as_u64())?
                     .ok_or_else(|| not_pending(Entity::Node(*id), "delete"))?;
-                if group.versions.deleted(row) != pending {
+                if group.versions_mut()?.deleted(row) != pending {
                     return Err(not_pending(Entity::Node(*id), "delete"));
                 }
-                group.versions.set_deleted(row, ABSENT);
+                group.versions_mut()?.set_deleted(row, ABSENT);
             }
             (DataOp::DeleteEdge { id }, Before::Edge(_)) => {
                 let (group, row) = self
-                    .edge_mut(id.as_u64())
+                    .edge_mut(id.as_u64())?
                     .ok_or_else(|| not_pending(Entity::Edge(*id), "delete"))?;
-                if group.versions.deleted(row) != pending {
+                if group.versions_mut()?.deleted(row) != pending {
                     return Err(not_pending(Entity::Edge(*id), "delete"));
                 }
-                group.versions.set_deleted(row, ABSENT);
+                group.versions_mut()?.set_deleted(row, ABSENT);
             }
             (
                 DataOp::SetNodeProperty { id, key, .. } | DataOp::RemoveNodeProperty { id, key },
@@ -1501,7 +1577,7 @@ impl Inner {
                 let entity = Entity::Node(*id);
                 let label_ids = self.known_label_ids(labels)?;
                 let (group, row) = self
-                    .node_mut(id.as_u64())
+                    .node_mut(id.as_u64())?
                     .ok_or(ApplyError::Missing(entity))?;
                 // A replaced version keeps its node: the before-image is
                 // the transaction's own labels. A created one gives back
@@ -1511,13 +1587,13 @@ impl Inner {
                     PendingVersion::Replaced => label_ids,
                     PendingVersion::Created => match group.label_updates.undo(row, pending) {
                         Some(kept) => kept.into_vec(),
-                        None if group.version(row).created == pending => label_ids,
+                        None if group.version(row)?.created == pending => label_ids,
                         None => return Err(not_pending(entity, "label")),
                     },
                 };
-                group.set_labels(row, &restored);
+                group.set_labels(row, &restored)?;
                 if !self.indexes.is_empty() {
-                    self.index_labels(id.as_u64(), None);
+                    self.index_labels(id.as_u64(), None)?;
                 }
             }
             (DataOp::InsertTriple { .. } | DataOp::DeleteTriple { .. }, _) => {
@@ -1548,59 +1624,63 @@ impl Inner {
         let (columns, row, created, _) = self.columns_mut(entity)?;
         // The value undone, which the indexes may lose.
         let undone = if indexed {
-            columns.get(key_id, row)
+            columns.get(key_id, row)?
         } else {
             None
         };
         match version {
-            PendingVersion::Replaced => columns.restore(key_id, row, old),
+            PendingVersion::Replaced => columns.restore(key_id, row, old)?,
             PendingVersion::Created => {
-                if !columns.undo(key_id, row, pending) {
+                if !columns.undo(key_id, row, pending)? {
                     if created != pending {
                         return Err(not_pending(entity, "value"));
                     }
-                    columns.restore(key_id, row, old);
+                    columns.restore(key_id, row, old)?;
                 }
             }
         }
         if let (true, Entity::Node(id)) = (indexed, entity) {
-            self.index_value(id.as_u64(), key_id, undone.as_ref());
+            self.index_value(id.as_u64(), key_id, undone.as_ref())?;
         }
         Ok(())
     }
 
     /// Takes out the rows transaction `pending` created in a bulk range,
     /// last first; absent ids are skipped.
-    fn undo_bulk(&mut self, range: &BulkRange, pending: u64) {
+    fn undo_bulk(&mut self, range: &BulkRange, pending: u64) -> Result<(), ApplyError> {
         for raw in range.ids.clone().rev() {
             match range.table {
                 Table::Nodes => {
-                    if self
-                        .node(raw)
-                        .is_some_and(|(group, row)| group.version(row).created == pending)
-                    {
+                    let created = match self.node(raw)? {
+                        Some((group, row)) => group.version(row)?.created == pending,
+                        None => false,
+                    };
+                    if created {
                         self.touch(Touched {
                             nodes: [Some(locate(raw).0), None],
                             edge: None,
                         });
-                        self.remove_node_row(raw);
+                        self.remove_node_row(raw)?;
                     }
                 }
                 Table::Edges => {
-                    let ends = self
-                        .edge(raw)
-                        .filter(|(group, row)| group.version(*row).created == pending)
-                        .map(|(group, row)| group.ends(row));
+                    let ends = match self.edge(raw)? {
+                        Some((group, row)) if group.version(row)?.created == pending => {
+                            Some(group.ends(row)?)
+                        }
+                        _ => None,
+                    };
                     if let Some((src, dst, _)) = ends {
                         let (src, dst) = (locate(src).0, locate(dst).0);
                         self.touch(Touched {
                             nodes: [Some(src), (dst != src).then_some(dst)],
                             edge: Some(locate(raw).0),
                         });
-                        self.remove_edge_row(raw);
+                        self.remove_edge_row(raw)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 }

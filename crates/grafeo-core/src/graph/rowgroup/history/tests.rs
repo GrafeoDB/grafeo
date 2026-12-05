@@ -260,7 +260,9 @@ fn the_history_calls_list_each_commit_with_what_it_wrote() {
         unreachable!("four commits")
     };
     assert_eq!(
-        store.node_property_history_for_key(people.gus, "age"),
+        store
+            .node_property_history_for_key(people.gus, "age")
+            .unwrap(),
         [
             (created, Value::Int64(3)),
             (labelled, Value::Int64(40)),
@@ -268,23 +270,27 @@ fn the_history_calls_list_each_commit_with_what_it_wrote() {
             (again, Value::Int64(41)),
         ]
     );
-    let all = store.node_property_history(people.gus);
+    let all = store.node_property_history(people.gus).unwrap();
     let keys: Vec<&str> = all.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(keys, ["age", "name"]);
     assert_eq!(all[1].1, [(created, Value::from("Gus"))]);
     assert_eq!(
-        store.edge_property_history(people.alix_gus),
+        store.edge_property_history(people.alix_gus).unwrap(),
         [(
             PropertyKey::new("since"),
             vec![(created, Value::Int64(1988)), (removed, Value::Int64(2020))]
         )]
     );
     assert_eq!(
-        store.get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), labelled),
+        store
+            .get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), labelled)
+            .unwrap(),
         Some(Value::Int64(40))
     );
     assert_eq!(
-        store.get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), removed),
+        store
+            .get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), removed)
+            .unwrap(),
         None
     );
 
@@ -338,12 +344,16 @@ fn the_history_calls_list_each_commit_with_what_it_wrote() {
 
     store.collect(removed);
     assert_eq!(
-        store.node_property_history_for_key(people.gus, "age"),
+        store
+            .node_property_history_for_key(people.gus, "age")
+            .unwrap(),
         [(again, Value::Int64(41))],
         "from the floor: the age was removed there"
     );
     assert_eq!(
-        store.node_property_history_for_key(people.alix, "age"),
+        store
+            .node_property_history_for_key(people.alix, "age")
+            .unwrap(),
         [(removed, Value::Int64(19))],
         "a value older than the floor starts at it"
     );

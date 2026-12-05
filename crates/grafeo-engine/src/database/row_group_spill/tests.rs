@@ -311,7 +311,7 @@ fn the_registered_consumers_report_the_store_and_its_indexes() {
         )),
     );
     let manager = BufferManager::with_budget(1 << 30);
-    super::register_row_group_consumers(
+    let _consumers = super::register_row_group_consumers(
         &manager,
         &database.root,
         #[cfg(feature = "vector-index")]
@@ -475,7 +475,7 @@ mod consumers {
         assert!(newest.iter().all(|id| id.as_u64() >= ROW_GROUP));
         assert_eq!(database.root.append_node_group(), Some(1));
         let manager = BufferManager::with_budget(1 << 20);
-        register_row_group_consumers(
+        let _consumers = register_row_group_consumers(
             &manager,
             &database.root,
             Some(std::sync::Arc::new(
@@ -632,7 +632,8 @@ mod file {
                         &database.catalog,
                         #[cfg(feature = "triple-store")]
                         &database.rdf_store,
-                    )?;
+                    )?
+                    .take_history();
                     assert_eq!(history, None, "no history is kept");
                     Ok(database)
                 })
@@ -640,7 +641,7 @@ mod file {
             database
                 .root
                 .sync_epoch(EpochId::new(fm.active_header().epoch));
-            continue_row_group_epochs(&database.root, &database.transaction_manager);
+            continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
             Self { database, fm }
         }
 
@@ -733,13 +734,14 @@ mod file {
     feature = "vector-index",
     feature = "testing-crash-injection"
 ))]
-const CHECKPOINT_POINTS: [&str; 8] = [
+const CHECKPOINT_POINTS: [&str; 9] = [
     "flush:before_serialize",
     "flush:after_rotate",
     "flush:after_snapshot",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "flush:after_write",
 ];

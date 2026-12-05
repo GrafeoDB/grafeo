@@ -269,3 +269,47 @@ fn an_interval_checkpoints_direct_writes_without_a_wal() {
         db.close().unwrap();
     }
 }
+
+const LOG_AHEAD_PATH: &str = "GRAFEO_CHECKPOINT_TRIGGERS_LOG_AHEAD_PATH";
+
+/// Commits a write to a database with a WAL and no trigger, and ends with no close, as a
+/// crash does: the write is in the WAL only.
+#[test]
+fn log_ahead_child() {
+    let Some(path) = std::env::var_os(LOG_AHEAD_PATH) else {
+        return;
+    };
+    let db = GrafeoDB::with_config(Config::persistent(Path::new(&path))).unwrap();
+    db.execute("INSERT (:Person {name: 'Mia'})").unwrap();
+    std::process::exit(0);
+}
+
+/// A reopen that replays WAL records past the file's checkpoint has work for the interval
+/// although it commits nothing: the interval checkpoints them.
+#[test]
+fn an_interval_checkpoints_a_replayed_log_without_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replayed.grafeo");
+    let mut child = grafeo_common::child_test!("log_ahead_child");
+    child.env(LOG_AHEAD_PATH, &path);
+    let status = grafeo_common::testing::child_process::run(&mut child).unwrap();
+    assert_eq!(status.code(), Some(0), "the child failed: {status}");
+
+    let db = GrafeoDB::with_config(
+        Config::persistent(&path).with_checkpoint_interval(Duration::from_millis(50)),
+    )
+    .unwrap();
+    let fm = std::sync::Arc::clone(&db.file_manager().unwrap());
+    let opened = fm.active_header().iteration;
+    wait_until("an interval checkpoint of the replayed log", || {
+        fm.active_header().iteration > opened
+    });
+    assert_eq!(
+        db.execute("MATCH (p:Person {name: 'Mia'}) RETURN p")
+            .unwrap()
+            .rows()
+            .len(),
+        1
+    );
+    db.close().unwrap();
+}

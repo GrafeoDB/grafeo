@@ -158,7 +158,49 @@ pub enum ApplyError {
     /// The memory limit refused the op, after the buffer manager's eviction
     /// cycle: nothing changed (`GRAFEO-S001`).
     Limit(Box<grafeo_common::utils::error::LimitRefusal>),
+    /// A part the op needs could not be read back from the database file
+    /// (#713): the read's own error. Nothing changed.
+    Load(LoadFailure),
 }
+
+/// The error of a part's read from the database file, carried by an
+/// [`ApplyError`] (which is `Clone` and `Eq`, as the crate's error is not):
+/// compared by its message, and given back whole once, by the first
+/// [`into_error`](Self::into_error) of it or of a clone.
+#[derive(Debug, Clone)]
+pub struct LoadFailure {
+    message: String,
+    error: std::sync::Arc<parking_lot::Mutex<Option<grafeo_common::utils::error::Error>>>,
+}
+
+impl LoadFailure {
+    /// Carries `error`.
+    #[must_use]
+    pub fn new(error: grafeo_common::utils::error::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            error: std::sync::Arc::new(parking_lot::Mutex::new(Some(error))),
+        }
+    }
+
+    /// The read's error; an internal error with its message once it was
+    /// given back already.
+    #[must_use]
+    pub fn into_error(self) -> grafeo_common::utils::error::Error {
+        self.error
+            .lock()
+            .take()
+            .unwrap_or(grafeo_common::utils::error::Error::Internal(self.message))
+    }
+}
+
+impl PartialEq for LoadFailure {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+
+impl Eq for LoadFailure {}
 
 impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -180,6 +222,7 @@ impl fmt::Display for ApplyError {
                 "the memory limit refused the write: it needs {needed} more bytes"
             ),
             Self::Limit(refusal) => write!(f, "{refusal}"),
+            Self::Load(failure) => write!(f, "{}", failure.message),
         }
     }
 }
@@ -197,6 +240,7 @@ impl ApplyError {
     ) -> grafeo_common::utils::error::Error {
         match self {
             Self::Limit(refusal) => (*refusal).into(),
+            Self::Load(failure) => failure.into_error(),
             other => make(other.to_string()),
         }
     }

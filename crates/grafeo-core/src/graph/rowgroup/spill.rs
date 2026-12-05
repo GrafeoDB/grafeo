@@ -54,7 +54,13 @@ fn append_group(nodes: &std::collections::BTreeMap<u64, super::NodeGroup>) -> Op
     nodes
         .iter()
         .rev()
-        .find(|(_, group)| !group.versions.is_empty())
+        // Versions on file hold rows, or they would have no chunks.
+        .find(|(_, group)| {
+            group
+                .versions
+                .get()
+                .is_none_or(|versions| !versions.is_empty())
+        })
         .map(|(number, _)| *number)
 }
 

@@ -17,7 +17,9 @@
 //! and recorded ([`after_next_data_write`]), at a step of the next RDF
 //! commit's apply under the dataset guard ([`during_next_rdf_apply`]), or
 //! while the next RDF load builds the write set that the transactions open
-//! across it check their commits against ([`during_next_load_writes`]).
+//! across it check their commits against ([`during_next_load_writes`]), or
+//! once a GraphQL query over RDF has resolved its names and before it runs
+//! ([`after_next_graphql_names`]).
 //! [`fail_next_change_record`]
 //! makes the recording of a direct write's change fail.
 //! [`checkpoints_started`] counts the checkpoints started on a database
@@ -26,7 +28,10 @@
 //! With the `testing-statement-injection` feature, the `run_*` functions run
 //! the hook armed on the calling thread, once. Hooks are thread-local, so only
 //! a commit or checkpoint on the thread that armed one runs it. Without the
-//! feature all functions are no-ops (and nothing is counted).
+//! feature only the `run_*` functions and [`count_checkpoint`] exist, as
+//! no-ops for the code that calls them (nothing is counted): a test that arms
+//! a hook or reads the count needs the feature, or it does not compile, so it
+//! cannot pass without its hook.
 
 #[cfg(feature = "testing-statement-injection")]
 mod inner {
@@ -50,6 +55,8 @@ mod inner {
         static BEFORE_BACKUP_WAIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static DURING_CHECKPOINT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static DURING_CHECKPOINT_WRITE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static DURING_RESTORE_WINDOW: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static DURING_RESTORE_REFILL: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static DURING_HELD_CHANGE: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static DURING_CHECKPOINT_ARM: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_FIRST_COMMIT_ARMING: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -57,6 +64,22 @@ mod inner {
         static DURING_RDF_APPLY: RefCell<Option<(super::RdfApplyStep, Hook)>> =
             const { RefCell::new(None) };
         static DURING_LOAD_WRITES: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_GRAPHQL_NAMES: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Arms `hook` to run once, in the next GraphQL query over RDF on this
+    /// thread, once it has resolved its names and before it runs.
+    pub fn after_next_graphql_names(hook: impl FnOnce() + 'static) {
+        AFTER_GRAPHQL_NAMES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the [`after_next_graphql_names`] hook armed on this thread, if
+    /// any. Called by a GraphQL query over RDF between its names and its run.
+    #[inline]
+    pub fn run_after_graphql_names() {
+        if let Some(hook) = AFTER_GRAPHQL_NAMES.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 
     /// Arms `hook` to run once, inside the next RDF load on this thread,
@@ -292,6 +315,38 @@ mod inner {
         }
     }
 
+    /// Arms `hook` to run once, inside the next snapshot restore on this
+    /// thread, after its first count of the open work and before it holds
+    /// commits: the window a copy can still start in.
+    pub fn during_next_restore_window(hook: impl FnOnce() + 'static) {
+        DURING_RESTORE_WINDOW.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the [`during_next_restore_window`] hook armed on this thread, if
+    /// any. Called by a restore between its two counts of the open work.
+    #[inline]
+    pub fn run_during_restore_window() {
+        if let Some(hook) = DURING_RESTORE_WINDOW.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Arms `hook` to run once, inside the next snapshot restore on this
+    /// thread, once it holds the direct reads off and before it replaces
+    /// anything.
+    pub fn during_next_restore_refill(hook: impl FnOnce() + 'static) {
+        DURING_RESTORE_REFILL.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the [`during_next_restore_refill`] hook armed on this thread, if
+    /// any. Called by a restore before its refill.
+    #[inline]
+    pub fn run_during_restore_refill() {
+        if let Some(hook) = DURING_RESTORE_REFILL.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
     /// Runs the [`after_next_commit_epoch`] hook armed on this thread, if
     /// any. Called by the engine's commit.
     #[inline]
@@ -373,31 +428,16 @@ mod inner {
     use std::path::Path;
 
     /// No-op when injection is disabled.
-    pub fn during_next_checkpoint_arm(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_checkpoint_arm() {}
-
-    /// No-op when injection is disabled.
-    pub fn before_next_first_commit_arming(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_before_first_commit_arming() {}
 
     /// No-op when injection is disabled.
-    pub fn after_next_first_commit_arming(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_first_commit_arming() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_data_write(
-        _hook: impl FnOnce() -> Result<(), crate::testing::statement_failure::InjectedFailure> + 'static,
-    ) {
-    }
 
     /// No-op when injection is disabled.
     ///
@@ -410,9 +450,6 @@ mod inner {
         Ok(())
     }
 
-    /// No-op when injection is disabled.
-    pub fn fail_next_change_record() {}
-
     /// Always `false` when injection is disabled.
     #[inline]
     #[must_use]
@@ -421,66 +458,44 @@ mod inner {
     }
 
     /// No-op when injection is disabled.
-    pub fn after_next_commit_epoch(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_epoch() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_commit_written(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_written() {}
 
     /// No-op when injection is disabled.
-    pub fn after_next_commit_stamped(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_stamped() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_commit_logged(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_commit_logged() {}
 
     /// No-op when injection is disabled.
-    pub fn after_next_backup_state_read(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_backup_state_read() {}
-
-    /// No-op when injection is disabled.
-    pub fn after_next_backup_segment_copied(_hook: impl FnOnce() + 'static) {}
 
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_after_backup_segment_copied() {}
 
     /// No-op when injection is disabled.
-    pub fn before_next_backup_wait(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
     #[inline]
     pub fn run_before_backup_wait() {}
 
     /// No-op when injection is disabled.
-    pub fn during_next_checkpoint(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
-    pub fn during_next_held_change(_hook: impl FnOnce() + 'static) {}
-
-    /// No-op when injection is disabled.
-    pub fn during_next_checkpoint_write(_hook: impl FnOnce() + 'static) {}
+    #[inline]
+    pub fn run_during_checkpoint_write() {}
 
     /// No-op when injection is disabled.
     #[inline]
-    pub fn run_during_checkpoint_write() {}
+    pub fn run_during_restore_window() {}
+
+    /// No-op when injection is disabled.
+    #[inline]
+    pub fn run_during_restore_refill() {}
 
     /// No-op when injection is disabled.
     #[inline]
@@ -493,25 +508,17 @@ mod inner {
     #[inline]
     pub fn run_during_checkpoint() {}
 
-    /// Always 0 when injection is disabled.
-    #[must_use]
-    pub fn checkpoints_started(_path: &Path) -> usize {
-        0
-    }
-
-    /// No-op when injection is disabled.
-    pub fn during_next_rdf_apply(_step: super::RdfApplyStep, _hook: impl FnOnce() + 'static) {}
-
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_rdf_apply(_step: super::RdfApplyStep) {}
 
     /// No-op when injection is disabled.
-    pub fn during_next_load_writes(_hook: impl FnOnce() + 'static) {}
+    #[inline]
+    pub fn run_during_load_writes() {}
 
     /// No-op when injection is disabled.
     #[inline]
-    pub fn run_during_load_writes() {}
+    pub fn run_after_graphql_names() {}
 }
 
 pub use inner::*;

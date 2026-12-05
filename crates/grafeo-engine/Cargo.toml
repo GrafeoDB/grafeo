@@ -118,6 +118,7 @@ testing-statement-injection = ["grafeo-common/testing-statement-injection", "gra
 testing-warning-probe = ["grafeo-common/testing-warning-probe"]  # `Session::set_warning_probe`, which raises the 01Z99 notice at translation or at run time for the warning channel's tests
 testing-deadline-probe = ["grafeo-core/testing-deadline-probe", "grafeo-adapters/testing-deadline-probe"]  # Test only: a deadline that passes after N clock reads in procedures and paths
 testing-plan-cache = []  # Test only: `GrafeoDB::hold_plan_puts`, which pauses a statement between its planning and its plan-cache put
+testing-residency = ["grafeo-core/testing-residency"]  # Test only (#713): the residency seams of the row-group store and `GrafeoDB::active_section_chunks`; in no default and no profile
 
 [lints]
 workspace = true

@@ -65,7 +65,7 @@ fn people_with_leftovers() -> RowGroupStore {
         let edge = store.create_edge(src, dst, "KNOWS");
         store.set_edge_property(edge, "weight", Value::Int64(1));
     }
-    store.delete_node_edges(butch);
+    store.delete_node_edges(butch).unwrap();
     assert!(store.delete_node(butch), "Butch and his edges are deleted");
 
     let open = TransactionId::new(88);

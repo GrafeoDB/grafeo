@@ -1268,7 +1268,7 @@ mod tests {
         );
 
         assert!(store.delete_edge(edges[0]));
-        store.delete_node_edges(nodes[1]);
+        store.delete_node_edges(nodes[1]).unwrap();
         assert!(store.delete_node(nodes[1]));
         let epoch = store.current_epoch();
         assert!(

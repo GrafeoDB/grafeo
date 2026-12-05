@@ -31,21 +31,23 @@ use parking_lot::Mutex;
 use super::Read;
 use super::account::{ThawGrant, ThawSink, granted_chunk};
 use super::bitset::Bitset;
-use super::slots::{GroupRows, vector_start};
-use super::updates::Updates;
+use super::residency::{Missing, PartKind};
+use super::slots::GroupRows;
+use super::updates::{Updates, VECTORS};
 use super::versions::VECTOR_ROWS;
 use crate::codec::column_chunk::{
     ColumnChunk, DictView, PointView, ZoneMap, decode_checked_chunk, decode_column_chunk_bytes,
     encode_column_chunk, read_zone_map,
 };
+use grafeo_common::change::Table;
 
 /// The rows of a chunk a spill encodes: a vector of rows, so each chunk
 /// stays small to encode and its zone map tight.
 const SPILL_CHUNK_ROWS: usize = VECTOR_ROWS;
 
-/// The values of a column's rows, by row, from the vector of the group's
-/// first row with a value (see [`GroupRows`]).
-#[derive(Debug, Clone)]
+/// The values of a column's rows, by row, a page per vector of rows (see
+/// [`GroupRows`]).
+#[derive(Debug)]
 enum Data {
     Int64(GroupRows<i64>),
     Float64(GroupRows<f64>),
@@ -153,10 +155,14 @@ impl Data {
     fn payload_bytes(&self) -> usize {
         match self {
             Self::Int64(_) | Self::Float64(_) | Self::Bool(_) => 0,
-            Self::String(values) => values.as_slice().iter().map(|value| value.len()).sum(),
+            Self::String(values) => values
+                .pages()
+                .flat_map(|(_, page)| page)
+                .map(|value| value.len())
+                .sum(),
             Self::Values(values) => values
-                .as_slice()
-                .iter()
+                .pages()
+                .flat_map(|(_, page)| page)
                 .map(Value::estimated_size_bytes)
                 .sum(),
         }
@@ -467,15 +473,16 @@ impl Hot {
         self.get(row)
     }
 
-    /// Gives back the value slots below `head` when they are due (see
-    /// [`trims`](super::slots::trims)); the presence bits stay.
-    fn trim_dead_head(&mut self, head: usize) -> usize {
+    /// Gives back the value pages of the vectors `vectors` names (see
+    /// [`GroupRows::free_pages`]), which hold no value; the presence bits
+    /// stay.
+    fn free_pages(&mut self, vectors: u32) -> usize {
         match &mut self.data {
-            Data::Int64(values) => values.trim_dead_head(head),
-            Data::Float64(values) => values.trim_dead_head(head),
+            Data::Int64(values) => values.free_pages(vectors),
+            Data::Float64(values) => values.free_pages(vectors),
             Data::Bool(_) => 0,
-            Data::String(values) => values.trim_dead_head(head),
-            Data::Values(values) => values.trim_dead_head(head),
+            Data::String(values) => values.free_pages(vectors),
+            Data::Values(values) => values.free_pages(vectors),
         }
     }
 
@@ -492,8 +499,12 @@ impl Hot {
         self.present.heap_bytes() + self.data.heap_bytes() + self.payload
     }
 
-    /// The decoded values of `chunks`.
-    fn decode(chunks: &[ColdChunk]) -> Result<Self> {
+    /// The decoded values of `chunks`; [`OnFile`] for the first chunk only
+    /// the file holds, before any value is decoded.
+    fn decode(chunks: &[ColdChunk]) -> std::result::Result<Result<Self>, OnFile> {
+        if let Some(on_file) = first_on_file(chunks) {
+            return Err(on_file);
+        }
         let mut hot = Self {
             present: Bitset::default(),
             // Typed by its first value (see `set`), as a written column is.
@@ -502,23 +513,55 @@ impl Hot {
             updates: Updates::default(),
             bound: Bound::Empty,
         };
-        for chunk in chunks {
-            let decoded = decode_column_chunk_bytes(&chunk.bytes, chunk.codec, chunk.row_count)?;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let bytes = chunk.bytes(index)?;
+            let decoded = match decode_column_chunk_bytes(bytes, chunk.codec, chunk.row_count) {
+                Ok(decoded) => decoded,
+                Err(error) => return Ok(Err(error)),
+            };
             for (offset, value) in decoded.values {
                 hot.set(chunk.first_row + offset as usize, &value);
             }
         }
-        Ok(hot)
+        Ok(Ok(hot))
     }
 }
 
 /// Where a cold chunk's bytes are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Home {
-    /// In memory, as the load fetched them.
-    Memory,
+#[derive(Debug)]
+enum Body {
+    /// In memory, as the load fetched them or a compression built them.
+    Memory {
+        bytes: Bytes,
+        point: Option<Arc<PointView>>,
+    },
     /// In a spill file, mapped: off the heap.
-    Spilled,
+    Spilled {
+        bytes: Bytes,
+        point: Option<Arc<PointView>>,
+    },
+    /// Only in the database file, read back at first use. Its zone map stays,
+    /// so a scan skips the chunk without loading it.
+    OnFile { zone: Option<ZoneMap> },
+}
+
+/// A chunk of a column only the file holds: its index in the column's chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OnFile(pub(super) u32);
+
+impl OnFile {
+    /// The chunk at `index` of a column's chunks.
+    fn at(index: usize) -> Self {
+        Self(u32::try_from(index).expect("a column of a row group has fewer than 2^32 chunks"))
+    }
+}
+
+/// The first of `chunks` only the file holds.
+fn first_on_file(chunks: &[ColdChunk]) -> Option<OnFile> {
+    chunks
+        .iter()
+        .position(|chunk| matches!(chunk.body, Body::OnFile { .. }))
+        .map(OnFile::at)
 }
 
 /// A column chunk as the file holds it, kept encoded: the values of rows
@@ -528,11 +571,12 @@ struct ColdChunk {
     first_row: usize,
     row_count: u32,
     codec: u8,
-    bytes: Bytes,
-    point: Option<Arc<PointView>>,
-    home: Home,
+    body: Body,
     /// What it takes decoded ([`decoded_size`]).
     decoded: usize,
+    /// The database file's chunk it is read from: `None` for one a
+    /// compression or a spill built, which stays in memory.
+    file: Option<super::residency::ChunkRef>,
 }
 
 impl ColdChunk {
@@ -540,6 +584,111 @@ impl ColdChunk {
     /// thaw of it asks for.
     fn decoded_bytes(&self) -> usize {
         self.decoded
+    }
+
+    /// Whether it holds the row.
+    fn holds(&self, row: usize) -> bool {
+        row.checked_sub(self.first_row)
+            .is_some_and(|offset| offset < self.row_count as usize)
+    }
+
+    /// Its bytes, in memory or mapped; [`OnFile`] (its index `index` in the
+    /// column) when only the file holds them.
+    fn bytes(&self, index: usize) -> std::result::Result<&Bytes, OnFile> {
+        match &self.body {
+            Body::Memory { bytes, .. } | Body::Spilled { bytes, .. } => Ok(bytes),
+            Body::OnFile { .. } => Err(OnFile::at(index)),
+        }
+    }
+
+    /// Its point view, for a chunk in memory or mapped of values of one
+    /// fixed size.
+    fn point(&self) -> Option<&Arc<PointView>> {
+        match &self.body {
+            Body::Memory { point, .. } | Body::Spilled { point, .. } => point.as_ref(),
+            Body::OnFile { .. } => None,
+        }
+    }
+
+    /// Whether its bytes are in a spill file.
+    fn is_spilled(&self) -> bool {
+        matches!(self.body, Body::Spilled { .. })
+    }
+
+    /// The bytes it holds on the heap (a spilled or an unloaded chunk's are
+    /// in their file).
+    fn heap_bytes(&self) -> usize {
+        match &self.body {
+            Body::Memory { bytes, .. } => bytes.len(),
+            Body::Spilled { .. } | Body::OnFile { .. } => 0,
+        }
+    }
+
+    /// The bytes it holds in a spill file.
+    fn spilled_bytes(&self) -> usize {
+        match &self.body {
+            Body::Spilled { bytes, .. } => bytes.len(),
+            Body::Memory { .. } | Body::OnFile { .. } => 0,
+        }
+    }
+
+    /// The file chunk to read it from, while only the file holds it.
+    fn on_file(&self) -> Option<super::residency::ChunkRef> {
+        matches!(self.body, Body::OnFile { .. })
+            .then_some(self.file)
+            .flatten()
+    }
+
+    #[cfg(feature = "testing-residency")]
+    /// Back to the file, when it is in memory and read from a file chunk:
+    /// its bytes, to be dropped outside the store's lock. Its zone map stays.
+    fn evict(&mut self) -> Option<Bytes> {
+        self.file?;
+        if !matches!(self.body, Body::Memory { .. }) {
+            return None;
+        }
+        let zone = self.zone_map();
+        match std::mem::replace(&mut self.body, Body::OnFile { zone }) {
+            Body::Memory { bytes, .. } => Some(bytes),
+            Body::Spilled { .. } | Body::OnFile { .. } => None,
+        }
+    }
+
+    /// Puts `bytes`, read from `file`, back in: when it is on file and still
+    /// read from `file`.
+    fn install(
+        &mut self,
+        file: &super::residency::ChunkRef,
+        bytes: Bytes,
+    ) -> Result<super::residency::Installed> {
+        use super::residency::Installed;
+        if !matches!(self.body, Body::OnFile { .. }) {
+            return Ok(Installed::Raced);
+        }
+        if self.file.as_ref() != Some(file) {
+            return Ok(Installed::Moved);
+        }
+        // The bytes are the chunk the open checked; the fetch checked its CRC.
+        let point = PointView::from_validated(&bytes, self.codec, self.row_count)?.map(Arc::new);
+        // A chunk a checkpoint gave a hot column knows its decoded size
+        // only once read.
+        if self.decoded == 0 {
+            self.decoded = decode_column_chunk_bytes(&bytes, self.codec, self.row_count)
+                .map_or(0, |decoded| decoded_size(self.first_row, &decoded.values));
+        }
+        self.body = Body::Memory { bytes, point };
+        Ok(Installed::Done)
+    }
+
+    /// The zone map its header holds, or the one kept for a chunk only the
+    /// file holds; `None` when it has none or its header cannot be read.
+    fn zone_map(&self) -> Option<ZoneMap> {
+        match &self.body {
+            Body::Memory { bytes, .. } | Body::Spilled { bytes, .. } => {
+                read_zone_map(bytes, self.codec, self.row_count).ok()?
+            }
+            Body::OnFile { zone } => zone.clone(),
+        }
     }
 }
 
@@ -560,6 +709,30 @@ impl Growth {
             }
             self.len = len;
         }
+    }
+}
+
+/// How a [`GroupRows`] grows as rows are put in it in order: its page list
+/// to the highest vector, and each page to its highest row (see
+/// [`GroupRows::put`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct PagedGrowth {
+    list: Growth,
+    pages: [Growth; VECTORS],
+}
+
+impl PagedGrowth {
+    fn put(&mut self, row: usize) {
+        let (vector, at) = (row / VECTOR_ROWS, row % VECTOR_ROWS);
+        self.list.to(vector + 1);
+        // A put past a page's end fills to the row, then pushes it.
+        self.pages[vector].to(at);
+        self.pages[vector].to(at + 1);
+    }
+
+    /// The heap bytes, for values of `slot` bytes.
+    fn bytes(&self, slot: usize, list_slot: usize) -> usize {
+        self.list.cap * list_slot + self.pages.iter().map(|page| page.cap * slot).sum::<usize>()
     }
 }
 
@@ -591,19 +764,11 @@ pub(super) fn decoded_size(first_row: usize, values: &[(u32, Value)]) -> usize {
         _ => 0,
     };
     let mut kind: Option<Kind> = None;
-    let mut data = Growth::default();
+    // The pages of a typed column, or the bits of a column of booleans.
+    let mut data = PagedGrowth::default();
+    let mut bits = Growth::default();
     let mut present = Growth::default();
     let mut payload = 0;
-    // A typed column's values start at the vector of its first row with a
-    // value (see [`GroupRows::put`]): a put past the end fills to the row,
-    // then pushes it.
-    let start = values
-        .first()
-        .map_or(0, |(offset, _)| vector_start(first_row + *offset as usize));
-    let put = |data: &mut Growth, row: usize| {
-        data.to(row - start);
-        data.to(row - start + 1);
-    };
     for (index, (offset, value)) in values.iter().enumerate() {
         let row = first_row + *offset as usize;
         let this = kind_of(value);
@@ -613,9 +778,9 @@ pub(super) fn decoded_size(first_row: usize, values: &[(u32, Value)]) -> usize {
             // Another type: the rows so far move to a column of any values,
             // rebuilt row by row.
             Some(_) => {
-                data = Growth::default();
+                data = PagedGrowth::default();
                 for (offset, _) in &values[..index] {
-                    put(&mut data, first_row + *offset as usize);
+                    data.put(first_row + *offset as usize);
                 }
                 payload = values[..index]
                     .iter()
@@ -629,23 +794,47 @@ pub(super) fn decoded_size(first_row: usize, values: &[(u32, Value)]) -> usize {
             // A false is a bit left unset: nothing grows.
             Kind::Bool => {
                 if matches!(value, Value::Bool(true)) {
-                    data.to(row / 64 + 1);
+                    bits.to(row / 64 + 1);
                 }
             }
-            _ => put(&mut data, row),
+            _ => data.put(row),
         }
         payload += held(current, value);
         present.to(row / 64 + 1);
     }
-    let slot = match kind {
-        Some(Kind::Int64) => std::mem::size_of::<i64>(),
-        Some(Kind::Float64) => std::mem::size_of::<f64>(),
-        Some(Kind::Bool) => std::mem::size_of::<u64>(),
-        Some(Kind::String) => std::mem::size_of::<ArcStr>(),
-        Some(Kind::Any) => std::mem::size_of::<Value>(),
+    let paged = |slot: usize, list_slot: usize| data.bytes(slot, list_slot);
+    let held = match kind {
+        Some(Kind::Int64) => paged(size_of::<i64>(), size_of::<Vec<i64>>()),
+        Some(Kind::Float64) => paged(size_of::<f64>(), size_of::<Vec<f64>>()),
+        Some(Kind::Bool) => bits.cap * size_of::<u64>(),
+        Some(Kind::String) => paged(size_of::<ArcStr>(), size_of::<Vec<ArcStr>>()),
+        Some(Kind::Any) => paged(size_of::<Value>(), size_of::<Vec<Value>>()),
         None => 0,
     };
-    present.cap * std::mem::size_of::<u64>() + data.cap * slot + payload
+    present.cap * size_of::<u64>() + held + payload
+}
+
+/// What a hot column holds, as the account counts it.
+fn counts_of_hot(hot: &Hot) -> ColumnCounts {
+    ColumnCounts {
+        hot: hot.counted_bytes(),
+        updates: hot.updates.counted_bytes(),
+        ..ColumnCounts::default()
+    }
+}
+
+/// What to load for chunk `chunk` of key `key`'s column of row group `group`
+/// of `table` (see [`Columns::missing`], for a caller that holds the columns
+/// mutably).
+fn missing(table: Table, group: u64, key: u32, chunk: OnFile) -> Missing {
+    Missing::new(
+        table,
+        group,
+        PartKind::ColumnChunk {
+            key,
+            chunk: chunk.0,
+        },
+    )
 }
 
 /// The heap bytes of a cold column's chunk list and point views, besides
@@ -655,7 +844,7 @@ fn cold_meta_bytes(cold: &Vec<ColdChunk>) -> usize {
         + cold
             .iter()
             .map(|chunk| {
-                chunk.point.as_ref().map_or(0, |point| {
+                chunk.point().map_or(0, |point| {
                     std::mem::size_of::<PointView>() + point.index_heap_bytes()
                 })
             })
@@ -665,12 +854,7 @@ fn cold_meta_bytes(cold: &Vec<ColdChunk>) -> usize {
 /// The bytes of a cold column's chunks in memory (a spilled chunk's are in
 /// its file).
 fn cold_chunk_bytes(cold: &[ColdChunk]) -> usize {
-    cold.iter()
-        .map(|chunk| match chunk.home {
-            Home::Memory => chunk.bytes.len(),
-            Home::Spilled => 0,
-        })
-        .sum()
+    cold.iter().map(ColdChunk::heap_bytes).sum()
 }
 
 /// A column as a read of all its rows finds it (see [`Columns::read`]).
@@ -754,8 +938,21 @@ pub(super) struct ColdRows {
     first_row: usize,
     row_count: u32,
     codec: u8,
-    bytes: Bytes,
-    point: Option<Arc<PointView>>,
+    body: RowsBody,
+}
+
+/// What a read of a cold chunk holds of it.
+enum RowsBody {
+    /// Its bytes, in memory or mapped.
+    Loaded {
+        bytes: Bytes,
+        point: Option<Arc<PointView>>,
+    },
+    /// Only the file holds it: its zone map, and which chunk to load.
+    OnFile {
+        chunk: OnFile,
+        zone: Option<ZoneMap>,
+    },
 }
 
 impl ColdRows {
@@ -764,36 +961,87 @@ impl ColdRows {
         self.first_row..self.first_row + self.row_count as usize
     }
 
-    /// The zone map its header holds.
+    /// The zone map its header holds, or the one kept for a chunk only the
+    /// file holds (a scan skips it without loading it).
     ///
     /// # Errors
     ///
     /// Returns the error of a header it cannot read.
     pub(super) fn zone_map(&self) -> Result<Option<ZoneMap>> {
-        read_zone_map(&self.bytes, self.codec, self.row_count)
+        match &self.body {
+            RowsBody::Loaded { bytes, .. } => read_zone_map(bytes, self.codec, self.row_count),
+            RowsBody::OnFile { zone, .. } => Ok(zone.clone()),
+        }
     }
 
-    /// Its point view, for a chunk of values of one fixed size.
-    pub(super) fn point(&self) -> Option<&PointView> {
-        self.point.as_deref()
+    /// Its bytes; [`OnFile`] when only the file holds them.
+    fn bytes(&self) -> std::result::Result<&Bytes, OnFile> {
+        match &self.body {
+            RowsBody::Loaded { bytes, .. } => Ok(bytes),
+            RowsBody::OnFile { chunk, .. } => Err(*chunk),
+        }
+    }
+
+    /// Its point view, for a chunk of values of one fixed size; [`OnFile`]
+    /// when only the file holds it.
+    pub(super) fn point(&self) -> std::result::Result<Option<&PointView>, OnFile> {
+        match &self.body {
+            RowsBody::Loaded { point, .. } => Ok(point.as_deref()),
+            RowsBody::OnFile { chunk, .. } => Err(*chunk),
+        }
     }
 
     /// Its dictionary, read in place, for a chunk of strings, asking `finds` of each entry's bytes.
     ///
     /// # Errors
     ///
-    /// Returns the error of a layout it cannot read.
-    pub(super) fn dict(&self, finds: impl FnMut(&[u8]) -> bool) -> Result<Option<DictView>> {
-        DictView::read_validated(&self.bytes, self.codec, self.row_count, finds)
+    /// [`ChunkRead::OnFile`] when only the file holds the chunk, else the
+    /// error of a layout it cannot read.
+    pub(super) fn dict(
+        &self,
+        finds: impl FnMut(&[u8]) -> bool,
+    ) -> std::result::Result<Option<DictView>, ChunkRead> {
+        Ok(DictView::read_validated(
+            self.bytes()?,
+            self.codec,
+            self.row_count,
+            finds,
+        )?)
     }
 
     /// Its values, decoded. The load or the spill checked the chunk.
     ///
     /// # Errors
     ///
-    /// Returns the error of a chunk it cannot decode.
-    pub(super) fn decode(&self) -> Result<ColumnChunk> {
-        decode_checked_chunk(&self.bytes, self.codec, self.row_count)
+    /// [`ChunkRead::OnFile`] when only the file holds the chunk, else the
+    /// error of a chunk it cannot decode.
+    pub(super) fn decode(&self) -> std::result::Result<ColumnChunk, ChunkRead> {
+        Ok(decode_checked_chunk(
+            self.bytes()?,
+            self.codec,
+            self.row_count,
+        )?)
+    }
+}
+
+/// Why a read of a cold chunk's bytes stopped.
+#[derive(Debug)]
+pub(super) enum ChunkRead {
+    /// Only the file holds the chunk: load it and read again.
+    OnFile(OnFile),
+    /// Its bytes cannot be read.
+    Invalid(Error),
+}
+
+impl From<OnFile> for ChunkRead {
+    fn from(chunk: OnFile) -> Self {
+        Self::OnFile(chunk)
+    }
+}
+
+impl From<Error> for ChunkRead {
+    fn from(error: Error) -> Self {
+        Self::Invalid(error)
     }
 }
 
@@ -818,13 +1066,13 @@ pub(super) enum SpillPlan {
 pub(super) struct SpillChunks {
     /// The chunks, one after the other: what the spill file holds.
     pub(super) bytes: Vec<u8>,
-    places: Vec<ChunkPlace>,
+    places: Vec<SpillPlace>,
     /// The heap bytes the column holds now, which the spill frees.
     pub(super) resident: usize,
 }
 
 /// Where a chunk is in a spill file, and what its directory entry says.
-struct ChunkPlace {
+struct SpillPlace {
     first_row: usize,
     row_count: u32,
     codec: u8,
@@ -845,7 +1093,7 @@ impl SpillChunks {
     fn push(&mut self, first_row: usize, row_count: u32, codec: u8, bytes: &[u8], decoded: usize) {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(bytes);
-        self.places.push(ChunkPlace {
+        self.places.push(SpillPlace {
             first_row,
             row_count,
             codec,
@@ -871,7 +1119,19 @@ pub(super) struct Column {
     /// Where a thaw reports what it gained and freed (`account`); `None`
     /// for a column that was never cold.
     thaws: Option<ThawSink>,
+    /// The file chunks a column's values are, rows ascending, while nothing
+    /// changed it since (#713), when its chunks in memory do not name them:
+    /// a hot column thawed from them, or one a checkpoint wrote, and a cold
+    /// one whose bodies a checkpoint cut otherwise. It can drop back to
+    /// them. Empty for a column changed since, never read from a file, or
+    /// holding a chunk across two store groups. Each with
+    /// its zone map when known, so the column dropped back to the file
+    /// still prunes by chunk.
+    files: Mutex<Vec<FileChunk>>,
 }
+
+/// A file chunk a hot column's values are, with its zone map when known.
+type FileChunk = (super::residency::ChunkRef, Option<ZoneMap>);
 
 /// Its chunks and its decoded values, without where its thaw reports: what
 /// it holds, which two stores with the same values show alike.
@@ -882,6 +1142,31 @@ impl std::fmt::Debug for Column {
             .field("hot", &self.hot)
             .finish()
     }
+}
+
+/// The file chunks `cold` is read from, when every one of them is (a
+/// column's chunks lie in its store group); empty otherwise.
+fn files_of(cold: &[ColdChunk]) -> Vec<FileChunk> {
+    cold.iter()
+        .map(|chunk| chunk.file.map(|file| (file, chunk.zone_map())))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// A cold chunk for each of `files`, only the file holding its bytes, in a
+/// store group whose first row is `base`.
+fn on_file_chunks(files: &[FileChunk], base: u64) -> Vec<ColdChunk> {
+    files
+        .iter()
+        .map(|(chunk, zone)| ColdChunk {
+            first_row: usize::try_from(chunk.meta.row_start - base).unwrap_or(usize::MAX),
+            row_count: chunk.meta.row_count,
+            codec: chunk.meta.codec,
+            body: Body::OnFile { zone: zone.clone() },
+            decoded: 0,
+            file: Some(*chunk),
+        })
+        .collect()
 }
 
 /// What a column holds, as the account counts it: its decoded bytes, its
@@ -926,6 +1211,7 @@ impl Column {
                 bound: Bound::Empty,
             }),
             thaws: None,
+            files: Mutex::new(Vec::new()),
         }
     }
 
@@ -936,6 +1222,7 @@ impl Column {
             cold: Mutex::new(Vec::new()),
             hot: OnceLock::new(),
             thaws,
+            files: Mutex::new(Vec::new()),
         }
     }
 
@@ -964,14 +1251,14 @@ impl Column {
 
     /// The hot form, thawing the column (a thaw the store's thaws count),
     /// with what it holds as the account counts it.
-    fn hot_counted(&mut self) -> (&mut Hot, ColumnCounts) {
-        let hot = self.hot_mut();
+    fn hot_counted(&mut self) -> std::result::Result<(&mut Hot, ColumnCounts), OnFile> {
+        let hot = self.hot_mut()?;
         let counts = ColumnCounts {
             hot: hot.counted_bytes(),
             updates: hot.updates.counted_bytes(),
             ..ColumnCounts::default()
         };
-        (hot, counts)
+        Ok((hot, counts))
     }
 
     /// Reports the thaw of `cold` into `hot` to the store's thaws, with the
@@ -991,39 +1278,42 @@ impl Column {
     /// limit has room for them; `None` when it has not (C4): the read then
     /// decodes the one chunk it needs ([`decode_one`](Self::decode_one)),
     /// slower but within the limit.
-    fn hot_for_read(&self) -> Option<&Hot> {
+    fn hot_for_read(&self) -> std::result::Result<Option<&Hot>, OnFile> {
         if let Some(hot) = self.hot.get() {
-            return Some(hot);
+            return Ok(Some(hot));
         }
         let Some(thaws) = &self.thaws else {
-            return Some(self.hot());
+            return self.hot().map(Some);
         };
         match thaws.grant_thaw(self.thaw_bytes()) {
-            ThawGrant::Refused => None,
-            grant => Some(self.hot_granted(grant.into_grant())),
+            ThawGrant::Refused => Ok(None),
+            grant => self.hot_granted(grant.into_grant()).map(Some),
         }
     }
 
     /// The value at `row`, decoded from its chunk alone (a thaw the memory
     /// limit refused).
-    fn decode_one(&self, row: usize) -> Option<Value> {
+    fn decode_one(&self, row: usize) -> std::result::Result<Option<Value>, OnFile> {
         let cold = self.cold.lock();
         if let Some(hot) = self.hot.get() {
-            return hot.get(row);
+            return Ok(hot.get(row));
         }
-        let chunk = cold.iter().find(|chunk| {
-            row.checked_sub(chunk.first_row)
-                .is_some_and(|offset| offset < chunk.row_count as usize)
-        })?;
-        let offset = u32::try_from(row - chunk.first_row).ok()?;
+        let Some(index) = cold.iter().position(|chunk| chunk.holds(row)) else {
+            return Ok(None);
+        };
+        let chunk = &cold[index];
+        let bytes = chunk.bytes(index)?;
+        let Ok(offset) = u32::try_from(row - chunk.first_row) else {
+            return Ok(None);
+        };
         // The load decoded each chunk once to check it, and a spill checked
         // that its file holds the chunks it encoded.
-        let decoded = decode_column_chunk_bytes(&chunk.bytes, chunk.codec, chunk.row_count)
+        let decoded = decode_column_chunk_bytes(bytes, chunk.codec, chunk.row_count)
             .expect("a chunk the load or the spill checked");
-        decoded
+        Ok(decoded
             .values
             .into_iter()
-            .find_map(|(at, value)| (at == offset).then_some(value))
+            .find_map(|(at, value)| (at == offset).then_some(value)))
     }
 
     /// The column as a read of all its rows finds it.
@@ -1038,12 +1328,23 @@ impl Column {
             None => {
                 let mut chunks: Vec<ColdRows> = cold
                     .iter()
-                    .map(|chunk| ColdRows {
+                    .enumerate()
+                    .map(|(index, chunk)| ColdRows {
                         first_row: chunk.first_row,
                         row_count: chunk.row_count,
                         codec: chunk.codec,
-                        bytes: chunk.bytes.clone(),
-                        point: chunk.point.clone(),
+                        body: match &chunk.body {
+                            Body::Memory { bytes, point } | Body::Spilled { bytes, point } => {
+                                RowsBody::Loaded {
+                                    bytes: bytes.clone(),
+                                    point: point.clone(),
+                                }
+                            }
+                            Body::OnFile { zone } => RowsBody::OnFile {
+                                chunk: OnFile::at(index),
+                                zone: zone.clone(),
+                            },
+                        },
                     })
                     .collect();
                 chunks.sort_unstable_by_key(|chunk| chunk.first_row);
@@ -1055,9 +1356,14 @@ impl Column {
     /// The value at `row` as `read` sees it. A cold column has no update
     /// chains (a write thaws it), so every reader reads its one value, from
     /// the chunk's point view where it has one.
-    pub(super) fn value_at(&self, row: usize, read: Read) -> Option<Value> {
+    #[inline]
+    pub(super) fn value_at(
+        &self,
+        row: usize,
+        read: Read,
+    ) -> std::result::Result<Option<Value>, OnFile> {
         match self.hot.get() {
-            Some(hot) => hot.get_at(row, read),
+            Some(hot) => Ok(hot.get_at(row, read)),
             None => self.get(row),
         }
     }
@@ -1068,8 +1374,8 @@ impl Column {
     }
 
     /// The update chains, thawing the column.
-    fn updates_mut(&mut self) -> &mut Updates<Option<Value>> {
-        &mut self.hot_mut().updates
+    fn updates_mut(&mut self) -> std::result::Result<&mut Updates<Option<Value>>, OnFile> {
+        Ok(&mut self.hot_mut()?.updates)
     }
 
     /// Keeps the value at `row` for the readers that must not see what
@@ -1078,92 +1384,112 @@ impl Column {
     /// version of the value.
     /// `held` is what the value at `row` holds on the heap (see
     /// [`Data::payload_at`]), which the caller measured.
-    fn keep(&mut self, row: usize, keep: Option<(u64, u64)>, held: usize) -> PendingVersion {
+    fn keep(
+        &mut self,
+        row: usize,
+        keep: Option<(u64, u64)>,
+        held: usize,
+    ) -> std::result::Result<PendingVersion, OnFile> {
         let Some((stamp, snapshot)) = keep else {
-            return PendingVersion::Created;
+            return Ok(PendingVersion::Created);
         };
-        let hot = self.hot_mut();
+        let hot = self.hot_mut()?;
         let current = hot.get(row);
-        if hot
-            .updates
-            .keep_with(row, stamp, snapshot, || current, |_| held)
-        {
-            PendingVersion::Created
-        } else {
-            PendingVersion::Replaced
-        }
+        Ok(
+            if hot
+                .updates
+                .keep_with(row, stamp, snapshot, || current, |_| held)
+            {
+                PendingVersion::Created
+            } else {
+                PendingVersion::Replaced
+            },
+        )
     }
 
     /// The decoded values, decoding the cold chunks when needed (a grant
     /// whatever the limit: a write's admission covered it).
-    fn hot(&self) -> &Hot {
+    fn hot(&self) -> std::result::Result<&Hot, OnFile> {
         self.hot_granted(None)
     }
 
     /// [`hot`](Self::hot), the thaw holding `granted` when it is this
     /// call's (a read's grant; dropped, so given back, when another call
     /// thawed the column first).
-    fn hot_granted(&self, granted: Option<MemoryGrant>) -> &Hot {
+    fn hot_granted(&self, granted: Option<MemoryGrant>) -> std::result::Result<&Hot, OnFile> {
         if let Some(hot) = self.hot.get() {
-            return hot;
+            return Ok(hot);
         }
         // Keep the chunks locked until OnceLock publishes the decoded form.
         // Otherwise a concurrent point read could find neither form.
         let mut cold = self.cold.lock();
-        self.hot.get_or_init(|| {
-            // The load decoded each chunk once to check it, and a spill
-            // checked that its file holds the chunks it encoded.
-            let hot = Hot::decode(&cold).expect("a chunk the load or the spill checked");
-            self.report_thaw(&cold, &hot, granted);
-            *cold = Vec::new();
-            hot
-        })
+        if let Some(hot) = self.hot.get() {
+            return Ok(hot);
+        }
+        // The load decoded each chunk once to check it, and a spill checked
+        // that its file holds the chunks it encoded.
+        let hot = Hot::decode(&cold)?.expect("a chunk the load or the spill checked");
+        self.report_thaw(&cold, &hot, granted);
+        // A cold column cut otherwise than its files keeps them.
+        let mut files = self.files.lock();
+        if files.is_empty() {
+            *files = files_of(&cold);
+        }
+        drop(files);
+        *cold = Vec::new();
+        Ok(self.hot.get_or_init(|| hot))
     }
 
     /// Decodes the cold chunks into the hot form, as [`hot`](Self::hot)
     /// does, returning a chunk's decode error instead (the column then stays
     /// as it was).
-    fn thaw(&mut self) -> Result<()> {
+    fn thaw(&mut self) -> std::result::Result<Result<()>, OnFile> {
         if self.hot.get().is_some() {
-            return Ok(());
+            return Ok(Ok(()));
         }
         let cold = std::mem::take(self.cold.get_mut());
         let hot = match Hot::decode(&cold) {
-            Ok(hot) => hot,
-            Err(error) => {
+            Ok(Ok(hot)) => hot,
+            Ok(Err(error)) => {
                 *self.cold.get_mut() = cold;
-                return Err(error);
+                return Ok(Err(error));
+            }
+            Err(on_file) => {
+                *self.cold.get_mut() = cold;
+                return Err(on_file);
             }
         };
         self.report_thaw(&cold, &hot, None);
+        if self.files.get_mut().is_empty() {
+            *self.files.get_mut() = files_of(&cold);
+        }
         self.hot = OnceLock::from(hot);
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Whether the row has a value, reading a cold column's presence bits
     /// without decoding a value.
-    fn has_value(&self, row: usize) -> bool {
+    fn has_value(&self, row: usize) -> std::result::Result<bool, OnFile> {
         if let Some(hot) = self.hot.get() {
-            return hot.present.get(row);
+            return Ok(hot.present.get(row));
         }
         let cold = self.cold.lock();
         if let Some(hot) = self.hot.get() {
-            return hot.present.get(row);
+            return Ok(hot.present.get(row));
         }
-        let Some(chunk) = cold.iter().find(|chunk| {
-            row.checked_sub(chunk.first_row)
-                .is_some_and(|offset| offset < chunk.row_count as usize)
-        }) else {
-            return false;
+        let Some(index) = cold.iter().position(|chunk| chunk.holds(row)) else {
+            return Ok(false);
         };
-        match (&chunk.point, u32::try_from(row - chunk.first_row)) {
-            (Some(point), Ok(offset)) => point.has(offset),
+        let chunk = &cold[index];
+        chunk.bytes(index)?;
+        match (chunk.point(), u32::try_from(row - chunk.first_row)) {
+            (Some(point), Ok(offset)) => Ok(point.has(offset)),
             _ => {
                 drop(cold);
-                match self.hot_for_read() {
+                Ok(match self.hot_for_read()? {
                     Some(hot) => hot.present.get(row),
-                    None => self.decode_one(row).is_some(),
-                }
+                    None => self.decode_one(row)?.is_some(),
+                })
             }
         }
     }
@@ -1183,7 +1509,9 @@ impl Column {
                 return Ok(Self::plan_cold_spill(&cold));
             }
         }
-        let hot = self.hot();
+        let Some(hot) = self.hot.get() else {
+            return Ok(SpillPlan::Nothing);
+        };
         if !hot.updates.is_empty() {
             return Ok(SpillPlan::Chained);
         }
@@ -1229,22 +1557,29 @@ impl Column {
     /// [`plan_spill`](Self::plan_spill) of a cold column: its chunks as a
     /// load left them, unless they are spilled already.
     fn plan_cold_spill(cold: &[ColdChunk]) -> SpillPlan {
-        if cold.is_empty() || cold.iter().any(|chunk| chunk.home == Home::Spilled) {
+        // Spilled, or only on file: nothing of it is on the heap to move.
+        if cold.is_empty()
+            || cold
+                .iter()
+                .any(|chunk| !matches!(chunk.body, Body::Memory { .. }))
+        {
             return SpillPlan::Nothing;
         }
-        if cold.iter().any(|chunk| chunk.point.is_none()) {
+        if cold.iter().any(|chunk| chunk.point().is_none()) {
             return SpillPlan::Unsupported;
         }
-        let resident = cold.iter().map(|chunk| chunk.bytes.len()).sum();
+        let resident = cold.iter().map(ColdChunk::heap_bytes).sum();
         let mut chunks = SpillChunks::new(resident);
         for chunk in cold {
-            chunks.push(
-                chunk.first_row,
-                chunk.row_count,
-                chunk.codec,
-                &chunk.bytes,
-                chunk.decoded,
-            );
+            if let Body::Memory { bytes, .. } = &chunk.body {
+                chunks.push(
+                    chunk.first_row,
+                    chunk.row_count,
+                    chunk.codec,
+                    bytes,
+                    chunk.decoded,
+                );
+            }
         }
         SpillPlan::Write(chunks)
     }
@@ -1268,7 +1603,7 @@ impl Column {
                 "a spill file does not hold the chunks written to it".to_string(),
             ));
         }
-        self.install_chunks(chunks.places, mapped, Home::Spilled, thaws)
+        self.install_chunks(chunks.places, mapped, true, thaws)
     }
 
     /// Makes the column cold, its chunks `chunks` (from
@@ -1288,17 +1623,17 @@ impl Column {
     ) -> Result<()> {
         let SpillChunks { bytes, places, .. } = chunks;
         let bytes = granted_chunk(Bytes::from(bytes), memory);
-        self.install_chunks(places, &bytes, Home::Memory, thaws)
+        self.install_chunks(places, &bytes, false, thaws)
     }
 
     /// Makes the column cold, the chunk of each of `places` read from its
-    /// range of `bytes`, which are kept at `home`; a later thaw reports to
-    /// `thaws`.
+    /// range of `bytes`, which a spill file maps (`spilled`) or the heap
+    /// holds; a later thaw reports to `thaws`.
     fn install_chunks(
         &mut self,
-        places: Vec<ChunkPlace>,
+        places: Vec<SpillPlace>,
         bytes: &Bytes,
-        home: Home,
+        spilled: bool,
         thaws: &ThawSink,
     ) -> Result<()> {
         let mut cold = Vec::with_capacity(places.len());
@@ -1307,18 +1642,23 @@ impl Column {
             // The bytes are those the encoder wrote or the load checked.
             let point = PointView::from_validated(&bytes, place.codec, place.row_count)?
                 .ok_or_else(|| Error::Internal("a cold chunk without a point view".to_string()))?;
+            let point = Some(Arc::new(point));
             cold.push(ColdChunk {
                 first_row: place.first_row,
                 row_count: place.row_count,
                 codec: place.codec,
-                bytes,
-                point: Some(Arc::new(point)),
-                home,
+                body: if spilled {
+                    Body::Spilled { bytes, point }
+                } else {
+                    Body::Memory { bytes, point }
+                },
                 decoded: place.decoded,
+                file: None,
             });
         }
         *self.cold.get_mut() = cold;
         self.hot = OnceLock::new();
+        self.files.get_mut().clear();
         if self.thaws.is_none() {
             self.thaws = Some(thaws.clone());
         }
@@ -1327,41 +1667,42 @@ impl Column {
 
     /// Whether its chunks are in a spill file.
     fn is_spilled(&self) -> bool {
-        self.is_cold()
-            && self
-                .cold
-                .lock()
-                .iter()
-                .any(|chunk| chunk.home == Home::Spilled)
+        self.is_cold() && self.cold.lock().iter().any(ColdChunk::is_spilled)
     }
 
     /// Reads a scalar from its chunk, decoding only for unsupported kinds.
-    fn get(&self, row: usize) -> Option<Value> {
+    fn get(&self, row: usize) -> std::result::Result<Option<Value>, OnFile> {
         if let Some(hot) = self.hot.get() {
-            return hot.get(row);
+            return Ok(hot.get(row));
         }
         let cold = self.cold.lock();
         if let Some(hot) = self.hot.get() {
-            return hot.get(row);
+            return Ok(hot.get(row));
         }
-        let chunk = cold.iter().find(|chunk| {
-            row.checked_sub(chunk.first_row)
-                .is_some_and(|offset| offset < chunk.row_count as usize)
-        })?;
-        if let Some(point) = &chunk.point {
-            let offset = u32::try_from(row - chunk.first_row).ok()?;
-            return point.get(offset);
+        let Some(index) = cold.iter().position(|chunk| chunk.holds(row)) else {
+            return Ok(None);
+        };
+        let chunk = &cold[index];
+        chunk.bytes(index)?;
+        if let Some(point) = chunk.point() {
+            return Ok(u32::try_from(row - chunk.first_row)
+                .ok()
+                .and_then(|offset| point.get(offset)));
         }
         drop(cold);
-        match self.hot_for_read() {
-            Some(hot) => hot.get(row),
+        match self.hot_for_read()? {
+            Some(hot) => Ok(hot.get(row)),
             None => self.decode_one(row),
         }
     }
 
-    fn hot_mut(&mut self) -> &mut Hot {
-        self.hot();
-        self.hot.get_mut().expect("set by the line above")
+    /// The decoded values, to change; [`OnFile`] for a chunk only the file
+    /// holds (a write loads its parts first).
+    fn hot_mut(&mut self) -> std::result::Result<&mut Hot, OnFile> {
+        self.hot()?;
+        // What a caller changes is no longer the file's.
+        self.files.get_mut().clear();
+        Ok(self.hot.get_mut().expect("set by the line above"))
     }
 
     /// Whether the column still holds its chunks encoded.
@@ -1407,9 +1748,9 @@ impl Column {
         match self.hot.get() {
             // A thaw published the hot form meanwhile.
             Some(hot) => hot_bytes(hot),
-            None if cold
-                .iter()
-                .any(|chunk| chunk.home == Home::Spilled || chunk.point.is_none()) =>
+            None if cold.iter().any(|chunk| {
+                !matches!(chunk.body, Body::Memory { .. }) || chunk.point().is_none()
+            }) =>
             {
                 0
             }
@@ -1427,12 +1768,7 @@ impl Column {
 
     /// The bytes of its chunks in a spill file.
     fn spilled_bytes(&self) -> usize {
-        self.cold
-            .lock()
-            .iter()
-            .filter(|chunk| chunk.home == Home::Spilled)
-            .map(|chunk| chunk.bytes.len())
-            .sum()
+        self.cold.lock().iter().map(ColdChunk::spilled_bytes).sum()
     }
 
     /// The heap bytes of its decoded values, none while it is cold.
@@ -1499,14 +1835,339 @@ fn column_of<'a>(
 /// any thaw, which the store's thaws count), and adds the difference to
 /// what it counts ([`counts`](Self::counts)); the account reads that count
 /// before and after an op.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Columns {
     by_key: FxHashMap<u32, Column>,
     /// What the writes moved its columns by, thaws aside (see `account`).
     counted: ColumnCounts,
+    /// The table of the row group it belongs to, for the [`Missing`] of a
+    /// chunk only the file holds.
+    table: Table,
+    /// That row group.
+    group: u64,
+}
+
+/// The columns of a node row group 0, for the unit tests of the columns alone.
+#[cfg(test)]
+impl Default for Columns {
+    fn default() -> Self {
+        Self::new(Table::Nodes, 0)
+    }
 }
 
 impl Columns {
+    /// The empty columns of row group `group` of `table`.
+    pub(super) fn new(table: Table, group: u64) -> Self {
+        Self {
+            by_key: FxHashMap::default(),
+            counted: ColumnCounts::default(),
+            table,
+            group,
+        }
+    }
+
+    /// Whether every chunk of every column is in memory or mapped: none only
+    /// on file.
+    pub(super) fn all_resident(&self) -> bool {
+        self.by_key.values().all(|column| {
+            column.hot.get().is_some() || first_on_file(&column.cold.lock()).is_none()
+        })
+    }
+
+    /// The first chunk only the file holds of key `key`'s column.
+    pub(super) fn column_on_file(&self, key: u32) -> Option<Missing> {
+        let column = self.by_key.get(&key)?;
+        if column.hot.get().is_some() {
+            return None;
+        }
+        first_on_file(&column.cold.lock()).map(|chunk| self.missing(key, chunk))
+    }
+
+    /// The first chunk only the file holds of any of its columns.
+    pub(super) fn first_on_file(&self) -> Option<Missing> {
+        self.by_key.keys().find_map(|&key| self.column_on_file(key))
+    }
+
+    /// What to load for chunk `chunk` of key `key`'s column.
+    /// The file chunk to read chunk `chunk` of key `key`'s column from,
+    /// while only the file holds it; `None` when it is in memory or gone.
+    pub(super) fn chunk_on_file(&self, key: u32, chunk: u32) -> Option<super::residency::ChunkRef> {
+        let column = self.by_key.get(&key)?;
+        column.cold.lock().get(chunk as usize)?.on_file()
+    }
+
+    /// Puts chunk `chunk` of key `key`'s column back in from `file`; a
+    /// column that thawed since holds no such chunk any more (`Raced`).
+    ///
+    /// # Errors
+    ///
+    /// The point view of bytes that are not the chunk's.
+    pub(super) fn install_chunk(
+        &mut self,
+        key: u32,
+        chunk: u32,
+        file: &super::residency::ChunkRef,
+        bytes: Bytes,
+    ) -> Result<super::residency::Installed> {
+        let Some(column) = self.by_key.get_mut(&key) else {
+            return Ok(super::residency::Installed::Raced);
+        };
+        let before = column.counts();
+        let installed = match column.cold.get_mut().get_mut(chunk as usize) {
+            Some(cold) => cold.install(file, bytes)?,
+            None => super::residency::Installed::Raced,
+        };
+        let after = column.counts();
+        self.counted.moved(before, after);
+        Ok(installed)
+    }
+
+    /// Makes its cold columns report their thaws to `sink`.
+    pub(super) fn report_thaws_to(&mut self, sink: &ThawSink) {
+        for column in self.by_key.values_mut() {
+            if column.thaws.is_some() {
+                column.thaws = Some(sink.clone());
+            }
+        }
+    }
+
+    #[cfg(feature = "testing-residency")]
+    /// Drops every chunk of a cold column read from a file chunk back to
+    /// the file, and a hot column whose values are still its file chunks'
+    /// (no update chains) back to those chunks: what it drops goes onto
+    /// `dropped`, to be freed outside the store's lock. Returns how many
+    /// chunks it put on file. A hot column changed since keeps its values.
+    pub(super) fn evict_chunks(
+        &mut self,
+        dropped: &mut Vec<Box<dyn std::any::Any + Send>>,
+    ) -> usize {
+        let base = self.group * super::ROWS_PER_GROUP;
+        let mut evicted = 0;
+        for column in self.by_key.values_mut() {
+            let before = column.counts();
+            if column.is_cold() && !column.files.get_mut().is_empty() {
+                // Bodies a checkpoint cut otherwise: the file's chunks instead.
+                let files = std::mem::take(column.files.get_mut());
+                evicted += files.len();
+                let bodies = std::mem::replace(column.cold.get_mut(), on_file_chunks(&files, base));
+                dropped.push(Box::new(bodies));
+            } else if column.is_cold() {
+                for bytes in column
+                    .cold
+                    .get_mut()
+                    .iter_mut()
+                    .filter_map(ColdChunk::evict)
+                {
+                    evicted += 1;
+                    dropped.push(Box::new(bytes));
+                }
+            } else if !column.files.get_mut().is_empty()
+                && column.hot.get().is_some_and(|hot| hot.updates.is_empty())
+            {
+                let files = std::mem::take(column.files.get_mut());
+                evicted += files.len();
+                *column.cold.get_mut() = on_file_chunks(&files, base);
+                if let Some(hot) = column.hot.take() {
+                    dropped.push(Box::new(hot));
+                }
+            }
+            let after = column.counts();
+            self.counted.moved(before, after);
+        }
+        evicted
+    }
+
+    /// What its columns hold, by key, without what the account counted
+    /// (the reload mode compares it).
+    #[cfg(feature = "testing-residency")]
+    pub(super) fn digest(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut keys: Vec<(&u32, &Column)> = self.by_key.iter().collect();
+        keys.sort_by_key(|(key, _)| **key);
+        let mut out = String::new();
+        for (key, column) in keys {
+            // A clean hot column drops back to its file chunks and reads back
+            // cold: the chunks it is (a cold one's cut, a hot one's files)
+            // and the values, decoded, whatever the form.
+            let cold = column.cold.lock();
+            let files = column.files.lock();
+            let chunks: Vec<(u64, u32, u8)> = if !files.is_empty() || column.hot.get().is_some() {
+                files
+                    .iter()
+                    .map(|(file, _)| {
+                        (
+                            file.meta.row_start - self.group * super::ROWS_PER_GROUP,
+                            file.meta.row_count,
+                            file.meta.codec,
+                        )
+                    })
+                    .collect()
+            } else {
+                cold.iter()
+                    .map(|chunk| (chunk.first_row as u64, chunk.row_count, chunk.codec))
+                    .collect()
+            };
+            drop(files);
+            let values = match column.hot.get() {
+                Some(hot) => format!("{hot:?}"),
+                None => match Hot::decode(&cold) {
+                    Ok(Ok(hot)) => format!("{hot:?}"),
+                    Ok(Err(error)) => format!("undecodable: {error}"),
+                    Err(_) => "on file".to_string(),
+                },
+            };
+            let _ = writeln!(out, "key {key}: chunks {chunks:?} values {values}");
+        }
+        out
+    }
+
+    /// Gives its columns the chunks a published image holds of them (#713):
+    /// `chunks(key)` the key's chunks of the group, rows ascending, each with
+    /// whether it lies inside the group; `settled(key)` whether the key's
+    /// values are unchanged since the checkpoint's snapshot and no reader
+    /// needs older ones. A cold column cut alike takes them; cut otherwise
+    /// it keeps its bodies and no chunks, unless only the file held some of
+    /// them, which it then reads from the new image. A hot one settled keeps
+    /// its values and takes them as what it can drop back to; any other
+    /// keeps none.
+    /// Returns how many of its chunks only the file held before, and after.
+    pub(super) fn remap(
+        &mut self,
+        mut chunks: impl FnMut(u32) -> Vec<(super::residency::ChunkRef, bool)>,
+        settled: impl Fn(u32) -> bool,
+    ) -> (usize, usize) {
+        let base = self.group * super::ROWS_PER_GROUP;
+        let count_on_file = |column: &mut Column| {
+            column
+                .cold
+                .get_mut()
+                .iter()
+                .filter(|cold| matches!(cold.body, Body::OnFile { .. }))
+                .count()
+        };
+        let (mut was, mut is) = (0, 0);
+        for (&key, column) in &mut self.by_key {
+            was += count_on_file(column);
+            let image = chunks(key);
+            let inside = !image.is_empty() && image.iter().all(|(_, inside)| *inside);
+            // A chunk cut as one it is now encodes the same values: it keeps
+            // that one's zone map. Another cut's is not known here.
+            let files: Vec<FileChunk> = {
+                let now = column.files.get_mut();
+                image
+                    .iter()
+                    .map(|(chunk, _)| {
+                        let zone = now
+                            .iter()
+                            .find(|(file, _)| file.meta == chunk.meta)
+                            .and_then(|(_, zone)| zone.clone());
+                        (*chunk, zone)
+                    })
+                    .collect()
+            };
+            let before = column.counts();
+            if column.is_cold() {
+                let cold = column.cold.get_mut();
+                let same = cold.len() == image.len()
+                    && cold.iter().zip(&image).all(|(cold, (chunk, _))| {
+                        cold.first_row as u64 + base == chunk.meta.row_start
+                            && cold.row_count == chunk.meta.row_count
+                            && cold.codec == chunk.meta.codec
+                    });
+                let any_on_file = cold
+                    .iter()
+                    .any(|chunk| matches!(chunk.body, Body::OnFile { .. }));
+                if same {
+                    for (cold, (chunk, _)) in cold.iter_mut().zip(&image) {
+                        cold.file = Some(*chunk);
+                    }
+                    column.files.get_mut().clear();
+                } else if any_on_file && inside {
+                    // Its chunks on file name the image this one replaces: it
+                    // reads the new one's instead.
+                    *cold = on_file_chunks(&files, base);
+                    column.files.get_mut().clear();
+                } else {
+                    for cold in cold.iter_mut() {
+                        cold.file = None;
+                    }
+                    // Its bodies, cut otherwise, stay and read as today; clean
+                    // and settled, it can drop back to the new image's chunks.
+                    *column.files.get_mut() = if inside && settled(key) {
+                        files
+                    } else {
+                        Vec::new()
+                    };
+                }
+            } else if inside
+                && settled(key)
+                && column.hot.get().is_some_and(|hot| hot.updates.is_empty())
+            {
+                *column.files.get_mut() = files;
+            } else {
+                column.files.get_mut().clear();
+            }
+            let after = column.counts();
+            self.counted.moved(before, after);
+            is += count_on_file(column);
+        }
+        (was, is)
+    }
+
+    /// Forgets the file chunks its cold chunks are read from: a group read
+    /// as one (`PartKind::Whole`) reads them with its other chunks.
+    pub(super) fn forget_files(&mut self) {
+        for column in self.by_key.values_mut() {
+            column.files.get_mut().clear();
+            for cold in column.cold.get_mut().iter_mut() {
+                cold.file = None;
+            }
+        }
+    }
+
+    #[cfg(feature = "testing-residency")]
+    /// Every chunk of its cold columns with the file chunk it is read from:
+    /// `(key, chunk, ref, in memory)`.
+    pub(super) fn chunk_refs(&self) -> Vec<(u32, u32, super::residency::ChunkRef, bool)> {
+        let mut refs = Vec::new();
+        for (&key, column) in &self.by_key {
+            // Cloned, so the cold chunks' lock is never taken under it (a
+            // thaw takes them in the other order).
+            let files = column.files.lock().clone();
+            if column.hot.get().is_some() || !files.is_empty() {
+                for (index, (file, _)) in files.iter().enumerate() {
+                    refs.push((key, u32::try_from(index).unwrap_or(u32::MAX), *file, true));
+                }
+                continue;
+            }
+            for (index, cold) in column.cold.lock().iter().enumerate() {
+                if let Some(file) = cold.file {
+                    let resident = !matches!(cold.body, Body::OnFile { .. });
+                    refs.push((
+                        key,
+                        u32::try_from(index).unwrap_or(u32::MAX),
+                        file,
+                        resident,
+                    ));
+                }
+            }
+        }
+        refs.sort_by_key(|(key, chunk, _, _)| (*key, *chunk));
+        refs
+    }
+
+    pub(super) fn missing(&self, key: u32, chunk: OnFile) -> Missing {
+        Missing::new(
+            self.table,
+            self.group,
+            PartKind::ColumnChunk {
+                key,
+                chunk: chunk.0,
+            },
+        )
+    }
+
     /// What its columns hold as the account counts it: what the writes
     /// moved them by, with the columns' entries. Read before and after a
     /// write, the difference is the write's.
@@ -1588,8 +2249,11 @@ impl Columns {
     }
 
     /// The value of key `key` at `row`.
-    pub(super) fn get(&self, key: u32, row: usize) -> Option<Value> {
-        self.by_key.get(&key)?.get(row)
+    pub(super) fn get(&self, key: u32, row: usize) -> std::result::Result<Option<Value>, Missing> {
+        match self.by_key.get(&key) {
+            Some(column) => column.get(row).map_err(|chunk| self.missing(key, chunk)),
+            None => Ok(None),
+        }
     }
 
     /// Adds a chunk of key `key` as the file holds it, for rows from
@@ -1605,7 +2269,7 @@ impl Columns {
     ) {
         let decoded = decode_column_chunk_bytes(&bytes, codec, row_count)
             .map_or(0, |decoded| decoded_size(first_row, &decoded.values));
-        self.add_cold_reporting(key, first_row, row_count, codec, bytes, None, decoded);
+        self.add_cold_reporting(key, first_row, row_count, codec, bytes, None, decoded, None);
     }
 
     /// Adds a chunk of key `key` as the file holds it, for rows from
@@ -1614,7 +2278,7 @@ impl Columns {
     /// decoded ([`decoded_size`]).
     #[expect(
         clippy::too_many_arguments,
-        reason = "a chunk's directory entry, its bytes and the measure of its decode, as the load has them"
+        reason = "a chunk's directory entry, its bytes, the measure of its decode and its place, as the load has them"
     )]
     pub(super) fn add_cold_reporting(
         &mut self,
@@ -1625,6 +2289,7 @@ impl Columns {
         bytes: Bytes,
         thaws: Option<ThawSink>,
         decoded: usize,
+        file: Option<super::residency::ChunkRef>,
     ) {
         let column = self
             .by_key
@@ -1639,16 +2304,16 @@ impl Columns {
                 first_row,
                 row_count,
                 codec,
-                bytes,
-                point,
-                home: Home::Memory,
+                body: Body::Memory { bytes, point },
                 decoded,
+                file,
             });
         } else {
             // Written to already: decode into the hot values.
             let decoded = decode_column_chunk_bytes(&bytes, codec, row_count)
                 .expect("a chunk the load checked");
-            let hot = column.hot_mut();
+            // Not cold: the hot form is there, so no chunk is read.
+            let hot = column.hot_mut().expect("a column written to is hot");
             for (offset, value) in decoded.values {
                 hot.set(first_row + offset as usize, &value);
             }
@@ -1699,7 +2364,7 @@ impl Columns {
             return bound_holds_only_kind(hot, kind);
         }
         for chunk in cold.iter() {
-            let zone = read_zone_map(&chunk.bytes, chunk.codec, chunk.row_count).ok()??;
+            let zone = chunk.zone_map()?;
             let holds = match &zone {
                 ZoneMap::Values(min, max) => {
                     value_holds_only_kind(min, kind) && value_holds_only_kind(max, kind)
@@ -1726,28 +2391,46 @@ impl Columns {
 
     /// Sets the value of key `key` at `row`.
     /// Returns whether it made the column.
-    pub(super) fn set(&mut self, key: u32, row: usize, value: &Value) -> bool {
+    pub(super) fn set(
+        &mut self,
+        key: u32,
+        row: usize,
+        value: &Value,
+    ) -> std::result::Result<bool, Missing> {
+        let (table, group) = (self.table, self.group);
         let (column, made) = column_of(&mut self.by_key, key, value);
-        let (hot, _) = column.hot_counted();
+        let (hot, _) = column
+            .hot_counted()
+            .map_err(|chunk| missing(table, group, key, chunk))?;
         let held = hot.counted_bytes();
         hot.set(row, value);
         self.counted.hot = self
             .counted
             .hot
             .wrapping_add(hot.counted_bytes().wrapping_sub(held));
-        made
+        Ok(made)
     }
 
     /// Takes the value of key `key` at `row` out.
-    pub(super) fn take(&mut self, key: u32, row: usize) -> Option<Value> {
-        let (hot, _) = self.by_key.get_mut(&key)?.hot_counted();
+    pub(super) fn take(
+        &mut self,
+        key: u32,
+        row: usize,
+    ) -> std::result::Result<Option<Value>, Missing> {
+        let (table, group) = (self.table, self.group);
+        let Some(column) = self.by_key.get_mut(&key) else {
+            return Ok(None);
+        };
+        let (hot, _) = column
+            .hot_counted()
+            .map_err(|chunk| missing(table, group, key, chunk))?;
         let held = hot.counted_bytes();
         let taken = hot.take(row);
         self.counted.hot = self
             .counted
             .hot
             .wrapping_add(hot.counted_bytes().wrapping_sub(held));
-        taken
+        Ok(taken)
     }
 
     /// The column of key `key`, for reads of many rows without a lookup each.
@@ -1756,9 +2439,19 @@ impl Columns {
     }
 
     /// The value of key `key` at `row` as `read` sees it.
-    pub(super) fn get_at(&self, key: u32, row: usize, read: Read) -> Option<Value> {
+    pub(super) fn get_at(
+        &self,
+        key: u32,
+        row: usize,
+        read: Read,
+    ) -> std::result::Result<Option<Value>, Missing> {
         grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
-        self.by_key.get(&key)?.value_at(row, read)
+        match self.by_key.get(&key) {
+            Some(column) => column
+                .value_at(row, read)
+                .map_err(|chunk| self.missing(key, chunk)),
+            None => Ok(None),
+        }
     }
 
     /// Writes the value of key `key` at `row` (`None` takes it out), first
@@ -1772,53 +2465,71 @@ impl Columns {
         row: usize,
         value: Option<&Value>,
         keep: Option<(u64, u64)>,
-    ) -> (PendingVersion, bool) {
+    ) -> std::result::Result<(PendingVersion, bool), Missing> {
+        let (table, group) = (self.table, self.group);
+        let on_file = |chunk| missing(table, group, key, chunk);
         let (column, made) = match value {
             Some(value) => column_of(&mut self.by_key, key, value),
             None => match self.by_key.get_mut(&key) {
                 Some(column) => (column, false),
-                None => return (PendingVersion::Created, false),
+                None => return Ok((PendingVersion::Created, false)),
             },
         };
-        let (hot, before) = column.hot_counted();
+        let (hot, before) = column.hot_counted().map_err(on_file)?;
         // What the replaced value holds, measured once: for the chain that
         // keeps it and for the values' count.
         let replaced = hot.data.payload_at(row);
-        let version = column.keep(row, keep, replaced);
-        let hot = column.hot_mut();
+        let version = column.keep(row, keep, replaced).map_err(on_file)?;
+        let hot = column.hot_mut().map_err(on_file)?;
         match value {
             Some(value) => hot.set_replacing(row, value, replaced),
             None => {
                 hot.take_replacing(row, replaced);
             }
         }
-        let (_, after) = column.hot_counted();
+        let (_, after) = column.hot_counted().map_err(on_file)?;
         self.counted.moved(before, after);
-        (version, made)
+        Ok((version, made))
     }
 
     /// Writes `value` back at `row` of key `key` (`None` takes the value
     /// out), keeping nothing: an undo.
-    pub(super) fn restore(&mut self, key: u32, row: usize, value: Option<&Value>) {
+    pub(super) fn restore(
+        &mut self,
+        key: u32,
+        row: usize,
+        value: Option<&Value>,
+    ) -> std::result::Result<(), Missing> {
         match value {
             // The column of a value an undo writes back is there: the write
             // undone was to it.
             Some(value) => {
-                self.set(key, row, value);
+                self.set(key, row, value)?;
             }
             None => {
-                self.take(key, row);
+                self.take(key, row)?;
             }
         }
+        Ok(())
     }
 
     /// Commits the newest kept value of key `key` at `row` at `at`, if
     /// transaction stamp `pending` kept it (see [`Updates::stamp`]).
-    pub(super) fn stamp(&mut self, key: u32, row: usize, pending: u64, at: u64) -> Option<u64> {
-        self.by_key
-            .get_mut(&key)?
+    pub(super) fn stamp(
+        &mut self,
+        key: u32,
+        row: usize,
+        pending: u64,
+        at: u64,
+    ) -> std::result::Result<Option<u64>, Missing> {
+        let (table, group) = (self.table, self.group);
+        let Some(column) = self.by_key.get_mut(&key) else {
+            return Ok(None);
+        };
+        Ok(column
             .updates_mut()
-            .stamp(row, pending, at)
+            .map_err(|chunk| missing(table, group, key, chunk))?
+            .stamp(row, pending, at))
     }
 
     /// Rolls back transaction stamp `pending`'s first write of key `key` at
@@ -1826,40 +2537,49 @@ impl Columns {
     /// the transaction wrote it, and takes it out of the node (see
     /// [`Updates::undo`]). Returns `false`, changing nothing, when no node
     /// of the transaction holds the row.
-    pub(super) fn undo(&mut self, key: u32, row: usize, pending: u64) -> bool {
+    pub(super) fn undo(
+        &mut self,
+        key: u32,
+        row: usize,
+        pending: u64,
+    ) -> std::result::Result<bool, Missing> {
+        let (table, group) = (self.table, self.group);
         let Some(column) = self.by_key.get_mut(&key) else {
-            return false;
+            return Ok(false);
         };
-        let (_, before) = column.hot_counted();
-        let Some(kept) = column.updates_mut().undo(row, pending) else {
-            return false;
+        let (hot, before) = column
+            .hot_counted()
+            .map_err(|chunk| missing(table, group, key, chunk))?;
+        let Some(kept) = hot.updates.undo(row, pending) else {
+            return Ok(false);
         };
-        let hot = column.hot_mut();
         match kept {
             Some(value) => hot.set(row, &value),
             None => {
                 hot.take(row);
             }
         }
-        let (_, after) = column.hot_counted();
+        let after = counts_of_hot(hot);
         self.counted.moved(before, after);
-        true
+        Ok(true)
     }
 
     /// Drops the kept values every reader at `horizon` or later sees past;
     /// returns how many it dropped.
     pub(super) fn collect(&mut self, horizon: u64) -> usize {
         let mut dropped = 0;
-        for column in self.by_key.values_mut() {
-            if column.updates().is_some_and(|updates| !updates.is_empty()) {
-                let (_, before) = column.hot_counted();
-                dropped += column.updates_mut().collect(horizon);
-                let (_, after) = column.hot_counted();
-                self.counted.moved(before, after);
+        // Only a hot column holds update chains.
+        for hot in self
+            .by_key
+            .values_mut()
+            .filter_map(|column| column.hot.get_mut())
+        {
+            if !hot.updates.is_empty() {
+                let before = counts_of_hot(hot);
+                dropped += hot.updates.collect(horizon);
+                self.counted.moved(before, counts_of_hot(hot));
             }
-            if let Some(hot) = column.hot.get_mut() {
-                hot.rebuild_stale_bound();
-            }
+            hot.rebuild_stale_bound();
         }
         dropped
     }
@@ -1867,19 +2587,18 @@ impl Columns {
     /// [`collect`](Self::collect) of the rows of vector `vector` alone.
     pub(super) fn collect_vector(&mut self, vector: usize, horizon: u64) -> usize {
         let mut dropped = 0;
-        for column in self.by_key.values_mut() {
-            if column
-                .updates()
-                .is_some_and(|updates| updates.has_chain(vector))
-            {
-                let (_, before) = column.hot_counted();
-                dropped += column.updates_mut().collect_vector(vector, horizon);
-                let (_, after) = column.hot_counted();
-                self.counted.moved(before, after);
+        // Only a hot column holds update chains.
+        for hot in self
+            .by_key
+            .values_mut()
+            .filter_map(|column| column.hot.get_mut())
+        {
+            if hot.updates.has_chain(vector) {
+                let before = counts_of_hot(hot);
+                dropped += hot.updates.collect_vector(vector, horizon);
+                self.counted.moved(before, counts_of_hot(hot));
             }
-            if let Some(hot) = column.hot.get_mut() {
-                hot.rebuild_stale_bound();
-            }
+            hot.rebuild_stale_bound();
         }
         dropped
     }
@@ -1893,52 +2612,67 @@ impl Columns {
     }
 
     /// Every value at `row`, by key id.
-    pub(super) fn row(&self, row: usize) -> impl Iterator<Item = (u32, Value)> + '_ {
+    pub(super) fn row(
+        &self,
+        row: usize,
+    ) -> impl Iterator<Item = std::result::Result<(u32, Value), Missing>> + '_ {
         self.by_key
             .iter()
-            .filter_map(move |(key, column)| column.get(row).map(|value| (*key, value)))
+            .filter_map(move |(key, column)| match column.get(row) {
+                Ok(value) => value.map(|value| Ok((*key, value))),
+                Err(chunk) => Some(Err(self.missing(*key, chunk))),
+            })
     }
 
     /// Every value at `row` as `read` sees it, by key id.
-    pub(super) fn row_at(&self, row: usize, read: Read) -> impl Iterator<Item = (u32, Value)> + '_ {
+    pub(super) fn row_at(
+        &self,
+        row: usize,
+        read: Read,
+    ) -> impl Iterator<Item = std::result::Result<(u32, Value), Missing>> + '_ {
         self.by_key
             .iter()
-            .filter_map(move |(key, column)| column.value_at(row, read).map(|value| (*key, value)))
+            .filter_map(move |(key, column)| match column.value_at(row, read) {
+                Ok(value) => value.map(|value| Ok((*key, value))),
+                Err(chunk) => Some(Err(self.missing(*key, chunk))),
+            })
     }
 
-    /// Takes every value at `row` out, with what any chain kept of it. A
-    /// cold column without a value at the row stays cold.
-    /// Gives back each hot column's value slots below `head`, the row
-    /// group's first vector with a row in any version, when they are due (see
-    /// [`trims`](super::slots::trims)). A cold column holds only the chunks of
-    /// its rows and stays as it is. Returns the heap bytes freed.
-    pub(super) fn trim_dead_head(&mut self, head: usize) -> usize {
+    /// Gives back each hot column's value pages of the vectors `vectors`
+    /// names, a bit per vector: the row group's vectors without a row in any
+    /// version, wherever they are in the group. A cold column holds only the
+    /// chunks of its rows and stays as it is. Returns the heap bytes freed.
+    pub(super) fn free_pages(&mut self, vectors: u32) -> usize {
         let mut freed = 0;
-        for column in self.by_key.values_mut() {
-            if column.hot.get().is_none() {
-                continue;
-            }
-            let (hot, before) = column.hot_counted();
-            freed += hot.trim_dead_head(head);
-            let (_, after) = column.hot_counted();
-            self.counted.moved(before, after);
+        for hot in self
+            .by_key
+            .values_mut()
+            .filter_map(|column| column.hot.get_mut())
+        {
+            let before = counts_of_hot(hot);
+            freed += hot.free_pages(vectors);
+            self.counted.moved(before, counts_of_hot(hot));
         }
         freed
     }
 
-    pub(super) fn clear_row(&mut self, row: usize) {
-        for column in self.by_key.values_mut() {
-            if column.is_cold() && !column.has_value(row) {
+    /// Takes every value at `row` out, with what any chain kept of it. A
+    /// cold column without a value at the row stays cold.
+    pub(super) fn clear_row(&mut self, row: usize) -> std::result::Result<(), Missing> {
+        let (table, group) = (self.table, self.group);
+        for (key, column) in &mut self.by_key {
+            let on_file = |chunk| missing(table, group, *key, chunk);
+            if column.is_cold() && !column.has_value(row).map_err(on_file)? {
                 continue;
             }
-            let (hot, before) = column.hot_counted();
+            let (hot, before) = column.hot_counted().map_err(on_file)?;
             hot.take(row);
             if !hot.updates.is_empty() {
                 hot.updates.remove_row(row);
             }
-            let (_, after) = column.hot_counted();
-            self.counted.moved(before, after);
+            self.counted.moved(before, counts_of_hot(hot));
         }
+        Ok(())
     }
 
     /// The heap bytes of the update chains.
@@ -1989,12 +2723,19 @@ impl Columns {
     /// history (see [`Updates::load`]), thawing its column: a column with
     /// chains is hot (Q9). A key with no value left in the rows (every row
     /// had it removed last) gets an empty column to hold them.
-    pub(super) fn load_kept(&mut self, key: u32, kept: Vec<(usize, u64, Option<Value>)>) {
+    pub(super) fn load_kept(
+        &mut self,
+        key: u32,
+        kept: Vec<(usize, u64, Option<Value>)>,
+    ) -> std::result::Result<(), Missing> {
+        let (table, group) = (self.table, self.group);
         let column = self.by_key.entry(key).or_insert_with(|| Column::cold(None));
-        let (_, before) = column.hot_counted();
-        column.updates_mut().load(kept);
-        let (_, after) = column.hot_counted();
-        self.counted.moved(before, after);
+        let (hot, before) = column
+            .hot_counted()
+            .map_err(|chunk| missing(table, group, key, chunk))?;
+        hot.updates.load(kept);
+        self.counted.moved(before, counts_of_hot(hot));
+        Ok(())
     }
 
     /// The rows the update chains of key `key` hold, `None` when they hold
@@ -2114,8 +2855,13 @@ impl Columns {
     ///
     /// Returns a chunk's decode error; the column then stays spilled.
     pub(super) fn reload(&mut self, key: u32) -> Result<bool> {
+        let (table, group) = (self.table, self.group);
         match self.by_key.get_mut(&key) {
-            Some(column) if column.is_spilled() => column.thaw().map(|()| true),
+            Some(column) if column.is_spilled() => column
+                .thaw()
+                // A spilled chunk reads from its spill file, never from the database file.
+                .map_err(|chunk| missing(table, group, key, chunk).unexpected())?
+                .map(|()| true),
             _ => Ok(false),
         }
     }
@@ -2181,12 +2927,16 @@ mod tests {
                     first_row,
                     row_count: rows,
                     codec: codec.to_byte(),
-                    bytes: Bytes::from(bytes),
-                    point: None,
-                    home: super::Home::Memory,
+                    body: super::Body::Memory {
+                        bytes: Bytes::from(bytes),
+                        point: None,
+                    },
                     decoded: 0,
+                    file: None,
                 };
-                let hot = Hot::decode(std::slice::from_ref(&chunk)).unwrap();
+                let hot = Hot::decode(std::slice::from_ref(&chunk))
+                    .expect("in memory")
+                    .unwrap();
                 assert_eq!(
                     super::decoded_size(first_row, values),
                     hot.counted_bytes(),
@@ -2207,7 +2957,7 @@ mod tests {
 
     /// The column of key 7, after a write thawed it.
     fn thawed<'a>(columns: &'a mut Columns, row: usize, value: &Value) -> &'a Hot {
-        columns.set(7, row, value);
+        columns.set(7, row, value).unwrap();
         assert_eq!(columns.cold_count(), 0, "a write thaws the column");
         columns.by_key[&7].hot.get().expect("thawed")
     }
@@ -2240,9 +2990,9 @@ mod tests {
             "eight bytes a row, room for as many as a vector doubles, and a presence bit: {} bytes",
             columns.hot_bytes()
         );
-        assert_eq!(columns.get(7, 3), Some(Value::Int64(3)));
-        assert_eq!(columns.get(7, 4_099), Some(Value::Int64(-3)));
-        assert_eq!(columns.get(7, 8_192), Some(Value::Int64(5)));
+        assert_eq!(columns.get(7, 3).unwrap(), Some(Value::Int64(3)));
+        assert_eq!(columns.get(7, 4_099).unwrap(), Some(Value::Int64(-3)));
+        assert_eq!(columns.get(7, 8_192).unwrap(), Some(Value::Int64(5)));
     }
 
     #[test]
@@ -2256,7 +3006,7 @@ mod tests {
         );
         let hot = thawed(&mut columns, 64, &Value::Float64(0.5));
         assert!(matches!(hot.data, Data::Float64(_)), "{:?}", hot.data);
-        assert_eq!(columns.get(7, 3), Some(Value::Float64(1.5)));
+        assert_eq!(columns.get(7, 3).unwrap(), Some(Value::Float64(1.5)));
 
         let mut columns = Columns::default();
         add_chunk(
@@ -2267,7 +3017,7 @@ mod tests {
         );
         let hot = thawed(&mut columns, 64, &Value::Bool(true));
         assert!(matches!(hot.data, Data::Bool(_)), "{:?}", hot.data);
-        assert_eq!(columns.get(7, 3), Some(Value::Bool(false)));
+        assert_eq!(columns.get(7, 3).unwrap(), Some(Value::Bool(false)));
 
         let mut columns = Columns::default();
         add_chunk(
@@ -2278,7 +3028,7 @@ mod tests {
         );
         let hot = thawed(&mut columns, 64, &Value::from("Alix"));
         assert!(matches!(hot.data, Data::String(_)), "{:?}", hot.data);
-        assert_eq!(columns.get(7, 3), Some(Value::from("k3")));
+        assert_eq!(columns.get(7, 3).unwrap(), Some(Value::from("k3")));
     }
 
     /// Chunks of two kinds hold each row's own value, whichever kind came first, and a write of
@@ -2296,11 +3046,11 @@ mod tests {
             let written = Value::Bool(true);
             let hot = thawed(&mut columns, 128, &written);
             assert!(matches!(hot.data, Data::Values(_)), "{:?}", hot.data);
-            assert_eq!(columns.get(7, 0), Some(first.clone()));
-            assert_eq!(columns.get(7, 63), Some(first.clone()));
-            assert_eq!(columns.get(7, 64), Some(second.clone()));
-            assert_eq!(columns.get(7, 127), Some(second.clone()));
-            assert_eq!(columns.get(7, 128), Some(written));
+            assert_eq!(columns.get(7, 0).unwrap(), Some(first.clone()));
+            assert_eq!(columns.get(7, 63).unwrap(), Some(first.clone()));
+            assert_eq!(columns.get(7, 64).unwrap(), Some(second.clone()));
+            assert_eq!(columns.get(7, 127).unwrap(), Some(second.clone()));
+            assert_eq!(columns.get(7, 128).unwrap(), Some(written));
         }
         let mut columns = Columns::default();
         add_chunk(
@@ -2311,8 +3061,8 @@ mod tests {
         );
         let hot = thawed(&mut columns, 3, &Value::from("Gus"));
         assert!(matches!(hot.data, Data::Values(_)), "{:?}", hot.data);
-        assert_eq!(columns.get(7, 2), Some(Value::Int64(2)));
-        assert_eq!(columns.get(7, 3), Some(Value::from("Gus")));
+        assert_eq!(columns.get(7, 2).unwrap(), Some(Value::Int64(2)));
+        assert_eq!(columns.get(7, 3).unwrap(), Some(Value::from("Gus")));
     }
 
     /// A chunk with gaps keeps them: a row with no value is not read as a zero, in a typed column.
@@ -2326,9 +3076,9 @@ mod tests {
         add_chunk(&mut columns, 0, 64, &values);
         let hot = thawed(&mut columns, 70, &Value::Int64(1));
         assert!(matches!(hot.data, Data::Int64(_)), "{:?}", hot.data);
-        assert_eq!(columns.get(7, 3), Some(Value::Int64(103)));
-        assert_eq!(columns.get(7, 4), None);
-        assert_eq!(columns.get(7, 65), None);
+        assert_eq!(columns.get(7, 3).unwrap(), Some(Value::Int64(103)));
+        assert_eq!(columns.get(7, 4).unwrap(), None);
+        assert_eq!(columns.get(7, 65).unwrap(), None);
         assert!(!columns.by_key[&7].hot.get().unwrap().present.get(4));
     }
 
@@ -2373,9 +3123,9 @@ mod tests {
         let resident = columns.hot_bytes() + columns.cold_bytes();
 
         for (row, expected) in [(0, 0), (63, 63), (64, 64), (65_535, 65_535)] {
-            assert_eq!(columns.get(7, row), Some(Value::Int64(expected)));
+            assert_eq!(columns.get(7, row).unwrap(), Some(Value::Int64(expected)));
         }
-        assert_eq!(columns.get(7, 65_536), None);
+        assert_eq!(columns.get(7, 65_536).unwrap(), None);
         assert_eq!(
             columns.cold_count(),
             1,
@@ -2403,16 +3153,16 @@ mod tests {
                     (row == 300 + *offset as usize).then(|| value.clone())
                 })
             };
-            assert_eq!(columns.get(7, row), expected, "row {row}");
+            assert_eq!(columns.get(7, row).unwrap(), expected, "row {row}");
             assert_eq!(
-                columns.row(row).collect::<Vec<_>>(),
+                columns.row(row).collect::<Result<Vec<_>, _>>().unwrap(),
                 expected
                     .into_iter()
                     .map(|value| (7, value))
                     .collect::<Vec<_>>()
             );
         }
-        assert_eq!(columns.get(7, usize::MAX), None);
+        assert_eq!(columns.get(7, usize::MAX).unwrap(), None);
         assert_eq!(columns.cold_count(), 1);
         assert_eq!((columns.hot_bytes() + columns.cold_bytes()), resident);
     }
@@ -2430,14 +3180,17 @@ mod tests {
                 (64, Value::Int64(33)),
             ],
         );
-        assert_eq!(columns.get(7, 63), Some(Value::Int64(22)));
+        assert_eq!(columns.get(7, 63).unwrap(), Some(Value::Int64(22)));
         assert_eq!(columns.cold_count(), 1);
-        columns.set(7, 63, &Value::from("changed type"));
+        columns.set(7, 63, &Value::from("changed type")).unwrap();
         assert_eq!(columns.cold_count(), 0);
-        assert_eq!(columns.get(7, 0), Some(Value::Int64(11)));
-        assert_eq!(columns.get(7, 63), Some(Value::from("changed type")));
-        assert_eq!(columns.take(7, 64), Some(Value::Int64(33)));
-        assert_eq!(columns.get(7, 64), None);
+        assert_eq!(columns.get(7, 0).unwrap(), Some(Value::Int64(11)));
+        assert_eq!(
+            columns.get(7, 63).unwrap(),
+            Some(Value::from("changed type"))
+        );
+        assert_eq!(columns.take(7, 64).unwrap(), Some(Value::Int64(33)));
+        assert_eq!(columns.get(7, 64).unwrap(), None);
 
         let mut columns = Columns::default();
         add_chunk(
@@ -2446,10 +3199,10 @@ mod tests {
             2,
             &[(0, Value::Int64(11)), (1, Value::Int64(22))],
         );
-        assert_eq!(columns.take(7, 0), Some(Value::Int64(11)));
-        assert_eq!(columns.get(7, 1), Some(Value::Int64(22)));
-        columns.clear_row(1);
-        assert_eq!(columns.get(7, 1), None);
+        assert_eq!(columns.take(7, 0).unwrap(), Some(Value::Int64(11)));
+        assert_eq!(columns.get(7, 1).unwrap(), Some(Value::Int64(22)));
+        columns.clear_row(1).unwrap();
+        assert_eq!(columns.get(7, 1).unwrap(), None);
     }
 
     #[test]
@@ -2475,7 +3228,7 @@ mod tests {
                             } else {
                                 (4095, Value::Int64(4095))
                             };
-                            assert_eq!(columns.get(7, row), Some(expected));
+                            assert_eq!(columns.get(7, row).unwrap(), Some(expected));
                         }
                     });
                 }
@@ -2487,28 +3240,28 @@ mod tests {
     #[test]
     fn a_column_keeps_typed_values_and_turns_into_any_values_on_another_type() {
         let mut columns = Columns::default();
-        columns.set(7, 3, &Value::Int64(19));
-        columns.set(7, 0, &Value::Int64(88));
-        assert_eq!(columns.get(7, 3), Some(Value::Int64(19)));
-        assert_eq!(columns.get(7, 1), None, "a row without a value");
-        columns.set(7, 5, &Value::from("Amsterdam"));
+        columns.set(7, 3, &Value::Int64(19)).unwrap();
+        columns.set(7, 0, &Value::Int64(88)).unwrap();
+        assert_eq!(columns.get(7, 3).unwrap(), Some(Value::Int64(19)));
+        assert_eq!(columns.get(7, 1).unwrap(), None, "a row without a value");
+        columns.set(7, 5, &Value::from("Amsterdam")).unwrap();
         assert_eq!(
-            columns.get(7, 0),
+            columns.get(7, 0).unwrap(),
             Some(Value::Int64(88)),
             "kept on the change"
         );
-        assert_eq!(columns.get(7, 5), Some(Value::from("Amsterdam")));
-        assert_eq!(columns.take(7, 3), Some(Value::Int64(19)));
-        assert_eq!(columns.get(7, 3), None);
-        assert_eq!(columns.take(7, 3), None);
-        columns.set(8, 2, &Value::Bool(false));
-        columns.set(8, 4, &Value::Bool(true));
+        assert_eq!(columns.get(7, 5).unwrap(), Some(Value::from("Amsterdam")));
+        assert_eq!(columns.take(7, 3).unwrap(), Some(Value::Int64(19)));
+        assert_eq!(columns.get(7, 3).unwrap(), None);
+        assert_eq!(columns.take(7, 3).unwrap(), None);
+        columns.set(8, 2, &Value::Bool(false)).unwrap();
+        columns.set(8, 4, &Value::Bool(true)).unwrap();
         assert_eq!(
-            columns.get(8, 2),
+            columns.get(8, 2).unwrap(),
             Some(Value::Bool(false)),
             "a false value is present"
         );
-        let mut row: Vec<(u32, Value)> = columns.row(0).collect();
+        let mut row: Vec<(u32, Value)> = columns.row(0).collect::<Result<_, _>>().unwrap();
         row.sort_by_key(|(key, _)| *key);
         assert_eq!(row, [(7, Value::Int64(88))]);
     }
@@ -2516,13 +3269,13 @@ mod tests {
     #[test]
     fn an_emptied_column_takes_the_type_of_its_next_value() {
         let mut columns = Columns::default();
-        columns.set(1, 0, &Value::Int64(3));
-        columns.take(1, 0);
-        columns.set(1, 0, &Value::from("Gus"));
-        assert_eq!(columns.get(1, 0), Some(Value::from("Gus")));
-        columns.set(1, 1, &Value::Null);
+        columns.set(1, 0, &Value::Int64(3)).unwrap();
+        columns.take(1, 0).unwrap();
+        columns.set(1, 0, &Value::from("Gus")).unwrap();
+        assert_eq!(columns.get(1, 0).unwrap(), Some(Value::from("Gus")));
+        columns.set(1, 1, &Value::Null).unwrap();
         assert_eq!(
-            columns.get(1, 1),
+            columns.get(1, 1).unwrap(),
             Some(Value::Null),
             "a null is a value the row holds"
         );
@@ -2531,7 +3284,7 @@ mod tests {
     /// The values of `key` every row shows to `read`, in row order.
     fn visible(columns: &Columns, key: u32, read: super::Read) -> Vec<Value> {
         (0..8)
-            .filter_map(|row| columns.get_at(key, row, read))
+            .filter_map(|row| columns.get_at(key, row, read).unwrap())
             .collect()
     }
 
@@ -2588,7 +3341,7 @@ mod tests {
         let mut live = visible(columns, 0, super::Read::At(u64::MAX >> 2));
         live.sort_by(|a, b| compare_for_range(a, b).expect("one kind"));
         let live = live.first().cloned().zip(live.last().cloned());
-        let hot = columns.by_key[&0].hot();
+        let hot = columns.by_key[&0].hot().unwrap();
         (live, hot.bound_range())
     }
 
@@ -2612,7 +3365,7 @@ mod tests {
             let mut columns = Columns::default();
             // Rows 0..8 hold 10, 20, ..., 80, written with no reader to keep anything for.
             for (row, rank) in (0..8).zip((10..=80).step_by(10)) {
-                columns.write(0, row, Some(&make(rank)), None);
+                columns.write(0, row, Some(&make(rank)), None).unwrap();
             }
             let probes: Vec<Value> = (0..=20).map(|rank| make(rank * 5)).collect();
             let old = super::Read::At(3);
@@ -2624,25 +3377,33 @@ mod tests {
             check(&columns, 3, "written");
 
             // The greatest value (80, row 7) is overwritten with 45 and committed at 4.
-            columns.write(0, 7, Some(&make(45)), Some((pending(19), 3)));
-            columns.stamp(0, 7, pending(19), 4);
+            columns
+                .write(0, 7, Some(&make(45)), Some((pending(19), 3)))
+                .unwrap();
+            columns.stamp(0, 7, pending(19), 4).unwrap();
             check(&columns, 4, "the greatest overwritten");
 
             // The least value (10, row 0) is taken out and committed at 5.
-            columns.write(0, 0, None, Some((pending(21), 4)));
-            columns.stamp(0, 0, pending(21), 5);
+            columns.write(0, 0, None, Some((pending(21), 4))).unwrap();
+            columns.stamp(0, 0, pending(21), 5).unwrap();
             check(&columns, 5, "the least taken out");
 
             // A new greatest (99, row 3) is written and rolled back.
-            columns.write(0, 3, Some(&make(99)), Some((pending(22), 5)));
-            assert!(columns.undo(0, 3, pending(22)), "the rollback");
+            columns
+                .write(0, 3, Some(&make(99)), Some((pending(22), 5)))
+                .unwrap();
+            assert!(columns.undo(0, 3, pending(22)).unwrap(), "the rollback");
             check(&columns, 5, "a new greatest rolled back");
 
             // A new least (5, row 4) is committed at 6, then overwritten with 50 at 7.
-            columns.write(0, 4, Some(&make(5)), Some((pending(23), 5)));
-            columns.stamp(0, 4, pending(23), 6);
-            columns.write(0, 4, Some(&make(50)), Some((pending(24), 6)));
-            columns.stamp(0, 4, pending(24), 7);
+            columns
+                .write(0, 4, Some(&make(5)), Some((pending(23), 5)))
+                .unwrap();
+            columns.stamp(0, 4, pending(23), 6).unwrap();
+            columns
+                .write(0, 4, Some(&make(50)), Some((pending(24), 6)))
+                .unwrap();
+            columns.stamp(0, 4, pending(24), 7).unwrap();
             check(&columns, 7, "a new least, then overwritten");
 
             // The old reader ends; every kept version is collected.
@@ -2652,7 +3413,7 @@ mod tests {
             assert_eq!(bound, live, "{family}: the bound once nothing is kept");
 
             // The row holding the greatest (70, row 6) is deleted and collapsed.
-            columns.clear_row(6);
+            columns.clear_row(6).unwrap();
             columns.collect(9);
             check(&columns, 9, "the greatest's row collapsed");
             let (live, bound) = live_and_bound(&columns);
@@ -2684,14 +3445,17 @@ mod tests {
         for (family, make) in families {
             let mut columns = Columns::default();
             for (row, rank) in (0..4).zip((10..=40).step_by(10)) {
-                columns.write(0, row, Some(&make(rank)), None);
+                columns.write(0, row, Some(&make(rank)), None).unwrap();
             }
             let probes: Vec<Value> = (0..=20).map(|rank| make(rank * 5)).collect();
-            let bound = |columns: &Columns, key: u32| columns.by_key[&key].hot().bound_range();
+            let bound =
+                |columns: &Columns, key: u32| columns.by_key[&key].hot().unwrap().bound_range();
 
             // The greatest (40, row 3) grows to 45: the reader at 3 still sees 40, inside.
-            columns.write(0, 3, Some(&make(45)), Some((pending(31), 3)));
-            columns.stamp(0, 3, pending(31), 4);
+            columns
+                .write(0, 3, Some(&make(45)), Some((pending(31), 3)))
+                .unwrap();
+            columns.stamp(0, 3, pending(31), 4).unwrap();
             assert_eq!(
                 bound(&columns, 0),
                 Some((make(10), make(45))),
@@ -2701,8 +3465,10 @@ mod tests {
             assert_no_wrong_prune(&columns, 0, super::Read::At(4), &probes, family);
 
             // The least (10, row 0) falls to 5.
-            columns.write(0, 0, Some(&make(5)), Some((pending(32), 4)));
-            columns.stamp(0, 0, pending(32), 5);
+            columns
+                .write(0, 0, Some(&make(5)), Some((pending(32), 4)))
+                .unwrap();
+            columns.stamp(0, 0, pending(32), 5).unwrap();
             assert_eq!(
                 bound(&columns, 0),
                 Some((make(5), make(45))),
@@ -2710,8 +3476,10 @@ mod tests {
             );
 
             // The greatest written again with the same value.
-            columns.write(0, 3, Some(&make(45)), Some((pending(33), 5)));
-            columns.stamp(0, 3, pending(33), 6);
+            columns
+                .write(0, 3, Some(&make(45)), Some((pending(33), 5)))
+                .unwrap();
+            columns.stamp(0, 3, pending(33), 6).unwrap();
             assert_eq!(
                 bound(&columns, 0),
                 Some((make(5), make(45))),
@@ -2720,8 +3488,10 @@ mod tests {
 
             // The greatest moves inward: that side is stale, so nothing a reader sees is
             // pruned, while the live least side still prunes below 5.
-            columns.write(0, 3, Some(&make(44)), Some((pending(34), 6)));
-            columns.stamp(0, 3, pending(34), 7);
+            columns
+                .write(0, 3, Some(&make(44)), Some((pending(34), 6)))
+                .unwrap();
+            columns.stamp(0, 3, pending(34), 7).unwrap();
             assert_eq!(
                 bound(&columns, 0),
                 None,
@@ -2749,7 +3519,7 @@ mod tests {
             // A column of one row: the row is both sides, so only an equal value keeps the
             // bound, and a greater or a smaller one makes it stale. A reader at the epoch
             // before each write sees the value the write replaced, which is never pruned.
-            columns.write(1, 0, Some(&make(10)), None);
+            columns.write(1, 0, Some(&make(10)), None).unwrap();
             let steps = [
                 ("an equal", 10, true),
                 ("a greater", 11, false),
@@ -2761,8 +3531,10 @@ mod tests {
                     bound(&columns, 1).is_some(),
                     "{family}: one row, before {step} value"
                 );
-                columns.write(1, 0, Some(&make(rank)), Some((pending(40 + epoch), epoch)));
-                columns.stamp(1, 0, pending(40 + epoch), epoch + 1);
+                columns
+                    .write(1, 0, Some(&make(rank)), Some((pending(40 + epoch), epoch)))
+                    .unwrap();
+                columns.stamp(1, 0, pending(40 + epoch), epoch + 1).unwrap();
                 assert_eq!(
                     bound(&columns, 1).is_some(),
                     keeps,

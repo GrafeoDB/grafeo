@@ -222,6 +222,39 @@ mod tests {
         a_write_that_fails_before_its_group_is_logged_rolls_back(Write::PrivateDirect);
     }
 
+    /// A commit whose sync failed leaves nothing of the database once it is dropped (#712): its
+    /// close fails, and after the drop no one holds the store, whatever kept the commit that did
+    /// not complete, and the file reopens. For each kind of write.
+    #[test]
+    fn a_failed_sync_leaves_nothing_of_the_database_after_its_drop() {
+        for write in [
+            Write::Transaction,
+            Write::Statement,
+            Write::PrivateDirect,
+            Write::Direct,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, error) = fail_at(dir.path(), write, "wal:sync");
+            drop(error);
+            #[expect(deprecated, reason = "the store, held weakly, shows who else holds it")]
+            let store = std::sync::Arc::downgrade(&db.store().unwrap());
+            let path = the_path_of(&db);
+            assert!(db.close().is_err(), "{write:?}: close() reports the commit");
+            drop(db);
+            assert!(
+                store.upgrade().is_none(),
+                "{write:?}: something holds the store past the drop"
+            );
+            let reopened = open(&path);
+            assert_eq!(
+                people(&reopened),
+                vec![Value::from("Alix"), Value::from("Mia")],
+                "{write:?}"
+            );
+            reopened.close().unwrap();
+        }
+    }
+
     #[test]
     fn a_transaction_whose_sync_fails_has_an_unknown_outcome() {
         a_write_whose_sync_fails_has_an_unknown_outcome(Write::Transaction, "wal:sync");

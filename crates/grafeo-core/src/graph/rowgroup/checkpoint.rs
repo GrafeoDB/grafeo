@@ -78,6 +78,11 @@ impl ColumnMarks {
         self.0.is_empty()
     }
 
+    /// Whether column `id` changed.
+    pub(super) fn contains(&self, id: u32) -> bool {
+        self.0.get(id as usize).is_some_and(|vectors| *vectors != 0)
+    }
+
     /// The heap bytes of its marks.
     pub(super) fn heap_bytes(&self) -> usize {
         self.0.capacity() * std::mem::size_of::<u32>()
@@ -105,28 +110,51 @@ impl ColumnMarks {
     }
 }
 
+/// Which adjacency of a row group's nodes changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AdjacencyMarks {
+    /// The nodes' outgoing adjacency changed.
+    outgoing: bool,
+    /// The nodes' incoming adjacency changed.
+    incoming: bool,
+}
+
 /// What changed in a row group since its store's baseline image.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Marks {
     /// Rows were created or deleted: every chunk of the group changes.
     pub(super) rows: bool,
-    /// The nodes' outgoing adjacency changed.
-    pub(super) outgoing: bool,
-    /// The nodes' incoming adjacency changed.
-    pub(super) incoming: bool,
+    /// The nodes' adjacency that changed.
+    adjacency: AdjacencyMarks,
     /// The property keys whose values changed, by key id.
     pub(super) keys: ColumnMarks,
     /// The labels whose rows changed, by label id (node groups only).
     pub(super) labels: ColumnMarks,
+    /// A collect settled a vector of the group, took rows out of it or
+    /// dropped what its chains kept, since the baseline (node groups only):
+    /// the index sections write its pieces again, so no collected node stays
+    /// in one. The LPG section's state at its epoch is the same, so it
+    /// ignores this (see [`lpg_unchanged`](Self::lpg_unchanged)).
+    pub(super) settled: bool,
 }
 
 impl Marks {
     /// Marks the nodes' outgoing (`outgoing`) or incoming adjacency changed.
     pub(super) fn mark_adjacency(&mut self, outgoing: bool) {
         if outgoing {
-            self.outgoing = true;
+            self.adjacency.outgoing = true;
         } else {
-            self.incoming = true;
+            self.adjacency.incoming = true;
+        }
+    }
+
+    /// Whether the nodes' outgoing (`outgoing`) or incoming adjacency
+    /// changed.
+    pub(super) fn adjacency_changed(&self, outgoing: bool) -> bool {
+        if outgoing {
+            self.adjacency.outgoing
+        } else {
+            self.adjacency.incoming
         }
     }
 
@@ -135,11 +163,16 @@ impl Marks {
         self.keys.heap_bytes() + self.labels.heap_bytes()
     }
 
-    /// Whether nothing changed.
+    /// Whether nothing changed, for the LPG section or the index sections.
     pub(super) fn is_empty(&self) -> bool {
+        self.lpg_unchanged() && !self.settled
+    }
+
+    /// Whether nothing the LPG section writes changed: a collect that
+    /// settled the group leaves its state at every later epoch as it was.
+    pub(super) fn lpg_unchanged(&self) -> bool {
         !self.rows
-            && !self.outgoing
-            && !self.incoming
+            && self.adjacency == AdjacencyMarks::default()
             && self.keys.is_empty()
             && self.labels.is_empty()
     }
@@ -160,6 +193,10 @@ pub(super) struct GraphMarks {
     pub(super) next_edge_id: u64,
     /// The next ids of the label, edge type and property key dictionaries.
     pub(super) next_names: [u32; 3],
+    /// The graph's vector indexes, each with the row groups its writes
+    /// touched since the checkpoint before (none for a copy).
+    #[cfg(feature = "vector-index")]
+    pub(super) vectors: Vec<super::index::TakenVectorIndex>,
 }
 
 /// A graph of a [`CheckpointSnapshot`].
@@ -279,19 +316,58 @@ impl CheckpointSnapshot {
         self.epoch
     }
 
-    /// The image holding the section is written and active as `image`:
+    /// Whether a graph it took has a vector index: only then does the image
+    /// get a `VectorStore` section.
+    #[cfg(feature = "vector-index")]
+    #[must_use]
+    pub fn has_vector_indexes(&self) -> bool {
+        self.graphs
+            .iter()
+            .any(|graph| !graph.marks.vectors.is_empty())
+    }
+
+    /// The image holding the section is written and active as `published`
+    /// says:
     /// every graph's chunks are from now on those of `image`, and the marks
     /// its writes set since the snapshot are what changed since.
-    pub fn written_as(&self, image: ImageId) {
-        self.written.store(true, Ordering::Release);
+    ///
+    /// Each part nothing changed since the snapshot is read from `image`'s
+    /// chunks from now on, a part changed since from none (#713).
+    ///
+    /// # Errors
+    ///
+    /// Names a part on file the image holds no chunks for, which the remap
+    /// would leave unreadable: that graph keeps every part's chunks (the
+    /// graphs before it took the image's), and the caller takes no more
+    /// checkpoints, so the chunks they read stay where they are.
+    pub fn written_as(
+        &self,
+        published: &grafeo_common::storage::PublishedImage<'_>,
+    ) -> Result<(), String> {
         if !self.took_marks {
             // A copy's image is another file's: the graphs stay relative to
             // their own.
-            return;
+            self.written.store(true, Ordering::Release);
+            return Ok(());
         }
+        let chunks = (published.chunks)(grafeo_common::storage::SectionType::LpgStore);
+        let hidden = grafeo_common::testing::residency::take_hidden_graph();
         for graph in &self.graphs {
-            graph.store.inner.write().baseline = Some(image);
+            let placed = if hidden == Some(graph.id) {
+                super::remap::place_chunks(&[], graph.id)
+            } else {
+                super::remap::place_chunks(&chunks, graph.id)
+            };
+            let mut inner = graph.store.inner.write();
+            // Checked under the lock the remap holds, before any part changes.
+            if let Some(part) = inner.unplaced_on_file(&placed) {
+                return Err(format!("graph {} holds none for {part}", graph.id));
+            }
+            inner.baseline = Some(published.image);
+            inner.remap(placed);
         }
+        self.written.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// The checkpoint failed: the marks it took are gone, so no graph knows
@@ -311,6 +387,13 @@ impl Drop for CheckpointSnapshot {
     fn drop(&mut self) {
         if !self.written.load(Ordering::Acquire) {
             self.failed();
+        }
+        // The saves its vector indexes began end, the section written or not.
+        #[cfg(feature = "vector-index")]
+        for graph in &self.graphs {
+            for taken in &graph.marks.vectors {
+                graph.store.end_vector_save(&taken.saving);
+            }
         }
     }
 }
@@ -340,16 +423,24 @@ impl RowGroupStore {
             if !group.marks.is_empty() {
                 node_marks += group.marks.heap_bytes();
                 marks.nodes.insert(*index, std::mem::take(&mut group.marks));
+                // Its parts are not their chunks until the image this
+                // checkpoint writes is published (`written_as`).
+                group.diverged = true;
             }
         }
         for (index, group) in &mut inner.edges {
             if !group.marks.is_empty() {
                 edge_marks += group.marks.heap_bytes();
                 marks.edges.insert(*index, std::mem::take(&mut group.marks));
+                group.diverged = true;
             }
         }
         inner.account.moved_line(Line::NodeTables, node_marks, 0);
         inner.account.moved_line(Line::EdgeTables, edge_marks, 0);
+        #[cfg(feature = "vector-index")]
+        {
+            marks.vectors = inner.taken_vector_indexes(true);
+        }
         inner.settle();
         marks
     }
@@ -358,6 +449,8 @@ impl RowGroupStore {
     /// for a copy that writes every chunk (see
     /// [`CheckpointSnapshot::take_copy`]): the row groups keep their marks.
     fn copy_marks(&self) -> GraphMarks {
+        #[cfg(feature = "vector-index")]
+        let vectors = self.inner.write().taken_vector_indexes(false);
         let inner = self.inner.read();
         GraphMarks {
             baseline: None,
@@ -368,6 +461,8 @@ impl RowGroupStore {
                 inner.edge_types.next_id(),
                 inner.keys.next_id(),
             ],
+            #[cfg(feature = "vector-index")]
+            vectors,
             ..GraphMarks::default()
         }
     }
@@ -416,8 +511,8 @@ impl Inner {
     fn mark_edge_and_ends(&mut self, id: u64, ends: Option<(u64, u64)>) {
         self.mark_edge(id, |marks| marks.rows = true);
         if let Some((src, dst)) = ends {
-            self.mark_node(src, |marks| marks.outgoing = true);
-            self.mark_node(dst, |marks| marks.incoming = true);
+            self.mark_node(src, |marks| marks.mark_adjacency(true));
+            self.mark_node(dst, |marks| marks.mark_adjacency(false));
         }
     }
 
@@ -436,10 +531,11 @@ impl Inner {
                 (0, 0)
             }
             DataOp::DeleteEdge { id } => {
-                let ends = self.edge(id.as_u64()).map(|(group, row)| {
-                    let (src, dst, _) = group.ends(row);
-                    (src, dst)
-                });
+                // The delete loaded the edge's parts (`missing_for`).
+                let ends = match self.edge(id.as_u64()) {
+                    Ok(Some((group, row))) => group.ends(row).ok().map(|(src, dst, _)| (src, dst)),
+                    _ => None,
+                };
                 self.mark_edge_and_ends(id.as_u64(), ends);
                 (0, 0)
             }
@@ -489,17 +585,23 @@ impl Inner {
                 for (index, group) in self.edges.range_mut(first..=last) {
                     group.marks.rows = true;
                     let base = index * ROWS_PER_GROUP;
-                    for (row, _) in group.versions.rows() {
+                    // The bulk write made these parts: they are in memory.
+                    let (Some(versions), Some(group_ends)) =
+                        (group.versions.get(), group.ends.get())
+                    else {
+                        continue;
+                    };
+                    for (row, _) in versions.rows() {
                         let id = base + row as u64;
                         if range.ids.contains(&id) {
-                            let (src, dst, _) = group.ends(row);
+                            let (src, dst, _) = group_ends.at(row);
                             ends.push((src, dst));
                         }
                     }
                 }
                 for (src, dst) in ends {
-                    self.mark_node(src, |marks| marks.outgoing = true);
-                    self.mark_node(dst, |marks| marks.incoming = true);
+                    self.mark_node(src, |marks| marks.mark_adjacency(true));
+                    self.mark_node(dst, |marks| marks.mark_adjacency(false));
                 }
             }
         }
@@ -507,4 +609,4 @@ impl Inner {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

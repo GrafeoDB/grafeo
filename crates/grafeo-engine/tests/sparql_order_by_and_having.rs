@@ -144,3 +144,68 @@ fn an_aggregate_of_another_argument_is_its_own() {
     assert_eq!(rows.len(), 1, "the Person group has two names: {rows:?}");
     assert!(rows[0][0].contains("Person"), "{rows:?}");
 }
+
+/// A HAVING without a GROUP BY or an aggregate in the SELECT groups the
+/// solutions into one group (SPARQL 1.1, 18.2.4.1), an empty sequence too,
+/// and keeps that group only when the HAVING holds. It was ignored, so each
+/// solution was a row.
+#[test]
+fn a_having_alone_makes_one_group() {
+    let db = people();
+    for (having, rows) in [
+        ("COUNT(*) > 2", texts(&["1"])),
+        ("COUNT(*) > 3", Vec::new()),
+        ("MAX(?v) = 1300", texts(&["1"])),
+        ("SUM(?v) > 2000", Vec::new()),
+    ] {
+        let (columns, found) = run(
+            &db,
+            &format!("SELECT (1 AS ?one) WHERE {{ ?s <http://ex.org/v> ?v }} HAVING ({having})"),
+        );
+        assert_eq!(columns, ["one"], "{having}");
+        assert_eq!(found, rows, "{having}");
+    }
+    let (_, found) = run(
+        &db,
+        "SELECT (1 AS ?one) WHERE { ?s <http://ex.org/none> ?v } HAVING (COUNT(*) = 0)",
+    );
+    assert_eq!(found, texts(&["1"]), "no solutions are one group of none");
+}
+
+/// SPARQL 1.1 18.2.4.1 makes this query invalid (it projects an ungrouped
+/// variable); it answers with the ungrouped variable unbound: one row with
+/// `?s` null, and none when the HAVING fails.
+#[test]
+fn a_having_alone_with_a_plain_variable_gives_one_unbound_row() {
+    let db = people();
+    for (having, rows) in [
+        (
+            "COUNT(*) > 2",
+            vec![vec![grafeo_common::types::Value::Null]],
+        ),
+        ("COUNT(*) > 3", Vec::new()),
+    ] {
+        let query = format!("SELECT ?s WHERE {{ ?s <http://ex.org/v> ?v }} HAVING ({having})");
+        let result = db
+            .execute_sparql(&query)
+            .unwrap_or_else(|e| panic!("`{query}`: {e}"));
+        assert_eq!(result.columns, ["s"], "{having}");
+        assert_eq!(result.rows(), rows.as_slice(), "{having}");
+    }
+}
+
+/// SPARQL 1.1 18.2.4.1 makes this query invalid (it projects an ungrouped
+/// variable); it answers with the ungrouped column dropped: one row with the
+/// count, and none when a HAVING fails.
+#[test]
+fn an_aggregate_with_a_plain_variable_drops_its_column() {
+    let db = people();
+    for (having, rows) in [("", texts(&["3"])), (" HAVING (COUNT(*) > 3)", Vec::new())] {
+        let (columns, found) = run(
+            &db,
+            &format!("SELECT ?s (COUNT(*) AS ?c) WHERE {{ ?s <http://ex.org/v> ?v }}{having}"),
+        );
+        assert_eq!(columns, ["c"], "{having}");
+        assert_eq!(found, rows, "{having}");
+    }
+}

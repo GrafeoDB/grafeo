@@ -37,10 +37,12 @@ done < <(python3 "$SCRIPT_DIR/parse-thresholds.py" "$CONFIG")
 resolve_threshold() {
   local bench_name="$1"
   for pattern in "${!THRESHOLDS[@]}"; do
-    # Use bash pattern matching (fnmatch-style via case)
+    # Use bash pattern matching (fnmatch-style via case). critcmp names a
+    # benchmark of a group `group/function`: a pattern matches the whole name
+    # or the function.
     # shellcheck disable=SC2254
     case "$bench_name" in
-      $pattern)
+      $pattern | */$pattern)
         echo "${THRESHOLDS[$pattern]}"
         return
         ;;

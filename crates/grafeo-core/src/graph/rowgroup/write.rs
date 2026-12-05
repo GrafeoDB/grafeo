@@ -223,20 +223,25 @@ impl RowGroupStore {
     }
 
     /// Deletes all edges connected to a node (DETACH DELETE).
-    pub fn delete_node_edges(&self, node_id: NodeId) {
+    ///
+    /// # Errors
+    ///
+    /// Fails when a part the node's edges need is on file.
+    pub fn delete_node_edges(&self, node_id: NodeId) -> grafeo_common::utils::error::Result<()> {
         let now = self.now();
-        let edges: Vec<EdgeId> = {
-            let inner = self.inner.read();
-            inner
-                .adjacency(node_id, Direction::Both)
-                .into_iter()
-                .filter(|(_, edge)| inner.edge_visible(edge.as_u64(), now))
-                .map(|(_, edge)| edge)
-                .collect()
-        };
+        let edges: Vec<EdgeId> = self.read_with(|inner| {
+            let mut edges = Vec::new();
+            for (_, edge) in inner.adjacency(node_id, Direction::Both)? {
+                if inner.edge_visible(edge.as_u64(), now)? {
+                    edges.push(edge);
+                }
+            }
+            Ok(edges)
+        })?;
         for id in edges {
             let _deleted = self.write_now(&DataOp::DeleteEdge { id }, false);
         }
+        Ok(())
     }
 
     /// Deletes an edge. Returns `true` if the edge existed.

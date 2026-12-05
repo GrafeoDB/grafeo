@@ -1,0 +1,1225 @@
+//! Reading a row group's part back from the database file (#713).
+//!
+//! A read or a write that meets a part on file stops with [`Missing`]; the
+//! store then loads the part here, outside its lock, and runs the call
+//! again. A load takes the part's chunks under the read lock, fetches them
+//! through the database file ([`ChunkFetch`]) with the lock released,
+//! decodes them with the reader's own decoders (`section`), and installs the
+//! value under the write lock: a part a concurrent load put in first keeps
+//! its value ([`Installed::Raced`]), and a part a checkpoint gave other
+//! chunks meanwhile is read again from those ([`Installed::Moved`]).
+//!
+//! The chunks were checked when the section was read, and a fetch checks
+//! each one's CRC: the load decodes, it does not check again what only the
+//! open checks across parts.
+
+use bytes::Bytes;
+use grafeo_common::change::Table;
+use grafeo_common::storage::{ChunkFetch, SectionType};
+use grafeo_common::utils::error::{Error, Result};
+
+use super::adjacency::Adjacency;
+use super::adjacency_chunk;
+use super::bitset::Bitset;
+use super::residency::{ChunkRefs, Installed, Missing, PartKind, ResidencyCounters};
+use super::section::{id_rows, true_rows};
+use super::versions::Versions;
+use super::{EdgeEnds, Inner, RowGroupStore, locate};
+
+/// How many times one load reads chunks that a checkpoint moved before it
+/// gives up: each checkpoint that overtakes it costs one more read, and a
+/// load that keeps losing the race reports it instead of running on.
+const MAX_MOVES: usize = 64;
+
+/// The chunks a load reads for a part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reading {
+    /// The part's own chunks, rows ascending.
+    own: ChunkRefs,
+    /// For an edge group's ends, the source chunks its versions are read
+    /// from (they hold each edge's source); empty otherwise.
+    sources: ChunkRefs,
+}
+
+/// A part read from its chunks, to install.
+enum Loaded {
+    Versions(Versions),
+    Label(Bitset),
+    Chunk(Bytes),
+    Adjacency(Adjacency),
+    Ends(EdgeEnds),
+}
+
+impl Inner {
+    /// `missing`, or the `Whole` of its group when the file holds the
+    /// group's history: such a group loads as one.
+    fn whole_of(&self, missing: Missing) -> Missing {
+        let whole = match missing.table() {
+            Table::Nodes => self
+                .nodes
+                .get(&missing.group())
+                .is_some_and(|group| group.whole.is_some()),
+            Table::Edges => self
+                .edges
+                .get(&missing.group())
+                .is_some_and(|group| group.whole.is_some()),
+        };
+        if whole {
+            missing.with_kind(PartKind::Whole)
+        } else {
+            missing
+        }
+    }
+}
+
+impl Inner {
+    /// What a load of `missing` reads, under the read lock: `None` when the
+    /// part is in memory now (or its group is gone).
+    fn reading(&self, missing: Missing) -> Option<Reading> {
+        let own = |refs: &ChunkRefs| {
+            Some(Reading {
+                own: refs.clone(),
+                sources: ChunkRefs::new(),
+            })
+        };
+        match missing.table() {
+            Table::Nodes => {
+                let group = self.nodes.get(&missing.group())?;
+                match missing.kind() {
+                    PartKind::Versions => {
+                        (!group.versions.is_resident()).then(|| own(group.versions.refs()))?
+                    }
+                    PartKind::Label(label) => {
+                        let part = group.labels.get(&label)?;
+                        (!part.is_resident()).then(|| own(part.refs()))?
+                    }
+                    PartKind::Adjacency { outgoing } => {
+                        let part = if outgoing {
+                            &group.outgoing
+                        } else {
+                            &group.incoming
+                        };
+                        (!part.is_resident()).then(|| own(part.refs()))?
+                    }
+                    PartKind::ColumnChunk { key, chunk } => {
+                        let file = group.columns.chunk_on_file(key, chunk)?;
+                        Some(Reading {
+                            own: std::iter::once(file).collect(),
+                            sources: ChunkRefs::new(),
+                        })
+                    }
+                    PartKind::Ends | PartKind::Whole => None,
+                }
+            }
+            Table::Edges => {
+                let group = self.edges.get(&missing.group())?;
+                match missing.kind() {
+                    PartKind::Versions => {
+                        (!group.versions.is_resident()).then(|| own(group.versions.refs()))?
+                    }
+                    // One read of the group gives both: a checkpoint cannot
+                    // pair an old target chunk with a new source chunk.
+                    PartKind::Ends => (!group.ends.is_resident()).then(|| Reading {
+                        own: group.ends.refs().clone(),
+                        sources: group.versions.refs().clone(),
+                    }),
+                    PartKind::ColumnChunk { key, chunk } => {
+                        let file = group.columns.chunk_on_file(key, chunk)?;
+                        Some(Reading {
+                            own: std::iter::once(file).collect(),
+                            sources: ChunkRefs::new(),
+                        })
+                    }
+                    PartKind::Label(_) | PartKind::Adjacency { .. } | PartKind::Whole => None,
+                }
+            }
+        }
+    }
+
+    /// Puts `loaded`, read as `reading` says, into its part.
+    fn install(
+        &mut self,
+        missing: Missing,
+        reading: &Reading,
+        loaded: Loaded,
+    ) -> Result<Installed> {
+        // A load changes what a group holds behind an open bracket's reading.
+        self.close_bracket();
+        let installed = match (missing.table(), loaded) {
+            (Table::Nodes, loaded) => {
+                let Some(group) = self.nodes.get_mut(&missing.group()) else {
+                    return Ok(Installed::Raced);
+                };
+                let held = group.lines();
+                let installed = match (missing.kind(), loaded) {
+                    (PartKind::Versions, Loaded::Versions(versions)) => {
+                        group.versions.install(&reading.own, versions)
+                    }
+                    (PartKind::Label(label), Loaded::Label(bits)) => {
+                        match group.labels.get_mut(&label) {
+                            Some(part) => part.install(&reading.own, bits),
+                            None => Installed::Raced,
+                        }
+                    }
+                    (PartKind::Adjacency { outgoing }, Loaded::Adjacency(adjacency)) => {
+                        let part = if outgoing {
+                            &mut group.outgoing
+                        } else {
+                            &mut group.incoming
+                        };
+                        part.install(&reading.own, adjacency)
+                    }
+                    (PartKind::ColumnChunk { key, chunk }, Loaded::Chunk(bytes)) => {
+                        group
+                            .columns
+                            .install_chunk(key, chunk, &reading.own[0], bytes)?
+                    }
+                    _ => return Err(Error::Internal(format!("{missing}: read as another part"))),
+                };
+                if installed == Installed::Done {
+                    group.label_bytes = group.label_bytes_now();
+                }
+                self.account.moved(&held, &group.lines());
+                installed
+            }
+            (Table::Edges, loaded) => {
+                let Some(group) = self.edges.get_mut(&missing.group()) else {
+                    return Ok(Installed::Raced);
+                };
+                let held = group.lines();
+                let installed = match (missing.kind(), loaded) {
+                    (PartKind::Versions, Loaded::Versions(versions)) => {
+                        group.versions.install(&reading.own, versions)
+                    }
+                    (PartKind::Ends, Loaded::Ends(ends)) => {
+                        if group.versions.refs() == &reading.sources {
+                            group.ends.install(&reading.own, ends)
+                        } else if group.ends.is_resident() {
+                            Installed::Raced
+                        } else {
+                            Installed::Moved
+                        }
+                    }
+                    (PartKind::ColumnChunk { key, chunk }, Loaded::Chunk(bytes)) => {
+                        group
+                            .columns
+                            .install_chunk(key, chunk, &reading.own[0], bytes)?
+                    }
+                    _ => return Err(Error::Internal(format!("{missing}: read as another part"))),
+                };
+                self.account.moved(&held, &group.lines());
+                installed
+            }
+        };
+        if installed == Installed::Done {
+            self.on_file = self.on_file.saturating_sub(1);
+            // The grants cover what the load put in memory.
+            self.settle();
+        }
+        Ok(installed)
+    }
+}
+
+/// Fetches `refs` from `files`, counting each.
+fn fetch(
+    files: &dyn ChunkFetch,
+    refs: &ChunkRefs,
+    counters: &ResidencyCounters,
+) -> Result<Vec<Bytes>> {
+    refs.iter()
+        .map(|chunk| {
+            ResidencyCounters::add(&counters.chunks_fetched, 1);
+            files.fetch(SectionType::LpgStore, &chunk.meta, chunk.place)
+        })
+        .collect()
+}
+
+/// Decodes the part `missing` names from its chunks, `own` and `sources` as
+/// [`Reading`] holds them, keeping the rows of its store group only (a
+/// chunk of a file row group may run into the next store group).
+fn decode(
+    missing: Missing,
+    reading: &Reading,
+    own: &[Bytes],
+    sources: &[Bytes],
+    max_rows: u32,
+) -> std::result::Result<Loaded, String> {
+    let group = missing.group();
+    let in_group = |id: u64| {
+        let (at, row) = locate(id);
+        (at == group).then_some(row)
+    };
+    let chunks = || reading.own.iter().zip(own);
+    match missing.kind() {
+        PartKind::Versions => {
+            let mut versions = Versions::default();
+            for (chunk, bytes) in chunks() {
+                let ids: Vec<u64> = match missing.table() {
+                    Table::Nodes => true_rows(bytes, &chunk.meta)?,
+                    Table::Edges => id_rows(bytes, &chunk.meta)?
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect(),
+                };
+                for row in ids.into_iter().filter_map(in_group) {
+                    versions.set_always(row);
+                }
+            }
+            Ok(Loaded::Versions(versions))
+        }
+        PartKind::Label(_) => {
+            let mut bits = Bitset::default();
+            for (chunk, bytes) in chunks() {
+                for row in true_rows(bytes, &chunk.meta)?
+                    .into_iter()
+                    .filter_map(in_group)
+                {
+                    bits.set(row);
+                }
+            }
+            Ok(Loaded::Label(bits))
+        }
+        PartKind::ColumnChunk { .. } => own
+            .first()
+            .cloned()
+            .map(Loaded::Chunk)
+            .ok_or_else(|| "a column chunk without its bytes".to_string()),
+        PartKind::Adjacency { .. } => {
+            let mut adjacency = Adjacency::default();
+            for (chunk, bytes) in chunks() {
+                let decoded = adjacency_chunk::decode(bytes, chunk.meta.row_count, max_rows)
+                    .map_err(|error| error.to_string())?;
+                if chunk.meta.column_id > 0 {
+                    // A piece continues the list of its row, which the chunk
+                    // before it began (the open checked the order).
+                    if let Some(list) = decoded.lists.into_iter().next() {
+                        adjacency.extend_last_sorted(list);
+                    }
+                    continue;
+                }
+                for (offset, list) in decoded.lists.into_iter().enumerate() {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    if let Some(row) = in_group(chunk.meta.row_start + offset as u64) {
+                        adjacency.push_sorted(row, list);
+                    }
+                }
+            }
+            adjacency.shrink_to_fit();
+            Ok(Loaded::Adjacency(adjacency))
+        }
+        PartKind::Ends => {
+            // The sources come from the versions' chunks, the targets and
+            // types from the part's own, chunk for chunk in the same order.
+            let mut ends = EdgeEnds::default();
+            let sources: Vec<(u64, u64)> = reading
+                .sources
+                .iter()
+                .zip(sources)
+                .map(|(chunk, bytes)| id_rows(bytes, &chunk.meta))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            let mut targets = Vec::with_capacity(sources.len());
+            let mut types = Vec::with_capacity(sources.len());
+            for (chunk, bytes) in chunks() {
+                let rows = id_rows(bytes, &chunk.meta)?;
+                if chunk.meta.column_id == super::section::COLUMN_TARGET {
+                    targets.extend(rows);
+                } else {
+                    types.extend(rows);
+                }
+            }
+            if targets.len() != sources.len() || types.len() != sources.len() {
+                return Err(format!(
+                    "{} sources, {} targets and {} types",
+                    sources.len(),
+                    targets.len(),
+                    types.len()
+                ));
+            }
+            for ((&(id, src), &(_, dst)), &(_, edge_type)) in
+                sources.iter().zip(&targets).zip(&types)
+            {
+                let Some(row) = in_group(id) else {
+                    continue;
+                };
+                let edge_type = u32::try_from(edge_type)
+                    .map_err(|_| format!("edge {id} has type {edge_type}"))?;
+                ends.put(row, src, dst, edge_type);
+            }
+            Ok(Loaded::Ends(ends))
+        }
+        PartKind::Whole => Err("a whole group is read by `load_whole`".to_string()),
+    }
+}
+
+impl RowGroupStore {
+    /// Loads `missing` from the database file and installs it; the caller
+    /// runs again.
+    ///
+    /// # Errors
+    ///
+    /// The fetch's corruption or I/O error, or a decode that fails, naming
+    /// the database file; an internal error for a store without a file or a
+    /// load a checkpoint keeps overtaking.
+    pub(super) fn load(&self, missing: Missing) -> Result<()> {
+        let Some(files) = self.files() else {
+            return Err(Error::Internal(format!(
+                "{missing}, and the store has no database file to read it from"
+            )));
+        };
+        let missing = self.inner.read().whole_of(missing);
+        if missing.kind() == PartKind::Whole {
+            return self.load_whole(files.as_ref(), missing);
+        }
+        for _ in 0..MAX_MOVES {
+            let (reading, max_rows) = {
+                let inner = self.inner.read();
+                match inner.reading(missing) {
+                    None => return Ok(()),
+                    Some(reading) => (reading, inner.file_max_rows),
+                }
+            };
+            let fetched = fetch(files.as_ref(), &reading.own, &self.residency).and_then(|own| {
+                Ok((
+                    own,
+                    fetch(files.as_ref(), &reading.sources, &self.residency)?,
+                ))
+            });
+            let (own, sources) = match fetched {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    // A checkpoint may have moved the chunks and trimmed the
+                    // old ones: read the new ones.
+                    if self.inner.read().reading(missing).as_ref() != Some(&reading) {
+                        ResidencyCounters::add(&self.residency.moved_retries, 1);
+                        continue;
+                    }
+                    return Err(files.in_file(error));
+                }
+            };
+            let loaded =
+                match decode(missing, &reading, &own, &sources, max_rows).map_err(|what| {
+                    files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
+                })? {
+                    // A chunk in memory holds its grant, as the open's do.
+                    Loaded::Chunk(bytes) => {
+                        Loaded::Chunk(super::account::granted_chunk(bytes, self.memory.get()))
+                    }
+                    loaded => loaded,
+                };
+            grafeo_common::testing::residency::run_before_install();
+            match self.inner.write().install(missing, &reading, loaded)? {
+                Installed::Done => {
+                    ResidencyCounters::add(&self.residency.parts_loaded, 1);
+                    return Ok(());
+                }
+                Installed::Raced => {
+                    ResidencyCounters::add(&self.residency.duplicate_installs, 1);
+                    return Ok(());
+                }
+                Installed::Moved => ResidencyCounters::add(&self.residency.moved_retries, 1),
+            }
+        }
+        Err(Error::Internal(format!(
+            "{missing}: checkpoints moved its chunks {MAX_MOVES} times while it loaded"
+        )))
+    }
+}
+
+/// A row group read back whole from all its chunks.
+enum WholeGroup {
+    Nodes(Box<super::NodeGroup>),
+    Edges(Box<super::EdgeGroup>),
+}
+
+/// Builds the group `missing` names from `refs`, every chunk of it in file
+/// order, with the parts' own decoders and the reader's history restore.
+fn build_whole(
+    missing: Missing,
+    refs: &ChunkRefs,
+    bytes: &[Bytes],
+    max_rows: u32,
+    keeps_incoming: bool,
+    thaws: &super::account::ThawSink,
+) -> std::result::Result<WholeGroup, String> {
+    use grafeo_common::storage::{ChunkKind, ChunkNamespace};
+
+    let index = missing.group();
+    let nodes = missing.table() == Table::Nodes;
+    // The group's chunks by the part they hold.
+    let mut parts: std::collections::BTreeMap<PartKind, (ChunkRefs, Vec<Bytes>)> =
+        std::collections::BTreeMap::new();
+    let mut sources = (ChunkRefs::new(), Vec::new());
+    let mut properties = Vec::new();
+    let mut history = Vec::new();
+    for (chunk, bytes) in refs.iter().zip(bytes) {
+        let meta = &chunk.meta;
+        let kind = match (meta.kind, meta.namespace) {
+            (ChunkKind::History, _) => {
+                history.push((*meta, bytes.clone()));
+                continue;
+            }
+            (_, ChunkNamespace::NodeProperties | ChunkNamespace::EdgeProperties) => {
+                properties.push((*meta, bytes.clone()));
+                continue;
+            }
+            (_, ChunkNamespace::NodeStructure) => PartKind::Versions,
+            (_, ChunkNamespace::NodeLabels) => PartKind::Label(meta.column_id),
+            (_, ChunkNamespace::OutgoingAdjacency) => PartKind::Adjacency { outgoing: true },
+            (_, ChunkNamespace::IncomingAdjacency) if keeps_incoming => {
+                PartKind::Adjacency { outgoing: false }
+            }
+            (_, ChunkNamespace::IncomingAdjacency) => continue,
+            (_, ChunkNamespace::EdgeStructure)
+                if meta.column_id == super::section::COLUMN_SOURCE =>
+            {
+                sources.0.push(*chunk);
+                sources.1.push(bytes.clone());
+                PartKind::Versions
+            }
+            (_, ChunkNamespace::EdgeStructure) => PartKind::Ends,
+            _ => return Err(format!("a chunk a row group does not hold: {meta:?}")),
+        };
+        let entry = parts.entry(kind).or_default();
+        entry.0.push(*chunk);
+        entry.1.push(bytes.clone());
+    }
+    let part = |kind: PartKind| {
+        let (own, bytes) = parts.get(&kind).cloned().unwrap_or_default();
+        let ends = kind == PartKind::Ends;
+        let reading = Reading {
+            own,
+            sources: if ends {
+                sources.0.clone()
+            } else {
+                ChunkRefs::new()
+            },
+        };
+        let source_bytes: &[Bytes] = if ends { &sources.1 } else { &[] };
+        decode(
+            missing.with_kind(kind),
+            &reading,
+            &bytes,
+            source_bytes,
+            max_rows,
+        )
+    };
+    // The history's thaws are in the group's walk, which its install counts:
+    // reported to a sink of their own, then the store's from the install on.
+    let build_sink = super::account::ThawSink::scratch(missing.table());
+    let mut scratch = Inner::default();
+    if nodes {
+        let mut group = super::NodeGroup::new(index);
+        if let Loaded::Versions(versions) = part(PartKind::Versions)? {
+            group.versions = super::residency::Part::in_memory(versions);
+        }
+        for kind in parts.keys().copied().collect::<Vec<_>>() {
+            match (kind, part(kind)?) {
+                (PartKind::Label(label), Loaded::Label(bits)) => {
+                    group
+                        .labels
+                        .insert(label, super::residency::Part::in_memory(bits));
+                }
+                (PartKind::Adjacency { outgoing: true }, Loaded::Adjacency(adjacency)) => {
+                    group.outgoing = super::residency::Part::in_memory(adjacency);
+                }
+                (PartKind::Adjacency { outgoing: false }, Loaded::Adjacency(adjacency)) => {
+                    group.incoming = super::residency::Part::in_memory(adjacency);
+                }
+                _ => {}
+            }
+        }
+        add_properties(&mut group.columns, index, &properties, &build_sink)?;
+        scratch.nodes.insert(index, group);
+    } else {
+        let mut group = super::EdgeGroup::new(index);
+        if let Loaded::Versions(versions) = part(PartKind::Versions)? {
+            group.versions = super::residency::Part::in_memory(versions);
+        }
+        if let Loaded::Ends(ends) = part(PartKind::Ends)? {
+            group.ends = super::residency::Part::in_memory(ends);
+        }
+        add_properties(&mut group.columns, index, &properties, &build_sink)?;
+        scratch.edges.insert(index, group);
+    }
+    // The history, as the reader restores it, on the group alone: the
+    // chunks were checked against the dictionaries and the epoch at the open.
+    let mut kept = super::section::LoadedHistory::default();
+    for (meta, bytes) in &history {
+        super::section::read_history_into(&scratch, &mut kept, meta, bytes, u64::MAX, false)?;
+    }
+    kept.apply(&mut scratch)?;
+    let built = if nodes {
+        scratch.nodes.remove(&index).map(|mut group| {
+            group.columns.report_thaws_to(thaws);
+            group.retally();
+            WholeGroup::Nodes(Box::new(group))
+        })
+    } else {
+        scratch.edges.remove(&index).map(|mut group| {
+            group.columns.report_thaws_to(thaws);
+            group.retally();
+            WholeGroup::Edges(Box::new(group))
+        })
+    };
+    built.ok_or_else(|| "the group left its scratch store".to_string())
+}
+
+/// Adds a whole group's property chunks to its columns as the reader does:
+/// a chunk inside the group stays as its bytes, one that runs into the next
+/// group is decoded into the values of this group's rows.
+fn add_properties(
+    columns: &mut super::column::Columns,
+    index: u64,
+    properties: &[(grafeo_common::storage::ChunkMeta, Bytes)],
+    thaws: &super::account::ThawSink,
+) -> std::result::Result<(), String> {
+    use crate::codec::column_chunk::decode_column_chunk_bytes;
+
+    for (meta, bytes) in properties {
+        let decoded = decode_column_chunk_bytes(bytes, meta.codec, meta.row_count)
+            .map_err(|error| error.to_string())?;
+        let end = meta.row_start + u64::from(meta.row_count) - 1;
+        let (group, first_row) = locate(meta.row_start);
+        if group == index && locate(end).0 == index {
+            let decoded_bytes = super::column::decoded_size(first_row, &decoded.values);
+            columns.add_cold_reporting(
+                meta.column_id,
+                first_row,
+                meta.row_count,
+                meta.codec,
+                bytes.clone(),
+                Some(thaws.clone()),
+                decoded_bytes,
+                None,
+            );
+            continue;
+        }
+        for (offset, value) in decoded.values {
+            let (at, row) = locate(meta.row_start + u64::from(offset));
+            if at == index {
+                columns
+                    .set(meta.column_id, row, &value)
+                    .map_err(|missing| missing.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Inner {
+    /// The `whole` chunks of the group `missing` names while it is on file.
+    fn whole_on_file(&self, missing: Missing) -> Option<ChunkRefs> {
+        match missing.table() {
+            Table::Nodes => self
+                .nodes
+                .get(&missing.group())
+                .filter(|group| !group.versions.is_resident())
+                .and_then(|group| group.whole.clone()),
+            Table::Edges => self
+                .edges
+                .get(&missing.group())
+                .filter(|group| !group.versions.is_resident())
+                .and_then(|group| group.whole.clone()),
+        }
+    }
+
+    /// Swaps in a group read back whole, when it is still on file and read
+    /// from `refs`; lists its vectors.
+    fn install_whole(
+        &mut self,
+        missing: Missing,
+        refs: &ChunkRefs,
+        built: WholeGroup,
+    ) -> Installed {
+        self.close_bracket();
+        let found = match missing.table() {
+            Table::Nodes => self.nodes.get(&missing.group()).map(|group| {
+                (
+                    group.versions.is_resident(),
+                    group.whole.as_ref() == Some(refs),
+                    group.walk_lines(),
+                    group.listed,
+                )
+            }),
+            Table::Edges => self.edges.get(&missing.group()).map(|group| {
+                (
+                    group.versions.is_resident(),
+                    group.whole.as_ref() == Some(refs),
+                    group.walk_lines(),
+                    group.listed,
+                )
+            }),
+        };
+        let (held, before) = match found {
+            None | Some((true, _, _, _)) => return Installed::Raced,
+            Some((false, false, _, _)) => return Installed::Moved,
+            Some((false, true, held, before)) => (held, before),
+        };
+        let after = match built {
+            WholeGroup::Nodes(mut group) => {
+                let Some(old) = self.nodes.get_mut(&missing.group()) else {
+                    return Installed::Raced;
+                };
+                group.marks = std::mem::take(&mut old.marks);
+                group.whole = old.whole.take();
+                group.listed = before;
+                *old = *group;
+                old.walk_lines()
+            }
+            WholeGroup::Edges(mut group) => {
+                let Some(old) = self.edges.get_mut(&missing.group()) else {
+                    return Installed::Raced;
+                };
+                group.marks = std::mem::take(&mut old.marks);
+                group.whole = old.whole.take();
+                group.listed = before;
+                *old = *group;
+                old.walk_lines()
+            }
+        };
+        self.account.moved(&held, &after);
+        self.relist_group(missing.table() == Table::Nodes, missing.group(), before);
+        self.on_file = self.on_file.saturating_sub(1);
+        // The grants cover what the load put in memory.
+        self.settle();
+        Installed::Done
+    }
+}
+
+impl RowGroupStore {
+    /// Loads a group the file holds `History` chunks of, as one part.
+    fn load_whole(&self, files: &dyn ChunkFetch, missing: Missing) -> Result<()> {
+        for _ in 0..MAX_MOVES {
+            let (refs, max_rows, keeps_incoming, thaws) = {
+                let inner = self.inner.read();
+                let Some(refs) = inner.whole_on_file(missing) else {
+                    return Ok(());
+                };
+                (
+                    refs,
+                    inner.file_max_rows,
+                    inner.keeps_incoming(),
+                    inner.account.sink(missing.table()),
+                )
+            };
+            let bytes = match fetch(files, &refs, &self.residency) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if self.inner.read().whole_on_file(missing).as_ref() != Some(&refs) {
+                        ResidencyCounters::add(&self.residency.moved_retries, 1);
+                        continue;
+                    }
+                    return Err(files.in_file(error));
+                }
+            };
+            let built = build_whole(missing, &refs, &bytes, max_rows, keeps_incoming, &thaws)
+                .map_err(|what| {
+                    files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
+                })?;
+            grafeo_common::testing::residency::run_before_install();
+            let installed = self.inner.write().install_whole(missing, &refs, built);
+            match installed {
+                Installed::Done => {
+                    ResidencyCounters::add(&self.residency.parts_loaded, 1);
+                    ResidencyCounters::add(&self.residency.wholes_loaded, 1);
+                    if !self.inner.read().listed.is_empty() {
+                        self.note_listed();
+                    }
+                    return Ok(());
+                }
+                Installed::Raced => {
+                    ResidencyCounters::add(&self.residency.duplicate_installs, 1);
+                    return Ok(());
+                }
+                Installed::Moved => ResidencyCounters::add(&self.residency.moved_retries, 1),
+            }
+        }
+        Err(Error::Internal(format!(
+            "{missing}: checkpoints moved its chunks {MAX_MOVES} times while it loaded"
+        )))
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+/// Values a sweep took out of the store, dropped once its lock is released.
+type Dropped = Vec<Box<dyn std::any::Any + Send>>;
+
+#[cfg(feature = "testing-residency")]
+/// Takes `part`'s value back to the file into `dropped`; whether it did.
+fn evict_part<T: Send + 'static>(
+    part: &mut super::residency::Part<T>,
+    dropped: &mut Dropped,
+) -> bool {
+    match part.evict() {
+        Some(value) => {
+            dropped.push(Box::new(value));
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+/// Takes every part of a group read as one back to the file.
+fn evict_whole_parts<T: Send + 'static>(
+    part: &mut super::residency::Part<T>,
+    dropped: &mut Dropped,
+) {
+    if let Some(value) = part.evict_with_group() {
+        dropped.push(Box::new(value));
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+impl super::NodeGroup {
+    /// Drops its clean parts back to the file (a group read as one only
+    /// when nothing of it is listed, or with `whole` set: the reload mode);
+    /// how many parts it dropped, `Whole` counted once.
+    fn evict_clean(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
+        if self.diverged || self.marks.rows {
+            return 0;
+        }
+        if self.whole.is_some() {
+            if !(whole || self.listed == 0)
+                || !self.versions.is_resident()
+                || !self.marks.is_empty()
+            {
+                return 0;
+            }
+            evict_whole_parts(&mut self.versions, dropped);
+            for part in self.labels.values_mut() {
+                evict_whole_parts(part, dropped);
+            }
+            evict_whole_parts(&mut self.outgoing, dropped);
+            evict_whole_parts(&mut self.incoming, dropped);
+            let columns = std::mem::replace(
+                &mut self.columns,
+                super::column::Columns::new(Table::Nodes, self.index),
+            );
+            dropped.push(Box::new(columns));
+            dropped.push(Box::new(std::mem::take(&mut self.label_updates)));
+            return 1;
+        }
+        // Stamps or chains live: what the chunks hold is not all of it.
+        if self.listed != 0 {
+            return 0;
+        }
+        let mut evicted = usize::from(evict_part(&mut self.versions, dropped));
+        for (&label, part) in &mut self.labels {
+            if !self.marks.labels.contains(label) {
+                evicted += usize::from(evict_part(part, dropped));
+            }
+        }
+        if !self.marks.adjacency_changed(true) {
+            evicted += usize::from(evict_part(&mut self.outgoing, dropped));
+        }
+        if !self.marks.adjacency_changed(false) {
+            evicted += usize::from(evict_part(&mut self.incoming, dropped));
+        }
+        evicted += self.columns.evict_chunks(dropped);
+        self.label_bytes = self.label_bytes_now();
+        evicted
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+impl super::EdgeGroup {
+    /// As [`NodeGroup::evict_clean`](super::NodeGroup).
+    fn evict_clean(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
+        if self.diverged || self.marks.rows {
+            return 0;
+        }
+        if self.whole.is_some() {
+            if !(whole || self.listed == 0)
+                || !self.versions.is_resident()
+                || !self.marks.is_empty()
+            {
+                return 0;
+            }
+            evict_whole_parts(&mut self.versions, dropped);
+            evict_whole_parts(&mut self.ends, dropped);
+            let columns = std::mem::replace(
+                &mut self.columns,
+                super::column::Columns::new(Table::Edges, self.index),
+            );
+            dropped.push(Box::new(columns));
+            return 1;
+        }
+        if self.listed != 0 {
+            return 0;
+        }
+        let mut evicted = usize::from(evict_part(&mut self.versions, dropped));
+        evicted += usize::from(evict_part(&mut self.ends, dropped));
+        evicted += self.columns.evict_chunks(dropped);
+        evicted
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+impl Inner {
+    /// Drops every clean part back to the file (`whole`: groups read as one
+    /// too, whatever they list); how many it dropped.
+    fn evict_clean(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
+        // A read's thaw is in a column's walk before it is in the account:
+        // folded first, so moving the account by the walk takes out only
+        // what it holds.
+        self.account.fold_thaws();
+        self.close_bracket();
+        // By the walk: a group dropped whole takes out what it holds, its
+        // thaws included, which its columns' count leaves out.
+        let mut evicted = 0;
+        for group in self.nodes.values_mut() {
+            let held = group.walk_lines();
+            evicted += group.evict_clean(whole, dropped);
+            self.account.moved(&held, &group.walk_lines());
+        }
+        for group in self.edges.values_mut() {
+            let held = group.walk_lines();
+            evicted += group.evict_clean(whole, dropped);
+            self.account.moved(&held, &group.walk_lines());
+        }
+        self.on_file += evicted;
+        evicted
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+impl RowGroupStore {
+    /// Drops every clean part of the store and its named graphs back to the
+    /// database file, as an eviction would (#713): a part read from the file
+    /// and unchanged since, not one built in memory, changed, or holding
+    /// versions or chains a reader may need. Returns how many it dropped.
+    pub fn drop_clean_parts(&self) -> usize {
+        self.evict_every_part(false)
+    }
+
+    /// [`drop_clean_parts`](Self::drop_clean_parts), and also the groups
+    /// that keep history, which their live chains pin otherwise: unchanged
+    /// since their chunks, they read back whole, chains included (the
+    /// reload mode's drop). Returns how many parts it dropped.
+    pub fn drop_every_part(&self) -> usize {
+        self.evict_every_part(true)
+    }
+
+    /// [`drop_clean_parts`](Self::drop_clean_parts), groups read as one
+    /// included whatever they list when `whole` is set (the reload mode).
+    fn evict_every_part(&self, whole: bool) -> usize {
+        let mut total = self.evict_here(whole);
+        for name in self.graph_names() {
+            if let Some(graph) = self.graph(&name) {
+                total += graph.evict_here(whole);
+            }
+        }
+        total
+    }
+
+    /// The one drop of this store's own parts, not its named graphs'
+    /// (`whole`: groups read as one too): [`drop_clean_parts`](Self::drop_clean_parts),
+    /// [`drop_every_part`](Self::drop_every_part) and the reload mode all
+    /// drop through it.
+    fn evict_here(&self, whole: bool) -> usize {
+        if self.files().is_none() {
+            return 0;
+        }
+        let mut dropped: Dropped = Vec::new();
+        let evicted = self.inner.write().evict_clean(whole, &mut dropped);
+        drop(dropped);
+        ResidencyCounters::add(&self.residency.parts_evicted, evicted as u64);
+        evicted
+    }
+
+    /// What its loads and evictions did (#713, for tests).
+    #[must_use]
+    pub fn residency_counts(&self) -> super::residency::ResidencyCounts {
+        self.residency.read()
+    }
+
+    /// Every part of the store and its named graphs that names file chunks,
+    /// with them and whether it is in memory (#713, for tests).
+    #[must_use]
+    pub fn part_refs(&self) -> Vec<PartRefs> {
+        let mut parts = Vec::new();
+        self.add_part_refs(None, &mut parts);
+        for name in self.graph_names() {
+            if let Some(graph) = self.graph(&name) {
+                graph.add_part_refs(Some(&name), &mut parts);
+            }
+        }
+        parts
+    }
+
+    fn add_part_refs(&self, graph: Option<&str>, parts: &mut Vec<PartRefs>) {
+        let inner = self.inner.read();
+        let mut push =
+            |table: &'static str, group: u64, part: String, refs: &ChunkRefs, resident: bool| {
+                if !refs.is_empty() {
+                    parts.push(PartRefs {
+                        graph: graph.map(str::to_string),
+                        table,
+                        group,
+                        part,
+                        refs: refs.iter().map(|chunk| (chunk.meta, chunk.place)).collect(),
+                        resident,
+                    });
+                }
+            };
+        for (&index, group) in &inner.nodes {
+            if let Some(whole) = &group.whole {
+                push(
+                    "nodes",
+                    index,
+                    PartKind::Whole.to_string(),
+                    whole,
+                    group.versions.is_resident(),
+                );
+                continue;
+            }
+            push(
+                "nodes",
+                index,
+                PartKind::Versions.to_string(),
+                group.versions.refs(),
+                group.versions.is_resident(),
+            );
+            for (&label, part) in &group.labels {
+                push(
+                    "nodes",
+                    index,
+                    PartKind::Label(label).to_string(),
+                    part.refs(),
+                    part.is_resident(),
+                );
+            }
+            push(
+                "nodes",
+                index,
+                PartKind::Adjacency { outgoing: true }.to_string(),
+                group.outgoing.refs(),
+                group.outgoing.is_resident(),
+            );
+            push(
+                "nodes",
+                index,
+                PartKind::Adjacency { outgoing: false }.to_string(),
+                group.incoming.refs(),
+                group.incoming.is_resident(),
+            );
+            for (key, chunk, file, resident) in group.columns.chunk_refs() {
+                push(
+                    "nodes",
+                    index,
+                    PartKind::ColumnChunk { key, chunk }.to_string(),
+                    &std::iter::once(file).collect(),
+                    resident,
+                );
+            }
+        }
+        for (&index, group) in &inner.edges {
+            if let Some(whole) = &group.whole {
+                push(
+                    "edges",
+                    index,
+                    PartKind::Whole.to_string(),
+                    whole,
+                    group.versions.is_resident(),
+                );
+                continue;
+            }
+            push(
+                "edges",
+                index,
+                PartKind::Versions.to_string(),
+                group.versions.refs(),
+                group.versions.is_resident(),
+            );
+            push(
+                "edges",
+                index,
+                PartKind::Ends.to_string(),
+                group.ends.refs(),
+                group.ends.is_resident(),
+            );
+            for (key, chunk, file, resident) in group.columns.chunk_refs() {
+                push(
+                    "edges",
+                    index,
+                    PartKind::ColumnChunk { key, chunk }.to_string(),
+                    &std::iter::once(file).collect(),
+                    resident,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+/// A part that names file chunks, as [`RowGroupStore::part_refs`] lists it.
+#[derive(Debug, Clone)]
+pub struct PartRefs {
+    /// Its named graph; `None` for the default graph.
+    pub graph: Option<String>,
+    /// `"nodes"` or `"edges"`.
+    pub table: &'static str,
+    /// Its store row group.
+    pub group: u64,
+    /// Which part: `versions`, `label N`, `column K chunk C`, `outgoing
+    /// adjacency`, `incoming adjacency`, `ends` or `whole`.
+    pub part: String,
+    /// The chunks it is read from, with their places.
+    pub refs: Vec<(
+        grafeo_common::storage::ChunkMeta,
+        grafeo_common::storage::ChunkPlace,
+    )>,
+    /// Whether it is in memory.
+    pub resident: bool,
+}
+
+#[cfg(feature = "testing-residency")]
+impl Inner {
+    /// What each group's parts hold, by group: every field a part holds,
+    /// and the chains and listed vectors.
+    fn digest(&self) -> Vec<(String, String)> {
+        let mut groups = Vec::new();
+        for (index, group) in &self.nodes {
+            let labels: std::collections::BTreeMap<u32, Option<&Bitset>> = group
+                .labels
+                .iter()
+                .map(|(label, part)| (*label, part.get()))
+                .collect();
+            groups.push((
+                format!("nodes group {index}"),
+                format!(
+                    "versions {:?}\nlabels {labels:?}\nlabel chains {:?}\ncolumns {}\noutgoing {:?}\nincoming {:?}\nlisted {}",
+                    group.versions.get(),
+                    group.label_updates,
+                    group.columns.digest(),
+                    group.outgoing.get(),
+                    group.incoming.get(),
+                    group.listed,
+                ),
+            ));
+        }
+        for (index, group) in &self.edges {
+            groups.push((
+                format!("edges group {index}"),
+                format!(
+                    "versions {:?}\nends {:?}\ncolumns {}\nlisted {}",
+                    group.versions.get(),
+                    group.ends.get(),
+                    group.columns.digest(),
+                    group.listed,
+                ),
+            ));
+        }
+        groups
+    }
+
+    /// Every part only the file holds, as the misses that load it.
+    fn every_missing(&self) -> Vec<Missing> {
+        let mut missing = Vec::new();
+        for (&index, group) in &self.nodes {
+            let part = |kind| Missing::new(Table::Nodes, index, kind);
+            if group.whole.is_some() {
+                if !group.versions.is_resident() {
+                    missing.push(part(PartKind::Whole));
+                }
+                continue;
+            }
+            if !group.versions.is_resident() {
+                missing.push(part(PartKind::Versions));
+            }
+            for (&label, bits) in &group.labels {
+                if !bits.is_resident() {
+                    missing.push(part(PartKind::Label(label)));
+                }
+            }
+            for (outgoing, adjacency) in [(true, &group.outgoing), (false, &group.incoming)] {
+                if !adjacency.is_resident() {
+                    missing.push(part(PartKind::Adjacency { outgoing }));
+                }
+            }
+            for (key, chunk, _, resident) in group.columns.chunk_refs() {
+                if !resident {
+                    missing.push(part(PartKind::ColumnChunk { key, chunk }));
+                }
+            }
+        }
+        for (&index, group) in &self.edges {
+            let part = |kind| Missing::new(Table::Edges, index, kind);
+            if group.whole.is_some() {
+                if !group.versions.is_resident() {
+                    missing.push(part(PartKind::Whole));
+                }
+                continue;
+            }
+            if !group.versions.is_resident() {
+                missing.push(part(PartKind::Versions));
+            }
+            if !group.ends.is_resident() {
+                missing.push(part(PartKind::Ends));
+            }
+            for (key, chunk, _, resident) in group.columns.chunk_refs() {
+                if !resident {
+                    missing.push(part(PartKind::ColumnChunk { key, chunk }));
+                }
+            }
+        }
+        missing
+    }
+}
+
+#[cfg(feature = "testing-residency")]
+impl RowGroupStore {
+    /// The reload mode (#713 p1, `GRAFEO_TEST_RELOAD_PARTS` set): after a
+    /// section is read, drops every part that names file chunks, whole
+    /// groups included, loads each back through [`load`](Self::load), and
+    /// panics where a group then holds other than it did, naming the group
+    /// and what differs. Every test that opens a file then checks the load.
+    pub(super) fn check_reload_mode(&self) {
+        if std::env::var_os("GRAFEO_TEST_RELOAD_PARTS").is_none() || self.files().is_none() {
+            return;
+        }
+        self.reload_and_compare();
+        for name in self.graph_names() {
+            if let Some(graph) = self.graph(&name) {
+                graph.reload_and_compare();
+            }
+        }
+    }
+
+    /// Drops every part with file chunks, loads them back, and panics on a
+    /// difference. What is on file already loads first: the digests compare
+    /// values, not where they are.
+    ///
+    /// # Panics
+    ///
+    /// When a part cannot be loaded, or a group reads back otherwise.
+    pub fn reload_and_compare(&self) {
+        let load_every_part = || {
+            let missing = self.inner.read().every_missing();
+            for part in missing {
+                if let Err(error) = self.load(part) {
+                    panic!("the reload mode could not load {part}: {error}");
+                }
+            }
+        };
+        load_every_part();
+        let before = self.inner.read().digest();
+        self.evict_here(true);
+        load_every_part();
+        let after = self.inner.read().digest();
+        for ((group, was), (_, is)) in before.iter().zip(&after) {
+            assert_eq!(was, is, "the reload mode read {group} back otherwise");
+        }
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "the reload mode changed the groups"
+        );
+    }
+}

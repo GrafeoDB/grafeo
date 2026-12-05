@@ -23,6 +23,7 @@ use parking_lot::RwLockUpgradableReadGuard;
 
 use super::RowGroupStore;
 use super::column::Compressed;
+use super::residency::Missing;
 
 /// What [`RowGroupStore::compress`] did, over a root and its named graphs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -97,21 +98,34 @@ impl RowGroupStore {
         };
         for index in nodes {
             let inner = self.inner.upgradable_read();
-            let Some(group) = inner.nodes.get(&index) else {
+            // A group with a part on file is in its file form there: no
+            // compress until it loads.
+            let Some(group) = inner.node_group(index).filter(|group| group.all_resident()) else {
                 continue;
             };
             let plan = group.columns.plan_compress()?;
-            let merge = !group.outgoing.is_merged() || !group.incoming.is_merged();
+            let merge = !group
+                .adjacency(true)
+                .map_err(Missing::unexpected)?
+                .is_merged()
+                || !group
+                    .adjacency(false)
+                    .map_err(Missing::unexpected)?
+                    .is_merged();
             if plan.is_empty() && !merge {
                 report.count(&plan.counts(), 0);
                 continue;
             }
-            let rows = group.versions.rows().count();
+            let rows = group
+                .versions()
+                .map_err(Missing::unexpected)?
+                .rows()
+                .count();
             let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
             // Counted on its own: the writes' bracket closes first.
             inner.close_bracket();
             let thaws = inner.account.sink(Table::Nodes);
-            let Some(group) = inner.nodes.get_mut(&index) else {
+            let Some(group) = inner.node_group_mut(index) else {
                 continue;
             };
             let held = group.lines();
@@ -119,10 +133,16 @@ impl RowGroupStore {
                 .columns
                 .install_compressed(plan, self.memory_manager(), &thaws);
             if merge {
-                group.outgoing.merge();
-                group.incoming.merge();
+                group
+                    .adjacency_mut(true)
+                    .map_err(Missing::unexpected)?
+                    .merge();
+                group
+                    .adjacency_mut(false)
+                    .map_err(Missing::unexpected)?
+                    .merge();
             }
-            group.trim_head();
+            group.trim_head().map_err(Missing::unexpected)?;
             let moved = group.lines();
             inner.account.moved(&held, &moved);
             inner.settle_tight();
@@ -130,7 +150,7 @@ impl RowGroupStore {
         }
         for index in edges {
             let inner = self.inner.upgradable_read();
-            let Some(group) = inner.edges.get(&index) else {
+            let Some(group) = inner.edge_group(index).filter(|group| group.all_resident()) else {
                 continue;
             };
             let plan = group.columns.plan_compress()?;
@@ -138,19 +158,23 @@ impl RowGroupStore {
                 report.count(&plan.counts(), 0);
                 continue;
             }
-            let rows = group.versions.rows().count();
+            let rows = group
+                .versions()
+                .map_err(Missing::unexpected)?
+                .rows()
+                .count();
             let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
             // Counted on its own: the writes' bracket closes first.
             inner.close_bracket();
             let thaws = inner.account.sink(Table::Edges);
-            let Some(group) = inner.edges.get_mut(&index) else {
+            let Some(group) = inner.edge_group_mut(index) else {
                 continue;
             };
             let held = group.lines();
             let compressed = group
                 .columns
                 .install_compressed(plan, self.memory_manager(), &thaws);
-            group.trim_head();
+            group.trim_head().map_err(Missing::unexpected)?;
             let moved = group.lines();
             inner.account.moved(&held, &moved);
             inner.settle_tight();

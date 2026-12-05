@@ -85,6 +85,9 @@ impl Graphs {
         if let Some(generation) = root.planning_generation() {
             store.attach_planning_generation(Arc::clone(generation));
         }
+        if let Some(files) = root.files() {
+            store.attach_files(Arc::clone(files));
+        }
         Ok(Arc::new(store))
     }
 }
@@ -293,6 +296,9 @@ impl RowGroupStore {
                 if let Some(generation) = self.planning_generation() {
                     graph.attach_planning_generation(Arc::clone(generation));
                 }
+                if let Some(files) = self.files() {
+                    graph.attach_files(Arc::clone(files));
+                }
                 Arc::new(graph)
             }));
             graph.graphs.id.store(id, Ordering::Release);
@@ -453,6 +459,8 @@ impl RowGroupStore {
         for (target, graph) in targets.iter().zip(named) {
             target.install(graph.store);
         }
+        #[cfg(feature = "testing-residency")]
+        self.check_reload_mode();
         Ok(())
     }
 

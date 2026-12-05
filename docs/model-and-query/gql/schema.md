@@ -278,15 +278,14 @@ always has a name, the one `SHOW INDEXES` lists and `DROP INDEX` takes (Cypher m
 -- Create a property index
 CREATE INDEX person_email FOR (p:Person) ON (p.email)
 
--- B-tree index (explicit)
-CREATE INDEX person_age FOR (p:Person) ON (p.age) USING BTREE
-
 -- Drop an index
 DROP INDEX index_name
 DROP INDEX IF EXISTS index_name
 ```
 
-A property or B-tree index holds the nodes of its label only, so writes on other labels pay nothing for it. A query uses it when every result must have that label: `MATCH (p:Person {age: 30})` and `MATCH (p:Person:Author {age: 30})` do. A query whose results have one of several labels, as `MATCH (p:Person|Company {age: 30})`, or that names no label, as `MATCH (p {age: 30})`, uses the indexes there are and reads the property only of the nodes they do not cover. A query for a label with no index on the property, as `MATCH (p:City {age: 30})`, scans that label. Every one returns the same rows.
+`USING BTREE` is refused with the not-supported error: an ordered index for range lookups is not available yet, and nothing is created.
+
+A property index holds the nodes of its label only, so writes on other labels pay nothing for it. A query uses it when every result must have that label: `MATCH (p:Person {age: 30})` and `MATCH (p:Person:Author {age: 30})` do. A query whose results have one of several labels, as `MATCH (p:Person|Company {age: 30})`, or that names no label, as `MATCH (p {age: 30})`, uses the indexes there are and reads the property only of the nodes they do not cover. A query for a label with no index on the property, as `MATCH (p:City {age: 30})`, scans that label. Every one returns the same rows.
 
 `create_property_index` in the API makes an index on a property of every label, which also serves a query with no label. An index on the label and property, or one on the property of every label, makes a later `CREATE INDEX` on them build nothing: its name stands for the index that is there. `drop_property_index` drops every index on the property in the current graph.
 

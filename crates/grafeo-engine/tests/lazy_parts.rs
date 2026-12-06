@@ -484,6 +484,12 @@ fn a_column_decoded_at_the_open_drops_back_to_its_chunks_until_written() {
         );
     }
 
+    // A reader begun before the rename holds its old value.
+    let mut reader = db.session();
+    reader.begin_transaction().unwrap();
+    reader
+        .execute("MATCH (c:City {id: 3}) RETURN c.name AS name")
+        .unwrap();
     session
         .execute("MATCH (c:City {id: 3}) SET c.name = 'renamed'")
         .unwrap();
@@ -504,8 +510,8 @@ fn a_column_decoded_at_the_open_drops_back_to_its_chunks_until_written() {
         "the write stays in memory"
     );
 
-    // Pinned: the rename's old value lives until a later commit, so the checkpoint gives the
-    // written column no chunks, and it stays in memory through a drop.
+    // The reader holds the rename's old value, so the checkpoint's collect leaves it: the
+    // checkpoint gives the written column no chunks, and it stays in memory through a drop.
     db.wal_checkpoint().unwrap();
     assert!(
         !column_chunks(&db, name)
@@ -524,8 +530,9 @@ fn a_column_decoded_at_the_open_drops_back_to_its_chunks_until_written() {
         "the pinned column reads from memory"
     );
 
-    // The old value collected: the next checkpoint gives the column the new image's chunks.
-    settle(&db);
+    // The reader done, the next checkpoint collects the old value first and gives the column
+    // the new image's chunks.
+    reader.commit().unwrap();
     db.wal_checkpoint().unwrap();
     assert_parts_name_the_active_image(&db, "after the checkpoint");
     assert!(
@@ -552,6 +559,7 @@ fn a_column_decoded_at_the_open_drops_back_to_its_chunks_until_written() {
     );
     store.reload_and_compare();
     assert_account_matches_walk(&db, "after the drops");
+    drop(reader);
     drop(session);
     drop(store);
     db.close().unwrap();

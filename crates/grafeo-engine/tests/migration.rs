@@ -476,12 +476,16 @@ fn assert_migrated_with(
 // Crashes
 // =========================================================================
 
-/// The crash points a migrating open of the fixture reaches, in order: writing
-/// the image (creating its partial file, taking the snapshot, releasing
-/// commits, the checkpoint, then the rename into place), then the steps of
-/// the migration, with a point after each rename (named by its target).
+/// The crash points a migrating open of the fixture reaches, in order: taking
+/// out the rows the old database deleted (a slice, then after it unlinked
+/// their edges), writing the image (creating its partial file, taking the
+/// snapshot, releasing commits, the checkpoint, then the rename into place),
+/// then the steps of the migration, with a point after each rename (named by
+/// its target).
 #[cfg(feature = "testing-crash-injection")]
-const MIGRATION_POINTS: [&str; 16] = [
+const MIGRATION_POINTS: [&str; 18] = [
+    "reclaim:before_slice",
+    "reclaim:after_unlink",
     "create:after_write",
     "copy:after_snapshot",
     "copy:after_release",
@@ -525,7 +529,9 @@ const PENDING_MIGRATION_POINTS: [&str; 16] = [
 /// The same for a WAL directory ([`directory_kept`]): it has no side files,
 /// and the whole directory moves to `<p>.pre-0.6`.
 #[cfg(feature = "testing-crash-injection")]
-const DIRECTORY_MIGRATION_POINTS: [&str; 15] = [
+const DIRECTORY_MIGRATION_POINTS: [&str; 17] = [
+    "reclaim:before_slice",
+    "reclaim:after_unlink",
     "create:after_write",
     "copy:after_snapshot",
     "copy:after_release",
@@ -722,9 +728,10 @@ fn a_crash_at_each_migration_step_recovers() {
         &directory,
     );
     let without_lock = directory_0_5_43_kept();
+    // Its log deletes nothing: no reclamation runs.
     sweep_crashes(
         |path| arrange_kept(&without_lock, path),
-        &DIRECTORY_MIGRATION_POINTS,
+        &DIRECTORY_MIGRATION_POINTS[2..],
         &without_lock,
     );
     let spilled = spilled_kept();

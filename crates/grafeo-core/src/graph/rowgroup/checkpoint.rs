@@ -417,6 +417,7 @@ impl RowGroupStore {
             ],
             ..GraphMarks::default()
         };
+        inner.marks_taken += 1;
         // The marks taken leave the account with their bytes.
         let (mut node_marks, mut edge_marks) = (0, 0);
         for (index, group) in &mut inner.nodes {

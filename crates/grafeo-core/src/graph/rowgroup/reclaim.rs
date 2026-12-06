@@ -31,7 +31,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use grafeo_common::change::Table;
 
@@ -57,7 +57,8 @@ pub enum ReclaimBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReclaimCause {
-    /// A collect left the waiting rows past the limit.
+    /// A collect left the waiting rows past the limit, or holding back an
+    /// adjacency merge.
     Bound,
     /// The background task.
     Task,
@@ -68,6 +69,35 @@ pub enum ReclaimCause {
     /// An explicit call: `gc()`, `compact()`, the collect at the end of an
     /// open.
     Explicit,
+}
+
+impl ReclaimCause {
+    /// Its place in the ledger's counts.
+    const fn index(self) -> usize {
+        match self {
+            Self::Bound => 0,
+            Self::Task => 1,
+            Self::Pressure => 2,
+            Self::Checkpoint => 3,
+            Self::Explicit => 4,
+        }
+    }
+}
+
+/// The reclamations that ran on a store's ledger, by cause (for tests).
+#[cfg(any(test, feature = "testing-reclaim"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReclaimCounts {
+    /// [`ReclaimCause::Bound`].
+    pub bound: u64,
+    /// [`ReclaimCause::Task`].
+    pub task: u64,
+    /// [`ReclaimCause::Pressure`].
+    pub pressure: u64,
+    /// [`ReclaimCause::Checkpoint`].
+    pub checkpoint: u64,
+    /// [`ReclaimCause::Explicit`].
+    pub explicit: u64,
 }
 
 /// The rows waiting in a store and its named graphs: their count, and the
@@ -110,6 +140,9 @@ pub(super) struct ReclaimLedger {
     bytes: AtomicUsize,
     /// The bytes waiting rows may hold; 0 reclaims at every collect.
     limit: AtomicUsize,
+    /// Waiting dead edges would let an adjacency merge run: the merge, which
+    /// frees far more than their entries, runs when it runs at limit 0.
+    merge_due: AtomicBool,
     /// The reclamations that ran, by cause (in the order of
     /// [`ReclaimCause`]).
     counts: [AtomicU64; 5],
@@ -134,22 +167,18 @@ impl ReclaimLedger {
         }
     }
 
-    /// Whether rows wait past the limit: any row with limit 0.
+    /// Whether rows wait past the limit: any row with limit 0, or with a
+    /// merge due.
     fn over_limit(&self) -> bool {
         let limit = self.limit.load(Ordering::Acquire);
         self.rows.load(Ordering::Acquire) > 0
-            && (limit == 0 || self.bytes.load(Ordering::Acquire) > limit)
+            && (limit == 0
+                || self.bytes.load(Ordering::Acquire) > limit
+                || self.merge_due.load(Ordering::Acquire))
     }
 
     fn note(&self, cause: ReclaimCause) {
-        let index = match cause {
-            ReclaimCause::Bound => 0,
-            ReclaimCause::Task => 1,
-            ReclaimCause::Pressure => 2,
-            ReclaimCause::Checkpoint => 3,
-            ReclaimCause::Explicit => 4,
-        };
-        self.counts[index].fetch_add(1, Ordering::Relaxed);
+        self.counts[cause.index()].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -164,6 +193,9 @@ pub(super) struct Waiting {
     pub(super) edge_rows: usize,
     /// What this store added to the ledger for them.
     pub(super) bytes: usize,
+    /// A collect noted dead edges that would let an adjacency merge run
+    /// (`note_leaving`): the ledger hears of it at `add_waiting`.
+    pub(super) merge_due: bool,
 }
 
 impl Waiting {
@@ -363,6 +395,7 @@ impl Inner {
             return 0;
         }
         let bytes = per_row.saturating_mul(rows.len());
+        let mut ends = Vec::new();
         let (was_waiting, list) = match table {
             Table::Nodes => {
                 let Some(group) = self.nodes.get_mut(&index) else {
@@ -381,6 +414,11 @@ impl Inner {
                 let Some(group) = self.edges.get_mut(&index) else {
                     return 0;
                 };
+                ends.extend(
+                    rows.iter()
+                        .filter_map(|&row| group.ends(row).ok())
+                        .map(|(src, dst, _)| (src, dst)),
+                );
                 let (was, held) = (group.has_waiting(), group.lines());
                 for &row in rows {
                     group.dead.set(row);
@@ -395,7 +433,31 @@ impl Inner {
             list.push(index);
         }
         self.waiting.bytes += bytes;
+        self.note_leaving(&ends);
         bytes
+    }
+
+    /// Counts the dead edges `ends` toward the adjacency of each end they
+    /// leave at their reclamation, and notes a merge due when one of them
+    /// would then merge (`Waiting::merge_due`).
+    fn note_leaving(&mut self, ends: &[(u64, u64)]) {
+        for &(src, dst) in ends {
+            for (node, _, outgoing) in self.kept_ends(src, dst) {
+                let Some(group) = self.nodes.get_mut(&(node / ROWS_PER_GROUP)) else {
+                    continue;
+                };
+                let leaving = &mut group.leaving[usize::from(!outgoing)];
+                *leaving = leaving.saturating_add(1);
+                let pending = usize::try_from(*leaving).unwrap_or(usize::MAX);
+                // An adjacency on file merges once it loads.
+                if group
+                    .adjacency(outgoing)
+                    .is_ok_and(|adjacency| adjacency.merge_due_with(pending))
+                {
+                    self.waiting.merge_due = true;
+                }
+            }
+        }
     }
 
     /// The estimate of what a waiting node row and edge row hold now (see
@@ -419,6 +481,7 @@ impl Inner {
     /// cold columns then thaw, see the module docs). A group with a part on
     /// file waits for a later reclamation: a reclamation never loads a part.
     fn reclaim_slice(&mut self, thaw_parked: bool) -> Slice {
+        grafeo_common::testing::crash::maybe_crash("reclaim:before_slice");
         let mut slice = Slice::default();
         let mut left = RECLAIM_SLICE_ROWS;
         let mut node_lists = std::mem::take(&mut self.waiting.nodes);
@@ -483,6 +546,7 @@ impl Inner {
         // (2) The edges' values, then their entries in both ends' lists,
         // read from their ends, which their pages still hold.
         let mut unlinked = Vec::new();
+        let taken = self.marks_taken;
         for (index, rows) in &mut edge_rows {
             let base = *index * ROWS_PER_GROUP;
             let Some(group) = self.edges.get_mut(index) else {
@@ -494,6 +558,9 @@ impl Inner {
                 Ok(parked) => {
                     group.dead.clear(row);
                     group.parked.put(row, parked);
+                    if parked {
+                        group.parked_at = taken;
+                    }
                     unlinked.push(base + row as u64);
                     true
                 }
@@ -502,6 +569,7 @@ impl Inner {
             self.account.moved(&held, &group.lines());
         }
         self.unlink_edges(&unlinked);
+        grafeo_common::testing::crash::maybe_crash("reclaim:after_unlink");
         // (3) The nodes' labels, values and lists.
         for (index, rows) in &mut node_rows {
             let Some(group) = self.nodes.get_mut(index) else {
@@ -520,6 +588,9 @@ impl Inner {
                     Ok(parked) => {
                         group.dead.clear(row);
                         group.parked.put(row, parked);
+                        if parked {
+                            group.parked_at = taken;
+                        }
                         true
                     }
                     Err(_) => false,
@@ -738,6 +809,10 @@ impl RowGroupStore {
 
     /// [`reclaim`](Self::reclaim) of this store alone.
     pub(super) fn reclaim_own(&self, budget: ReclaimBudget, thaw_parked: bool) -> Reclaimed {
+        if budget == ReclaimBudget::All {
+            // Every dead edge leaves its ends: the merges they held back run.
+            self.ledger.merge_due.store(false, Ordering::Release);
+        }
         let mut reclaimed = Reclaimed::default();
         while self.has_waiting() {
             let mut inner = self.inner.write();
@@ -768,9 +843,12 @@ impl RowGroupStore {
 
     /// Adds what a collect left waiting to the ledger, with the lock held;
     /// a dropped graph adds nothing.
-    pub(super) fn add_waiting(&self, inner: &Inner, rows: usize, bytes: usize) {
+    pub(super) fn add_waiting(&self, inner: &mut Inner, rows: usize, bytes: usize) {
         if rows > 0 && !self.is_dropped() {
             self.ledger.add(rows, bytes);
+        }
+        if std::mem::take(&mut inner.waiting.merge_due) {
+            self.ledger.merge_due.store(true, Ordering::Release);
         }
         self.note_waiting(inner);
     }
@@ -814,11 +892,47 @@ impl RowGroupStore {
         Arc::clone(&self.ledger)
     }
 
-    /// The reclamations that ran on this store's ledger, by cause, in the
-    /// order of [`ReclaimCause`].
-    #[cfg(test)]
-    pub(crate) fn reclaim_counts(&self) -> [u64; 5] {
-        std::array::from_fn(|index| self.ledger.counts[index].load(Ordering::Relaxed))
+    /// The reclamations that ran on this store's ledger, by cause (for
+    /// tests).
+    #[cfg(any(test, feature = "testing-reclaim"))]
+    #[must_use]
+    pub fn reclaim_counts(&self) -> ReclaimCounts {
+        let count = |cause: ReclaimCause| self.ledger.counts[cause.index()].load(Ordering::Relaxed);
+        ReclaimCounts {
+            bound: count(ReclaimCause::Bound),
+            task: count(ReclaimCause::Task),
+            pressure: count(ReclaimCause::Pressure),
+            checkpoint: count(ReclaimCause::Checkpoint),
+            explicit: count(ReclaimCause::Explicit),
+        }
+    }
+
+    /// The node and edge rows this store holds, by a walk: the rows that
+    /// exist and the rows whose data waits (for tests; every group's
+    /// versions in memory).
+    ///
+    /// # Panics
+    ///
+    /// When a group's versions are on file.
+    #[cfg(any(test, feature = "testing-reclaim"))]
+    #[must_use]
+    pub fn rows_held(&self) -> (usize, usize) {
+        let inner = self.inner.read();
+        let held = |versions: Result<&super::versions::Versions, Missing>, dead: &Bitset| {
+            versions.expect("versions in memory").rows().count() + dead.rows().count()
+        };
+        (
+            inner
+                .nodes
+                .values()
+                .map(|group| held(group.versions(), &group.dead))
+                .sum(),
+            inner
+                .edges
+                .values()
+                .map(|group| held(group.versions(), &group.dead))
+                .sum(),
+        )
     }
 
     /// The rows waiting in this store alone, dead and parked, by a walk.
@@ -840,9 +954,10 @@ impl RowGroupStore {
         )
     }
 
-    /// The parked rows of this store, by a walk.
-    #[cfg(test)]
-    pub(crate) fn parked_rows(&self) -> usize {
+    /// The parked rows of this store, by a walk (for tests).
+    #[cfg(any(test, feature = "testing-reclaim"))]
+    #[must_use]
+    pub fn parked_rows(&self) -> usize {
         let inner = self.inner.read();
         inner
             .nodes

@@ -164,6 +164,7 @@ impl Inner {
     /// since); clears `diverged`.
     pub(super) fn remap(&mut self, mut placed: Placed) {
         let keeps_incoming = self.keeps_incoming();
+        self.marks_published = self.marks_taken;
         // Counted apart: the groups borrow `self` mutably below.
         let mut on_file = self.on_file;
         let mut take = |node_table: bool, group: u64, kind: PartKind| {

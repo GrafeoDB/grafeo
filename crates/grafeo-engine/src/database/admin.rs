@@ -183,6 +183,13 @@ impl super::Open {
             .config
             .query_memory_limit()
             .map_or(usage.limit_bytes, |query| query.min(usage.limit_bytes));
+        usage.reclaim_limit_bytes =
+            crate::config::reclaim_bound(self.config.reclaim_limit(), usage.limit_bytes);
+        if let Some(store) = self.root_store() {
+            let waiting = store.reclaimable();
+            usage.store.reclaimable_rows = waiting.rows;
+            usage.store.reclaimable_bytes = waiting.bytes;
+        }
         usage.spill = self.spill_memory();
         usage.compute_total();
         usage

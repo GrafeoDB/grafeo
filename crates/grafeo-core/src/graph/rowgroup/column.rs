@@ -1955,6 +1955,21 @@ impl Columns {
         }
     }
 
+    /// Whether a chunk of a cold column in memory (a spilled one included)
+    /// covers `row`: where a parked row's value may still be, once its
+    /// group's parts went back to the file (`reclaim`).
+    #[cfg(feature = "testing-residency")]
+    pub(super) fn cold_in_memory_covers(&mut self, row: usize) -> bool {
+        self.by_key.values_mut().any(|column| {
+            column.is_cold()
+                && column
+                    .cold
+                    .get_mut()
+                    .iter()
+                    .any(|chunk| chunk.holds(row) && !matches!(chunk.body, Body::OnFile { .. }))
+        })
+    }
+
     #[cfg(feature = "testing-residency")]
     /// Drops every chunk of a cold column read from a file chunk back to
     /// the file, and a hot column whose values are still its file chunks'

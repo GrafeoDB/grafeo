@@ -122,7 +122,17 @@ pub(super) fn flush_covering(
     let _checkpoint = fm.checkpoint_guard();
     // Refused before the WAL starts a segment for it.
     fm.check_checkpoint_allowed()?;
+    // The rows deleted below the horizon go before the image, so the file holds none: a
+    // collect and a reclamation with commits still going on, then under the hold again for
+    // those that died in between.
+    let collect = || {
+        let horizon = sources.transaction_manager.collect_horizon();
+        sources.store.gc_versions_for_checkpoint(horizon);
+    };
+    collect();
+    grafeo_common::testing::commit_hook::run_before_checkpoint_hold();
     let commits = sources.transaction_manager.hold_commits()?;
+    collect();
     flush_held(fm, sources, covered_lsn, commits)
 }
 

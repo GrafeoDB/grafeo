@@ -549,6 +549,11 @@ impl Open {
         // The store's account takes its grants from the database's manager,
         // from the load on: its cold chunks and its writes are counted there.
         store.attach_memory(Arc::clone(&buffer_manager));
+        // Deleted rows wait for a reclamation up to this bound (#660).
+        store.set_reclaim_limit(crate::config::reclaim_bound(
+            config.reclaim_limit(),
+            buffer_manager.hard_limit(),
+        ));
         // So do the RDF store's and the change sets'.
         #[cfg(feature = "triple-store")]
         rdf_store.attach_memory(Arc::clone(&buffer_manager));
@@ -4895,6 +4900,39 @@ impl GrafeoDB {
         if let Some(open) = self.live_if() {
             open.reset_metrics();
         }
+    }
+
+    /// The reclamations of deleted rows that ran on the default graph's store and its named
+    /// graphs, by cause (#660, for tests); all zero after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reclaim_counts(&self) -> grafeo_core::graph::rowgroup::ReclaimCounts {
+        self.live_if()
+            .and_then(|open| open.root_store())
+            .map_or_else(Default::default, |store| store.reclaim_counts())
+    }
+
+    /// The rows of the default graph's store that were reclaimed while a compressed column
+    /// still holds a value of theirs (parked), by a walk (#660, for tests); 0 after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn parked_rows(&self) -> usize {
+        self.live_if()
+            .and_then(|open| open.root_store())
+            .map_or(0, |store| store.parked_rows())
+    }
+
+    /// The node and edge rows the default graph's store holds, by a walk: the rows that exist
+    /// and the deleted rows whose data waits (#660, for tests); `(0, 0)` after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn rows_held(&self) -> (usize, usize) {
+        self.live_if()
+            .and_then(|open| open.root_store())
+            .map_or((0, 0), |store| store.rows_held())
     }
 
     /// The chunks of `section` in the active image of its database file,

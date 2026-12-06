@@ -698,7 +698,11 @@ mod file {
             .spill_node_property_column(&embedding(), &files)
             .1
             .unwrap();
-        let spilled = created.database.root.memory();
+        // A checkpoint collects first: the versions it settles are counted
+        // before it, so the figures compare the column alone.
+        let root = &created.database.root;
+        root.collect(root.current_epoch());
+        let spilled = root.memory();
         created.checkpoint().unwrap();
         assert_eq!(
             created.database.root.memory(),

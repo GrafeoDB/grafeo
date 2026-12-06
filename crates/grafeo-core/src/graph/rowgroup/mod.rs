@@ -108,6 +108,8 @@ pub use self::index::saved;
 pub use self::key_column::KeyColumnQuery;
 #[cfg(feature = "testing-residency")]
 pub use self::part_load::PartRefs;
+#[cfg(any(test, feature = "testing-reclaim"))]
+pub use self::reclaim::ReclaimCounts;
 pub use self::reclaim::{ReclaimBudget, ReclaimCause, Reclaimable, Reclaimed};
 pub use self::residency::ResidencyCounts;
 use self::residency::{ChunkRefs, Missing, Part, PartKind};
@@ -268,6 +270,13 @@ struct NodeGroup {
     parked: Bitset,
     /// The estimate the ledger holds for its dead rows (`reclaim`).
     dead_bytes: usize,
+    /// The waiting dead edges whose entries leave its outgoing (first) and
+    /// incoming (second) adjacency at their reclamation (`reclaim`).
+    leaving: [u32; 2],
+    /// The checkpoints that had taken the store's marks at its last park
+    /// (`reclaim`): its parked rows are in no image once a later one is
+    /// published, and it may go back to the file then.
+    parked_at: u64,
 }
 
 /// `count` less `bytes`, for a count a part keeps of what it holds, which
@@ -338,6 +347,8 @@ impl NodeGroup {
             dead: Bitset::default(),
             parked: Bitset::default(),
             dead_bytes: 0,
+            leaving: [0; 2],
+            parked_at: 0,
         }
     }
 
@@ -733,6 +744,7 @@ struct EdgeGroup {
     dead: Bitset,
     parked: Bitset,
     dead_bytes: usize,
+    parked_at: u64,
 }
 
 impl EdgeGroup {
@@ -751,6 +763,7 @@ impl EdgeGroup {
             dead: Bitset::default(),
             parked: Bitset::default(),
             dead_bytes: 0,
+            parked_at: 0,
         }
     }
 
@@ -1075,6 +1088,11 @@ struct Inner {
     /// The row cap of the image its parts are read from (the bound of an
     /// adjacency chunk's entries); 0 before a section gives it one.
     file_max_rows: u32,
+    /// The checkpoints that took this store's marks, and the last of them
+    /// whose image was published: a group parked after the published one
+    /// took its marks stays in memory (a group's `parked_at`).
+    marks_taken: u64,
+    marks_published: u64,
 }
 
 /// How often a read loads the same part again before it reports a bug: an

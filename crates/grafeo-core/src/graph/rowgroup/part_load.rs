@@ -780,12 +780,27 @@ impl super::NodeGroup {
     /// Drops its clean parts back to the file (a group read as one only
     /// when nothing of it is listed, or with `whole` set: the reload mode);
     /// how many parts it dropped, `Whole` counted once.
-    fn evict_clean(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
-        // A waiting row's data is not the file's: its group stays until the
-        // reclamation took it out.
-        if self.diverged || self.marks.rows || self.has_waiting() {
+    fn evict_clean(&mut self, whole: bool, published: u64, dropped: &mut Dropped) -> usize {
+        // A dead row's data is not the file's: its group stays until the
+        // reclamation took it out. A parked row's values are in no image a
+        // checkpoint that took the marks after its park wrote; once one is
+        // published, the group may go.
+        if self.diverged
+            || self.marks.rows
+            || !self.dead.is_empty()
+            || (!self.parked.is_empty() && published <= self.parked_at)
+        {
             return 0;
         }
+        let evicted = self.evict_parts(whole, dropped);
+        if evicted > 0 {
+            forget_parked_on_file(&mut self.parked, &mut self.columns);
+        }
+        evicted
+    }
+
+    /// What [`evict_clean`](Self::evict_clean) drops once the group may go.
+    fn evict_parts(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
         if self.whole.is_some() {
             if !(whole || self.listed == 0)
                 || !self.versions.is_resident()
@@ -832,12 +847,27 @@ impl super::NodeGroup {
 #[cfg(feature = "testing-residency")]
 impl super::EdgeGroup {
     /// As [`NodeGroup::evict_clean`](super::NodeGroup).
-    fn evict_clean(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
-        // A waiting row's data is not the file's: its group stays until the
-        // reclamation took it out.
-        if self.diverged || self.marks.rows || self.has_waiting() {
+    fn evict_clean(&mut self, whole: bool, published: u64, dropped: &mut Dropped) -> usize {
+        // A dead row's data is not the file's: its group stays until the
+        // reclamation took it out. A parked row's values are in no image a
+        // checkpoint that took the marks after its park wrote; once one is
+        // published, the group may go.
+        if self.diverged
+            || self.marks.rows
+            || !self.dead.is_empty()
+            || (!self.parked.is_empty() && published <= self.parked_at)
+        {
             return 0;
         }
+        let evicted = self.evict_parts(whole, dropped);
+        if evicted > 0 {
+            forget_parked_on_file(&mut self.parked, &mut self.columns);
+        }
+        evicted
+    }
+
+    /// What [`evict_clean`](Self::evict_clean) drops once the group may go.
+    fn evict_parts(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
         if self.whole.is_some() {
             if !(whole || self.listed == 0)
                 || !self.versions.is_resident()
@@ -864,6 +894,22 @@ impl super::EdgeGroup {
     }
 }
 
+/// Unparks the rows of `parked` no cold column of `columns` in memory
+/// covers any more, once their group's parts went back to the file: their
+/// values went with them, and the file holds none (`evict_clean`).
+#[cfg(feature = "testing-residency")]
+fn forget_parked_on_file(parked: &mut super::bitset::Bitset, columns: &mut super::column::Columns) {
+    let rows: Vec<usize> = parked.rows().collect();
+    for row in rows {
+        if !columns.cold_in_memory_covers(row) {
+            parked.clear(row);
+        }
+    }
+    if parked.is_empty() {
+        *parked = super::bitset::Bitset::default();
+    }
+}
+
 #[cfg(feature = "testing-residency")]
 impl Inner {
     /// Drops every clean part back to the file (`whole`: groups read as one
@@ -877,14 +923,15 @@ impl Inner {
         // By the walk: a group dropped whole takes out what it holds, its
         // thaws included, which its columns' count leaves out.
         let mut evicted = 0;
+        let published = self.marks_published;
         for group in self.nodes.values_mut() {
             let held = group.walk_lines();
-            evicted += group.evict_clean(whole, dropped);
+            evicted += group.evict_clean(whole, published, dropped);
             self.account.moved(&held, &group.walk_lines());
         }
         for group in self.edges.values_mut() {
             let held = group.walk_lines();
-            evicted += group.evict_clean(whole, dropped);
+            evicted += group.evict_clean(whole, published, dropped);
             self.account.moved(&held, &group.walk_lines());
         }
         self.on_file += evicted;

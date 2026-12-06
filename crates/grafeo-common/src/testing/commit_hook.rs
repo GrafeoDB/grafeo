@@ -5,7 +5,9 @@
 //! ([`after_next_commit_written`]), once its versions are stamped but before
 //! its events are reported ([`after_next_commit_stamped`]), once its events
 //! are reported but before the commit is complete
-//! ([`after_next_commit_logged`]), inside a checkpoint while it holds
+//! ([`after_next_commit_logged`]), inside a checkpoint once it reclaimed
+//! deleted rows and before it holds commits off
+//! ([`before_next_checkpoint_hold`]), inside a checkpoint while it holds
 //! commits off, before it writes its image ([`during_next_checkpoint`]),
 //! inside a checkpoint once it let commits go on again and wrote its first
 //! row group's chunks, while it writes the rest
@@ -53,6 +55,7 @@ mod inner {
         static AFTER_BACKUP_STATE_READ: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER_BACKUP_SEGMENT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_BACKUP_WAIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_CHECKPOINT_HOLD: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static DURING_CHECKPOINT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static DURING_CHECKPOINT_WRITE: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static DURING_RESTORE_WINDOW: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -290,6 +293,23 @@ mod inner {
     }
 
     /// Arms `hook` to run once, inside the next checkpoint on this thread,
+    /// once it reclaimed the deleted rows that wait and before it holds
+    /// commits off: a commit in it lands between the checkpoint's two
+    /// reclamations.
+    pub fn before_next_checkpoint_hold(hook: impl FnOnce() + 'static) {
+        BEFORE_CHECKPOINT_HOLD.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the [`before_next_checkpoint_hold`] hook armed on this thread,
+    /// if any. Called by the engine's checkpoint before it holds commits.
+    #[inline]
+    pub fn run_before_checkpoint_hold() {
+        if let Some(hook) = BEFORE_CHECKPOINT_HOLD.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Arms `hook` to run once, inside the next checkpoint on this thread,
     /// while it holds commits off and before it writes its image.
     pub fn during_next_checkpoint(hook: impl FnOnce() + 'static) {
         DURING_CHECKPOINT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
@@ -503,6 +523,10 @@ mod inner {
 
     /// No-op when injection is disabled.
     pub fn count_checkpoint(_path: &Path) {}
+
+    /// No-op when injection is disabled.
+    #[inline]
+    pub fn run_before_checkpoint_hold() {}
 
     /// No-op when injection is disabled.
     #[inline]

@@ -91,6 +91,7 @@ conformance = []
 testing-crash-injection = ["grafeo-common/testing-crash-injection"]  # Deterministic crash injection for recovery testing
 testing-statement-injection = ["grafeo-common/testing-statement-injection"]  # Test only: hooks at the steps of an RDF commit's apply (`commit_hook::during_next_rdf_apply`)
 testing-residency = ["grafeo-common/testing-residency"]  # Test only (#713): `drop_clean_parts`, `residency_counts` and `part_refs` of the row-group store; in no default and no profile
+testing-reclaim = []  # Test only (#660): `reclaim_counts` and `rows_held` of the row-group store; in no default and no profile
 
 [lints]
 workspace = true

@@ -548,9 +548,16 @@ impl Adjacency {
     /// at the collect that unlinks them, not at some later push. The collect
     /// calls it, never a commit or a rollback.
     pub(super) fn merge_if_removed_dominate(&mut self) {
-        if self.removed.len() > MERGE_MIN.max(self.sorted.len() / 2) {
+        if self.merge_due_with(0) {
             self.merge();
         }
+    }
+
+    /// Whether `pending` more removed edges would make the removed ones
+    /// most of the lists, so the collect after them would merge (see
+    /// [`merge_if_removed_dominate`](Self::merge_if_removed_dominate)).
+    pub(super) fn merge_due_with(&self, pending: usize) -> bool {
+        self.removed.len().saturating_add(pending) > MERGE_MIN.max(self.sorted.len() / 2)
     }
 
     /// Takes every edge out of the row's adjacency.

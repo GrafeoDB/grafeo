@@ -105,13 +105,27 @@ impl RowGroupStore {
     /// Then it reclaims every waiting row of them all (`reclaim`).
     #[doc(hidden)]
     pub fn gc_versions(&self, min_epoch: EpochId) -> usize {
+        self.collect_and_reclaim(min_epoch, ReclaimCause::Explicit)
+    }
+
+    /// [`gc_versions`](Self::gc_versions) for a checkpoint, so its image
+    /// holds no row deleted below `min_epoch`: a delete the collect after a
+    /// write left alone (not due yet) goes too.
+    #[doc(hidden)]
+    pub fn gc_versions_for_checkpoint(&self, min_epoch: EpochId) -> usize {
+        self.collect_and_reclaim(min_epoch, ReclaimCause::Checkpoint)
+    }
+
+    /// Collects every graph at `min_epoch`, then reclaims every waiting row
+    /// for `cause`.
+    fn collect_and_reclaim(&self, min_epoch: EpochId, cause: ReclaimCause) -> usize {
         let collected = self.collect_versions(min_epoch);
         let mut dropped = collected.rows + collected.values;
         for graph in self.listing_graphs() {
             let collected = graph.collect_versions(min_epoch);
             dropped += collected.rows + collected.values;
         }
-        self.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        self.reclaim(ReclaimBudget::All, cause);
         dropped
     }
 }

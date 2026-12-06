@@ -576,6 +576,10 @@ impl Inner {
             };
             for (node, _, outgoing) in self.kept_ends(src, dst) {
                 let (index, row) = locate(node);
+                if let Some(group) = self.nodes.get_mut(&index) {
+                    let leaving = &mut group.leaving[usize::from(!outgoing)];
+                    *leaving = leaving.saturating_sub(1);
+                }
                 // An adjacency on file keeps the entry until it loads: no
                 // reader sees the edge.
                 if let Some(Ok(adjacency)) = self
@@ -660,7 +664,7 @@ impl RowGroupStore {
         // Every vector was walked: the account is counted again with them.
         inner.recount();
         self.collected(&inner, horizon);
-        self.add_waiting(&inner, collected.dead_rows, collected.dead_bytes);
+        self.add_waiting(&mut inner, collected.dead_rows, collected.dead_bytes);
         drop(inner);
         self.reclaim_past_limit();
         collected.rows
@@ -680,7 +684,7 @@ impl RowGroupStore {
         });
         inner.settle();
         self.collected(&inner, horizon);
-        self.add_waiting(&inner, collected.dead_rows, collected.dead_bytes);
+        self.add_waiting(&mut inner, collected.dead_rows, collected.dead_bytes);
         drop(inner);
         self.reclaim_past_limit();
         collected

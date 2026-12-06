@@ -9,11 +9,6 @@ use crate::graph::conformance::{Tx, committed, labels, next_epoch, people, prope
 use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause, Reclaimable, Reclaimed, RowGroupStore};
 use crate::graph::traits::GraphStore;
 
-/// The order of [`ReclaimCause`] in `reclaim_counts`.
-const BOUND: usize = 0;
-const PRESSURE: usize = 2;
-const EXPLICIT: usize = 4;
-
 /// Writes `op` at once at the next epoch.
 fn immediately(store: &RowGroupStore, op: &DataOp) -> Result<(), ApplyError> {
     store
@@ -63,7 +58,7 @@ fn a_store_without_a_limit_reclaims_at_every_collect() {
     assert_eq!(store.reclaimable(), Reclaimable::default());
     assert_eq!(store.waiting_rows(), (0, 0));
     assert_eq!(named(&store, "Mia"), []);
-    assert_eq!(store.reclaim_counts()[BOUND], 1, "the collect's own");
+    assert_eq!(store.reclaim_counts().bound, 1, "the collect's own");
 }
 
 /// Under the limit, a collect leaves the deleted rows waiting: no reader
@@ -98,7 +93,7 @@ fn under_the_limit_deleted_rows_wait_unseen_until_a_reclamation() {
         before.property_index_len("name").map(|values| values + 1),
         "her entry waits"
     );
-    assert_eq!(store.reclaim_counts()[BOUND], 0);
+    assert_eq!(store.reclaim_counts().bound, 0);
 
     let reclaimed = store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
     assert_eq!(reclaimed.rows, 2, "{reclaimed:?}");
@@ -115,7 +110,7 @@ fn under_the_limit_deleted_rows_wait_unseen_until_a_reclamation() {
         "as a collect at once leaves it"
     );
     assert_eq!(store.memory(), before.memory());
-    assert_eq!(store.reclaim_counts()[EXPLICIT], 1);
+    assert_eq!(store.reclaim_counts().explicit, 1);
     assert_eq!(
         store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit),
         Reclaimed::default(),
@@ -195,7 +190,7 @@ fn a_reclamation_for_some_bytes_stops_after_the_slice_that_frees_them() {
     assert!(first.bytes > 0, "{first:?}");
     assert_eq!(store.reclaimable().rows, 10_000 - 4_096);
     assert!(store.reclaimable().bytes < held);
-    assert_eq!(store.reclaim_counts()[PRESSURE], 1);
+    assert_eq!(store.reclaim_counts().pressure, 1);
 
     let rest = store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
     assert_eq!(rest.rows, 10_000 - 4_096, "{rest:?}");
@@ -213,7 +208,7 @@ fn past_the_limit_the_collect_reclaims_at_once() {
     assert_eq!(store.reclaimable(), Reclaimable::default());
     assert_eq!(store.waiting_rows(), (0, 0));
     assert_eq!(named(&store, "Mia"), []);
-    assert_eq!(store.reclaim_counts()[BOUND], 1);
+    assert_eq!(store.reclaim_counts().bound, 1);
 }
 
 /// A named graph's waiting rows are on its root's ledger, under the root's
@@ -373,7 +368,7 @@ fn at_limit_zero_a_delete_after_a_compress_decodes_no_column() {
     )
     .unwrap();
     store.collect(store.current_epoch());
-    assert_eq!(store.reclaim_counts()[BOUND], 1, "the collect reclaimed");
+    assert_eq!(store.reclaim_counts().bound, 1, "the collect reclaimed");
     assert_eq!(store.parked_rows(), 1, "its age stays in the chunk");
     assert_eq!(
         store.memory().node_columns_bytes,
@@ -605,4 +600,72 @@ fn a_label_whose_rows_all_wait_gets_no_share() {
     only.collect(only.current_epoch());
     assert_eq!(only.reclaimable().rows, 10);
     assert_eq!(sample(&only, "City", 5), (Vec::new(), true));
+}
+
+/// A hub with `EDGES` edges, out of it or into it, to nodes of their own,
+/// committed at once; returns the edges.
+fn hub(store: &RowGroupStore, into_hub: bool) -> Vec<EdgeId> {
+    const EDGES: usize = 3_000;
+    let mut tx = Tx::begin(store, 2);
+    let hub = tx
+        .create_node(&["Person"], &[("name", Value::from("Gus"))])
+        .unwrap();
+    let edges = (0..EDGES)
+        .map(|_| {
+            let other = tx.create_node(&["Person"], &[]).unwrap();
+            let (src, dst) = if into_hub { (other, hub) } else { (hub, other) };
+            tx.create_edge(src, dst, "KNOWS", &[]).unwrap()
+        })
+        .collect();
+    tx.commit().unwrap();
+    edges
+}
+
+/// Deletes `edges` in one transaction `id` and collects.
+fn delete_edges(store: &RowGroupStore, edges: &[EdgeId], id: u64) {
+    let mut tx = Tx::begin(store, id);
+    for edge in edges {
+        tx.delete_edge(*edge).unwrap();
+    }
+    let deleted = tx.commit().unwrap();
+    store.collect(deleted);
+}
+
+/// Waiting dead edges hold back the merge of their ends' adjacency, which
+/// frees far more than their own entries: a collect whose dead edges would
+/// let a merge run reclaims at once, whatever the limit, so the merge runs
+/// when it runs at limit 0 and the store holds what it holds there. After
+/// the merge, dead edges wait again under the limit. Both directions of the
+/// hub's adjacency.
+#[test]
+fn dead_edges_that_would_let_a_merge_run_are_reclaimed_at_the_collect() {
+    for into_hub in [false, true] {
+        let store = keeping();
+        let eager = RowGroupStore::new();
+        let edges = hub(&store, into_hub);
+        assert_eq!(hub(&eager, into_hub), edges);
+
+        // 100 dead edges let no merge run: they wait.
+        delete_edges(&store, &edges[..100], 10);
+        delete_edges(&eager, &edges[..100], 10);
+        assert_eq!(store.reclaimable().rows, 100, "into the hub: {into_hub}");
+        assert_eq!(store.reclaim_counts().bound, 0, "into the hub: {into_hub}");
+
+        // 1,600 dead edges are more than half the hub's 3,000 entries.
+        delete_edges(&store, &edges[100..1_600], 11);
+        delete_edges(&eager, &edges[100..1_600], 11);
+        assert_eq!(
+            store.reclaimable(),
+            Reclaimable::default(),
+            "into the hub: {into_hub}"
+        );
+        assert_eq!(store.reclaim_counts().bound, 1, "into the hub: {into_hub}");
+        assert_eq!(store.state(), eager.state(), "into the hub: {into_hub}");
+        assert_eq!(store.memory(), eager.memory(), "into the hub: {into_hub}");
+
+        // The merge ran: 10 more dead edges let none run, and wait.
+        delete_edges(&store, &edges[1_600..1_610], 12);
+        assert_eq!(store.reclaimable().rows, 10, "into the hub: {into_hub}");
+        assert_eq!(store.reclaim_counts().bound, 1, "into the hub: {into_hub}");
+    }
 }

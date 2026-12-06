@@ -443,6 +443,29 @@ fn crash_child() {
                 std::fs::write(completed_file(&path), "").unwrap();
             }
         }
+        // Doc 1 deleted before the checkpoint and not collected (a collect is due at 32
+        // entries), doc 2 between the checkpoint's first collect and its hold of the commits
+        // and then collected (the 40 ticks, which touch no doc), doc 3 once it let commits go
+        // on again; deleted rows wait under the default reclaim limit.
+        #[cfg(feature = "testing-statement-injection")]
+        "deleted_around_the_reclaims" => {
+            const TICKS: &str = "UNWIND range(1, 40) AS i INSERT (:Tick {i: i})";
+            db.execute("MATCH (d:Doc {n: 1}) DETACH DELETE d").unwrap();
+            let in_gap = db.session();
+            grafeo_common::testing::commit_hook::before_next_checkpoint_hold(move || {
+                in_gap
+                    .execute("MATCH (d:Doc {n: 2}) DETACH DELETE d")
+                    .unwrap();
+                in_gap.execute(TICKS).unwrap();
+            });
+            let after = db.session();
+            grafeo_common::testing::commit_hook::during_next_checkpoint_write(move || {
+                after
+                    .execute("MATCH (d:Doc {n: 3}) DETACH DELETE d")
+                    .unwrap();
+            });
+            db.wal_checkpoint().unwrap();
+        }
         other => panic!("unknown scenario {other}"),
     }
     // Crash: no close(), no destructors.
@@ -827,6 +850,31 @@ fn compact_leaves_no_deleted_vector_in_the_saved_index() {
     let db = open(&path);
     let forms = forms(&db);
     assert!(deleted.iter().all(|id| !forms.contains_key(id)));
+    assert_links_whole(&forms);
+}
+
+/// A checkpoint saves no vector whose node was deleted before it (not collected yet) or between
+/// its first collect and its hold of the commits, though deleted rows wait: the section
+/// counts neither, so the open restores the index (no rebuild), and the delete after the hold
+/// reaches it through the WAL. Every member is a live doc with whole links.
+#[cfg(feature = "testing-statement-injection")]
+#[test]
+fn a_checkpoint_saves_no_vector_deleted_before_or_between_its_reclaims() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docs.grafeo");
+    crash_after("deleted_around_the_reclaims", &path);
+    assert_eq!(
+        saved_members(&path),
+        DOCS - 2,
+        "docs 1 and 2 are not saved; doc 3 was live at the snapshot"
+    );
+    assert!(restores(&path), "the open restores the saved index");
+    let db = open(&path);
+    let mut live = ids_of(&db, &(0..DOCS).collect::<Vec<_>>());
+    live.sort_unstable();
+    assert_eq!(live.len(), usize::try_from(DOCS).unwrap() - 3);
+    let forms = forms(&db);
+    assert_eq!(forms.keys().copied().collect::<Vec<_>>(), live);
     assert_links_whole(&forms);
 }
 

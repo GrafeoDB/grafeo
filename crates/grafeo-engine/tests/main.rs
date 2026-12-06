@@ -375,6 +375,7 @@ mod rdf_term_properties;
 mod reached_degrees;
 mod read_errors;
 mod read_only_writes;
+mod reclaim_off_commit;
 mod recycled_change_sets;
 mod regex_patterns;
 mod regression_external;

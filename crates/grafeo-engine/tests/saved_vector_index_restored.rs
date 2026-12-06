@@ -27,7 +27,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use grafeo_common::storage::SectionType;
-use grafeo_common::storage::catalog_record::IndexKindRecord;
+use grafeo_common::storage::catalog_record::{
+    DistanceMetricRecord, IndexKindRecord, QuantizationRecord,
+};
 use grafeo_common::testing::child_process;
 use grafeo_common::types::NodeId;
 use grafeo_core::graph::rowgroup::saved::{
@@ -697,6 +699,113 @@ fn a_doc_deleted_before_the_checkpoint_is_no_member_after_the_reopen() {
     assert_eq!(again.keys().copied().collect::<Vec<u64>>(), rows);
 }
 
+/// `compact()` on quantized indexes past their training: the indexes in memory, and after the
+/// reopen the indexes loaded from the file (so the close writes nothing), hold no deleted doc
+/// as a member and no code of one, a search for a deleted doc's vector returns no deleted doc,
+/// and the section counts no deleted doc.
+#[test]
+fn compact_leaves_no_deleted_vector_in_a_quantized_saved_index() {
+    use grafeo_common::types::Value;
+    use grafeo_core::index::vector::VectorIndexKind;
+
+    // Past the quantizers' training threshold of 1,000, so every member has a code.
+    const COUNT: u64 = 1_010;
+    const QUANTIZED: [&str; 3] = ["scalar", "binary", "product"];
+    let vector = |n: u64| -> Vec<f32> {
+        let mut values = f32_vector(embedding(n, 0));
+        values.extend(f32_vector(embedding(n, 2)));
+        values
+    };
+    // Every quantized index of `db`: a live doc has a code, no deleted doc is a member or has
+    // a code, and a search for a deleted doc's vector returns no deleted doc.
+    let no_deleted_doc = |db: &GrafeoDB, deleted: &[u64], when: &str| {
+        let live = ids_of(db, &[6])[0];
+        for quantization in QUANTIZED {
+            let index = db
+                .store()
+                .unwrap()
+                .get_vector_index("Doc", quantization)
+                .expect("the quantized index");
+            let VectorIndexKind::Quantized(quantized) = index.as_ref() else {
+                panic!("{when}, {quantization}: a quantized index")
+            };
+            assert!(
+                quantized.code_of(NodeId::new(live)).is_some(),
+                "{when}, {quantization}: a live doc has a code"
+            );
+            let members = quantized.hnsw().member_ids();
+            for &id in deleted {
+                assert!(
+                    !members.contains(&NodeId::new(id)),
+                    "{when}, {quantization}: deleted {id} is a member"
+                );
+                assert_eq!(
+                    quantized.code_of(NodeId::new(id)),
+                    None,
+                    "{when}, {quantization}: deleted {id} has a code"
+                );
+            }
+            for n in 1..=5 {
+                let found = db
+                    .vector_search("Doc", quantization, &vector(n), 5, None, None)
+                    .unwrap();
+                assert!(
+                    found.iter().all(|(id, _)| !deleted.contains(&id.as_u64())),
+                    "{when}, {quantization}: a search for doc {n} returned a deleted doc: {found:?}"
+                );
+            }
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docs.grafeo");
+    let deleted = {
+        let mut db = open(&path);
+        for quantization in QUANTIZED {
+            db.create_vector_index(
+                "Doc",
+                quantization,
+                Some(8),
+                Some("euclidean"),
+                None,
+                None,
+                Some(quantization),
+            )
+            .unwrap();
+        }
+        for n in 0..COUNT {
+            let values = Value::Vector(vector(n).into());
+            let params = QUANTIZED
+                .iter()
+                .map(|&name| (name.to_string(), values.clone()))
+                .chain([("n".to_string(), Value::from(n.cast_signed()))])
+                .collect();
+            db.execute_with_params(
+                "INSERT (:Doc {n: $n, scalar: $scalar, binary: $binary, product: $product})",
+                params,
+            )
+            .unwrap();
+        }
+        db.wal_checkpoint().unwrap();
+        let deleted = ids_of(&db, &[1, 2, 3, 4, 5]);
+        db.execute("MATCH (d:Doc) WHERE d.n IN [1, 2, 3, 4, 5] DETACH DELETE d")
+            .unwrap();
+        db.compact().unwrap();
+        no_deleted_doc(&db, &deleted, "after compact");
+        db.close().unwrap();
+        deleted
+    };
+    assert_eq!(saved_members(&path), 3 * (COUNT - 5));
+
+    let before = std::fs::read(&path).unwrap();
+    let db = open(&path);
+    no_deleted_doc(&db, &deleted, "after the reopen");
+    db.close().unwrap();
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "the close wrote, so the open built an index the file should have given"
+    );
+}
+
 /// `compact()` collects before it checkpoints: the section it writes counts no deleted doc,
 /// and the reopened index holds none.
 #[test]
@@ -853,19 +962,45 @@ fn a_saved_index_of_another_epoch_is_built_from_the_rows() {
 }
 
 /// A saved index whose definition is not the catalog's is not used: the index is built from
-/// the rows.
+/// the rows, whichever of the metric, `M`, `ef_construction` or quantization differs.
 #[test]
 fn a_saved_index_of_another_definition_is_built_from_the_rows() {
-    let (saved, reopened) = reopened_after(|meta| {
-        let SavedDefinition::Index(IndexKindRecord::Vector { m, .. }) =
-            &mut meta.indexes[0].definition
-        else {
-            panic!("a vector index record")
-        };
-        *m += 1;
-    });
-    assert_ne!(reopened, saved);
-    assert_eq!(reopened, built_from_the_rows());
+    let changes: [(&str, fn(&mut IndexKindRecord)); 4] = [
+        ("metric", |record| {
+            if let IndexKindRecord::Vector { metric, .. } = record {
+                *metric = DistanceMetricRecord::Cosine;
+            }
+        }),
+        ("M", |record| {
+            if let IndexKindRecord::Vector { m, .. } = record {
+                *m += 1;
+            }
+        }),
+        ("ef_construction", |record| {
+            if let IndexKindRecord::Vector {
+                ef_construction, ..
+            } = record
+            {
+                *ef_construction += 1;
+            }
+        }),
+        ("quantization", |record| {
+            if let IndexKindRecord::Vector { quantization, .. } = record {
+                *quantization = QuantizationRecord::Scalar;
+            }
+        }),
+    ];
+    let built = built_from_the_rows();
+    for (field, change) in changes {
+        let (saved, reopened) = reopened_after(|meta| {
+            let SavedDefinition::Index(record) = &mut meta.indexes[0].definition;
+            let before = record.clone();
+            change(record);
+            assert_ne!(*record, before, "{field}: the saved definition changed");
+        });
+        assert_ne!(reopened, saved, "{field}: not the saved index");
+        assert_eq!(reopened, built, "{field}: built from the rows");
+    }
 }
 
 /// A file whose section lists up to 2 in 9 of its index's members opens with the index

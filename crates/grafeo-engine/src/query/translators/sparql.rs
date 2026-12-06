@@ -4007,4 +4007,24 @@ mod tests {
             result.err()
         );
     }
+
+    /// The ungrouped-variable check reads `BOUND`'s variable and all three parts
+    /// of `IF`. Through SPARQL text a SELECT expression parses both as function
+    /// calls, which read their arguments anyway, so only the AST reaches these arms.
+    #[test]
+    fn a_grouped_projection_reads_bound_and_every_part_of_if() {
+        let variable = |name: &str| Box::new(ast::Expression::Variable(name.to_string()));
+        let bound = ast::Expression::Bound("vincent".to_string());
+        let mut read = Vec::new();
+        SparqlTranslator::variables_outside_aggregates(&bound, &mut read);
+        assert_eq!(read, ["vincent"]);
+        let conditional = ast::Expression::Conditional {
+            condition: variable("jules"),
+            then_expression: variable("mia"),
+            else_expression: variable("butch"),
+        };
+        let mut read = Vec::new();
+        SparqlTranslator::variables_outside_aggregates(&conditional, &mut read);
+        assert_eq!(read, ["jules", "mia", "butch"]);
+    }
 }

@@ -248,6 +248,156 @@ fn an_expression_over_an_ungrouped_variable_is_refused() {
     );
 }
 
+/// `BOUND(?s)` reads `?s`: refused when `?s` is not grouped, run when it is.
+#[test]
+fn bound_of_an_ungrouped_variable_is_refused() {
+    let db = people();
+    refused_for(
+        &db,
+        "SELECT ?type (BOUND(?s) AS ?b) WHERE { ?s a ?type } GROUP BY ?type",
+        "?s",
+    );
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (BOUND(?type) AS ?b) WHERE { ?s a ?type } GROUP BY ?type",
+    );
+    assert_eq!(columns, ["type", "b"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row[1] == "true"), "{rows:?}");
+}
+
+/// An operator reads both its sides: an ungrouped variable on either side is
+/// refused; over group keys and aggregates it runs.
+#[test]
+fn an_operator_over_an_ungrouped_variable_is_refused_on_either_side() {
+    let db = people();
+    for expression in ["?v + 1", "1 + ?v", "?type = ?s", "?s = ?type"] {
+        let variable = if expression.contains("?v") {
+            "?v"
+        } else {
+            "?s"
+        };
+        refused_for(
+            &db,
+            &format!(
+                "SELECT ?type ({expression} AS ?x) WHERE {{ ?s a ?type ; <http://ex.org/v> ?v }} \
+                 GROUP BY ?type"
+            ),
+            variable,
+        );
+    }
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (?type = <http://ex.org/Person> AS ?person) \
+         WHERE { ?s a ?type } GROUP BY ?type ORDER BY ?person",
+    );
+    assert_eq!(columns, ["type", "person"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!([&rows[0][1], &rows[1][1]], ["false", "true"], "{rows:?}");
+}
+
+/// `IF` reads its condition and both branches: an ungrouped variable in any
+/// of the three is refused; over a group key it runs.
+#[test]
+fn if_over_an_ungrouped_variable_is_refused_in_each_position() {
+    let db = people();
+    for expression in ["IF(?v > 100, 1, 0)", "IF(true, ?v, 0)", "IF(false, 0, ?v)"] {
+        refused_for(
+            &db,
+            &format!(
+                "SELECT ?type ({expression} AS ?f) WHERE {{ ?s a ?type ; <http://ex.org/v> ?v }} \
+                 GROUP BY ?type"
+            ),
+            "?v",
+        );
+    }
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (IF(?type = <http://ex.org/City>, \"city\", \"other\") AS ?kind) \
+         WHERE { ?s a ?type } GROUP BY ?type ORDER BY ?kind",
+    );
+    assert_eq!(columns, ["type", "kind"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!([&rows[0][1], &rows[1][1]], ["city", "other"], "{rows:?}");
+}
+
+/// `IN` and `NOT IN` read the tested expression and the list: an ungrouped
+/// variable in either is refused; over a group key they run.
+#[test]
+fn in_over_an_ungrouped_variable_is_refused_on_either_side() {
+    let db = people();
+    for expression in [
+        "?v IN (25, 30)",
+        "?v NOT IN (25)",
+        "30 IN (?v)",
+        "30 NOT IN (?v)",
+    ] {
+        refused_for(
+            &db,
+            &format!(
+                "SELECT ?type ({expression} AS ?hit) WHERE {{ ?s a ?type ; <http://ex.org/v> ?v }} \
+                 GROUP BY ?type"
+            ),
+            "?v",
+        );
+    }
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (?type IN (<http://ex.org/Person>) AS ?person) \
+         (?type NOT IN (<http://ex.org/Person>) AS ?other) \
+         WHERE { ?s a ?type } GROUP BY ?type ORDER BY ?person",
+    );
+    assert_eq!(columns, ["type", "person", "other"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0][1..], ["false", "true"], "{rows:?}");
+    assert_eq!(rows[1][1..], ["true", "false"], "{rows:?}");
+}
+
+/// `EXISTS` reads its pattern by substitution, not as a projected value, so
+/// an ungrouped variable inside it is not refused.
+#[test]
+fn exists_over_an_ungrouped_variable_still_runs() {
+    let db = people();
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (EXISTS { ?s <http://ex.org/name> ?n } AS ?named) \
+         (NOT EXISTS { ?s <http://ex.org/name> ?n } AS ?unnamed) \
+         WHERE { ?s a ?type } GROUP BY ?type",
+    );
+    assert_eq!(columns, ["type", "named", "unnamed"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+/// A blank node of the pattern is no variable of the query: a grouped
+/// `SELECT *` names the user's ungrouped variable, never the blank node, and
+/// with every user variable grouped it is refused as `SELECT *` alone.
+#[test]
+fn select_star_in_a_grouped_query_ignores_blank_nodes() {
+    let db = people();
+    for query in [
+        "SELECT * WHERE { _:b a ?type . ?s a ?type } GROUP BY ?type",
+        "SELECT * WHERE { [] a ?type . ?s a ?type } GROUP BY ?type",
+    ] {
+        let error = refused(&db, query);
+        assert!(!error.contains("_:"), "`{query}`: {error}");
+        assert!(
+            error.contains("SELECT * projects ?s,"),
+            "`{query}`: {error}"
+        );
+    }
+    for query in [
+        "SELECT * WHERE { _:b a ?type } GROUP BY ?type",
+        "SELECT * WHERE { [] a ?type } GROUP BY ?type",
+    ] {
+        let error = refused(&db, query);
+        assert!(!error.contains("_:"), "`{query}`: {error}");
+        assert!(
+            error.contains("SELECT * is not allowed in a query with GROUP BY"),
+            "`{query}`: {error}"
+        );
+    }
+}
+
 /// `SELECT *` in a query that groups is refused, and the error names a
 /// variable it would project ungrouped.
 #[test]

@@ -1126,13 +1126,19 @@ impl fmt::Display for QueryError {
                 write!(f, "\n {} | {}", span.line, line)?;
                 write!(f, "\n   | ")?;
 
-                // Caret markers, never past the shown line: the span's offsets
-                // run over the whole query.
+                // At least one caret, never past the shown line (the span's
+                // offsets run over the whole query), except the one just past
+                // its end for a point there, where a missing token goes.
                 let width = line.chars().count();
-                let pad = usize::try_from(span.column.saturating_sub(1))
-                    .unwrap_or(usize::MAX)
-                    .min(width);
-                let carets = span.end.saturating_sub(span.start).min(width - pad);
+                let column = usize::try_from(span.column.saturating_sub(1)).unwrap_or(usize::MAX);
+                let pad = column.min(width);
+                let carets = if column > width {
+                    0
+                } else {
+                    span.end
+                        .saturating_sub(span.start)
+                        .clamp(1, (width - pad).max(1))
+                };
                 write!(f, "{:pad$}{:^<carets$}", "", "")?;
             }
         }
@@ -1339,6 +1345,32 @@ mod tests {
         assert_eq!(
             caret_line(query, SourceSpan::new(18, 22, 1, 19)),
             format!("{}^^^^", " ".repeat(18))
+        );
+    }
+
+    #[test]
+    fn every_error_on_its_line_draws_at_least_one_caret() {
+        let query = "SELECT ?s WHERE { <an> ?p ?s }";
+        let end = u32::try_from(query.len()).unwrap();
+        // A point at the line's end, where a missing token goes: one caret just past it.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(30, 30, 1, end + 1)),
+            format!("{}^", " ".repeat(query.len()))
+        );
+        // Also when its span runs on: never more than the one.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(30, 1_000, 1, end + 1)),
+            format!("{}^", " ".repeat(query.len()))
+        );
+        // A zero-width span inside the line: one caret at its column.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(18, 18, 1, 19)),
+            format!("{}^", " ".repeat(18))
+        );
+        // A column further past the line's end: none, the pad stops at the line's end.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(30, 31, 1, end + 2)),
+            " ".repeat(query.len())
         );
     }
 

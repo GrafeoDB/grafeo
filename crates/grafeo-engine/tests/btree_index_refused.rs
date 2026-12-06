@@ -142,6 +142,7 @@ fn a_released_file_with_a_btree_index_opens_and_answers() {
 /// `btree-index-unflushed.grafeo.wal`): the replay makes the index, SHOW lists it as `BTree`,
 /// a range answers, and a new `USING BTREE` is still refused.
 #[test]
+#[cfg(feature = "wal")]
 fn a_released_wal_with_a_btree_index_replays_it() {
     let released =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/released/0.6.3");

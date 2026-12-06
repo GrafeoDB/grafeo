@@ -54,7 +54,10 @@ fn explain(db: &GrafeoDB, language: Language, query: &str) -> Result<String, Str
     }
 }
 
-/// The output 0.6.2 gave before EXPLAIN planned physically (54beb354), statement by statement.
+/// The output 0.6.2 gave before EXPLAIN planned physically (54beb354), statement by statement,
+/// with one entry changed since on purpose: 0.6.4 drops a last `RETURN` that gives its
+/// aggregates as they are, so the count no longer has 0.6.2's `Return (cities AS cities)` over
+/// its `LabelCount`.
 const TODAY: &[(Language, &str, &str)] = &[
     (
         Language::Gql,
@@ -74,6 +77,7 @@ const TODAY: &[(Language, &str, &str)] = &[
     (
         Language::Gql,
         "MATCH (c:City) RETURN count(c) AS cities",
+        // Not 0.6.2's output: the `RETURN` over the count goes since 0.6.4.
         "LabelCount (c:City, aggs: [countnonnull(...) AS cities])\n",
     ),
     (
@@ -118,8 +122,9 @@ const TODAY: &[(Language, &str, &str)] = &[
     ),
 ];
 
-/// A statement `EXPLAIN` plans gives the same output as before: the logical plan. Reads, writes, a
-/// procedure call and Cypher, on a graph with an index.
+/// A statement `EXPLAIN` plans gives the same output as before: the logical plan, as 0.6.2 gave it
+/// except where the plan itself changed since (see `TODAY`). Reads, writes, a procedure call and
+/// Cypher, on a graph with an index.
 #[test]
 fn a_successful_explain_gives_the_plan_it_gave_before() {
     let mut wrong = Vec::new();

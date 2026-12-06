@@ -1,8 +1,9 @@
 """A query error's caret markers stay on the line they mark.
 
-An error shows the query line it points at and a line of carets under it. The carets stop at
-that line's end, also when the error's span runs on into later lines, so an error near the end
-of a short line in a long query does not draw a line of carets as long as the rest of the query.
+An error shows the query line it points at and a line of carets under it, with at least one
+caret. The carets stop at that line's end, also when the error's span runs on into later lines,
+so an error near the end of a short line in a long query does not draw a line of carets as long
+as the rest of the query; a point at the line's end draws one caret just past it.
 """
 
 import re
@@ -45,19 +46,11 @@ def test_the_carets_stop_at_the_end_of_their_line(method, query):
         pytest.skip(f"this build has no {method}")
     with pytest.raises(GrafeoError) as raised:
         getattr(db, method)(query)
-    for shown, carets in caret_lines(str(raised.value)):
-        assert len(carets.rstrip()) <= len(shown), f"carets past the line:\n{shown}\n{carets}"
+    pairs = caret_lines(str(raised.value))
+    assert any("^" in carets for _, carets in pairs), f"no line with carets:\n{raised.value}"
+    for shown, carets in pairs:
+        drawn = carets.rstrip()
+        # One caret just past the line's end marks a point there, where a missing token goes.
+        at_the_end = len(drawn) == len(shown) + 1 and drawn.strip() == "^"
+        assert len(drawn) <= len(shown) or at_the_end, f"carets past the line:\n{shown}\n{carets}"
         assert set(carets.strip()) <= {"^"}
-
-
-def test_some_error_shows_its_line_with_carets():
-    # The check above holds for any message; at least one of these errors draws carets.
-    db = GrafeoDB()
-    shown = []
-    for method, query in QUERIES:
-        if hasattr(db, method):
-            try:
-                getattr(db, method)(query)
-            except GrafeoError as error:
-                shown += [carets for _, carets in caret_lines(str(error)) if "^" in carets]
-    assert shown, "no error showed a caret line"

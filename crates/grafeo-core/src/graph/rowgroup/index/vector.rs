@@ -856,3 +856,59 @@ impl RowGroupStore {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use grafeo_common::types::Value;
+
+    use super::VectorAccessor;
+    use crate::graph::conformance::{Tx, people};
+    use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause, RowGroupStore};
+    use crate::index::vector::{DistanceMetric, HnswConfig, HnswIndex, VectorIndexKind};
+
+    /// A dead node's vector is there for its index until its reclamation
+    /// (#660): the index still links through it, so a measure of it must
+    /// not read as an unknown vector.
+    #[test]
+    fn a_waiting_nodes_vector_is_measured_until_its_reclamation() {
+        let store = RowGroupStore::new();
+        store.set_reclaim_limit(usize::MAX);
+        let index = Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
+            2,
+            DistanceMetric::Euclidean,
+        ))));
+        store.add_vector_index("Person", "embedding", Arc::clone(&index));
+        let people = people(&store).unwrap();
+        let mut tx = Tx::begin(&store, 10);
+        tx.set_node(
+            people.alix,
+            "embedding",
+            Value::Vector(vec![1.0, 0.0].into()),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let mut tx = Tx::begin(&store, 11);
+        tx.delete_edge(people.alix_gus).unwrap();
+        tx.delete_node(people.alix).unwrap();
+        let deleted = tx.commit().unwrap();
+        store.collect(deleted);
+        assert_eq!(store.reclaimable().rows, 2, "Alix and her edge wait");
+
+        let measured = |store: &RowGroupStore| {
+            store
+                .inner
+                .read()
+                .newest_vectors("embedding")
+                .get_vector(people.alix)
+        };
+        assert_eq!(
+            measured(&store).as_deref(),
+            Some(&[1.0, 0.0][..]),
+            "it waits"
+        );
+        store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        assert_eq!(measured(&store), None, "reclaimed");
+    }
+}

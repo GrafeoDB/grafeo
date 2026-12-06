@@ -706,6 +706,63 @@ fn a_read_only_open_reads_its_parts_back() {
     );
 }
 
+/// A group whose deleted rows wait for their reclamation (#660) stays in memory through a drop
+/// of clean parts: its data is not the file's until the reclamation took them out. A reader
+/// holds the delete back from the checkpoint, which takes its marks; once the reader ends, a
+/// collect leaves the rows waiting, with no mark on their group. The reclamation then reads as
+/// a delete taken out at once.
+#[test]
+fn a_group_whose_rows_wait_stays_in_memory_through_a_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("waiting.grafeo");
+    let names = |db: &GrafeoDB| {
+        let result = db
+            .execute("MATCH (p:Person) RETURN p.name AS name ORDER BY name")
+            .unwrap();
+        format!("{:?}", result.rows())
+    };
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        db.execute(
+            "UNWIND range(1, 200) AS i \
+             INSERT (:Person {name: 'person ' || CAST(i AS STRING), age: i % 60})",
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    let db = GrafeoDB::open(&path).unwrap();
+    let store = db.store().unwrap();
+    store.set_reclaim_limit(usize::MAX);
+    let mut reader = db.session();
+    reader.begin_transaction().unwrap();
+    reader.execute("MATCH (p:Person) RETURN count(p)").unwrap();
+    db.execute("MATCH (p:Person) WHERE p.age < 30 DELETE p")
+        .unwrap();
+    let expected = names(&db);
+    db.wal_checkpoint().unwrap();
+    reader.commit().unwrap();
+    store.collect(store.current_epoch());
+    assert!(store.reclaimable().rows > 0, "the deleted rows wait");
+
+    store.drop_clean_parts();
+    let on_file: Vec<String> = store
+        .part_refs()
+        .into_iter()
+        .filter(|part| part.graph.is_none() && part.table == "nodes" && !part.resident)
+        .map(|part| format!("group {} {}", part.group, part.part))
+        .collect();
+    assert!(on_file.is_empty(), "parts dropped: {on_file:?}");
+
+    db.gc();
+    assert_eq!(store.reclaimable().rows, 0, "reclaimed");
+    assert_eq!(names(&db), expected);
+    drop(store);
+    db.close().unwrap();
+    let reopened = GrafeoDB::open(&path).unwrap();
+    assert_eq!(names(&reopened), expected);
+    reopened.close().unwrap();
+}
+
 /// A database that keeps history reads its old states the same with its parts on file.
 #[test]
 fn history_reads_back_from_parts_on_file() {

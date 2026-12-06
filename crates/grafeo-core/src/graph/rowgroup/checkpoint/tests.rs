@@ -415,6 +415,75 @@ fn a_commit_after_the_snapshot_waits_for_the_next_checkpoint() {
     assert_eq!(committed(&loaded(&third.image)), committed(&*root));
 }
 
+/// A reclamation between a checkpoint's snapshot and its publish (#660)
+/// marks what it takes out. The snapshot keeps history from before a
+/// delete, so its image holds the deleted node and its name (and its edge,
+/// in both ends' groups); the horizon then passes the delete and a
+/// reclamation takes them out of memory before the publish. The next
+/// checkpoint, with the same history, writes those groups again: no image
+/// after it holds the node's name, it loads (its lists name only edges it
+/// holds), and it reads as a full image at every epoch of the history.
+/// Jules has no edge, so only his own group's mark covers him; Vincent's
+/// edge to Alix leaves a list in another group.
+#[test]
+fn a_reclamation_between_the_snapshot_and_the_publish_is_written_by_the_next_checkpoint() {
+    use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
+
+    for (deleted, rows) in [("Jules", 1), ("Vincent", 2)] {
+        let (root, vincent, jules) = people_in_two_groups();
+        root.set_reclaim_limit(usize::MAX);
+        let node = if deleted == "Jules" { jules } else { vincent };
+        let holds = |image: &Written| {
+            image.bytes.iter().any(|bytes| {
+                bytes
+                    .windows(deleted.len())
+                    .any(|window| window == deleted.as_bytes())
+            })
+        };
+        let start = root.current_epoch();
+        let history_from = Some(start);
+        let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, history_from);
+        let mut tx = Tx::begin(&*root, 34);
+        tx.detach_delete(node).unwrap();
+        tx.commit().unwrap();
+
+        let snapshot = CheckpointSnapshot::take(&root, root.current_epoch(), history_from);
+        let mut sink = Following {
+            previous: Some((image_id(1), &first.image)),
+            image: Written::default(),
+            written: Vec::new(),
+            reused: 0,
+        };
+        write_lpg_snapshot(&snapshot, ChunkCaps::DEFAULT, &mut sink).unwrap();
+        assert!(holds(&sink.image), "{deleted}: the history holds the name");
+        root.collect(root.current_epoch());
+        let reclaimed = root.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        assert_eq!(reclaimed.rows, rows, "{deleted}: {reclaimed:?}");
+        snapshot.written_as(&published(image_id(2))).unwrap();
+
+        let next = |previous: Option<(ImageId, &Written)>, iteration| {
+            checkpoint_with(&root, previous, iteration, ChunkCaps::DEFAULT, history_from).image
+        };
+        let third = next(Some((image_id(2), &sink.image)), 3);
+        assert!(
+            !holds(&third),
+            "{deleted}: no chunk holds the reclaimed name"
+        );
+        // A load checks every list against the edge table.
+        let reloaded = loaded(&third);
+        let full = loaded(&next(None, 4));
+        let window = start.as_u64()..=root.current_epoch().as_u64();
+        for epoch in window {
+            let at = Reader::At(EpochId::new(epoch));
+            assert_eq!(
+                image(&reloaded, at),
+                image(&full, at),
+                "{deleted}: the image reads as a full one at epoch {epoch}"
+            );
+        }
+    }
+}
+
 /// A transaction's writes mark at its commit: one applied before the
 /// snapshot and committed after it is written by the next checkpoint.
 #[test]

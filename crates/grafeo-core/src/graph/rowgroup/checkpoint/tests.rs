@@ -240,6 +240,57 @@ fn a_value_set_writes_its_column_of_its_row_group_alone() {
     assert_eq!(committed(&loaded(&second.image)), committed(&*root));
 }
 
+/// A checkpoint after a delete parks a row (its values only in compressed
+/// columns, #660) writes the row's group without them: no chunk of the
+/// image holds the deleted value, a load reads the row nowhere, and the
+/// next checkpoint, which reuses that group, keeps it out.
+#[test]
+fn a_parked_row_is_in_no_image_a_later_checkpoint_writes() {
+    use grafeo_common::types::ReadView;
+
+    use crate::graph::traits::GraphStore;
+
+    let (root, _, jules) = people_in_two_groups();
+    root.compress().unwrap();
+    let first = checkpoint(&root, None, 1);
+    let holds = |image: &Written| {
+        image
+            .bytes
+            .iter()
+            .any(|bytes| bytes.windows(5).any(|window| window == b"Jules"))
+    };
+    assert!(holds(&first.image), "the first image holds Jules's name");
+
+    immediately(&root, &DataOp::DeleteNode { id: jules });
+    root.collect(root.current_epoch());
+    assert_eq!(root.parked_rows(), 1, "Jules is parked");
+
+    let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+    assert!(!holds(&second.image), "no chunk holds the deleted name");
+    let reloaded = loaded(&second.image);
+    assert_eq!(committed(&reloaded), committed(&*root));
+    assert!(reloaded.node(jules, ReadView::latest()).unwrap().is_none());
+    assert_eq!(
+        reloaded
+            .node_property(jules, "name", ReadView::latest())
+            .unwrap(),
+        None
+    );
+
+    let third = checkpoint(&root, Some((image_id(2), &second.image)), 3);
+    assert!(third.reused > 0, "the third image reuses the second");
+    assert!(
+        !holds(&third.image),
+        "a reused chunk brings no deleted name back"
+    );
+    assert!(
+        loaded(&third.image)
+            .node(jules, ReadView::latest())
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// A label added in the second group writes that label's chunk; a node
 /// created there writes the group whole; the first group is reused each
 /// time.

@@ -413,10 +413,11 @@ fn a_failed_write_changes_nothing_and_a_dropped_store_lets_go_of_its_files() {
     assert_eq!(files.live(), 0, "the store's files went with it");
 }
 
-/// A row collected after its delete leaves the spilled columns it held no
-/// value in spilled, and thaws the one it held a value in.
+/// A row collected after its delete leaves every spilled column spilled: a
+/// reclamation never thaws, so its rank stays in the spilled chunk and the
+/// row is parked.
 #[test]
-fn a_collected_row_thaws_only_the_columns_it_held_a_value_in() {
+fn a_collected_row_thaws_no_spilled_column() {
     let store = RowGroupStore::new();
     items(&store);
     let files = Files::default();
@@ -435,8 +436,95 @@ fn a_collected_row_thaws_only_the_columns_it_held_a_value_in() {
     );
     assert_eq!(
         store.memory().spilled_columns,
+        4,
+        "the first row group's rank column stays spilled"
+    );
+    assert_eq!(store.waiting_rows(), (1, 0), "node 3 is parked");
+}
+
+/// `compress()`, the step of `compact()` that rewrites the columns, takes a
+/// parked row's values out of the spilled columns that hold them, so no spill
+/// file keeps a deleted value; `gc_versions` leaves the row parked and every
+/// column spilled.
+#[test]
+fn a_compress_takes_a_parked_row_out_of_its_spilled_columns() {
+    let store = RowGroupStore::new();
+    items(&store);
+    let files = Files::default();
+    spill(&store, &files);
+    let (_, result) = store.spill_node_property_column(&PropertyKey::new("rank"), &files);
+    result.unwrap();
+    // Node 3 has no embedding (3 % 7 == 3), but a rank.
+    let mut tx = Tx::begin(&store, 10);
+    tx.delete_node(NodeId::new(3)).unwrap();
+    let deleted = tx.commit().unwrap();
+    store.collect(deleted);
+    let live = files.live();
+
+    store.gc_versions(store.current_epoch());
+    assert_eq!(store.parked_rows(), 1, "gc leaves node 3 parked");
+    assert_eq!(store.memory().spilled_columns, 4, "gc thaws no column");
+    assert_eq!(files.live(), live, "gc lets go of no spill buffer");
+
+    store.compress().unwrap();
+    assert_eq!(store.waiting_rows(), (0, 0), "compress took node 3 out");
+    assert_eq!(store.parked_rows(), 0);
+    assert_eq!(
+        store.memory().spilled_columns,
         3,
-        "the first row group's rank column thawed"
+        "only the first row group's rank column left its spill file"
+    );
+    assert!(files.live() < live, "its spill buffer was let go");
+    let rank = |id: u64| {
+        store
+            .node_property(NodeId::new(id), "rank", ReadView::latest())
+            .unwrap()
+    };
+    assert_eq!(rank(3), None);
+    assert_eq!(rank(4), Some(Value::Int64(4)));
+}
+
+/// `compress()` takes out a parked row of a row group listed after a slice
+/// that used its whole budget of dead rows: no later slice runs for it.
+#[test]
+fn a_compress_takes_out_a_parked_row_past_a_full_slice() {
+    let store = RowGroupStore::new();
+    items(&store);
+    let files = Files::default();
+    spill(&store, &files);
+    let (_, result) = store.spill_node_property_column(&PropertyKey::new("rank"), &files);
+    result.unwrap();
+    let parked = ROWS_PER_GROUP + 1;
+    let mut tx = Tx::begin(&store, 10);
+    tx.delete_node(NodeId::new(parked)).unwrap();
+    let deleted = tx.commit().unwrap();
+    store.collect(deleted);
+    assert_eq!(
+        store.parked_rows(),
+        1,
+        "the second row group's row is parked"
+    );
+    // Exactly one slice of dead rows, in the first row group, waits.
+    store.set_reclaim_limit(usize::MAX);
+    let mut tx = Tx::begin(&store, 11);
+    for id in 0..4_096 {
+        tx.delete_node(NodeId::new(id)).unwrap();
+    }
+    let deleted = tx.commit().unwrap();
+    store.collect(deleted);
+    assert_eq!(store.waiting_rows(), (4_097, 0));
+
+    store.compress().unwrap();
+    assert_eq!(store.waiting_rows(), (0, 0), "every waiting row went");
+    let rank = |id: u64| {
+        store
+            .node_property(NodeId::new(id), "rank", ReadView::latest())
+            .unwrap()
+    };
+    assert_eq!(rank(parked), None);
+    assert_eq!(
+        rank(ROWS_PER_GROUP + 3),
+        Some(Value::Int64(i64::try_from(ROWS_PER_GROUP + 3).unwrap()))
     );
 }
 

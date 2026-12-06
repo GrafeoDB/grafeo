@@ -327,7 +327,9 @@ impl Inner {
     /// newest label bitmap, at ranks in a golden-ratio sequence that starts at a point the label
     /// sets, and a picked row counts when `read` sees it and its labels at `read` hold the label. It
     /// reads the groups' counts and the picked rows, never the label's list. A label of at most
-    /// `size` rows is read whole. The same nodes for the same data, whoever asks first.
+    /// `size` rows is read whole. The same nodes for the same data, whoever asks first. Rows that
+    /// wait for a reclamation are left out of the counts and the ranks, so the sample is the one
+    /// taken after it, whenever it runs.
     pub(super) fn sampled_nodes_with_label(
         &self,
         label: u32,
@@ -339,7 +341,9 @@ impl Inner {
             let rows = group.label(label)?;
             counts.push((
                 index,
-                rows.map_or(0, |rows| rows.count_in(0..rows.words().len() * 64)),
+                rows.map_or(0, |rows| {
+                    rows.count_in(0..rows.words().len() * 64) - group.waiting_in(rows)
+                }),
             ));
         }
         let total: usize = counts.iter().map(|(_, count)| count).sum();
@@ -370,7 +374,7 @@ impl Inner {
             ranks.sort_unstable();
             ranks.dedup();
             let base = index * ROWS_PER_GROUP;
-            for row in rows.rows_at_ranks(&ranks) {
+            for row in group.without_waiting(rows).rows_at_ranks(&ranks) {
                 if group.version(row)?.visible(read) && group.has_label_at(row, label, read)? {
                     picked.push(NodeId::new(base + row as u64));
                 }

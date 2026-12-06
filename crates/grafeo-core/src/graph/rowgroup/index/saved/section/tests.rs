@@ -1498,3 +1498,90 @@ fn a_collected_member_waits_while_the_index_has_a_part_on_file() {
     let seeds = [3, 103, 120];
     assert_eq!(nearest(&root, &seeds), nearest(&resident, &seeds));
 }
+
+/// A reclamation whose first dead rows, more than a slice takes, wait for a part on file (their
+/// removal from a vector index) ends, and takes out a dead row behind them: a row that waits
+/// costs a slice nothing. Once the part is back, the next collect takes the rest.
+#[test]
+fn a_reclamation_ends_and_goes_past_rows_that_wait_for_a_part_on_file() {
+    use grafeo_common::storage::section::ChunkPlace;
+
+    use crate::graph::rowgroup::residency::{ChunkRef, ChunkRefs, Installed};
+    use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
+
+    let (root, index) = docs(Build::Plain);
+    // More docs than a slice takes, then a note behind them, all in the second group.
+    let waiting: Vec<u64> = (0..4_097).map(|i| SECOND_GROUP + 40 + i).collect();
+    for &id in &waiting {
+        insert(&root, id, 200 + id % 1_000);
+    }
+    let note = SECOND_GROUP + 40 + 4_097;
+    immediately(
+        &root,
+        &DataOp::CreateNode {
+            id: NodeId::new(note),
+            labels: labels(&["Note"]),
+            properties: properties(&[("text", Value::from("Gilfoyle's server notes"))]),
+        },
+    );
+    root.collect(root.current_epoch());
+    for &id in waiting.iter().chain([&note]) {
+        immediately(
+            &root,
+            &DataOp::DeleteNode {
+                id: NodeId::new(id),
+            },
+        );
+    }
+    // A stand-in chunk: the collect never loads the part.
+    let refs: ChunkRefs = smallvec::smallvec![ChunkRef {
+        meta: ChunkMeta::meta(),
+        place: ChunkPlace {
+            offset: 4096,
+            length: 8,
+            crc: 1,
+        },
+    }];
+    let versions = {
+        let mut inner = root.inner.write();
+        let part = &mut inner.nodes.get_mut(&0).unwrap().versions;
+        part.set_refs(refs.clone());
+        let versions = part
+            .evict()
+            .expect("the first group's versions go to the file");
+        inner.on_file += 1;
+        versions
+    };
+    root.collect(root.current_epoch());
+    assert_eq!(
+        root.waiting_rows(),
+        (4_097, 0),
+        "the docs wait, the note went"
+    );
+    assert!(waiting.iter().all(|&id| index.contains(NodeId::new(id))));
+    root.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+    assert_eq!(
+        root.waiting_rows(),
+        (4_097, 0),
+        "an explicit reclamation ends too"
+    );
+
+    let installed = {
+        let mut inner = root.inner.write();
+        inner.on_file -= 1;
+        inner
+            .nodes
+            .get_mut(&0)
+            .unwrap()
+            .versions
+            .install(&refs, versions)
+    };
+    assert_eq!(installed, Installed::Done);
+    root.collect(root.current_epoch());
+    assert_eq!(
+        root.waiting_rows(),
+        (0, 0),
+        "every doc goes once the part is back"
+    );
+    assert!(waiting.iter().all(|&id| !index.contains(NodeId::new(id))));
+}

@@ -501,8 +501,7 @@ impl StoreAccount {
     }
 
     /// The counted bytes, line by line, without the thaws not folded in: for
-    /// a debug build's checks.
-    #[cfg(debug_assertions)]
+    /// a debug build's checks and a reclamation's estimates and freed bytes.
     pub(super) fn counted_lines(&self) -> Lines {
         self.counted
     }

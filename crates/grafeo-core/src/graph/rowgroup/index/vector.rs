@@ -150,8 +150,9 @@ impl VectorAccessor for NewestVectors<'_> {
         // `missing_for`'s superset, a search and a removal (`unindex`) by
         // `vector_members_on_file` before they start, a restore at the open,
         // which holds every part. A miss here is a bug, read as an unknown
-        // vector, so it lowers recall and never breaks the graph.
-        let found = self.inner.node(id.as_u64());
+        // vector, so it lowers recall and never breaks the graph. A dead
+        // node's vector is there until its reclamation takes it out.
+        let found = self.inner.node_or_waiting(id.as_u64());
         debug_assert!(found.is_ok(), "a vector index member's part is on file");
         let (group, row) = found.ok()??;
         let value = group.columns.get(self.key?, row);

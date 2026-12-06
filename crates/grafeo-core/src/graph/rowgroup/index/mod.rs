@@ -602,6 +602,58 @@ impl Inner {
         Ok(())
     }
 
+    /// Takes node `raw`, dead at `row` of `group`, out of the property,
+    /// on-label and vector indexes, reading its values without a thaw (a hot
+    /// read, a point view, or its chunk alone). Its text entries went at the
+    /// collect. The caller (`reclaim_slice`) took only nodes whose removal
+    /// from a vector index needs no part on file
+    /// ([`vector_removal_waits`](Self::vector_removal_waits)).
+    pub(super) fn unindex_dead(
+        &self,
+        group: &NodeGroup,
+        row: usize,
+        raw: u64,
+    ) -> Result<(), Missing> {
+        if self.indexes.is_empty() {
+            return Ok(());
+        }
+        let id = NodeId::new(raw);
+        let values = |key: u32| -> Result<Vec<Value>, Missing> {
+            let kept = group
+                .columns
+                .kept(key, row)
+                .filter_map(|(_, kept)| kept.clone());
+            Ok(group
+                .columns
+                .get_unthawed(key, row)?
+                .into_iter()
+                .chain(kept)
+                .collect())
+        };
+        for (name, index) in &self.indexes.property {
+            let Some(key) = self.keys.get_id(name.as_str()) else {
+                continue;
+            };
+            for value in values(key)? {
+                index.remove(&HashableValue::new(value), id);
+            }
+        }
+        for (name, on_label) in &self.indexes.on_label {
+            let Some(key) = self.keys.get_id(name.as_str()) else {
+                continue;
+            };
+            for value in values(key)? {
+                let value = HashableValue::new(value);
+                for entry in on_label {
+                    entry.index.remove(&value, id);
+                }
+            }
+        }
+        #[cfg(feature = "vector-index")]
+        self.unindex_vectors(id);
+        Ok(())
+    }
+
     /// Brings the text and vector indexes in line with node `raw`: those on
     /// key `key` (`None`: any) and of label `label` (`None`: any).
     /// `value_changed` makes an index that holds the node take
@@ -622,9 +674,10 @@ impl Inner {
     }
 
     /// Takes out what no reader at `horizon` or later can find any more,
-    /// before `collect` drops it from the rows: every entry of a node a
-    /// delete committed by the horizon took out of every such view, and the
-    /// entries of values only versions committed by the horizon held, and on
+    /// before `collect` drops it from the rows: the text of a node a delete
+    /// committed by the horizon took out of every such view (its other
+    /// entries go at its reclamation), the entries of values only versions
+    /// committed by the horizon held, and on
     /// an index on a label the entries of a node whose label only such versions
     /// held. It looks at the node row groups `groups` alone: the listed ones,
     /// which hold every stamp and chain (`collect`), or every one.
@@ -671,10 +724,14 @@ impl Inner {
         keys: &[(u32, &PropertyIndex)],
     ) -> Result<(), Missing> {
         let base = number * ROWS_PER_GROUP;
-        // A deleted row goes with every part of its group: it waits for them.
+        // A deleted row's text goes now, so a search scores alike whenever
+        // the row's reclamation runs; its other entries go with its data
+        // (`reclaim`). It is collected with every part of its group: it waits
+        // for them.
+        #[cfg(feature = "text-index")]
         if group.all_resident() {
             for row in group.versions()?.deleted_by(horizon) {
-                self.unindex(base + row as u64)?;
+                self.unindex_text(NodeId::new(base + row as u64));
             }
         }
         for (key, index) in keys {

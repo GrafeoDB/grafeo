@@ -61,6 +61,11 @@ impl RowGroupStore {
     /// open in the store.
     pub fn clear(&self) {
         let mut inner = self.inner.write();
+        // Its waiting rows leave the shared ledger with it (`reclaim`).
+        if !self.is_dropped() {
+            self.leave_ledger(&inner);
+        }
+        self.has_waiting.store(false, Ordering::Release);
         let labels = std::mem::take(&mut inner.labels);
         let edge_types = std::mem::take(&mut inner.edge_types);
         let keys = std::mem::take(&mut inner.keys);

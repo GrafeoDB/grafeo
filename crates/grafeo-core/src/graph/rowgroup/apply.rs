@@ -340,7 +340,7 @@ impl Inner {
         mode: Mode,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.node(raw)?.is_some() {
+        if self.row_taken(Table::Nodes, raw)? {
             return Err(ApplyError::Exists(Entity::Node(id)));
         }
         let label_ids = self.label_ids_for(labels);
@@ -382,7 +382,7 @@ impl Inner {
         mut chunk: Option<&mut ChunkEntries>,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.edge(raw)?.is_some() {
+        if self.row_taken(Table::Edges, raw)? {
             return Err(ApplyError::Exists(Entity::Edge(id)));
         }
         for end in [src, dst] {
@@ -554,13 +554,13 @@ impl Inner {
             refuse_the_largest_id(op)?;
             match op {
                 DataOp::CreateNode { id, .. } => {
-                    if self.node(id.as_u64())?.is_some() {
+                    if self.row_taken(Table::Nodes, id.as_u64())? {
                         return Err(ApplyError::Exists(Entity::Node(*id)));
                     }
                     ids.push(id.as_u64());
                 }
                 DataOp::CreateEdge { id, src, dst, .. } => {
-                    if self.edge(id.as_u64())?.is_some() {
+                    if self.row_taken(Table::Edges, id.as_u64())? {
                         return Err(ApplyError::Exists(Entity::Edge(*id)));
                     }
                     for end in [src, dst] {

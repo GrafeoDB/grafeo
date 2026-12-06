@@ -243,6 +243,38 @@ impl Inner {
         })
     }
 
+    /// Whether the removal of node `raw` from a vector index waits for a part
+    /// on file, as [`vector_indexes_on_file`](Self::vector_indexes_on_file)
+    /// finds, each label's answer kept in `known`: a reclamation asks once
+    /// per label per slice, not once per row.
+    pub(super) fn vector_removal_waits(
+        &self,
+        group: &NodeGroup,
+        raw: u64,
+        known: &mut Vec<(u32, bool)>,
+    ) -> bool {
+        if self.on_file == 0 {
+            return false;
+        }
+        let (_, row) = locate(raw);
+        let Ok(labels) = group.labels_of(row) else {
+            return true;
+        };
+        labels.into_iter().any(|label| {
+            if let Some(&(_, waits)) = known.iter().find(|(known, _)| *known == label) {
+                return waits;
+            }
+            let waits = self.labels.get_name(label).is_some_and(|name| {
+                self.indexes
+                    .vector_keys(name.as_str())
+                    .into_iter()
+                    .any(|key| self.vector_members_on_file(name.as_str(), key).is_some())
+            });
+            known.push((label, waits));
+            waits
+        })
+    }
+
     /// The parts a write to the vector index on `label`.`key` reads, when
     /// there is one: the versions and the key's chunks of every node group
     /// that holds the label (a superset of the groups holding a member).

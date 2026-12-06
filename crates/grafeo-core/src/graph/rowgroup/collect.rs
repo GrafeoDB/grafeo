@@ -27,13 +27,13 @@
 //! (up to about 32 KiB, for a vector whose rows two creators and more than
 //! 32 deletes met).
 //!
-//! That collect also takes the rows deleted by the horizon out of the store,
-//! with their adjacency, values, labels and index entries, on the thread of
-//! the commit that asked for it, and costs what the commits wrote: the
-//! vectors it visits are settled and collapsed by their written rows.
-//! Reclaiming deleted rows off the commit path (at a checkpoint, in the
-//! background, under a bound tied to the memory limit) is
-//! [#660](https://github.com/GrafeoDB/grafeo/issues/660).
+//! That collect also takes the rows deleted by the horizon out of the
+//! versions, on the thread of the commit that asked for it, and costs what
+//! the commits wrote: the vectors it visits are settled and collapsed by
+//! their written rows. No reader sees such a row from then on; its data
+//! (adjacency, values, labels, index entries other than its text) waits for
+//! a reclamation (`reclaim`), which the collect runs itself when the waiting
+//! rows are past the store's limit.
 //!
 //! A collect decides from the parts in memory and never fetches one
 //! (#713). The kept values and labels of a row group go whatever of it is on
@@ -49,12 +49,9 @@ use grafeo_common::types::EpochId;
 use grafeo_common::utils::hash::FxHashSet;
 
 use super::account::{LINES, Line, Lines, add_lines};
-use super::residency::Missing;
 use super::updates::VECTORS;
 use super::versions::{VECTOR_ROWS, Versions};
-use super::{
-    Collected, EdgeGroup, Inner, NodeGroup, ROWS_PER_GROUP, RowGroupStore, Touched, locate,
-};
+use super::{Collected, EdgeGroup, Inner, NodeGroup, RowGroupStore, Touched, locate};
 
 const _: () = assert!(
     VECTORS == u32::BITS as usize,
@@ -111,31 +108,13 @@ fn mask_of(unsettled: impl Fn(usize) -> bool) -> u32 {
         .fold(0, |mask, vector| mask | 1 << vector)
 }
 
-/// Keeps in `listed` the row groups that still list a vector, dropping from
-/// `groups` the ones left without rows, as a load would not make them.
-/// `parts` gives a group's versions and its mask, and `dropping` sees each
-/// group before it goes. In place, so the list keeps its buffer from one
-/// collect to the next.
-/// Clears `gone`, the rows a collapse takes out, first to last; whether
-/// every clear succeeded. Only groups with every part in memory are
-/// collected, so a failure is a bug: the vector then stays stamped and
-/// listed, and the next collect clears its rows again (clears are
-/// idempotent) before it collapses.
-fn cleared_all(gone: &[usize], mut clear: impl FnMut(usize) -> Result<(), Missing>) -> bool {
-    let mut forced = false;
-    let failed = gone.iter().any(|&row| {
-        forced = forced_clear_failure();
-        forced || clear(row).is_err()
-    });
-    debug_assert!(!failed || forced, "a collected group's part is on file");
-    !failed
-}
-
 #[cfg(test)]
 thread_local! {
     /// How many clears succeed before a test's forced failure (see
     /// `fail_clear_after`).
     static FAIL_CLEAR_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether every clear fails (see `fail_every_clear`).
+    static FAIL_EVERY_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A test makes the clear after `succeeding` more succeed fail, once.
@@ -144,9 +123,18 @@ fn fail_clear_after(succeeding: usize) {
     FAIL_CLEAR_AFTER.with(|cell| cell.set(Some(succeeding)));
 }
 
-/// Whether the next clear fails, as a test asked.
+/// A test makes every clear fail from now on, or none.
 #[cfg(test)]
-fn forced_clear_failure() -> bool {
+fn fail_every_clear(fail: bool) {
+    FAIL_EVERY_CLEAR.with(|cell| cell.set(fail));
+}
+
+/// Whether the next clear of a reclamation fails, as a test asked.
+#[cfg(test)]
+pub(super) fn forced_clear_failure() -> bool {
+    if FAIL_EVERY_CLEAR.with(std::cell::Cell::get) {
+        return true;
+    }
     FAIL_CLEAR_AFTER.with(|cell| match cell.get() {
         Some(0) => {
             cell.set(None);
@@ -163,23 +151,28 @@ fn forced_clear_failure() -> bool {
 /// Outside tests no clear is forced to fail.
 #[cfg(not(test))]
 #[inline]
-fn forced_clear_failure() -> bool {
+pub(super) fn forced_clear_failure() -> bool {
     false
 }
 
+/// Keeps in `listed` the row groups that still list a vector, dropping from
+/// `groups` the ones left without rows, as a load would not make them.
+/// `parts` gives a group's versions, its mask and whether a row of it waits
+/// (which keeps it), and `dropping` sees each group before it goes. In
+/// place, so the list keeps its buffer from one collect to the next.
 fn keep_listed<G>(
     groups: &mut BTreeMap<u64, G>,
     listed: &mut Vec<u64>,
-    parts: impl Fn(&G) -> (Option<&Versions>, u32),
+    parts: impl Fn(&G) -> (Option<&Versions>, u32, bool),
     mut dropping: impl FnMut(&G),
 ) {
     listed.retain(|index| {
         let Some(group) = groups.get(index) else {
             return false;
         };
-        let (versions, mask) = parts(group);
+        let (versions, mask, waits) = parts(group);
         // Versions on file hold rows, or the group would not have chunks.
-        if versions.is_some_and(Versions::is_empty) {
+        if !waits && versions.is_some_and(Versions::is_empty) {
             dropping(group);
             groups.remove(index);
             false
@@ -262,28 +255,35 @@ impl Inner {
         // whose entries need a part on file keeps its chains for a later
         // collect.
         let waiting = self.unindex_collected(horizon, &nodes);
+        // What a waiting row holds, by the account before the collect.
+        let [node_estimate, edge_estimate] = self.waiting_row_estimates();
         let mut values = 0;
-        let mut gone_edges = Vec::new();
+        let mut rows = 0;
+        // The rows taken out of the versions, per row group: dead from now
+        // on, their data left for a reclamation.
+        let mut dead: Vec<(Table, u64, Vec<usize>)> = Vec::new();
         for index in &edges {
             let Some(group) = self.edges.get_mut(index) else {
                 continue;
             };
             let resident = group.all_resident();
             let held = group.lines();
-            let base = index * ROWS_PER_GROUP;
             let mut mask = group.listed;
             for vector in vectors(group.listed) {
-                // A vector not settled by the horizon keeps its stamps.
+                // A vector not settled by the horizon keeps its stamps. A row
+                // to take out has its group in memory (see the nodes').
                 if let Some(gone) = group
                     .versions
                     .get()
                     .and_then(|versions| versions.collapsible(vector, horizon, true))
                     && (resident || gone.is_empty())
-                    && cleared_all(&gone, |row| group.columns.clear_row(row))
                     && let Some(versions) = group.versions.get_mut()
                 {
                     versions.apply_collapse(vector, &gone);
-                    gone_edges.extend(gone.iter().map(|&row| base + row as u64));
+                    rows += gone.len();
+                    if !gone.is_empty() {
+                        dead.push((Table::Edges, *index, gone));
+                    }
                 }
                 values += group.columns.collect_vector(vector, horizon);
                 if !group.unsettled(vector) {
@@ -293,8 +293,6 @@ impl Inner {
             group.listed = mask;
             self.account.moved(&held, &group.lines());
         }
-        let mut rows = gone_edges.len();
-        self.unlink_edges(&gone_edges);
         for index in nodes.iter().filter(|index| !waiting.contains(index)) {
             let Some(group) = self.nodes.get_mut(index) else {
                 continue;
@@ -314,12 +312,14 @@ impl Inner {
                     .get()
                     .and_then(|versions| versions.collapsible(vector, horizon, true))
                     && (resident || gone.is_empty())
-                    && cleared_all(&gone, |row| group.clear(row))
                     && let Some(versions) = group.versions.get_mut()
                 {
                     versions.apply_collapse(vector, &gone);
                     rows += gone.len();
                     changed |= !gone.is_empty();
+                    if !gone.is_empty() {
+                        dead.push((Table::Nodes, *index, gone));
+                    }
                 }
                 let dropped = group.columns.collect_vector(vector, horizon)
                     + group.label_updates.collect_vector(vector, horizon);
@@ -333,9 +333,17 @@ impl Inner {
             group.listed = mask;
             self.account.moved(&held, &group.lines());
         }
+        let dead_rows = dead.iter().map(|(_, _, rows)| rows.len()).sum();
+        let mut dead_bytes = 0;
+        for (table, index, rows) in dead {
+            let estimate = match table {
+                Table::Nodes => node_estimate,
+                Table::Edges => edge_estimate,
+            };
+            dead_bytes += self.note_dead(table, index, &rows, estimate);
+        }
         // The rows taken out may leave vectors without rows: their pages go
-        // back, now that the collected edges are unlinked (which reads their
-        // ends).
+        // back, those of waiting rows' vectors aside.
         for index in &edges {
             // A group with a part on file keeps its head until a later
             // collect.
@@ -363,7 +371,7 @@ impl Inner {
         keep_listed(
             &mut self.edges,
             &mut edges,
-            |group| (group.versions.get(), group.listed),
+            |group| (group.versions.get(), group.listed, group.has_waiting()),
             |group| {
                 add_lines(&mut dropped, &group.walk_lines());
                 gone_columns.push((Table::Edges, group.columns.keys().collect()));
@@ -372,7 +380,7 @@ impl Inner {
         keep_listed(
             &mut self.nodes,
             &mut nodes,
-            |group| (group.versions.get(), group.listed),
+            |group| (group.versions.get(), group.listed, group.has_waiting()),
             |group| {
                 add_lines(&mut dropped, &group.walk_lines());
                 gone_columns.push((Table::Nodes, group.columns.keys().collect()));
@@ -390,7 +398,12 @@ impl Inner {
         let kept = |list: Vec<u64>| if list.is_empty() { Vec::new() } else { list };
         self.listed.edges = kept(edges);
         self.listed.nodes = kept(nodes);
-        Collected { rows, values }
+        Collected {
+            rows,
+            values,
+            dead_rows,
+            dead_bytes,
+        }
     }
 
     /// What [`RowGroupStore::collect_all`] does: the collect of every vector
@@ -399,8 +412,10 @@ impl Inner {
         let every: Vec<u64> = self.nodes.keys().copied().collect();
         // As in `collect_listed`.
         let waiting = self.unindex_collected(horizon, &every);
+        let [node_estimate, edge_estimate] = self.waiting_row_estimates();
         let mut values = 0;
-        let mut gone_edges: Vec<u64> = Vec::new();
+        let mut rows = 0;
+        let mut dead: Vec<(Table, u64, Vec<usize>)> = Vec::new();
         for (index, group) in &mut self.edges {
             let resident = group.all_resident();
             for vector in 0..group.versions.get().map_or(0, Versions::vector_count) {
@@ -410,17 +425,17 @@ impl Inner {
                     .get()
                     .and_then(|versions| versions.collapsible(vector, horizon, false))
                     && (resident || gone.is_empty())
-                    && cleared_all(&gone, |row| group.columns.clear_row(row))
                     && let Some(versions) = group.versions.get_mut()
                 {
                     versions.apply_collapse(vector, &gone);
-                    gone_edges.extend(gone.iter().map(|&row| index * ROWS_PER_GROUP + row as u64));
+                    rows += gone.len();
+                    if !gone.is_empty() {
+                        dead.push((Table::Edges, *index, gone));
+                    }
                 }
             }
             values += group.columns.collect(horizon);
         }
-        let mut rows = gone_edges.len();
-        self.unlink_edges(&gone_edges);
         for (index, group) in &mut self.nodes {
             if waiting.contains(index) {
                 continue;
@@ -435,12 +450,14 @@ impl Inner {
                     .get()
                     .and_then(|versions| versions.collapsible(vector, horizon, false))
                     && (resident || gone.is_empty())
-                    && cleared_all(&gone, |row| group.clear(row))
                     && let Some(versions) = group.versions.get_mut()
                 {
                     versions.apply_collapse(vector, &gone);
                     rows += gone.len();
                     changed |= !gone.is_empty();
+                    if !gone.is_empty() {
+                        dead.push((Table::Nodes, *index, gone));
+                    }
                 }
             }
             let mut dropped = group.columns.collect(horizon);
@@ -451,12 +468,24 @@ impl Inner {
             group.marks.settled |=
                 changed || dropped > 0 || mask_of(|vector| group.unsettled(vector)) != unsettled;
         }
-        // A row group without rows goes whole, as a load would not make it;
-        // the others give back the pages of their vectors without rows.
-        self.edges
-            .retain(|_, group| !group.versions.get().is_some_and(Versions::is_empty));
-        self.nodes
-            .retain(|_, group| !group.versions.get().is_some_and(Versions::is_empty));
+        let dead_rows = dead.iter().map(|(_, _, rows)| rows.len()).sum();
+        let mut dead_bytes = 0;
+        for (table, index, rows) in dead {
+            let estimate = match table {
+                Table::Nodes => node_estimate,
+                Table::Edges => edge_estimate,
+            };
+            dead_bytes += self.note_dead(table, index, &rows, estimate);
+        }
+        // A row group without rows, waiting ones included, goes whole, as a
+        // load would not make it; the others give back the pages of their
+        // vectors without rows.
+        self.edges.retain(|_, group| {
+            group.has_waiting() || !group.versions.get().is_some_and(Versions::is_empty)
+        });
+        self.nodes.retain(|_, group| {
+            group.has_waiting() || !group.versions.get().is_some_and(Versions::is_empty)
+        });
         // A part on file keeps its pages until it loads.
         for group in self.edges.values_mut() {
             let _trimmed = group.trim_head();
@@ -465,7 +494,12 @@ impl Inner {
             let _trimmed = group.trim_head();
         }
         self.relist();
-        Collected { rows, values }
+        Collected {
+            rows,
+            values,
+            dead_rows,
+            dead_bytes,
+        }
     }
 
     /// Lists exactly the vectors that hold versions.
@@ -519,9 +553,9 @@ impl Inner {
         }
     }
 
-    /// Takes the adjacency entries of the collected edge rows `edges` out
+    /// Takes the adjacency entries of the reclaimed edge rows `edges` out
     /// of their nodes' rows; the edge rows still hold their ends.
-    fn unlink_edges(&mut self, edges: &[u64]) {
+    pub(super) fn unlink_edges(&mut self, edges: &[u64]) {
         let line = |outgoing: bool| {
             if outgoing {
                 Line::Outgoing
@@ -534,7 +568,8 @@ impl Inner {
         let mut touched: FxHashSet<(u64, bool)> = FxHashSet::default();
         for edge in edges {
             let (group, row) = locate(*edge);
-            // The collected edge's group is in memory: its versions were.
+            // The reclaimed edge's group is in memory: the reclamation took
+            // only such groups.
             let Some(Ok((src, dst, _))) = self.edge_group(group).map(|group| group.ends(row))
             else {
                 continue;
@@ -557,6 +592,15 @@ impl Inner {
             }
         }
         for (index, outgoing) in touched {
+            // A list a checkpoint gathered and has not published yet is
+            // marked, so its image is not read as the list's.
+            if let Some(group) = self.nodes.get_mut(&index)
+                && group.diverged
+            {
+                let held = group.lines();
+                group.marks.mark_adjacency(outgoing);
+                self.account.moved(&held, &group.lines());
+            }
             if let Some(Ok(adjacency)) = self
                 .nodes
                 .get_mut(&index)
@@ -616,12 +660,18 @@ impl RowGroupStore {
         // Every vector was walked: the account is counted again with them.
         inner.recount();
         self.collected(&inner, horizon);
+        self.add_waiting(&inner, collected.dead_rows, collected.dead_bytes);
+        drop(inner);
+        self.reclaim_past_limit();
         collected.rows
     }
 
     /// What [`collect`](Self::collect) does; returns what it took out.
     pub(super) fn collect_versions(&self, horizon: EpochId) -> Collected {
         if !self.has_listed() {
+            // A row an earlier reclamation could not finish (a part on file)
+            // waits with nothing listed: each collect tries it again.
+            self.reclaim_past_limit();
             return Collected::default();
         }
         let mut inner = self.inner.write();
@@ -630,6 +680,9 @@ impl RowGroupStore {
         });
         inner.settle();
         self.collected(&inner, horizon);
+        self.add_waiting(&inner, collected.dead_rows, collected.dead_bytes);
+        drop(inner);
+        self.reclaim_past_limit();
         collected
     }
 
@@ -742,7 +795,7 @@ impl RowGroupStore {
                 for vector in vectors(mask.unwrap_or(0)) {
                     listed.push((
                         table,
-                        index * ROWS_PER_GROUP + (vector * VECTOR_ROWS) as u64,
+                        index * super::ROWS_PER_GROUP + (vector * VECTOR_ROWS) as u64,
                     ));
                 }
             }
@@ -762,7 +815,7 @@ impl RowGroupStore {
             for vector in vectors(mask_of(|vector| group.unsettled(vector))) {
                 found.push((
                     Table::Nodes,
-                    index * ROWS_PER_GROUP + (vector * VECTOR_ROWS) as u64,
+                    index * super::ROWS_PER_GROUP + (vector * VECTOR_ROWS) as u64,
                 ));
             }
         }
@@ -770,7 +823,7 @@ impl RowGroupStore {
             for vector in vectors(mask_of(|vector| group.unsettled(vector))) {
                 found.push((
                     Table::Edges,
-                    index * ROWS_PER_GROUP + (vector * VECTOR_ROWS) as u64,
+                    index * super::ROWS_PER_GROUP + (vector * VECTOR_ROWS) as u64,
                 ));
             }
         }
@@ -849,7 +902,7 @@ mod tests {
     use crate::graph::rowgroup::{ROWS_PER_GROUP, RowGroupStore, VECTOR_ROWS};
     use crate::graph::traits::GraphStore;
 
-    use super::{COLLECT_BOUND, fail_clear_after};
+    use super::{COLLECT_BOUND, fail_clear_after, fail_every_clear};
 
     /// No vector, as `listed_vectors` lists them.
     const NOTHING: [(Table, u64); 0] = [];
@@ -960,45 +1013,81 @@ mod tests {
         (values, indexed)
     }
 
-    /// A collect whose clear of the second deleted row fails keeps the vector
-    /// stamped and listed, with both rows' versions; the next collect clears
-    /// both (the first again, which changes nothing) and takes them out, and
-    /// no index finds them. For the listed collect and the whole one.
+    /// A reclamation whose every clear fails ends: a slice that took no row
+    /// out stops it, and the rows wait for the next one.
     #[test]
-    fn a_failed_clear_keeps_the_rows_for_the_next_collect() {
+    fn a_reclamation_whose_every_clear_fails_ends() {
+        use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
+
+        let store = RowGroupStore::new();
+        store.set_reclaim_limit(usize::MAX);
+        // More rows than a slice takes.
+        let ids: Vec<NodeId> = (0..4_097).map(NodeId::new).collect();
+        store.reserve_node_ids(4_097).unwrap();
+        let ops: Vec<DataOp> = ids
+            .iter()
+            .map(|&id| DataOp::CreateNode {
+                id,
+                labels: labels(&["Person"]),
+                properties: properties(&[("name", Value::from("Dinesh"))]),
+            })
+            .collect();
+        apply_all(
+            &store,
+            &ops,
+            Writer::Replay {
+                epoch: next_epoch(&store),
+            },
+        )
+        .unwrap();
+        let mut tx = Tx::begin(&store, 10);
+        for &id in &ids {
+            tx.delete_node(id).unwrap();
+        }
+        let deleted = tx.commit().unwrap();
+        store.collect(deleted);
+        assert_eq!(store.waiting_rows(), (4_097, 0));
+
+        fail_every_clear(true);
+        store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        fail_every_clear(false);
+        assert_eq!(store.waiting_rows(), (4_097, 0), "no clear took a row out");
+        store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        assert_eq!(store.waiting_rows(), (0, 0));
+    }
+
+    /// A collect takes both deleted rows out of the versions and leaves them
+    /// waiting; a reclamation whose clear of the second fails keeps that row
+    /// waiting with its values, and the next takes it out (its entry again,
+    /// which changes nothing). No index finds either. For the listed collect
+    /// and the whole one.
+    #[test]
+    fn a_failed_clear_keeps_the_row_waiting_for_the_next_reclamation() {
+        use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
+
         for whole in [false, true] {
             let store = RowGroupStore::new();
+            store.set_reclaim_limit(usize::MAX);
             let ids = two_deleted(&store);
-            let collect = |store: &RowGroupStore| {
-                if whole {
-                    store.collect_all(store.current_epoch())
-                } else {
-                    store.collect(store.current_epoch())
-                }
-            };
+            if whole {
+                store.collect_all(store.current_epoch());
+            } else {
+                store.collect(store.current_epoch());
+            }
+            assert_eq!(store.listed_vectors(), NOTHING, "whole {whole}: collapsed");
+            assert_eq!(store.waiting_rows(), (2, 0), "whole {whole}");
+
             fail_clear_after(1);
-            collect(&store);
+            store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+            assert_eq!(store.waiting_rows(), (1, 0), "whole {whole}: Gus waits");
             assert_eq!(
-                store.listed_vectors(),
-                [(Table::Nodes, 0)],
-                "whole {whole}: the vector stays listed"
-            );
-            assert!(
-                store.inner.read().nodes[&0]
-                    .versions()
-                    .unwrap()
-                    .is_stamped(0),
-                "whole {whole}: the vector stays stamped"
-            );
-            let (values, _) = left(&store, ids);
-            assert_eq!(
-                values,
-                [Value::from("Gus")],
-                "whole {whole}: Gus's clear failed"
+                left(&store, ids),
+                (vec![Value::from("Gus")], Vec::new()),
+                "whole {whole}: Gus's clear failed, his entry went"
             );
 
-            collect(&store);
-            assert_eq!(store.listed_vectors(), NOTHING, "whole {whole}");
+            store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+            assert_eq!(store.waiting_rows(), (0, 0), "whole {whole}");
             assert_eq!(
                 left(&store, ids),
                 (Vec::new(), Vec::new()),
@@ -1642,6 +1731,142 @@ mod tests {
                 (0, 0),
                 "seed {seed}"
             );
+        }
+    }
+
+    /// A collect that leaves deleted rows waiting reads as one that
+    /// reclaims them at once (#660). Two stores see the same random
+    /// immediate writes (rows spread over vectors and row groups, an index
+    /// on `age` and one on `age` among `Person` nodes in half the seeds);
+    /// one keeps every deleted row waiting and reclaims now and then, all
+    /// of it or a few bytes' worth, the other reclaims at every collect.
+    /// A collect's horizon is random, below now and never below the last
+    /// one, and an open transaction (begun and rolled back at random, in
+    /// both) holds it at its snapshot. After each collect a reader at every
+    /// epoch from its horizon to now reads alike in both and every lookup
+    /// finds alike; after each collect and each reclamation the open
+    /// transaction reads alike in both. Once the first reclaims what waits,
+    /// nothing waits, both read alike and each one's account equals its walk. Their
+    /// pages may differ: a vector the second emptied gave its page back,
+    /// where the first kept it for its waiting rows.
+    #[test]
+    fn a_collect_that_leaves_rows_waiting_reads_as_one_that_reclaims_at_once() {
+        use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause, Reclaimable};
+
+        for seed in 1..=30 {
+            let (a, b) = (RowGroupStore::new(), RowGroupStore::new());
+            a.set_reclaim_limit(usize::MAX);
+            if seed % 2 == 0 {
+                for store in [&a, &b] {
+                    store.create_property_index("age");
+                    store.create_label_index("Person", "age");
+                }
+            }
+            let people = spread_people(&a);
+            assert_eq!(spread_people(&b), people);
+            let mut rng = Rng::new(seed);
+            // The last horizon, and the transaction open in both stores.
+            let mut floor = 0;
+            let mut open: Option<(Tx<RowGroupStore>, Tx<RowGroupStore>)> = None;
+            let same_view = |open: &Option<(Tx<RowGroupStore>, Tx<RowGroupStore>)>, what: &str| {
+                if let Some((in_a, in_b)) = open {
+                    assert_eq!(
+                        image(&a, Reader::Transaction(in_a.id, in_a.snapshot)),
+                        image(&b, Reader::Transaction(in_b.id, in_b.snapshot)),
+                        "{what}: the open transaction"
+                    );
+                }
+            };
+            for step in 0_u64..400 {
+                let what = format!("seed {seed}, step {step}");
+                match rng.below(11) {
+                    0..=5 => {
+                        let seen = image(&a, Reader::At(a.current_epoch()));
+                        let part = rng.below(3) as u64;
+                        let Some(op) = random_op(&a, &b, &mut rng, &seen, part) else {
+                            continue;
+                        };
+                        assert_eq!(immediate(&a, &op), immediate(&b, &op), "{what}");
+                    }
+                    6 | 7 => {
+                        let now = a.current_epoch();
+                        let high = open
+                            .as_ref()
+                            .map_or(now, |(in_a, _)| in_a.snapshot)
+                            .as_u64();
+                        let horizon = high.saturating_sub(rng.below(8) as u64).max(floor);
+                        floor = horizon;
+                        let horizon = EpochId::new(horizon);
+                        assert_eq!(a.collect(horizon), b.collect(horizon), "{what}");
+                        for epoch in horizon.as_u64()..=now.as_u64() {
+                            let at = Reader::At(EpochId::new(epoch));
+                            let seen = image(&a, at);
+                            assert!(seen.problems.is_empty(), "{what}: {:?}", seen.problems);
+                            assert_eq!(seen, image(&b, at), "{what}: the reads at {epoch}");
+                        }
+                        same_view(&open, &what);
+                        let view = ReadView::committed(now);
+                        for age in 0..88 {
+                            let age = Value::Int64(age);
+                            assert_eq!(
+                                a.find_nodes_by_property("age", &age, view).unwrap(),
+                                b.find_nodes_by_property("age", &age, view).unwrap(),
+                                "{what}: the lookup of {age:?}"
+                            );
+                            let conditions = [("age", age.clone())];
+                            assert_eq!(
+                                a.find_indexed_by_properties(&["Person"], &conditions, view)
+                                    .unwrap(),
+                                b.find_indexed_by_properties(&["Person"], &conditions, view)
+                                    .unwrap(),
+                                "{what}: the lookup of {age:?} among Person nodes"
+                            );
+                        }
+                    }
+                    8 => {
+                        let bytes = 1 + rng.below(4_096);
+                        a.reclaim(ReclaimBudget::Bytes(bytes), ReclaimCause::Pressure);
+                        same_view(&open, &what);
+                    }
+                    9 => {
+                        a.reclaim(ReclaimBudget::All, ReclaimCause::Task);
+                        assert_eq!(a.reclaimable(), Reclaimable::default(), "{what}");
+                        same_view(&open, &what);
+                    }
+                    _ => match open.take() {
+                        Some((in_a, in_b)) => {
+                            in_a.roll_back().expect("a read-only rollback");
+                            in_b.roll_back().expect("a read-only rollback");
+                        }
+                        None => {
+                            let id = 1_000 + step;
+                            let (in_a, in_b) = (Tx::begin(&a, id), Tx::begin(&b, id));
+                            assert_eq!(in_a.snapshot, in_b.snapshot, "{what}");
+                            open = Some((in_a, in_b));
+                        }
+                    },
+                }
+            }
+            if let Some((in_a, in_b)) = open.take() {
+                in_a.roll_back().expect("a read-only rollback");
+                in_b.roll_back().expect("a read-only rollback");
+            }
+            let now = a.current_epoch();
+            assert_eq!(a.collect(now), b.collect(now), "seed {seed}");
+            a.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+            assert_eq!(a.waiting_rows(), (0, 0), "seed {seed}");
+            assert_eq!(
+                image(&a, Reader::At(now)),
+                image(&b, Reader::At(now)),
+                "seed {seed}: the reads in the end"
+            );
+            for store in [&a, &b] {
+                assert_eq!(
+                    format!("{:?}", store.counted_breakdown()),
+                    format!("{:?}", store.memory_breakdown()),
+                    "seed {seed}: the account is the walk"
+                );
+            }
         }
     }
 }

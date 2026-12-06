@@ -781,7 +781,9 @@ impl super::NodeGroup {
     /// when nothing of it is listed, or with `whole` set: the reload mode);
     /// how many parts it dropped, `Whole` counted once.
     fn evict_clean(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
-        if self.diverged || self.marks.rows {
+        // A waiting row's data is not the file's: its group stays until the
+        // reclamation took it out.
+        if self.diverged || self.marks.rows || self.has_waiting() {
             return 0;
         }
         if self.whole.is_some() {
@@ -831,7 +833,9 @@ impl super::NodeGroup {
 impl super::EdgeGroup {
     /// As [`NodeGroup::evict_clean`](super::NodeGroup).
     fn evict_clean(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
-        if self.diverged || self.marks.rows {
+        // A waiting row's data is not the file's: its group stays until the
+        // reclamation took it out.
+        if self.diverged || self.marks.rows || self.has_waiting() {
             return 0;
         }
         if self.whole.is_some() {

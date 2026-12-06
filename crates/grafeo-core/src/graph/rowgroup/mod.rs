@@ -72,6 +72,7 @@ mod load;
 mod missing_for;
 mod part_load;
 mod read;
+mod reclaim;
 mod remap;
 mod residency;
 pub mod section;
@@ -107,6 +108,7 @@ pub use self::index::saved;
 pub use self::key_column::KeyColumnQuery;
 #[cfg(feature = "testing-residency")]
 pub use self::part_load::PartRefs;
+pub use self::reclaim::{ReclaimBudget, ReclaimCause, Reclaimable, Reclaimed};
 pub use self::residency::ResidencyCounts;
 use self::residency::{ChunkRefs, Missing, Part, PartKind};
 pub use self::spill::{ColumnSpill, ColumnSpillReport};
@@ -259,6 +261,13 @@ struct NodeGroup {
     /// A checkpoint took its marks and has not published its image yet: its
     /// parts are not their chunks, so none is evicted (`checkpoint`).
     diverged: bool,
+    /// The rows a collect took out of the versions whose data no
+    /// reclamation took out yet (`reclaim`).
+    dead: Bitset,
+    /// Reclaimed rows a cold column still holds a value of (`reclaim`).
+    parked: Bitset,
+    /// The estimate the ledger holds for its dead rows (`reclaim`).
+    dead_bytes: usize,
 }
 
 /// `count` less `bytes`, for a count a part keeps of what it holds, which
@@ -326,6 +335,9 @@ impl NodeGroup {
             label_bytes: 0,
             whole: None,
             diverged: false,
+            dead: Bitset::default(),
+            parked: Bitset::default(),
+            dead_bytes: 0,
         }
     }
 
@@ -422,7 +434,8 @@ impl NodeGroup {
                 .get()
                 .map_or(0, Versions::counted_bytes)
                 .wrapping_add(columns.updates)
-                .wrapping_add(self.label_updates.counted_bytes()),
+                .wrapping_add(self.label_updates.counted_bytes())
+                .wrapping_add(self.waiting_bytes()),
         );
         add(
             Line::LabelBitmaps,
@@ -448,6 +461,7 @@ impl NodeGroup {
         lines[Line::NodeCold.index()] = self.columns.cold_meta_bytes();
         lines[Line::NodeColdChunks.index()] = self.columns.cold_chunk_bytes();
         lines[Line::NodeVersions.index()] = self.versions.get().map_or(0, Versions::heap_bytes)
+            + self.waiting_bytes()
             + self.columns.updates_bytes()
             + self.label_updates.heap_bytes(|ids| {
                 if ids.spilled() {
@@ -527,7 +541,8 @@ impl NodeGroup {
         // vectors left with a list.
         self.adjacency_mut(true)?.merge_if_removed_dominate();
         self.adjacency_mut(false)?.merge_if_removed_dominate();
-        let empty = !self.versions()?.held_vectors();
+        // A waiting row keeps its vector's pages until its reclamation.
+        let empty = !(self.versions()?.held_vectors() | self.waiting_vectors());
         self.columns.free_pages(empty);
         self.adjacency_mut(true)?.free_pages(empty);
         self.adjacency_mut(false)?.free_pages(empty);
@@ -714,6 +729,10 @@ struct EdgeGroup {
     whole: Option<ChunkRefs>,
     /// As [`NodeGroup`]'s.
     diverged: bool,
+    /// As [`NodeGroup`]'s (`reclaim`).
+    dead: Bitset,
+    parked: Bitset,
+    dead_bytes: usize,
 }
 
 impl EdgeGroup {
@@ -729,6 +748,9 @@ impl EdgeGroup {
             marks: Marks::default(),
             whole: None,
             diverged: false,
+            dead: Bitset::default(),
+            parked: Bitset::default(),
+            dead_bytes: 0,
         }
     }
 
@@ -813,7 +835,8 @@ impl EdgeGroup {
             self.versions
                 .get()
                 .map_or(0, Versions::counted_bytes)
-                .wrapping_add(columns.updates),
+                .wrapping_add(columns.updates)
+                .wrapping_add(self.waiting_bytes()),
         );
     }
 
@@ -826,8 +849,9 @@ impl EdgeGroup {
         lines[Line::EdgeColumns.index()] = self.columns.hot_bytes();
         lines[Line::EdgeCold.index()] = self.columns.cold_meta_bytes();
         lines[Line::EdgeColdChunks.index()] = self.columns.cold_chunk_bytes();
-        lines[Line::EdgeVersions.index()] =
-            self.versions.get().map_or(0, Versions::heap_bytes) + self.columns.updates_bytes();
+        lines[Line::EdgeVersions.index()] = self.versions.get().map_or(0, Versions::heap_bytes)
+            + self.waiting_bytes()
+            + self.columns.updates_bytes();
         lines
     }
 
@@ -850,7 +874,8 @@ impl EdgeGroup {
     /// group: no reader sees a row there. Called by the collect, after the
     /// rows it collected are taken out and unlinked.
     fn trim_head(&mut self) -> Result<(), Missing> {
-        let empty = !self.versions()?.held_vectors();
+        // A waiting edge keeps its ends until its reclamation unlinks it.
+        let empty = !(self.versions()?.held_vectors() | self.waiting_vectors());
         self.ends_mut()?.free_pages(empty);
         self.columns.free_pages(empty);
         Ok(())
@@ -1030,6 +1055,8 @@ struct Inner {
     indexes: index::Indexes,
     /// The row groups with a listed vector (`collect`).
     listed: collect::Listed,
+    /// The row groups with a waiting row (`reclaim`).
+    waiting: reclaim::Waiting,
     /// Whether the nodes' incoming edges are kept.
     incoming_edges: IncomingEdges,
     /// The image of a database file the store's chunks were last written to
@@ -1153,8 +1180,9 @@ impl Inner {
     fn shared_lines(&self) -> Lines {
         let mut lines = [0; LINES];
         let (listed_nodes, listed_edges) = self.listed.heap_bytes();
-        lines[Line::NodeVersions.index()] = listed_nodes;
-        lines[Line::EdgeVersions.index()] = listed_edges;
+        let (waiting_nodes, waiting_edges) = self.waiting.heap_bytes();
+        lines[Line::NodeVersions.index()] = listed_nodes + waiting_nodes;
+        lines[Line::EdgeVersions.index()] = listed_edges + waiting_edges;
         lines[Line::Labels.index()] = self.labels.counted_bytes()
             + self.counts.labels.capacity() * std::mem::size_of::<i64>()
             + self.counts.plan.labels.heap_bytes();
@@ -1175,8 +1203,9 @@ impl Inner {
     fn shared_walk_lines(&self) -> Lines {
         let mut lines = [0; LINES];
         let (listed_nodes, listed_edges) = self.listed.heap_bytes();
-        lines[Line::NodeVersions.index()] = listed_nodes;
-        lines[Line::EdgeVersions.index()] = listed_edges;
+        let (waiting_nodes, waiting_edges) = self.waiting.heap_bytes();
+        lines[Line::NodeVersions.index()] = listed_nodes + waiting_nodes;
+        lines[Line::EdgeVersions.index()] = listed_edges + waiting_edges;
         lines[Line::Labels.index()] = self.labels.heap_bytes()
             + self.counts.labels.capacity() * std::mem::size_of::<i64>()
             + self.counts.plan.labels.heap_bytes();
@@ -1874,6 +1903,12 @@ pub struct RowGroupStore {
     held_at: AtomicU64,
     /// Its named graphs, its graph id, and whether it was dropped (`graphs`).
     graphs: graphs::Graphs,
+    /// Whether a row group of the store holds a waiting row (`reclaim`): a
+    /// reclamation of a store without one returns at once, without the lock.
+    has_waiting: AtomicBool,
+    /// What waits in the store and its named graphs, shared with them
+    /// (`reclaim`).
+    ledger: Arc<reclaim::ReclaimLedger>,
     /// Whether the database keeps history (a retention window, H2c): replay
     /// then keeps what it replaces as an immediate write does (`history`).
     history: AtomicBool,
@@ -1917,6 +1952,10 @@ impl Default for StoreIdentity {
 struct Collected {
     rows: usize,
     values: usize,
+    /// The rows it left waiting, and the estimate it added for them
+    /// (`reclaim`).
+    dead_rows: usize,
+    dead_bytes: usize,
 }
 
 impl RowGroupStore {

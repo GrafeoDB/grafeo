@@ -1696,6 +1696,30 @@ impl Column {
         }
     }
 
+    /// The value at `row` as [`get`](Self::get) reads it, without a thaw: a
+    /// chunk without a point view is decoded alone (`reclaim`).
+    fn get_unthawed(&self, row: usize) -> std::result::Result<Option<Value>, OnFile> {
+        if let Some(hot) = self.hot.get() {
+            return Ok(hot.get(row));
+        }
+        let cold = self.cold.lock();
+        if let Some(hot) = self.hot.get() {
+            return Ok(hot.get(row));
+        }
+        let Some(index) = cold.iter().position(|chunk| chunk.holds(row)) else {
+            return Ok(None);
+        };
+        let chunk = &cold[index];
+        chunk.bytes(index)?;
+        if let Some(point) = chunk.point() {
+            return Ok(u32::try_from(row - chunk.first_row)
+                .ok()
+                .and_then(|offset| point.get(offset)));
+        }
+        drop(cold);
+        self.decode_one(row)
+    }
+
     /// The decoded values, to change; [`OnFile`] for a chunk only the file
     /// holds (a write loads its parts first).
     fn hot_mut(&mut self) -> std::result::Result<&mut Hot, OnFile> {
@@ -2256,6 +2280,21 @@ impl Columns {
         }
     }
 
+    /// The value of key `key` at `row`, a cold column staying cold
+    /// (`reclaim`).
+    pub(super) fn get_unthawed(
+        &self,
+        key: u32,
+        row: usize,
+    ) -> std::result::Result<Option<Value>, Missing> {
+        match self.by_key.get(&key) {
+            Some(column) => column
+                .get_unthawed(row)
+                .map_err(|chunk| self.missing(key, chunk)),
+            None => Ok(None),
+        }
+    }
+
     /// Adds a chunk of key `key` as the file holds it, for rows from
     /// `first_row`. The load has already decoded and validated the chunk.
     #[cfg(test)]
@@ -2673,6 +2712,50 @@ impl Columns {
             self.counted.moved(before, counts_of_hot(hot));
         }
         Ok(())
+    }
+
+    /// Takes every value at `row` out of the hot columns, with what any chain
+    /// kept of it, and thaws none (`reclaim`). Returns whether a cold column
+    /// still holds a value at the row: the row is parked until the column is
+    /// hot.
+    pub(super) fn clear_row_hot(&mut self, row: usize) -> std::result::Result<bool, Missing> {
+        let (table, group) = (self.table, self.group);
+        let mut parked = false;
+        for (key, column) in &mut self.by_key {
+            if column.is_cold() {
+                let on_file = |chunk| missing(table, group, *key, chunk);
+                parked |= column.get_unthawed(row).map_err(on_file)?.is_some();
+                continue;
+            }
+            let Some(hot) = column.hot.get_mut() else {
+                continue;
+            };
+            if !hot.present.get(row) && hot.updates.is_empty() {
+                continue;
+            }
+            let before = counts_of_hot(hot);
+            hot.take(row);
+            if !hot.updates.is_empty() {
+                hot.updates.remove_row(row);
+            }
+            self.counted.moved(before, counts_of_hot(hot));
+            // What changed is no longer the file's (as `hot_mut` notes it).
+            column.files.get_mut().clear();
+        }
+        Ok(parked)
+    }
+
+    /// Builds each hot column's bound with a stale side anew, once no chain
+    /// is kept: after [`clear_row_hot`](Self::clear_row_hot) took a value
+    /// at an extreme out (`reclaim`).
+    pub(super) fn rebuild_stale_bounds(&mut self) {
+        for hot in self
+            .by_key
+            .values_mut()
+            .filter_map(|column| column.hot.get_mut())
+        {
+            hot.rebuild_stale_bound();
+        }
     }
 
     /// The heap bytes of the update chains.

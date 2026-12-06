@@ -77,6 +77,13 @@ impl RowGroupStore {
     /// row groups compressed before it stay so, the others stay as they
     /// were.
     pub fn compress(&self) -> Result<CompressReport> {
+        // The waiting rows' data goes first, parked values thawed out too:
+        // nothing compresses what no row holds.
+        self.reclaim_with(
+            super::ReclaimBudget::All,
+            super::ReclaimCause::Explicit,
+            true,
+        );
         let mut report = self.compress_graph()?;
         for name in self.graph_names() {
             if let Some(graph) = self.graph(&name) {

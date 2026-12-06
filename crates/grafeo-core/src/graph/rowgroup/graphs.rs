@@ -76,7 +76,8 @@ impl Graphs {
         &self,
         root: &RowGroupStore,
     ) -> std::result::Result<Arc<RowGroupStore>, AllocError> {
-        let store = RowGroupStore::with_backward_edges(root.keeps_backward_edges());
+        let mut store = RowGroupStore::with_backward_edges(root.keeps_backward_edges());
+        store.ledger = root.shared_ledger();
         store.graphs.id.store(self.take_id()?, Ordering::Release);
         store.set_keeps_history(root.keeps_history());
         if let Some(manager) = root.memory_manager() {
@@ -173,7 +174,11 @@ impl RowGroupStore {
     pub fn drop_graph(&self, name: &str) -> bool {
         let removed = self.graphs.named.write().remove(name);
         if let Some(graph) = &removed {
+            // Under its lock: a collect or a reclamation of it ran before, and
+            // moved the ledger, or sees it dropped and leaves the ledger alone.
+            let inner = graph.inner.write();
             graph.graphs.dropped.store(true, Ordering::Release);
+            graph.leave_ledger(&inner);
         }
         removed.is_some()
     }
@@ -212,6 +217,17 @@ impl RowGroupStore {
             .read()
             .values()
             .filter(|graph| graph.has_listed())
+            .cloned()
+            .collect()
+    }
+
+    /// Its named graphs with a waiting row (`reclaim`).
+    pub(super) fn graphs_with_waiting(&self) -> Vec<Arc<RowGroupStore>> {
+        self.graphs
+            .named
+            .read()
+            .values()
+            .filter(|graph| graph.has_waiting())
             .cloned()
             .collect()
     }
@@ -289,7 +305,8 @@ impl RowGroupStore {
         let mut restored = Vec::with_capacity(graphs.len());
         for &(id, name) in graphs {
             let graph = Arc::clone(named.entry(name.to_string()).or_insert_with(|| {
-                let graph = RowGroupStore::with_backward_edges(backward_edges);
+                let mut graph = RowGroupStore::with_backward_edges(backward_edges);
+                graph.ledger = self.shared_ledger();
                 if let Some(manager) = self.memory_manager() {
                     graph.attach_memory(Arc::clone(manager));
                 }

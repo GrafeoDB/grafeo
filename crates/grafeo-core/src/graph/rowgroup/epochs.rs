@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 
 use grafeo_common::types::EpochId;
 
-use super::RowGroupStore;
+use super::{ReclaimBudget, ReclaimCause, RowGroupStore};
 
 impl RowGroupStore {
     /// Returns the current epoch: the latest one a write was stamped at, or
@@ -73,12 +73,17 @@ impl RowGroupStore {
     /// of writes came since its last collect, or a reader that held its last
     /// collect back ended). Returns how many versions it dropped, as
     /// [`gc_versions`](Self::gc_versions) does; a call on a named graph
-    /// covers that graph alone.
+    /// covers that graph alone. Each collect reclaims its own store's
+    /// waiting rows when the shared ledger is past its limit; should it
+    /// still be past it after them all, every waiting row goes.
     #[doc(hidden)]
     pub fn gc_versions_after_write(&self, min_epoch: EpochId) -> usize {
         let mut dropped = self.collect_after_write(min_epoch);
         for graph in self.listing_graphs() {
-            dropped += graph.gc_versions_after_write(min_epoch);
+            dropped += graph.collect_after_write(min_epoch);
+        }
+        if self.over_reclaim_limit() {
+            self.reclaim(ReclaimBudget::All, ReclaimCause::Bound);
         }
         dropped
     }
@@ -97,13 +102,16 @@ impl RowGroupStore {
     /// costs a flag test. It collects whether or not a collect is due: the
     /// engine's explicit collect; after a write the engine runs
     /// [`gc_versions_after_write`](Self::gc_versions_after_write).
+    /// Then it reclaims every waiting row of them all (`reclaim`).
     #[doc(hidden)]
     pub fn gc_versions(&self, min_epoch: EpochId) -> usize {
         let collected = self.collect_versions(min_epoch);
         let mut dropped = collected.rows + collected.values;
         for graph in self.listing_graphs() {
-            dropped += graph.gc_versions(min_epoch);
+            let collected = graph.collect_versions(min_epoch);
+            dropped += collected.rows + collected.values;
         }
+        self.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
         dropped
     }
 }

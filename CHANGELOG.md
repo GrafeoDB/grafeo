@@ -178,6 +178,7 @@ Performance and memory release, in progress: this section lists what has landed 
 - **A group variable keeps its edges through a second quantified edge pattern**: in `MATCH (a)-[x:R]->{0,10}(m)-[y:S]->{1,10}(c)`, `x` now holds its edges, as `y` does, where `[e IN x | e.k]` and `x[0].k` read the node with the same id, or null. `size(x)` and the rows were already right.
 - **PROFILE shows the top-k that runs**: an `ORDER BY ... LIMIT` is one `TopK` line naming its sort, where PROFILE showed a full sort the statement does not run.
 - **`PROFILE` of a GQL query runs the plan the query runs**: its lines show the sort, aggregate, distinct, skip and limit that execute, and a sort or grouping that spills spills under `PROFILE` too; it profiled a different plan before.
+- **The Python package carries its license**: the source distribution and the wheels include `LICENSE`, listed as `License-File` in their metadata; 0.6.3's named the license only.
 
 ### Security
 

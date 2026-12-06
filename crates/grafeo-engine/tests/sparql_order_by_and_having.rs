@@ -172,40 +172,170 @@ fn a_having_alone_makes_one_group() {
     assert_eq!(found, texts(&["1"]), "no solutions are one group of none");
 }
 
-/// SPARQL 1.1 18.2.4.1 makes this query invalid (it projects an ungrouped
-/// variable); it answers with the ungrouped variable unbound: one row with
-/// `?s` null, and none when the HAVING fails.
-#[test]
-fn a_having_alone_with_a_plain_variable_gives_one_unbound_row() {
-    let db = people();
-    for (having, rows) in [
-        (
-            "COUNT(*) > 2",
-            vec![vec![grafeo_common::types::Value::Null]],
-        ),
-        ("COUNT(*) > 3", Vec::new()),
-    ] {
-        let query = format!("SELECT ?s WHERE {{ ?s <http://ex.org/v> ?v }} HAVING ({having})");
-        let result = db
-            .execute_sparql(&query)
-            .unwrap_or_else(|e| panic!("`{query}`: {e}"));
-        assert_eq!(result.columns, ["s"], "{having}");
-        assert_eq!(result.rows(), rows.as_slice(), "{having}");
+/// The error of `query`, which must fail.
+fn refused(db: &GrafeoDB, query: &str) -> String {
+    match db.execute_sparql(query) {
+        Ok(result) => panic!("`{query}` ran: {:?}", result.rows()),
+        Err(error) => error.to_string(),
     }
 }
 
-/// SPARQL 1.1 18.2.4.1 makes this query invalid (it projects an ungrouped
-/// variable); it answers with the ungrouped column dropped: one row with the
-/// count, and none when a HAVING fails.
+/// Asserts that `query` is refused for projecting `variable` ungrouped, and
+/// that the error names the variable and both fixes.
+fn refused_for(db: &GrafeoDB, query: &str, variable: &str) {
+    let error = refused(db, query);
+    for part in [variable, "GROUP BY", "SAMPLE"] {
+        assert!(error.contains(part), "`{query}`: {error}");
+    }
+}
+
+/// A query that groups (a GROUP BY, an aggregate, or a HAVING alone) may
+/// project only its group keys, aggregates and expressions over them
+/// (SPARQL 1.1, 11.4 and 18.2.4.1). A HAVING alone with a plain variable
+/// is refused; it answered one row with the variable unbound.
 #[test]
-fn an_aggregate_with_a_plain_variable_drops_its_column() {
+fn a_having_alone_with_a_plain_variable_is_refused() {
     let db = people();
-    for (having, rows) in [("", texts(&["3"])), (" HAVING (COUNT(*) > 3)", Vec::new())] {
-        let (columns, found) = run(
+    for having in ["COUNT(*) > 2", "COUNT(*) > 3"] {
+        refused_for(
+            &db,
+            &format!("SELECT ?s WHERE {{ ?s <http://ex.org/v> ?v }} HAVING ({having})"),
+            "?s",
+        );
+    }
+}
+
+/// An aggregate beside a plain variable, without a GROUP BY, is refused; it
+/// answered with the variable's column dropped.
+#[test]
+fn an_aggregate_with_a_plain_variable_is_refused() {
+    let db = people();
+    for having in ["", " HAVING (COUNT(*) > 3)"] {
+        refused_for(
             &db,
             &format!("SELECT ?s (COUNT(*) AS ?c) WHERE {{ ?s <http://ex.org/v> ?v }}{having}"),
+            "?s",
         );
-        assert_eq!(columns, ["c"], "{having}");
-        assert_eq!(found, rows, "{having}");
     }
+}
+
+/// A variable that is not a group key is refused beside one that is.
+#[test]
+fn a_variable_beside_the_group_key_is_refused() {
+    let db = people();
+    refused_for(
+        &db,
+        "SELECT ?type ?s WHERE { ?s a ?type } GROUP BY ?type",
+        "?s",
+    );
+    refused_for(
+        &db,
+        "SELECT ?type (COUNT(?s) AS ?n) ?name \
+         WHERE { ?s a ?type ; <http://ex.org/name> ?name } GROUP BY ?type",
+        "?name",
+    );
+}
+
+/// An expression over a variable that is not a group key is refused, and
+/// names that variable.
+#[test]
+fn an_expression_over_an_ungrouped_variable_is_refused() {
+    let db = people();
+    refused_for(
+        &db,
+        "SELECT ?type (STR(?s) AS ?text) WHERE { ?s a ?type } GROUP BY ?type",
+        "?s",
+    );
+}
+
+/// `SELECT *` in a query that groups is refused, and the error names a
+/// variable it would project ungrouped.
+#[test]
+fn select_star_in_a_grouped_query_is_refused() {
+    let db = people();
+    refused_for(&db, "SELECT * WHERE { ?s a ?type } GROUP BY ?type", "?s");
+    let error = refused(
+        &db,
+        "SELECT * WHERE { ?s <http://ex.org/v> ?v } HAVING (COUNT(*) > 1)",
+    );
+    assert!(error.contains("SELECT *"), "{error}");
+}
+
+/// A subquery that projects an ungrouped variable fails the whole query.
+#[test]
+fn an_ungrouped_variable_in_a_subquery_is_refused() {
+    let db = people();
+    refused_for(
+        &db,
+        "SELECT ?s WHERE { { SELECT ?s (COUNT(*) AS ?c) WHERE { ?s ?p ?o } } }",
+        "?s",
+    );
+}
+
+/// What a query that groups may project still runs: group keys, a `GROUP BY`
+/// alias, expressions over them, aggregates, `SAMPLE`, constants, and an
+/// alias an earlier expression of the SELECT defines.
+#[test]
+fn group_keys_aggregates_and_expressions_over_them_still_run() {
+    let db = people();
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (COUNT(?s) AS ?n) WHERE { ?s a ?type } GROUP BY ?type ORDER BY ?n",
+    );
+    assert_eq!(columns, ["type", "n"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?t (STR(?type) AS ?text) (SAMPLE(?s) AS ?any) (1 AS ?one) \
+         WHERE { ?s a ?type } GROUP BY ?type (STR(?type) AS ?t) ORDER BY ?t",
+    );
+    assert_eq!(columns, ["t", "text", "any", "one"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0][0], rows[0][1], "{rows:?}");
+    let (columns, rows) = run(
+        &db,
+        "SELECT (COUNT(*) AS ?c) (?c * 2 AS ?twice) WHERE { ?s <http://ex.org/v> ?v }",
+    );
+    assert_eq!(columns, ["c", "twice"]);
+    assert_eq!(rows, [["3", "6"]]);
+}
+
+/// A trailing VALUES joins the groups after the grouping (SPARQL 1.1,
+/// 18.2.4.3): its variables may be projected, alone or in an expression.
+#[test]
+fn a_variable_of_the_trailing_values_may_be_projected() {
+    let db = people();
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (COUNT(?s) AS ?n) ?tag WHERE { ?s a ?type } \
+         GROUP BY ?type ORDER BY ?n VALUES ?tag { \"x\" }",
+    );
+    assert_eq!(columns, ["type", "n", "tag"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0][1..], ["1", "x"], "{rows:?}");
+    assert_eq!(rows[1][1..], ["2", "x"], "{rows:?}");
+    let (columns, rows) = run(
+        &db,
+        "SELECT ?type (STR(?tag) AS ?text) WHERE { ?s a ?type } \
+         GROUP BY ?type VALUES ?tag { \"x\" }",
+    );
+    assert_eq!(columns, ["type", "text"]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row[1] == "x"), "{rows:?}");
+}
+
+/// The error names the variable and both fixes in one sentence.
+#[test]
+fn the_error_names_both_fixes() {
+    let error = refused(
+        &people(),
+        "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s <http://ex.org/v> ?v }",
+    );
+    assert!(
+        error.contains(
+            "a query with GROUP BY, an aggregate or HAVING projects only its group keys and \
+             aggregates; add ?s to GROUP BY or project SAMPLE(?s)"
+        ),
+        "{error}"
+    );
 }

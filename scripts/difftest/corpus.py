@@ -3979,4 +3979,15 @@ case("FJ2", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:age ?a } HAVING (CO
 case("FJ3", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:none ?a } HAVING (COUNT(*) = 0)", SPARQL, "rdf")
 case("FJ4", RDF_PREFIXES + "CONSTRUCT { ex:people ex:many true } WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
 
+# FK: a SPARQL query that groups projects only its group keys, aggregates and expressions over them
+#     (11.4, 18.2.4.1); another variable is refused (0.6.4; it answered unbound, or its column was
+#     dropped): beside a HAVING alone (FK1), beside an aggregate (FK2), beside a group key (FK3), in
+#     an expression (FK4), with SELECT * (FK5); a group key beside an aggregate still runs (FK6)
+case("FK1", RDF_PREFIXES + "SELECT ?s WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+case("FK2", RDF_PREFIXES + "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s ex:age ?a }", SPARQL, "rdf")
+case("FK3", RDF_PREFIXES + "SELECT ?a ?s WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK4", RDF_PREFIXES + "SELECT ?a (STR(?s) AS ?text) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK5", RDF_PREFIXES + "SELECT * WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK6", RDF_PREFIXES + "SELECT ?a (COUNT(?s) AS ?n) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+
 # fmt: on

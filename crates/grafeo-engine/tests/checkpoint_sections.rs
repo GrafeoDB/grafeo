@@ -129,13 +129,20 @@ fn the_checkpoint_timer_writes_everything_after_compact() {
 
     // A checkpoint holds commits off only while it takes its snapshot, so the
     // timer's next checkpoint may have taken its snapshot before Vincent's
-    // commit and install its header after this read. The one after that
-    // starts once the next is installed, after Vincent's commit: wait for it.
+    // commit and install its header after this read; Vincent's log record
+    // past it is then the next tick's work. Wait for a timer checkpoint that
+    // holds his node (a tick with nothing new writes nothing).
     let fm = std::sync::Arc::clone(&db.file_manager().unwrap());
     let compacted_at = fm.active_header().iteration;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while fm.active_header().iteration < compacted_at + 2 {
-        assert!(Instant::now() < deadline, "the timer did not checkpoint");
+    while fm.active_header().iteration <= compacted_at || fm.active_header().node_count < 3 {
+        let header = fm.active_header();
+        assert!(
+            Instant::now() < deadline,
+            "no timer checkpoint holds every node: {} nodes, {} edges",
+            header.node_count,
+            header.edge_count
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 

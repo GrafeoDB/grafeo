@@ -100,8 +100,9 @@ pub enum ErrorCode {
     /// An incremental backup cannot continue its chain: the log it starts
     /// from was removed. A new full backup starts a new chain.
     BackupChainBroken,
-    /// The durable change feed cannot go on from its cursor: a checkpoint
-    /// removed the log there (the retention limit cut it).
+    /// The durable change feed cannot go on from its cursor: the log there is
+    /// gone (a checkpoint past the retention limit cut it, or it was removed
+    /// while the database was closed).
     CdcFeedTruncated,
     /// The change data capture setting is stored, but its cursor step
     /// failed: the next open, or the same call again, completes it.
@@ -706,12 +707,16 @@ pub enum StorageError {
     /// follows): only a new full backup helps, not a retry.
     BackupChainBroken(String),
 
-    /// The durable change feed's cursor is behind the log that is left: a
-    /// checkpoint removed the log below `first_available`, the first log
-    /// position still there, because it passed the retention limit.
+    /// The durable change feed cannot go on from its cursor: the log there is
+    /// gone, cut by a checkpoint because it passed the retention limit, or
+    /// removed while the database was closed. Acknowledging the position the
+    /// feed resumes from (`first_available:epoch`: the first commit still
+    /// there, or the file's checkpoint when none is) goes on from it.
     CdcFeedTruncated {
-        /// The first log position the feed can still read.
+        /// The log position the feed resumes from.
         first_available: u64,
+        /// The epoch of the commit there, 0 when there is none.
+        epoch: u64,
     },
 
     /// The change data capture setting is stored off, but the cursor of its
@@ -755,11 +760,15 @@ impl fmt::Display for StorageError {
             StorageError::CheckpointFailed(msg) => write!(f, "Checkpoint failed: {msg}"),
             StorageError::Locked(msg) => write!(f, "Database locked: {msg}"),
             StorageError::BackupChainBroken(msg) => write!(f, "Backup chain broken: {msg}"),
-            StorageError::CdcFeedTruncated { first_available } => write!(
+            StorageError::CdcFeedTruncated {
+                first_available,
+                epoch,
+            } => write!(
                 f,
-                "The change feed's cursor is behind the log that is left: a checkpoint removed \
-                 the log below position {first_available}, past the retention limit \
-                 (Config::with_wal_retention_limit)"
+                "The change feed cannot go on from its cursor: the log there is gone, cut by \
+                 a checkpoint past the retention limit (Config::with_wal_retention_limit) or \
+                 removed while the database was closed; acknowledging the resume position \
+                 {first_available}:{epoch} goes on from it"
             ),
             StorageError::CdcCursorPending(msg) => write!(
                 f,
@@ -1117,13 +1126,19 @@ impl fmt::Display for QueryError {
                 write!(f, "\n {} | {}", span.line, line)?;
                 write!(f, "\n   | ")?;
 
-                // Caret markers, never past the shown line: the span's offsets
-                // run over the whole query.
+                // At least one caret, never past the shown line (the span's
+                // offsets run over the whole query), except the one just past
+                // its end for a point there, where a missing token goes.
                 let width = line.chars().count();
-                let pad = usize::try_from(span.column.saturating_sub(1))
-                    .unwrap_or(usize::MAX)
-                    .min(width);
-                let carets = span.end.saturating_sub(span.start).min(width - pad);
+                let column = usize::try_from(span.column.saturating_sub(1)).unwrap_or(usize::MAX);
+                let pad = column.min(width);
+                let carets = if column > width {
+                    0
+                } else {
+                    span.end
+                        .saturating_sub(span.start)
+                        .clamp(1, (width - pad).max(1))
+                };
                 write!(f, "{:pad$}{:^<carets$}", "", "")?;
             }
         }
@@ -1330,6 +1345,32 @@ mod tests {
         assert_eq!(
             caret_line(query, SourceSpan::new(18, 22, 1, 19)),
             format!("{}^^^^", " ".repeat(18))
+        );
+    }
+
+    #[test]
+    fn every_error_on_its_line_draws_at_least_one_caret() {
+        let query = "SELECT ?s WHERE { <an> ?p ?s }";
+        let end = u32::try_from(query.len()).unwrap();
+        // A point at the line's end, where a missing token goes: one caret just past it.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(30, 30, 1, end + 1)),
+            format!("{}^", " ".repeat(query.len()))
+        );
+        // Also when its span runs on: never more than the one.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(30, 1_000, 1, end + 1)),
+            format!("{}^", " ".repeat(query.len()))
+        );
+        // A zero-width span inside the line: one caret at its column.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(18, 18, 1, 19)),
+            format!("{}^", " ".repeat(18))
+        );
+        // A column further past the line's end: none, the pad stops at the line's end.
+        assert_eq!(
+            caret_line(query, SourceSpan::new(30, 31, 1, end + 2)),
+            " ".repeat(query.len())
         );
     }
 

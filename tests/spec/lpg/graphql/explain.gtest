@@ -1,0 +1,19 @@
+# GraphQL EXPLAIN returns the plan
+#
+# EXPLAIN before a query gives its plan, one row, and runs nothing; it ran the
+# query and returned its data.
+
+meta:
+  language: graphql
+  model: lpg
+  section: queries
+  title: GraphQL EXPLAIN on LPG data
+  dataset: social_network
+  requires: [graphql]
+
+tests:
+
+  - name: explain_gives_one_plan_row
+    query: "EXPLAIN { person { name } }"
+    expect:
+      count: 1

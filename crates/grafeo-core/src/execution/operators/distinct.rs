@@ -6,11 +6,11 @@
 use grafeo_common::types::TemporalComparison;
 use grafeo_common::utils::hash::FxHashSet as HashSet;
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{NodeId, Value};
 
 use super::accumulator::RowKey;
 use super::{Operator, OperatorResult};
-use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::chunk::{DataChunk, DataChunkBuilder};
 
 /// Distinct operator.
 ///
@@ -21,8 +21,8 @@ pub struct DistinctOperator {
     child: Box<dyn Operator>,
     /// Columns to consider for uniqueness (None = all columns).
     distinct_columns: Option<Vec<usize>>,
-    /// Set of seen row keys.
-    seen: HashSet<RowKey>,
+    /// The keys seen.
+    seen: SeenKeys,
     /// How the keys read a local datetime against a zoned one (see
     /// [`TemporalComparison::normalize`]); `TypesApart` reads every value
     /// as itself.
@@ -43,7 +43,7 @@ impl DistinctOperator {
         Self {
             child,
             distinct_columns: None,
-            seen: HashSet::default(),
+            seen: SeenKeys::default(),
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
             seen_heap: 0,
@@ -69,7 +69,7 @@ impl DistinctOperator {
     /// the grant), for keys `width` columns wide.
     fn count_seen(&mut self, width: usize) -> Result<(), super::OperatorError> {
         self.memory
-            .set(seen_bytes(self.seen.capacity(), width).saturating_add(self.seen_heap))
+            .set(self.seen.bytes(width).saturating_add(self.seen_heap))
     }
 
     /// Decomposes this operator for push-based conversion.
@@ -82,7 +82,7 @@ impl DistinctOperator {
         Self {
             child,
             distinct_columns: Some(columns),
-            seen: HashSet::default(),
+            seen: SeenKeys::default(),
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
             seen_heap: 0,
@@ -95,6 +95,109 @@ impl DistinctOperator {
 pub(crate) fn seen_bytes(capacity: usize, width: usize) -> usize {
     capacity
         .saturating_mul(std::mem::size_of::<RowKey>() + 1 + width * std::mem::size_of::<Value>())
+}
+
+/// The keys a distinct has seen. A key of one column of node ids keeps the ids (#789), a node
+/// being one value with its id as an integer; any other key keeps the keys of the rows' values,
+/// and a chunk whose key column holds other values turns the ids into theirs, once.
+#[derive(Debug)]
+pub(crate) enum SeenKeys {
+    /// The node ids seen, and whether a null was.
+    Nodes { ids: HashSet<NodeId>, null: bool },
+    /// The keys of the rows' values.
+    Rows(HashSet<RowKey>),
+}
+
+impl Default for SeenKeys {
+    fn default() -> Self {
+        Self::Nodes {
+            ids: HashSet::default(),
+            null: false,
+        }
+    }
+}
+
+impl SeenKeys {
+    /// Keeps the keys of `chunk`'s selected rows on `columns` (all when `None`), read as
+    /// `temporal` reads them, and returns the rows whose key is new, in order.
+    pub(crate) fn new_rows(
+        &mut self,
+        chunk: &DataChunk,
+        columns: Option<&[usize]>,
+        temporal: TemporalComparison,
+    ) -> Vec<usize> {
+        let mut new = Vec::new();
+        let column = match columns {
+            Some(&[column]) => chunk.column(column),
+            None if chunk.column_count() == 1 => chunk.column(0),
+            _ => None,
+        }
+        .filter(|column| column.as_node_id_slice().is_some());
+        if let (Self::Nodes { ids, null }, Some(column)) = (&mut *self, column) {
+            for row in chunk.selected_indices() {
+                let fresh = match column.get_node_id(row) {
+                    Some(id) => ids.insert(id),
+                    None => !std::mem::replace(null, true),
+                };
+                if fresh {
+                    new.push(row);
+                }
+            }
+            return new;
+        }
+        let seen = self.rows(temporal);
+        for row in chunk.selected_indices() {
+            let key = match columns {
+                Some(columns) => RowKey::from_row(chunk, row, columns, temporal),
+                None => RowKey::from_all_columns(chunk, row, temporal),
+            };
+            if seen.insert(key) {
+                new.push(row);
+            }
+        }
+        new
+    }
+
+    /// The keys of the rows' values, the ids seen so far turned into theirs.
+    fn rows(&mut self, temporal: TemporalComparison) -> &mut HashSet<RowKey> {
+        if let Self::Nodes { ids, null } = self {
+            let mut rows = HashSet::default();
+            rows.reserve(ids.len() + usize::from(*null));
+            for id in ids.drain() {
+                rows.insert(RowKey::of_under(
+                    &[Value::Int64(id.as_u64().cast_signed())],
+                    temporal,
+                ));
+            }
+            if *null {
+                rows.insert(RowKey::of_under(&[Value::Null], temporal));
+            }
+            *self = Self::Rows(rows);
+        }
+        match self {
+            Self::Rows(rows) => rows,
+            Self::Nodes { .. } => unreachable!("the ids were turned into keys of values above"),
+        }
+    }
+
+    /// How many distinct keys it has seen.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Nodes { ids, null } => ids.len() + usize::from(*null),
+            Self::Rows(rows) => rows.len(),
+        }
+    }
+
+    /// What its table holds, about, for keys `width` columns wide: an id and its control byte
+    /// per slot, or a key and its values.
+    pub(crate) fn bytes(&self, width: usize) -> usize {
+        match self {
+            Self::Nodes { ids, .. } => ids
+                .capacity()
+                .saturating_mul(std::mem::size_of::<NodeId>() + 1),
+            Self::Rows(rows) => seen_bytes(rows.capacity(), width),
+        }
+    }
 }
 
 impl Operator for DistinctOperator {
@@ -117,41 +220,27 @@ impl Operator for DistinctOperator {
                 self.distinct_columns.as_deref(),
             );
 
-            for row in chunk.selected_indices() {
-                // Rows whose values are the same values (`3` and `3.0`, two
-                // NaN, paths with the same nodes and edges) are duplicates.
-                let key = match &self.distinct_columns {
-                    Some(cols) => RowKey::from_row(&chunk, row, cols, self.temporal),
-                    None => RowKey::from_all_columns(&chunk, row, self.temporal),
-                };
-
-                if self.seen.insert(key) {
-                    if !heap.is_empty() {
-                        self.seen_heap = self.seen_heap.saturating_add(heap.row_bytes(row));
-                    }
-                    // New unique row - copy it
-                    for col_idx in 0..chunk.column_count() {
-                        if let (Some(src_col), Some(dst_col)) =
-                            (chunk.column(col_idx), builder.column_mut(col_idx))
-                        {
-                            if let Some(value) = src_col.get_value(row) {
-                                dst_col.push_value(value);
-                            } else {
-                                dst_col.push_value(Value::Null);
-                            }
+            // Rows whose values are the same values (`3` and `3.0`, two NaN, paths with the
+            // same nodes and edges) are duplicates.
+            let new_rows =
+                self.seen
+                    .new_rows(&chunk, self.distinct_columns.as_deref(), self.temporal);
+            for row in new_rows {
+                if !heap.is_empty() {
+                    self.seen_heap = self.seen_heap.saturating_add(heap.row_bytes(row));
+                }
+                for col_idx in 0..chunk.column_count() {
+                    if let (Some(src_col), Some(dst_col)) =
+                        (chunk.column(col_idx), builder.column_mut(col_idx))
+                    {
+                        if let Some(value) = src_col.get_value(row) {
+                            dst_col.push_value(value);
+                        } else {
+                            dst_col.push_value(Value::Null);
                         }
                     }
-                    builder.advance_row();
-
-                    if builder.is_full() {
-                        self.count_seen(
-                            self.distinct_columns
-                                .as_ref()
-                                .map_or(chunk.column_count(), Vec::len),
-                        )?;
-                        return Ok(Some(builder.finish()));
-                    }
                 }
+                builder.advance_row();
             }
 
             self.count_seen(
@@ -168,7 +257,7 @@ impl Operator for DistinctOperator {
 
     fn reset(&mut self) {
         self.child.reset();
-        self.seen.clear();
+        self.seen = SeenKeys::default();
         self.seen_heap = 0;
         self.memory.clear();
     }
@@ -187,6 +276,7 @@ mod tests {
     use super::*;
     use crate::execution::DataChunk;
     use crate::execution::chunk::DataChunkBuilder;
+    use crate::execution::vector::ValueVector;
     use grafeo_common::types::LogicalType;
 
     struct MockOperator {
@@ -393,6 +483,203 @@ mod tests {
                 }
             }
             assert_eq!(values, [Value::Int64(3), path(2), path(3)]);
+        }
+    }
+
+    /// A column of node ids, `None` for a null.
+    fn node_ids(ids: &[Option<u64>]) -> ValueVector {
+        let mut column = ValueVector::with_capacity(LogicalType::Node, ids.len());
+        for id in ids {
+            match id {
+                Some(id) => column.push_node_id(grafeo_common::types::NodeId::new(*id)),
+                None => column.push_value(Value::Null),
+            }
+        }
+        column
+    }
+
+    /// A column of any values.
+    fn values(values: &[Value]) -> ValueVector {
+        let mut column = ValueVector::with_capacity(LogicalType::Any, values.len());
+        for value in values {
+            column.push_value(value.clone());
+        }
+        column
+    }
+
+    /// The rows the pull and the push distinct keep of `chunks` (built anew for each), on
+    /// `columns` (all when `None`) under `temporal`; both must keep the same rows.
+    fn kept(
+        chunks: &dyn Fn() -> Vec<DataChunk>,
+        columns: Option<Vec<usize>>,
+        temporal: TemporalComparison,
+    ) -> Vec<Vec<Value>> {
+        use crate::execution::operators::DistinctPushOperator;
+        use crate::execution::pipeline::PushOperator;
+
+        let rows_of = |chunks: Vec<DataChunk>| {
+            let mut rows = Vec::new();
+            for chunk in chunks {
+                for row in chunk.selected_indices() {
+                    rows.push(
+                        (0..chunk.column_count())
+                            .map(|column| chunk.column(column).unwrap().get_value(row).unwrap())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            rows
+        };
+        let input = Box::new(MockOperator::new(chunks()));
+        let mut pull = match columns.clone() {
+            Some(columns) => DistinctOperator::on_columns(input, columns),
+            None => DistinctOperator::new(input),
+        }
+        .with_temporal(temporal);
+        let mut pulled = Vec::new();
+        while let Some(chunk) = pull.next().unwrap() {
+            pulled.push(chunk);
+        }
+        let mut push = match columns {
+            Some(columns) => DistinctPushOperator::on_columns(columns),
+            None => DistinctPushOperator::new(),
+        }
+        .with_temporal(temporal);
+        let mut sink = crate::execution::sink::CollectorSink::new();
+        for chunk in chunks() {
+            push.push(chunk, &mut sink).unwrap();
+        }
+        push.finalize(&mut sink).unwrap();
+        let pulled = rows_of(pulled);
+        assert_eq!(
+            pulled,
+            rows_of(sink.into_chunks()),
+            "the pull and the push distinct differ"
+        );
+        pulled
+    }
+
+    const MODES: [TemporalComparison; 3] = [
+        TemporalComparison::TypesApart,
+        TemporalComparison::LocalAt(0),
+        TemporalComparison::LocalAt(3600),
+    ];
+
+    /// A distinct on a node-id column keeps the first row of each node, across chunks, with its
+    /// other columns, in every temporal mode; a node reads as its id.
+    #[test]
+    fn a_distinct_on_node_ids_keeps_the_first_row_of_each_node() {
+        let name = |name: &str| Value::String(name.into());
+        let chunks = || {
+            vec![
+                DataChunk::new(vec![
+                    node_ids(&[Some(1), Some(2), Some(1), Some(3)]),
+                    values(&[name("Alix"), name("Gus"), name("Vincent"), name("Jules")]),
+                ]),
+                DataChunk::new(vec![
+                    node_ids(&[Some(3), Some(4), Some(2), Some(5)]),
+                    values(&[name("Mia"), name("Butch"), name("Django"), name("Hans")]),
+                ]),
+            ]
+        };
+        let row = |id: i64, who: &str| vec![Value::Int64(id), name(who)];
+        for temporal in MODES {
+            assert_eq!(
+                kept(&chunks, Some(vec![0]), temporal),
+                [
+                    row(1, "Alix"),
+                    row(2, "Gus"),
+                    row(3, "Jules"),
+                    row(4, "Butch"),
+                    row(5, "Hans")
+                ],
+                "{temporal:?}"
+            );
+        }
+    }
+
+    /// The nulls of a node-id column are one value: the first is kept.
+    #[test]
+    fn a_distinct_on_node_ids_keeps_one_null() {
+        let chunks = || {
+            vec![
+                DataChunk::new(vec![node_ids(&[Some(1), None, Some(2), None])]),
+                DataChunk::new(vec![node_ids(&[None, Some(1), Some(3)])]),
+            ]
+        };
+        for temporal in MODES {
+            for columns in [Some(vec![0]), None] {
+                assert_eq!(
+                    kept(&chunks, columns, temporal),
+                    [
+                        vec![Value::Int64(1)],
+                        vec![Value::Null],
+                        vec![Value::Int64(2)],
+                        vec![Value::Int64(3)]
+                    ],
+                    "{temporal:?}"
+                );
+            }
+        }
+    }
+
+    /// A chunk whose key column holds other values (an integer, a string, a float) after a
+    /// chunk of node ids, and node ids after it: every value seen before is a duplicate, a
+    /// node read as its id, as one column of values reads them.
+    #[test]
+    fn node_ids_and_other_values_in_one_column_are_one_set() {
+        let chunks = || {
+            vec![
+                DataChunk::new(vec![node_ids(&[Some(1), Some(2), None])]),
+                DataChunk::new(vec![values(&[
+                    Value::Int64(2),
+                    Value::String("Alix".into()),
+                    Value::Null,
+                    Value::Float64(1.0),
+                    Value::Int64(3),
+                ])]),
+                DataChunk::new(vec![node_ids(&[Some(3), Some(4), None, Some(1)])]),
+            ]
+        };
+        for temporal in MODES {
+            for columns in [Some(vec![0]), None] {
+                assert_eq!(
+                    kept(&chunks, columns, temporal),
+                    [
+                        vec![Value::Int64(1)],
+                        vec![Value::Int64(2)],
+                        vec![Value::Null],
+                        vec![Value::String("Alix".into())],
+                        vec![Value::Int64(3)],
+                        vec![Value::Int64(4)]
+                    ],
+                    "{temporal:?}"
+                );
+            }
+        }
+    }
+
+    /// A key of a node id and another column is the pair: the same node with another value is
+    /// a new row.
+    #[test]
+    fn a_key_of_a_node_and_another_column_is_the_pair() {
+        let chunks = || {
+            vec![DataChunk::new(vec![
+                node_ids(&[Some(1), Some(1), Some(2), Some(1)]),
+                values(&[
+                    Value::Int64(7),
+                    Value::Int64(8),
+                    Value::Int64(7),
+                    Value::Int64(7),
+                ]),
+            ])]
+        };
+        let row = |id: i64, value: i64| vec![Value::Int64(id), Value::Int64(value)];
+        for columns in [Some(vec![0, 1]), None] {
+            assert_eq!(
+                kept(&chunks, columns, TemporalComparison::TypesApart),
+                [row(1, 7), row(1, 8), row(2, 7)]
+            );
         }
     }
 }

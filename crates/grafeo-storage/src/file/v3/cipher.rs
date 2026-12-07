@@ -22,9 +22,9 @@ pub const ENCRYPTION_OVERHEAD: usize = grafeo_common::encryption::ENCRYPTION_OVE
 #[cfg(not(feature = "encryption"))]
 pub const ENCRYPTION_OVERHEAD: usize = 0;
 
-/// Associated data of the chunk an entry describes, for the reader: see
-/// [`chunk_aad_for`].
-#[cfg(feature = "encryption")]
+/// Associated data of the chunk an entry describes, as the reader decrypts
+/// with it (see [`chunk_aad_for`]): the tests' view from a directory entry.
+#[cfg(all(test, feature = "encryption"))]
 pub(super) fn chunk_aad(entry: &super::directory::DirectoryEntry) -> Vec<u8> {
     chunk_aad_for(entry.section_type, &entry.meta)
 }

@@ -215,15 +215,13 @@ impl super::Open {
 
         // Step 2: The candidates' vectors at the view, for MMR's pairwise
         // comparison
-        let candidates: Vec<(grafeo_common::types::NodeId, f32, std::sync::Arc<[f32]>)> =
-            initial_results
-                .into_iter()
-                .filter_map(|(id, dist)| {
-                    store
-                        .vector_at(id, property, view)
-                        .map(|vec| (id, dist, vec))
-                })
-                .collect();
+        let mut candidates: Vec<(grafeo_common::types::NodeId, f32, std::sync::Arc<[f32]>)> =
+            Vec::with_capacity(initial_results.len());
+        for (id, dist) in initial_results {
+            if let Some(vec) = store.vector_at(id, property, view)? {
+                candidates.push((id, dist, vec));
+            }
+        }
 
         // Step 3: Build slice-based candidates for mmr_select
         let candidate_refs: Vec<(grafeo_common::types::NodeId, f32, &[f32])> = candidates

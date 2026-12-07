@@ -73,6 +73,18 @@ pub enum QuantizationType {
 }
 
 impl QuantizationType {
+    /// The bytes of one vector's code at `dimensions`: none without
+    /// quantization.
+    #[must_use]
+    pub fn code_bytes(&self, dimensions: usize) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Scalar => dimensions,
+            Self::Binary => BinaryQuantizer::bytes_needed(dimensions),
+            Self::Product { num_subvectors } => *num_subvectors,
+        }
+    }
+
     /// Returns the compression ratio (memory reduction factor).
     ///
     /// For Product quantization, this depends on dimensions and num_subvectors.
@@ -165,7 +177,7 @@ impl QuantizationType {
 /// let dist = quantizer.distance_squared_u8(&quantized, &q2);
 /// assert!(dist < 1000.0);
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScalarQuantizer {
     /// Minimum value per dimension.
     min: Vec<f32>,
@@ -275,6 +287,35 @@ impl ScalarQuantizer {
     #[must_use]
     pub fn min_values(&self) -> &[f32] {
         &self.min
+    }
+
+    /// Returns the scale factor per dimension: 255 / (max - min), or 1 where
+    /// the samples held one value.
+    #[must_use]
+    pub fn scales(&self) -> &[f32] {
+        &self.scale
+    }
+
+    /// Returns the inverse scale per dimension: (max - min) / 255, or 1 where
+    /// the samples held one value. Kept apart from [`scales`](Self::scales),
+    /// since `1 / scale` does not give it bit for bit.
+    #[must_use]
+    pub fn inverse_scales(&self) -> &[f32] {
+        &self.inv_scale
+    }
+
+    /// The quantizer with these values per dimension, as
+    /// [`min_values`](Self::min_values), [`scales`](Self::scales) and
+    /// [`inverse_scales`](Self::inverse_scales) give them: `None` unless the
+    /// three have the same length.
+    #[must_use]
+    pub fn from_parts(min: Vec<f32>, scale: Vec<f32>, inv_scale: Vec<f32>) -> Option<Self> {
+        (min.len() == scale.len() && min.len() == inv_scale.len()).then_some(Self {
+            dimensions: min.len(),
+            min,
+            scale,
+            inv_scale,
+        })
     }
 
     /// Quantizes an f32 vector to u8.
@@ -532,7 +573,7 @@ impl BinaryQuantizer {
 /// let reconstructed = quantizer.reconstruct(&codes);
 /// assert_eq!(reconstructed.len(), 16);
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProductQuantizer {
     /// Number of subvectors (M).
     num_subvectors: usize,
@@ -748,6 +789,40 @@ impl ProductQuantizer {
         self.subvector_dim
     }
 
+    /// Returns the centroids: subvector by subvector, centroid by centroid,
+    /// `subvector_dim` values each.
+    #[must_use]
+    pub fn centroids(&self) -> &[f32] {
+        &self.centroids
+    }
+
+    /// The quantizer with these parts, as the accessors give them: `None`
+    /// unless there is at least one subvector of at least one dimension, 1
+    /// to 256 centroids, and `num_subvectors * num_centroids *
+    /// subvector_dim` centroid values.
+    #[must_use]
+    pub fn from_parts(
+        num_subvectors: usize,
+        num_centroids: usize,
+        subvector_dim: usize,
+        centroids: Vec<f32>,
+    ) -> Option<Self> {
+        let values = num_subvectors
+            .checked_mul(num_centroids)?
+            .checked_mul(subvector_dim)?;
+        let valid = num_subvectors > 0
+            && subvector_dim > 0
+            && (1..=256).contains(&num_centroids)
+            && centroids.len() == values;
+        valid.then(|| Self {
+            num_subvectors,
+            num_centroids,
+            subvector_dim,
+            dimensions: num_subvectors * subvector_dim,
+            centroids,
+        })
+    }
+
     /// Returns the memory footprint in bytes for a quantized vector.
     #[must_use]
     pub fn code_size(&self) -> usize {
@@ -945,6 +1020,37 @@ impl ProductQuantizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A code's bytes, as `code_bytes` states them, are the length of what each quantizer
+    /// produces: what an index build reserves per node is what the index then keeps.
+    #[test]
+    fn code_bytes_is_the_length_of_each_quantizers_code() {
+        let dims = 100;
+        let vectors: Vec<Vec<f32>> = (0..40u16)
+            .map(|n| {
+                (0..100u16)
+                    .map(|d| f32::from(n) + f32::from(d) * 0.5)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        assert_eq!(QuantizationType::None.code_bytes(dims), 0);
+        assert_eq!(
+            QuantizationType::Scalar.code_bytes(dims),
+            ScalarQuantizer::train(&refs).quantize(refs[0]).len()
+        );
+        assert_eq!(
+            QuantizationType::Binary.code_bytes(dims),
+            BinaryQuantizer::quantize(refs[0]).len() * 8
+        );
+        let product = QuantizationType::Product { num_subvectors: 10 };
+        assert_eq!(
+            product.code_bytes(dims),
+            ProductQuantizer::train(&refs, 10, 16, 3)
+                .quantize(refs[0])
+                .len()
+        );
+    }
 
     #[test]
     fn test_quantization_type_compression_ratio() {

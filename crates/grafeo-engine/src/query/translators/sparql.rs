@@ -470,6 +470,17 @@ impl SparqlTranslator {
     }
 
     fn translate_select(&mut self, select: &ast::SelectQuery) -> Result<LogicalPlan> {
+        self.translate_solutions(select, true)
+    }
+
+    /// The plan of `select`. `projected` is false for the `SELECT *` a CONSTRUCT reads its
+    /// solutions through: no one wrote it, so it is not held to the projection rule of a query
+    /// that groups, and the template reads the group keys.
+    fn translate_solutions(
+        &mut self,
+        select: &ast::SelectQuery,
+        projected: bool,
+    ) -> Result<LogicalPlan> {
         // FROM / FROM NAMED restrict this query's WHERE clause. A subquery has
         // no dataset clause and is evaluated against its parent's dataset (the
         // query's FROM, or the WITH graph of an update), so an absent clause
@@ -486,8 +497,15 @@ impl SparqlTranslator {
         // Check if projection contains aggregates (handles both explicit GROUP BY and implicit aggregation)
         let has_aggregates = Self::has_aggregates_in_projection(&select.projection);
 
-        // Apply GROUP BY if present, OR create aggregate for implicit aggregation
-        if has_aggregates || select.solution_modifiers.group_by.is_some() {
+        // Apply GROUP BY if present, OR create aggregate for implicit aggregation: an aggregate
+        // in the SELECT or a HAVING alone groups the solutions into one group (18.2.4.1).
+        if has_aggregates
+            || select.solution_modifiers.group_by.is_some()
+            || select.solution_modifiers.having.is_some()
+        {
+            if projected {
+                Self::check_grouped_projection(select, &plan)?;
+            }
             let (aggregates, _group_exprs) = self.extract_aggregates_for_select(select)?;
 
             // Get explicit GROUP BY expressions, or empty vec for whole-dataset aggregation
@@ -629,7 +647,24 @@ impl SparqlTranslator {
         let mut projected_after_sort = None;
         if !has_aggregates {
             let mut projections = self.translate_projection(&select.projection)?;
-            if !projections.is_empty() {
+            // `SELECT *` gives the query's variables, never a name the translation adds
+            // (`_:`: a blank node, a path's middle node, a negated set's predicate).
+            let mut star_hides = false;
+            if matches!(select.projection, ast::Projection::Wildcard) {
+                let variables = Self::collect_operator_variables(&plan);
+                star_hides = variables.iter().any(|name| name.starts_with("_:"));
+                if star_hides {
+                    projections = variables
+                        .into_iter()
+                        .filter(|name| !name.starts_with("_:"))
+                        .map(|name| Projection {
+                            expression: LogicalExpression::Variable(name),
+                            alias: None,
+                        })
+                        .collect();
+                }
+            }
+            if !projections.is_empty() || star_hides {
                 let names: Vec<String> = projections
                     .iter()
                     .map(|projection| {
@@ -757,22 +792,17 @@ impl SparqlTranslator {
     }
 
     fn translate_construct(&mut self, construct: &ast::ConstructQuery) -> Result<LogicalPlan> {
-        // Apply dataset restriction from FROM / FROM NAMED clauses
-        self.dataset = self.translate_dataset_clause(&construct.dataset);
-
-        // Evaluate the WHERE pattern to produce variable bindings
-        let mut plan = self.translate_graph_pattern(&construct.where_clause)?;
-
-        // Clear dataset after translating the WHERE clause
-        self.dataset = None;
-
-        // Apply solution modifiers to the WHERE output
-        if let Some(limit) = construct.solution_modifiers.limit {
-            // reason: SPARQL u64 limit fits usize on 64-bit targets
-            #[allow(clippy::cast_possible_truncation)]
-            let limit_n = limit as usize;
-            plan = wrap_limit(plan, limit_n);
-        }
+        // The template reads the solutions of `SELECT *` over the WHERE clause and its solution
+        // modifiers (SPARQL 1.1 section 15): grouped, joined with a trailing VALUES, ordered and
+        // cut as a SELECT's are.
+        let solutions = ast::SelectQuery {
+            modifier: ast::SelectModifier::None,
+            projection: ast::Projection::Wildcard,
+            dataset: construct.dataset.clone(),
+            where_clause: construct.where_clause.clone(),
+            solution_modifiers: construct.solution_modifiers.clone(),
+        };
+        let plan = self.translate_solutions(&solutions, false)?.root;
 
         // Translate template triples: substitute variable bindings from WHERE.
         // Use translate_data_term for subject/object so that blank nodes become
@@ -2262,6 +2292,107 @@ impl SparqlTranslator {
 
     fn is_aggregate_expression(&self, expr: &ast::Expression) -> bool {
         matches!(expr, ast::Expression::Aggregate(_))
+    }
+
+    /// A query that groups (a GROUP BY, an aggregate, or a HAVING alone) projects only its group
+    /// keys, aggregates, and expressions over them or over an alias the SELECT defined before
+    /// (SPARQL 1.1, 11.4 and 18.2.4.1): another variable has no one value per group. `SELECT *`
+    /// is refused. The error names the first variable that is not grouped and both fixes.
+    fn check_grouped_projection(select: &ast::SelectQuery, plan: &LogicalOperator) -> Result<()> {
+        let mut grouped: HashSet<&str> = HashSet::new();
+        for condition in select.solution_modifiers.group_by.iter().flatten() {
+            match condition {
+                ast::GroupCondition::Variable(name)
+                | ast::GroupCondition::Expression {
+                    alias: Some(name), ..
+                } => {
+                    grouped.insert(name.as_str());
+                }
+                ast::GroupCondition::Expression { alias: None, .. }
+                | ast::GroupCondition::BuiltInCall(_) => {}
+            }
+        }
+        // A trailing VALUES joins the groups (18.2.4.3): its variables are bound per group.
+        if let Some(values) = &select.solution_modifiers.values {
+            grouped.extend(values.variables.iter().map(String::as_str));
+        }
+        let ungrouped = |variable: &str, lead: &str| {
+            Error::from(QueryError::semantic(format!(
+                "{lead}?{variable}, which is not grouped: a query with GROUP BY, an aggregate or \
+                 HAVING projects only its group keys and aggregates; add ?{variable} to GROUP BY \
+                 or project SAMPLE(?{variable})"
+            )))
+        };
+        let vars = match &select.projection {
+            ast::Projection::Wildcard => {
+                let variables = Self::collect_operator_variables(plan);
+                return match variables
+                    .iter()
+                    .find(|name| !name.starts_with("_:") && !grouped.contains(name.as_str()))
+                {
+                    Some(name) => Err(ungrouped(name, "SELECT * projects ")),
+                    None => Err(Error::from(QueryError::semantic(
+                        "SELECT * is not allowed in a query with GROUP BY, an aggregate or \
+                         HAVING: list the group keys and aggregates to project",
+                    ))),
+                };
+            }
+            ast::Projection::Variables(vars) => vars,
+        };
+        for pv in vars {
+            let mut read = Vec::new();
+            Self::variables_outside_aggregates(&pv.expression, &mut read);
+            if let Some(name) = read.into_iter().find(|name| !grouped.contains(name)) {
+                return Err(ungrouped(name, "the SELECT projects "));
+            }
+            if let Some(alias) = &pv.alias {
+                grouped.insert(alias.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    /// The variables `expr` reads outside its aggregates, in order. An `EXISTS` reads its
+    /// pattern by substitution, not as a projected value.
+    fn variables_outside_aggregates<'e>(expr: &'e ast::Expression, into: &mut Vec<&'e str>) {
+        match expr {
+            ast::Expression::Variable(name) | ast::Expression::Bound(name) => into.push(name),
+            ast::Expression::Binary { left, right, .. } => {
+                Self::variables_outside_aggregates(left, into);
+                Self::variables_outside_aggregates(right, into);
+            }
+            ast::Expression::Unary { operand, .. } => {
+                Self::variables_outside_aggregates(operand, into);
+            }
+            ast::Expression::Bracketed(inner) => Self::variables_outside_aggregates(inner, into),
+            ast::Expression::Conditional {
+                condition,
+                then_expression,
+                else_expression,
+            } => {
+                for part in [condition, then_expression, else_expression] {
+                    Self::variables_outside_aggregates(part, into);
+                }
+            }
+            ast::Expression::FunctionCall { arguments, .. }
+            | ast::Expression::Coalesce(arguments) => {
+                for argument in arguments {
+                    Self::variables_outside_aggregates(argument, into);
+                }
+            }
+            ast::Expression::In { expression, list }
+            | ast::Expression::NotIn { expression, list } => {
+                Self::variables_outside_aggregates(expression, into);
+                for item in list {
+                    Self::variables_outside_aggregates(item, into);
+                }
+            }
+            ast::Expression::Iri(_)
+            | ast::Expression::Literal(_)
+            | ast::Expression::Aggregate(_)
+            | ast::Expression::Exists(_)
+            | ast::Expression::NotExists(_) => {}
+        }
     }
 
     /// Recursively checks if an expression contains any aggregate function.
@@ -3875,5 +4006,25 @@ mod tests {
             "Property path ? should translate: {:?}",
             result.err()
         );
+    }
+
+    /// The ungrouped-variable check reads `BOUND`'s variable and all three parts
+    /// of `IF`. Through SPARQL text a SELECT expression parses both as function
+    /// calls, which read their arguments anyway, so only the AST reaches these arms.
+    #[test]
+    fn a_grouped_projection_reads_bound_and_every_part_of_if() {
+        let variable = |name: &str| Box::new(ast::Expression::Variable(name.to_string()));
+        let bound = ast::Expression::Bound("vincent".to_string());
+        let mut read = Vec::new();
+        SparqlTranslator::variables_outside_aggregates(&bound, &mut read);
+        assert_eq!(read, ["vincent"]);
+        let conditional = ast::Expression::Conditional {
+            condition: variable("jules"),
+            then_expression: variable("mia"),
+            else_expression: variable("butch"),
+        };
+        let mut read = Vec::new();
+        SparqlTranslator::variables_outside_aggregates(&conditional, &mut read);
+        assert_eq!(read, ["jules", "mia", "butch"]);
     }
 }

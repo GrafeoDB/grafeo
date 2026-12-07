@@ -291,8 +291,7 @@ CREATE INDEX FOR (n:Document) ON (n.embedding) USING VECTOR {dimensions: 384, me
 CREATE INDEX FOR (n:Article) ON (n.content) USING TEXT
 CREATE INDEX FOR (n:Article) ON (n.content) USING TEXT {k1: 1.2, b: 0.75}
 
-// Create B-tree index for range lookups
-CREATE INDEX FOR (p:Person) ON (p.age) USING BTREE
+// USING BTREE is refused: an ordered index for range lookups is not available yet
 
 // Create constraint (named Person_email_unique)
 CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email IS UNIQUE

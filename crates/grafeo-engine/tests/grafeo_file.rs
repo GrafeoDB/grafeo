@@ -177,6 +177,9 @@ fn multiple_checkpoints_alternate_headers() {
     assert_eq!(fm.active_header().node_count, 2);
 
     db.close().unwrap();
+    // The file and its lock go with the last holder: the session and the manager.
+    drop(session);
+    drop(fm);
 
     // Reopen and verify both nodes are there
     let db2 = GrafeoDB::with_config(Config::persistent(&path)).unwrap();

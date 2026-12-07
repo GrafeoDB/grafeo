@@ -1059,7 +1059,7 @@ fn a_detach_delete_finds_the_incoming_edges_without_backward_edges() {
             .unwrap(),
         1
     );
-    store.delete_node_edges(people.mia);
+    store.delete_node_edges(people.mia).unwrap();
     assert!(
         !store
             .is_edge_visible(people.gus_mia, ReadView::committed(store.current_epoch()))

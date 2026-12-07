@@ -937,6 +937,8 @@ node_ids = db.find_nodes_by_property("email", "alix@example.com")
 
 Create an HNSW vector similarity index on a node property.
 
+A node whose property holds no vector (a string such as `'pending'`, a number, a map, null) is left out of the index and of search results; a list with an element that is not a number is refused. See [What the Index Takes](../../../model-and-query/search/hnsw-index.md#what-the-index-takes).
+
 ```python
 def create_vector_index(
     self,

@@ -9,8 +9,8 @@ use crate::utils::error::{LimitBound, LimitRefusal};
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 /// Configuration for the buffer manager.
 #[derive(Debug, Clone)]
@@ -74,8 +74,11 @@ pub struct BufferManager {
     allocated: AtomicUsize,
     /// Per-region allocated bytes.
     region_allocated: [AtomicUsize; 4],
-    /// Registered memory consumers.
-    consumers: RwLock<Vec<Arc<dyn MemoryConsumer>>>,
+    /// Registered memory consumers, held weakly: each has an owner of its own
+    /// (the database, a store, an operator's registration), so the registry
+    /// keeps nothing alive and closes no cycle through what a consumer holds
+    /// (Lesson 7). A dead entry is skipped, and swept at the next registration.
+    consumers: RwLock<Vec<Weak<dyn MemoryConsumer>>>,
     /// Set of consumer names pinned to RAM via `TierOverride::ForceRam`.
     ///
     /// Phase 8g enforcement: any spill loop ([`Self::run_eviction_internal`],
@@ -346,8 +349,7 @@ impl BufferManager {
     /// spill or evict. Asks each consumer for its usage.
     #[must_use]
     pub fn consumer_stats(&self) -> Vec<ConsumerStats> {
-        self.consumers
-            .read()
+        self.live_consumers()
             .iter()
             .map(|consumer| ConsumerStats::from_consumer(consumer.as_ref()))
             .collect()
@@ -367,18 +369,38 @@ impl BufferManager {
                 self.region_allocated[3].load(Ordering::Relaxed),
             ],
             pressure_level: self.compute_pressure_level(total_allocated),
-            consumer_count: self.consumers.read().len(),
+            consumer_count: self.live_consumers().len(),
         }
     }
 
-    /// Registers a memory consumer for eviction callbacks.
+    /// Registers a memory consumer for eviction callbacks, held weakly: the
+    /// caller keeps it alive (its owner holds the `Arc`), and it leaves the
+    /// registry when it drops. Sweeps the entries whose consumer dropped.
     pub fn register_consumer(&self, consumer: Arc<dyn MemoryConsumer>) {
-        self.consumers.write().push(consumer);
+        debug_assert!(
+            Arc::strong_count(&consumer) > 1,
+            "consumer {} has no owner but the registry: it would drop at once",
+            consumer.name()
+        );
+        let mut consumers = self.consumers.write();
+        consumers.retain(|weak| weak.strong_count() > 0);
+        consumers.push(Arc::downgrade(&consumer));
+    }
+
+    /// The registered consumers still alive, each held for the caller's walk.
+    fn live_consumers(&self) -> Vec<Arc<dyn MemoryConsumer>> {
+        self.consumers
+            .read()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 
     /// Unregisters a memory consumer by name.
     pub fn unregister_consumer(&self, name: &str) {
-        self.consumers.write().retain(|c| c.name() != name);
+        self.consumers
+            .write()
+            .retain(|weak| weak.upgrade().is_some_and(|c| c.name() != name));
         // Also drop any ForceRam pin so re-registering with a different
         // tier doesn't carry over stale state.
         self.force_ram_consumers.write().remove(name);
@@ -427,10 +449,10 @@ impl BufferManager {
     /// Used when `TierOverride::ForceDisk` is configured. Returns total bytes freed.
     /// Consumers pinned via [`Self::mark_force_ram`] are skipped.
     pub fn spill_all(&self) -> usize {
-        let consumers = self.consumers.read();
+        let consumers = self.live_consumers();
         let force_ram = self.force_ram_consumers.read();
         let mut total_freed = 0;
-        for consumer in consumers.iter() {
+        for consumer in &consumers {
             if force_ram.contains(consumer.name()) {
                 continue;
             }
@@ -465,9 +487,9 @@ impl BufferManager {
             );
             return 0;
         }
-        let consumers = self.consumers.read();
+        let consumers = self.live_consumers();
         let mut total_freed = 0;
-        for consumer in consumers.iter() {
+        for consumer in &consumers {
             if consumer.name() == name
                 && consumer.can_spill()
                 && let Ok(freed) = consumer.spill_for(usize::MAX, SpillCause::Explicit)
@@ -514,11 +536,10 @@ impl BufferManager {
         let target_bytes = (self.config.budget as f64 * target_fraction) as usize;
 
         let candidates: Vec<Arc<dyn MemoryConsumer>> = {
-            let consumers = self.consumers.read();
-            let mut out: Vec<_> = consumers
-                .iter()
+            let mut out: Vec<_> = self
+                .live_consumers()
+                .into_iter()
                 .filter(|c| c.current_tier() == super::tiered::StorageTier::OnDisk)
-                .map(Arc::clone)
                 .collect();
             // Highest priority first: graph storage > active txn > index > query cache.
             out.sort_by_key(|c| std::cmp::Reverse(c.eviction_priority()));
@@ -571,7 +592,7 @@ impl BufferManager {
     /// (e.g. CDC, overlay).
     #[must_use]
     pub fn snapshot_consumer_tiers(&self) -> Vec<(String, super::tiered::StorageTier)> {
-        let consumers = self.consumers.read();
+        let consumers = self.live_consumers();
         consumers
             .iter()
             .filter_map(|c| {
@@ -656,7 +677,7 @@ impl BufferManager {
     }
 
     fn run_eviction_internal(&self, to_free: usize) -> usize {
-        let consumers = self.consumers.read();
+        let consumers = self.live_consumers();
         let force_ram = self.force_ram_consumers.read();
 
         // Sort consumers by priority (lowest first = evict first)
@@ -1039,6 +1060,41 @@ mod tests {
         assert_eq!(stats.total_allocated, 600);
     }
 
+    /// The registry holds its consumers weakly: one its owner dropped is not kept alive, is
+    /// skipped by eviction, which frees from the others, and leaves the list at the next
+    /// registration.
+    #[test]
+    fn a_dropped_consumer_leaves_the_registry() {
+        let manager = BufferManager::with_budget(10_000);
+        manager.allocated.store(4_000, Ordering::Relaxed);
+        let kept = TestConsumer::new("kept", 2_000, 10, MemoryRegion::IndexBuffers);
+        let dropped = TestConsumer::new("dropped", 2_000, 0, MemoryRegion::IndexBuffers);
+        manager.register_consumer(Arc::clone(&kept) as Arc<dyn MemoryConsumer>);
+        manager.register_consumer(Arc::clone(&dropped) as Arc<dyn MemoryConsumer>);
+        let gone = Arc::downgrade(&dropped);
+        drop(dropped);
+        assert!(gone.upgrade().is_none(), "the registry kept it alive");
+        assert_eq!(
+            manager.stats().consumer_count,
+            1,
+            "only the live one counts"
+        );
+
+        assert!(manager.evict_to_target(3_000) > 0);
+        assert!(
+            kept.evicted.load(Ordering::Relaxed) > 0,
+            "eviction frees from the live consumer"
+        );
+
+        let another = TestConsumer::new("another", 0, 5, MemoryRegion::IndexBuffers);
+        manager.register_consumer(Arc::clone(&another) as Arc<dyn MemoryConsumer>);
+        assert_eq!(
+            manager.consumers.read().len(),
+            2,
+            "the registration swept the dead entry"
+        );
+    }
+
     #[test]
     fn test_consumer_registration() {
         let manager = BufferManager::with_budget(10000);
@@ -1050,7 +1106,8 @@ mod tests {
             MemoryRegion::IndexBuffers,
         );
 
-        manager.register_consumer(consumer);
+        // The test owns it: the registry holds it weakly.
+        manager.register_consumer(Arc::clone(&consumer) as Arc<dyn MemoryConsumer>);
         assert_eq!(manager.stats().consumer_count, 1);
 
         manager.unregister_consumer("test");

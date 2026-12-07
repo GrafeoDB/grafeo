@@ -170,28 +170,19 @@ impl MemoryConsumer for Holder {
     }
 }
 
-/// A consumer registered with its manager for one test, unregistered when it drops. A test
-/// consumer holds a grant of the manager, whose releaser is the manager itself, and the manager
-/// holds the registered consumer: without the unregistration each keeps the other alive.
+/// A consumer registered with its manager for one test, which owns it: the manager holds it
+/// weakly, so it leaves the registry when this drops. A test consumer holds a grant of the
+/// manager, whose releaser is the manager itself, so a strong registry would keep both alive.
 struct Registered {
-    manager: Arc<BufferManager>,
-    name: String,
+    _consumer: Arc<dyn MemoryConsumer>,
 }
 
 impl Registered {
     fn new(manager: &Arc<BufferManager>, consumer: Arc<dyn MemoryConsumer>) -> Self {
-        let name = consumer.name().to_string();
-        manager.register_consumer(consumer);
+        manager.register_consumer(Arc::clone(&consumer));
         Self {
-            manager: Arc::clone(manager),
-            name,
+            _consumer: consumer,
         }
-    }
-}
-
-impl Drop for Registered {
-    fn drop(&mut self) {
-        self.manager.unregister_consumer(&self.name);
     }
 }
 

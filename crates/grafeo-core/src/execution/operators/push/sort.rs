@@ -376,6 +376,8 @@ pub struct SpillableSortPushOperator {
     spill_manager: Option<Arc<SpillManager>>,
     /// The sorted runs, in input order (from the first spill).
     runs: Option<SortedRuns<GqlRowOrder>>,
+    /// What it spilled, for `PROFILE`.
+    spilled: super::spill_state::Spilled,
     /// Threshold to trigger spill (row count, used by fallback mode).
     spill_threshold: usize,
     /// Memory context for pressure-aware spilling.
@@ -407,6 +409,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: None,
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: DEFAULT_SPILL_THRESHOLD,
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -427,6 +430,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: Some(manager),
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: threshold,
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -463,6 +467,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: None,
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: DEFAULT_SPILL_THRESHOLD,
             memory_ctx: Some(ctx),
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -537,6 +542,10 @@ impl SpillableSortPushOperator {
     ///
     /// Without one it does nothing (the caller's limit check then refuses).
     fn spill_buffer(&mut self) -> Result<(), OperatorError> {
+        // Nothing to write: no run, and nothing for the profile to count.
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
         // Get SpillManager: prefer memory_ctx, fall back to self.spill_manager
         let manager = self
             .memory_ctx
@@ -548,6 +557,7 @@ impl SpillableSortPushOperator {
             return Ok(()); // No spilling configured
         };
 
+        self.spilled.add(self.estimated_bytes);
         // A stable sort: ties keep input order within the run.
         let keys = &self.keys;
         let temporal = self.temporal;
@@ -703,6 +713,10 @@ impl PushOperator for SpillableSortPushOperator {
 
     fn name(&self) -> &'static str {
         "SpillableSortPush"
+    }
+
+    fn profile_note(&self) -> Option<String> {
+        self.spilled.note("run")
     }
 }
 
@@ -983,6 +997,24 @@ mod tests {
         for i in 0..10 {
             assert_eq!(col.get_value(i), Some(Value::Int64((i + 1) as i64)));
         }
+    }
+
+    /// Each push spills its five rows and leaves the buffer empty, so the finish writes no
+    /// third run, and PROFILE names the two the pushes wrote.
+    #[test]
+    #[cfg(feature = "spill")]
+    fn a_spill_that_empties_the_buffer_is_the_last_run() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(SpillManager::new(temp_dir.path()).unwrap());
+        let mut sort = SpillableSortPushOperator::ascending_with_spilling(0, manager, 5);
+        let mut sink = CollectorSink::new();
+        sort.push(create_test_chunk(&[10, 8, 6, 4, 2]), &mut sink)
+            .unwrap();
+        sort.push(create_test_chunk(&[9, 7, 5, 3, 1]), &mut sink)
+            .unwrap();
+        sort.finalize(&mut sink).unwrap();
+        let note = sort.profile_note().unwrap();
+        assert!(note.starts_with("spilled 2 runs "), "{note}");
     }
 
     #[test]

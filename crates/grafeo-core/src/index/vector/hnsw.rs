@@ -57,10 +57,9 @@ use super::{TopologyVisitor, VectorAccessor};
 use crate::index::vector::HnswConfig;
 use grafeo_common::types::NodeId;
 use grafeo_common::utils::error::Result;
-use grafeo_common::utils::hash::FxHashSet;
+use grafeo_common::utils::hash::{FxHashMap, FxHashSet};
 use ordered_float::OrderedFloat;
-use parking_lot::RwLock;
-use rand::{RngExt, SeedableRng};
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -212,6 +211,25 @@ pub(crate) struct BrokenLink {
     /// The levels the node listed has, `None` when it is not a node of the
     /// topology.
     pub neighbor_levels: Option<usize>,
+}
+
+/// A member of an [`HnswIndex`] as a saved index holds it (see
+/// [`HnswIndex::saved_form`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedNode {
+    /// A node of the graph: the hash of its vector's bits and its neighbor
+    /// lists, level 0 first.
+    Graph {
+        /// The hash of the node's vector, as the index keeps it.
+        hash: u64,
+        /// The neighbor lists, level 0 first.
+        levels: Vec<Vec<NodeId>>,
+    },
+    /// An exact duplicate of a graph node's vector, outside the graph.
+    Alias {
+        /// The graph node it duplicates.
+        representative: NodeId,
+    },
 }
 
 /// Node data stored in the HNSW index (topology only, no vector data).
@@ -367,8 +385,8 @@ pub struct HnswIndex {
     entry_point: RwLock<Option<NodeId>>,
     /// Current maximum layer in the index.
     max_level: RwLock<usize>,
-    /// Random number generator for level selection.
-    rng: RwLock<rand::rngs::StdRng>,
+    /// The seed node levels are drawn with (see [`level_of`](Self::level_of)).
+    seed: u64,
     /// The exact duplicates of the graph's vectors (see [`Duplicates`]).
     /// Locked after the topology, entry point and level.
     duplicates: RwLock<Duplicates>,
@@ -378,6 +396,70 @@ pub struct HnswIndex {
     /// What the index holds on the heap (see
     /// [`counted_bytes`](Self::counted_bytes)), as the last write left it.
     counted: AtomicUsize,
+    /// The row groups (raw id `>> TOUCH_SHIFT`) of the members whose lists,
+    /// membership, hash or alias a write changed since the last
+    /// [`take_touched`](Self::take_touched): a save rewrites their pieces
+    /// and reuses the others. Set by each write before it lets go of the
+    /// topology's write lock.
+    touched: Mutex<FxHashSet<u64>>,
+    /// The saves in progress ([`begin_saving`](Self::begin_saving)) and the
+    /// members a write changed since the oldest of them began. A
+    /// checkpoint's save and any number of copies' may overlap.
+    saving: Mutex<Saves>,
+    /// The heap bytes of `saving`, as its last change left them.
+    saving_bytes: AtomicUsize,
+}
+
+/// The saves of an index in progress: one log of changes for all of them,
+/// each member once with its last change, so the saves hold at most the
+/// members whatever their number, and each save lists the members changed
+/// from its first change on.
+#[derive(Default)]
+struct Saves {
+    /// The token of the next save.
+    next_token: u64,
+    /// The number of the next change.
+    next_change: u64,
+    /// The saves in progress: each one's token and its first change.
+    open: Vec<(u64, u64)>,
+    /// The raw ids of the members changed since the oldest save began, each
+    /// with the number of its last change.
+    changed: FxHashMap<u64, u64>,
+}
+
+impl Saves {
+    /// The heap bytes of the saves and the log.
+    fn heap_bytes(&self) -> usize {
+        self.open.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.changed.capacity() * (2 * std::mem::size_of::<u64>() + 1)
+    }
+}
+
+/// The rows of a touched group (see [`HnswIndex::take_touched`]): a row
+/// group of the row-group store, whose `ROWS_PER_GROUP` is `1 << 16`.
+pub const TOUCH_SHIFT: u32 = 16;
+
+/// A save of an [`HnswIndex`] in progress (see
+/// [`HnswIndex::begin_saving`]). Dropped without
+/// [`finish`](Self::finish), after an error, it lists nothing more.
+#[must_use = "a save lists what changed until it finishes"]
+pub struct SavingGuard<'a> {
+    index: &'a HnswIndex,
+    token: u64,
+}
+
+impl SavingGuard<'_> {
+    /// Ends the save: the raw ids of the members a write changed since it
+    /// began, ascending, each once.
+    pub fn finish(self) -> Vec<u64> {
+        self.index.finish_saving(self.token)
+    }
+}
+
+impl Drop for SavingGuard<'_> {
+    fn drop(&mut self) {
+        self.index.end_saving(self.token);
+    }
 }
 
 /// The exact duplicates of the graph's vectors: a vector equal, value for
@@ -568,15 +650,21 @@ fn rename_node(
     entry_point: &mut Option<NodeId>,
     id: NodeId,
     successor: NodeId,
+    changed: &mut Vec<NodeId>,
 ) {
     if let Some(node) = nodes_map.remove(&id) {
         nodes_map.insert(successor, node);
     }
-    for node in nodes_map.values_mut() {
+    for (&node_id, node) in nodes_map.iter_mut() {
+        let mut renamed = false;
         for layer in &mut node.neighbors {
             for neighbor in layer.iter_mut().filter(|neighbor| **neighbor == id) {
                 *neighbor = successor;
+                renamed = true;
             }
+        }
+        if renamed {
+            changed.push(node_id);
         }
     }
     if *entry_point == Some(id) {
@@ -588,6 +676,31 @@ fn rename_node(
 /// highest level (lowest id on ties, for determinism), and records that level
 /// as the index's top level. Search starts at the entry point's top level, so
 /// a stale, higher `max_level` would leave the upper layers unreachable.
+/// Drops every link to the ids `gone` (ascending) from the lists of `nodes_map`, in one pass
+/// over every list: each node whose lists lose one goes to `changed`, and the nodes that
+/// linked to them at each level below `levels` come back per level, in the map's order.
+fn drop_links_to(
+    nodes_map: &mut HashMap<NodeId, HnswNode>,
+    gone: &[NodeId],
+    levels: usize,
+    changed: &mut Vec<NodeId>,
+) -> Vec<Vec<NodeId>> {
+    let mut in_neighbors: Vec<Vec<NodeId>> = vec![Vec::new(); levels];
+    for (&node_id, node) in nodes_map.iter_mut() {
+        for (level, neighbors) in node.neighbors.iter_mut().enumerate() {
+            let before = neighbors.len();
+            neighbors.retain(|neighbor| gone.binary_search(neighbor).is_err());
+            if neighbors.len() != before {
+                if let Some(listed_by) = in_neighbors.get_mut(level) {
+                    listed_by.push(node_id);
+                }
+                changed.push(node_id);
+            }
+        }
+    }
+    in_neighbors
+}
+
 fn reset_entry_point(
     nodes_map: &HashMap<NodeId, HnswNode>,
     entry_point: &mut Option<NodeId>,
@@ -609,9 +722,10 @@ fn reset_entry_point(
     }
 }
 
-/// The seed of the generator that draws node levels, unless an index is
-/// built [`with_seed`](HnswIndex::with_seed): a fixed one, as hnswlib's
-/// default (100), so that a rebuild gives the same graph.
+/// The seed node levels are drawn with, unless an index is built
+/// [`with_seed`](HnswIndex::with_seed): a fixed one, as hnswlib's default
+/// (100), so that a rebuild gives the same graph. Every index the engine
+/// builds has it, so a saved index records no seed.
 const DEFAULT_SEED: u64 = 100;
 
 /// What a layer search measures against: the topology it walks, the vectors and the query.
@@ -646,10 +760,11 @@ pub(crate) fn infallible<T>(found: std::result::Result<T, std::convert::Infallib
 impl HnswIndex {
     /// Creates a new empty HNSW index with the given configuration.
     ///
-    /// Node levels are drawn from a generator with a fixed seed (100, as
-    /// hnswlib's default), so the same vectors inserted in the same order
-    /// build the same graph: an index built again from a database's data (as
-    /// an open does) answers a search as before, ties included (#619).
+    /// Node levels are drawn with a fixed seed (100, as hnswlib's default)
+    /// from each node's id (a geometric draw from a hash of the two), so the same
+    /// vectors inserted in the same order build the same graph: an index
+    /// built again from a database's data (as an open does) answers a search
+    /// as before, ties included (#619).
     #[must_use]
     pub fn new(config: HnswConfig) -> Self {
         Self::with_seed(config, DEFAULT_SEED)
@@ -668,10 +783,13 @@ impl HnswIndex {
             nodes: RwLock::new(nodes),
             entry_point: RwLock::new(None),
             max_level: RwLock::new(0),
-            rng: RwLock::new(rand::rngs::StdRng::seed_from_u64(DEFAULT_SEED)),
+            seed: DEFAULT_SEED,
             duplicates: RwLock::new(Duplicates::default()),
             node_bytes: AtomicUsize::new(0),
             counted,
+            touched: Mutex::new(FxHashSet::default()),
+            saving: Mutex::new(Saves::default()),
+            saving_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -685,10 +803,13 @@ impl HnswIndex {
             nodes: RwLock::new(nodes),
             entry_point: RwLock::new(None),
             max_level: RwLock::new(0),
-            rng: RwLock::new(rand::rngs::StdRng::seed_from_u64(seed)),
+            seed,
             duplicates: RwLock::new(Duplicates::default()),
             node_bytes: AtomicUsize::new(0),
             counted,
+            touched: Mutex::new(FxHashSet::default()),
+            saving: Mutex::new(Saves::default()),
+            saving_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -906,6 +1027,252 @@ impl HnswIndex {
         self.publish(&nodes, duplicate_bytes);
     }
 
+    /// The ids of the index's members, ascending: its graph nodes and their
+    /// exact duplicates (aliases).
+    #[must_use]
+    pub fn member_ids(&self) -> Vec<NodeId> {
+        let nodes = self.nodes.read();
+        let duplicates = self.duplicates.read();
+        let mut ids: Vec<NodeId> = match &*nodes {
+            TopologyBackend::Heap(map) => map.keys().copied().collect(),
+            TopologyBackend::Mmap(topo) => topo.iter_node_ids().collect(),
+        };
+        ids.extend(duplicates.representative.keys().copied());
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Member `id` as a saved index holds it: a graph node with its
+    /// vector's hash and its lists, or an alias with its representative.
+    /// `None` when `id` is no member.
+    ///
+    /// A graph node restored without its hash (by
+    /// [`restore_topology`](Self::restore_topology),
+    /// [`adopt_mmap_topology`](Self::adopt_mmap_topology) or the readers of
+    /// the older sections) has hash 0, which a check of its vector against
+    /// the hash takes as changed.
+    #[must_use]
+    pub fn saved_form(&self, id: NodeId) -> Option<SavedNode> {
+        let nodes = self.nodes.read();
+        let duplicates = self.duplicates.read();
+        if let Some(&representative) = duplicates.representative.get(&id) {
+            return Some(SavedNode::Alias { representative });
+        }
+        let levels = match &*nodes {
+            TopologyBackend::Heap(map) => map.get(&id)?.neighbors.clone(),
+            TopologyBackend::Mmap(topo) => {
+                if !topo.contains(id) {
+                    return None;
+                }
+                let mut levels: Vec<Vec<NodeId>> = Vec::new();
+                while let Some(neighbors) = topo.neighbors_at(id, levels.len()) {
+                    levels.push(neighbors.collect());
+                }
+                levels
+            }
+        };
+        Some(SavedNode::Graph {
+            hash: duplicates.hash_of.get(&id).copied().unwrap_or(0),
+            levels,
+        })
+    }
+
+    /// Restores member `id` as [`saved_form`](Self::saved_form) gave it,
+    /// into a topology begun with [`begin_restore`](Self::begin_restore): a
+    /// graph node with its lists and its vector's hash, or an alias of its
+    /// representative (which may be restored before or after it).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the topology is mmap-backed: call
+    /// [`begin_restore`](Self::begin_restore) first.
+    pub fn restore_saved(&self, id: NodeId, node: SavedNode) {
+        match node {
+            SavedNode::Graph { hash, levels } => {
+                let mut nodes = self.nodes.write();
+                let node = HnswNode { neighbors: levels };
+                let added = node_bytes(&node);
+                let replaced = nodes.as_heap_mut().insert(id, node);
+                self.grow_lists(added.wrapping_sub(replaced.as_ref().map_or(0, node_bytes)));
+                let mut duplicates = self.duplicates.write();
+                duplicates.unindex_node(id);
+                duplicates.index_node(id, hash);
+                self.publish(&nodes, duplicates.counted_bytes());
+            }
+            SavedNode::Alias { representative } => {
+                let nodes = self.nodes.read();
+                let mut duplicates = self.duplicates.write();
+                duplicates.remove_alias(id);
+                duplicates.add_alias(representative, id);
+                self.publish(&nodes, duplicates.counted_bytes());
+            }
+        }
+    }
+
+    /// The first alias, by id, whose representative is no graph node, with
+    /// that representative, unless both are `listed`: `None` when every other
+    /// alias has one. A checkpoint lists a representative and its alias both
+    /// inserted while it wrote; a reused piece may then hold neither the
+    /// representative nor its vector.
+    pub(crate) fn first_stray_alias_unless(
+        &self,
+        listed: impl Fn(NodeId) -> bool,
+    ) -> Option<(NodeId, NodeId)> {
+        let nodes = self.nodes.read();
+        let duplicates = self.duplicates.read();
+        duplicates
+            .representative
+            .iter()
+            .filter(|&(&alias, &representative)| {
+                !nodes.contains(representative) && (!listed(alias) || !listed(representative))
+            })
+            .map(|(&alias, &representative)| (alias, representative))
+            .min()
+    }
+
+    /// Makes the graph node with the most levels (the lowest id among them)
+    /// the entry point, its top level the index's: after a restore whose
+    /// saved entry point is re-derived.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the topology is mmap-backed.
+    pub(crate) fn repick_entry_point(&self) {
+        let mut nodes = self.nodes.write();
+        let mut entry_point = self.entry_point.write();
+        let mut max_level = self.max_level.write();
+        reset_entry_point(nodes.as_heap_mut(), &mut entry_point, &mut max_level);
+    }
+
+    /// The entry point and the top level.
+    #[must_use]
+    pub fn entry_and_top(&self) -> (Option<NodeId>, usize) {
+        let _nodes = self.nodes.read();
+        (*self.entry_point.read(), *self.max_level.read())
+    }
+
+    /// The row groups (raw id `>> TOUCH_SHIFT`) of the members a write
+    /// changed since the last take, which start over: the pieces a save
+    /// writes again, the others it reuses.
+    #[must_use]
+    pub fn take_touched(&self) -> FxHashSet<u64> {
+        std::mem::take(&mut *self.touched.lock())
+    }
+
+    /// Gives back what [`take_touched`](Self::take_touched) took, after a
+    /// save that failed: the next one rewrites those pieces too.
+    pub fn restore_touched(&self, touched: &FxHashSet<u64>) {
+        self.touched.lock().extend(touched.iter().copied());
+    }
+
+    /// Begins a save of the index: from now until the guard finishes, every
+    /// member a write changes is listed (see [`SavingGuard::finish`]), so a
+    /// save that reads the members at different moments knows which ones
+    /// may have changed in between. One save at a time.
+    pub fn begin_saving(&self) -> SavingGuard<'_> {
+        SavingGuard {
+            index: self,
+            token: self.start_saving(),
+        }
+    }
+
+    /// Begins a save for an owner that ends it itself, with
+    /// [`finish_saving`](Self::finish_saving) or
+    /// [`end_saving`](Self::end_saving): the token of the save.
+    pub(crate) fn start_saving(&self) -> u64 {
+        let mut saves = self.saving.lock();
+        let token = saves.next_token;
+        saves.next_token += 1;
+        let first = saves.next_change;
+        saves.open.push((token, first));
+        self.saving_bytes
+            .store(saves.heap_bytes(), Ordering::Relaxed);
+        token
+    }
+
+    /// Ends the save `token`: the raw ids of the members a write changed
+    /// since it began, ascending, each once; none when it has ended.
+    pub(crate) fn finish_saving(&self, token: u64) -> Vec<u64> {
+        let mut saves = self.saving.lock();
+        let Some(at) = saves.open.iter().position(|(open, _)| *open == token) else {
+            return Vec::new();
+        };
+        let (_, first) = saves.open.swap_remove(at);
+        let mut listed: Vec<u64> = saves
+            .changed
+            .iter()
+            .filter(|&(_, &change)| change >= first)
+            .map(|(&id, _)| id)
+            .collect();
+        // What no save still open lists leaves the log.
+        match saves.open.iter().map(|(_, first)| *first).min() {
+            Some(oldest) => saves.changed.retain(|_, change| *change >= oldest),
+            None => {
+                saves.open = Vec::new();
+                saves.changed = FxHashMap::default();
+            }
+        }
+        self.saving_bytes
+            .store(saves.heap_bytes(), Ordering::Relaxed);
+        drop(saves);
+        listed.sort_unstable();
+        listed
+    }
+
+    /// Ends the save `token` without its list: a save given up.
+    pub(crate) fn end_saving(&self, token: u64) {
+        let _ = self.finish_saving(token);
+    }
+
+    /// Whether the index is being saved (see [`begin_saving`](Self::begin_saving)).
+    #[must_use]
+    pub fn is_saving(&self) -> bool {
+        !self.saving.lock().open.is_empty()
+    }
+
+    /// The heap bytes the saves in progress hold, as their last change left
+    /// them: one load.
+    #[must_use]
+    pub fn saving_bytes(&self) -> usize {
+        self.saving_bytes.load(Ordering::Relaxed)
+    }
+
+    /// [`saving_bytes`](Self::saving_bytes) by a walk of the saves: the
+    /// oracle.
+    #[must_use]
+    pub fn saving_walk_bytes(&self) -> usize {
+        self.saving.lock().heap_bytes()
+    }
+
+    /// Records that a write changed `changed`: their groups are touched and,
+    /// while the index is saved, they are listed. Called by the write
+    /// before it lets go of the topology's write lock, so a save that reads
+    /// a member after the write sees it changed or finds it listed.
+    pub(crate) fn note_changed(&self, changed: &[NodeId]) {
+        if changed.is_empty() {
+            return;
+        }
+        let mut touched = self.touched.lock();
+        touched.extend(changed.iter().map(|id| id.as_u64() >> TOUCH_SHIFT));
+        drop(touched);
+        let mut saves = self.saving.lock();
+        if !saves.open.is_empty() {
+            let change = saves.next_change;
+            saves.next_change += 1;
+            saves
+                .changed
+                .extend(changed.iter().map(|id| (id.as_u64(), change)));
+            self.saving_bytes
+                .store(saves.heap_bytes(), Ordering::Relaxed);
+        }
+    }
+
+    /// The seed node levels are drawn with.
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
     /// The first neighbor reference, by node id and then level (and in list
     /// order within a list), that breaks the rules [`insert`](Self::insert)
     /// and [`remove`](Self::remove) keep: every node listed at a level is a
@@ -916,6 +1283,44 @@ impl HnswIndex {
     /// nothing: one pass over every list, and a lookup of each node listed
     /// (in an mmap topology, a search of its page index per level).
     pub(crate) fn first_broken_link(&self) -> Option<BrokenLink> {
+        self.first_broken_link_unless(|_| false)
+    }
+
+    /// The first graph node, by id, that no path of level-0 links from the
+    /// entry point reaches: `None` when it reaches every one. A restore that
+    /// keeps a node's lists but not the links to it leaves one, which
+    /// [`first_broken_link`](Self::first_broken_link) does not see. For
+    /// tests and explicit checks: it walks every node.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn first_unreachable(&self) -> Option<NodeId> {
+        let nodes = self.nodes.read();
+        let backend = &*nodes;
+        let mut seen: FxHashSet<NodeId> = FxHashSet::default();
+        let mut stack: Vec<NodeId> = (*self.entry_point.read()).into_iter().collect();
+        while let Some(id) = stack.pop() {
+            if seen.insert(id)
+                && let Some(neighbors) = backend.neighbors_at(id, 0)
+            {
+                stack.extend(neighbors);
+            }
+        }
+        match backend {
+            TopologyBackend::Heap(map) => map.keys().copied().filter(|id| !seen.contains(id)).min(),
+            TopologyBackend::Mmap(topo) => {
+                topo.iter_node_ids().filter(|id| !seen.contains(id)).min()
+            }
+        }
+    }
+
+    /// [`first_broken_link`](Self::first_broken_link), where a reference
+    /// between two nodes `listed` says yes to is never broken: a restore
+    /// takes both again from the rows after it. A listed node's own list may
+    /// name one the image lacks; an unlisted node's may not.
+    pub(crate) fn first_broken_link_unless(
+        &self,
+        listed: impl Fn(NodeId) -> bool,
+    ) -> Option<BrokenLink> {
         let nodes = self.nodes.read();
         let backend = &*nodes;
         let mut first: Option<BrokenLink> = None;
@@ -926,7 +1331,8 @@ impl HnswIndex {
                 }
                 for neighbor in neighbors {
                     let neighbor_levels = backend.level_count(neighbor);
-                    if neighbor == node || neighbor_levels.is_none_or(|levels| levels <= level) {
+                    let missing = neighbor_levels.is_none_or(|levels| levels <= level);
+                    if neighbor == node || (missing && !(listed(node) && listed(neighbor))) {
                         first = Some(BrokenLink {
                             node,
                             level,
@@ -1030,6 +1436,8 @@ impl HnswIndex {
 
         // Updating an existing vector (#374): take the old entry out first,
         // under the same locks, so searches never see its neighbor lists reset.
+        // The members whose saved form the insert changes, `id` among them.
+        let mut changed = vec![id];
         self.take_out_entry(
             nodes.as_heap_mut(),
             &mut entry_point,
@@ -1037,11 +1445,13 @@ impl HnswIndex {
             &mut duplicates,
             id,
             accessor,
+            &mut changed,
         );
 
         let hash = vector_hash(vector);
         if let Some(representative) = duplicates.find(hash, vector, id, accessor) {
             duplicates.add_alias(representative, id);
+            self.note_changed(&changed);
             self.publish(&nodes, duplicates.counted_bytes());
             return;
         }
@@ -1049,7 +1459,7 @@ impl HnswIndex {
         let duplicate_bytes = duplicates.counted_bytes();
         drop(duplicates);
 
-        let level = self.random_level();
+        let level = self.level_of(id);
 
         // Create the new node (topology only)
         let node = HnswNode {
@@ -1081,6 +1491,8 @@ impl HnswIndex {
                 nodes_map.insert(id, node);
                 *entry_point = Some(id);
                 *max_level = level;
+                // No test kills dropping this: an empty index has no pieces to reuse.
+                self.note_changed(&changed);
                 self.publish(&nodes, duplicate_bytes);
                 return;
             }
@@ -1152,6 +1564,7 @@ impl HnswIndex {
                     {
                         let before = list_bytes(&neighbor.neighbors[lc]);
                         neighbor.neighbors[lc].push(id);
+                        changed.push(neighbor_id);
                         grown = grown
                             .wrapping_add(list_bytes(&neighbor.neighbors[lc]))
                             .wrapping_sub(before);
@@ -1226,6 +1639,7 @@ impl HnswIndex {
             *max_level = level;
         }
         self.grow_lists(grown);
+        self.note_changed(&changed);
         self.publish(&nodes, duplicate_bytes);
     }
 
@@ -1233,7 +1647,12 @@ impl HnswIndex {
     /// aliases; a representative with aliases gives its place in the graph
     /// to the first of them (which has the same vector); any other node
     /// leaves the graph (see [`take_out`](Self::take_out)). Returns false
-    /// when `id` is not in the index. Callers hold the locks.
+    /// when `id` is not in the index. Callers hold the locks; the members
+    /// whose saved form it changes go to `changed`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the topology's locked parts, the node, its vectors and what changed"
+    )]
     fn take_out_entry(
         &self,
         nodes_map: &mut HashMap<NodeId, HnswNode>,
@@ -1242,16 +1661,21 @@ impl HnswIndex {
         duplicates: &mut Duplicates,
         id: NodeId,
         accessor: &impl VectorAccessor,
+        changed: &mut Vec<NodeId>,
     ) -> bool {
         if duplicates.remove_alias(id) {
+            changed.push(id);
             return true;
         }
         if let Some(successor) = duplicates.promote(id) {
-            rename_node(nodes_map, entry_point, id, successor);
+            // The other aliases have the successor as their representative now.
+            changed.extend([id, successor]);
+            changed.extend(duplicates.aliases.get(&successor).into_iter().flatten());
+            rename_node(nodes_map, entry_point, id, successor, changed);
             return true;
         }
         duplicates.unindex_node(id);
-        self.take_out(nodes_map, entry_point, max_level, id, accessor)
+        self.take_out(nodes_map, entry_point, max_level, id, accessor, changed)
     }
 
     /// Takes `id` out of the topology and mends the lists that led to it, so
@@ -1283,10 +1707,12 @@ impl HnswIndex {
         max_level: &mut usize,
         id: NodeId,
         accessor: &impl VectorAccessor,
+        changed: &mut Vec<NodeId>,
     ) -> bool {
         let Some(removed) = nodes_map.remove(&id) else {
             return false;
         };
+        changed.push(id);
         // What the lists grow by, as a difference: the removed node's go, and
         // the repair below adds links (dropping one keeps its list's room).
         let mut grown = 0_usize.wrapping_sub(node_bytes(&removed));
@@ -1310,19 +1736,7 @@ impl HnswIndex {
             })
             .collect();
 
-        // Drop every link to `id`, noting who had one.
-        let mut in_neighbors: Vec<Vec<NodeId>> = vec![Vec::new(); removed.neighbors.len()];
-        for (&node_id, node) in nodes_map.iter_mut() {
-            for (level, neighbors) in node.neighbors.iter_mut().enumerate() {
-                let before = neighbors.len();
-                neighbors.retain(|&neighbor| neighbor != id);
-                if neighbors.len() != before
-                    && let Some(listed_by) = in_neighbors.get_mut(level)
-                {
-                    listed_by.push(node_id);
-                }
-            }
-        }
+        let mut in_neighbors = drop_links_to(nodes_map, &[id], removed.neighbors.len(), changed);
 
         if *entry_point == Some(id) {
             reset_entry_point(nodes_map, entry_point, max_level);
@@ -1353,6 +1767,7 @@ impl HnswIndex {
                 sources,
                 accessor,
                 &mut grown,
+                changed,
             );
             self.link_past(
                 nodes_map,
@@ -1399,7 +1814,11 @@ impl HnswIndex {
     /// walk goes on from there. A walk visits at most `8 * m * m` nodes for
     /// a level with at most `m` links per node, so a bypass further away is
     /// linked although it may be reachable, which costs a link, never a
-    /// node.
+    /// node. The hosts it links from go to `changed`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the topology, the level, both node sets, the vectors, the count and what changed"
+    )]
     fn reconnect_unreached(
         &self,
         nodes_map: &mut HashMap<NodeId, HnswNode>,
@@ -1408,6 +1827,7 @@ impl HnswIndex {
         sources: &[NodeId],
         accessor: &impl VectorAccessor,
         grown: &mut usize,
+        changed: &mut Vec<NodeId>,
     ) {
         let max_neighbors = self.max_neighbors(level);
         let mut reaches_all: FxHashSet<NodeId> = FxHashSet::default();
@@ -1451,6 +1871,7 @@ impl HnswIndex {
                 if let Some(node) = nodes_map.get_mut(&host) {
                     let before = list_bytes(&node.neighbors[level]);
                     node.neighbors[level].push(bypass);
+                    changed.push(host);
                     *grown = grown
                         .wrapping_add(list_bytes(&node.neighbors[level]))
                         .wrapping_sub(before);
@@ -1729,6 +2150,7 @@ impl HnswIndex {
         let mut entry_point = self.entry_point.write();
         let mut max_level = self.max_level.write();
         let mut duplicates = self.duplicates.write();
+        let mut changed = Vec::new();
         let removed = self.take_out_entry(
             nodes.as_heap_mut(),
             &mut entry_point,
@@ -1736,7 +2158,9 @@ impl HnswIndex {
             &mut duplicates,
             id,
             accessor,
+            &mut changed,
         );
+        self.note_changed(&changed);
         self.publish(&nodes, duplicates.counted_bytes());
         removed
     }
@@ -1748,13 +2172,39 @@ impl HnswIndex {
         nodes.contains(id) || self.duplicates.read().representative.contains_key(&id)
     }
 
-    /// Generates a random level for a new node.
-    fn random_level(&self) -> usize {
-        let mut rng = self.rng.write();
-        let r: f64 = rng.random();
-        // reason: HNSW level is non-negative (r in [0,1), -ln(r) >= 0), fits usize
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let level = (-r.ln() * self.config.ml).floor() as usize;
+    /// Whether member `id` holds `vector`: the hash the index keeps for it (for an alias, its
+    /// representative's) is the hash of `vector`'s bits. A node restored without its hash
+    /// (hash 0) holds none. For tests and explicit checks.
+    #[must_use]
+    pub fn holds_vector(&self, id: NodeId, vector: &[f32]) -> bool {
+        let duplicates = self.duplicates.read();
+        let node = duplicates.representative.get(&id).copied().unwrap_or(id);
+        duplicates
+            .hash_of
+            .get(&node)
+            .is_some_and(|&hash| hash != 0 && hash == vector_hash(vector))
+    }
+
+    /// The level of node `id`: a geometric draw, `P(level >= l) = e^(-l / ml)`,
+    /// from value `id + 1` of the SplitMix64 stream at the index's seed,
+    /// mapped to `(0, 1]`. It depends on the seed and the id only, so the
+    /// same nodes get the same levels in any insert order, from any thread,
+    /// in an index built again or restored, and a node inserted again keeps
+    /// its level. The top level is at most `53 * ln 2 * ml` (13 at `m` 16).
+    pub(crate) fn level_of(&self, id: NodeId) -> usize {
+        let bits =
+            grafeo_common::utils::random::splitmix64_at(self.seed, id.as_u64().wrapping_add(1));
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "a value of at most 2^53 is exact in a double"
+        )]
+        let unit = ((bits >> 11) + 1) as f64 / (1u64 << 53) as f64;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "unit is in (0, 1], so -ln(unit) * ml is finite, at least 0 and at most 53 * ln 2 * ml"
+        )]
+        let level = (-unit.ln() * self.config.ml).floor() as usize;
         level
     }
 
@@ -2311,6 +2761,118 @@ mod tests {
     /// Builds an accessor backed by a HashMap.
     fn make_accessor(map: &HashMap<NodeId, Arc<[f32]>>) -> impl VectorAccessor + '_ {
         move |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() }
+    }
+
+    /// The level of every graph node of `index` by id.
+    fn levels(index: &HnswIndex) -> Vec<(NodeId, usize)> {
+        index
+            .member_ids()
+            .into_iter()
+            .map(|id| match index.saved_form(id) {
+                Some(SavedNode::Graph { levels, .. }) => (id, levels.len()),
+                other => panic!("node {id:?} is {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Node levels follow the geometric law of `ml`: over 1,000,000
+    /// consecutive ids and three seeds, the share of each of levels 0 to 3
+    /// is within five standard deviations of `(1 - q) q^l` (`q` is
+    /// `e^(-1 / ml)`, 1/16 at `m` 16), and no level passes `53 ln 2 ml`.
+    #[test]
+    fn node_levels_follow_the_geometric_law() {
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean);
+        let q = (-1.0 / config.ml).exp();
+        let cap = 53.0 * std::f64::consts::LN_2 * config.ml;
+        let n = 1_000_000_u64;
+        for seed in [1, 42, 100] {
+            let index = HnswIndex::with_seed(config.clone(), seed);
+            let mut counts = [0_u64; 64];
+            for id in 0..n {
+                let level = index.level_of(NodeId::new(id));
+                assert!(
+                    f64::from(u32::try_from(level).expect("a level fits in u32")) <= cap,
+                    "seed {seed}, id {id}: level {level} over {cap}"
+                );
+                counts[level] += 1;
+            }
+            for (level, &count) in (0_i32..4).zip(&counts) {
+                let p = (1.0 - q) * q.powi(level);
+                let expected = n as f64 * p;
+                let deviation = (n as f64 * p * (1.0 - p)).sqrt();
+                let seen = count as f64;
+                assert!(
+                    (seen - expected).abs() <= 5.0 * deviation + 1.0,
+                    "seed {seed}, level {level}: {seen} where {expected:.0} +- {deviation:.0}"
+                );
+            }
+        }
+    }
+
+    /// The levels of ids 0 to 63 at seed 42 and `m` 16, as an independent
+    /// reimplementation of the draw (SplitMix64 value `id + 1`, its top 53
+    /// bits plus one over 2^53, `floor(-ln(u) / ln 16)`) gives them.
+    #[test]
+    fn the_levels_of_the_first_ids_at_seed_42_are_pinned() {
+        let index = HnswIndex::with_seed(HnswConfig::new(4, DistanceMetric::Euclidean), 42);
+        let levels: Vec<usize> = (0..64).map(|id| index.level_of(NodeId::new(id))).collect();
+        let mut expected = vec![0; 64];
+        for id in [4, 54, 59, 63] {
+            expected[id] = 1;
+        }
+        assert_eq!(levels, expected);
+    }
+
+    /// A node's level does not depend on the order or the thread of the
+    /// inserts: the same nodes inserted in id order, in reverse, and from
+    /// two threads at once get the same level each, the one `level_of`
+    /// gives.
+    #[test]
+    fn node_levels_do_not_depend_on_insert_order_or_thread() {
+        let config = HnswConfig::new(8, DistanceMetric::Euclidean);
+        let vectors: Vec<(NodeId, Arc<[f32]>)> = create_test_vectors(300, 8)
+            .into_iter()
+            .enumerate()
+            .map(|(i, vector)| (NodeId::new(i as u64 * 7), Arc::from(vector)))
+            .collect();
+        let map: HashMap<NodeId, Arc<[f32]>> = vectors.iter().cloned().collect();
+        let accessor = make_accessor(&map);
+        let forward = HnswIndex::with_seed(config.clone(), 42);
+        for (id, vector) in &vectors {
+            forward.insert(*id, vector, &accessor);
+        }
+        let reverse = HnswIndex::with_seed(config.clone(), 42);
+        for (id, vector) in vectors.iter().rev() {
+            reverse.insert(*id, vector, &accessor);
+        }
+        let threaded = HnswIndex::with_seed(config, 42);
+        let (even, odd): (Vec<_>, Vec<_>) =
+            vectors.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        std::thread::scope(|scope| {
+            for half in [&even, &odd] {
+                let (threaded, accessor) = (&threaded, &accessor);
+                scope.spawn(move || {
+                    for (_, (id, vector)) in half {
+                        threaded.insert(*id, vector, accessor);
+                    }
+                });
+            }
+        });
+        let expected: Vec<(NodeId, usize)> = vectors
+            .iter()
+            .map(|(id, _)| (*id, forward.level_of(*id) + 1))
+            .collect();
+        assert_eq!(levels(&forward), expected);
+        assert_eq!(levels(&reverse), expected);
+        assert_eq!(levels(&threaded), expected);
+    }
+
+    /// An index made without a seed draws as one made with the default.
+    #[test]
+    fn an_index_without_a_seed_draws_with_the_default_one() {
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean);
+        assert_eq!(HnswIndex::new(config.clone()).seed(), DEFAULT_SEED);
+        assert_eq!(HnswIndex::with_capacity(config, 10).seed(), DEFAULT_SEED);
     }
 
     /// A search reads each vector it returns once: the read that gives a
@@ -3544,6 +4106,21 @@ mod tests {
         assert_eq!(all.len(), 205);
     }
 
+    /// A member holds the vector it was inserted with, by its hash: a graph node its own, an
+    /// alias through its representative. A vector one bit apart, another member's vector and
+    /// a node outside the index are not held.
+    #[test]
+    fn a_member_holds_the_vector_it_was_inserted_with() {
+        let (index, map) = duplicates_index();
+        let held = |id: u64| index.holds_vector(NodeId::new(id), &map[&NodeId::new(id)]);
+        assert!((0..220).all(held), "every graph node and alias");
+        let mut apart = map[&NodeId::new(200)].to_vec();
+        apart[0] = f32::from_bits(apart[0].to_bits() ^ 1);
+        assert!(!index.holds_vector(NodeId::new(200), &apart));
+        assert!(!index.holds_vector(NodeId::new(0), &map[&NodeId::new(200)]));
+        assert!(!index.holds_vector(NodeId::new(220), &map[&NodeId::new(0)]));
+    }
+
     /// Removing the representative gives its place in the graph to the next
     /// duplicate: every other vector stays found, and the last duplicate
     /// removed leaves only the distant vectors.
@@ -3676,6 +4253,85 @@ mod tests {
                 }
             }
             assert_eq!(index.len(), map.len());
+        }
+    }
+
+    /// A repair that links an unreached bypass to another bypass, since the
+    /// source's list is full, records that host: no in-neighbor push names
+    /// it.
+    #[test]
+    fn a_repair_records_the_bypass_it_links_to() {
+        let index = HnswIndex::new(HnswConfig::new(2, DistanceMetric::Euclidean).with_m(2));
+        let id = NodeId::new;
+        let node = |neighbors: &[u64]| HnswNode {
+            neighbors: vec![neighbors.iter().copied().map(NodeId::new).collect()],
+        };
+        // Source 1 lists bypass 10 and three others: full at m_max 4. Bypass 11
+        // is not reached from it, bypass 10 has room.
+        let mut nodes_map: HashMap<NodeId, HnswNode> = HashMap::new();
+        nodes_map.insert(id(1), node(&[10, 20, 21, 22]));
+        for empty in [10, 11, 20, 21, 22] {
+            nodes_map.insert(id(empty), node(&[]));
+        }
+        let map: HashMap<NodeId, Arc<[f32]>> = [1, 10, 11, 20, 21, 22]
+            .into_iter()
+            .map(|raw| (id(raw), vec![1.0, 0.0].into()))
+            .collect();
+        let mut grown = 0;
+        let mut changed = Vec::new();
+        index.reconnect_unreached(
+            &mut nodes_map,
+            0,
+            &[id(10), id(11)],
+            &[id(1)],
+            &make_accessor(&map),
+            &mut grown,
+            &mut changed,
+        );
+        assert_eq!(nodes_map[&id(10)].neighbors[0], vec![id(11)]);
+        assert_eq!(changed, vec![id(10)]);
+    }
+
+    /// Every removal of the #600 sweep above, whose repair also links
+    /// bypasses to hosts that are no in-neighbors (tight clusters, a small
+    /// `m`), lists each node whose saved form it changed while the index is
+    /// saved, and touches the row group of each.
+    #[test]
+    fn every_repair_lists_and_touches_what_it_changed() {
+        for seed in 0..19u64 {
+            let (index, mut map, _) = mixed_index(seed);
+            let mut state = seed.wrapping_add(3);
+            let mut ids: Vec<NodeId> = map.keys().copied().collect();
+            ids.sort_unstable();
+            for step in 0..ids.len() {
+                let pick = next_below(&mut state, ids.len());
+                ids.swap(step, pick);
+            }
+            let forms = |index: &HnswIndex| -> Vec<Option<SavedNode>> {
+                ids.iter().map(|&id| index.saved_form(id)).collect()
+            };
+            let _ = index.take_touched();
+            for &removed in ids.iter().take(ids.len() * 3 / 4) {
+                let before = forms(&index);
+                map.remove(&removed);
+                let saving = index.begin_saving();
+                assert!(index.remove(removed, &make_accessor(&map)));
+                let listed = saving.finish();
+                let touched = index.take_touched();
+                for (id, (was, now)) in ids.iter().zip(before.iter().zip(forms(&index))) {
+                    if *was == now {
+                        continue;
+                    }
+                    assert!(
+                        listed.binary_search(&id.as_u64()).is_ok(),
+                        "seed {seed}, removing {removed:?}: {id:?} changed but not listed"
+                    );
+                    assert!(
+                        touched.contains(&(id.as_u64() >> TOUCH_SHIFT)),
+                        "seed {seed}, removing {removed:?}: {id:?}'s group is not touched"
+                    );
+                }
+            }
         }
     }
 
@@ -4663,5 +5319,342 @@ mod tests {
             index.adopt_mmap_topology(MmapTopology::from_bytes(Bytes::from(bytes)).unwrap());
             assert_eq!(index.first_broken_link(), expected, "mmap: {case}");
         }
+    }
+}
+
+/// What a write changed, as a save of the index needs it: the touched row
+/// groups and the saving list, against an oracle that compares every
+/// member's saved form before and after the write.
+#[cfg(test)]
+mod touched_tests {
+    use super::*;
+    use crate::index::vector::DistanceMetric;
+    use std::collections::BTreeSet;
+
+    /// The vectors the index reads, kept as a store keeps them.
+    #[derive(Default)]
+    struct Store(RwLock<HashMap<NodeId, Arc<[f32]>>>);
+
+    impl VectorAccessor for Store {
+        fn get_vector(&self, id: NodeId) -> Option<Arc<[f32]>> {
+            self.0.read().get(&id).cloned()
+        }
+    }
+
+    impl Store {
+        /// Stores `vector` as `id`'s, then inserts it.
+        fn insert(&self, index: &HnswIndex, id: NodeId, vector: &[f32]) {
+            self.0.write().insert(id, vector.into());
+            index.insert(id, vector, self);
+        }
+
+        /// Takes `id` out of the index while its vector is in place, then
+        /// out of the store.
+        fn remove(&self, index: &HnswIndex, id: NodeId) -> bool {
+            let removed = index.remove(id, self);
+            self.0.write().remove(&id);
+            removed
+        }
+    }
+
+    /// Node `k` of row group `group`.
+    fn node(group: u64, k: u64) -> NodeId {
+        NodeId::new((group << TOUCH_SHIFT) | k)
+    }
+
+    /// A vector of 4 values that differs for every `seed`.
+    fn vector(seed: u64) -> Vec<f32> {
+        (0..4_u64)
+            .map(|j| {
+                let bits = grafeo_common::utils::random::splitmix64_at(7, seed * 4 + j);
+                let value = u16::try_from(bits % 1000).expect("below 1,000");
+                f32::from(value) / 1000.0
+            })
+            .collect()
+    }
+
+    /// The base the write forms start from: 15 nodes in each of 4 row
+    /// groups with small lists (so inserts prune), and two aliases of
+    /// node (1, 0) in groups 2 and 3. Its touched groups are taken.
+    fn base() -> (HnswIndex, Store) {
+        let index = HnswIndex::new(HnswConfig::new(4, DistanceMetric::Euclidean).with_m(3));
+        let store = Store::default();
+        for group in 0..4 {
+            for k in 0..15 {
+                store.insert(&index, node(group, k), &vector(group * 100 + k));
+            }
+        }
+        let twin = vector(100);
+        store.insert(&index, node(2, 40), &twin);
+        store.insert(&index, node(3, 40), &twin);
+        let _ = index.take_touched();
+        (index, store)
+    }
+
+    /// The graph nodes of `index` whose lists name `target`.
+    fn linking_to(index: &HnswIndex, target: NodeId) -> Vec<NodeId> {
+        index
+            .member_ids()
+            .into_iter()
+            .filter(|&id| {
+                matches!(index.saved_form(id), Some(SavedNode::Graph { levels, .. })
+                    if levels.iter().flatten().any(|&neighbor| neighbor == target))
+            })
+            .collect()
+    }
+
+    /// An index built by inserts reaches every graph node from its entry point; a graph node
+    /// restored after the links to it were dropped keeps its own lists but is reached by none.
+    #[test]
+    fn a_node_no_link_leads_to_is_unreachable() {
+        let (built, _) = base();
+        assert_eq!(built.first_unreachable(), None);
+        let (entry, top) = built.entry_and_top();
+        let cut = linked_to_node(&built, 1);
+        let restored = HnswIndex::new(HnswConfig::new(4, DistanceMetric::Euclidean).with_m(3));
+        restored.begin_restore(entry, top, 0);
+        for id in built.member_ids() {
+            if id != cut {
+                restored.restore_saved(id, built.saved_form(id).expect("a member"));
+            }
+        }
+        drop_links_to(
+            restored.nodes.write().as_heap_mut(),
+            &[cut],
+            0,
+            &mut Vec::new(),
+        );
+        restored.restore_saved(cut, built.saved_form(cut).expect("a member"));
+        assert_eq!(restored.first_broken_link(), None);
+        assert_eq!(restored.first_unreachable(), Some(cut));
+    }
+
+    /// A graph node of `group` that another node links to, that is neither the entry point
+    /// nor the representative of an alias.
+    fn linked_to_node(built: &HnswIndex, group: u64) -> NodeId {
+        let (entry, _) = built.entry_and_top();
+        let representatives: FxHashSet<NodeId> = built
+            .member_ids()
+            .into_iter()
+            .filter_map(|id| match built.saved_form(id) {
+                Some(SavedNode::Alias { representative }) => Some(representative),
+                _ => None,
+            })
+            .collect();
+        (0..15)
+            .map(|k| node(group, k))
+            .find(|&id| {
+                Some(id) != entry
+                    && !representatives.contains(&id)
+                    && !linking_to(built, id).is_empty()
+            })
+            .expect("a linked-to node that is not the entry point or a representative")
+    }
+
+    /// Every id's saved form: the base's, the new ones' and the aliases'.
+    fn forms(index: &HnswIndex) -> HashMap<NodeId, Option<SavedNode>> {
+        (0..4)
+            .flat_map(|group| (0..15).chain([40, 50, 51, 52]).map(move |k| node(group, k)))
+            .map(|id| (id, index.saved_form(id)))
+            .collect()
+    }
+
+    /// The ids whose saved form differs between `before` and `after`.
+    fn changed(
+        before: &HashMap<NodeId, Option<SavedNode>>,
+        after: &HashMap<NodeId, Option<SavedNode>>,
+    ) -> BTreeSet<u64> {
+        before
+            .iter()
+            .filter(|(id, form)| after.get(*id) != Some(*form))
+            .map(|(id, _)| id.as_u64())
+            .collect()
+    }
+
+    /// One write form of the class: a name and the write.
+    type WriteForm = (&'static str, fn(&HnswIndex, &Store));
+
+    /// Every way a write changes an index.
+    fn write_forms() -> Vec<WriteForm> {
+        vec![
+            ("insert a new node", |index, store| {
+                store.insert(index, node(1, 50), &vector(9001));
+            }),
+            ("insert a duplicate, an alias", |index, store| {
+                store.insert(index, node(0, 50), &vector(205));
+            }),
+            (
+                "insert a graph node again with a new vector",
+                |index, store| {
+                    store.insert(index, node(2, 7), &vector(9002));
+                },
+            ),
+            ("insert an alias again with a new vector", |index, store| {
+                store.insert(index, node(3, 40), &vector(9003));
+            }),
+            (
+                "insert a representative again with a new vector",
+                |index, store| {
+                    store.insert(index, node(1, 0), &vector(9004));
+                },
+            ),
+            ("remove a graph node", |index, store| {
+                assert!(store.remove(index, node(0, 3)));
+            }),
+            ("remove an alias", |index, store| {
+                assert!(store.remove(index, node(2, 40)));
+            }),
+            ("remove a representative", |index, store| {
+                assert!(store.remove(index, node(1, 0)));
+            }),
+            ("remove the entry point", |index, store| {
+                let entry = index.entry_and_top().0.expect("an entry point");
+                assert!(store.remove(index, entry));
+            }),
+            ("batch insert", |index, store| {
+                let vectors = [
+                    (node(3, 50), vector(9005)),
+                    (node(0, 51), vector(9006)),
+                    (node(2, 52), vector(9007)),
+                ];
+                for (id, vector) in &vectors {
+                    store.0.write().insert(*id, vector.as_slice().into());
+                }
+                index.batch_insert(
+                    vectors.iter().map(|(id, vector)| (*id, vector.as_slice())),
+                    store,
+                );
+            }),
+        ]
+    }
+
+    /// Every write form lists each node whose saved form it changed, while
+    /// the index is saved, and touches the row group of each: what a save
+    /// reuses (an untouched group) or reads at another moment (an unlisted
+    /// node) holds what the index holds.
+    #[test]
+    fn every_write_lists_and_touches_what_it_changed() {
+        for (name, write) in write_forms() {
+            let (index, store) = base();
+            let before = forms(&index);
+            let saving = index.begin_saving();
+            write(&index, &store);
+            let listed: BTreeSet<u64> = saving.finish().into_iter().collect();
+            let touched = index.take_touched();
+            let changed = changed(&before, &forms(&index));
+            assert!(!changed.is_empty(), "{name}: the write changed nothing");
+            let unlisted: Vec<_> = changed.difference(&listed).collect();
+            assert!(
+                unlisted.is_empty(),
+                "{name}: changed but not listed: {unlisted:?}"
+            );
+            for id in &changed {
+                assert!(
+                    touched.contains(&(id >> TOUCH_SHIFT)),
+                    "{name}: node {id} changed, its group {} is not touched ({touched:?})",
+                    id >> TOUCH_SHIFT
+                );
+            }
+        }
+    }
+
+    /// A write that changes nothing lists and touches nothing.
+    #[test]
+    fn a_write_that_changes_nothing_records_nothing() {
+        let (index, store) = base();
+        let saving = index.begin_saving();
+        assert!(!store.remove(&index, node(0, 52)));
+        assert_eq!(saving.finish(), Vec::<u64>::new());
+        assert!(index.take_touched().is_empty());
+    }
+
+    /// The saving list holds only what changed after the save began, once
+    /// each, ascending; a save that ends lists nothing more, and the next
+    /// begins empty.
+    #[test]
+    fn the_saving_list_holds_what_changed_while_the_index_was_saved() {
+        let (index, store) = base();
+        store.insert(&index, node(1, 50), &vector(9001));
+        let saving = index.begin_saving();
+        store.insert(&index, node(1, 51), &vector(9008));
+        let listed = saving.finish();
+        assert!(listed.contains(&node(1, 51).as_u64()));
+        assert!(
+            !listed.contains(&node(1, 50).as_u64()),
+            "changed before the save began"
+        );
+        // Many writes to one node rewrite its neighbours too: the list holds
+        // each id once, so it stays within the members.
+        let saving = index.begin_saving();
+        for seed in 9100..9150 {
+            store.insert(&index, node(1, 51), &vector(seed));
+        }
+        let members = index.len() + 2;
+        let held = index.saving.lock().changed.len();
+        assert!(held <= members, "{held} ids listed for {members} members");
+        let listed = saving.finish();
+        assert!(listed.len() > 1, "{listed:?}");
+        assert!(
+            listed.windows(2).all(|pair| pair[0] < pair[1]),
+            "{listed:?}"
+        );
+        store.insert(&index, node(2, 50), &vector(9010));
+        assert_eq!(index.begin_saving().finish(), Vec::<u64>::new());
+        drop(index.begin_saving());
+        store.insert(&index, node(2, 51), &vector(9011));
+        assert!(
+            index.begin_saving().finish().is_empty(),
+            "a dropped save lists nothing more"
+        );
+    }
+
+    /// Two saves at once (a checkpoint's and a copy's) list each what
+    /// changed since it began, and ending one leaves the other; once both
+    /// end, their lists leave the count.
+    #[test]
+    fn overlapping_saves_list_each_what_changed_since_it_began() {
+        let (index, store) = base();
+        let first = index.begin_saving();
+        store.insert(&index, node(1, 50), &vector(9001));
+        let second = index.begin_saving();
+        store.insert(&index, node(1, 51), &vector(9008));
+        assert_eq!(index.saving_bytes(), index.saving_walk_bytes());
+        let listed = second.finish();
+        assert!(listed.contains(&node(1, 51).as_u64()), "{listed:?}");
+        assert!(!listed.contains(&node(1, 50).as_u64()), "{listed:?}");
+        assert!(index.is_saving());
+        store.insert(&index, node(1, 52), &vector(9009));
+        let listed = first.finish();
+        for row in [50, 51, 52] {
+            assert!(listed.contains(&node(1, row).as_u64()), "{row}: {listed:?}");
+        }
+        assert!(!index.is_saving());
+        assert_eq!(index.saving_bytes(), 0);
+        assert_eq!(index.saving_walk_bytes(), 0);
+    }
+
+    /// Taking the touched groups starts them over; a failed save gives them
+    /// back, merged with what was touched since.
+    #[test]
+    fn touched_groups_are_taken_and_given_back() {
+        let (index, store) = base();
+        store.insert(&index, node(3, 50), &vector(9012));
+        let taken = index.take_touched();
+        assert!(taken.contains(&3));
+        assert!(index.take_touched().is_empty());
+        index.restore_touched(&taken);
+        assert_eq!(index.take_touched(), taken);
+        // Given back to what later writes touched, both are kept: group 9
+        // holds no node, so no write touches it.
+        store.insert(&index, node(0, 50), &vector(9013));
+        index.restore_touched(&FxHashSet::from_iter([9]));
+        let now = index.take_touched();
+        assert!(now.contains(&9) && now.contains(&0), "{now:?}");
+    }
+
+    /// A touched group is a row group of the row-group store.
+    #[test]
+    fn a_touched_group_is_a_row_group() {
+        assert_eq!(1_u64 << TOUCH_SHIFT, crate::graph::rowgroup::ROWS_PER_GROUP);
     }
 }

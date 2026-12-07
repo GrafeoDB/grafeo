@@ -69,7 +69,7 @@ Per the standard, minimum conformance requires:
 | CREATE EDGE TYPE | Supported | With property definitions |
 | DROP EDGE TYPE | Supported | |
 | ALTER NODE/EDGE/GRAPH TYPE | Supported | ADD/DROP property, ADD/DROP type |
-| CREATE INDEX | Supported | Property, text, vector, B-tree |
+| CREATE INDEX | Supported | Property, text, vector; `USING BTREE` is refused until ordered indexes are available |
 | CREATE CONSTRAINT | Supported | Extension: ISO GQL has no constraint statements. UNIQUE, NOT NULL, NODE KEY, EXISTS (see [Constraints](schema.md#constraints)) |
 | CREATE PROCEDURE | Supported | Params, returns, GQL body |
 

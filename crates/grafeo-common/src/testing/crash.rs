@@ -51,6 +51,31 @@ mod inner {
     thread_local! {
         static CRASH_COUNTER: Cell<u64> = const { Cell::new(u64::MAX) };
         static CRASH_ENABLED: Cell<bool> = const { Cell::new(false) };
+        static AT_EACH_POINT: std::cell::RefCell<Option<Box<dyn Fn(&'static str)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs `hook` at each [`maybe_crash`] point this thread reaches while
+    /// injection is armed, before the point counts (and before it crashes):
+    /// a test changes the state the code meets between its steps. Only
+    /// affects the calling thread. The hook is removed when the returned
+    /// guard drops (a panic included) or by [`disable_crash`], so it never
+    /// reaches the next test on the thread.
+    #[must_use = "the hook is removed when the guard drops"]
+    pub fn at_each_point(hook: impl Fn(&'static str) + 'static) -> PointHook {
+        AT_EACH_POINT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        PointHook(())
+    }
+
+    /// Removes the hook [`at_each_point`] set when dropped.
+    #[derive(Debug)]
+    pub struct PointHook(());
+
+    impl Drop for PointHook {
+        fn drop(&mut self) {
+            // Not `with`: a thread that is ending may have dropped the slot.
+            let _ = AT_EACH_POINT.try_with(|slot| slot.borrow_mut().take());
+        }
     }
 
     /// Conditionally panic when the crash counter reaches zero.
@@ -69,6 +94,13 @@ mod inner {
         CRASH_ENABLED.with(|enabled| {
             if !enabled.get() {
                 return;
+            }
+            // Taken out while it runs, so a point it reaches does not run it again.
+            if let Some(hook) = AT_EACH_POINT.with(std::cell::RefCell::take) {
+                hook(point);
+                AT_EACH_POINT.with(|slot| {
+                    slot.borrow_mut().get_or_insert(hook);
+                });
             }
             CRASH_COUNTER.with(|counter| {
                 let prev = counter.get();
@@ -90,6 +122,7 @@ mod inner {
     ///
     /// Only affects the calling thread.
     pub fn disable_crash() {
+        AT_EACH_POINT.with(|slot| slot.borrow_mut().take());
         CRASH_ENABLED.with(|e| e.set(false));
         CRASH_COUNTER.with(|c| c.set(u64::MAX));
     }
@@ -98,6 +131,9 @@ mod inner {
         static FAILURE_COUNTER: Cell<u64> = const { Cell::new(u64::MAX) };
         static FAILURE_ENABLED: Cell<bool> = const { Cell::new(false) };
         static FAILURE_FIRED: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+        /// The point [`with_failure_at_point`] fails at, instead of a count.
+        static FAILURE_POINT: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -125,6 +161,22 @@ mod inner {
     pub fn maybe_fail(point: &str) -> Result<()> {
         if !FAILURE_ENABLED.with(Cell::get) {
             return Ok(());
+        }
+        let named = FAILURE_POINT.with(|named| {
+            named
+                .borrow()
+                .as_ref()
+                .map(|name| point.contains(name.as_str()))
+        });
+        if let Some(fires) = named {
+            if !fires {
+                return Ok(());
+            }
+            FAILURE_ENABLED.with(|enabled| enabled.set(false));
+            FAILURE_FIRED.with(|fired| *fired.borrow_mut() = Some(point.to_string()));
+            return Err(Error::Io(std::io::Error::other(format!(
+                "injected failure at: {point}"
+            ))));
         }
         let previous = FAILURE_COUNTER.with(|counter| {
             let previous = counter.get();
@@ -159,6 +211,29 @@ mod inner {
         let _disarm = Disarm;
         f()
     }
+
+    /// Runs `f` with failure injection armed at a named point: the first
+    /// call to [`maybe_fail`] on this thread whose point contains `name`
+    /// returns an error, once, and the points before it pass. For a test
+    /// that needs one stage to fail, where counting would first meet the
+    /// points of another (a checkpoint passes the WAL's before its own).
+    /// Disarmed when `f` returns or panics.
+    pub fn with_failure_at_point<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        /// Disarms failure injection when dropped, also during a panic.
+        struct Disarm;
+        impl Drop for Disarm {
+            fn drop(&mut self) {
+                FAILURE_ENABLED.with(|enabled| enabled.set(false));
+                FAILURE_POINT.with(|named| *named.borrow_mut() = None);
+            }
+        }
+
+        FAILURE_FIRED.with(|fired| *fired.borrow_mut() = None);
+        FAILURE_POINT.with(|named| *named.borrow_mut() = Some(name.to_string()));
+        FAILURE_ENABLED.with(|enabled| enabled.set(true));
+        let _disarm = Disarm;
+        f()
+    }
 }
 
 #[cfg(not(feature = "testing-crash-injection"))]
@@ -175,6 +250,16 @@ mod inner {
     /// No-op when crash injection is disabled.
     pub fn disable_crash() {}
 
+    /// No-op when crash injection is disabled: no point runs `hook`.
+    #[must_use = "the hook is removed when the guard drops"]
+    pub fn at_each_point(_hook: impl Fn(&'static str) + 'static) -> PointHook {
+        PointHook(())
+    }
+
+    /// What [`at_each_point`] returns; nothing to remove without the feature.
+    #[derive(Debug)]
+    pub struct PointHook(());
+
     /// Always `Ok` when crash injection is disabled.
     ///
     /// # Errors
@@ -187,6 +272,11 @@ mod inner {
 
     /// Runs `f`: without the feature nothing is armed.
     pub fn with_failure_at<T>(_count: u64, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+
+    /// Runs `f`: without the feature nothing is armed.
+    pub fn with_failure_at_point<T>(_name: &str, f: impl FnOnce() -> T) -> T {
         f()
     }
 
@@ -255,6 +345,63 @@ mod tests {
             CrashResult::Completed(v) => assert_eq!(v, 42),
             CrashResult::Crashed => panic!("should not crash"),
         }
+    }
+
+    #[test]
+    #[cfg(feature = "testing-crash-injection")]
+    fn a_named_failure_passes_the_points_before_it_and_fires_once() {
+        let outcome = with_failure_at_point("checkpoint:", || {
+            [
+                maybe_fail("wal:sync").is_ok(),
+                maybe_fail("checkpoint:after_chunks").is_ok(),
+                maybe_fail("checkpoint:after_header").is_ok(),
+            ]
+        });
+        assert_eq!(outcome, [true, false, true]);
+        assert_eq!(fired_failure().as_deref(), Some("checkpoint:after_chunks"));
+        assert!(
+            maybe_fail("checkpoint:after_chunks").is_ok(),
+            "disarmed after the call"
+        );
+
+        let unmatched = with_failure_at_point("nowhere", || maybe_fail("wal:sync").is_ok());
+        assert!(unmatched);
+        assert_eq!(fired_failure(), None);
+    }
+
+    #[test]
+    #[cfg(feature = "testing-crash-injection")]
+    fn the_hook_runs_at_each_armed_point_until_disabled() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = std::rc::Rc::clone(&seen);
+        let hook = at_each_point(move |point| record.borrow_mut().push(point));
+        maybe_crash("before arming");
+        let result = with_crash_at(2, || {
+            maybe_crash("point_1");
+            maybe_crash("point_2");
+        });
+        assert!(matches!(result, CrashResult::Crashed));
+        maybe_crash("after");
+        assert_eq!(
+            *seen.borrow(),
+            ["point_1", "point_2"],
+            "armed points only, the crashing one included"
+        );
+        // A hook set again and dropped without arming leaves nothing behind.
+        drop(hook);
+        let record = std::rc::Rc::clone(&seen);
+        drop(at_each_point(move |point| record.borrow_mut().push(point)));
+        let _ = with_crash_at(1, || maybe_crash("later test"));
+        assert_eq!(seen.borrow().len(), 2, "a dropped guard removed the hook");
+        // A test that panics while its hook is set: the unwind removes it.
+        let record = std::rc::Rc::clone(&seen);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _hook = at_each_point(move |point| record.borrow_mut().push(point));
+            panic!("a test fails before it disables injection");
+        }));
+        assert!(unwound.is_err());
+        let _ = with_crash_at(1, || maybe_crash("after the unwind"));
+        assert_eq!(seen.borrow().len(), 2, "the unwind removed the hook");
     }
 
     #[test]

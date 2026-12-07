@@ -34,12 +34,6 @@ const HASH: Kind = Kind {
     property: "id",
     using: "",
 };
-const BTREE: Kind = Kind {
-    name: "by_rank",
-    label: "File",
-    property: "rank",
-    using: " USING BTREE",
-};
 const TEXT: Kind = Kind {
     name: "doc_body",
     label: "Doc",
@@ -52,7 +46,7 @@ const VECTOR: Kind = Kind {
     property: "emb",
     using: " USING VECTOR {dimensions: 3, metric: 'cosine'}",
 };
-const KINDS: [Kind; 4] = [HASH, BTREE, TEXT, VECTOR];
+const KINDS: [Kind; 3] = [HASH, TEXT, VECTOR];
 
 impl Kind {
     fn create(self) -> String {

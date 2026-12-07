@@ -215,6 +215,32 @@ fn select_star_shows_no_hidden_column() {
     assert_eq!(result.rows().len(), 2);
 }
 
+/// `SELECT *` where the hidden graph's check stays above the join (an `OPTIONAL` group, see
+/// EXPLAIN above): the hidden column is not a result column either.
+#[test]
+fn select_star_shows_no_hidden_column_where_its_check_stays() {
+    let db = with_graphs();
+    let session = db.session();
+    let query = "SELECT * WHERE { GRAPH ?g { ?s :p ?o OPTIONAL { GRAPH ?g { ?s :q ?x } } } }";
+    let result = session
+        .execute_sparql(&format!("PREFIX : <urn:> {query}"))
+        .unwrap();
+    let columns: std::collections::BTreeSet<&str> =
+        result.columns.iter().map(String::as_str).collect();
+    assert_eq!(
+        columns,
+        std::collections::BTreeSet::from(["g", "o", "s", "x"])
+    );
+    assert_eq!(result.rows().len(), 3, "the rows of the `optional` form");
+    // A pattern that names `?g` itself reads the graph under the hidden name too.
+    let result = session
+        .execute_sparql("SELECT * WHERE { GRAPH ?g { ?g ?p ?o } }")
+        .unwrap();
+    let columns: std::collections::BTreeSet<&str> =
+        result.columns.iter().map(String::as_str).collect();
+    assert_eq!(columns, std::collections::BTreeSet::from(["g", "o", "p"]));
+}
+
 /// #728 (`rdf/named_graphs.rs:47`, b): a graph a transaction gave its only triple and then took it from
 /// again is listed alike before the commit and after it (ruled: listed).
 #[test]

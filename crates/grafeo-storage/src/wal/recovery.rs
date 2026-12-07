@@ -608,7 +608,7 @@ enum BadFrame {
 /// The record `data` encodes. Zeros are a frame that was never written
 /// (a crash can leave a file longer than its writes), not a record.
 fn decode_record<R: WalEntry>(data: &[u8]) -> std::result::Result<R, (String, BadFrame)> {
-    bincode::serde::decode_from_slice(data, bincode::config::standard())
+    grafeo_common::storage::decode_in_place(data, bincode::config::standard())
         .map(|(record, _)| record)
         .map_err(|error| {
             if data.iter().all(|byte| *byte == 0) {
@@ -1617,6 +1617,49 @@ mod tests {
         assert_eq!((file, offset), (files[1].clone(), 0));
         // Without salvage, the same log fails.
         assert!(WalRecovery::new(dir.path()).recover().is_err());
+    }
+
+    /// A record's lengths are read in place: a damaged one is refused as
+    /// damage without its allocation, wherever it is, and so is a record cut
+    /// short.
+    #[test]
+    fn a_damaged_length_in_a_record_is_refused_without_its_allocation() {
+        use grafeo_common::testing::lengths::{check_cuts, check_damaged_lengths};
+        use grafeo_common::types::{EdgeId, Value};
+        let records = [
+            WalRecord::CreateNode {
+                id: NodeId::new(1),
+                labels: vec!["Startup".to_string(), "Company".to_string()],
+            },
+            WalRecord::CreateEdge {
+                id: EdgeId::new(1),
+                src: NodeId::new(1),
+                dst: NodeId::new(2),
+                edge_type: "FUNDS".to_string(),
+            },
+            WalRecord::SetNodeProperty {
+                id: NodeId::new(1),
+                key: "name".to_string(),
+                value: Value::from("Hooli"),
+            },
+            WalRecord::CreateNodeType {
+                name: "Startup".to_string(),
+                properties: vec![("valuation".to_string(), "INT64".to_string(), false)],
+                constraints: vec![("unique".to_string(), vec!["name".to_string()])],
+            },
+        ];
+        let config = bincode::config::standard();
+        for record in &records {
+            let bytes = bincode::serde::encode_to_vec(record, config).unwrap();
+            let decoded: WalRecord = decode_record(&bytes).unwrap();
+            assert_eq!(
+                bincode::serde::encode_to_vec(&decoded, config).unwrap(),
+                bytes
+            );
+            let strings = check_damaged_lengths(&bytes, decode_record::<WalRecord>);
+            check_cuts(&bytes, &[], decode_record::<WalRecord>);
+            assert!(strings > 0, "{record:?}");
+        }
     }
 }
 

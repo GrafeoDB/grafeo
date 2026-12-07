@@ -26,7 +26,9 @@ BOTH = ("gql", "cypher")
 SQL = ("sql",)
 # SPARQL, on the RDF fixtures
 SPARQL = ("sparql",)
-LANGUAGES = frozenset(BOTH + SQL + SPARQL)
+# Gremlin, for its own cases
+GREMLIN = ("gremlin",)
+LANGUAGES = frozenset(BOTH + SQL + SPARQL + GREMLIN)
 
 
 @dataclass(frozen=True)
@@ -3989,5 +3991,15 @@ case("FK3", RDF_PREFIXES + "SELECT ?a ?s WHERE { ?s ex:age ?a } GROUP BY ?a", SP
 case("FK4", RDF_PREFIXES + "SELECT ?a (STR(?s) AS ?text) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
 case("FK5", RDF_PREFIXES + "SELECT * WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
 case("FK6", RDF_PREFIXES + "SELECT ?a (COUNT(?s) AS ?n) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+
+# FL: Gremlin path() lists every vertex and traversed edge in order (0.6.4; it gave the last vertex):
+#     through an edge (FL1), two hops (FL2); select() applies its by() modulators to its keys in
+#     turn (0.6.4; it returned whole elements): one for every key (FL3), one per key (FL4)
+case("FL1", "g.V().has('name', 'Alix').outE('KNOWS').inV().path()", GREMLIN)
+case("FL2", "g.V().has('name', 'Alix').out('KNOWS').out('KNOWS').path()", GREMLIN)
+case("FL3", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name')", GREMLIN)
+case("FL4", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name').by('age')", GREMLIN)
+# FL5: path().by() applies its modulators to the path's elements in turn (0.6.4)
+case("FL5", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().by('name').by(label)", GREMLIN)
 
 # fmt: on

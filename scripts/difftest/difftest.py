@@ -116,12 +116,16 @@ def error_text(error: Exception) -> str:
 
 def run_case(db, language: str, query: str, params: dict | None = None) -> dict:
     """The result of one query: its columns and rows, or the first line of its error."""
-    execute = {
-        "gql": db.execute,
-        "cypher": db.execute_cypher,
-        "sql": db.execute_sql,
-        "sparql": db.execute_sparql,
-    }[language]
+    execute = getattr(
+        db,
+        {
+            "gql": "execute",
+            "cypher": "execute_cypher",
+            "sql": "execute_sql",
+            "sparql": "execute_sparql",
+            "gremlin": "execute_gremlin",
+        }[language],
+    )
     try:
         result = execute(query, params) if params else execute(query)
         if getattr(result, "kind", None) == "boolean":

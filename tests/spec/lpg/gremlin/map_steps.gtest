@@ -389,3 +389,61 @@ tests:
     query: "g.V().hasLabel('Person').has('age', gte(30)).project('name', 'age').by('name').by('age')"
     expect:
       count: 2
+
+  # ---------------------------------------------------------------------------
+  # path() lists every element, select() and project() apply by() round-robin
+  # ---------------------------------------------------------------------------
+
+  - name: path_lists_each_vertex_in_order
+    # The one 2-hop KNOWS path: Alix, Gus, Vincent
+    query: "g.V().has('Person', 'name', 'Alix').out('KNOWS').out('KNOWS').path().unfold().values('name')"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]
+
+  - name: path_of_an_edge_traversal_has_three_elements
+    # [Alix, Alix-KNOWS->Gus, Gus]
+    query: "g.V().has('Person', 'name', 'Alix').outE('KNOWS').inV().path().unfold().count()"
+    expect:
+      rows:
+        - [3]
+
+  - name: path_after_values_is_an_error
+    query: "g.V().has('Person', 'name', 'Alix').values('name').path()"
+    expect:
+      error: "path()"
+
+  - name: select_by_applies_each_modulator_to_its_key
+    query: "g.V().has('Person', 'name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name').by('age')"
+    expect:
+      rows:
+        - [Alix, 25]
+
+  - name: select_by_one_modulator_applies_to_every_key
+    query: "g.V().has('Person', 'name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name')"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: select_single_key_by
+    query: "g.V().has('Person', 'name', 'Alix').as('a').out('KNOWS').select('a').by('city')"
+    expect:
+      rows:
+        - [Amsterdam]
+
+  - name: project_by_modulators_cycle_over_the_keys
+    query: "g.V().has('Person', 'name', 'Gus').project('x', 'y', 'z').by('name').by('age')"
+    expect:
+      rows:
+        - [Gus, 25, Gus]
+
+  - name: path_by_applies_its_modulators_to_the_elements_in_turn
+    # [Alix, Alix-KNOWS->Gus, Gus]: name, the edge's type, name
+    query: "g.V().has('Person', 'name', 'Alix').outE('KNOWS').inV().path().by('name').by(label)"
+    expect:
+      values: |
+        | path                     |
+        | ['Alix', 'KNOWS', 'Gus'] |

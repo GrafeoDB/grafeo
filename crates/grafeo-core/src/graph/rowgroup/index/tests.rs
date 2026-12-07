@@ -18,6 +18,7 @@ fn in_city(store: &RowGroupStore, city: &str, view: ReadView) -> Vec<NodeId> {
 fn held(store: &RowGroupStore, city: &str) -> Vec<NodeId> {
     store
         .property_index_entries("city", &Value::from(city))
+        .unwrap()
         .expect("an index on city")
 }
 
@@ -103,7 +104,7 @@ fn a_deleted_nodes_entries_stay_until_collect() {
     );
     store.collect(deleted);
     assert_eq!(
-        store.property_index_entries("name", &mia),
+        store.property_index_entries("name", &mia).unwrap(),
         Some(Vec::new()),
         "collected with the node"
     );
@@ -295,4 +296,32 @@ mod vector {
         assert!(!index.contains(people.alix), "collected");
         assert_eq!(index.len(), 1);
     }
+}
+
+/// The in-place filter of a lookup's candidates keeps those it accepts in
+/// their order, and stops at the first part on file.
+#[test]
+fn a_lookup_keeps_its_candidates_in_order_and_stops_at_a_part_on_file() {
+    use grafeo_common::change::Table;
+
+    use crate::graph::rowgroup::residency::{Missing, PartKind};
+
+    let ids = |raw: &[u64]| raw.iter().copied().map(NodeId::new).collect::<Vec<_>>();
+    let mut candidates = ids(&[7, 2, 9, 4, 5]);
+    super::retain_found(&mut candidates, |id| Ok(id.as_u64() % 2 == 1)).unwrap();
+    assert_eq!(candidates, ids(&[7, 9, 5]));
+
+    let missing = Missing::new(Table::Nodes, 0, PartKind::Versions);
+    let mut asked = Vec::new();
+    let mut candidates = ids(&[1, 2, 3]);
+    let stopped = super::retain_found(&mut candidates, |id| {
+        asked.push(id.as_u64());
+        if id.as_u64() == 2 {
+            Err(missing)
+        } else {
+            Ok(true)
+        }
+    });
+    assert_eq!(stopped, Err(missing));
+    assert_eq!(asked, [1, 2]);
 }

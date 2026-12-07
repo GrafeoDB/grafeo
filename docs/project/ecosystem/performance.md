@@ -148,7 +148,6 @@ Using HNSW index with 128-dimensional vectors:
 | Index Type | Overhead |
 |------------|----------|
 | Hash index | 16-24 bytes/entry |
-| B-tree index | 24-32 bytes/entry |
 | HNSW (128-dim, M=16) | 1.5-2 KB/vector |
 
 ### Working Set Sizes

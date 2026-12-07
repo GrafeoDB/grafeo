@@ -522,7 +522,9 @@ impl MemoryConsumer for RowGroupStoreConsumer {
 
 /// Registers the row-group store's memory consumers with `buffer_manager`:
 /// the store itself, its vector indexes, spilling their columns into
-/// `vector_cache` (`None`: no spill), and its text indexes.
+/// `vector_cache` (`None`: no spill), and its text indexes. Returns them for
+/// the caller to own: the buffer manager holds them weakly.
+#[must_use = "the buffer manager holds the consumers weakly: they drop with the returned list"]
 pub(super) fn register_row_group_consumers(
     buffer_manager: &Arc<BufferManager>,
     root: &Arc<RowGroupStore>,
@@ -531,21 +533,26 @@ pub(super) fn register_row_group_consumers(
     >,
     #[cfg(all(feature = "wal", feature = "vector-index"))] spill_account: Option<Arc<SpillAccount>>,
     #[cfg(all(feature = "wal", feature = "vector-index"))] horizon: Option<CollectHorizon>,
-) {
-    buffer_manager.register_consumer(Arc::new(RowGroupStoreConsumer::new(root)));
-    root.unregister_on_drop(buffer_manager, "section:LpgStore");
-    #[cfg(all(feature = "wal", feature = "vector-index"))]
-    buffer_manager.register_consumer(Arc::new(
-        RowGroupVectorConsumer::new(
-            root,
-            vector_cache.map(|directory| ColumnSpillFiles::new(directory, spill_account)),
-        )
-        .collecting_at(horizon),
-    ));
-    #[cfg(all(feature = "vector-index", not(feature = "wal")))]
-    buffer_manager.register_consumer(Arc::new(RowGroupVectorConsumer::new(root)));
-    #[cfg(feature = "text-index")]
-    buffer_manager.register_consumer(Arc::new(RowGroupTextConsumer::new(root)));
+) -> Vec<Arc<dyn MemoryConsumer>> {
+    let consumers: Vec<Arc<dyn MemoryConsumer>> = vec![
+        Arc::new(RowGroupStoreConsumer::new(root)),
+        #[cfg(all(feature = "wal", feature = "vector-index"))]
+        Arc::new(
+            RowGroupVectorConsumer::new(
+                root,
+                vector_cache.map(|directory| ColumnSpillFiles::new(directory, spill_account)),
+            )
+            .collecting_at(horizon),
+        ),
+        #[cfg(all(feature = "vector-index", not(feature = "wal")))]
+        Arc::new(RowGroupVectorConsumer::new(root)),
+        #[cfg(feature = "text-index")]
+        Arc::new(RowGroupTextConsumer::new(root)),
+    ];
+    for consumer in &consumers {
+        buffer_manager.register_consumer(Arc::clone(consumer));
+    }
+    consumers
 }
 
 #[cfg(all(test, feature = "wal"))]

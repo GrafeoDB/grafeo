@@ -952,8 +952,24 @@ pub(crate) fn catalog_records(
     if with_config && let Some(config) = catalog.stored_config() {
         records.push(CatalogRecord::StoredConfig(config));
     }
-    if with_config && let Some(config) = catalog.cdc_config() {
-        records.push(CatalogRecord::CdcConfig(config));
+    if with_config {
+        // The stored setting with its clock, or, when none is stored and
+        // this open handed out change timestamps, the setting off with the
+        // last of them: the next open starts its clock past it, so
+        // timestamps rise across reopens whenever change data capture ran.
+        let config = catalog.cdc_config();
+        #[cfg(feature = "cdc")]
+        let config = config.or_else(|| {
+            catalog.cdc_clock_moved().map(|clock| {
+                grafeo_common::storage::catalog_record::CdcConfigRecord {
+                    enabled: false,
+                    clock,
+                }
+            })
+        });
+        if let Some(config) = config {
+            records.push(CatalogRecord::CdcConfig(config));
+        }
     }
     Ok(records)
 }
@@ -1141,7 +1157,7 @@ impl<S: CatalogStore> Section for CatalogSection<S> {
     fn deserialize(&mut self, data: &[u8]) -> Result<()> {
         let config = bincode::config::standard();
         let (snapshot, read): (CatalogSnapshotV1, _) =
-            bincode::serde::decode_from_slice(data, config).map_err(|e| {
+            grafeo_common::storage::decode_in_place(data, config).map_err(|e| {
                 Error::corruption(format!("Catalog section deserialization failed: {e}"))
             })?;
 
@@ -1195,7 +1211,7 @@ impl<S: CatalogStore> Section for CatalogSection<S> {
         let mut rest = &data[read..];
         if !rest.is_empty() {
             let (names, read): (ConstraintNames, _) =
-                bincode::serde::decode_from_slice(rest, config).map_err(|e| {
+                grafeo_common::storage::decode_in_place(rest, config).map_err(|e| {
                     Error::corruption(format!("Constraint names deserialization failed: {e}"))
                 })?;
             self.catalog.restore_constraint_names(names.constraints);
@@ -1212,7 +1228,7 @@ impl<S: CatalogStore> Section for CatalogSection<S> {
             }
         } else {
             let (extension, _): (IndexExtension, _) =
-                bincode::serde::decode_from_slice(rest, config)
+                grafeo_common::storage::decode_in_place(rest, config)
                     .map_err(|e| Error::corruption(format!("Index deserialization failed: {e}")))?;
             self.restore_index_names(extension.names);
             extension.graphs
@@ -1291,6 +1307,59 @@ mod tests {
         let catalog = Arc::new(Catalog::new());
         let store = Arc::new(grafeo_core::graph::rowgroup::RowGroupStore::new());
         CatalogSection::new(catalog, store, || 42)
+    }
+
+    /// The change data capture records a catalog section holds: none for a
+    /// database that stores no setting and whose open handed out no change
+    /// timestamp; the setting off with the clock once the open handed one
+    /// out; and a stored setting as it is stored, with the clock.
+    #[cfg(feature = "cdc")]
+    #[test]
+    fn kind_14_is_written_for_a_stored_setting_or_an_open_that_captured() {
+        use grafeo_common::storage::catalog_record::CdcConfigRecord;
+        let cdc = |catalog: &Catalog| -> Vec<CdcConfigRecord> {
+            catalog_records(catalog, Vec::new(), &[], true)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    CatalogRecord::CdcConfig(config) => Some(config),
+                    _ => None,
+                })
+                .collect()
+        };
+        let catalog = Catalog::new();
+        assert_eq!(cdc(&catalog), [], "no clock, no setting");
+        let clock = Arc::new(grafeo_common::types::HlcClock::new());
+        catalog.attach_cdc_clock(Arc::clone(&clock));
+        assert_eq!(cdc(&catalog), [], "a clock that handed out nothing");
+        let last = clock.now().as_u64();
+        assert_eq!(
+            cdc(&catalog),
+            [CdcConfigRecord {
+                enabled: false,
+                clock: last,
+            }],
+            "the setting off with the clock"
+        );
+        assert!(
+            catalog_records(&catalog, Vec::new(), &[], false)
+                .unwrap()
+                .iter()
+                .all(|record| !matches!(record, CatalogRecord::CdcConfig(_))),
+            "a section without the configuration has none"
+        );
+        catalog.set_cdc_config(Some(CdcConfigRecord {
+            enabled: true,
+            clock: 0,
+        }));
+        assert_eq!(
+            cdc(&catalog),
+            [CdcConfigRecord {
+                enabled: true,
+                clock: last,
+            }],
+            "the stored setting, with the clock"
+        );
     }
 
     #[test]
@@ -1566,6 +1635,50 @@ mod tests {
             catalog.get_property_key_name(index.property_key).as_deref(),
             Some("size")
         );
+    }
+
+    /// A catalog's lengths are read in place, in the snapshot, the constraint
+    /// names and the index extension: a damaged one is refused without its
+    /// allocation, wherever it is, and so is a catalog cut short.
+    #[test]
+    fn a_damaged_length_in_a_catalog_is_refused_without_its_allocation() {
+        use crate::catalog::ConstraintType;
+
+        let section = make_section();
+        section
+            .catalog
+            .create_constraint(ConstraintDefinition {
+                name: "unique founder".to_string(),
+                label: "Startup".to_string(),
+                properties: vec!["founder".to_string()],
+                kind: ConstraintType::Unique,
+            })
+            .unwrap();
+        section.store.create_property_index("valuation");
+        section.store.create_graph("Raviga").unwrap();
+        section
+            .store
+            .graph("Raviga")
+            .unwrap()
+            .create_property_index("term sheet");
+        let bytes = section.serialize().unwrap();
+        let load = |data: &[u8]| {
+            let mut loaded = make_section();
+            loaded.deserialize(data).map(|()| loaded)
+        };
+        // The property indexes go to the loader, not into the catalog again.
+        let mut loaded = load(&bytes).unwrap();
+        assert_eq!(loaded.catalog.constraints().len(), 1);
+        assert_eq!(loaded.take_loaded_indexes().len(), 2);
+        let strings = grafeo_common::testing::lengths::check_damaged_lengths(&bytes, load);
+        // A catalog may end after its snapshot or after its constraint names.
+        let config = bincode::config::standard();
+        let (_, snapshot): (CatalogSnapshot, _) =
+            bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        let (_, names): (ConstraintNames, _) =
+            bincode::serde::decode_from_slice(&bytes[snapshot..], config).unwrap();
+        grafeo_common::testing::lengths::check_cuts(&bytes, &[snapshot, snapshot + names], load);
+        assert!(strings >= 5, "{strings} strings");
     }
 
     /// A catalog written before 0.5.44 names the default graph's indexes in

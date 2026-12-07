@@ -415,8 +415,8 @@ pub enum ChosenPart {
     /// Part `.0`: a CASE result (the ELSE after the WHEN clauses), a
     /// `coalesce` argument, or an item of a list taken by its index.
     Part(usize),
-    /// A list `+`: its first `.0` items come from the left side, the rest
-    /// from the right.
+    /// A list `+` or `||`: its first `.0` items come from the left side,
+    /// the rest from the right.
     Joined(usize),
     /// No part: a null, or an expression of another form.
     None,
@@ -464,7 +464,12 @@ fn value_text(value: &Value) -> String {
 }
 
 fn wrong_kinds(left: &Value, op: BinaryFilterOp, right: &Value) -> OperatorError {
-    OperatorError::wrong_kind(format!(
+    OperatorError::wrong_kind(wrong_kinds_text(left, op, right))
+}
+
+/// The message of [`wrong_kinds`].
+fn wrong_kinds_text(left: &Value, op: BinaryFilterOp, right: &Value) -> String {
+    format!(
         "no {} of {} and {}: {}",
         match op {
             BinaryFilterOp::Add => "sum",
@@ -478,7 +483,7 @@ fn wrong_kinds(left: &Value, op: BinaryFilterOp, right: &Value) -> OperatorError
         left.type_name(),
         right.type_name(),
         binary_text(left, op, right)
-    ))
+    )
 }
 
 /// The error of a list or a string indexed by something other than an integer: invalid value
@@ -1593,25 +1598,30 @@ impl ExpressionPredicate {
             }
             FilterExpression::Binary {
                 left,
-                op: BinaryFilterOp::Add,
+                op: op @ (BinaryFilterOp::Add | BinaryFilterOp::Concat),
                 right,
             } => {
-                // As the binary arm reads a `+`: a missing value is a null.
-                let left_val = self.eval_expr(left, chunk, row).unwrap_or(Value::Null);
-                let right_val = self.eval_expr(right, chunk, row).unwrap_or(Value::Null);
+                // As the binary arm reads them: a `+` takes a missing value as
+                // a null, and a `||` with one has no value.
+                let (left_val, right_val) = if *op == BinaryFilterOp::Add {
+                    (
+                        self.eval_expr(left, chunk, row).unwrap_or(Value::Null),
+                        self.eval_expr(right, chunk, row).unwrap_or(Value::Null),
+                    )
+                } else {
+                    let Some(left_val) = self.eval_expr(left, chunk, row) else {
+                        return (None, ChosenPart::None);
+                    };
+                    let Some(right_val) = self.eval_expr(right, chunk, row) else {
+                        return (None, ChosenPart::None);
+                    };
+                    (left_val, right_val)
+                };
                 let left_items = match &left_val {
                     Value::List(items) => items.len(),
                     _ => 1,
                 };
-                let value = self.binary_values(
-                    left,
-                    &left_val,
-                    BinaryFilterOp::Add,
-                    right,
-                    &right_val,
-                    chunk,
-                    row,
-                );
+                let value = self.binary_values(left, &left_val, *op, right, &right_val, chunk, row);
                 let part = if matches!(value, Some(Value::List(_))) {
                     ChosenPart::Joined(left_items)
                 } else {
@@ -2424,7 +2434,9 @@ impl ExpressionPredicate {
                 }
             }
             // `||` joins strings, and lists as ISO GQL's list value concatenation: null
-            // elements and nested lists stay elements, and a null operand gives null.
+            // elements and nested lists stay elements, and a null operand gives null. Any
+            // other operand is a wrong kind (a node and an edge, which evaluate to their
+            // ids, are named where their shape is known, see `entity_beside_a_string`).
             BinaryFilterOp::Concat => match (left, right) {
                 (Value::List(a), Value::List(b)) => Some(joined(a, b)),
                 (Value::String(a), Value::String(b)) => {
@@ -2433,22 +2445,8 @@ impl ExpressionPredicate {
                     s.push_str(b);
                     Some(Value::String(s.into()))
                 }
-                (Value::String(a), other) => {
-                    let b = value_to_string(other)?;
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(a);
-                    s.push_str(&b);
-                    Some(Value::String(s.into()))
-                }
-                (other, Value::String(b)) => {
-                    let a = value_to_string(other)?;
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(&a);
-                    s.push_str(b);
-                    Some(Value::String(s.into()))
-                }
                 (Value::Null, _) | (_, Value::Null) => Some(Value::Null),
-                _ => self.fail(wrong_kinds(left, BinaryFilterOp::Concat, right)),
+                _ => self.fail(self.concatenation_of_wrong_kinds(left, right)),
             },
         }
     }
@@ -4786,12 +4784,17 @@ impl ExpressionPredicate {
         chunk: &DataChunk,
         row: usize,
     ) -> Option<Value> {
-        if op == BinaryFilterOp::Add
+        if matches!(op, BinaryFilterOp::Add | BinaryFilterOp::Concat)
             && let Some(entity) =
                 self.entity_beside_a_string(left, left_val, right, right_val, chunk, row)
         {
             return self.fail(OperatorError::wrong_kind(format!(
-                "no sum of {} and a string: {}",
+                "no {} of {} and a string: {}",
+                if op == BinaryFilterOp::Add {
+                    "sum"
+                } else {
+                    "concatenation"
+                },
                 entity.name(),
                 binary_text(left_val, op, right_val)
             )));
@@ -5015,9 +5018,10 @@ impl ExpressionPredicate {
             .then_some((left_kind, right_kind))
     }
 
-    /// The kind of the node or edge that a `+` adds to a string, on either side: it evaluates to
-    /// its id, an integer, which `+` would write as text, so only its shape tells it apart; `None`
-    /// for any other operands.
+    /// The kind of the node or edge that a `+` or a `||` joins to a string, on either side: it
+    /// evaluates to its id, an integer, or (taken from a path, `nodes(p)[0]`) to its record,
+    /// a map, which the operator would write as text, so only its shape tells it apart;
+    /// `None` for any other operands.
     fn entity_beside_a_string(
         &self,
         left: &FilterExpression,
@@ -5028,12 +5032,46 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<OperandKind> {
         let beside = match (left_val, right_val) {
-            (Value::String(_), Value::Int64(_)) => right,
-            (Value::Int64(_), Value::String(_)) => left,
+            (Value::String(_), Value::Int64(_) | Value::Map(_)) => right,
+            (Value::Int64(_) | Value::Map(_), Value::String(_)) => left,
             _ => return None,
         };
         let kind = self.operand_kind(beside, chunk, row);
         matches!(kind, OperandKind::Node | OperandKind::Edge).then_some(kind)
+    }
+
+    /// The error of `||` of operands it does not join (only strings, and a list with a list):
+    /// invalid value type (22G12). A string beside a value a cast writes as text (a number, a
+    /// boolean, a temporal value or a duration) names the cast that keeps its text:
+    /// `CAST(x AS STRING)`, in SQL/PGQ `CAST(x AS VARCHAR)`.
+    fn concatenation_of_wrong_kinds(&self, left: &Value, right: &Value) -> OperatorError {
+        let text = wrong_kinds_text(left, BinaryFilterOp::Concat, right);
+        let castable = match (left, right) {
+            (Value::String(_), other) | (other, Value::String(_)) => matches!(
+                other,
+                Value::Int64(_)
+                    | Value::Float64(_)
+                    | Value::Decimal(_)
+                    | Value::Bool(_)
+                    | Value::Date(_)
+                    | Value::Time(_)
+                    | Value::Timestamp(_)
+                    | Value::ZonedDatetime(_)
+                    | Value::Duration(_)
+            ),
+            _ => false,
+        };
+        if !castable {
+            return OperatorError::wrong_kind(text);
+        }
+        let string = if self.session_context.language == StatementLanguage::SqlPgq {
+            "VARCHAR"
+        } else {
+            "STRING"
+        };
+        OperatorError::wrong_kind(format!(
+            "{text}; write CAST(x AS {string}) to join its text"
+        ))
     }
 
     /// A comparison between operands of kinds kept apart: `=` is false and
@@ -5568,18 +5606,6 @@ fn regex_escape_char(ch: char, out: &mut String) {
         out.push('\\');
     }
     out.push(ch);
-}
-
-/// Converts a `Value` to its string representation for concatenation.
-fn value_to_string(val: &Value) -> Option<String> {
-    match val {
-        Value::Int64(i) => Some(i.to_string()),
-        Value::Float64(f) => Some(super::value_utils::float_text(*f)),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::String(s) => Some(s.to_string()),
-        Value::Null => None,
-        _ => Some(format!("{val}")),
-    }
 }
 
 #[cfg(test)]
@@ -7890,24 +7916,118 @@ mod tests {
         assert_eq!(result, Some(Value::String("hello world".into())));
     }
 
+    /// `||` joins strings, and a list with a list: a string beside a value of any other kind
+    /// raises 22G12 on either side, in GQL and SQL/PGQ alike, and names the cast that keeps the
+    /// text of a number, a boolean, a temporal value or a duration (`CAST(x AS VARCHAR)` in
+    /// SQL/PGQ), no cast for the rest; a null beside a string gives null.
     #[test]
-    fn test_eval_concat_string_with_int() {
-        let result = eval_literal_expr(binary(
-            Value::String("count: ".into()),
-            BinaryFilterOp::Concat,
-            Value::Int64(42),
-        ));
-        assert_eq!(result, Some(Value::String("count: 42".into())));
-    }
-
-    #[test]
-    fn test_eval_concat_int_with_string() {
-        let result = eval_literal_expr(binary(
-            Value::Int64(42),
-            BinaryFilterOp::Concat,
-            Value::String(" items".into()),
-        ));
-        assert_eq!(result, Some(Value::String("42 items".into())));
+    fn test_eval_concat_of_a_string_and_another_kind_raises() {
+        use grafeo_common::types::{Date, Decimal, Duration, Time, Timestamp, ZonedDatetime};
+        use std::collections::BTreeMap;
+        let eval = |language: StatementLanguage, left: Value, right: Value| {
+            let store: Arc<dyn GraphStore> = Arc::new(crate::graph::rowgroup::RowGroupStore::new());
+            let pred = ExpressionPredicate::new(
+                binary(left, BinaryFilterOp::Concat, right),
+                HashMap::new(),
+                store,
+                ReadView::latest(),
+            )
+            .with_session_context(SessionContext {
+                language,
+                ..SessionContext::default()
+            });
+            let chunk = DataChunkBuilder::new(&[LogicalType::Int64]).finish();
+            pred.eval_at(&chunk, 0)
+        };
+        let text = || Value::String("Alix".into());
+        let counts = || Arc::new(std::collections::HashMap::from([("a".to_string(), 1_u64)]));
+        // Each kind, and whether a cast writes it as text.
+        let kinds = [
+            (Value::Int64(30), true),
+            (Value::Float64(1.5), true),
+            (Value::Decimal(Decimal::parse("1.50").unwrap()), true),
+            (Value::Bool(true), true),
+            (Value::Date(Date::from_ymd(2026, 11, 29).unwrap()), true),
+            (Value::Time(Time::from_hms(10, 0, 0).unwrap()), true),
+            (Value::Timestamp(Timestamp::from_secs(0)), true),
+            (
+                Value::ZonedDatetime(ZonedDatetime::parse("2026-11-29T10:00:00+01:00").unwrap()),
+                true,
+            ),
+            (Value::Duration(Duration::from_days(1)), true),
+            (
+                Value::Map(Arc::new(BTreeMap::from([(
+                    PropertyKey::from("name"),
+                    text(),
+                )]))),
+                false,
+            ),
+            (Value::List(Arc::from([text()])), false),
+            (Value::Bytes(Arc::from(&[0_u8][..])), false),
+            (Value::Vector(Arc::from([1.0_f32])), false),
+            (
+                Value::Path {
+                    nodes: Arc::from([Value::Int64(1)]),
+                    edges: Arc::from([]),
+                },
+                false,
+            ),
+            (Value::GCounter(counts()), false),
+            (
+                Value::OnCounter {
+                    pos: counts(),
+                    neg: counts(),
+                },
+                false,
+            ),
+        ];
+        for (language, cast) in [
+            (
+                StatementLanguage::Gql,
+                "write CAST(x AS STRING) to join its text",
+            ),
+            (
+                StatementLanguage::SqlPgq,
+                "write CAST(x AS VARCHAR) to join its text",
+            ),
+        ] {
+            for (kind, castable) in &kinds {
+                for (left, right) in [(text(), kind.clone()), (kind.clone(), text())] {
+                    let error = eval(language, left.clone(), right.clone())
+                        .expect_err("no concatenation of a string and another kind");
+                    let OperatorError::Wrapped(inner) = &error else {
+                        panic!("{left:?} || {right:?}: a query error, not {error:?}");
+                    };
+                    assert_eq!(
+                        grafeo_common::utils::gqlstatus::GqlStatus::from(inner.as_ref()).as_str(),
+                        "22G12",
+                        "{left:?} || {right:?}: {error}"
+                    );
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("no concatenation of"),
+                        "{left:?} || {right:?}: {message}"
+                    );
+                    assert_eq!(
+                        message.contains(cast),
+                        *castable,
+                        "{language:?} {left:?} || {right:?}: {message}"
+                    );
+                    assert_eq!(
+                        message.contains("CAST("),
+                        *castable,
+                        "{language:?} {left:?} || {right:?}: {message}"
+                    );
+                }
+            }
+            for (left, right) in [(text(), Value::Null), (Value::Null, text())] {
+                assert_eq!(eval(language, left, right).unwrap(), Some(Value::Null));
+            }
+            assert_eq!(
+                eval(language, text(), Value::String(" Gus".into())).unwrap(),
+                Some(Value::String("Alix Gus".into()))
+            );
+        }
     }
 
     #[test]

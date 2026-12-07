@@ -377,7 +377,9 @@ fn decode_node_payload(
             .expect("slice length 4 fits u32 array"),
     );
     let mut cursor = offset + 4;
-    let mut layers: Vec<Vec<NodeId>> = Vec::with_capacity(n_levels as usize);
+    // A damaged count reserves no more levels than the payload has headers for.
+    let headers = (payload.len() - cursor) / 4;
+    let mut layers: Vec<Vec<NodeId>> = Vec::with_capacity((n_levels as usize).min(headers));
 
     for level in 0..n_levels {
         if payload.len() < cursor + 4 {
@@ -890,6 +892,21 @@ mod tests {
         let err =
             deserialize_topology(Bytes::from(bytes)).expect_err("must reject unsorted page index");
         assert!(matches!(err, PagedTopologyError::UnsortedPageIndex { .. }));
+    }
+
+    /// A level count past the payload is refused as a truncated level, with
+    /// no reservation for the levels it claims.
+    #[test]
+    fn a_level_count_past_the_payload_is_refused_without_its_allocation() {
+        let original = vec![(NodeId::new(1), vec![vec![]])];
+        let mut bytes = serialize_topology(None, 0, &original);
+        let levels = HEADER_SIZE + INDEX_ENTRY_SIZE;
+        bytes[levels..levels + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = deserialize_topology(Bytes::from(bytes)).expect_err("must reject the count");
+        assert_eq!(
+            err,
+            PagedTopologyError::TruncatedLevelHeader { node: 1, level: 1 }
+        );
     }
 
     #[test]

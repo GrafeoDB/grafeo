@@ -46,6 +46,17 @@ describe('QueryResult.profile', () => {
     tx.rollback()
   })
 
+  it('shows an ORDER BY with a LIMIT as the top-k that runs', async () => {
+    const db = await people()
+    const result = await db.execute('PROFILE MATCH (p:Person) RETURN p.name ORDER BY p.age LIMIT 2')
+    const names = [...operators(result.profile.root)].map(([, operator]) => operator.operator)
+    expect(names.filter((name) => name === 'TopK')).toHaveLength(1)
+    expect(names).not.toContain('Sort')
+    const topK = [...operators(result.profile.root)].find(([, operator]) => operator.operator === 'TopK')[1]
+    expect(topK.detail).toContain('age')
+    expect(topK.rows).toBe(2)
+  })
+
   it('is null for other statements', async () => {
     const db = await people()
     expect((await db.execute('MATCH (p:Person) RETURN p.name')).profile).toBeNull()

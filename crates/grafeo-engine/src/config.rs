@@ -258,6 +258,48 @@ pub enum SpillLimit {
     Unlimited,
 }
 
+/// How many bytes deleted rows may hold before a commit reclaims them (see
+/// [`Config::with_reclaim_limit`]).
+///
+/// A delete takes a row out of every reader's view at its commit; the row's
+/// values, labels, edges and index entries wait for a reclamation: at a
+/// commit once they hold more than this, at every checkpoint, and on
+/// [`GrafeoDB::gc`](crate::GrafeoDB::gc) and
+/// [`GrafeoDB::compact`](crate::GrafeoDB::compact). Results never depend on
+/// when that happens. Per open, never stored in the database file.
+///
+/// # Examples
+///
+/// ```
+/// use grafeo_engine::{Config, ReclaimLimit};
+///
+/// assert_eq!(Config::in_memory().reclaim_limit(), ReclaimLimit::Default);
+/// assert_eq!(
+///     Config::in_memory().with_reclaim_limit(8 << 20).reclaim_limit(),
+///     ReclaimLimit::Bytes(8 << 20)
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ReclaimLimit {
+    /// A sixteenth of the memory limit, at least 4 MiB and at most 64 MiB.
+    #[default]
+    Default,
+    /// At most this many bytes; 0 reclaims at every commit's collect.
+    Bytes(usize),
+}
+
+/// The bound in force for `limit` under a memory limit of `budget` bytes:
+/// never above the budget.
+pub(crate) fn reclaim_bound(limit: ReclaimLimit, budget: usize) -> usize {
+    const MIB: usize = 1 << 20;
+    let bound = match limit {
+        ReclaimLimit::Default => (budget / 16).clamp(4 * MIB, 64 * MIB),
+        ReclaimLimit::Bytes(bytes) => bytes,
+    };
+    bound.min(budget)
+}
+
 /// The bound of the plan cache in bytes (see
 /// [`Config::with_plan_cache_limit`]).
 ///
@@ -460,7 +502,7 @@ pub enum ConfigError {
     ZeroHistoryRetentionLimit,
     /// Change data capture is stored on (or turned on) for a database
     /// without a WAL: the setting keeps the WAL from its cursor, and nothing
-    /// would log the commits of that open. Raised by a
+    /// would log its durable feed for that open. Raised by a
     /// writable open without the WAL while the setting is stored on, and by
     /// `GrafeoDB::set_cdc(true)` without a WAL.
     CdcWithoutWal,
@@ -577,9 +619,9 @@ impl fmt::Display for ConfigError {
             }
             Self::CdcWithoutWal => write!(
                 f,
-                "change data capture stored with a database keeps its WAL from a cursor, \
-                 and this open has no WAL: open it with the WAL, open it read-only, or \
-                 turn CDC off from an open with the WAL"
+                "change data capture stored with a database keeps a durable feed, which \
+                 only the WAL logs, and this open has no WAL: open it with the WAL, open it \
+                 read-only, or turn CDC off from an open with the WAL"
             ),
             Self::CdcWithoutFile => write!(
                 f,
@@ -985,6 +1027,10 @@ pub struct Config {
     /// [`with_unlimited_spill`](Self::with_unlimited_spill)): per open, never stored.
     spill_limit: SpillLimit,
 
+    /// How many bytes deleted rows may hold before a commit reclaims them
+    /// ([`with_reclaim_limit`](Self::with_reclaim_limit)): per open, never stored.
+    reclaim_limit: ReclaimLimit,
+
     /// The memory one query's operators may hold
     /// ([`with_query_memory_limit`](Self::with_query_memory_limit)): per open, never stored.
     query_memory_limit: Option<usize>,
@@ -1160,6 +1206,7 @@ impl Default for Config {
             memory_fraction: None,
             memory_fraction_bytes: None,
             spill_limit: SpillLimit::Default,
+            reclaim_limit: ReclaimLimit::Default,
             query_memory_limit: None,
             path_search_budget: None,
             path_expansion_limit: DEFAULT_PATH_EXPANSION_LIMIT,
@@ -1510,6 +1557,16 @@ impl Config {
     #[must_use]
     pub fn with_spill_limit(mut self, bytes: u64) -> Self {
         self.spill_limit = SpillLimit::Bytes(bytes);
+        self
+    }
+
+    /// Lets deleted rows hold at most `bytes` before a commit reclaims them
+    /// (see [`ReclaimLimit`]); 0 reclaims at every commit's collect. The
+    /// bound in force is never above the memory limit. Per open, never
+    /// stored.
+    #[must_use]
+    pub fn with_reclaim_limit(mut self, bytes: usize) -> Self {
+        self.reclaim_limit = ReclaimLimit::Bytes(bytes);
         self
     }
 
@@ -1926,7 +1983,9 @@ impl Config {
     ///
     /// The same limit holds for the WAL a change data capture cursor keeps
     /// (see [`GrafeoDB::set_cdc`](crate::GrafeoDB::set_cdc)): past it the
-    /// oldest segments go, with a warning once.
+    /// oldest segments go, with a warning once, and the change feed fails
+    /// with `GRAFEO-S006`
+    /// ([`ErrorCode::CdcFeedTruncated`](grafeo_common::utils::error::ErrorCode::CdcFeedTruncated)).
     #[must_use]
     pub fn with_wal_retention_limit(mut self, bytes: u64) -> Self {
         self.wal_retention_limit = bytes;
@@ -2046,6 +2105,13 @@ impl Config {
     #[must_use]
     pub fn spill_limit(&self) -> SpillLimit {
         self.spill_limit
+    }
+
+    /// How many bytes deleted rows may hold before a commit reclaims them
+    /// (see [`ReclaimLimit`]).
+    #[must_use]
+    pub fn reclaim_limit(&self) -> ReclaimLimit {
+        self.reclaim_limit
     }
 
     /// The memory one query's operators may hold; `None` for the memory
@@ -3056,6 +3122,7 @@ mod tests {
         );
         let config = config
             .with_spill_limit(88 << 20)
+            .with_reclaim_limit(7 << 20)
             .with_query_memory_limit(19 << 20)
             .with_path_search_budget(3 << 20)
             .with_path_expansion_limit(4_000)
@@ -3128,8 +3195,14 @@ mod tests {
             snapshot_retention_limit,
             history_retention_limit,
             plan_cache_limit,
+            reclaim_limit,
         } = config;
 
+        assert_eq!(
+            reclaim_limit,
+            ReclaimLimit::Bytes(7 << 20),
+            "with_reclaim_limit sets the limit"
+        );
         assert_eq!(
             spill_limit,
             SpillLimit::Bytes(88 << 20),

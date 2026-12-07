@@ -35,6 +35,8 @@
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 mod key;
 mod property;
+#[cfg(feature = "vector-index")]
+pub mod saved;
 #[cfg(feature = "text-index")]
 mod text;
 #[cfg(feature = "vector-index")]
@@ -42,6 +44,8 @@ mod vector;
 
 #[cfg(feature = "text-index")]
 pub(super) use text::TextLimit;
+#[cfg(feature = "vector-index")]
+pub(super) use vector::TakenVectorIndex;
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -49,9 +53,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use grafeo_common::types::{HashableValue, NodeId, PropertyKey, Value};
 use grafeo_common::utils::hash::FxHashMap;
+use smallvec::SmallVec;
 
 pub(super) use self::property::MaybeEqual;
 use self::property::PropertyIndex;
+use super::residency::Missing;
 use super::{Inner, NodeGroup, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
 
 /// The property index on one label of a key.
@@ -107,6 +113,89 @@ impl fmt::Debug for Indexes {
 }
 
 impl Indexes {
+    /// The labels an index on key `key` is scoped to (a property index on one
+    /// label, a text or a vector index): a write of the key reads the row's
+    /// label part of each.
+    pub(super) fn labels_indexing(&self, key: &str) -> SmallVec<[&str; 4]> {
+        self.on_label
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|index| index.label.as_str())
+            .chain(
+                self.text_searches()
+                    .chain(self.vector_searches())
+                    .filter(|&(_, property)| property == key)
+                    .map(|(label, _)| label),
+            )
+            .collect()
+    }
+
+    /// The keys an index on label `label` covers: a write of the label reads
+    /// the row's columns of each.
+    pub(super) fn keys_indexed_on(&self, label: &str) -> SmallVec<[&str; 4]> {
+        self.on_label
+            .iter()
+            .filter(|(_, indexes)| indexes.iter().any(|index| index.label == label))
+            .map(|(key, _)| key.as_str())
+            .chain(
+                self.text_searches()
+                    .chain(self.vector_searches())
+                    .filter(|&(on, _)| on == label)
+                    .map(|(_, property)| property),
+            )
+            .collect()
+    }
+
+    /// The labels of the vector indexes on key `key`.
+    pub(super) fn vector_labels(&self, key: &str) -> SmallVec<[&str; 4]> {
+        self.vector_searches()
+            .filter(|&(_, property)| property == key)
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    /// The keys of the vector indexes on label `label`.
+    pub(super) fn vector_keys(&self, label: &str) -> SmallVec<[&str; 4]> {
+        self.vector_searches()
+            .filter(|&(on, _)| on == label)
+            .map(|(_, property)| property)
+            .collect()
+    }
+
+    /// Whether a vector index is on `label`.`key`.
+    pub(super) fn has_vector(&self, label: &str, key: &str) -> bool {
+        self.vector_searches().any(|search| search == (label, key))
+    }
+
+    /// The text indexes' labels and keys.
+    #[cfg(feature = "text-index")]
+    fn text_searches(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.text
+            .keys()
+            .map(|search| (search.label.as_str(), search.property.as_str()))
+    }
+
+    /// No text index without the feature.
+    #[cfg(not(feature = "text-index"))]
+    fn text_searches(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        std::iter::empty()
+    }
+
+    /// The vector indexes' labels and keys.
+    #[cfg(feature = "vector-index")]
+    fn vector_searches(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.vector
+            .keys()
+            .map(|search| (search.label.as_str(), search.property.as_str()))
+    }
+
+    /// No vector index without the feature.
+    #[cfg(not(feature = "vector-index"))]
+    fn vector_searches(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        std::iter::empty()
+    }
+
     /// Whether the store has no index: a write then does no index work.
     pub(super) fn is_empty(&self) -> bool {
         self.property.is_empty() && self.on_label.is_empty() && !self.searches()
@@ -223,18 +312,41 @@ fn same(value: &Value, wanted: &HashableValue) -> bool {
     HashableValue::new(value.clone()) == *wanted
 }
 
+/// Keeps the candidates `keep` accepts, in order and in place, as `retain`
+/// does: a lookup allocates no second list. Stops at the first part on file.
+fn retain_found(
+    candidates: &mut Vec<NodeId>,
+    mut keep: impl FnMut(NodeId) -> Result<bool, Missing>,
+) -> Result<(), Missing> {
+    let mut kept = 0;
+    for at in 0..candidates.len() {
+        let id = candidates[at];
+        if keep(id)? {
+            candidates[kept] = id;
+            kept += 1;
+        }
+    }
+    candidates.truncate(kept);
+    Ok(())
+}
+
 impl Inner {
     /// Whether a version of row `row`'s value of key `key`, the newest or
     /// one a chain keeps, holds `value`.
-    fn holds(group: &NodeGroup, row: usize, key: u32, value: &HashableValue) -> bool {
-        group
+    fn holds(
+        group: &NodeGroup,
+        row: usize,
+        key: u32,
+        value: &HashableValue,
+    ) -> std::result::Result<bool, Missing> {
+        Ok(group
             .columns
-            .get(key, row)
+            .get(key, row)?
             .is_some_and(|newest| same(&newest, value))
             || group
                 .columns
                 .kept(key, row)
-                .any(|(_, kept)| kept.as_ref().is_some_and(|kept| same(kept, value)))
+                .any(|(_, kept)| kept.as_ref().is_some_and(|kept| same(kept, value))))
     }
 
     /// Brings the indexes in line with a write of node `raw`'s value of key
@@ -242,18 +354,23 @@ impl Inner {
     /// the property index of the key gets the newest value and loses the
     /// replaced one when no version holds it any more, the text and vector
     /// indexes on the key take the newest value.
-    pub(super) fn index_value(&self, raw: u64, key: u32, replaced: Option<&Value>) {
-        let (Some(name), Some((group, row))) = (self.keys.get_name(key), self.node(raw)) else {
-            return;
+    pub(super) fn index_value(
+        &self,
+        raw: u64,
+        key: u32,
+        replaced: Option<&Value>,
+    ) -> Result<(), Missing> {
+        let (Some(name), Some((group, row))) = (self.keys.get_name(key), self.node(raw)?) else {
+            return Ok(());
         };
         let id = NodeId::new(raw);
         if let Some(index) = self.indexes.property.get(name.as_str()) {
-            if let Some(newest) = group.columns.get(key, row) {
+            if let Some(newest) = group.columns.get(key, row)? {
                 index.insert(HashableValue::new(newest), id);
             }
             if let Some(replaced) = replaced {
                 let replaced = HashableValue::new(replaced.clone());
-                if !Self::holds(group, row, key, &replaced) {
+                if !Self::holds(group, row, key, &replaced)? {
                     index.remove(&replaced, id);
                 }
             }
@@ -262,17 +379,17 @@ impl Inner {
             for entry in on_label {
                 // No version with the label: no reader sees the two together, and the node
                 // has no entry to take out.
-                if !self.has_newest_label(group, row, entry)
+                if !self.has_newest_label(group, row, entry)?
                     && !self.had_label(group, row, entry, |_| true)
                 {
                     continue;
                 }
-                if let Some(newest) = group.columns.get(key, row) {
+                if let Some(newest) = group.columns.get(key, row)? {
                     entry.index.insert(HashableValue::new(newest), id);
                 }
                 if let Some(replaced) = replaced {
                     let replaced = HashableValue::new(replaced.clone());
-                    if !Self::holds(group, row, key, &replaced) {
+                    if !Self::holds(group, row, key, &replaced)? {
                         entry.index.remove(&replaced, id);
                     }
                 }
@@ -280,8 +397,9 @@ impl Inner {
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, Some(name.as_str()), None, true);
+            self.sync_searches(raw, Some(name.as_str()), None, true)?;
         }
+        Ok(())
     }
 
     /// The id of the label of `entry`, `None` while no node has had it.
@@ -303,10 +421,16 @@ impl Inner {
     }
 
     /// Whether row `row`'s newest labels have the label of `entry`.
-    fn has_newest_label(&self, group: &NodeGroup, row: usize, entry: &LabelIndex) -> bool {
-        self.id_of_label(entry)
-            .and_then(|id| group.labels.get(&id))
-            .is_some_and(|rows| rows.get(row))
+    fn has_newest_label(
+        &self,
+        group: &NodeGroup,
+        row: usize,
+        entry: &LabelIndex,
+    ) -> Result<bool, Missing> {
+        let Some(id) = self.id_of_label(entry) else {
+            return Ok(false);
+        };
+        Ok(group.label(id)?.is_some_and(|rows| rows.get(row)))
     }
 
     /// Whether a version a chain keeps of row `row`'s labels has the label of `entry`, among
@@ -328,21 +452,25 @@ impl Inner {
     }
 
     /// The values of key `name` row `row` holds, the newest and every one a chain keeps.
-    fn every_value(group: &NodeGroup, row: usize, key: u32) -> impl Iterator<Item = Value> + '_ {
+    fn every_value(
+        group: &NodeGroup,
+        row: usize,
+        key: u32,
+    ) -> std::result::Result<impl Iterator<Item = Value> + '_, Missing> {
         let kept = group
             .columns
             .kept(key, row)
             .filter_map(|(_, kept)| kept.clone());
-        group.columns.get(key, row).into_iter().chain(kept)
+        Ok(group.columns.get(key, row)?.into_iter().chain(kept))
     }
 
     /// Brings the indexes on labels in line with node `raw`'s labels: of `label` (`None`: any).
     /// A node with the label enters with every version's value, and one no version has the
     /// label of leaves. One a chain keeps the label of stays, for the readers that see it,
     /// until `collect`.
-    fn sync_label_indexes(&self, raw: u64, label: Option<&str>) {
-        let Some((group, row)) = self.node(raw) else {
-            return;
+    fn sync_label_indexes(&self, raw: u64, label: Option<&str>) -> Result<(), Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(());
         };
         let id = NodeId::new(raw);
         for (name, on_label) in &self.indexes.on_label {
@@ -353,17 +481,18 @@ impl Inner {
                 if label.is_some_and(|label| label != entry.label) {
                     continue;
                 }
-                if self.has_newest_label(group, row, entry) {
-                    for value in Self::every_value(group, row, key) {
+                if self.has_newest_label(group, row, entry)? {
+                    for value in Self::every_value(group, row, key)? {
                         entry.index.insert(HashableValue::new(value), id);
                     }
                 } else if !self.had_label(group, row, entry, |_| true) {
-                    for value in Self::every_value(group, row, key) {
+                    for value in Self::every_value(group, row, key)? {
                         entry.index.remove(&HashableValue::new(value), id);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Brings the indexes in line with a change of node `raw`'s labels, a
@@ -371,64 +500,77 @@ impl Inner {
     /// indexes an index of a label the node has now holds it, one of a label
     /// it lost does not; for the property indexes on a label, see
     /// [`sync_label_indexes`](Self::sync_label_indexes).
-    pub(super) fn index_labels(&self, raw: u64, label: Option<&str>) {
+    pub(super) fn index_labels(&self, raw: u64, label: Option<&str>) -> Result<(), Missing> {
         if !self.indexes.on_label.is_empty() {
-            self.sync_label_indexes(raw, label);
+            self.sync_label_indexes(raw, label)?;
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, None, label, false);
+            self.sync_searches(raw, None, label, false)?;
         }
+        Ok(())
     }
 
     /// Indexes node `raw`, which a write just created, with its values and
     /// labels.
-    pub(super) fn index_created(&self, raw: u64) {
-        let Some((group, row)) = self.node(raw) else {
-            return;
+    pub(super) fn index_created(&self, raw: u64) -> Result<(), Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(());
         };
         let id = NodeId::new(raw);
         for (name, index) in &self.indexes.property {
             if let Some(value) = self
                 .keys
                 .get_id(name.as_str())
-                .and_then(|key| group.columns.get(key, row))
+                .map(|key| group.columns.get(key, row))
+                .transpose()?
+                .flatten()
             {
                 index.insert(HashableValue::new(value), id);
             }
         }
         for (name, on_label) in &self.indexes.on_label {
-            let mut holding = on_label
-                .iter()
-                .filter(|entry| self.has_newest_label(group, row, entry))
-                .peekable();
-            if holding.peek().is_none() {
-                continue;
-            }
-            let Some(value) = self
-                .keys
-                .get_id(name.as_str())
-                .and_then(|key| group.columns.get(key, row))
-            else {
-                continue;
-            };
-            for entry in holding {
+            // Read at the first entry whose label the node holds, so a node
+            // that holds none reads no value.
+            let mut value = None;
+            for entry in on_label {
+                if !self.has_newest_label(group, row, entry)? {
+                    continue;
+                }
+                if value.is_none() {
+                    value = self
+                        .keys
+                        .get_id(name.as_str())
+                        .map(|key| group.columns.get(key, row))
+                        .transpose()?
+                        .flatten();
+                }
+                let Some(value) = &value else {
+                    break; // no value of the key: nothing to index
+                };
                 entry.index.insert(HashableValue::new(value.clone()), id);
             }
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, None, None, true);
+            self.sync_searches(raw, None, None, true)?;
         }
+        Ok(())
     }
 
     /// Takes node `raw` out of every index: each value it holds or a chain
     /// kept of it, its document and its vector. For a create undone, before
     /// the row goes, and for a node no reader at the horizon sees.
-    pub(super) fn unindex(&self, raw: u64) {
-        let Some((group, row)) = self.node(raw) else {
-            return;
+    pub(super) fn unindex(&self, raw: u64) -> Result<(), Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(());
         };
+        // The removal from a vector index mends its neighbours' links with
+        // their vectors, in any group: they load before anything changes.
+        #[cfg(feature = "vector-index")]
+        if let Some(missing) = self.vector_indexes_on_file(group, raw) {
+            return Err(missing);
+        }
         let id = NodeId::new(raw);
         for (name, index) in &self.indexes.property {
             let Some(key) = self.keys.get_id(name.as_str()) else {
@@ -438,7 +580,7 @@ impl Inner {
                 .columns
                 .kept(key, row)
                 .filter_map(|(_, kept)| kept.clone());
-            for value in group.columns.get(key, row).into_iter().chain(kept) {
+            for value in group.columns.get(key, row)?.into_iter().chain(kept) {
                 index.remove(&HashableValue::new(value), id);
             }
         }
@@ -446,7 +588,7 @@ impl Inner {
             let Some(key) = self.keys.get_id(name.as_str()) else {
                 continue;
             };
-            for value in Self::every_value(group, row, key) {
+            for value in Self::every_value(group, row, key)? {
                 let value = HashableValue::new(value);
                 for entry in on_label {
                     entry.index.remove(&value, id);
@@ -457,6 +599,59 @@ impl Inner {
         self.unindex_text(id);
         #[cfg(feature = "vector-index")]
         self.unindex_vectors(id);
+        Ok(())
+    }
+
+    /// Takes node `raw`, dead at `row` of `group`, out of the property,
+    /// on-label and vector indexes, reading its values without a thaw (a hot
+    /// read, a point view, or its chunk alone). Its text entries went at the
+    /// collect. The caller (`reclaim_slice`) took only nodes whose removal
+    /// from a vector index needs no part on file
+    /// ([`vector_removal_waits`](Self::vector_removal_waits)).
+    pub(super) fn unindex_dead(
+        &self,
+        group: &NodeGroup,
+        row: usize,
+        raw: u64,
+    ) -> Result<(), Missing> {
+        if self.indexes.is_empty() {
+            return Ok(());
+        }
+        let id = NodeId::new(raw);
+        let values = |key: u32| -> Result<Vec<Value>, Missing> {
+            let kept = group
+                .columns
+                .kept(key, row)
+                .filter_map(|(_, kept)| kept.clone());
+            Ok(group
+                .columns
+                .get_unthawed(key, row)?
+                .into_iter()
+                .chain(kept)
+                .collect())
+        };
+        for (name, index) in &self.indexes.property {
+            let Some(key) = self.keys.get_id(name.as_str()) else {
+                continue;
+            };
+            for value in values(key)? {
+                index.remove(&HashableValue::new(value), id);
+            }
+        }
+        for (name, on_label) in &self.indexes.on_label {
+            let Some(key) = self.keys.get_id(name.as_str()) else {
+                continue;
+            };
+            for value in values(key)? {
+                let value = HashableValue::new(value);
+                for entry in on_label {
+                    entry.index.remove(&value, id);
+                }
+            }
+        }
+        #[cfg(feature = "vector-index")]
+        self.unindex_vectors(id);
+        Ok(())
     }
 
     /// Brings the text and vector indexes in line with node `raw`: those on
@@ -464,23 +659,37 @@ impl Inner {
     /// `value_changed` makes an index that holds the node take
     /// its newest value again.
     #[cfg(any(feature = "text-index", feature = "vector-index"))]
-    fn sync_searches(&self, raw: u64, key: Option<&str>, label: Option<&str>, value_changed: bool) {
+    fn sync_searches(
+        &self,
+        raw: u64,
+        key: Option<&str>,
+        label: Option<&str>,
+        value_changed: bool,
+    ) -> Result<(), Missing> {
         #[cfg(feature = "text-index")]
-        self.sync_text(raw, key, label, value_changed);
+        self.sync_text(raw, key, label, value_changed)?;
         #[cfg(feature = "vector-index")]
-        self.sync_vectors(raw, key, label, value_changed);
+        self.sync_vectors(raw, key, label, value_changed)?;
+        Ok(())
     }
 
     /// Takes out what no reader at `horizon` or later can find any more,
-    /// before `collect` drops it from the rows: every entry of a node a
-    /// delete committed by the horizon took out of every such view, and the
-    /// entries of values only versions committed by the horizon held, and on
+    /// before `collect` drops it from the rows: the text of a node a delete
+    /// committed by the horizon took out of every such view (its other
+    /// entries go at its reclamation), the entries of values only versions
+    /// committed by the horizon held, and on
     /// an index on a label the entries of a node whose label only such versions
     /// held. It looks at the node row groups `groups` alone: the listed ones,
     /// which hold every stamp and chain (`collect`), or every one.
-    pub(super) fn unindex_collected(&self, horizon: u64, groups: &[u64]) {
+    ///
+    /// It decides from the parts in memory (#713): the deleted rows of a
+    /// group with every part in memory, the kept values and labels of any
+    /// group whose indexed values and labels are. Returns the groups it could
+    /// not finish for a part on file: their chains wait, so their entries go
+    /// at a later collect.
+    pub(super) fn unindex_collected(&self, horizon: u64, groups: &[u64]) -> Vec<u64> {
         if self.indexes.is_empty() {
-            return;
+            return Vec::new();
         }
         let keys: Vec<(u32, &PropertyIndex)> = self
             .indexes
@@ -494,52 +703,80 @@ impl Inner {
                     .filter_map(move |entry| Some((key?, &entry.index)))
             }))
             .collect();
-        for (number, group) in groups
+        let mut waiting = Vec::new();
+        for (&number, group) in groups
             .iter()
-            .filter_map(|number| Some((number, self.nodes.get(number)?)))
+            .filter_map(|number| Some((number, self.node_group(*number)?)))
         {
-            let base = number * ROWS_PER_GROUP;
-            for row in group.versions.deleted_by(horizon) {
-                self.unindex(base + row as u64);
+            if self.unindex_group(group, number, horizon, &keys).is_err() {
+                waiting.push(number);
             }
-            for (key, index) in &keys {
-                let Some(rows) = group.columns.chained_rows(*key) else {
-                    continue;
-                };
-                for row in rows.rows() {
-                    let (mut dropped, mut kept) = (Vec::new(), Vec::new());
-                    for (stamp, value) in group.columns.kept(*key, row) {
-                        let Some(value) = value else {
-                            continue;
-                        };
-                        let value = HashableValue::new(value.clone());
-                        if stamp & PENDING == 0 && stamp <= horizon {
-                            dropped.push(value);
-                        } else {
-                            kept.push(value);
-                        }
+        }
+        waiting
+    }
+
+    /// [`unindex_collected`](Self::unindex_collected) of one node row group.
+    fn unindex_group(
+        &self,
+        group: &NodeGroup,
+        number: u64,
+        horizon: u64,
+        keys: &[(u32, &PropertyIndex)],
+    ) -> Result<(), Missing> {
+        let base = number * ROWS_PER_GROUP;
+        // A deleted row's text goes now, so a search scores alike whenever
+        // the row's reclamation runs; its other entries go with its data
+        // (`reclaim`). It is collected with every part of its group: it waits
+        // for them.
+        #[cfg(feature = "text-index")]
+        if group.all_resident() {
+            for row in group.versions()?.deleted_by(horizon) {
+                self.unindex_text(NodeId::new(base + row as u64));
+            }
+        }
+        for (key, index) in keys {
+            let Some(rows) = group.columns.chained_rows(*key) else {
+                continue;
+            };
+            for row in rows.rows() {
+                let (mut dropped, mut kept) = (Vec::new(), Vec::new());
+                for (stamp, value) in group.columns.kept(*key, row) {
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    let value = HashableValue::new(value.clone());
+                    if stamp & PENDING == 0 && stamp <= horizon {
+                        dropped.push(value);
+                    } else {
+                        kept.push(value);
                     }
-                    let newest = group.columns.get(*key, row).map(HashableValue::new);
-                    let id = NodeId::new(base + row as u64);
-                    for value in dropped {
-                        if newest.as_ref() != Some(&value) && !kept.contains(&value) {
-                            index.remove(&value, id);
-                        }
+                }
+                let newest = group.columns.get(*key, row)?.map(HashableValue::new);
+                let id = NodeId::new(base + row as u64);
+                for value in dropped {
+                    if newest.as_ref() != Some(&value) && !kept.contains(&value) {
+                        index.remove(&value, id);
                     }
                 }
             }
-            self.unindex_labels_collected(group, base, horizon);
         }
+        self.unindex_labels_collected(group, base, horizon)?;
+        Ok(())
     }
 
     /// Takes out of the indexes on labels the nodes of `group`, whose rows start at `base`, whose
     /// label only versions committed by the horizon held.
-    fn unindex_labels_collected(&self, group: &NodeGroup, base: u64, horizon: u64) {
+    fn unindex_labels_collected(
+        &self,
+        group: &NodeGroup,
+        base: u64,
+        horizon: u64,
+    ) -> Result<(), Missing> {
         if self.indexes.on_label.is_empty() {
-            return;
+            return Ok(());
         }
         let Some(rows) = group.label_updates.rows() else {
-            return;
+            return Ok(());
         };
         let past_the_horizon = |stamp: u64| stamp & PENDING != 0 || stamp > horizon;
         for row in rows.rows() {
@@ -549,16 +786,20 @@ impl Inner {
                     continue;
                 };
                 for entry in on_label {
-                    if !self.has_newest_label(group, row, entry)
+                    // Only a version the collect drops can leave an entry behind: a row none
+                    // of them gave the label is not in the index (`sync_label_indexes`).
+                    if self.had_label(group, row, entry, |stamp| !past_the_horizon(stamp))
+                        && !self.has_newest_label(group, row, entry)?
                         && !self.had_label(group, row, entry, past_the_horizon)
                     {
-                        for value in Self::every_value(group, row, key) {
+                        for value in Self::every_value(group, row, key)? {
                             entry.index.remove(&HashableValue::new(value), id);
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Whether the index that serves `labels` on `property` holds at most `limit` candidates
@@ -583,19 +824,19 @@ impl Inner {
         property: &str,
         value: &Value,
         read: Read,
-    ) -> Option<Vec<NodeId>> {
-        let index = self.indexes.property.get(property)?;
+    ) -> std::result::Result<Option<Vec<NodeId>>, Missing> {
+        let Some(index) = self.indexes.property.get(property) else {
+            return Ok(None);
+        };
         let wanted = HashableValue::new(value.clone());
-        let mut found: Vec<NodeId> = index
-            .nodes(&wanted)
-            .into_iter()
-            .filter(|id| {
-                self.node_value_at(id.as_u64(), property, read)
-                    .is_some_and(|seen| same(&seen, &wanted))
-            })
-            .collect();
+        let mut found = index.nodes(&wanted);
+        retain_found(&mut found, |id| {
+            Ok(self
+                .node_value_at(id.as_u64(), property, read)?
+                .is_some_and(|seen| same(&seen, &wanted)))
+        })?;
         found.sort_unstable();
-        Some(found)
+        Ok(Some(found))
     }
 
     /// The nodes `read` sees that meet every equality of `conditions`,
@@ -606,35 +847,44 @@ impl Inner {
         labels: &[&str],
         conditions: &[(&str, Value)],
         read: Read,
-    ) -> Option<Vec<NodeId>> {
-        let candidates = conditions
+    ) -> std::result::Result<Option<Vec<NodeId>>, Missing> {
+        let Some(mut found) = conditions
             .iter()
             .filter_map(|(key, value)| {
                 let index = self.indexes.serving(labels, key)?;
                 Some(index.nodes(&HashableValue::new(value.clone())))
             })
-            .min_by_key(Vec::len)?;
-        let mut found: Vec<NodeId> = candidates
-            .into_iter()
-            .filter(|id| {
-                conditions.iter().all(|(key, value)| {
-                    self.node_value_at(id.as_u64(), key, read).as_ref() == Some(value)
-                })
-            })
-            .collect();
+            .min_by_key(Vec::len)
+        else {
+            return Ok(None);
+        };
+        retain_found(&mut found, |id| {
+            for (key, value) in conditions {
+                if self.node_value_at(id.as_u64(), key, read)?.as_ref() != Some(value) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
         found.sort_unstable();
-        Some(found)
+        Ok(Some(found))
     }
 
     /// The nodes whose `property` may be equal to `key` under `=`, through
     /// the property's index, in any version: every candidate whose row
     /// exists, ascending, for a reader to check at its view. `None` without
     /// an index on `property`.
-    pub(super) fn maybe_equal(&self, property: &str, key: &Value) -> Option<Vec<NodeId>> {
-        let index = self.indexes.property.get(property)?;
+    pub(super) fn maybe_equal(
+        &self,
+        property: &str,
+        key: &Value,
+    ) -> Result<Option<Vec<NodeId>>, Missing> {
+        let Some(index) = self.indexes.property.get(property) else {
+            return Ok(None);
+        };
         let mut found = index.nodes_maybe_equal(key);
-        found.retain(|id| self.node(id.as_u64()).is_some());
-        Some(found)
+        retain_found(&mut found, |id| Ok(self.node(id.as_u64())?.is_some()))?;
+        Ok(Some(found))
     }
 
     /// The kinds the index a lookup of `property` among nodes with each of `labels` reads has
@@ -658,17 +908,20 @@ impl Inner {
         property: &str,
         key: &Value,
         read: Read,
-    ) -> Option<Vec<NodeId>> {
-        let index = self.indexes.serving(labels, property)?;
+    ) -> std::result::Result<Option<Vec<NodeId>>, Missing> {
+        let Some(index) = self.indexes.serving(labels, property) else {
+            return Ok(None);
+        };
         let Some(test) = MaybeEqual::new(key) else {
-            return Some(Vec::new()); // NULL equals nothing
+            return Ok(Some(Vec::new())); // NULL equals nothing
         };
         let mut found = index.nodes_maybe_equal(key);
-        found.retain(|id| {
-            self.node_value_at(id.as_u64(), property, read)
-                .is_some_and(|seen| test.finds(&seen))
-        });
-        Some(found)
+        retain_found(&mut found, |id| {
+            Ok(self
+                .node_value_at(id.as_u64(), property, read)?
+                .is_some_and(|seen| test.finds(&seen)))
+        })?;
+        Ok(Some(found))
     }
 
     /// The nodes whose value of key `key` (`None`: no key, so none) or
@@ -700,15 +953,18 @@ impl Inner {
     /// apart: rows of vectors that hold stamps, and rows a chain of key `key`
     /// or of the labels holds, ascending.
     #[cfg(any(feature = "text-index", feature = "vector-index"))]
-    fn unsettled_rows(group: &NodeGroup, key: Option<u32>) -> Vec<usize> {
-        let mut rows: Vec<usize> = group.versions.stamped_rows().collect();
+    fn unsettled_rows(
+        group: &NodeGroup,
+        key: Option<u32>,
+    ) -> Result<Vec<usize>, super::residency::Missing> {
+        let mut rows: Vec<usize> = group.versions()?.stamped_rows().collect();
         let values = key.and_then(|key| group.columns.chained_rows(key));
         for chained in values.iter().chain(group.label_updates.rows().as_ref()) {
             rows.extend(chained.rows());
         }
         rows.sort_unstable();
         rows.dedup();
-        rows
+        Ok(rows)
     }
 }
 
@@ -717,13 +973,22 @@ impl RowGroupStore {
     /// `LpgStore::create_property_index`): it holds every value of the key
     /// any node has in any version, and the writes keep it from then on. An
     /// index on the property already is kept.
+    ///
+    /// # Panics
+    ///
+    /// When a part it reads is on file: a build without the `testing-residency`
+    /// feature holds every part in memory, and a test that drops them loads
+    /// them back first.
     pub fn create_property_index(&self, property: &str) {
         let mut inner = self.inner.write();
         if inner.indexes.property.contains_key(property) {
             return;
         }
         inner.counting(Touched::none(), |inner| {
-            inner.build_property_index(property);
+            // Every part is in memory here (see `# Panics`).
+            inner
+                .build_property_index(property)
+                .expect("no part is on file before parts load");
         });
         inner.settle();
     }
@@ -732,10 +997,19 @@ impl RowGroupStore {
     /// module documentation says, and the writes keep it from then on. An index on them
     /// already is kept. No write of a label gives `label` an id here, so it stays out of the
     /// store's listings until a node has it.
+    ///
+    /// # Panics
+    ///
+    /// When a part it reads is on file: a build without the `testing-residency`
+    /// feature holds every part in memory, and a test that drops them loads
+    /// them back first.
     pub fn create_label_index(&self, label: &str, property: &str) {
         let mut inner = self.inner.write();
         inner.counting(Touched::none(), |inner| {
-            inner.build_label_index(label, property);
+            // Every part is in memory here (see `# Panics`).
+            inner
+                .build_label_index(label, property)
+                .expect("no part is on file before parts load");
         });
         inner.settle();
     }
@@ -754,19 +1028,19 @@ impl RowGroupStore {
 
 impl Inner {
     /// Builds the index on `property` from every value of the key any node has in any version.
-    fn build_property_index(&mut self, property: &str) {
+    fn build_property_index(&mut self, property: &str) -> Result<(), Missing> {
         let inner = self;
         let index = PropertyIndex::default();
         if let Some(key) = inner.keys.get_id(property) {
-            for (number, group) in &inner.nodes {
+            for (number, group) in inner.node_groups() {
                 let base = number * ROWS_PER_GROUP;
-                for (row, _) in group.versions.rows() {
+                for (row, _) in group.versions()?.rows() {
                     let id = NodeId::new(base + row as u64);
                     let kept = group
                         .columns
                         .kept(key, row)
                         .filter_map(|(_, kept)| kept.clone());
-                    for value in group.columns.get(key, row).into_iter().chain(kept) {
+                    for value in group.columns.get(key, row)?.into_iter().chain(kept) {
                         index.insert(HashableValue::new(value), id);
                     }
                 }
@@ -776,11 +1050,12 @@ impl Inner {
             .indexes
             .property
             .insert(PropertyKey::new(property), index);
+        Ok(())
     }
 
     /// Builds the index of [`RowGroupStore::create_label_index`], unless one on the label and
     /// the property is there.
-    fn build_label_index(&mut self, label: &str, property: &str) {
+    fn build_label_index(&mut self, label: &str, property: &str) -> Result<(), Missing> {
         let inner = self;
         let held = inner
             .indexes
@@ -788,13 +1063,13 @@ impl Inner {
             .get(property)
             .is_some_and(|on_label| on_label.iter().any(|entry| entry.label == label));
         if held {
-            return;
+            return Ok(());
         }
         let entry = LabelIndex::new(label);
         if let (Some(key), Some(id)) = (inner.keys.get_id(property), inner.id_of_label(&entry)) {
-            for (number, group) in &inner.nodes {
+            for (number, group) in inner.node_groups() {
                 let base = number * ROWS_PER_GROUP;
-                let newest = group.labels.get(&id);
+                let newest = group.label(id)?;
                 let chained = group.label_updates.rows();
                 let rows = newest.iter().flat_map(|rows| rows.rows()).chain(
                     chained.iter().flat_map(|rows| rows.rows()).filter(|row| {
@@ -804,7 +1079,7 @@ impl Inner {
                 );
                 for row in rows {
                     let node = NodeId::new(base + row as u64);
-                    for value in Inner::every_value(group, row, key) {
+                    for value in Inner::every_value(group, row, key)? {
                         entry.index.insert(HashableValue::new(value), node);
                     }
                 }
@@ -816,6 +1091,7 @@ impl Inner {
             .entry(PropertyKey::new(property))
             .or_default()
             .push(entry);
+        Ok(())
     }
 
     /// Drops the index on node property `property` of label `label`; whether it existed.
@@ -922,9 +1198,35 @@ impl RowGroupStore {
     /// others, for a filter to decide at its view. `None` when the property
     /// has no index. What the index holds, for its tests and diagnostics; a
     /// reader looks up at its view.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a part a candidate's row needs is on file.
+    pub fn property_index_entries(
+        &self,
+        property: &str,
+        key: &Value,
+    ) -> grafeo_common::utils::error::Result<Option<Vec<NodeId>>> {
+        self.read_with(|inner| inner.maybe_equal(property, key))
+    }
+
+    /// The nodes the index that serves a lookup of `property` among nodes
+    /// with `label` holds for `key`, as it holds them (no row read again),
+    /// sorted; `None` without one. For tests of what `collect` leaves in it.
+    #[cfg(feature = "testing-residency")]
     #[must_use]
-    pub fn property_index_entries(&self, property: &str, key: &Value) -> Option<Vec<NodeId>> {
-        self.inner.read().maybe_equal(property, key)
+    pub fn label_index_holds(
+        &self,
+        label: &str,
+        property: &str,
+        key: &Value,
+    ) -> Option<Vec<NodeId>> {
+        let inner = self.inner.read();
+        let index = inner.indexes.serving(&[label], property)?;
+        let mut held: Vec<NodeId> = index.nodes_maybe_equal(key).into_iter().collect();
+        held.sort_unstable();
+        held.dedup();
+        Some(held)
     }
 
     /// How many distinct values the index on `property` holds, `None`

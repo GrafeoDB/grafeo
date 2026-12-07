@@ -462,6 +462,8 @@ mod persistent {
                 .into(),
             ),
         );
+        // The file and its lock go with the last holder, the store.
+        drop(store);
         db.close().unwrap();
 
         let db = GrafeoDB::open(&path).unwrap();

@@ -1,0 +1,112 @@
+# A vector index takes vectors and skips every other value
+#
+# A vector index is an index, not a type constraint. On an indexed property a
+# vector, or a list of numbers taken as one, is indexed and checked (its size,
+# finite values). Any other value (a string such as 'pending', a number, a
+# map, a boolean, null or no value) is written as the property accepts it and
+# left out of the index, so a search never returns it. A list with an element
+# that is not a number is refused as a vector, at a write and at the index
+# build alike. A node set from a vector to another value leaves the index and
+# comes back when it holds a vector again.
+
+meta:
+  language: gql
+  model: lpg
+  section: vector
+  title: A vector index skips values that are not vectors
+  dataset: empty
+  requires: [vector-index]
+
+tests:
+
+  - name: values_that_are_not_vectors_are_written
+    setup:
+      - "CREATE VECTOR INDEX paper_emb ON :Paper(embedding) DIMENSION 3 METRIC 'cosine'"
+      - "INSERT (:Paper {id: 'gus', embedding: 'pending'})"
+      - "INSERT (:Paper {id: 'mia', embedding: 42})"
+      - "INSERT (:Paper {id: 'jules', embedding: {model: 'mistral-embed'}})"
+      - "INSERT (:Paper {id: 'vincent', embedding: true})"
+      - "INSERT (:Paper {id: 'butch', embedding: null})"
+    query: "MATCH (p:Paper) RETURN p.id AS id, p.embedding AS embedding ORDER BY id"
+    expect:
+      values: |
+        | id        | embedding                  |
+        | 'butch'   | null                       |
+        | 'gus'     | 'pending'                  |
+        | 'jules'   | {model: 'mistral-embed'}   |
+        | 'mia'     | 42                         |
+        | 'vincent' | true                       |
+
+  - name: a_search_returns_only_the_vectors
+    setup:
+      - "CREATE VECTOR INDEX paper_emb ON :Paper(embedding) DIMENSION 3 METRIC 'cosine'"
+      - "INSERT (:Paper {id: 'alix', embedding: vector([1.0, 0.0, 0.0])})"
+      - "INSERT (:Paper {id: 'django', embedding: [0.9, 0.1, 0.0]})"
+      - "INSERT (:Paper {id: 'gus', embedding: 'pending'})"
+      - "INSERT (:Paper {id: 'mia', embedding: 42})"
+      - "INSERT (:Paper {id: 'jules', embedding: {model: 'mistral-embed'}})"
+      - "INSERT (:Paper {id: 'vincent', embedding: true})"
+      - "INSERT (:Paper {id: 'butch'})"
+    query: "CALL grafeo.search.vector('Paper', 'embedding', [1.0, 0.0, 0.0], 10) YIELD node_id MATCH (p:Paper) WHERE id(p) = node_id RETURN p.id AS id ORDER BY id"
+    expect:
+      ordered: true
+      rows:
+        - [alix]
+        - [django]
+
+  - name: the_index_build_leaves_out_what_is_not_a_vector
+    setup:
+      - "INSERT (:Paper {id: 'alix', embedding: vector([1.0, 0.0, 0.0])})"
+      - "INSERT (:Paper {id: 'django', embedding: [0.9, 0.1, 0.0]})"
+      - "INSERT (:Paper {id: 'gus', embedding: 'pending'})"
+      - "INSERT (:Paper {id: 'mia', embedding: 42})"
+      - "INSERT (:Paper {id: 'jules', embedding: {model: 'mistral-embed'}})"
+      - "INSERT (:Paper {id: 'butch'})"
+      - "CREATE VECTOR INDEX paper_emb ON :Paper(embedding) DIMENSION 3 METRIC 'cosine'"
+    query: "CALL grafeo.search.vector('Paper', 'embedding', [1.0, 0.0, 0.0], 10) YIELD node_id MATCH (p:Paper) WHERE id(p) = node_id RETURN p.id AS id ORDER BY id"
+    expect:
+      ordered: true
+      rows:
+        - [alix]
+        - [django]
+
+  - name: a_list_of_strings_is_refused_as_a_vector
+    setup:
+      - "CREATE VECTOR INDEX paper_emb ON :Paper(embedding) DIMENSION 3 METRIC 'cosine'"
+    query: "INSERT (:Paper {id: 'gus', embedding: ['a', 'b', 'c']})"
+    expect:
+      error: "has a vector index, which takes a list of numbers"
+
+  - name: a_list_of_strings_refuses_the_index_build
+    setup:
+      - "INSERT (:Paper {id: 'alix', embedding: vector([1.0, 0.0, 0.0])})"
+      - "INSERT (:Paper {id: 'gus', embedding: ['a', 'b', 'c']})"
+    query: "CREATE VECTOR INDEX paper_emb ON :Paper(embedding) DIMENSION 3 METRIC 'cosine'"
+    expect:
+      error: "a vector index takes a list of numbers"
+
+  - name: a_node_set_to_a_placeholder_leaves_the_index
+    setup:
+      - "CREATE VECTOR INDEX paper_emb ON :Paper(embedding) DIMENSION 3 METRIC 'cosine'"
+      - "INSERT (:Paper {id: 'alix', embedding: vector([1.0, 0.0, 0.0])})"
+      - "INSERT (:Paper {id: 'django', embedding: vector([0.9, 0.1, 0.0])})"
+      - "MATCH (p:Paper {id: 'alix'}) SET p.embedding = 'pending'"
+    query: "CALL grafeo.search.vector('Paper', 'embedding', [1.0, 0.0, 0.0], 10) YIELD node_id MATCH (p:Paper) WHERE id(p) = node_id RETURN p.id AS id ORDER BY id"
+    expect:
+      ordered: true
+      rows:
+        - [django]
+
+  - name: a_placeholder_set_to_a_vector_again_is_found
+    setup:
+      - "CREATE VECTOR INDEX paper_emb ON :Paper(embedding) DIMENSION 3 METRIC 'cosine'"
+      - "INSERT (:Paper {id: 'alix', embedding: vector([1.0, 0.0, 0.0])})"
+      - "INSERT (:Paper {id: 'django', embedding: vector([0.9, 0.1, 0.0])})"
+      - "MATCH (p:Paper {id: 'alix'}) SET p.embedding = 'pending'"
+      - "MATCH (p:Paper {id: 'alix'}) SET p.embedding = vector([1.0, 0.0, 0.0])"
+    query: "CALL grafeo.search.vector('Paper', 'embedding', [1.0, 0.0, 0.0], 10) YIELD node_id MATCH (p:Paper) WHERE id(p) = node_id RETURN p.id AS id ORDER BY id"
+    expect:
+      ordered: true
+      rows:
+        - [alix]
+        - [django]

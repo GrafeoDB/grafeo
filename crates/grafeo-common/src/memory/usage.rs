@@ -34,6 +34,14 @@ pub struct StoreMemory {
     pub edge_properties_bytes: usize,
     /// Number of property columns (node + edge).
     pub property_column_count: usize,
+    /// Deleted rows whose data waits for a reclamation (#660), in this store
+    /// and its named graphs.
+    #[serde(default)]
+    pub reclaimable_rows: usize,
+    /// An estimate of the bytes those rows hold: inside the totals above
+    /// already, not added to them again.
+    #[serde(default)]
+    pub reclaimable_bytes: usize,
 }
 
 impl StoreMemory {

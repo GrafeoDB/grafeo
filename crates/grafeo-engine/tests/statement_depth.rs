@@ -76,9 +76,13 @@ fn execute(
 }
 
 fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    on_stack(STACK, work)
+}
+
+fn on_stack<T: Send + 'static>(stack: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .name("statement on a small stack".to_string())
-        .stack_size(STACK)
+        .stack_size(stack)
         .spawn(work)
         .expect("spawn the statement thread")
         .join()
@@ -178,6 +182,13 @@ fn sum_chain(size: usize) -> String {
     )
 }
 
+/// A list join nested in a list item at every level: the planner reads each
+/// side's items once, so the plan takes no time that doubles per level.
+fn joins_inside_lists(size: usize) -> String {
+    let list = nested(size, "[3]", |inner| format!("[1] + [{inner}]"));
+    format!("RETURN {list} AS v")
+}
+
 fn key_chain(size: usize) -> String {
     let map = nested(size, "3", |inner| format!("{{a: {inner}}}"));
     format!("UNWIND [{map}] AS m RETURN m{} AS v", ".a".repeat(size))
@@ -267,6 +278,13 @@ fn gql_insert_path(size: usize) -> String {
     format!("INSERT (:Person {{v: -1}}){hops}")
 }
 
+fn gql_join_chain(size: usize) -> String {
+    format!(
+        "RETURN {} AS v",
+        joined(size, " || ", |i| format!("[{}]", i % 88))
+    )
+}
+
 fn gql_nested_let(size: usize) -> String {
     let value = nested(size, "3", |inner| format!("LET x = {inner} IN x END"));
     format!("RETURN {value} AS v")
@@ -321,6 +339,12 @@ fn shared_expression_shapes() -> Vec<Shape> {
         ("sum chain", sum_chain, NESTING, NESTING - 2),
         ("key access chain", key_chain, NESTING, NESTING / 2 - 2),
         ("nested lists", nested_lists, NESTING, NESTING - 2),
+        (
+            "joins inside lists",
+            joins_inside_lists,
+            NESTING,
+            NESTING / 2 - 2,
+        ),
         ("nested maps", nested_maps, NESTING, NESTING - 2),
         ("nested CASE", nested_case, NESTING, NESTING / 2 - 2),
         (
@@ -371,6 +395,8 @@ fn shared_clause_shapes() -> Vec<Shape> {
 fn gql_expressions_nest_up_to_the_nesting_limit_and_no_deeper() {
     let mut shapes = shared_expression_shapes();
     shapes.push(("nested LET", gql_nested_let, NESTING, NESTING / 2 - 2));
+    // `||` is built from the left, one level per operator, as `+` is.
+    shapes.push(("list join chain", gql_join_chain, NESTING, NESTING - 2));
     shapes.push((
         "parenthesized patterns",
         gql_parenthesized_patterns,
@@ -496,6 +522,12 @@ fn sparql_queries_nest_up_to_their_limits_and_no_deeper() {
 }
 
 #[cfg(feature = "gremlin")]
+fn gremlin_has_chain(size: usize) -> String {
+    let steps = joined(size, "", |i| format!(".has('p{i}', {i})"));
+    format!("g.V(){steps}")
+}
+
+#[cfg(feature = "gremlin")]
 #[test]
 fn gremlin_traversals_nest_up_to_their_limits_and_no_deeper() {
     // A nested traversal nests two levels.
@@ -532,10 +564,7 @@ fn gremlin_traversals_nest_up_to_their_limits_and_no_deeper() {
         ),
         (
             "has chain",
-            |size| {
-                let steps = joined(size, "", |i| format!(".has('p{i}', {i})"));
-                format!("g.V(){steps}")
-            },
+            gremlin_has_chain,
             MAX_PLAN_DEPTH,
             MAX_PLAN_DEPTH / 2 - 8,
         ),
@@ -1117,6 +1146,23 @@ fn plan_length(statement: &str) -> usize {
     .root
     .explain_tree()
     .len()
+}
+
+/// The longest chain of Gremlin `has()` steps the plan depth limit accepts
+/// runs on three quarters of [`STACK`], so the rest is left for what a loaded
+/// machine takes of it (the allocator's and the system's slower paths). Every
+/// step is a filter, a level of the optimizer's passes over the plan; at 4.9 KB
+/// a level the chain once took 609 KB of the 640 KiB, and overflowed under load.
+#[cfg(feature = "gremlin")]
+#[test]
+fn the_longest_gremlin_has_chain_leaves_a_quarter_of_the_stack() {
+    let largest = largest_accepted(Language::Gremlin, gremlin_has_chain, MAX_PLAN_DEPTH);
+    let statement = gremlin_has_chain(largest);
+    let rows = on_stack(STACK / 4 * 3, move || {
+        let db = GrafeoDB::new_in_memory();
+        execute(&db, Language::Gremlin, &statement).map(|rows| rows.len())
+    });
+    assert_eq!(rows.map_err(|e| e.to_string()), Ok(0), "size {largest}");
 }
 
 #[cfg(feature = "gremlin")]

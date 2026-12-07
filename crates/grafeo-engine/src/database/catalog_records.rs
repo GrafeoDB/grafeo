@@ -629,8 +629,9 @@ pub(crate) fn add_label_indexes(graphs: &mut Vec<GraphIndexes>, records: Vec<Lab
     }
 }
 
-/// The index kind record of a vector index.
-fn vector_index_record(def: &VectorIndexDefinition) -> Result<IndexKindRecord> {
+/// The index kind record of a vector index: the definition a saved index is tied to (see
+/// `restore_row_group_indexes`).
+pub(super) fn vector_index_record(def: &VectorIndexDefinition) -> Result<IndexKindRecord> {
     let unstorable = |what: String| {
         Error::Serialization(format!(
             "the vector index on :{}({}) {what}",

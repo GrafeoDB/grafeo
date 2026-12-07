@@ -118,6 +118,9 @@ jobs:
           name: wheels-macos-${{ matrix.platform.target }}
           path: dist
 
+  # conda-forge (placeholder, grafeo is not on conda-forge yet): a conda-forge feedstock builds grafeo from this sdist
+  # once it is on PyPI, and its bot opens the update PR per release, so no conda job belongs in this workflow. The
+  # sdist must keep Cargo.lock and crates/bindings/python/LICENSE (the recipe's license check needs it).
   sdist:
     runs-on: ubuntu-latest
     steps:

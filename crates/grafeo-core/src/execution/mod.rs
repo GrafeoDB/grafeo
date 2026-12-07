@@ -27,6 +27,8 @@ pub mod deadline;
 pub mod factorized_chunk;
 pub mod factorized_iter;
 pub mod factorized_vector;
+#[cfg(test)]
+mod large_chunk_tests;
 pub mod memory;
 pub mod operators;
 #[cfg(feature = "parallel")]
@@ -82,7 +84,7 @@ pub use path_queue::INDEX_SLOT_BYTES as PATH_QUEUE_INDEX_SLOT_BYTES;
 /// full size, for capacity accounting and tests.
 pub use path_queue::SMALL_BUDGET_BYTES as PATH_QUEUE_SMALL_BUDGET_BYTES;
 pub use pipeline::{ChunkCollector, ChunkSizeHint, Pipeline, PushOperator, Sink, Source};
-pub use profile::{ProfileStats, ProfiledOperator, SharedProfileStats};
+pub use profile::{ProfileStats, ProfiledOperator, ProfiledPushOperator, SharedProfileStats};
 pub use selection::SelectionVector;
 pub use sink::{CollectorSink, CountingSink, LimitingSink, MaterializingSink, NullSink};
 pub use source::{ChunkSource, EmptySource, GeneratorSource, OperatorSource, VectorSource};

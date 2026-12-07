@@ -1,0 +1,31 @@
+# A chain of `^` needs parentheses in GQL
+#
+# ISO GQL writes a power as POWER(x, y); `x ^ y` is an extension, and a chain
+# such as `2 ^ 3 ^ 2` has no reading the standard fixes, so it is a syntax
+# error naming POWER. A single `^`, and a chain with parentheses, are values.
+
+meta:
+  language: gql
+  model: lpg
+  section: expressions
+  title: Power chains
+  dataset: empty
+
+tests:
+
+  - name: a_chain_of_powers_is_a_syntax_error_naming_power
+    query: "RETURN 2 ^ 3 ^ 2 AS r"
+    expect:
+      error: "POWER"
+
+  - name: a_chain_with_parentheses_is_its_value
+    query: "RETURN 2 ^ (3 ^ 2) AS r, (2 ^ 3) ^ 2 AS l"
+    expect:
+      rows:
+        - [512, 64]
+
+  - name: a_single_power_is_unchanged
+    query: "RETURN 2 ^ 3 AS r"
+    expect:
+      rows:
+        - [8]

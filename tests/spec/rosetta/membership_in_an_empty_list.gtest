@@ -1,0 +1,37 @@
+# Rosetta: IN an empty list is false
+#
+# No item of an empty list can equal a value, so `x IN []` is false for every
+# x, null included, in GQL and Cypher. `null IN []` gave null.
+
+meta:
+  model: lpg
+  section: rosetta
+  title: Membership in an empty list
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: null_in_an_empty_list_is_false
+    variants:
+      gql: "RETURN null IN [] AS r"
+      cypher: "RETURN null IN [] AS r"
+    expect:
+      rows:
+        - [false]
+
+  - name: a_value_in_an_empty_list_is_false
+    variants:
+      gql: "RETURN 1 IN [] AS r"
+      cypher: "RETURN 1 IN [] AS r"
+    expect:
+      rows:
+        - [false]
+
+  - name: null_in_a_list_without_it_is_null
+    variants:
+      gql: "RETURN null IN [1] AS r"
+      cypher: "RETURN null IN [1] AS r"
+    expect:
+      rows:
+        - [null]

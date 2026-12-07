@@ -96,7 +96,7 @@ pub enum EntityValue {
     /// A value whose kind depends on the row, of a RETURN column only: the
     /// static type of each part of a CASE (its WHEN results, then its ELSE),
     /// of a `coalesce` (its arguments), of a list taken from by a computed
-    /// index (its items), or the item types of the two sides of a list `+`.
+    /// index (its items), or the item types of the two sides of a list `+` or `||`.
     /// Each row has the type of the part it came from (see [`ChosenPart`]),
     /// and the projection starts a chunk where that type changes.
     PerRow(Vec<LogicalType>),
@@ -781,7 +781,7 @@ impl Operator for ProjectOperator {
 }
 
 /// The type of a row's value in a [`EntityValue::PerRow`] column: the type of
-/// the part it came from, for a list `+` a tuple of each side's item type,
+/// the part it came from, for a list `+` or `||` a tuple of each side's item type,
 /// and `Any` when no part gave it (a null).
 fn part_type(parts: &[LogicalType], part: ChosenPart, value: &Value) -> LogicalType {
     match (part, value) {

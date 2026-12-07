@@ -99,10 +99,11 @@ impl CheckpointSources {
     /// as a reader at it sees each row of every graph, so it needs neither
     /// the open transactions' change sets nor a committed copy. A database
     /// that keeps history writes it from its history floor, the oldest epoch
-    /// a read may ask for (H2c). No vector or text index section is written:
-    /// the indexes take what transactions write as they write it, and the
+    /// a read may ask for (H2c). No vector or text index section is built
+    /// here: the indexes take what transactions write as they write it, the
     /// load builds them from the rows (see
-    /// `row_group_sections::load_row_group_sections`).
+    /// `row_group_sections::load_row_group_sections`), and a checkpoint saves
+    /// the vector indexes from its snapshot (`snapshot`).
     ///
     /// `epoch` is the capture's, from [`epoch`](Self::epoch) under the same
     /// hold: one capture takes one epoch. The RDF section reads the store at
@@ -202,6 +203,11 @@ impl CheckpointSources {
     ///   index) have no versions to be read at E later: the checkpoint writes
     ///   them first, while it still holds commits off. Each reuses the chunks
     ///   of the image before that it holds unchanged.
+    /// - The vector indexes the snapshot took are written after the LPG
+    ///   section, as the `VectorStore` section (version 4): each node row
+    ///   group's pieces are reused when nothing the index holds of it changed
+    ///   since the image it follows, and every row whose state may differ
+    ///   from E is listed, for the open to derive again.
     /// - The header values are E's.
     ///
     /// # Errors
@@ -247,7 +253,10 @@ impl CheckpointSources {
         // under one lock (see `pin_history_checkpoint`).
         let (history_from, pin) = match self.transaction_manager.pin_history_checkpoint() {
             Some(pin) => (Some(pin.epoch()), pin),
-            None => (None, self.transaction_manager.pin_read_at(epoch)?),
+            None => (
+                None,
+                self.transaction_manager.pin_checkpoint_at(epoch, commits)?,
+            ),
         };
         let mut held: Vec<Box<dyn Section>> = Vec::new();
         let mut after: Vec<Box<dyn Section>> = Vec::new();
@@ -271,6 +280,26 @@ impl CheckpointSources {
                 }
                 _ => held.push(Box::new(ReuseIdentical(section))),
             }
+        }
+        // The vector indexes the snapshot took, after the LPG section: read
+        // from the indexes once commits go on, tied to the LPG section's
+        // epoch and to the catalog's records of them.
+        #[cfg(feature = "vector-index")]
+        if lpg.has_vector_indexes() {
+            let record: grafeo_core::graph::rowgroup::saved::VectorIndexRecord = Arc::new(
+                |label: &str,
+                 property: &str,
+                 index: &grafeo_core::index::vector::VectorIndexKind| {
+                    super::index::vector_index_record(None, label, property, index)
+                        .map(|record| record.index)
+                },
+            );
+            after.push(Box::new(
+                grafeo_core::graph::rowgroup::saved::VectorIndexSection::from_snapshot(
+                    Arc::clone(&lpg),
+                    record,
+                ),
+            ));
         }
         let held_count = held.len();
         held.extend(after);
@@ -303,10 +332,19 @@ pub(super) struct CheckpointImage {
 
 #[cfg(feature = "grafeo-file")]
 impl CheckpointImage {
-    /// The image is written and active as `image`: each graph's marks are
-    /// relative to it from now on.
-    pub fn written_as(&self, image: grafeo_common::storage::ImageId) {
-        self.lpg.written_as(image);
+    /// The image is written and active as `published` says: each graph's
+    /// marks are relative to it from now on, and its parts are read from its
+    /// chunks.
+    ///
+    /// # Errors
+    ///
+    /// As `CheckpointSnapshot::written_as`: a part on file the image holds
+    /// no chunks for.
+    pub fn written_as(
+        &self,
+        published: &grafeo_common::storage::PublishedImage<'_>,
+    ) -> std::result::Result<(), String> {
+        self.lpg.written_as(published)
     }
 
     /// The image was not written: the next checkpoint writes every chunk.
@@ -449,6 +487,17 @@ pub(crate) struct LoadedSections {
     /// The history the image holds (its `TIME_INDEX` section), `None` for a
     /// database that keeps none.
     history: Option<crate::transaction::HistoryImage>,
+    /// Whether the load built a vector index from the rows that the image
+    /// did not give (#711): the next checkpoint saves it, so an open that
+    /// completes counts it as a change.
+    #[cfg_attr(
+        not(feature = "grafeo-file"),
+        expect(
+            dead_code,
+            reason = "only a database with a file has a checkpoint to save the index"
+        )
+    )]
+    built_unsaved: bool,
 }
 
 impl LoadedSections {
@@ -460,17 +509,28 @@ impl LoadedSections {
         &mut self.unbuilt
     }
 
+    /// Whether the load built a vector index the image did not give.
+    #[cfg(feature = "grafeo-file")]
+    pub(super) fn built_unsaved(&self) -> bool {
+        self.built_unsaved
+    }
+
     /// The history the image held, for the transaction manager.
     pub(super) fn take_history(&mut self) -> Option<crate::transaction::HistoryImage> {
         self.history.take()
     }
 
     /// What a load that built every index of its sections leaves: the
-    /// history it read.
-    pub(super) fn with_history(history: Option<crate::transaction::HistoryImage>) -> Self {
+    /// history it read, and whether it built a vector index the image did
+    /// not give.
+    pub(super) fn new(
+        history: Option<crate::transaction::HistoryImage>,
+        built_unsaved: bool,
+    ) -> Self {
         Self {
             unbuilt: Vec::new(),
             history,
+            built_unsaved,
         }
     }
 }
@@ -500,9 +560,9 @@ pub(super) struct FeatureData {
 enum HeldIn {
     /// Sections of these types.
     Sections(&'static [SectionType]),
-    /// Vector index definitions in the catalog. The default graph's indexes
-    /// are also in the `VectorStore` section, which only mirrors the data;
-    /// the definition is what a build without the feature drops.
+    /// Vector index definitions in the catalog. The indexes are also saved
+    /// in the `VectorStore` section, which is derived from the data; the
+    /// definition is what a build without the feature drops.
     VectorIndexDefinitions,
     /// Text index definitions in the catalog (the default graph's indexes
     /// also in the `TextIndex` section).
@@ -702,15 +762,14 @@ pub(super) fn load_sections(
     catalog: &Arc<crate::catalog::Catalog>,
     #[cfg(feature = "triple-store")] rdf_store: &Arc<grafeo_core::graph::rdf::RdfStore>,
 ) -> Result<LoadedSections> {
-    let history = super::row_group_sections::load_row_group_sections(
+    super::row_group_sections::load_row_group_sections(
         image,
         file,
         store,
         catalog,
         #[cfg(feature = "triple-store")]
         rdf_store,
-    )?;
-    Ok(LoadedSections::with_history(history))
+    )
 }
 
 /// Reads the catalog section of `image`, the database file `file` (`None`
@@ -909,7 +968,9 @@ impl super::Open {
     fn build_indexes(&self, indexes: GraphIndexes) {
         #[cfg(feature = "vector-index")]
         for def in indexes.vector {
-            let quantization = def.quantization.and_then(super::index::quantization_name);
+            let quantization = def
+                .quantization
+                .unwrap_or(grafeo_core::index::vector::QuantizationType::None);
             if let Err(err) = self.create_vector_index_in(
                 indexes.graph.as_deref(),
                 &def.label,
@@ -1887,7 +1948,7 @@ mod tests {
 
     /// The image `to_memory` loads holds every section of a checkpoint, each
     /// with its version and chunks: the LPG section too, which writes every
-    /// graph at the checkpoint's epoch.
+    /// graph at the checkpoint's epoch, and the vector indexes' section.
     #[test]
     fn the_copy_image_holds_every_section_of_a_checkpoint() {
         let db = every_kind_of_section();
@@ -1911,17 +1972,23 @@ mod tests {
         let expected = MemoryImage::from_sections(&refs).unwrap();
         drop(commits);
 
+        // The vector indexes' section is written from the snapshot, not
+        // listed with the others: its content is tested with the section.
+        let mut with_vectors = every_section_type();
+        with_vectors.push(SectionType::VectorStore);
         assert_eq!(
             by_byte(copied.section_types()),
-            every_section_type(),
+            by_byte(with_vectors),
             "every section of a checkpoint"
         );
         // The copy writes the sections in the snapshot's order, the LPG
         // section after the ones read under the hold, as a checkpoint does.
-        assert_eq!(
-            by_byte(copied.section_types()),
-            by_byte(expected.section_types())
-        );
+        let listed: Vec<SectionType> = copied
+            .section_types()
+            .into_iter()
+            .filter(|section_type| *section_type != SectionType::VectorStore)
+            .collect();
+        assert_eq!(by_byte(listed), by_byte(expected.section_types()));
         for section_type in expected.section_types() {
             let copy = copied.section_source(section_type).unwrap();
             let checkpoint = expected.section_source(section_type).unwrap();

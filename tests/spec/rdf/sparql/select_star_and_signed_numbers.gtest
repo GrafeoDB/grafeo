@@ -1,0 +1,98 @@
+# SELECT * gives the query's own variables; a number keeps its sign; a graph
+# name must not be empty
+#
+# SPARQL 1.1 Query 18.2.1: SELECT * projects the variables in scope, so the
+# predicate of a negated property set and a blank node in a pattern are no
+# columns, and SELECT DISTINCT * over a sequence path keeps one row per
+# (s, o). A number written with a sign (+3.5, +05) keeps it in its lexical
+# form, as the grammar's INTEGER_POSITIVE and DECIMAL_POSITIVE do, so it
+# matches only that term; `=` compares the values. CREATE GRAPH <> and a
+# write into GRAPH <> without a base are refused; the SILENT form does
+# nothing.
+
+meta:
+  language: sparql
+  model: rdf
+  section: "18.2"
+  title: SELECT *, signed numbers and empty graph names
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  - name: select_star_over_a_negated_property_set
+    setup:
+      - "INSERT DATA { <http://ex.org/alix> <http://ex.org/p> <http://ex.org/gus> . <http://ex.org/alix> <http://ex.org/q> <http://ex.org/mia> }"
+    query: "SELECT * WHERE { ?s !<http://ex.org/p> ?o }"
+    expect:
+      columns: [s, o]
+      rows:
+        - [http://ex.org/alix, http://ex.org/mia]
+
+  - name: select_star_over_a_blank_node
+    setup:
+      - "INSERT DATA { <http://ex.org/alix> <http://ex.org/p> <http://ex.org/gus> . <http://ex.org/gus> <http://ex.org/q> <http://ex.org/mia> }"
+    query: "SELECT * WHERE { ?s <http://ex.org/p> [ <http://ex.org/q> <http://ex.org/mia> ] }"
+    expect:
+      columns: [s]
+      rows:
+        - [http://ex.org/alix]
+
+  - name: select_distinct_star_over_a_sequence_path
+    # Two middle nodes link Alix to Vincent: one row.
+    setup:
+      - "INSERT DATA { <http://ex.org/alix> <http://ex.org/p1> <http://ex.org/gus> . <http://ex.org/alix> <http://ex.org/p1> <http://ex.org/mia> . <http://ex.org/gus> <http://ex.org/p2> <http://ex.org/vincent> . <http://ex.org/mia> <http://ex.org/p2> <http://ex.org/vincent> }"
+    query: "SELECT DISTINCT * WHERE { ?s <http://ex.org/p1>/<http://ex.org/p2> ?o }"
+    expect:
+      columns: [s, o]
+      rows:
+        - [http://ex.org/alix, http://ex.org/vincent]
+
+  - name: a_signed_decimal_in_values_matches_only_its_term
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/v> 3.5 . <http://ex.org/b> <http://ex.org/v> \"+3.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> }"
+    query: "SELECT ?s WHERE { VALUES ?x { +3.5 } ?s <http://ex.org/v> ?x }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: a_signed_integer_in_a_pattern_matches_only_its_term
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/v> 5 . <http://ex.org/b> <http://ex.org/v> \"+05\"^^<http://www.w3.org/2001/XMLSchema#integer> }"
+    query: "SELECT ?s WHERE { ?s <http://ex.org/v> +05 }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: a_signed_number_keeps_its_lexical_form
+    query: "SELECT ?x WHERE { VALUES ?x { +3.5 } }"
+    expect:
+      terms:
+        - ['"+3.5"^^xsd:decimal']
+
+  - name: equality_compares_the_values
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/v> 3.5 . <http://ex.org/b> <http://ex.org/v> \"+3.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> }"
+    query: "SELECT ?s WHERE { ?s <http://ex.org/v> ?x FILTER(?x = +3.5) }"
+    expect:
+      rows:
+        - [http://ex.org/a]
+        - [http://ex.org/b]
+
+  - name: create_graph_with_an_empty_name_is_refused
+    query: "CREATE GRAPH <>"
+    expect:
+      error: "must not be empty"
+
+  - name: a_write_into_an_empty_graph_name_is_refused
+    query: "INSERT DATA { GRAPH <> { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> } }"
+    expect:
+      error: "must not be empty"
+
+  - name: create_silent_graph_with_an_empty_name_does_nothing
+    statements:
+      - "CREATE SILENT GRAPH <>"
+      - "SELECT (COUNT(*) AS ?c) WHERE { GRAPH ?g { ?s ?p ?o } }"
+    expect:
+      rows:
+        - [0]

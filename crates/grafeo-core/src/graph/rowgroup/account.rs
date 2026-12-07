@@ -237,34 +237,6 @@ impl std::fmt::Debug for Attached {
     }
 }
 
-/// The memory consumers registered for a store, each by its manager and
-/// name: unregistered when the store drops, so a consumer that reads the
-/// store (weakly) leaves the manager with it.
-#[derive(Default)]
-pub(super) struct Registered(Mutex<Vec<(Arc<BufferManager>, &'static str)>>);
-
-impl Registered {
-    /// Notes the consumer `name` of `manager`.
-    pub(super) fn add(&self, manager: &Arc<BufferManager>, name: &'static str) {
-        self.0.lock().push((Arc::clone(manager), name));
-    }
-}
-
-impl Drop for Registered {
-    fn drop(&mut self) {
-        for (manager, name) in self.0.get_mut().drain(..) {
-            manager.unregister_consumer(name);
-        }
-    }
-}
-
-impl std::fmt::Debug for Registered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<&str> = self.0.lock().iter().map(|(_, name)| *name).collect();
-        f.debug_tuple("Registered").field(&names).finish()
-    }
-}
-
 /// The bytes the store's cold columns gained and freed as reads decoded
 /// them, since the account last folded them in (see the module docs), with
 /// the grant those thaws took.
@@ -328,6 +300,15 @@ pub(super) struct ThawSink {
 }
 
 impl ThawSink {
+    /// A sink of thaws of its own, which nothing folds: for a group built
+    /// outside the store, whose install counts what it holds by its walk.
+    pub(super) fn scratch(table: Table) -> Self {
+        Self {
+            thaws: Arc::default(),
+            table,
+        }
+    }
+
     /// The grant of `bytes` a read's thaw needs: refused when the memory
     /// limit has no room for them (no eviction runs under the store's
     /// lock), granted whatever the limit while the store is
@@ -520,8 +501,7 @@ impl StoreAccount {
     }
 
     /// The counted bytes, line by line, without the thaws not folded in: for
-    /// a debug build's checks.
-    #[cfg(debug_assertions)]
+    /// a debug build's checks and a reclamation's estimates and freed bytes.
     pub(super) fn counted_lines(&self) -> Lines {
         self.counted
     }
@@ -804,7 +784,7 @@ impl StoreAccount {
     /// Folds the thaws since the last fold into the lines, and their grant
     /// into the storage grant. Under the store's write lock: no read thaws
     /// meanwhile.
-    fn fold_thaws(&mut self) {
+    pub(super) fn fold_thaws(&mut self) {
         if !self.thaws.pending.load(Ordering::Acquire) {
             return;
         }

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use grafeo_common::types::{ArcStr, NodeId, PropertyKey, ReadView, Value};
 use parking_lot::RwLock;
 
+use super::super::residency::{Missing, ReadError};
 use super::super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
 use super::IndexSearch;
 use super::key::{SearchKey, search_key};
@@ -54,27 +55,36 @@ impl Inner {
     /// The text an index of `entry`'s label and key holds for node `raw`:
     /// the node's newest value of the key, when it is a string and the node
     /// has the label now.
-    fn newest_text(&self, raw: u64, entry: &TextEntry) -> Option<ArcStr> {
-        let (group, row) = self.node(raw)?;
-        let label = self.label_id(&entry.label)?;
-        if !group.labels.get(&label).is_some_and(|rows| rows.get(row)) {
-            return None;
+    fn newest_text(&self, raw: u64, entry: &TextEntry) -> Result<Option<ArcStr>, Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(None);
+        };
+        let Some(label) = self.label_id(&entry.label) else {
+            return Ok(None);
+        };
+        if !group.label(label)?.is_some_and(|rows| rows.get(row)) {
+            return Ok(None);
         }
-        match group
-            .columns
-            .get(self.keys.get_id(entry.property.as_str())?, row)?
-        {
-            Value::String(text) => Some(text),
+        let Some(key) = self.keys.get_id(entry.property.as_str()) else {
+            return Ok(None);
+        };
+        Ok(match group.columns.get(key, row)? {
+            Some(Value::String(text)) => Some(text),
             _ => None,
-        }
+        })
     }
 
     /// Brings `entry`'s index in line with node `raw`'s newest state: it
     /// holds the node's text, taken again when `value_changed` or when it
     /// lacks it, or it does not hold the node.
-    fn sync_text_entry(&self, raw: u64, entry: &TextEntry, value_changed: bool) {
+    fn sync_text_entry(
+        &self,
+        raw: u64,
+        entry: &TextEntry,
+        value_changed: bool,
+    ) -> Result<(), Missing> {
         let id = NodeId::new(raw);
-        match self.newest_text(raw, entry) {
+        match self.newest_text(raw, entry)? {
             Some(text) => {
                 let mut index = entry.index.write();
                 if value_changed || !index.contains(id) {
@@ -94,6 +104,7 @@ impl Inner {
                 }
             }
         }
+        Ok(())
     }
 
     /// Brings the text indexes on key `key` (`None`: any) and of label
@@ -105,15 +116,16 @@ impl Inner {
         key: Option<&str>,
         label: Option<&str>,
         value_changed: bool,
-    ) {
+    ) -> Result<(), Missing> {
         for entry in self.indexes.text.values() {
             if key.is_some_and(|key| key != entry.property.as_str())
                 || label.is_some_and(|label| label != entry.label.as_str())
             {
                 continue;
             }
-            self.sync_text_entry(raw, entry, value_changed);
+            self.sync_text_entry(raw, entry, value_changed)?;
         }
+        Ok(())
     }
 
     /// Takes node `id` out of every text index.
@@ -132,30 +144,42 @@ impl Inner {
     /// the nodes whose versions readers may tell apart: an index built from
     /// what a reader at the current epoch sees lacks what open transactions
     /// wrote and the nodes deleted since an older reader's epoch.
-    fn reconcile_text(&self, entry: &TextEntry) {
+    fn reconcile_text(&self, entry: &TextEntry) -> Result<(), Missing> {
         let key = self.keys.get_id(entry.property.as_str());
         // Only the listed row groups hold stamps or chains (`collect`).
         for (number, group) in self.listed_node_groups() {
             let base = number * ROWS_PER_GROUP;
-            for row in Self::unsettled_rows(group, key) {
+            for row in Self::unsettled_rows(group, key)? {
                 let value_changed =
                     key.is_some_and(|key| group.columns.kept(key, row).next().is_some());
-                self.sync_text_entry(base + row as u64, entry, value_changed);
+                self.sync_text_entry(base + row as u64, entry, value_changed)?;
             }
         }
+        Ok(())
     }
 
     /// Node `raw`'s text of key `key` as `read` sees the node, when the
     /// node has label id `label` at the view.
-    fn text_at(&self, raw: u64, label: u32, key: Option<u32>, read: Read) -> Option<ArcStr> {
-        let (group, row) = self.node(raw)?;
-        if !group.version(row).visible(read) || !group.has_label_at(row, label, read) {
-            return None;
+    fn text_at(
+        &self,
+        raw: u64,
+        label: u32,
+        key: Option<u32>,
+        read: Read,
+    ) -> Result<Option<ArcStr>, Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(None);
+        };
+        if !group.version(row)?.visible(read) || !group.has_label_at(row, label, read)? {
+            return Ok(None);
         }
-        match group.columns.get_at(key?, row, read)? {
-            Value::String(text) => Some(text),
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        Ok(match group.columns.get_at(key, row, read)? {
+            Some(Value::String(text)) => Some(text),
             _ => None,
-        }
+        })
     }
 
     /// The documents of the text index on `label` and `property` that
@@ -172,7 +196,7 @@ impl Inner {
         limit: TextLimit,
         allowed: Option<&HashSet<NodeId>>,
         read: Read,
-    ) -> grafeo_common::utils::error::Result<Vec<(NodeId, f64)>> {
+    ) -> Result<Vec<(NodeId, f64)>, ReadError> {
         let Some(entry) = self.indexes.text.get(&search_key(label, property)) else {
             return Ok(Vec::new());
         };
@@ -186,24 +210,34 @@ impl Inner {
         let key = self.keys.get_id(property);
         let changed = self.changed_rows(key);
         let index = entry.index.read();
+        // The first part on file a visibility test met: the search's answer is then dropped.
+        let met = std::cell::Cell::new(None);
         let mut scores = index
             .scores_until(
                 query,
                 |id| {
                     allowed.is_none_or(|allowed| allowed.contains(&id))
                         && !changed.contains(&id.as_u64())
-                        && self.node_visible(id.as_u64(), read)
+                        && self
+                            .node_visible(id.as_u64(), read)
+                            .unwrap_or_else(|missing| {
+                                met.set(Some(missing));
+                                false
+                            })
                 },
                 &mut ticker,
             )
             .map_err(timeout)?;
+        if let Some(missing) = met.take() {
+            return Err(missing.into());
+        }
         if let Some(label) = self.label_id(label) {
             for raw in changed {
                 ticker.tick().map_err(timeout)?;
                 if allowed.is_some_and(|allowed| !allowed.contains(&NodeId::new(raw))) {
                     continue;
                 }
-                if let Some(text) = self.text_at(raw, label, key, read)
+                if let Some(text) = self.text_at(raw, label, key, read)?
                     && let Some(score) = index.score_text(&text, query)
                 {
                     scores.insert(NodeId::new(raw), score);
@@ -233,27 +267,31 @@ impl Inner {
         property: &str,
         query: &str,
         read: Read,
-    ) -> Option<f64> {
-        let entry = self.indexes.text.get(&search_key(label, property))?;
+    ) -> Result<Option<f64>, Missing> {
+        let Some(entry) = self.indexes.text.get(&search_key(label, property)) else {
+            return Ok(None);
+        };
         let index = entry.index.read();
         let key = self.keys.get_id(property);
-        let Some((group, row)) = self.node(raw) else {
-            return Some(0.0);
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(Some(0.0));
         };
         if !Self::changed(group, row, key) {
-            let seen = group.version(row).visible(read);
-            return Some(if seen {
+            let seen = group.version(row)?.visible(read);
+            return Ok(Some(if seen {
                 index.score_document(NodeId::new(raw), query)
             } else {
                 0.0
-            });
+            }));
         }
-        Some(
-            self.label_id(label)
-                .and_then(|label| self.text_at(raw, label, key, read))
-                .and_then(|text| index.score_text(&text, query))
+        let text = match self.label_id(label) {
+            Some(label) => self.text_at(raw, label, key, read)?,
+            None => None,
+        };
+        Ok(Some(
+            text.and_then(|text| index.score_text(&text, query))
                 .unwrap_or(0.0),
-        )
+        ))
     }
 
     /// Whether the store has a text index on `label` and `property`.
@@ -269,6 +307,12 @@ impl RowGroupStore {
     /// brings the index in line with the newest state of the nodes whose
     /// versions readers may tell apart (an index built from what a reader at
     /// the current epoch sees lacks open transactions' writes).
+    ///
+    /// # Panics
+    ///
+    /// When a part it reads is on file: a build without the `testing-residency`
+    /// feature holds every part in memory, and a test that drops them loads
+    /// them back first.
     pub fn add_text_index(&self, label: &str, property: &str, index: Arc<RwLock<InvertedIndex>>) {
         let mut inner = self.inner.write();
         let counted = index.read().counted_bytes();
@@ -279,7 +323,10 @@ impl RowGroupStore {
             index,
         };
         inner.counting(Touched::none(), |inner| {
-            inner.reconcile_text(&entry);
+            // Every part is in memory here (see `# Panics`).
+            inner
+                .reconcile_text(&entry)
+                .expect("no part is on file before parts load");
             inner
                 .indexes
                 .text
@@ -308,19 +355,21 @@ impl RowGroupStore {
         search: IndexSearch<'_>,
         view: ReadView,
     ) -> grafeo_common::utils::error::Result<Option<Vec<(NodeId, f64)>>> {
-        let inner = self.inner.read();
-        if !inner.has_text_index(label, property) {
-            return Ok(None);
-        }
-        Some(inner.text_search_at(
-            label,
-            property,
-            query,
-            TextLimit::Top(search.k),
-            search.allowed,
-            Read::view(view),
-        ))
-        .transpose()
+        self.read_or_fail(|inner| {
+            if !inner.has_text_index(label, property) {
+                return Ok(None);
+            }
+            inner
+                .text_search_at(
+                    label,
+                    property,
+                    query,
+                    TextLimit::Top(search.k),
+                    search.allowed,
+                    Read::view(view),
+                )
+                .map(Some)
+        })
     }
 
     /// Retrieves the text index for a label and a property.

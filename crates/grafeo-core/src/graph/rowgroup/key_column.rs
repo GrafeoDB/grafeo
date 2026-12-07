@@ -26,8 +26,9 @@ use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use smallvec::{SmallVec, smallvec};
 
 use super::bitset::Bitset;
-use super::column::{ColdRows, ColumnRead, HotRows, HotValues};
+use super::column::{ChunkRead, ColdRows, ColumnRead, HotRows, HotValues};
 use super::index::MaybeEqual;
+use super::residency::{Missing, ReadError};
 use super::slots::GroupRows;
 use super::{Inner, LabelIds, ROWS_PER_GROUP, Read};
 use crate::codec::column_chunk::{DictView, ZoneMap, bits_among};
@@ -486,7 +487,7 @@ impl Targets {
         mut scoped: Vec<u64>,
         answer: &mut KeyColumnGroup,
         decoded: &mut Option<DecodedChunk>,
-    ) -> Result<Option<Vec<u64>>> {
+    ) -> std::result::Result<Option<Vec<u64>>, ChunkRead> {
         let mut found = vec![0_u64; GROUP_WORDS];
         let mut any = false;
         for chunk in chunks {
@@ -518,7 +519,7 @@ impl Targets {
                     continue;
                 }
                 let scope = |word: usize| chunk_scope(&scoped, first, word);
-                let point = chunk.point();
+                let point = chunk.point()?;
                 if let Some(point) = point
                     && in_scope * point.rows_per_point_read() < rows.len()
                 {
@@ -654,20 +655,18 @@ fn words_to_read(within: Option<&[&Bitset]>, words: Range<usize>, mut read: impl
 }
 
 /// The bits of word `word` of `values` whose key is among `targets`, sorted. A column's values
-/// start at a vector and end at its highest row with a value, so a word below the start holds
-/// none and the last word may be short.
+/// are a page per vector, each up to its highest row with a value, so a word in a vector
+/// without a page holds none and the last word of a page may be short.
 fn among<T: Copy, K: Copy + Ord>(
     values: &GroupRows<T>,
     word: usize,
     targets: &[K],
     key: impl Fn(T) -> K,
 ) -> u64 {
-    let Some(rest) = (word * 64)
-        .checked_sub(values.first_row())
-        .and_then(|from| values.as_slice().get(from..))
-    else {
+    let rest = values.run_from(word * 64);
+    if rest.is_empty() {
         return 0;
-    };
+    }
     bits_among(&rest[..rest.len().min(64)], targets, key)
 }
 
@@ -712,7 +711,7 @@ impl Inner {
         query: &mut KeyColumnQuery,
         from: u64,
         read: Read,
-    ) -> Result<KeyColumnGroup> {
+    ) -> std::result::Result<KeyColumnGroup, ReadError> {
         let mut answer = KeyColumnGroup::default();
         let KeyColumnQuery {
             required,
@@ -740,18 +739,22 @@ impl Inner {
             return Ok(answer);
         };
         let base = number * ROWS_PER_GROUP;
+        let versions = group.versions()?;
+        // The first value of a chunk only the file holds that a closure below meets.
+        let mut on_file: Option<Missing> = None;
         answer.end = Some(base + ROWS_PER_GROUP);
         answer.exact = targets.number_keys || targets.string_keys;
         // Built only past the tests below, and outliving what borrows them.
         let (value_chains, label_chains);
-        let bits = |labels: &[u32]| -> SmallVec<[&Bitset; 4]> {
-            labels
-                .iter()
-                .filter_map(|id| group.labels.get(id))
-                .collect()
+        let bits = |labels: &[u32]| -> std::result::Result<SmallVec<[&Bitset; 4]>, Missing> {
+            let mut bits = SmallVec::new();
+            for id in labels {
+                bits.extend(group.label(*id)?);
+            }
+            Ok(bits)
         };
         let (required_bits, one_of_bits, except_bits) =
-            (bits(required), bits(one_of), bits(except));
+            (bits(required)?, bits(one_of)?, bits(except)?);
         // As slices, and the one test as a flag: `in_scope` runs for each word of a group.
         let (required_bits, one_of_bits, except_bits) = (
             required_bits.as_slice(),
@@ -861,14 +864,14 @@ impl Inner {
                         to_compare[word] = scoped & !chained(word, scoped);
                     },
                 );
-                cold_found = targets.compare_chunks(
-                    chunks,
-                    *number,
-                    &mut span,
-                    to_compare,
-                    &mut answer,
-                    decoded,
-                )?;
+                cold_found = targets
+                    .compare_chunks(chunks, *number, &mut span, to_compare, &mut answer, decoded)
+                    .map_err(|read| match read {
+                        ChunkRead::OnFile(chunk) => {
+                            ReadError::from(group.columns.missing(key, chunk))
+                        }
+                        ChunkRead::Invalid(error) => ReadError::from(error),
+                    })?;
                 cold_found.is_some()
             }
         };
@@ -886,12 +889,18 @@ impl Inner {
         } else {
             Some(label_chains.iter().collect())
         };
-        // The labels of the scope, as the view sees a chained row's.
+        // The labels of the scope, as the view sees a chained row's: every label part is in
+        // memory (checked here), so a row's labels read without a miss.
+        if !required.is_empty() || any_of_labels {
+            let _resident = group.label_bitmaps()?;
+        }
         let labels_in_scope = |row: usize| {
             if required.is_empty() && !any_of_labels {
                 return true;
             }
-            let labels = group.labels_at(row, read);
+            let labels = group
+                .labels_at(row, read)
+                .expect("the label parts are in memory: checked above");
             required.iter().all(|label| labels.contains(label))
                 && (!any_of_labels || one_of.iter().any(|label| labels.contains(label)))
         };
@@ -910,17 +919,22 @@ impl Inner {
                     ColumnRead::Cold(_) => cold_found.as_ref().map_or(0, |found| found[word]),
                 };
                 answer.compared += always.count_ones() as usize;
-                let mut rows = group.versions.visible_word(word, found, read) | always;
+                let mut rows = versions.visible_word(word, found, read) | always;
                 while rows != 0 {
                     let bit = rows.trailing_zeros() as usize;
                     rows &= rows - 1;
                     let row = word * 64 + bit;
                     if always & (1 << bit) != 0 {
-                        if !group.versions.visible(row, read) || !labels_in_scope(row) {
+                        if !versions.visible(row, read) || !labels_in_scope(row) {
                             continue;
                         }
-                        let Some(value) = group.columns.get_at(key, row, read) else {
-                            continue;
+                        let value = match group.columns.get_at(key, row, read) {
+                            Ok(Some(value)) => value,
+                            Ok(None) => continue,
+                            Err(missing) => {
+                                on_file.get_or_insert(missing);
+                                continue;
+                            }
                         };
                         if !targets.finds(&value) {
                             continue;
@@ -931,6 +945,10 @@ impl Inner {
                 }
             },
         );
+        // A chained row's value in a chunk on file: the read loads it and runs again.
+        if let Some(missing) = on_file.take() {
+            return Err(missing.into());
+        }
         // Where `=` raises across kinds, a row of the scope the view sees whose value is of another
         // kind than the keys' fails the read, as the scan's `=` would meet it. A column of the
         // keys' one kind has such a value only in a chain.
@@ -955,12 +973,19 @@ impl Inner {
                         let bit = rows.trailing_zeros() as usize;
                         rows &= rows - 1;
                         let row = word * 64 + bit;
-                        if !group.versions.visible(row, read)
+                        if !versions.visible(row, read)
                             || (labels_chained & (1 << bit) != 0 && !labels_in_scope(row))
                         {
                             continue;
                         }
-                        if let Some(value) = group.columns.get_at(key, row, read)
+                        let value = match group.columns.get_at(key, row, read) {
+                            Ok(value) => value,
+                            Err(missing) => {
+                                on_file.get_or_insert(missing);
+                                return;
+                            }
+                        };
+                        if let Some(value) = value
                             && !value.is_null()
                             && ValueKinds::of(&value) != keys
                         {
@@ -970,8 +995,11 @@ impl Inner {
                     }
                 },
             );
+            if let Some(missing) = on_file {
+                return Err(missing.into());
+            }
             if let Some(found) = met {
-                return Err(targets.not_comparable(&found));
+                return Err(targets.not_comparable(&found).into());
             }
         }
         Ok(answer)
@@ -1289,7 +1317,7 @@ mod tests {
     fn hot(pool: &[Value], layout: &[Chunk]) -> Columns {
         let mut columns = Columns::default();
         for (row, value) in rows_of(pool, layout) {
-            columns.set(KEY, row, &value);
+            columns.set(KEY, row, &value).unwrap();
         }
         columns
     }

@@ -1,0 +1,111 @@
+# SPARQL CONSTRUCT with solution modifiers (SPARQL 1.1 sec 15, 16.2)
+#
+# ORDER BY, OFFSET and LIMIT apply to the solution sequence before the
+# template: LIMIT n keeps the triples of the first n solutions by the order.
+# CONSTRUCT returns its triples in the order of the solutions. Twelve
+# subjects, inserted out of order, so a result that ignores ORDER BY cannot
+# match by chance.
+
+meta:
+  language: sparql
+  model: rdf
+  section: "15"
+  title: CONSTRUCT with ORDER BY, OFFSET and LIMIT
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  - name: construct_order_by_orders_its_triples
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          ex:h ex:p "h" . ex:c ex:p "c" . ex:k ex:p "k" . ex:a ex:p "a" .
+          ex:f ex:p "f" . ex:l ex:p "l" . ex:b ex:p "b" . ex:i ex:p "i" .
+          ex:e ex:p "e" . ex:j ex:p "j" . ex:d ex:p "d" . ex:g ex:p "g" .
+        }
+    query: |
+      CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } ORDER BY ?s
+    expect:
+      ordered: true
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/a>', '<http://ex.org/p>', '"a"']
+        - ['<http://ex.org/b>', '<http://ex.org/p>', '"b"']
+        - ['<http://ex.org/c>', '<http://ex.org/p>', '"c"']
+        - ['<http://ex.org/d>', '<http://ex.org/p>', '"d"']
+        - ['<http://ex.org/e>', '<http://ex.org/p>', '"e"']
+        - ['<http://ex.org/f>', '<http://ex.org/p>', '"f"']
+        - ['<http://ex.org/g>', '<http://ex.org/p>', '"g"']
+        - ['<http://ex.org/h>', '<http://ex.org/p>', '"h"']
+        - ['<http://ex.org/i>', '<http://ex.org/p>', '"i"']
+        - ['<http://ex.org/j>', '<http://ex.org/p>', '"j"']
+        - ['<http://ex.org/k>', '<http://ex.org/p>', '"k"']
+        - ['<http://ex.org/l>', '<http://ex.org/p>', '"l"']
+
+  - name: construct_order_by_with_limit_keeps_the_first_by_the_order
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          ex:h ex:p "h" . ex:c ex:p "c" . ex:k ex:p "k" . ex:a ex:p "a" .
+          ex:f ex:p "f" . ex:l ex:p "l" . ex:b ex:p "b" . ex:i ex:p "i" .
+          ex:e ex:p "e" . ex:j ex:p "j" . ex:d ex:p "d" . ex:g ex:p "g" .
+        }
+    query: |
+      CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } ORDER BY ?o LIMIT 6
+    expect:
+      ordered: true
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/a>', '<http://ex.org/p>', '"a"']
+        - ['<http://ex.org/b>', '<http://ex.org/p>', '"b"']
+        - ['<http://ex.org/c>', '<http://ex.org/p>', '"c"']
+        - ['<http://ex.org/d>', '<http://ex.org/p>', '"d"']
+        - ['<http://ex.org/e>', '<http://ex.org/p>', '"e"']
+        - ['<http://ex.org/f>', '<http://ex.org/p>', '"f"']
+
+  - name: construct_order_by_descending_with_limit
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          ex:h ex:p "h" . ex:c ex:p "c" . ex:k ex:p "k" . ex:a ex:p "a" .
+          ex:f ex:p "f" . ex:l ex:p "l" . ex:b ex:p "b" . ex:i ex:p "i" .
+          ex:e ex:p "e" . ex:j ex:p "j" . ex:d ex:p "d" . ex:g ex:p "g" .
+        }
+    query: |
+      CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } ORDER BY DESC(?s) LIMIT 6
+    expect:
+      ordered: true
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/l>', '<http://ex.org/p>', '"l"']
+        - ['<http://ex.org/k>', '<http://ex.org/p>', '"k"']
+        - ['<http://ex.org/j>', '<http://ex.org/p>', '"j"']
+        - ['<http://ex.org/i>', '<http://ex.org/p>', '"i"']
+        - ['<http://ex.org/h>', '<http://ex.org/p>', '"h"']
+        - ['<http://ex.org/g>', '<http://ex.org/p>', '"g"']
+
+  - name: construct_order_by_with_offset_and_limit
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          ex:h ex:p "h" . ex:c ex:p "c" . ex:k ex:p "k" . ex:a ex:p "a" .
+          ex:f ex:p "f" . ex:l ex:p "l" . ex:b ex:p "b" . ex:i ex:p "i" .
+          ex:e ex:p "e" . ex:j ex:p "j" . ex:d ex:p "d" . ex:g ex:p "g" .
+        }
+    query: |
+      CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o } ORDER BY ?s OFFSET 3 LIMIT 6
+    expect:
+      ordered: true
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/d>', '<http://ex.org/p>', '"d"']
+        - ['<http://ex.org/e>', '<http://ex.org/p>', '"e"']
+        - ['<http://ex.org/f>', '<http://ex.org/p>', '"f"']
+        - ['<http://ex.org/g>', '<http://ex.org/p>', '"g"']
+        - ['<http://ex.org/h>', '<http://ex.org/p>', '"h"']
+        - ['<http://ex.org/i>', '<http://ex.org/p>', '"i"']

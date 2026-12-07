@@ -179,6 +179,7 @@ MATCH (a:Person {key: 'erlich-bachman'}), (b:Place {key: 'hacker-hostel'}) CREAT
 MATCH (a:Company {key: 'hooli'}), (b:Place {key: 'hooli-campus'}) CREATE (a)-[:OWNS]->(b)
 MATCH (a:Company {key: 'hooli'}), (b:Place {key: 'hooli-rooftop'}) CREATE (a)-[:OWNS]->(b)
 MATCH (a:Person {key: 'jian-yang'}), (b:AI {key: 'jian-yangs-fridge'}) CREATE (a)-[:OWNS]->(b)
+MATCH (a:Company {key: 'raviga'}), (b:AI {key: 'fiona'}) CREATE (a)-[:OWNS]->(b)
 MATCH (a:Person {key: 'russ-hanneman'}), (b:Product {key: 'russ-car'}) CREATE (a)-[:OWNS]->(b)
 MATCH (a:Person {key: 'bertram-gilfoyle'}), (b:Person {key: 'dinesh-chugtai'}) CREATE (a)-[:RIVAL_OF]->(b)
 MATCH (a:Person {key: 'dinesh-chugtai'}), (b:Person {key: 'bertram-gilfoyle'}) CREATE (a)-[:RIVAL_OF]->(b)

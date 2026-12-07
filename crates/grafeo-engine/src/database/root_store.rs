@@ -118,9 +118,13 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
 
     /// The create ops of every node, then every edge, a reader at `epoch`
     /// sees, with their ids, labels and values at `epoch`: what a graph copy
-    /// logs and applies.
+    /// logs and applies. An item is the error of a read the store cannot
+    /// do.
     #[cfg(feature = "gql")]
-    fn copied(&self, epoch: EpochId) -> Box<dyn Iterator<Item = DataOp> + '_>;
+    fn copied(
+        &self,
+        epoch: EpochId,
+    ) -> Box<dyn Iterator<Item = grafeo_common::utils::error::Result<DataOp>> + '_>;
 
     /// Loads the sections of `image`, the image of the database file `file`
     /// (`None` for a copy in memory), into `store`, `catalog` and the RDF
@@ -256,15 +260,14 @@ impl RootStore for RowGroupStore {
             grafeo_core::graph::rdf::RdfStore,
         >,
     ) -> grafeo_common::utils::error::Result<super::sections::LoadedSections> {
-        let history = super::row_group_sections::load_row_group_sections(
+        super::row_group_sections::load_row_group_sections(
             image,
             file,
             store,
             catalog,
             #[cfg(feature = "triple-store")]
             rdf_store,
-        )?;
-        Ok(super::sections::LoadedSections::with_history(history))
+        )
     }
 
     /// Each replayed commit gets an epoch of its own, as a commit of the
@@ -275,18 +278,25 @@ impl RootStore for RowGroupStore {
     }
 
     #[cfg(feature = "gql")]
-    fn copied(&self, epoch: EpochId) -> Box<dyn Iterator<Item = DataOp> + '_> {
-        let nodes = self.nodes_at(epoch).map(|node| DataOp::CreateNode {
-            id: node.id,
-            labels: node.labels,
-            properties: node.properties.into_iter().collect(),
+    fn copied(
+        &self,
+        epoch: EpochId,
+    ) -> Box<dyn Iterator<Item = grafeo_common::utils::error::Result<DataOp>> + '_> {
+        let nodes = self.nodes_at(epoch).map(|node| {
+            node.map(|node| DataOp::CreateNode {
+                id: node.id,
+                labels: node.labels,
+                properties: node.properties.into_iter().collect(),
+            })
         });
-        let edges = self.edges_at(epoch).map(|edge| DataOp::CreateEdge {
-            id: edge.id,
-            src: edge.src,
-            dst: edge.dst,
-            edge_type: edge.edge_type,
-            properties: edge.properties.into_iter().collect(),
+        let edges = self.edges_at(epoch).map(|edge| {
+            edge.map(|edge| DataOp::CreateEdge {
+                id: edge.id,
+                src: edge.src,
+                dst: edge.dst,
+                edge_type: edge.edge_type,
+                properties: edge.properties.into_iter().collect(),
+            })
         });
         Box::new(nodes.chain(edges))
     }

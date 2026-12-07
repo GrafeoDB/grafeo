@@ -28,6 +28,8 @@ pub(crate) mod catalog_records;
 pub(crate) mod catalog_section;
 #[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
 pub(crate) mod cdc_cursor;
+#[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
+mod cdc_feed;
 #[cfg(feature = "grafeo-file")]
 mod checkpoint_timer;
 #[cfg(all(feature = "grafeo-file", feature = "testing-crash-injection"))]
@@ -51,6 +53,13 @@ pub use graph_handle::GraphHandle;
 pub use hybrid_search_options::HybridSearchOptions;
 #[cfg(feature = "gql")]
 pub use upsert::{EdgeUpsertOptions, UpsertSummary};
+#[cfg(all(
+    test,
+    feature = "gql",
+    feature = "grafeo-file",
+    feature = "testing-crash-injection"
+))]
+mod background_drop_tests;
 #[cfg(all(test, feature = "gql", feature = "grafeo-file"))]
 mod history_limit_tests;
 #[cfg(feature = "hybrid-search")]
@@ -163,6 +172,9 @@ pub(crate) struct Open {
     pub(super) transaction_manager: Arc<TransactionManager>,
     /// Unified buffer manager.
     pub(super) buffer_manager: Arc<BufferManager>,
+    /// The consumers of the stores' memory it registered with the buffer
+    /// manager, which holds them weakly: they go with the database.
+    consumers: Vec<Arc<dyn grafeo_common::memory::MemoryConsumer>>,
     /// Write-ahead log manager (if durability is enabled).
     #[cfg(feature = "wal")]
     pub(super) wal: Option<Arc<grafeo_storage::wal::Wal>>,
@@ -369,8 +381,9 @@ impl Drop for Taken<'_> {
 
 impl Drop for GrafeoDB {
     /// `close()` releases everything and every later call fails with `GRAFEO-T007`; dropping
-    /// the database without `close()` persists, refuses writes and releases the file, and
-    /// what a still-held session, stream or view holds is released when it drops.
+    /// the database without `close()` persists and refuses writes, and what a still-held
+    /// session, stream or view holds, the database file and its lock included, is released
+    /// when it drops.
     fn drop(&mut self) {
         if let Some(open) = self.state.get_mut().take()
             && let Err(e) = open.close()
@@ -536,6 +549,11 @@ impl Open {
         // The store's account takes its grants from the database's manager,
         // from the load on: its cold chunks and its writes are counted there.
         store.attach_memory(Arc::clone(&buffer_manager));
+        // Deleted rows wait for a reclamation up to this bound (#660).
+        store.set_reclaim_limit(crate::config::reclaim_bound(
+            config.reclaim_limit(),
+            buffer_manager.hard_limit(),
+        ));
         // So do the RDF store's and the change sets'.
         #[cfg(feature = "triple-store")]
         rdf_store.attach_memory(Arc::clone(&buffer_manager));
@@ -581,6 +599,9 @@ impl Open {
         // commits).
         #[cfg(feature = "wal")]
         let mut retire_sidecar_wal: Option<bool> = None;
+        // The last timestamp the replayed groups reserved for change events.
+        #[cfg(all(feature = "wal", feature = "grafeo-file", feature = "cdc"))]
+        let mut replayed_clock = None;
         // Whether that WAL holds damage a salvaging open stopped at: it is
         // then moved aside instead of removed.
         #[cfg(feature = "wal")]
@@ -677,6 +698,9 @@ impl Open {
                     #[cfg(not(feature = "wal"))]
                     Self::refuse_unreplayable_sidecar_wal(db_path)?;
                     {
+                        // Its parts read back from the file (#713): the
+                        // store holds the file, never the manager.
+                        store.attach_files(Arc::new(fm.chunk_reader()));
                         // Refused when it holds data this build cannot
                         // read: it would show the database without it.
                         loaded_sections = fm.read_image(|image| {
@@ -722,7 +746,7 @@ impl Open {
                                 loaded_sections.unbuilt_mut(),
                             )?;
                         } else {
-                            replay::replay(
+                            let replayed = replay::replay(
                                 &fm.sidecar_wal_path(),
                                 Self::scan_options(&fm, &keys, config.wal_salvage()),
                                 &mut replay::Targets {
@@ -734,6 +758,12 @@ impl Open {
                                     history: Some(&transaction_manager),
                                 },
                             )?;
+                            #[cfg(feature = "cdc")]
+                            {
+                                replayed_clock = replayed.clock;
+                            }
+                            #[cfg(not(feature = "cdc"))]
+                            let _ = replayed;
                         }
                     }
                     Some(Arc::new(fm))
@@ -829,6 +859,8 @@ impl Open {
             }
 
             {
+                // Its parts read back from the file (#713).
+                store.attach_files(Arc::new(fm.chunk_reader()));
                 // Refused when it holds data this build cannot read: the
                 // next checkpoint would write the file without it.
                 loaded_sections = fm.read_image(|image| {
@@ -903,6 +935,10 @@ impl Open {
                     // Cut what no commit finished (a torn group) before the
                     // writer continues after the last complete group.
                     replayed.end.cut_torn_tail()?;
+                    #[cfg(feature = "cdc")]
+                    {
+                        replayed_clock = replayed.clock;
+                    }
                     wal_start_lsn = replayed.end.end_lsn.max(fm.active_header().checkpoint_lsn);
                     if !config.wal_enabled() {
                         retire_sidecar_wal = Some(replayed.groups > 0);
@@ -955,7 +991,7 @@ impl Open {
         // highest epoch the file, its WAL or any graph reached, collected at
         // the collect horizon; the history goes on from here: a read at a
         // time from now on finds its epoch.
-        Self::continue_epochs(&store, &transaction_manager);
+        Self::continue_epochs(&store, &transaction_manager)?;
         // The counts the planner reads, as the open found them, anchor the
         // plans; a large move of one from now on moves the planning
         // generation.
@@ -983,6 +1019,17 @@ impl Open {
                 config.cdc_retention_under(buffer_manager.hard_limit()),
             );
             log.attach_memory(Arc::clone(&buffer_manager));
+            // Its timestamps go on past what the checkpoint stored and what
+            // the replayed log reserved, so they rise across reopens.
+            if let Some(record) = catalog.cdc_config() {
+                log.clock()
+                    .update(grafeo_common::types::HlcTimestamp::from_u64(record.clock));
+            }
+            catalog.attach_cdc_clock(Arc::clone(log.clock()));
+            #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+            if let Some(floor) = replayed_clock {
+                log.clock().update(floor);
+            }
             Arc::new(log)
         };
 
@@ -994,6 +1041,7 @@ impl Open {
             rdf_store,
             transaction_manager,
             buffer_manager,
+            consumers: Vec::new(),
             #[cfg(feature = "wal")]
             wal,
             query_cache,
@@ -1052,6 +1100,8 @@ impl Open {
         // now that WAL recovery is done.
         // They run unrefused: an open never refuses (O1), and a rebuild's
         // reads of cold columns thaw them whatever the limit.
+        #[cfg(feature = "grafeo-file")]
+        let built_unsaved = loaded_sections.built_unsaved();
         #[cfg(feature = "grafeo-file")]
         match db.store.clone() {
             Some(store) => store.with_unrefused(|| db.finish_load(loaded_sections)),
@@ -1130,13 +1180,8 @@ impl Open {
         {
             let stored = db.catalog.cdc_config().is_some_and(|record| record.enabled);
             cdc_cursor::follow_setting(wal.dir(), stored, fm.active_header().checkpoint_lsn)?;
-        }
-
-        // Start the automatic checkpointer if a trigger is configured.
-        #[cfg(feature = "grafeo-file")]
-        {
-            *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
-            db.start_checkpoint_timer();
+            // Commits raise the mark from here on.
+            wal.set_mark(if stored { db.feed_events_end() } else { 0 });
         }
 
         // Phase 8a: apply per-section ForceDisk overrides. Each section
@@ -1168,6 +1213,21 @@ impl Open {
         db.open_warnings = db.open_warnings_after_open(undetected_memory(budget, detected_memory));
         for warning in &db.open_warnings {
             grafeo_common::grafeo_warn!("{warning}");
+        }
+        // A vector index the open built in place of a saved one is a change
+        // the next read-write close or checkpoint saves, counted once the
+        // open has completed: an open that fails writes nothing.
+        #[cfg(feature = "grafeo-file")]
+        if built_unsaved {
+            db.transaction_manager.count_open_change();
+        }
+        // Start the automatic checkpointer if a trigger is configured, after
+        // the count: the interval saves the open's own change as it saves a
+        // commit's.
+        #[cfg(feature = "grafeo-file")]
+        {
+            *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
+            db.start_checkpoint_timer();
         }
         Ok(db)
     }
@@ -1225,6 +1285,7 @@ impl Open {
             rdf_store,
             transaction_manager,
             buffer_manager,
+            consumers: Vec::new(),
             #[cfg(feature = "wal")]
             wal: None,
             query_cache,
@@ -1336,6 +1397,7 @@ impl Open {
             rdf_store,
             transaction_manager,
             buffer_manager,
+            consumers: Vec::new(),
             #[cfg(feature = "wal")]
             wal: None,
             query_cache,
@@ -1394,8 +1456,21 @@ impl Open {
 
     pub(crate) fn compact(&self) -> Result<crate::admin::CompactReport> {
         let started = grafeo_common::clock::Instant::now();
-        let checkpointed = self.checkpoint_now()?;
+        // A collect never fetches (#713): what the rows deleted by its horizon need loads
+        // first, so they go, and their values leave as compact() promises.
+        if let Some(store) = self.root_store() {
+            store.load_for_collect(self.transaction_manager.collect_horizon())?;
+        }
+        // Collect first, so the checkpoint's saved indexes hold no node the collect took out.
         let versions_collected = u64::try_from(self.collect_garbage()).unwrap_or(u64::MAX);
+        let checkpointed = self.checkpoint_now()?;
+        // The pages of earlier images still hold what this checkpoint left out.
+        #[cfg(feature = "grafeo-file")]
+        if checkpointed && let Some(fm) = &self.file_manager {
+            let _open = self.hold_open()?;
+            let _checkpoint = fm.checkpoint_guard();
+            fm.zero_unused_pages()?;
+        }
         self.clear_plan_cache();
         let rows_compressed = match self.root_store() {
             Some(store) => store.compress()?.rows,
@@ -1457,8 +1532,11 @@ impl Open {
     /// ahead of the root store). Reads then see every loaded and replayed
     /// version, a checkpoint records that epoch, and new commits continue
     /// above it.
-    fn continue_epochs(store: &RowGroupStore, transaction_manager: &TransactionManager) {
-        row_group_sections::continue_row_group_epochs(store, transaction_manager);
+    fn continue_epochs(
+        store: &RowGroupStore,
+        transaction_manager: &TransactionManager,
+    ) -> Result<()> {
+        row_group_sections::continue_row_group_epochs(store, transaction_manager)
     }
 
     /// Raises the root store to the epoch of the file's last checkpoint, which
@@ -1545,6 +1623,19 @@ impl Open {
         }
         self.wal = Some(wal);
         Ok(())
+    }
+
+    /// Whether the file lacks a committed change: one no checkpoint covers,
+    /// except the open's own (a vector index it built) once a read met
+    /// damage in the file, so that a damaged file is left as it was. A user's
+    /// change is saved as always.
+    #[cfg(feature = "grafeo-file")]
+    fn has_unsaved_changes(
+        transaction_manager: &TransactionManager,
+        fm: &GrafeoFileManager,
+    ) -> bool {
+        transaction_manager.changed_since_checkpoint()
+            && !(fm.corruption_met() && transaction_manager.only_the_open_changed())
     }
 
     /// Whether a cursor needs the sidecar WAL of `fm` after `close()`: it
@@ -2478,6 +2569,8 @@ impl Open {
 
     #[must_use]
     pub(crate) fn list_graphs(&self) -> Vec<String> {
+        // A snapshot restore waits for it, or it for the restore.
+        let _read = self.transaction_manager.hold_direct_read();
         let mut names = self
             .root_store()
             .map_or_default(|store| store.graph_names());
@@ -2750,7 +2843,7 @@ impl Open {
             #[cfg(not(feature = "wal"))]
             let log_ahead = false;
             let nothing_new = !log_ahead
-                && !self.transaction_manager.changed_since_checkpoint()
+                && !Self::has_unsaved_changes(&self.transaction_manager, fm)
                 && self.transaction_manager.active_count() == 0
                 && !self.cursor_needs_wal(fm);
             let (flush_result, _held) = if nothing_new {
@@ -2988,7 +3081,7 @@ impl Open {
         // vector indexes, whose embedding columns spill into the open's
         // vector cache, and its text indexes.
         if let Some(store) = self.store.as_ref() {
-            row_group_spill::register_row_group_consumers(
+            self.consumers = row_group_spill::register_row_group_consumers(
                 &self.buffer_manager,
                 store,
                 #[cfg(all(feature = "wal", feature = "vector-index"))]
@@ -2997,8 +3090,19 @@ impl Open {
                 self.spill_account.clone(),
                 #[cfg(all(feature = "wal", feature = "vector-index"))]
                 Some({
-                    let manager = Arc::clone(&self.transaction_manager);
-                    Arc::new(move || manager.collect_horizon())
+                    // Weakly: the buffer manager holds the consumer, and the
+                    // store's account holds the buffer manager, so a strong
+                    // manager would keep a commit that did not complete, and
+                    // through its changes the store, past the database. Gone,
+                    // it collects nothing.
+                    let manager = Arc::downgrade(&self.transaction_manager);
+                    Arc::new(move || {
+                        manager
+                            .upgrade()
+                            .map_or(grafeo_common::types::EpochId::new(0), |manager| {
+                                manager.collect_horizon()
+                            })
+                    })
                 }),
             );
         }
@@ -3008,9 +3112,10 @@ impl Open {
         #[cfg(feature = "triple-store")]
         {
             let rdf = grafeo_core::graph::rdf::RdfStoreSection::new(Arc::clone(&self.rdf_store));
-            self.buffer_manager.register_consumer(Arc::new(
-                section_consumer::SectionConsumer::new(Arc::new(rdf)),
-            ));
+            let consumer: Arc<dyn grafeo_common::memory::MemoryConsumer> =
+                Arc::new(section_consumer::SectionConsumer::new(Arc::new(rdf)));
+            self.buffer_manager.register_consumer(Arc::clone(&consumer));
+            self.consumers.push(consumer);
         }
 
         // Ring index: always too, as a ring may be built after the open; it
@@ -3022,9 +3127,10 @@ impl Open {
             // the mapped bytes back onto the heap, so a spill would free
             // nothing. The consumer reports it cannot spill until the ring
             // reads from a file.
-            self.buffer_manager.register_consumer(Arc::new(
-                section_consumer::SectionConsumer::new(Arc::new(ring)),
-            ));
+            let consumer: Arc<dyn grafeo_common::memory::MemoryConsumer> =
+                Arc::new(section_consumer::SectionConsumer::new(Arc::new(ring)));
+            self.buffer_manager.register_consumer(Arc::clone(&consumer));
+            self.consumers.push(consumer);
         }
 
         // CDC log: register as memory consumer so the buffer manager can
@@ -3186,14 +3292,21 @@ impl Open {
             let checkpoint_fm = Arc::clone(fm);
             let hopeless_fm = Arc::clone(fm);
             let transaction_manager = Arc::clone(&self.transaction_manager);
-            // Without a WAL, a commit with changes after the file's last
-            // checkpoint is the interval's work.
-            let changed: Option<Box<dyn Fn() -> bool + Send>> = if log.is_none() {
-                let changed_tm = Arc::clone(&self.transaction_manager);
-                Some(Box::new(move || changed_tm.changed_since_checkpoint()))
-            } else {
-                None
-            };
+            // The interval's work is what the close would save: log records
+            // past the file's checkpoint, or a change no checkpoint covers.
+            let changed_tm = Arc::clone(&self.transaction_manager);
+            let changed_fm = Arc::clone(fm);
+            #[cfg(feature = "wal")]
+            let changed_wal = self.wal.clone();
+            let changed: Option<Box<dyn Fn() -> bool + Send>> = Some(Box::new(move || {
+                #[cfg(feature = "wal")]
+                let log_ahead = changed_wal
+                    .as_ref()
+                    .is_some_and(|wal| wal.end_lsn() > changed_fm.active_header().checkpoint_lsn);
+                #[cfg(not(feature = "wal"))]
+                let log_ahead = false;
+                log_ahead || Self::has_unsaved_changes(&changed_tm, &changed_fm)
+            }));
             let job = checkpoint_timer::Job {
                 checkpoint: Box::new(move || flush::flush(&checkpoint_fm, &sources).map(|_| ())),
                 hopeless: Box::new(move || {
@@ -3618,16 +3731,9 @@ impl Drop for Open {
         if let Err(e) = self.close() {
             grafeo_error!("Error closing database: {}", e);
         }
-        // The RDF and CDC consumers hold their stores, whose grants hold the
-        // buffer manager: unregistered here, so the manager, and the spill
-        // directory it removes when it drops, go with the database.
-        #[cfg(feature = "triple-store")]
-        {
-            self.buffer_manager.unregister_consumer("section:RdfStore");
-            self.buffer_manager.unregister_consumer("section:RdfRing");
-        }
-        #[cfg(feature = "cdc")]
-        self.buffer_manager.unregister_consumer("cdc_log");
+        // The buffer manager holds its consumers weakly, so they, the stores
+        // they hold and the manager with its spill directory go with the
+        // database's fields.
     }
 }
 
@@ -4512,10 +4618,11 @@ impl GrafeoDB {
         Open::with_read_store(store, config).map(Self::from_open)
     }
 
-    /// Compacts the database: writes a checkpoint of a persistent database
-    /// (as [`wal_checkpoint()`](Self::wal_checkpoint) does), drops the old
-    /// versions no open transaction can see any more, in every graph (as
-    /// [`gc()`](Self::gc) does), then compresses the property values every
+    /// Compacts the database: drops the old versions no open transaction can
+    /// see any more, in every graph (as [`gc()`](Self::gc) does), writes a
+    /// checkpoint of a persistent database (as
+    /// [`wal_checkpoint()`](Self::wal_checkpoint) does), whose saved vector
+    /// indexes then hold no node the collect took out, then compresses the property values every
     /// graph holds decoded in memory, in a persistent database and in memory
     /// alike, and reports what it did. An in-memory or read-only database
     /// writes no checkpoint.
@@ -4541,8 +4648,9 @@ impl GrafeoDB {
     ///
     /// The errors of [`wal_checkpoint()`](Self::wal_checkpoint): a failed
     /// checkpoint, a commit that did not complete, and the database-closed
-    /// error after `close()`. No version is dropped
-    /// and nothing is compressed when the checkpoint fails. A value the
+    /// error after `close()`; and a failed read of what the collect takes
+    /// out, which leaves the database as it was. When the checkpoint fails, the versions the
+    /// collect dropped stay dropped and nothing is compressed. A value the
     /// encoder cannot hold fails the compression; the row groups compressed
     /// before it stay so.
     pub fn compact(&mut self) -> Result<crate::admin::CompactReport> {
@@ -4794,6 +4902,69 @@ impl GrafeoDB {
         }
     }
 
+    /// The reclamations of deleted rows that ran on the default graph's store and its named
+    /// graphs, by cause (#660, for tests); all zero after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reclaim_counts(&self) -> grafeo_core::graph::rowgroup::ReclaimCounts {
+        self.live_if()
+            .and_then(|open| open.root_store())
+            .map_or_else(Default::default, |store| store.reclaim_counts())
+    }
+
+    /// The rows of the default graph's store that were reclaimed while a compressed column
+    /// still holds a value of theirs (parked), by a walk (#660, for tests); 0 after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn parked_rows(&self) -> usize {
+        self.live_if()
+            .and_then(|open| open.root_store())
+            .map_or(0, |store| store.parked_rows())
+    }
+
+    /// The node and edge rows the default graph's store holds, by a walk: the rows that exist
+    /// and the deleted rows whose data waits (#660, for tests); `(0, 0)` after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn rows_held(&self) -> (usize, usize) {
+        self.live_if()
+            .and_then(|open| open.root_store())
+            .map_or((0, 0), |store| store.rows_held())
+    }
+
+    /// The chunks of `section` in the active image of its database file,
+    /// with their places, in directory order; empty without a file (#713,
+    /// for tests).
+    #[cfg(all(feature = "testing-residency", feature = "grafeo-file"))]
+    #[must_use]
+    pub fn active_section_chunks(
+        &self,
+        section: grafeo_common::storage::SectionType,
+    ) -> Vec<(
+        grafeo_common::storage::ChunkMeta,
+        grafeo_common::storage::ChunkPlace,
+    )> {
+        let Some(fm) = self.live_if().and_then(|open| open.file_manager().cloned()) else {
+            return Vec::new();
+        };
+        fm.read_image(|image| {
+            Ok(image
+                .section_source(section)
+                .map_or_else(Vec::new, |source| {
+                    source
+                        .chunks()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, meta)| source.place(index).map(|place| (*meta, place)))
+                        .collect()
+                }))
+        })
+        .unwrap_or_default()
+    }
+
     /// Returns the underlying (default) row-group store, for admin work
     /// (index management, schema introspection, MVCC internals) and its own
     /// writes, which bypass the WAL, transactions and change capture.
@@ -4813,7 +4984,8 @@ impl GrafeoDB {
     /// # Deprecated
     ///
     /// Its writes skip the WAL, transactions and change capture, so a crash
-    /// or a rollback loses them unnoticed. Write through a session or the
+    /// or a rollback loses them unnoticed, and reads through the database see
+    /// such a write only after the database's next commit. Write through a session or the
     /// direct API and read through [`snapshot`](Self::snapshot). Code that
     /// denies deprecated items no longer builds with it:
     ///
@@ -4944,7 +5116,8 @@ impl GrafeoDB {
     /// graph when they select none), as a committed reader at the current
     /// epoch sees it: the graph the direct API and graph algorithms read.
     /// Every read through it sees that one state while it lives. Holding it keeps the graph alive
-    /// past `close()`, and the spill files it reads stay until it drops.
+    /// past `close()`, and the database file (locked) and the spill files it reads stay until
+    /// it drops.
     ///
     /// # Errors
     ///
@@ -5039,8 +5212,9 @@ impl GrafeoDB {
     /// [`AsOfView::snapshot`](crate::AsOfView::snapshot), and the store
     /// [`Snapshot::shared`](crate::Snapshot::shared) hands out) and the iterators of
     /// [`iter_nodes`](Self::iter_nodes) and [`iter_edges`](Self::iter_edges) read on: holding one
-    /// keeps the graph alive past `close()`, and the spill files it reads stay until it drops.
-    /// They fail with `GRAFEO-T007` from 0.7.0.
+    /// keeps the graph alive past `close()`, and the database file (locked) and the spill files
+    /// it reads stay until it drops. They fail with `GRAFEO-T007` from 0.7.0. What `close()`
+    /// revokes (sessions, transactions, streams, views) holds nothing past it.
     ///
     /// `close()` waits for the statements and calls already in flight, which complete and are
     /// in the final checkpoint. A transaction still open is rolled back and left out of the
@@ -5048,9 +5222,10 @@ impl GrafeoDB {
     /// vector and text indexes are left out and the next open builds them from the data), and
     /// its commit then fails.
     ///
-    /// Dropping the database without `close()` persists it the same way, releases the file
-    /// and, on a persistent database, refuses writes; a session, stream or view still held
-    /// reads on until it is dropped.
+    /// Dropping the database without `close()` persists it the same way and, on a persistent
+    /// database, refuses writes; a session, stream or view still held reads on until it is
+    /// dropped, and keeps the database file locked until then (a second open fails as
+    /// locked).
     ///
     /// # Errors
     ///

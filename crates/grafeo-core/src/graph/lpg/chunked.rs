@@ -1342,6 +1342,7 @@ mod tests {
         let edges = |store: &RowGroupStore| -> Vec<_> {
             let mut edges: Vec<_> = store
                 .all_edges()
+                .map(Result::unwrap)
                 .map(|edge| {
                     (
                         edge.id,

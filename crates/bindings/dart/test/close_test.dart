@@ -226,6 +226,12 @@ void main() {
     stream.close();
     graph.close();
 
+    // The transaction stays alive on purpose: close() revoked it, so it holds
+    // nothing, and the file reopens while it is held, with nothing it wrote.
+    expect(
+      _notClosed({'the held transaction': () => transaction.execute(query)}),
+      isEmpty,
+    );
     final reopened = GrafeoDB.open(path);
     addTearDown(reopened.close);
     expect(

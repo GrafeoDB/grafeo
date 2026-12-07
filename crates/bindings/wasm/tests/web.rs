@@ -644,6 +644,181 @@ fn test_export_signed_requires_key() {
     assert!(db.export_snapshot_signed(b"").is_err());
 }
 
+// ==========================================================================
+// The snapshot size an import takes, `maxSnapshotBytes`
+// ==========================================================================
+
+const MIB: usize = 1024 * 1024;
+
+/// Import options with the given keys and numbers.
+fn import_options(entries: &[(&str, f64)]) -> js_sys::Object {
+    let options = js_sys::Object::new();
+    for (key, value) in entries {
+        js_sys::Reflect::set(&options, &(*key).into(), &(*value).into()).unwrap();
+    }
+    options
+}
+
+/// A database of `nodes` nodes, each with a distinct text of `bytes` bytes.
+fn database_of_texts(nodes: usize, bytes: usize) -> Database {
+    let db = Database::new().expect("create db");
+    for index in 0..nodes {
+        let text = format!("{index:08}{}", "x".repeat(bytes - 8));
+        db.execute(&format!("INSERT (:Blob {{text: '{text}'}})"))
+            .expect("insert");
+    }
+    db
+}
+
+/// A snapshot past the old fixed cap of 128 MiB imports with the defaults,
+/// signed or not, and comes back whole.
+#[wasm_bindgen_test]
+fn test_a_snapshot_past_128_mib_round_trips_with_the_defaults() {
+    let source = database_of_texts(136, MIB);
+    let snapshot = source.export_snapshot().expect("export");
+    let signed = source
+        .export_snapshot_signed(b"Pied Piper")
+        .expect("export signed");
+    drop(source);
+    assert!(snapshot.len() > 128 * MIB, "{} bytes", snapshot.len());
+
+    let restored = Database::import_snapshot(&snapshot, None).expect("import");
+    assert_eq!(restored.node_count().unwrap(), 136);
+    drop(restored);
+    let restored =
+        Database::import_snapshot_signed(&signed, b"Pied Piper", None).expect("import signed");
+    assert_eq!(restored.node_count().unwrap(), 136);
+}
+
+/// By default the cap is the import's memory limit: a snapshot past a small
+/// `memoryLimit` is refused naming the option and the cap, and imports once
+/// `maxSnapshotBytes` lets it, signed or not; a lower `maxSnapshotBytes` is
+/// refused under its own name.
+#[wasm_bindgen_test]
+fn test_the_snapshot_cap_follows_the_memory_limit() {
+    let source = database_of_texts(3, MIB);
+    let snapshot = source.export_snapshot().expect("export");
+    let signed = source
+        .export_snapshot_signed(b"Hooli")
+        .expect("export signed");
+    let small = import_options(&[("memoryLimit", 2.0 * MIB as f64)]);
+    let raised = import_options(&[
+        ("memoryLimit", 2.0 * MIB as f64),
+        ("maxSnapshotBytes", 8.0 * MIB as f64),
+    ]);
+
+    let refused = error_message(
+        Database::import_snapshot(&snapshot, Some(small.clone()))
+            .err()
+            .unwrap(),
+    );
+    assert!(
+        refused.contains("past the memory limit, the default for maxSnapshotBytes (2097152 bytes)"),
+        "{refused}"
+    );
+    let refused = error_message(
+        Database::import_snapshot_signed(&signed, b"Hooli", Some(small))
+            .err()
+            .unwrap(),
+    );
+    assert!(
+        refused.contains("past the memory limit, the default for maxSnapshotBytes (2097152 bytes)"),
+        "{refused}"
+    );
+
+    let lowered = import_options(&[("maxSnapshotBytes", MIB as f64)]);
+    let refused = error_message(
+        Database::import_snapshot(&snapshot, Some(lowered))
+            .err()
+            .unwrap(),
+    );
+    assert!(
+        refused.contains("past maxSnapshotBytes (1048576 bytes)") && !refused.contains("default"),
+        "{refused}"
+    );
+
+    let db = Database::import_snapshot(&snapshot, Some(raised.clone())).expect("import");
+    assert_eq!(db.node_count().unwrap(), 3);
+    let db = Database::import_snapshot_signed(&signed, b"Hooli", Some(raised)).expect("signed");
+    assert_eq!(db.node_count().unwrap(), 3);
+}
+
+/// With no options the cap is the default memory limit, 768 MiB. The
+/// boundary is taken at a 64 KiB `memoryLimit` instead, without allocating
+/// 768 MiB: data of the cap passes it (and fails as no snapshot), a byte more
+/// is refused before it is read.
+#[wasm_bindgen_test]
+fn test_the_default_snapshot_cap_is_the_memory_limit() {
+    assert_eq!(
+        grafeo_common::memory::detect_memory().default_budget(),
+        768 * MIB
+    );
+    let message = error_message(Database::import_snapshot(&[0; 16], None).err().unwrap());
+    assert!(!message.contains("maxSnapshotBytes"), "{message}");
+
+    let capped = import_options(&[("memoryLimit", 65_536.0)]);
+    let mut data = vec![0; 65_536];
+    let message = error_message(
+        Database::import_snapshot(&data, Some(capped.clone()))
+            .err()
+            .unwrap(),
+    );
+    assert!(!message.contains("maxSnapshotBytes"), "{message}");
+    data.push(0);
+    let message = error_message(
+        Database::import_snapshot(&data, Some(capped.clone()))
+            .err()
+            .unwrap(),
+    );
+    assert!(message.contains("65537 bytes"), "{message}");
+    let message = error_message(
+        Database::import_snapshot_signed(&data, b"k", Some(capped))
+            .err()
+            .unwrap(),
+    );
+    assert!(message.contains("65537 bytes"), "{message}");
+}
+
+/// A `maxSnapshotBytes` that is not a positive whole number of bytes is
+/// refused, as the constructor's sizes are.
+#[wasm_bindgen_test]
+fn test_a_bad_snapshot_cap_is_refused() {
+    let source = database_of_texts(1, 16);
+    let snapshot = source.export_snapshot().expect("export");
+    let signed = source.export_snapshot_signed(b"k").expect("export signed");
+    let options = |value: wasm_bindgen::JsValue| {
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"maxSnapshotBytes".into(), &value).unwrap();
+        options
+    };
+    for value in [
+        wasm_bindgen::JsValue::from(0.0),
+        wasm_bindgen::JsValue::from(-1.0),
+        wasm_bindgen::JsValue::from(0.5),
+        wasm_bindgen::JsValue::from(f64::NAN),
+        wasm_bindgen::JsValue::from("8 MiB"),
+    ] {
+        let message = error_message(
+            Database::import_snapshot(&snapshot, Some(options(value.clone())))
+                .err()
+                .unwrap(),
+        );
+        assert!(
+            message.contains("maxSnapshotBytes must be a positive whole number of bytes"),
+            "{value:?}: {message}"
+        );
+        let message = error_message(
+            Database::import_snapshot_signed(&signed, b"k", Some(options(value)))
+                .err()
+                .unwrap(),
+        );
+        assert!(
+            message.contains("maxSnapshotBytes must be a positive whole number of bytes"),
+            "signed: {message}"
+        );
+    }
+}
+
 /// The message of an error a database method returned.
 fn error_message(error: impl Into<wasm_bindgen::JsValue>) -> String {
     js_sys::Error::from(error.into()).message().into()

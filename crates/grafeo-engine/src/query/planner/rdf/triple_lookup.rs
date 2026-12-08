@@ -49,6 +49,9 @@ pub(super) struct PatternLookup {
     /// `(position, input column)` of each position the rows bind (0
     /// subject, 1 predicate, 2 object).
     pub(super) bound: Vec<(usize, usize)>,
+    /// The input column that binds this pattern's `GRAPH ?var`, when the
+    /// pattern has a graph variable bound by the join's other side.
+    pub(super) graph_column: Option<usize>,
     /// Where each column of `scan` goes among the columns the join adds.
     pub(super) targets: Vec<usize>,
 }
@@ -149,6 +152,29 @@ impl TripleLookupOperator {
         }
     }
 
+    /// The term in `column` at `row` of `chunk`, `None` when unbound or not an
+    /// RDF term.
+    fn term_at(
+        &self,
+        chunk: &DataChunk,
+        column: usize,
+        row: usize,
+    ) -> Result<Option<Term>, OperatorError> {
+        let value = chunk
+            .column(column)
+            .and_then(|c| c.get_value(row))
+            .unwrap_or(Value::Null);
+        // An id column holds ids; a value of another kind (a BIND) is
+        // interned, as the scan's terms are.
+        let id = match id_of(&value) {
+            Some(id) => Some(id),
+            None => id_of(&intern_value(&self.terms, Some(value))?),
+        };
+        Ok(id
+            .and_then(|id| self.terms.entry(id))
+            .map(|entry| Term::clone(entry.term())))
+    }
+
     /// The pattern of `lookup` with the terms of row `row` of `chunk` at its
     /// bound positions, `None` for a row with no term there or a term no
     /// triple holds (which no triple of the pattern joins).
@@ -160,20 +186,9 @@ impl TripleLookupOperator {
     ) -> Result<Option<TriplePattern>, OperatorError> {
         let mut pattern = lookup.scan.pattern.clone();
         for &(position, column) in &lookup.bound {
-            let value = chunk
-                .column(column)
-                .and_then(|c| c.get_value(row))
-                .unwrap_or(Value::Null);
-            // An id column holds ids; a value of another kind (a BIND) is
-            // interned, as the scan's terms are.
-            let id = match id_of(&value) {
-                Some(id) => Some(id),
-                None => id_of(&intern_value(&self.terms, Some(value))?),
-            };
-            let Some(entry) = id.and_then(|id| self.terms.entry(id)) else {
+            let Some(term) = self.term_at(chunk, column, row)? else {
                 return Ok(None);
             };
-            let term: Term = Term::clone(entry.term());
             match position {
                 0 => pattern.subject = Some(term),
                 1 => pattern.predicate = Some(term),
@@ -197,10 +212,21 @@ impl TripleLookupOperator {
                 .collect();
             let queued = self.pending.len();
             for lookup in &self.lookups {
+                let graph = match lookup.graph_column {
+                    Some(column) => match self.term_at(chunk, column, row)? {
+                        // A named graph is always an IRI (SPARQL 1.1 sec 13.3);
+                        // a literal, blank node or unbound value matches none.
+                        Some(Term::Iri(iri)) => Some(iri),
+                        _ => continue,
+                    },
+                    None => None,
+                };
                 let Some(pattern) = self.pattern(lookup, chunk, row)? else {
                     continue;
                 };
-                let mut scan = lookup.scan.with_pattern(pattern);
+                let mut scan = lookup
+                    .scan
+                    .with_pattern(pattern, graph.as_ref().map(|iri| iri.as_str()));
                 while let Some(found) = scan.next()? {
                     for at in found.selected_indices() {
                         let mut out = values.clone();

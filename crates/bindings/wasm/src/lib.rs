@@ -2797,11 +2797,14 @@ mod tests {
         }
 
         assert_eq!(db.node_count().unwrap(), 2);
-        let session = db.session();
-        let result = session
-            .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
-            .unwrap();
-        assert_eq!(result.rows().len(), 2);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
+                .unwrap();
+            assert_eq!(result.rows().len(), 2);
+        }
     }
 
     #[test]
@@ -2859,11 +2862,14 @@ mod tests {
         }
 
         assert_eq!(db.node_count().unwrap(), 1);
-        let session = db.session();
-        let result = session
-            .execute("MATCH (p:Person) RETURN p.nickname")
-            .unwrap();
-        assert_eq!(result.rows()[0][0], Value::Null);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (p:Person) RETURN p.nickname")
+                .unwrap();
+            assert_eq!(result.rows()[0][0], Value::Null);
+        }
     }
 
     #[test]
@@ -2943,11 +2949,14 @@ mod tests {
         assert_eq!(db.edge_count().unwrap(), 2);
 
         // Verify data via query
-        let session = db.session();
-        let result = session
-            .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
-            .unwrap();
-        assert_eq!(result.rows().len(), 2);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
+                .unwrap();
+            assert_eq!(result.rows().len(), 2);
+        }
     }
 
     #[test]
@@ -2975,11 +2984,14 @@ mod tests {
         db.create_edge(id, id, "SELF_REF").unwrap();
         assert_eq!(db.edge_count().unwrap(), 1);
 
-        let session = db.session();
-        let result = session
-            .execute("MATCH (n)-[e:SELF_REF]->(n) RETURN n")
-            .unwrap();
-        assert_eq!(result.rows().len(), 1);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (n)-[e:SELF_REF]->(n) RETURN n")
+                .unwrap();
+            assert_eq!(result.rows().len(), 1);
+        }
     }
 
     #[test]
@@ -3042,11 +3054,14 @@ mod tests {
         )
         .unwrap();
 
-        let session = db.session();
-        let result = session
-            .execute("MATCH ()-[e:REL]->() RETURN e.weight, e.label")
-            .unwrap();
-        assert_eq!(result.rows().len(), 1);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH ()-[e:REL]->() RETURN e.weight, e.label")
+                .unwrap();
+            assert_eq!(result.rows().len(), 1);
+        }
     }
 
     // === RDF deserialization tests ===
@@ -3311,6 +3326,40 @@ mod tests {
             assert_eq!(
                 inserted, 1,
                 "duplicates within same batch should be deduped"
+            );
+        }
+
+        #[cfg(feature = "sparql")]
+        #[test]
+        fn sparql_query_runs_without_gql() {
+            use grafeo_core::graph::rdf::{Term, Triple};
+            use grafeo_engine::{Config, GraphModel};
+
+            let db = GrafeoDB::with_config(Config::in_memory().with_graph_model(GraphModel::Rdf))
+                .unwrap();
+            let triples = vec![Triple::new(
+                Term::iri("http://example.org/Alix"),
+                Term::iri("http://example.org/name"),
+                Term::literal("Alix"),
+            )];
+            assert_eq!(db.batch_insert_rdf(triples).unwrap(), 1);
+
+            let result = db
+                .execute_language(
+                    "SELECT ?name WHERE { <http://example.org/Alix> <http://example.org/name> ?name }",
+                    "sparql",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result.rows().len(), 1);
+            assert_eq!(
+                result.rows()[0][0],
+                Value::RdfTerm(std::sync::Arc::new(Term::literal("Alix")))
+            );
+            #[cfg(not(feature = "gql"))]
+            assert!(
+                db.execute("RETURN 1").is_err(),
+                "GQL should not be compiled in without the `gql` feature"
             );
         }
     }

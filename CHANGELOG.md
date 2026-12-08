@@ -8,6 +8,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Added
 
+- **WebAssembly builds can omit GQL and use a lean `rdf-lite` persona**: `grafeo-wasm` no longer enables `grafeo-engine/gql` unconditionally when its own `gql` feature is off, and adds the `rdf-lite` feature (`rdf-model`, `sparql`, `grafeo-engine/regex-lite`) for SPARQL-only browser builds without GQL or GraphQL; all existing personas keep the same features.
 - **`CREATE OR REPLACE GRAPH` replaces a graph in one statement** (ISO/IEC 39075 12.4): the old graph is dropped and the new one created in one change, so a failure or a crash leaves one or the other; it was a syntax error. As `DROP GRAPH` is, it is refused while another open transaction has changes in the graph, and it is refused for a copy of the graph itself (`AS COPY OF` or `LIKE` the same graph).
 - **Results say where their nodes and edges are** (Experimental): `QueryResult::cell_type` and `QueryResult::cell_types`, the Python `cell_type`, the Node.js `cellType`, the `cellTypes` key of WASM `executeRaw*` results and the C `grafeo_result_types_json` give the type each value was built with. A map is a node or an edge exactly where its type says so.
 - **The openCypher TCK runs in every binding's spec tests**: 3,927 scenarios of openCypher 2024.3; the ones Grafeo does not pass yet are listed with their target release in `tests/spec/lpg/cypher/tck/known_failures.toml`.
@@ -102,6 +103,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Fixed
 
+- **`db.info()` reports the database's graph model and compiled `gql` feature**: `DatabaseInfo::mode` now returns `DatabaseMode::Rdf` for RDF databases instead of always returning `DatabaseMode::Lpg`, and `DatabaseInfo::features` includes `"gql"` only when the `gql` feature is compiled in.
 - **Rows cleared between live ones give their memory back**: the collect now frees the property values, edge ends and adjacency offsets of each 2,048-row block a clear leaves without rows, wherever it lies, where 0.6.3 freed only the blocks below the first live row. Clearing and rewriting 2,400 nodes and 4,800 edges ten times beside two that stay keeps the edge ends at 320 KiB and the adjacency at 359 KiB, where they grew to 1.25 MiB and 692 KiB.
 - **A checkpoint reports success once its header is durable**: a failed file trim or WAL segment removal after the new image was safely written made the checkpoint report an error, and the next one could then write over that image's header slot. A failure while the header is written leaves the outcome to the next open (`GRAFEO-S008`).
 - **A large `LIMIT` over a large grouped or sorted result returns its rows**: a `LIMIT` above 65,535 over a grouped or sorted result of more than 65,535 rows panicked in 0.6.3, and now returns its rows.

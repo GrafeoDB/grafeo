@@ -251,6 +251,20 @@ fn a_parked_row_is_in_no_image_a_later_checkpoint_writes() {
     use crate::graph::traits::GraphStore;
 
     let (root, _, jules) = people_in_two_groups();
+    // Rows like Vincent's, enough that compress() encodes the group's columns.
+    for raw in 65_538..65_794 {
+        immediately(
+            &root,
+            &DataOp::CreateNode {
+                id: NodeId::new(raw),
+                labels: labels(&["Person"]),
+                properties: properties(&[
+                    ("name", Value::from("Vincent")),
+                    ("age", Value::Int64(40)),
+                ]),
+            },
+        );
+    }
     root.compress().unwrap();
     let first = checkpoint(&root, None, 1);
     let holds = |image: &Written| {

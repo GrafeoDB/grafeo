@@ -520,9 +520,7 @@ impl Targets {
                 }
                 let scope = |word: usize| chunk_scope(&scoped, first, word);
                 let point = chunk.point()?;
-                if let Some(point) = point
-                    && in_scope * point.rows_per_point_read() < rows.len()
-                {
+                if in_scope * point.rows_per_point_read() < rows.len() {
                     for (word, at) in (0..rows.len().div_ceil(64)).zip((0_u32..).step_by(64)) {
                         let mut bits = scope(word);
                         while bits != 0 {
@@ -541,12 +539,10 @@ impl Targets {
                     continue;
                 }
                 let mut numbers_found = false;
-                let read = point.and_then(|point| {
-                    let forms = self.forms();
-                    point.find_numbers(&forms.integers, &forms.floats, scope, |offset| {
-                        hit(offset);
-                        numbers_found = true;
-                    })
+                let forms = self.forms();
+                let read = point.find_numbers(&forms.integers, &forms.floats, scope, |offset| {
+                    hit(offset);
+                    numbers_found = true;
                 });
                 if let Some(read) = read {
                     answer.compared += read;

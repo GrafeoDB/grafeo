@@ -490,13 +490,11 @@ fn a_checkpoint_with_history_reads_alike_at_every_epoch_of_its_window() {
 }
 
 /// The history a load restores is listed for the collect: a collect at the
-/// section's epoch, then a reclamation once the cold column holding Mia's
-/// values is thawed, leaves the store with the memory of one loaded without
+/// section's epoch, then `compress()`, which thaws the cold column holding
+/// Mia's values, leaves the store with the memory of one loaded without
 /// history.
 #[test]
 fn a_loaded_history_collects_to_the_memory_of_a_load_without_it() {
-    use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
-
     let (store, _, epochs) = gus_ages();
     let caps = ChunkCaps::current();
     let with = loaded(&written(&store, Some(epochs[0]), caps));
@@ -511,8 +509,8 @@ fn a_loaded_history_collects_to_the_memory_of_a_load_without_it() {
     assert_eq!(with.listed_vectors(), without.listed_vectors());
     assert_eq!(with.update_nodes(), 0);
     assert_eq!(committed(&with), committed(&without));
-    // The read thawed the column: the next reclamation clears her row.
-    with.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+    // A read leaves the column cold; compress() thaws it and clears her row.
+    with.compress().unwrap();
     assert_eq!(with.waiting_rows(), (0, 0));
     assert_eq!(with.version_bytes(), without.version_bytes());
 }

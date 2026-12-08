@@ -1097,16 +1097,12 @@ impl Open {
         db.register_section_consumers();
 
         // The indexes the sections did not hold are built from all the data,
-        // now that WAL recovery is done.
-        // They run unrefused: an open never refuses (O1), and a rebuild's
-        // reads of cold columns thaw them whatever the limit.
+        // now that WAL recovery is done. Their reads of cold columns read
+        // the encoded chunks in place, so an open takes no grant for them.
         #[cfg(feature = "grafeo-file")]
         let built_unsaved = loaded_sections.built_unsaved();
         #[cfg(feature = "grafeo-file")]
-        match db.store.clone() {
-            Some(store) => store.with_unrefused(|| db.finish_load(loaded_sections)),
-            None => db.finish_load(loaded_sections),
-        }
+        db.finish_load(loaded_sections);
 
         // With `wal_enabled` off, no WAL of this handle marks or trims the
         // sidecar WAL it replayed: left in place, a crash after a later
@@ -4631,9 +4627,8 @@ impl GrafeoDB {
     /// database file holds them, kept in memory and read without decoding;
     /// a column goes back to its decoded form when it is written, until the
     /// next `compact()`. A column whose old values an open transaction may
-    /// still read stays decoded, as do text and mixed-type columns (they
-    /// cannot be read without decoding them whole). Every read returns what
-    /// it returned before, at every view.
+    /// still read stays decoded, as does one its encoded form would not make
+    /// smaller. Every read returns what it returned before, at every view.
     ///
     /// The database keeps its one store throughout: writes after `compact()`
     /// go through the same path, and to the WAL, as before it, and open

@@ -344,6 +344,50 @@ fn a_reclamation_parks_a_value_only_a_cold_chunk_holds() {
 /// takes the value out.
 #[test]
 fn at_limit_zero_a_delete_after_a_compress_decodes_no_column() {
+    parks_until_a_write_decodes(Value::Int64, Value::Int64(91));
+}
+
+/// As [`at_limit_zero_a_delete_after_a_compress_decodes_no_column`], for a
+/// text column.
+#[test]
+fn a_parked_text_value_leaves_after_a_write() {
+    parks_until_a_write_decodes(
+        |n| Value::from(format!("Amsterdam {n}")),
+        Value::from("Utrecht"),
+    );
+}
+
+/// As [`at_limit_zero_a_delete_after_a_compress_decodes_no_column`], for a
+/// column of lists.
+#[test]
+fn a_parked_list_value_leaves_after_a_write() {
+    parks_until_a_write_decodes(
+        |n| Value::List(vec![Value::Int64(n), Value::from("Gus")].into()),
+        Value::List(vec![Value::Int64(91)].into()),
+    );
+}
+
+/// As [`at_limit_zero_a_delete_after_a_compress_decodes_no_column`], for a
+/// column of values of several kinds.
+#[test]
+fn a_parked_mixed_value_leaves_after_a_write() {
+    parks_until_a_write_decodes(
+        |n| {
+            if n % 2 == 0 {
+                Value::Int64(n)
+            } else {
+                Value::from(format!("Berlin {n}"))
+            }
+        },
+        Value::Float64(9.1),
+    );
+}
+
+/// Parks the row of a deleted node whose `value` only a compressed column
+/// holds; a read of every value leaves it parked and decodes nothing, and
+/// a write of `written` decodes the column, so the next `gc_versions`
+/// takes the value out.
+fn parks_until_a_write_decodes(value: fn(i64) -> Value, written: Value) {
     let store = RowGroupStore::new();
     let ids = store.reserve_node_ids(2_000).unwrap();
     for id in ids.clone() {
@@ -352,7 +396,7 @@ fn at_limit_zero_a_delete_after_a_compress_decodes_no_column() {
             &DataOp::CreateNode {
                 id: NodeId::new(id),
                 labels: labels(&["Person"]),
-                properties: properties(&[("age", Value::Int64(i64::try_from(id % 90).unwrap()))]),
+                properties: properties(&[("age", value(i64::try_from(id % 90).unwrap()))]),
             },
         )
         .unwrap();
@@ -369,23 +413,34 @@ fn at_limit_zero_a_delete_after_a_compress_decodes_no_column() {
     .unwrap();
     store.collect(store.current_epoch());
     assert_eq!(store.reclaim_counts().bound, 1, "the collect reclaimed");
-    assert_eq!(store.parked_rows(), 1, "its age stays in the chunk");
+    assert_eq!(store.parked_rows(), 1, "its value stays in the chunk");
     assert_eq!(
         store.memory().node_columns_bytes,
         cold.node_columns_bytes,
         "no column decoded"
     );
 
+    let seen = committed(&store);
+    store.gc_versions(store.current_epoch());
+    assert_eq!(store.parked_rows(), 1, "a read leaves it parked");
+    assert_eq!(
+        store.memory().node_columns_bytes,
+        cold.node_columns_bytes,
+        "a read decodes no column"
+    );
+    assert_eq!(committed(&store), seen);
+
     immediately(
         &store,
         &DataOp::SetNodeProperty {
             id: NodeId::new(ids.start),
             key: "age".into(),
-            value: Value::Int64(91),
+            value: written,
         },
     )
     .unwrap();
     store.gc_versions(store.current_epoch());
+    assert_eq!(store.parked_rows(), 0, "the write decoded the column");
     assert_eq!(store.waiting_rows(), (0, 0), "gc took the parked value out");
 }
 

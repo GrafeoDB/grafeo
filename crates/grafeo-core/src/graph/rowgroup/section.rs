@@ -4271,10 +4271,10 @@ mod tests {
     }
 
     /// A loaded store keeps its property columns as the file's chunks until
-    /// a write or a read of a complex value needs decoding. Scalar reads
-    /// stay encoded, and writes preserve the column's other rows.
+    /// a write decodes one. Reads of every kind stay encoded, and writes
+    /// preserve the column's other rows.
     #[test]
-    fn loaded_columns_stay_encoded_until_their_first_use() {
+    fn loaded_columns_stay_encoded_until_a_write() {
         use grafeo_common::change::DataOp;
         use grafeo_common::types::{EpochId, PropertyKey};
 
@@ -4328,11 +4328,8 @@ mod tests {
                 .unwrap(),
             Some(Value::from("Mia"))
         );
-        assert_eq!(
-            loaded.cold_columns(),
-            3,
-            "the read decoded the name column alone"
-        );
+        assert_eq!(loaded.cold_columns(), 4, "a string read stays encoded");
+        assert_eq!(loaded.heap_bytes(), cold_bytes);
 
         // A write to the cold age column: Alix's age changes, Gus keeps his.
         let op = DataOp::SetNodeProperty {
@@ -4350,7 +4347,11 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(loaded.cold_columns(), 2);
+        assert_eq!(
+            loaded.cold_columns(),
+            3,
+            "the write decoded the age column alone"
+        );
         let age = PropertyKey::new("age");
         assert_eq!(
             loaded
@@ -4365,7 +4366,7 @@ mod tests {
             Some(Value::Int64(3))
         );
 
-        // Whole entities use the same scalar path; the city string decodes.
+        // Whole entities read through the same point views.
         assert!(loaded.node(alix, ReadView::latest()).unwrap().is_some());
         assert!(
             loaded
@@ -4373,14 +4374,10 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
-            loaded.cold_columns(),
-            1,
-            "the edge's scalar column stays encoded"
-        );
+        assert_eq!(loaded.cold_columns(), 3, "whole entity reads stay encoded");
         assert!(
             loaded.heap_bytes() != cold_bytes,
-            "the decoded columns are counted"
+            "the decoded column is counted"
         );
     }
 

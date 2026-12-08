@@ -1132,7 +1132,7 @@ mod tests {
     }
 
     /// A loaded root's cold columns and chunks include its named graphs',
-    /// and a read of a named graph's node decodes that graph's columns.
+    /// and a read of a named graph's node keeps them encoded.
     #[test]
     fn a_loaded_roots_cold_columns_cover_its_named_graphs() {
         let root = RowGroupStore::new();
@@ -1153,12 +1153,13 @@ mod tests {
         assert_eq!(loaded.cold_columns(), 6);
         assert!(trips.memory().node_cold_bytes > 0);
 
+        let cold = trips.memory();
         assert!(trips.node(vincent, ReadView::latest()).unwrap().is_some());
-        let decoded = trips.memory();
-        assert_eq!(decoded.cold_columns, 1, "the edges' since stays encoded");
-        assert_eq!(decoded.node_cold_bytes, 0);
-        assert!(decoded.edge_cold_bytes > 0);
-        assert_eq!(loaded.cold_columns(), 5);
+        let read = trips.memory();
+        assert_eq!(read.cold_columns, 2, "a read keeps them encoded");
+        assert_eq!(read.node_cold_bytes, cold.node_cold_bytes);
+        assert_eq!(read.edge_cold_bytes, cold.edge_cold_bytes);
+        assert_eq!(loaded.cold_columns(), 6);
         assert_eq!(loaded.heap_bytes(), loaded.memory().total_bytes());
     }
 }

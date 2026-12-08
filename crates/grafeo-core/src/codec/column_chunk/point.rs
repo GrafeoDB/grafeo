@@ -1,19 +1,59 @@
-//! Point reads over fixed-size bodies of already validated column chunks:
-//! the integer, boolean, float and decimal bodies, and the vector body, whose
-//! vectors in one chunk all have the same number of components.
+//! Point reads over the bodies of already validated column chunks: the
+//! integer, boolean, float and decimal bodies and the vector body (whose
+//! vectors in one chunk all have the same number of components) by position,
+//! a dictionary body by its code and entry, and a body of encoded values from
+//! the nearest recorded start (see [`values_step`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use arcstr::ArcStr;
 use bytes::Bytes;
+use grafeo_common::storage::{decode_value, value_end};
 use grafeo_common::types::{Decimal, Value};
 use grafeo_common::utils::error::Result;
 
+use crate::execution::operators::value_utils::ValueKinds;
+use crate::graph::lpg::CompareOp;
+use crate::graph::rowgroup::Bound;
+use crate::graph::traits::compare_for_range;
+
 use super::{
     BitPackedInts, BitVector, ChunkCodec, ChunkHeader, FLAG_EPOCHS, FLAG_ZONE_MAP, HEADER_LEN,
-    check_bitpacked, checked_header, corrupt, presence_words, read_bitmap_body,
+    check_bitpacked, checked_header, corrupt, end_of, presence_words, read_bitmap_body,
     read_bitpacked_body, read_f32_vector_body, read_le_words_body, read_u32, read_zone_map_body,
     take,
 };
+
+/// About how many bytes of values a read of a body of encoded values skips
+/// at most (see [`values_step`]).
+const SKIPPED_BYTES: usize = 256;
+
+/// The most values of a body of encoded values that share one recorded start.
+const MOST_VALUES_PER_START: usize = 64;
+
+/// How many values of a body of `count` encoded values in `bytes` bytes share
+/// one recorded start: the fewest, a power of two, whose average size adds up
+/// to [`SKIPPED_BYTES`], at most [`MOST_VALUES_PER_START`]. Large or nested
+/// values get a start each, small ones one per 64, and the starts stay under
+/// about 1.6% of the body.
+fn values_step(count: usize, bytes: usize) -> usize {
+    // Every value takes at least its tag byte, so `bytes` is not 0 for a value.
+    SKIPPED_BYTES
+        .saturating_mul(count)
+        .div_ceil(bytes.max(1))
+        .next_power_of_two()
+        .clamp(1, MOST_VALUES_PER_START)
+}
+
+/// How many of a dictionary's `entry_count` entries share one recorded start, by the rule of
+/// [`values_step`]: the entries are what `body` (the bytes after the entry count) holds before
+/// the code count and the `count` codes.
+fn dict_step(entry_count: usize, count: usize, body: usize) -> usize {
+    values_step(
+        entry_count,
+        body.saturating_sub(count.saturating_mul(4).saturating_add(4)),
+    )
+}
 
 #[derive(Debug)]
 enum Body {
@@ -31,6 +71,33 @@ enum Body {
         components: Bytes,
         dimensions: usize,
     },
+    /// A dictionary: the codes, a little-endian u32 per value, and where every
+    /// `step`th entry (its u32 length, then its UTF-8) starts in the chunk's
+    /// bytes ([`dict_step`]).
+    Dict {
+        data: Bytes,
+        entries: Box<[usize]>,
+        step: usize,
+        codes: Bytes,
+    },
+    /// Values of any kind, each as the value codec writes it: where every
+    /// `step`th value starts in the chunk's bytes ([`values_step`]), the
+    /// kinds of the values (a null has none), and the bound a thaw of the
+    /// chunk would build, its witnesses the positions of the values.
+    Values {
+        data: Bytes,
+        starts: Box<[usize]>,
+        step: usize,
+        kinds: ValueKinds,
+        bound: Bound,
+    },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many values a read of a body of encoded values decoded and
+    /// skipped on this thread, for the tests of its cost.
+    static VALUES_READ: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[derive(Debug)]
@@ -123,6 +190,12 @@ fn presence_up_to_body(
     } else {
         None
     };
+    past_zone_map_and_epochs(data, header, pos)?;
+    Ok(presence)
+}
+
+/// Moves `*pos`, just past the presence bitmap, past the zone map and epochs after it, to the body.
+fn past_zone_map_and_epochs(data: &Bytes, header: &ChunkHeader, pos: &mut usize) -> Result<()> {
     if header.flags & FLAG_ZONE_MAP != 0 {
         let at = *pos;
         read_zone_map_body(header.codec, data, pos).map_err(|error| corrupt(at, error))?;
@@ -133,7 +206,80 @@ fn presence_up_to_body(
         check_bitpacked(&epochs, header.value_count as usize)
             .map_err(|error| corrupt(at, error))?;
     }
-    Ok(presence)
+    Ok(())
+}
+
+/// What a [`PointView`] of these bytes holds on the heap besides the bytes it shares, as
+/// [`PointView::index_heap_bytes`] gives it once built: read from the counts of the layout, with
+/// no value or entry walked.
+fn index_heap_bytes_of(data: &Bytes, codec: u8, row_count: u32) -> Result<usize> {
+    let header = checked_header(data, codec, row_count)?;
+    let mut pos = HEADER_LEN;
+    let ranks = if header.sparse {
+        let words = presence_words(row_count);
+        pos = pos.saturating_add(words * 8);
+        words * std::mem::size_of::<u32>()
+    } else {
+        0
+    };
+    past_zone_map_and_epochs(data, &header, &mut pos)?;
+    let at = pos;
+    let count = header.value_count as usize;
+    let starts = match header.codec {
+        ChunkCodec::Dict => {
+            let entries = read_u32(data, &mut pos).map_err(|error| corrupt(at, error))? as usize;
+            entries.div_ceil(dict_step(entries, count, data.len().saturating_sub(pos)))
+        }
+        ChunkCodec::Values => {
+            // The values follow their u32 count.
+            count.div_ceil(values_step(count, data.len().saturating_sub(pos + 4)))
+        }
+        _ => 0,
+    };
+    Ok(ranks + starts * std::mem::size_of::<usize>())
+}
+
+/// A chunk's [`PointView`], built at its first read, so an open or a load walks no chunk for it.
+/// What the view holds once built is known from the start, so the account counts the same before
+/// and after a read builds it.
+#[derive(Debug)]
+pub(crate) struct LazyPointView {
+    view: OnceLock<PointView>,
+    /// [`PointView::index_heap_bytes`] of the view to come.
+    index_bytes: usize,
+}
+
+impl LazyPointView {
+    /// The view to come of `data`, a chunk its load or its encoder checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns corruption when the counts of the layout cannot be read.
+    pub(crate) fn new(data: &Bytes, codec: u8, row_count: u32) -> Result<Self> {
+        Ok(Self {
+            view: OnceLock::new(),
+            index_bytes: index_heap_bytes_of(data, codec, row_count)?,
+        })
+    }
+
+    /// The heap bytes it holds with its view, built or not, besides the bytes the view shares.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.index_bytes
+    }
+
+    /// The view of `data`, the bytes it was made for, built at the first call.
+    ///
+    /// # Panics
+    ///
+    /// When the bytes build no view, which a chunk its load decoded or its encoder wrote does.
+    pub(crate) fn get(&self, data: &Bytes, codec: u8, row_count: u32) -> &PointView {
+        self.view.get_or_init(|| {
+            let view = PointView::from_validated(data, codec, row_count)
+                .expect("a chunk its load or its encoder checked builds a point view");
+            debug_assert_eq!(view.index_heap_bytes(), self.index_bytes);
+            view
+        })
+    }
 }
 
 /// The rows of word `word` of a chunk of `row_count` rows that have a value.
@@ -193,30 +339,22 @@ fn find_values<T: Copy, K: Copy + Ord>(
 }
 
 impl PointView {
-    /// Whether a chunk of `codec` gets a view: its values are of one fixed
-    /// size, so a row's value is found without reading the others.
-    pub(crate) fn supports(codec: ChunkCodec) -> bool {
-        !matches!(codec, ChunkCodec::Dict | ChunkCodec::Values)
-    }
-
     /// Builds a view after `decode_column_chunk_bytes` has successfully
     /// validated these exact bytes against this codec and row count (or
     /// over bytes equal to what `encode_column_chunk` wrote, which decode).
     ///
     /// The full decode remains mandatory: it checks value ranges, zone-map
     /// agreement and epoch contents. This constructor only reads the layout
-    /// needed by point access and checks its structural bounds. Unsupported
-    /// codecs return `None` and keep the caller's existing decode path.
+    /// needed by point access and checks its structural bounds: a body of
+    /// encoded values is walked once, each value skipped as the value codec
+    /// reads it.
     ///
     /// # Errors
     ///
     /// Returns corruption when the supplied layout contradicts its header
     /// or does not fit the bytes. This does not perform full validation.
-    pub(crate) fn from_validated(data: &Bytes, codec: u8, row_count: u32) -> Result<Option<Self>> {
+    pub(crate) fn from_validated(data: &Bytes, codec: u8, row_count: u32) -> Result<Self> {
         let header = checked_header(data, codec, row_count)?;
-        if !Self::supports(header.codec) {
-            return Ok(None);
-        }
         let mut pos = HEADER_LEN;
         let presence = presence_up_to_body(data, &header, row_count, &mut pos)?;
         let count = header.value_count as usize;
@@ -274,16 +412,103 @@ impl PointView {
                     dimensions,
                 }
             }
-            ChunkCodec::Dict | ChunkCodec::Values => return Ok(None),
+            ChunkCodec::Dict => {
+                let bad = |error: &'static str| corrupt(at, error);
+                let entry_count = read_u32(data, &mut pos).map_err(bad)? as usize;
+                let step = dict_step(entry_count, count, data.len().saturating_sub(pos));
+                // Every entry takes at least its 4-byte length.
+                let mut entries = Vec::with_capacity(
+                    entry_count
+                        .min(data.len().saturating_sub(pos) / 4)
+                        .div_ceil(step),
+                );
+                for entry in 0..entry_count {
+                    if entry % step == 0 {
+                        entries.push(pos);
+                    }
+                    let length = read_u32(data, &mut pos).map_err(bad)? as usize;
+                    pos = end_of(data, pos, length)
+                        .ok_or_else(|| bad("truncated dictionary entry"))?;
+                }
+                if read_u32(data, &mut pos).map_err(bad)? as usize != count {
+                    return Err(bad("dictionary codes disagree with value count"));
+                }
+                let codes = count
+                    .checked_mul(4)
+                    .and_then(|length| take(data, &mut pos, length))
+                    .ok_or_else(|| bad("truncated dictionary codes"))?;
+                Body::Dict {
+                    data: data.clone(),
+                    entries: entries.into_boxed_slice(),
+                    step,
+                    codes,
+                }
+            }
+            ChunkCodec::Values => {
+                if read_u32(data, &mut pos).map_err(|error| corrupt(at, error))? as usize != count {
+                    return Err(corrupt(at, "encoded values disagree with value count"));
+                }
+                // The values run to the end of the chunk (checked below).
+                let step = values_step(count, data.len().saturating_sub(pos));
+                let mut starts = Vec::with_capacity(count.div_ceil(step));
+                // The value tags seen: one value of each is decoded for its kind.
+                let (mut tags, mut kinds) = (0_u32, ValueKinds::default());
+                // The bound widens as a thawed column's would, until values do
+                // not order; `extremes` holds its witnesses' values, least first.
+                let mut bound = Bound::Empty;
+                let mut extremes = [Value::Null, Value::Null];
+                for index in 0..count {
+                    if index % step == 0 {
+                        starts.push(pos);
+                    }
+                    let start = pos;
+                    pos = value_end(data, pos).map_err(|error| corrupt(start, error))?;
+                    // A tag past the set's bits is read as new each time.
+                    let tag = 1_u32.checked_shl(u32::from(data[start]));
+                    let new_kind = tag.is_none_or(|tag| tags & tag == 0);
+                    if !new_kind && bound == Bound::Any {
+                        continue;
+                    }
+                    let value = decode_value(data, &mut start.clone())
+                        .map_err(|error| corrupt(start, error))?;
+                    if new_kind {
+                        tags |= tag.unwrap_or(0);
+                        kinds = kinds.union(ValueKinds::of(&value));
+                    }
+                    let least = match bound {
+                        Bound::Range { min, .. } => min,
+                        Bound::Empty | Bound::Any => None,
+                    };
+                    bound = bound.widened_by(start, |_, witness| {
+                        let extreme = &extremes[usize::from(Some(witness) != least)];
+                        compare_for_range(&value, extreme)
+                    });
+                    if let Bound::Range { min, max } = bound {
+                        if min == Some(start) {
+                            extremes[0] = value.clone();
+                        }
+                        if max == Some(start) {
+                            extremes[1] = value;
+                        }
+                    }
+                }
+                Body::Values {
+                    data: data.clone(),
+                    starts: starts.into_boxed_slice(),
+                    step,
+                    kinds,
+                    bound,
+                }
+            }
         };
         if pos != data.len() {
             return Err(corrupt(pos, "bytes after the end of the values"));
         }
-        Ok(Some(Self {
+        Ok(Self {
             row_count,
             presence,
             body,
-        }))
+        })
     }
 
     /// Whether the row at offset `row` has a value, read from the presence
@@ -320,6 +545,9 @@ impl PointView {
             (Body::Packed(_) | Body::Int64(_), None) => 6,
             (Body::Packed(_) | Body::Int64(_), Some(_)) => 10,
             (Body::Float64(_), _) => 20,
+            // Not measured: a read skips half a step on average and decodes one
+            // value, where a whole decode costs one a row.
+            (Body::Values { step, .. }, _) => step / 2 + 1,
             _ => 16,
         }
     }
@@ -353,6 +581,37 @@ impl PointView {
                     .map(|component| f32::from_le_bytes(*component))
                     .collect();
                 Some(Value::Vector(vector))
+            }
+            Body::Dict {
+                data,
+                entries,
+                step,
+                codes,
+            } => {
+                let code = u32::from_le_bytes(*codes.as_chunks::<4>().0.get(index)?) as usize;
+                let mut pos = *entries.get(code / step)?;
+                for _ in 0..code % step {
+                    let length = read_u32(data, &mut pos).ok()? as usize;
+                    pos = end_of(data, pos, length)?;
+                }
+                let length = read_u32(data, &mut pos).ok()? as usize;
+                let entry = std::str::from_utf8(data.get(pos..end_of(data, pos, length)?)?).ok()?;
+                Some(Value::String(ArcStr::from(entry)))
+            }
+            Body::Values {
+                data, starts, step, ..
+            } => {
+                let mut pos = *starts.get(index / step)?;
+                let skips = index % step;
+                for _ in 0..skips {
+                    pos = value_end(data, pos).ok()?;
+                }
+                #[cfg(test)]
+                VALUES_READ.with(|read| {
+                    let (decoded, skipped) = read.get();
+                    read.set((decoded + 1, skipped + skips));
+                });
+                decode_value(data, &mut pos).ok()
             }
         }
     }
@@ -412,12 +671,41 @@ impl PointView {
         }
     }
 
-    /// Owned rank-index bytes, excluding shared encoded backing and inline fields.
-    /// Dense chunks allocate no index; the largest sparse index is 4 KiB.
+    /// The kinds of a body of encoded values (a null has none), `None` for
+    /// any other body.
+    pub(crate) fn value_kinds(&self) -> Option<ValueKinds> {
+        match &self.body {
+            Body::Values { kinds, .. } => Some(*kinds),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of a body of encoded values may meet `value` by `op`,
+    /// by its bound as a thawed column's answers; any other body may.
+    pub(crate) fn might_match(&self, op: CompareOp, value: &Value) -> bool {
+        match &self.body {
+            Body::Values { data, bound, .. } => bound.might_match(op, |witness| {
+                let extreme = decode_value(data, &mut witness.clone()).ok()?;
+                compare_for_range(value, &extreme)
+            }),
+            _ => true,
+        }
+    }
+
+    /// Owned index bytes, excluding shared encoded backing and inline fields:
+    /// the rank index of a sparse chunk (at most 4 KiB) and the recorded starts
+    /// of a dictionary's entries and of a body of encoded values.
     pub(crate) fn index_heap_bytes(&self) -> usize {
-        self.presence
+        let ranks = self
+            .presence
             .as_ref()
-            .map_or(0, |presence| std::mem::size_of_val(&*presence.before))
+            .map_or(0, |presence| std::mem::size_of_val(&*presence.before));
+        let starts = match &self.body {
+            Body::Dict { entries, .. } => std::mem::size_of_val(&**entries),
+            Body::Values { starts, .. } => std::mem::size_of_val(&**starts),
+            _ => 0,
+        };
+        ranks + starts
     }
 }
 
@@ -514,9 +802,12 @@ mod tests {
         let (codec, encoded) = encode_column_chunk(rows, values, epochs).unwrap();
         let data = Bytes::from(encoded);
         let decoded = decode_column_chunk_bytes(&data, codec.to_byte(), rows).unwrap();
-        let view = PointView::from_validated(&data, codec.to_byte(), rows)
-            .unwrap()
-            .expect("a supported fixed-size codec");
+        let view = PointView::from_validated(&data, codec.to_byte(), rows).unwrap();
+        // The counts give what the built view holds.
+        assert_eq!(
+            index_heap_bytes_of(&data, codec.to_byte(), rows).unwrap(),
+            view.index_heap_bytes()
+        );
         // The view owns shared backing even after the input handle is dropped.
         drop(data);
         let mut expected = decoded.values.iter().peekable();
@@ -648,26 +939,233 @@ mod tests {
         encoded.extend_from_slice(&0f32.to_le_bytes());
         let data = Bytes::from(encoded);
         assert!(PointView::from_validated(&data, codec.to_byte(), 2).is_err());
-        assert!(PointView::supports(ChunkCodec::Float32Vector));
-        assert!(!PointView::supports(ChunkCodec::Dict));
-        assert!(!PointView::supports(ChunkCodec::Values));
     }
 
+    /// `rows` rows, the ones `kept` keeps, with the value `value(row)`.
+    fn rows_of(
+        rows: u32,
+        kept: impl Fn(u32) -> bool,
+        value: impl Fn(u32) -> Value,
+    ) -> Vec<(u32, Value)> {
+        (0..rows)
+            .filter(|row| kept(*row))
+            .map(|row| (row, value(row)))
+            .collect()
+    }
+
+    /// A dictionary chunk reads each row's string from its code, dense and
+    /// sparse, across presence words (rows 0, 63, 64 and the last), the empty
+    /// string and non-ASCII text included; its index is one start per step of entries.
     #[test]
-    fn point_complex_codecs_keep_the_decode_fallback() {
-        for value in [
-            Value::from("dictionary"),
-            Value::Null,
-            Value::List(vec![vector(&[1.0, 2.0])].into()),
+    fn point_dictionaries_match_full_decoder() {
+        let names = ["Alix", "", "Kraków", "Gus"];
+        let name = |row: u32| Value::from(names[row as usize % names.len()]);
+        let (codec, _) = encode_column_chunk(3, &rows_of(3, |_| true, name), None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        let dense = parity(130, &rows_of(130, |_| true, name), None);
+        // Four short entries share one start.
+        assert_eq!(dense.index_heap_bytes(), std::mem::size_of::<usize>());
+        let sparse = rows_of(
+            2_048,
+            |row| row % 3 != 1 || [63, 64, 2_047].contains(&row),
+            name,
+        );
+        assert!(sparse.iter().any(|(row, _)| *row == 0));
+        parity(2_048, &sparse, None);
+        parity(1, &[(0, Value::from(""))], None);
+    }
+
+    /// A dictionary of distinct strings keeps one start per step of entries, by the rule of
+    /// encoded values, so its index stays a small share of its body; every row reads its own
+    /// entry, the first, the last and those within a step, short entries and entries of 256
+    /// bytes or more (a start each).
+    #[test]
+    fn a_dictionary_of_distinct_strings_keeps_a_start_per_step() {
+        let short = |row: u32| Value::from(format!("city {row}").as_str());
+        let long = |row: u32| Value::from(format!("{row:0>300}").as_str());
+        for (name, rows, value, at_most) in [
+            (
+                "short",
+                2_000_u32,
+                &short as &dyn Fn(u32) -> Value,
+                2_000 / 16,
+            ),
+            ("long", 40, &long, 40),
         ] {
-            let (codec, encoded) = encode_column_chunk(1, &[(0, value)], None).unwrap();
-            let data = Bytes::from(encoded);
-            decode_column_chunk_bytes(&data, codec.to_byte(), 1).unwrap();
+            let values = rows_of(rows, |_| true, value);
+            let (codec, bytes) = encode_column_chunk(rows, &values, None).unwrap();
+            assert_eq!(codec, ChunkCodec::Dict, "{name}");
+            let view = parity(rows, &values, None);
+            let Body::Dict { entries, step, .. } = &view.body else {
+                panic!("{name}: a dictionary view");
+            };
+            assert_eq!(entries.len(), (rows as usize).div_ceil(*step), "{name}");
+            assert!(entries.len() <= at_most, "{name}: {} starts", entries.len());
             assert!(
-                PointView::from_validated(&data, codec.to_byte(), 1)
-                    .unwrap()
-                    .is_none()
+                view.index_heap_bytes() * 30 < bytes.len(),
+                "{name}: {} index bytes for {} bytes",
+                view.index_heap_bytes(),
+                bytes.len()
             );
         }
+    }
+
+    /// The step and the starts of a view of encoded values.
+    fn values_index(view: &PointView) -> (usize, usize) {
+        let Body::Values { starts, step, .. } = &view.body else {
+            panic!("a view of encoded values");
+        };
+        (*step, starts.len())
+    }
+
+    /// A step adds up to about 256 bytes of values: one value a start for
+    /// values of 256 bytes or more, 32 for 9-byte ones, at most 64.
+    #[test]
+    fn a_values_step_covers_about_256_bytes() {
+        assert_eq!(values_step(64, 64 * 1_000), 1);
+        assert_eq!(values_step(100, 100 * 256), 1);
+        assert_eq!(values_step(100, 100 * 255), 2);
+        assert_eq!(values_step(100, 100 * 128), 2);
+        assert_eq!(values_step(64, 64 * 9), 32);
+        assert_eq!(values_step(64, 64), 64);
+        assert_eq!(values_step(0, 0), 1);
+    }
+
+    /// Values of mixed kinds (strings, nulls, lists, maps, vectors of
+    /// different lengths, integers) read each row's value after skipping
+    /// fewer than a step of others, dense and sparse, at rows 0, 63, 64 and
+    /// the last; the index is one start a step.
+    #[test]
+    fn point_encoded_values_match_full_decoder() {
+        let value = |row: u32| match row % 7 {
+            0 => Value::from(format!("Amsterdam {row}")),
+            1 => Value::Null,
+            2 => Value::List(vec![Value::Int64(i64::from(row)), Value::from("")].into()),
+            3 => Value::from(""),
+            4 => vector(&[f32::from(u16::try_from(row % 300).unwrap()); 3][..=(row as usize % 3)]),
+            5 => Value::Int64(-i64::from(row)),
+            _ => Value::Map(Arc::new(
+                [(
+                    grafeo_common::types::PropertyKey::new("city"),
+                    Value::from("Prague"),
+                )]
+                .into_iter()
+                .collect(),
+            )),
+        };
+        let (codec, _) = encode_column_chunk(7, &rows_of(7, |_| true, value), None).unwrap();
+        assert_eq!(codec, ChunkCodec::Values);
+        let dense = parity(200, &rows_of(200, |_| true, value), None);
+        let (step, starts) = values_index(&dense);
+        assert_eq!(starts, 200_usize.div_ceil(step));
+        assert_eq!(
+            dense.index_heap_bytes(),
+            starts * std::mem::size_of::<usize>()
+        );
+        let large = |row: u32| {
+            let text = Value::from("x".repeat(300 + row as usize));
+            match row % 2 {
+                0 => text,
+                _ => Value::List(vec![text].into()),
+            }
+        };
+        let large = parity(130, &rows_of(130, |_| true, large), None);
+        assert_eq!(
+            values_index(&large),
+            (1, 130),
+            "a start for each large value"
+        );
+        let sparse = rows_of(
+            4_096,
+            |row| row % 5 < 2 || [63, 64, 4_095].contains(&row),
+            value,
+        );
+        let epochs: Vec<u64> = (1..=sparse.len() as u64).collect();
+        parity(4_096, &sparse, Some(&epochs));
+        parity(1, &[(0, Value::Null)], None);
+    }
+
+    /// A read of every row of a body of encoded values decodes one value a
+    /// row and skips the values before it since the last recorded start:
+    /// fewer than a step a read, never the chunk.
+    #[test]
+    fn point_encoded_values_decode_one_value_a_row() {
+        let rows = 1_000;
+        let mixed = |row: u32| match row % 2 {
+            0 => Value::from(format!("Gus {row}")),
+            _ => Value::Int64(i64::from(row)),
+        };
+        let values = rows_of(rows, |_| true, mixed);
+        let (codec, encoded) = encode_column_chunk(rows, &values, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Values);
+        let view = PointView::from_validated(&Bytes::from(encoded), codec.to_byte(), rows).unwrap();
+        let (step, _) = values_index(&view);
+        assert!(step > 1, "small values share a start: {step}");
+        VALUES_READ.with(|read| read.set((0, 0)));
+        for row in 0..rows {
+            let before = VALUES_READ.with(std::cell::Cell::get);
+            assert_eq!(view.get(row), Some(values[row as usize].1.clone()));
+            let after = VALUES_READ.with(std::cell::Cell::get);
+            assert_eq!(after.0 - before.0, 1, "one value decoded for row {row}");
+            assert_eq!(
+                after.1 - before.1,
+                row as usize % step,
+                "skipped for row {row}"
+            );
+        }
+    }
+
+    /// A dictionary or a body of encoded values whose lengths or counts point
+    /// past its bytes is refused as corruption, not read past.
+    #[test]
+    fn point_crafted_offsets_and_lengths_are_refused() {
+        let refused = |codec: ChunkCodec, encoded: Vec<u8>, rows: u32, case: &str| {
+            let error = PointView::from_validated(&Bytes::from(encoded), codec.to_byte(), rows)
+                .expect_err(case);
+            assert!(
+                error.to_string().contains("column chunk"),
+                "{case}: {error}"
+            );
+        };
+        let names = rows_of(
+            2,
+            |_| true,
+            |row| Value::from(["Mia", "Vincent"][row as usize]),
+        );
+        let (codec, dict) = encode_column_chunk(2, &names, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        // The body ends with the code count and two codes; the entries lie before them.
+        let codes_at = dict.len() - 12;
+        let mut longer = dict.clone();
+        longer[codes_at..codes_at + 4].copy_from_slice(&3u32.to_le_bytes());
+        refused(codec, longer, 2, "more codes than values");
+        let mut cut = dict.clone();
+        cut.truncate(dict.len() - 2);
+        refused(codec, cut, 2, "truncated codes");
+        let entry = dict.windows(3).rposition(|bytes| bytes == b"Mia").unwrap() - 4;
+        let mut past = dict.clone();
+        past[entry..entry + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        refused(codec, past, 2, "an entry past the bytes");
+
+        let mixed = [(0, Value::from("Jules")), (1, Value::Int64(3))];
+        let (codec, values) = encode_column_chunk(2, &mixed, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Values);
+        let string = values
+            .windows(5)
+            .rposition(|bytes| bytes == b"Jules")
+            .unwrap()
+            - 4;
+        let mut past = values.clone();
+        past[string..string + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        refused(codec, past, 2, "a string past the bytes");
+        let mut bad_tag = values.clone();
+        bad_tag[string - 1] = 0xFF;
+        refused(codec, bad_tag, 2, "an unknown value tag");
+        let mut cut = values.clone();
+        cut.truncate(values.len() - 1);
+        refused(codec, cut, 2, "a truncated value");
+        let mut extra = values;
+        extra.push(0);
+        refused(codec, extra, 2, "bytes after the values");
     }
 }

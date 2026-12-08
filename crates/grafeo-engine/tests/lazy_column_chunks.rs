@@ -593,8 +593,7 @@ fn a_load_that_meets_damage_leaves_the_file_as_it_was_at_the_close() {
 
 /// A column chunk loaded from the file is charged to the database's graph storage, as an
 /// open's chunks are, until it is dropped again: a whole row read loads chunks its columns read
-/// through point views, which stay chunks, and dropping them gives their charge back. (A chunk
-/// without a point view thaws its column, which the column's own grant holds.)
+/// through point views, which stay chunks, and dropping them gives their charge back.
 #[test]
 fn a_loaded_column_chunk_is_charged_until_it_is_dropped() {
     use grafeo_common::memory::buffer::MemoryRegion;
@@ -818,14 +817,13 @@ fn a_range_scan_loads_only_the_chunks_it_overlaps() {
     );
 }
 
-/// The same over `id`, whose codec has no point views: the projection's first point read thaws
-/// the column, which loads every chunk. Which of a kept decoded chunk, point views for these
-/// codecs or a per-read cache fixes it is decided with eviction, where on-file chunks first meet
-/// production reads.
+/// The same over `id`, a column of integers: as over `pop`, the store's range read prunes by no
+/// zone map of a chunk on file, so every chunk of the group loads; the pruning comes with
+/// eviction.
 #[test]
-fn a_range_scan_over_a_codec_without_point_views_loads_only_the_chunks_it_overlaps() {
+fn a_range_scan_over_integers_loads_only_the_chunks_it_overlaps() {
     xfail(
-        "lazy column chunks: a range scan over a column without point views loads only the chunks it overlaps",
+        "lazy column chunks: a range scan over integers loads only the chunks it overlaps",
         "#713 (eviction), fix in 0.6.4",
         || assert_range_scans_load_only_what_they_overlap("id", |city| city.to_string()),
     );
@@ -837,8 +835,7 @@ fn a_range_scan_over_a_codec_without_point_views_loads_only_the_chunks_it_overla
 
 /// Store writes after a lazy open, one per op kind, each after a checkpoint and a drop, so every
 /// part it meets is on file. A write loads every on-file chunk of each column its op reads or
-/// writes in the row's group (a write thaws the whole column, and so may a string read without a
-/// point view). Cities 20 and 21 sit in the first group, city 65,560 in the second; none holds a
+/// writes in the row's group (a write thaws the whole column). Cities 20 and 21 sit in the first group, city 65,560 in the second; none holds a
 /// vector.
 #[test]
 fn a_writes_loads_are_its_ops_parts_and_the_ruled_superset() {

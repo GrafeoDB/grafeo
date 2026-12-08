@@ -20,13 +20,12 @@ graphs work the same before and after it. `recompact()` (Rust) is a deprecated a
 `compact()`.
 
 Compression encodes each row group's property columns as a database file holds them, kept
-in memory: numbers, booleans and the like are read from the encoded form without decoding
-it, so the memory they take drops, in a database file and in memory alike. Every read
-returns what it returned before, at every point in time a transaction or a time-travel read
-looks at. A column goes back to its decoded form when it is written, until the next
-`compact()`. A column whose earlier values an open transaction may still read stays
-decoded, and so do text and mixed-type columns, which cannot be read without decoding them
-whole.
+in memory: values of every kind are read from the encoded form without decoding it, so the
+memory they take drops, in a database file and in memory alike. Every read returns what it
+returned before, at every point in time a transaction or a time-travel read looks at. A
+column goes back to its decoded form when it is written, until the next `compact()`. A
+column whose earlier values an open transaction may still read stays decoded, and so does
+one its encoded form would not make smaller.
 
 === "Python"
 

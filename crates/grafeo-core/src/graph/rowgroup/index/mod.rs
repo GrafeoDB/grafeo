@@ -625,7 +625,7 @@ impl Inner {
                 .filter_map(|(_, kept)| kept.clone());
             Ok(group
                 .columns
-                .get_unthawed(key, row)?
+                .get(key, row)?
                 .into_iter()
                 .chain(kept)
                 .collect())

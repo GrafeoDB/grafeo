@@ -8,9 +8,7 @@
 //! Q9). What snapshot isolation needs stays: a column with update chains
 //! stays hot, as the readers that must not see a write read the values the
 //! chains kept (a cold column holds none), so compressing after a collect
-//! takes every column no open reader still needs the chains of; a column
-//! whose chunks would have no point view (strings, values of several kinds)
-//! stays hot too, as its first read would decode it back. The rows' version
+//! takes every column no open reader still needs the chains of. The rows' version
 //! info is not touched: a collect folds it. Each node row group also merges
 //! its adjacency deltas, dropping the edges a collect took out.
 //!
@@ -35,9 +33,6 @@ pub struct CompressReport {
     pub columns: usize,
     /// The columns it left hot for their update chains.
     pub kept_with_chains: usize,
-    /// The columns it left hot because their chunks would have no point
-    /// view.
-    pub kept_unsupported: usize,
     /// The heap bytes the encoded columns held, less what their chunks hold
     /// (an estimate, as the store's memory figures are).
     pub freed_bytes: usize,
@@ -48,14 +43,12 @@ impl CompressReport {
         self.rows += other.rows;
         self.columns += other.columns;
         self.kept_with_chains += other.kept_with_chains;
-        self.kept_unsupported += other.kept_unsupported;
         self.freed_bytes += other.freed_bytes;
     }
 
     fn count(&mut self, compressed: &Compressed, rows: usize) {
         self.columns += compressed.columns;
         self.kept_with_chains += compressed.kept_with_chains;
-        self.kept_unsupported += compressed.kept_unsupported;
         self.freed_bytes += compressed.freed_bytes;
         if compressed.columns > 0 {
             self.rows += rows;

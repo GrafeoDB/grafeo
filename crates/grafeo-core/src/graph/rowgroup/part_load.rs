@@ -779,8 +779,15 @@ fn evict_whole_parts<T: Send + 'static>(
 impl super::NodeGroup {
     /// Drops its clean parts back to the file (a group read as one only
     /// when nothing of it is listed, or with `whole` set: the reload mode);
-    /// how many parts it dropped, `Whole` counted once.
-    fn evict_clean(&mut self, whole: bool, published: u64, dropped: &mut Dropped) -> usize {
+    /// how many parts it dropped, `Whole` counted once. A column it drops
+    /// reports its next thaw to `thaws`.
+    fn evict_clean(
+        &mut self,
+        whole: bool,
+        published: u64,
+        dropped: &mut Dropped,
+        thaws: &super::account::ThawSink,
+    ) -> usize {
         // A dead row's data is not the file's: its group stays until the
         // reclamation took it out. A parked row's values are in no image a
         // checkpoint that took the marks after its park wrote; once one is
@@ -792,7 +799,7 @@ impl super::NodeGroup {
         {
             return 0;
         }
-        let evicted = self.evict_parts(whole, dropped);
+        let evicted = self.evict_parts(whole, dropped, thaws);
         if evicted > 0 {
             forget_parked_on_file(&mut self.parked, &mut self.columns);
         }
@@ -800,7 +807,12 @@ impl super::NodeGroup {
     }
 
     /// What [`evict_clean`](Self::evict_clean) drops once the group may go.
-    fn evict_parts(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
+    fn evict_parts(
+        &mut self,
+        whole: bool,
+        dropped: &mut Dropped,
+        thaws: &super::account::ThawSink,
+    ) -> usize {
         if self.whole.is_some() {
             if !(whole || self.listed == 0)
                 || !self.versions.is_resident()
@@ -838,7 +850,7 @@ impl super::NodeGroup {
         if !self.marks.adjacency_changed(false) {
             evicted += usize::from(evict_part(&mut self.incoming, dropped));
         }
-        evicted += self.columns.evict_chunks(dropped);
+        evicted += self.columns.evict_chunks(dropped, thaws);
         self.label_bytes = self.label_bytes_now();
         evicted
     }
@@ -847,7 +859,13 @@ impl super::NodeGroup {
 #[cfg(feature = "testing-residency")]
 impl super::EdgeGroup {
     /// As [`NodeGroup::evict_clean`](super::NodeGroup).
-    fn evict_clean(&mut self, whole: bool, published: u64, dropped: &mut Dropped) -> usize {
+    fn evict_clean(
+        &mut self,
+        whole: bool,
+        published: u64,
+        dropped: &mut Dropped,
+        thaws: &super::account::ThawSink,
+    ) -> usize {
         // A dead row's data is not the file's: its group stays until the
         // reclamation took it out. A parked row's values are in no image a
         // checkpoint that took the marks after its park wrote; once one is
@@ -859,7 +877,7 @@ impl super::EdgeGroup {
         {
             return 0;
         }
-        let evicted = self.evict_parts(whole, dropped);
+        let evicted = self.evict_parts(whole, dropped, thaws);
         if evicted > 0 {
             forget_parked_on_file(&mut self.parked, &mut self.columns);
         }
@@ -867,7 +885,12 @@ impl super::EdgeGroup {
     }
 
     /// What [`evict_clean`](Self::evict_clean) drops once the group may go.
-    fn evict_parts(&mut self, whole: bool, dropped: &mut Dropped) -> usize {
+    fn evict_parts(
+        &mut self,
+        whole: bool,
+        dropped: &mut Dropped,
+        thaws: &super::account::ThawSink,
+    ) -> usize {
         if self.whole.is_some() {
             if !(whole || self.listed == 0)
                 || !self.versions.is_resident()
@@ -889,7 +912,7 @@ impl super::EdgeGroup {
         }
         let mut evicted = usize::from(evict_part(&mut self.versions, dropped));
         evicted += usize::from(evict_part(&mut self.ends, dropped));
-        evicted += self.columns.evict_chunks(dropped);
+        evicted += self.columns.evict_chunks(dropped, thaws);
         evicted
     }
 }
@@ -924,14 +947,16 @@ impl Inner {
         // thaws included, which its columns' count leaves out.
         let mut evicted = 0;
         let published = self.marks_published;
+        let thaws = self.account.sink(Table::Nodes);
         for group in self.nodes.values_mut() {
             let held = group.walk_lines();
-            evicted += group.evict_clean(whole, published, dropped);
+            evicted += group.evict_clean(whole, published, dropped, &thaws);
             self.account.moved(&held, &group.walk_lines());
         }
+        let thaws = self.account.sink(Table::Edges);
         for group in self.edges.values_mut() {
             let held = group.walk_lines();
-            evicted += group.evict_clean(whole, published, dropped);
+            evicted += group.evict_clean(whole, published, dropped, &thaws);
             self.account.moved(&held, &group.walk_lines());
         }
         self.on_file += evicted;

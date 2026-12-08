@@ -4,9 +4,9 @@
 //! walk); earlier writes stay, and inside a transaction the failed statement is undone and the
 //! transaction stays usable. Every way a write grows the store is refused the same way: a node
 //! with each value kind, an edge, a label, a property, a merge, the bulk loads, an index build,
-//! SPARQL and the RDF loads. Reads keep working, a thaw that cannot get a grant reads the cold
-//! form, WAL replay never refuses, and a database over its limit opens with a warning and reads
-//! (writes that need memory refused until the limit is raised).
+//! SPARQL and the RDF loads. Reads keep working and read cold columns in place, WAL replay
+//! never refuses, and a database over its limit opens with a warning and reads (writes that need
+//! memory refused until the limit is raised).
 //!
 //! The per-query limit and the spill pairs are in `memory_query_limit`.
 //!
@@ -603,10 +603,11 @@ fn a_result_past_the_memory_limit_is_refused_and_streams() {
     db.close().unwrap();
 }
 
-/// A read that would thaw a column without a grant for it reads the cold form: the same rows,
-/// for a Dict chunk (the status) and a Values chunk (the text), by scan, lookup and point read.
+/// A read keeps a column cold whatever the limit and reads the same rows over it as under a
+/// roomy one, for a Dict chunk (the status) and a Values chunk (the text), by scan, lookup and
+/// point read.
 #[test]
-fn a_thaw_without_a_grant_reads_the_cold_form() {
+fn a_read_over_the_limit_reads_the_cold_form() {
     let dir = tempfile::tempdir().unwrap();
     let path = file_with_data(dir.path(), true);
     let open = |limit: usize| {

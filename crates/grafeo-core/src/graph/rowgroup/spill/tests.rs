@@ -89,7 +89,8 @@ fn embedding_of(id: u64) -> Value {
 
 /// Items in two row groups: ids `0..4_100` (three vectors of rows of the
 /// first group), and two in the second; each with a name, a rank and an
-/// embedding, every seventh without an embedding.
+/// embedding, every seventh without an embedding, and a note of mixed kinds
+/// (see [`note_of`]).
 fn items(store: &RowGroupStore) -> Vec<NodeId> {
     let reserved = store.reserve_node_ids(ROWS_PER_GROUP + 4).unwrap();
     assert_eq!(reserved.start, 0);
@@ -107,6 +108,9 @@ fn items(store: &RowGroupStore) -> Vec<NodeId> {
             if id % 7 != 3 {
                 values.push(("embedding", embedding_of(id)));
             }
+            if let Some(note) = note_of(id) {
+                values.push(("note", note));
+            }
             DataOp::CreateNode {
                 id: NodeId::new(id),
                 labels: labels(&["Item"]),
@@ -123,6 +127,18 @@ fn items(store: &RowGroupStore) -> Vec<NodeId> {
     )
     .unwrap();
     ids.into_iter().map(NodeId::new).collect()
+}
+
+/// The note of item `id`: a string (an empty one too), an integer, a list
+/// of a string and a null, or none.
+fn note_of(id: u64) -> Option<Value> {
+    match id % 5 {
+        0 => Some(Value::from(format!("Jules {id}"))),
+        1 => Some(Value::from("")),
+        2 => Some(Value::Int64(i64::try_from(id).unwrap())),
+        3 => Some(Value::List(vec![Value::from("Mia"), Value::Null].into())),
+        _ => None,
+    }
 }
 
 /// Spills the embeddings into `files`.
@@ -160,7 +176,7 @@ fn a_spilled_column_reads_every_row_from_its_files_and_stays_spilled() {
 
     let report = spill(&store, &files);
     assert_eq!(report.spilled_groups, 2, "{report:?}");
-    assert_eq!((report.kept_with_chains, report.kept_unsupported), (0, 0));
+    assert_eq!(report.kept_with_chains, 0);
     assert_eq!(
         (files.written(), files.live()),
         (2, 2),
@@ -252,25 +268,43 @@ fn the_newest_row_group_stays_in_memory_and_takes_its_writes() {
     assert_embeddings(&store, &ids, "after the write");
 }
 
-/// A string column stays in memory: its chunks would have no point view,
-/// so its first read would decode it back; and a key no node has spills
-/// nothing.
+/// A string column and a column of mixed kinds spill like any other and
+/// read back exact, staying spilled; a key no node has spills nothing.
 #[test]
-fn a_column_without_point_views_stays_in_memory() {
+fn string_and_mixed_columns_spill_and_read_back_exact() {
     let store = RowGroupStore::new();
     items(&store);
+    let before = committed(&store);
     let files = Files::default();
-    let (report, result) = store.spill_node_property_column(&PropertyKey::new("name"), &files);
-    result.unwrap();
-    assert_eq!(report.kept_unsupported, 2, "{report:?}");
-    assert_eq!((report.spilled_groups, files.written()), (0, 0));
+    for key in ["name", "note"] {
+        let (report, result) = store.spill_node_property_column(&PropertyKey::new(key), &files);
+        result.unwrap();
+        assert_eq!(report.spilled_groups, 2, "{key}: {report:?}");
+    }
+    assert_eq!(files.written(), 4);
+    for id in [0, 63, 64, 4_099, ROWS_PER_GROUP + 3].map(NodeId::new) {
+        let raw = id.as_u64();
+        let name = ["Alix", "Gus", "Vincent", "Jules", "Mia"][(raw % 5) as usize];
+        assert_eq!(
+            store.node_property(id, "name", ReadView::latest()).unwrap(),
+            Some(Value::from(name)),
+            "the name of {id:?}"
+        );
+        assert_eq!(
+            store.node_property(id, "note", ReadView::latest()).unwrap(),
+            note_of(raw),
+            "the note of {id:?}"
+        );
+    }
+    assert_eq!(committed(&store).nodes, before.nodes);
+    assert_eq!(
+        store.spilled_node_property_columns().len(),
+        2,
+        "a read keeps them spilled"
+    );
     let (none, result) = store.spill_node_property_column(&PropertyKey::new("Butch"), &files);
     result.unwrap();
     assert_eq!(none, ColumnSpillReport::default());
-    assert_eq!(
-        store.spilled_node_property_columns(),
-        Vec::<PropertyKey>::new()
-    );
 
     let (ranks, result) = store.spill_node_property_column(&PropertyKey::new("rank"), &files);
     result.unwrap();
@@ -283,19 +317,20 @@ fn a_column_without_point_views_stays_in_memory() {
     );
 }
 
-/// What a spill would free counts only the columns it moves: a loaded
-/// string column (chunks without point views) reports none, as its spill
-/// frees none; the embeddings report theirs.
+/// What a spill would free counts what it moves: a loaded string column
+/// reports its chunks' bytes, which its spill frees.
 #[test]
 fn the_spillable_bytes_count_only_what_a_spill_moves() {
     let store = RowGroupStore::new();
     items(&store);
     let loaded = read(&write(&store));
     let name = PropertyKey::new("name");
-    assert_eq!(loaded.node_property_column_spillable_bytes(&name), 0);
+    let spillable = loaded.node_property_column_spillable_bytes(&name);
+    assert!(spillable > 0);
     let (report, result) = loaded.spill_node_property_column(&name, &Files::default());
     result.unwrap();
-    assert_eq!(report.freed_bytes, 0, "{report:?}");
+    assert!(report.freed_bytes > 0, "{report:?}");
+    assert_eq!(loaded.node_property_column_spillable_bytes(&name), 0);
     assert!(loaded.node_property_column_spillable_bytes(&embedding()) > 0);
 }
 

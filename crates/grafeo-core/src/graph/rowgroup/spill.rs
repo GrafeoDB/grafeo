@@ -16,9 +16,7 @@
 //! A row group's column with update chains is not spilled: a cold column
 //! holds no chains, and the readers that must not see a write read the value
 //! a chain kept. A collect that drops the chains lets the next spill take
-//! it. A column whose chunks would have no point view (strings, values of
-//! several kinds) is not spilled either: its first read would decode it
-//! back onto the heap.
+//! it.
 //!
 //! A spill file is temporary: it holds a copy of what the column holds, and
 //! a checkpoint writes the column's values into the database file as it
@@ -72,9 +70,6 @@ pub struct ColumnSpillReport {
     pub spilled_groups: usize,
     /// The row groups whose column stayed in memory for its update chains.
     pub kept_with_chains: usize,
-    /// The row groups whose column stayed in memory for a chunk without a
-    /// point view.
-    pub kept_unsupported: usize,
     /// The heap bytes the spilled columns held, less what their cold chunks
     /// hold on the heap (an estimate, as the store's memory figures are).
     pub freed_bytes: usize,
@@ -85,8 +80,7 @@ pub struct ColumnSpillReport {
 impl RowGroupStore {
     /// Spills the node property column of `key` into files `spill` writes,
     /// a row group at a time (see the module docs): each row group's column
-    /// that holds values, no update chains and only kinds with a point view
-    /// goes into a file of its own, and reads from it from then on.
+    /// that holds values and no update chains goes into a file of its own, and reads from it from then on.
     ///
     /// Each row group is spilled under the store's upgradable lock, so no
     /// write changes the column between its encoding and the swap: the
@@ -171,10 +165,6 @@ impl RowGroupStore {
                 SpillPlan::Nothing => continue,
                 SpillPlan::Chained => {
                     report.kept_with_chains += 1;
-                    continue;
-                }
-                SpillPlan::Unsupported => {
-                    report.kept_unsupported += 1;
                     continue;
                 }
                 SpillPlan::Write(chunks) => chunks,

@@ -98,6 +98,7 @@ use self::adjacency::{Adjacency, Adjacent};
 use self::bitset::Bitset;
 pub use self::checkpoint::CheckpointSnapshot;
 use self::checkpoint::Marks;
+pub(crate) use self::column::Bound;
 use self::column::Columns;
 pub use self::compress::CompressReport;
 pub use self::diagnostics::RowGroupMemory;
@@ -2151,22 +2152,6 @@ impl RowGroupStore {
     /// The planning generation, for a named graph built for this store.
     fn planning_generation(&self) -> Option<&Arc<AtomicU64>> {
         self.planning.get()
-    }
-
-    /// Runs `f` with this store's reads' thaws, and its named graphs',
-    /// granted whatever the memory limit: for the work an open must finish
-    /// (the index and text rebuilds), which never refuses (O1). Outside it,
-    /// a read whose thaw the limit has no room for decodes the one chunk it
-    /// needs instead.
-    pub fn with_unrefused<T>(&self, f: impl FnOnce() -> T) -> T {
-        let others: Vec<_> = self
-            .graph_names()
-            .iter()
-            .filter_map(|name| self.graph(name))
-            .map(|graph| graph.inner.read().account.thaws())
-            .collect();
-        let _unrefused = self.inner.read().account.unrefused(others);
-        f()
     }
 
     /// The nodes it counts at its latest epoch, without a scan: the figure

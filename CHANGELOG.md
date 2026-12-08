@@ -101,6 +101,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Fixed
 
+- **`db.info()` reports the database's graph model and compiled `gql` feature**: `DatabaseInfo::mode` now returns `DatabaseMode::Rdf` for RDF databases instead of always returning `DatabaseMode::Lpg`, and `DatabaseInfo::features` includes `"gql"` only when the `gql` feature is compiled in.
 - **Rows cleared between live ones give their memory back**: the collect now frees the property values, edge ends and adjacency offsets of each 2,048-row block a clear leaves without rows, wherever it lies, where 0.6.3 freed only the blocks below the first live row. Clearing and rewriting 2,400 nodes and 4,800 edges ten times beside two that stay keeps the edge ends at 320 KiB and the adjacency at 359 KiB, where they grew to 1.25 MiB and 692 KiB.
 - **A checkpoint reports success once its header is durable**: a failed file trim or WAL segment removal after the new image was safely written made the checkpoint report an error, and the next one could then write over that image's header slot. A failure while the header is written leaves the outcome to the next open (`GRAFEO-S008`).
 - **A large `LIMIT` over a large grouped or sorted result returns its rows**: a `LIMIT` above 65,535 over a grouped or sorted result of more than 65,535 rows panicked in 0.6.3, and now returns its rows.

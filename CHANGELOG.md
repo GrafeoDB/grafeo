@@ -8,6 +8,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Added
 
+- **WebAssembly builds can omit GQL and use a lean `rdf-lite` persona**: `grafeo-wasm` no longer enables `grafeo-engine/gql` unconditionally when its own `gql` feature is off, and adds the `rdf-lite` feature (`rdf-model`, `sparql`, `grafeo-engine/regex-lite`) for SPARQL-only browser builds without GQL or GraphQL; all existing personas keep the same features.
 - **`CREATE OR REPLACE GRAPH` replaces a graph in one statement** (ISO/IEC 39075 12.4): the old graph is dropped and the new one created in one change, so a failure or a crash leaves one or the other; it was a syntax error. As `DROP GRAPH` is, it is refused while another open transaction has changes in the graph, and it is refused for a copy of the graph itself (`AS COPY OF` or `LIKE` the same graph).
 - **Results say where their nodes and edges are** (Experimental): `QueryResult::cell_type` and `QueryResult::cell_types`, the Python `cell_type`, the Node.js `cellType`, the `cellTypes` key of WASM `executeRaw*` results and the C `grafeo_result_types_json` give the type each value was built with. A map is a node or an edge exactly where its type says so.
 - **The openCypher TCK runs in every binding's spec tests**: 3,927 scenarios of openCypher 2024.3; the ones Grafeo does not pass yet are listed with their target release in `tests/spec/lpg/cypher/tck/known_failures.toml`.

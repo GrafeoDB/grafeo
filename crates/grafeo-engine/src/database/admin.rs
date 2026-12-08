@@ -53,7 +53,10 @@ impl super::Open {
         let snapshot = self.default_snapshot();
         let (store, view) = (snapshot.store(), snapshot.view());
         Ok(crate::admin::DatabaseInfo {
-            mode: crate::admin::DatabaseMode::Lpg,
+            mode: match self.config.graph_model() {
+                crate::config::GraphModel::Lpg => crate::admin::DatabaseMode::Lpg,
+                crate::config::GraphModel::Rdf => crate::admin::DatabaseMode::Rdf,
+            },
             node_count: store.node_count(view)?,
             edge_count: store.edge_count(view)?,
             is_persistent: self.is_persistent(),
@@ -61,7 +64,10 @@ impl super::Open {
             wal_enabled: self.config.wal_enabled(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             features: {
-                let mut f = vec!["gql".into()];
+                let mut f = Vec::new();
+                if cfg!(feature = "gql") {
+                    f.push("gql".into());
+                }
                 if cfg!(feature = "cypher") {
                     f.push("cypher".into());
                 }

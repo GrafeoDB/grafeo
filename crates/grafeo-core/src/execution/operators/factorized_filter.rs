@@ -413,8 +413,125 @@ impl FactorizedPredicate for PropertyPredicate {
         };
 
         let count = level_data.physical_value_count();
+        if count == 0 {
+            return LevelSelection::Sparse(crate::execution::SelectionVector::new_empty());
+        }
+        let vector = column.data();
+        match *vector.data_type() {
+            grafeo_common::types::LogicalType::Node => {
+                if !vector.has_validity()
+                    && let Some(slice) = vector.as_node_id_slice()
+                    && slice.len() >= count
+                {
+                    return match self.store.node_property_batch(
+                        &slice[..count],
+                        &self.property,
+                        self.view,
+                    ) {
+                        Ok(values) => LevelSelection::from_predicate(count, |idx| {
+                            values[idx]
+                                .as_ref()
+                                .is_some_and(|value| self.compare_values(value))
+                        }),
+                        Err(error) => {
+                            self.error.lock().get_or_insert(OperatorError::from(error));
+                            LevelSelection::Sparse(crate::execution::SelectionVector::new_empty())
+                        }
+                    };
+                }
+                let mut rows = Vec::new();
+                let mut ids = Vec::new();
+                for idx in 0..count {
+                    if let Some(node_id) = column.get_node_id_physical(idx) {
+                        rows.push(idx);
+                        ids.push(node_id);
+                    }
+                }
+                if ids.is_empty() {
+                    return LevelSelection::Sparse(crate::execution::SelectionVector::new_empty());
+                }
+                return match self
+                    .store
+                    .node_property_batch(&ids, &self.property, self.view)
+                {
+                    Ok(values) => {
+                        let mut sel = crate::execution::SelectionVector::new_empty();
+                        for (row, value) in rows.into_iter().zip(values) {
+                            if value.as_ref().is_some_and(|v| self.compare_values(v)) {
+                                sel.push(row);
+                            }
+                        }
+                        if sel.len() == count {
+                            LevelSelection::all(count)
+                        } else {
+                            LevelSelection::Sparse(sel)
+                        }
+                    }
+                    Err(error) => {
+                        self.error.lock().get_or_insert(OperatorError::from(error));
+                        LevelSelection::Sparse(crate::execution::SelectionVector::new_empty())
+                    }
+                };
+            }
+            grafeo_common::types::LogicalType::Edge => {
+                if !vector.has_validity()
+                    && let Some(slice) = vector.as_edge_id_slice()
+                    && slice.len() >= count
+                {
+                    return match self.store.edge_property_batch(
+                        &slice[..count],
+                        &self.property,
+                        self.view,
+                    ) {
+                        Ok(values) => LevelSelection::from_predicate(count, |idx| {
+                            values[idx]
+                                .as_ref()
+                                .is_some_and(|value| self.compare_values(value))
+                        }),
+                        Err(error) => {
+                            self.error.lock().get_or_insert(OperatorError::from(error));
+                            LevelSelection::Sparse(crate::execution::SelectionVector::new_empty())
+                        }
+                    };
+                }
+                let mut rows = Vec::new();
+                let mut ids = Vec::new();
+                for idx in 0..count {
+                    if let Some(edge_id) = column.get_edge_id_physical(idx) {
+                        rows.push(idx);
+                        ids.push(edge_id);
+                    }
+                }
+                if ids.is_empty() {
+                    return LevelSelection::Sparse(crate::execution::SelectionVector::new_empty());
+                }
+                return match self
+                    .store
+                    .edge_property_batch(&ids, &self.property, self.view)
+                {
+                    Ok(values) => {
+                        let mut sel = crate::execution::SelectionVector::new_empty();
+                        for (row, value) in rows.into_iter().zip(values) {
+                            if value.as_ref().is_some_and(|v| self.compare_values(v)) {
+                                sel.push(row);
+                            }
+                        }
+                        if sel.len() == count {
+                            LevelSelection::all(count)
+                        } else {
+                            LevelSelection::Sparse(sel)
+                        }
+                    }
+                    Err(error) => {
+                        self.error.lock().get_or_insert(OperatorError::from(error));
+                        LevelSelection::Sparse(crate::execution::SelectionVector::new_empty())
+                    }
+                };
+            }
+            _ => {}
+        }
 
-        // Evaluate all at once using direct property lookups
+        // Generic column fallback: evaluate per physical index.
         LevelSelection::from_predicate(count, |idx| {
             self.property_of(column, idx)
                 .is_some_and(|value| self.compare_values(&value))
@@ -1707,6 +1824,214 @@ mod tests {
 
             // Type mismatch should return false
             assert!(!pred.evaluate(&chunk, 0, 1));
+        }
+
+        #[test]
+        fn test_property_predicate_batch_uses_batch_read_and_surfaces_error_once() {
+            use grafeo_common::types::NodeId;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            struct SpyStore {
+                inner: Arc<RowGroupStore>,
+                node_point: AtomicUsize,
+                node_batch: AtomicUsize,
+                edge_point: AtomicUsize,
+                edge_batch: AtomicUsize,
+                fail: bool,
+            }
+
+            impl GraphStore for SpyStore {
+                fn node(
+                    &self,
+                    id: NodeId,
+                    view: ReadView,
+                ) -> grafeo_common::Result<Option<crate::graph::lpg::Node>> {
+                    self.inner.node(id, view)
+                }
+                fn edge(
+                    &self,
+                    id: grafeo_common::types::EdgeId,
+                    view: ReadView,
+                ) -> grafeo_common::Result<Option<crate::graph::lpg::Edge>> {
+                    self.inner.edge(id, view)
+                }
+                fn edges(
+                    &self,
+                    node: NodeId,
+                    direction: crate::graph::Direction,
+                    types: &[grafeo_common::types::ArcStr],
+                    view: ReadView,
+                ) -> grafeo_common::Result<Vec<(NodeId, grafeo_common::types::EdgeId)>>
+                {
+                    self.inner.edges(node, direction, types, view)
+                }
+                fn has_backward_adjacency(&self) -> bool {
+                    self.inner.has_backward_adjacency()
+                }
+                fn node_ids(&self, view: ReadView) -> grafeo_common::Result<Vec<NodeId>> {
+                    self.inner.node_ids(view)
+                }
+                fn all_labels(&self) -> grafeo_common::Result<Vec<String>> {
+                    self.inner.all_labels()
+                }
+                fn all_edge_types(&self) -> grafeo_common::Result<Vec<String>> {
+                    self.inner.all_edge_types()
+                }
+                fn all_property_keys(&self) -> grafeo_common::Result<Vec<String>> {
+                    self.inner.all_property_keys()
+                }
+                fn statistics(&self) -> Arc<crate::statistics::Statistics> {
+                    self.inner.statistics()
+                }
+                fn committed_epoch(&self) -> grafeo_common::types::EpochId {
+                    self.inner.committed_epoch()
+                }
+                fn node_property(
+                    &self,
+                    id: NodeId,
+                    key: &str,
+                    view: ReadView,
+                ) -> grafeo_common::Result<Option<Value>> {
+                    self.node_point.fetch_add(1, Ordering::SeqCst);
+                    if self.fail {
+                        return Err(grafeo_common::Error::Internal(
+                            "spy node read failure".into(),
+                        ));
+                    }
+                    self.inner.node_property(id, key, view)
+                }
+                fn node_property_batch(
+                    &self,
+                    ids: &[NodeId],
+                    key: &PropertyKey,
+                    view: ReadView,
+                ) -> grafeo_common::Result<Vec<Option<Value>>> {
+                    self.node_batch.fetch_add(1, Ordering::SeqCst);
+                    if self.fail {
+                        return Err(grafeo_common::Error::Internal(
+                            "spy node batch failure".into(),
+                        ));
+                    }
+                    self.inner.node_property_batch(ids, key, view)
+                }
+                fn edge_property(
+                    &self,
+                    id: grafeo_common::types::EdgeId,
+                    key: &str,
+                    view: ReadView,
+                ) -> grafeo_common::Result<Option<Value>> {
+                    self.edge_point.fetch_add(1, Ordering::SeqCst);
+                    if self.fail {
+                        return Err(grafeo_common::Error::Internal(
+                            "spy edge read failure".into(),
+                        ));
+                    }
+                    self.inner.edge_property(id, key, view)
+                }
+                fn edge_property_batch(
+                    &self,
+                    ids: &[grafeo_common::types::EdgeId],
+                    key: &PropertyKey,
+                    view: ReadView,
+                ) -> grafeo_common::Result<Vec<Option<Value>>> {
+                    self.edge_batch.fetch_add(1, Ordering::SeqCst);
+                    if self.fail {
+                        return Err(grafeo_common::Error::Internal(
+                            "spy edge batch failure".into(),
+                        ));
+                    }
+                    self.inner.edge_property_batch(ids, key, view)
+                }
+            }
+
+            let inner = Arc::new(RowGroupStore::new());
+            let n0 = inner.create_node(&["Person"]);
+            let n1 = inner.create_node(&["Person"]);
+            let n2 = inner.create_node(&["Person"]);
+            inner.set_node_property(n0, "age", Value::Int64(25));
+            inner.set_node_property(n1, "age", Value::Int64(35));
+            inner.set_node_property(n2, "age", Value::Int64(45));
+            let e0 = inner.create_edge(n0, n1, "KNOWS");
+            let e1 = inner.create_edge(n1, n2, "KNOWS");
+            inner.set_edge_property(e0, "weight", Value::Int64(2));
+            inner.set_edge_property(e1, "weight", Value::Int64(9));
+
+            // Node batch success
+            let spy = Arc::new(SpyStore {
+                inner: Arc::clone(&inner),
+                node_point: AtomicUsize::new(0),
+                node_batch: AtomicUsize::new(0),
+                edge_point: AtomicUsize::new(0),
+                edge_batch: AtomicUsize::new(0),
+                fail: false,
+            });
+            let mut node_vec = ValueVector::with_capacity(LogicalType::Node, 3);
+            node_vec.push_node_id(n0);
+            node_vec.push_node_id(n1);
+            node_vec.push_node_id(n2);
+            let node_chunk =
+                FactorizedChunk::with_flat_level(vec![node_vec], vec!["n".to_string()]);
+            let pred = PropertyPredicate::new(
+                0,
+                0,
+                "age",
+                CompareOp::Gt,
+                Value::Int64(30),
+                Arc::clone(&spy) as Arc<dyn GraphStore>,
+                ReadView::latest(),
+            );
+            let sel = pred.evaluate_batch(&node_chunk, 0);
+            assert!(pred.take_error().is_none());
+            assert_eq!(sel.selected_count(), 2);
+            assert_eq!(spy.node_batch.load(Ordering::SeqCst), 1);
+            assert_eq!(spy.node_point.load(Ordering::SeqCst), 0);
+
+            // Edge batch success
+            let mut edge_vec = ValueVector::with_capacity(LogicalType::Edge, 2);
+            edge_vec.push_edge_id(e0);
+            edge_vec.push_edge_id(e1);
+            let edge_chunk =
+                FactorizedChunk::with_flat_level(vec![edge_vec], vec!["e".to_string()]);
+            let edge_pred = PropertyPredicate::new(
+                0,
+                0,
+                "weight",
+                CompareOp::Gt,
+                Value::Int64(5),
+                Arc::clone(&spy) as Arc<dyn GraphStore>,
+                ReadView::latest(),
+            );
+            let sel = edge_pred.evaluate_batch(&edge_chunk, 0);
+            assert!(edge_pred.take_error().is_none());
+            assert_eq!(sel.selected_count(), 1);
+            assert_eq!(spy.edge_batch.load(Ordering::SeqCst), 1);
+            assert_eq!(spy.edge_point.load(Ordering::SeqCst), 0);
+
+            // Node batch error surfaces once
+            let failing = Arc::new(SpyStore {
+                inner: Arc::clone(&inner),
+                node_point: AtomicUsize::new(0),
+                node_batch: AtomicUsize::new(0),
+                edge_point: AtomicUsize::new(0),
+                edge_batch: AtomicUsize::new(0),
+                fail: true,
+            });
+            let pred_err = PropertyPredicate::new(
+                0,
+                0,
+                "age",
+                CompareOp::Gt,
+                Value::Int64(30),
+                Arc::clone(&failing) as Arc<dyn GraphStore>,
+                ReadView::latest(),
+            );
+            let sel = pred_err.evaluate_batch(&node_chunk, 0);
+            assert_eq!(sel.selected_count(), 0);
+            let err = pred_err.take_error().expect("batch error recorded");
+            assert!(err.to_string().contains("spy node batch failure"));
+            assert!(pred_err.take_error().is_none(), "error surfaces once");
+            assert_eq!(failing.node_batch.load(Ordering::SeqCst), 1);
+            assert_eq!(failing.node_point.load(Ordering::SeqCst), 0);
         }
     }
 }

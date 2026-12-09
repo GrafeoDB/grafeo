@@ -419,6 +419,61 @@ pub trait GraphStore: Send + Sync {
             .collect()
     }
 
+    /// Like [`node_property_batch`](Self::node_property_batch), writing the
+    /// values into `out` (cleared first) so callers processing multiple chunks
+    /// can reuse one buffer across batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a read the store cannot do.
+    fn node_property_batch_into(
+        &self,
+        ids: &[NodeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        out.extend(self.node_property_batch(ids, key, view)?);
+        Ok(())
+    }
+
+    /// The value of `key` of each edge of `ids` as `view` sees it, in their
+    /// order: `None` for an edge the view does not see or without the value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a read the store cannot do.
+    fn edge_property_batch(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+    ) -> Result<Vec<Option<Value>>> {
+        ids.iter()
+            .map(|&id| self.edge_property(id, key.as_str(), view))
+            .collect()
+    }
+
+    /// Like [`edge_property_batch`](Self::edge_property_batch), writing the
+    /// values into `out` (cleared first) so callers processing multiple chunks
+    /// can reuse one buffer across batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a read the store cannot do.
+    fn edge_property_batch_into(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        out.extend(self.edge_property_batch(ids, key, view)?);
+        Ok(())
+    }
+
     /// Every value of each node of `ids` as `view` sees it, in their order:
     /// no values for a node the view does not see.
     ///

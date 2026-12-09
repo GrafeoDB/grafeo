@@ -181,6 +181,33 @@ pub trait Predicate: Send + Sync {
     /// overflow or a division by zero.
     fn evaluate(&self, chunk: &DataChunk, row: usize) -> Result<bool, OperatorError>;
 
+    /// Evaluates the predicate over every selected row of `chunk`, returning
+    /// the selection vector of rows that pass.
+    ///
+    /// Predicates that read entity properties from a store override this to
+    /// read each property once per chunk in a batch instead of once per row.
+    ///
+    /// # Errors
+    ///
+    /// The first error of evaluating the chunk's rows or reading a batch from
+    /// the store.
+    fn evaluate_batch(&self, chunk: &DataChunk) -> Result<SelectionVector, OperatorError> {
+        if let Some(existing) = chunk.selection() {
+            let mut sel = SelectionVector::new_empty();
+            for pos in 0..existing.len() {
+                if let Some(row) = existing.get(pos)
+                    && self.evaluate(chunk, row)?
+                {
+                    sel.push(row);
+                }
+            }
+            Ok(sel)
+        } else {
+            let count = chunk.total_row_count();
+            SelectionVector::try_from_predicate(count, |row| self.evaluate(chunk, row))
+        }
+    }
+
     /// Returns `false` if zone map proves no rows in this chunk can match.
     ///
     /// This method enables chunk-level filtering optimization. When a chunk
@@ -350,6 +377,317 @@ pub struct ExpressionPredicate {
     /// The first error of an evaluation (see [`ErrorSlot`]), shared with the
     /// list scopes the evaluator creates.
     errors: Arc<ErrorSlot>,
+    /// Precomputed unconditional `(column_index, property_key)` reads for each
+    /// top-level `AND` conjunct of `expression`, used by [`Predicate::evaluate_batch`]
+    /// to read node and edge properties in one batch per chunk. Empty when the
+    /// expression has no unconditional property reads.
+    batch_plan: smallvec::SmallVec<[smallvec::SmallVec<[(usize, PropertyKey); 2]>; 2]>,
+    /// Reusable scratch buffers for [`Predicate::evaluate_batch`], cleared
+    /// between chunks so no values linger and dropped with the predicate.
+    batch_scratch: parking_lot::Mutex<BatchScratch>,
+}
+
+/// Reusable chunk buffers owned by one [`ExpressionPredicate`].
+#[derive(Default)]
+struct BatchScratch {
+    free_values: Vec<Vec<Option<Value>>>,
+    free_rows: Vec<Vec<usize>>,
+    node_ids: Vec<NodeId>,
+    edge_ids: Vec<grafeo_common::types::EdgeId>,
+    selected_rows: Vec<usize>,
+    active: Vec<(usize, bool)>,
+    next_active: Vec<(usize, bool)>,
+    row_scratch: Vec<usize>,
+}
+
+impl BatchScratch {
+    fn take_values(&mut self) -> Vec<Option<Value>> {
+        let mut buf = self.free_values.pop().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    fn take_rows(&mut self) -> Vec<usize> {
+        let mut buf = self.free_rows.pop().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    fn recycle(&mut self, mut cache: BatchPropertyCache) {
+        for (_, _, cached) in cache.columns.drain(..) {
+            match cached {
+                CachedColumn::Dense(mut values) => {
+                    values.clear();
+                    self.free_values.push(values);
+                }
+                CachedColumn::Sparse {
+                    mut rows,
+                    mut values,
+                } => {
+                    rows.clear();
+                    values.clear();
+                    self.free_rows.push(rows);
+                    self.free_values.push(values);
+                }
+            }
+        }
+    }
+}
+
+/// Property values pre-read for one `(column, property)` of the active chunk.
+enum CachedColumn {
+    /// Values indexed directly by `row` (`0..chunk.total_row_count()`).
+    Dense(Vec<Option<Value>>),
+    /// Values for a sorted subset of rows (`rows.len() == values.len()`).
+    Sparse {
+        rows: Vec<usize>,
+        values: Vec<Option<Value>>,
+    },
+}
+
+impl CachedColumn {
+    fn get(&self, row: usize) -> Option<Value> {
+        match self {
+            Self::Dense(values) => values.get(row).cloned().flatten(),
+            Self::Sparse { rows, values } => rows
+                .binary_search(&row)
+                .ok()
+                .and_then(|idx| values[idx].clone()),
+        }
+    }
+}
+
+/// Per-chunk property cache active during [`ExpressionPredicate::evaluate_batch`].
+///
+/// Keyed by the outer chunk's address (`chunk_tag`) so inner list/quantifier
+/// scopes evaluating on their own single-row chunk never read outer cached values.
+struct BatchPropertyCache {
+    chunk_tag: usize,
+    columns: smallvec::SmallVec<[(usize, PropertyKey, CachedColumn); 4]>,
+}
+
+impl BatchPropertyCache {
+    fn new(chunk: &DataChunk) -> Self {
+        Self {
+            chunk_tag: std::ptr::from_ref(chunk) as usize,
+            columns: smallvec::SmallVec::new(),
+        }
+    }
+
+    fn contains(&self, col_idx: usize, key: &PropertyKey) -> bool {
+        self.columns
+            .iter()
+            .any(|(col, prop, _)| *col == col_idx && prop == key)
+    }
+
+    fn get(&self, col_idx: usize, property: &str, row: usize) -> BatchLookup {
+        self.columns
+            .iter()
+            .find(|(col, prop, _)| *col == col_idx && prop.as_str() == property)
+            .map_or(BatchLookup::Miss, |(_, _, cached)| {
+                BatchLookup::Hit(cached.get(row))
+            })
+    }
+}
+
+thread_local! {
+    static ACTIVE_BATCH_CACHE: std::cell::RefCell<Option<BatchPropertyCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs `cache` on the current thread and restores any previous cache on
+/// drop (safe across panics and nested evaluations).
+struct BatchCacheGuard {
+    previous: Option<BatchPropertyCache>,
+}
+
+impl BatchCacheGuard {
+    fn enter(cache: BatchPropertyCache) -> Self {
+        let previous = ACTIVE_BATCH_CACHE.with(|slot| slot.borrow_mut().replace(cache));
+        Self { previous }
+    }
+
+    fn into_cache(mut self) -> BatchPropertyCache {
+        let prev = self.previous.take();
+        let current =
+            ACTIVE_BATCH_CACHE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev));
+        std::mem::forget(self);
+        current.expect("batch cache present while guard is live")
+    }
+}
+
+impl Drop for BatchCacheGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_BATCH_CACHE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Outcome of looking up a property in the active chunk's batch cache.
+enum BatchLookup {
+    /// The property was pre-read for this chunk (`None` means absent/invisible).
+    Hit(Option<Value>),
+    /// No batch cache is active for this chunk or property; fall back per row.
+    Miss,
+}
+
+/// Looks up a pre-read property value in the active chunk's batch cache.
+fn lookup_batched_property(
+    chunk: &DataChunk,
+    col_idx: usize,
+    property: &str,
+    row: usize,
+) -> BatchLookup {
+    let tag = std::ptr::from_ref(chunk) as usize;
+    ACTIVE_BATCH_CACHE.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(cache) = borrow.as_ref() else {
+            return BatchLookup::Miss;
+        };
+        if cache.chunk_tag != tag {
+            return BatchLookup::Miss;
+        }
+        cache.get(col_idx, property, row)
+    })
+}
+
+/// Flattens top-level `AND` conjuncts in left-to-right evaluation order.
+fn flatten_and_conjuncts<'a>(
+    expr: &'a FilterExpression,
+    out: &mut smallvec::SmallVec<[&'a FilterExpression; 4]>,
+) {
+    if let FilterExpression::Binary {
+        left,
+        op: BinaryFilterOp::And,
+        right,
+    } = expr
+    {
+        flatten_and_conjuncts(left, out);
+        flatten_and_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Collects `(column_index, PropertyKey)` reads that `expr` evaluates
+/// unconditionally in the outer chunk (never crossing short-circuited RHS
+/// branches of `AND`/`OR`, `CASE` result arms, `COALESCE` fallback arms, or
+/// inner list/quantifier scopes).
+fn collect_unconditional_properties(
+    expr: &FilterExpression,
+    variable_columns: &FxHashMap<String, usize>,
+    out: &mut smallvec::SmallVec<[(usize, PropertyKey); 2]>,
+) {
+    match expr {
+        FilterExpression::Property { variable, property } => {
+            if let Some(&col_idx) = variable_columns.get(variable)
+                && !out
+                    .iter()
+                    .any(|(col, key)| *col == col_idx && key.as_str() == property)
+            {
+                out.push((col_idx, PropertyKey::new(property)));
+            }
+        }
+        FilterExpression::Binary { left, op, right } => {
+            collect_unconditional_properties(left, variable_columns, out);
+            if !matches!(op, BinaryFilterOp::And | BinaryFilterOp::Or) {
+                collect_unconditional_properties(right, variable_columns, out);
+            }
+        }
+        FilterExpression::Unary { operand, .. } => {
+            collect_unconditional_properties(operand, variable_columns, out);
+        }
+        FilterExpression::InConstantList { needle, .. } => {
+            collect_unconditional_properties(needle, variable_columns, out);
+        }
+        FilterExpression::FunctionCall { function, args } => {
+            if *function == BuiltinFunction::Coalesce {
+                if let Some(first) = args.first() {
+                    collect_unconditional_properties(first, variable_columns, out);
+                }
+            } else {
+                for arg in args {
+                    collect_unconditional_properties(arg, variable_columns, out);
+                }
+            }
+        }
+        FilterExpression::List(items) => {
+            for item in items {
+                collect_unconditional_properties(item, variable_columns, out);
+            }
+        }
+        FilterExpression::Map(pairs) => {
+            for (_, val) in pairs {
+                collect_unconditional_properties(val, variable_columns, out);
+            }
+        }
+        FilterExpression::IndexAccess { base, index } => {
+            collect_unconditional_properties(base, variable_columns, out);
+            collect_unconditional_properties(index, variable_columns, out);
+        }
+        FilterExpression::SliceAccess { base, start, end } => {
+            collect_unconditional_properties(base, variable_columns, out);
+            if let Some(start) = start {
+                collect_unconditional_properties(start, variable_columns, out);
+            }
+            if let Some(end) = end {
+                collect_unconditional_properties(end, variable_columns, out);
+            }
+        }
+        FilterExpression::Case {
+            operand,
+            when_clauses,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                collect_unconditional_properties(operand, variable_columns, out);
+            }
+            if let Some((first_cond, _)) = when_clauses.first() {
+                collect_unconditional_properties(first_cond, variable_columns, out);
+            }
+        }
+        FilterExpression::ListComprehension { list_expr, .. }
+        | FilterExpression::ListPredicate { list_expr, .. } => {
+            collect_unconditional_properties(list_expr, variable_columns, out);
+        }
+        FilterExpression::Reduce { initial, list, .. } => {
+            collect_unconditional_properties(initial, variable_columns, out);
+            collect_unconditional_properties(list, variable_columns, out);
+        }
+        FilterExpression::Literal(_)
+        | FilterExpression::Variable(_)
+        | FilterExpression::SparqlCall { .. }
+        | FilterExpression::Id(_)
+        | FilterExpression::Labels(_)
+        | FilterExpression::LabelMask(_)
+        | FilterExpression::LabelsOfMask(_)
+        | FilterExpression::Type(_)
+        | FilterExpression::ExistsSubquery { .. }
+        | FilterExpression::CountSubquery { .. } => {}
+    }
+}
+
+fn build_batch_plan(
+    expression: &FilterExpression,
+    variable_columns: &FxHashMap<String, usize>,
+) -> smallvec::SmallVec<[smallvec::SmallVec<[(usize, PropertyKey); 2]>; 2]> {
+    let mut conjuncts = smallvec::SmallVec::new();
+    flatten_and_conjuncts(expression, &mut conjuncts);
+    let mut plan: smallvec::SmallVec<[smallvec::SmallVec<[(usize, PropertyKey); 2]>; 2]> =
+        conjuncts
+            .into_iter()
+            .map(|conjunct| {
+                let mut props = smallvec::SmallVec::new();
+                collect_unconditional_properties(conjunct, variable_columns, &mut props);
+                props
+            })
+            .collect();
+    if plan.iter().all(smallvec::SmallVec::is_empty) {
+        plan.clear();
+    }
+    plan
 }
 
 /// Where an evaluation records the error that fails the query: evaluation
@@ -1060,15 +1398,19 @@ impl ExpressionPredicate {
         store: Arc<dyn GraphStore>,
         view: ReadView,
     ) -> Self {
+        // Looked up for each variable of each row: a fast hash.
+        let variable_columns: FxHashMap<String, usize> = variable_columns.into_iter().collect();
+        let batch_plan = build_batch_plan(&expression, &variable_columns);
         Self {
             expression,
-            // Looked up for each variable of each row: a fast hash.
-            variable_columns: variable_columns.into_iter().collect(),
+            variable_columns,
             store,
             view,
             session_context: SessionContext::default(),
             patterns: Arc::default(),
             errors: Arc::default(),
+            batch_plan,
+            batch_scratch: parking_lot::Mutex::new(BatchScratch::default()),
         }
     }
 
@@ -1654,6 +1996,11 @@ impl ExpressionPredicate {
             }
             FilterExpression::Property { variable, property } => {
                 let col_idx = *self.variable_columns.get(variable)?;
+                if let BatchLookup::Hit(cached) =
+                    lookup_batched_property(chunk, col_idx, property, row)
+                {
+                    return cached;
+                }
                 let col = chunk.column(col_idx)?;
                 // Try as node first, then as edge: an entity not visible to
                 // the read lets the next interpretation try.
@@ -5462,6 +5809,8 @@ impl ItemScope {
                 session_context: outer.session_context.clone(),
                 patterns: Arc::clone(&outer.patterns),
                 errors: Arc::clone(&outer.errors),
+                batch_plan: smallvec::SmallVec::new(),
+                batch_scratch: parking_lot::Mutex::new(BatchScratch::default()),
             },
             chunk: DataChunk::new(columns),
             first,
@@ -5514,10 +5863,424 @@ impl ItemScope {
     }
 }
 
+impl ExpressionPredicate {
+    /// Pre-reads each `(col_idx, key)` of `props` not yet in `cache` for the
+    /// active rows (`None` means every row `0..chunk.total_row_count()`),
+    /// reusing buffers from `scratch`.
+    fn prefetch_properties(
+        &self,
+        chunk: &DataChunk,
+        props: &[(usize, PropertyKey)],
+        active_rows: Option<&[usize]>,
+        scratch: &mut BatchScratch,
+        cache: &mut BatchPropertyCache,
+    ) -> Result<(), OperatorError> {
+        let total = chunk.total_row_count();
+        for (col_idx, key) in props {
+            if cache.contains(*col_idx, key) {
+                continue;
+            }
+            let Some(col) = chunk.column(*col_idx) else {
+                continue;
+            };
+            if let Some(slice) = col.as_node_id_slice() {
+                if active_rows.is_none() && !col.has_validity() && slice.len() >= total {
+                    let mut values = scratch.take_values();
+                    if let Err(err) = self.store.node_property_batch_into(
+                        &slice[..total],
+                        key,
+                        self.view,
+                        &mut values,
+                    ) {
+                        values.clear();
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache
+                        .columns
+                        .push((*col_idx, key.clone(), CachedColumn::Dense(values)));
+                } else {
+                    let mut rows = scratch.take_rows();
+                    scratch.node_ids.clear();
+                    match active_rows {
+                        Some(active) => {
+                            rows.reserve(active.len());
+                            let mut sorted_unique = true;
+                            let mut prev: Option<usize> = None;
+                            for &row in active {
+                                if prev.is_some_and(|p| row <= p) {
+                                    sorted_unique = false;
+                                }
+                                prev = Some(row);
+                                rows.push(row);
+                            }
+                            if !sorted_unique {
+                                rows.sort_unstable();
+                                rows.dedup();
+                            }
+                            scratch.node_ids.reserve(rows.len());
+                            let mut write = 0;
+                            for read in 0..rows.len() {
+                                let row = rows[read];
+                                if !col.is_null(row)
+                                    && let Some(&id) = slice.get(row)
+                                {
+                                    rows[write] = row;
+                                    write += 1;
+                                    scratch.node_ids.push(id);
+                                }
+                            }
+                            rows.truncate(write);
+                        }
+                        None => {
+                            rows.reserve(total);
+                            scratch.node_ids.reserve(total);
+                            for (row, &id) in slice.iter().enumerate().take(total) {
+                                if !col.is_null(row) {
+                                    rows.push(row);
+                                    scratch.node_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                    let mut values = scratch.take_values();
+                    if !scratch.node_ids.is_empty()
+                        && let Err(err) = self.store.node_property_batch_into(
+                            &scratch.node_ids,
+                            key,
+                            self.view,
+                            &mut values,
+                        )
+                    {
+                        rows.clear();
+                        values.clear();
+                        scratch.free_rows.push(rows);
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache.columns.push((
+                        *col_idx,
+                        key.clone(),
+                        CachedColumn::Sparse { rows, values },
+                    ));
+                }
+            } else if let Some(slice) = col.as_edge_id_slice() {
+                if active_rows.is_none() && !col.has_validity() && slice.len() >= total {
+                    let mut values = scratch.take_values();
+                    if let Err(err) = self.store.edge_property_batch_into(
+                        &slice[..total],
+                        key,
+                        self.view,
+                        &mut values,
+                    ) {
+                        values.clear();
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache
+                        .columns
+                        .push((*col_idx, key.clone(), CachedColumn::Dense(values)));
+                } else {
+                    let mut rows = scratch.take_rows();
+                    scratch.edge_ids.clear();
+                    match active_rows {
+                        Some(active) => {
+                            rows.reserve(active.len());
+                            let mut sorted_unique = true;
+                            let mut prev: Option<usize> = None;
+                            for &row in active {
+                                if prev.is_some_and(|p| row <= p) {
+                                    sorted_unique = false;
+                                }
+                                prev = Some(row);
+                                rows.push(row);
+                            }
+                            if !sorted_unique {
+                                rows.sort_unstable();
+                                rows.dedup();
+                            }
+                            scratch.edge_ids.reserve(rows.len());
+                            let mut write = 0;
+                            for read in 0..rows.len() {
+                                let row = rows[read];
+                                if !col.is_null(row)
+                                    && let Some(&id) = slice.get(row)
+                                {
+                                    rows[write] = row;
+                                    write += 1;
+                                    scratch.edge_ids.push(id);
+                                }
+                            }
+                            rows.truncate(write);
+                        }
+                        None => {
+                            rows.reserve(total);
+                            scratch.edge_ids.reserve(total);
+                            for (row, &id) in slice.iter().enumerate().take(total) {
+                                if !col.is_null(row) {
+                                    rows.push(row);
+                                    scratch.edge_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                    let mut values = scratch.take_values();
+                    if !scratch.edge_ids.is_empty()
+                        && let Err(err) = self.store.edge_property_batch_into(
+                            &scratch.edge_ids,
+                            key,
+                            self.view,
+                            &mut values,
+                        )
+                    {
+                        rows.clear();
+                        values.clear();
+                        scratch.free_rows.push(rows);
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache.columns.push((
+                        *col_idx,
+                        key.clone(),
+                        CachedColumn::Sparse { rows, values },
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Predicate for ExpressionPredicate {
     fn evaluate(&self, chunk: &DataChunk, row: usize) -> Result<bool, OperatorError> {
         let passes = matches!(self.eval(chunk, row), Some(Value::Bool(true)));
         self.errors.take().map_or(Ok(passes), Err)
+    }
+
+    fn evaluate_batch(&self, chunk: &DataChunk) -> Result<SelectionVector, OperatorError> {
+        let row_count = chunk.row_count();
+        if row_count == 0 {
+            return Ok(SelectionVector::new_empty());
+        }
+        // Single-row chunks and predicates with no unconditional entity
+        // property reads avoid any batch setup overhead.
+        if row_count == 1 || self.batch_plan.is_empty() {
+            return if let Some(existing) = chunk.selection() {
+                let mut sel = SelectionVector::new_empty();
+                for pos in 0..existing.len() {
+                    if let Some(row) = existing.get(pos)
+                        && self.evaluate(chunk, row)?
+                    {
+                        sel.push(row);
+                    }
+                }
+                Ok(sel)
+            } else {
+                SelectionVector::try_from_predicate(chunk.total_row_count(), |row| {
+                    self.evaluate(chunk, row)
+                })
+            };
+        }
+
+        let mut scratch = self.batch_scratch.lock();
+        let mut conjuncts = smallvec::SmallVec::new();
+        flatten_and_conjuncts(&self.expression, &mut conjuncts);
+        let mut cache = BatchPropertyCache::new(chunk);
+
+        // Fast path: single conjunct (no top-level AND).
+        if conjuncts.len() == 1 {
+            let has_selection = if let Some(existing) = chunk.selection() {
+                scratch.selected_rows.clear();
+                scratch.selected_rows.reserve(existing.len());
+                for pos in 0..existing.len() {
+                    if let Some(row) = existing.get(pos) {
+                        scratch.selected_rows.push(row);
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            let active_slice = if has_selection {
+                Some(std::mem::take(&mut scratch.selected_rows))
+            } else {
+                None
+            };
+            let prefetch_result = self.prefetch_properties(
+                chunk,
+                &self.batch_plan[0],
+                active_slice.as_deref(),
+                &mut scratch,
+                &mut cache,
+            );
+            if let Err(err) = prefetch_result {
+                if let Some(rows) = active_slice {
+                    scratch.selected_rows = rows;
+                }
+                scratch.recycle(cache);
+                return Err(err);
+            }
+            let guard = BatchCacheGuard::enter(cache);
+            let mut sel = SelectionVector::new_empty();
+            let mut eval_err = None;
+            match &active_slice {
+                Some(rows) => {
+                    for &row in rows {
+                        let passes = matches!(
+                            self.eval_expr(conjuncts[0], chunk, row),
+                            Some(Value::Bool(true))
+                        );
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if passes {
+                            sel.push(row);
+                        }
+                    }
+                }
+                None => {
+                    for row in 0..chunk.total_row_count() {
+                        let passes = matches!(
+                            self.eval_expr(conjuncts[0], chunk, row),
+                            Some(Value::Bool(true))
+                        );
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if passes {
+                            sel.push(row);
+                        }
+                    }
+                }
+            }
+            if let Some(rows) = active_slice {
+                scratch.selected_rows = rows;
+            }
+            scratch.recycle(guard.into_cache());
+            return eval_err.map_or(Ok(sel), Err);
+        }
+
+        // Multi-conjunct top-level AND: evaluate left-to-right, dropping rows
+        // that evaluate to `false` (short-circuit) before prefetching later
+        // conjuncts' properties, while keeping rows that evaluated to NULL with
+        // `can_pass = false` so any error in a later conjunct still surfaces.
+        let mut active_buf = std::mem::take(&mut scratch.active);
+        let mut next_buf = std::mem::take(&mut scratch.next_active);
+        let mut row_buf = std::mem::take(&mut scratch.row_scratch);
+        active_buf.clear();
+        let mut use_active = false;
+        if let Some(existing) = chunk.selection() {
+            active_buf.reserve(existing.len());
+            for pos in 0..existing.len() {
+                if let Some(row) = existing.get(pos) {
+                    active_buf.push((row, true));
+                }
+            }
+            use_active = true;
+        }
+
+        let last = conjuncts.len() - 1;
+        let mut result: Result<SelectionVector, OperatorError> = Ok(SelectionVector::new_empty());
+        for (idx, conjunct) in conjuncts.iter().enumerate() {
+            let active_slice = if use_active {
+                row_buf.clear();
+                row_buf.reserve(active_buf.len());
+                row_buf.extend(active_buf.iter().map(|&(r, _)| r));
+                Some(row_buf.as_slice())
+            } else {
+                None
+            };
+            if let Err(err) = self.prefetch_properties(
+                chunk,
+                &self.batch_plan[idx],
+                active_slice,
+                &mut scratch,
+                &mut cache,
+            ) {
+                result = Err(err);
+                break;
+            }
+            let guard = BatchCacheGuard::enter(cache);
+            if idx == last {
+                let mut sel = SelectionVector::new_empty();
+                let mut eval_err = None;
+                if use_active {
+                    for &(row, can_pass) in &active_buf {
+                        let val = self.eval_expr(conjunct, chunk, row);
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if can_pass && matches!(val, Some(Value::Bool(true))) {
+                            sel.push(row);
+                        }
+                    }
+                } else {
+                    for row in 0..chunk.total_row_count() {
+                        let val = self.eval_expr(conjunct, chunk, row);
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if matches!(val, Some(Value::Bool(true))) {
+                            sel.push(row);
+                        }
+                    }
+                }
+                cache = guard.into_cache();
+                result = eval_err.map_or(Ok(sel), Err);
+                break;
+            }
+
+            next_buf.clear();
+            let mut eval_err = None;
+            if use_active {
+                for &(row, can_pass) in &active_buf {
+                    let val = self.eval_expr(conjunct, chunk, row);
+                    if let Some(err) = self.errors.take() {
+                        eval_err = Some(err);
+                        break;
+                    }
+                    match val.and_then(|v| v.as_bool()) {
+                        Some(false) => {}
+                        Some(true) => next_buf.push((row, can_pass)),
+                        None => next_buf.push((row, false)),
+                    }
+                }
+            } else {
+                for row in 0..chunk.total_row_count() {
+                    let val = self.eval_expr(conjunct, chunk, row);
+                    if let Some(err) = self.errors.take() {
+                        eval_err = Some(err);
+                        break;
+                    }
+                    match val.and_then(|v| v.as_bool()) {
+                        Some(false) => {}
+                        Some(true) => next_buf.push((row, true)),
+                        None => next_buf.push((row, false)),
+                    }
+                }
+            }
+            cache = guard.into_cache();
+            if let Some(err) = eval_err {
+                result = Err(err);
+                break;
+            }
+            if next_buf.is_empty() {
+                result = Ok(SelectionVector::new_empty());
+                break;
+            }
+            std::mem::swap(&mut active_buf, &mut next_buf);
+            use_active = true;
+        }
+
+        scratch.active = active_buf;
+        scratch.next_active = next_buf;
+        scratch.row_scratch = row_buf;
+        scratch.recycle(cache);
+        result
     }
 }
 
@@ -5559,22 +6322,7 @@ impl Operator for FilterOperator {
 
             // Apply predicate to create selection vector, respecting any
             // existing selection from child operators (stacked filters).
-            let selection = if let Some(existing) = chunk.selection() {
-                let mut sel = SelectionVector::new_empty();
-                for pos in 0..existing.len() {
-                    if let Some(row) = existing.get(pos)
-                        && self.predicate.evaluate(&chunk, row)?
-                    {
-                        sel.push(row);
-                    }
-                }
-                sel
-            } else {
-                let count = chunk.total_row_count();
-                SelectionVector::try_from_predicate(count, |row| {
-                    self.predicate.evaluate(&chunk, row)
-                })?
-            };
+            let selection = self.predicate.evaluate_batch(&chunk)?;
 
             // If nothing passes, skip to next chunk
             if selection.is_empty() {
@@ -5611,6 +6359,7 @@ fn regex_escape_char(ch: char, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RowGroupStore;
     use crate::execution::chunk::DataChunkBuilder;
     use grafeo_common::types::LogicalType;
 
@@ -8498,6 +9247,608 @@ mod tests {
         ));
         // A range shorter than a chunk is made before any check.
         assert_eq!(range(&[1, 3]).unwrap(), ints(&[1, 2, 3]));
+    }
+    /// Spy `GraphStore` wrapper that counts per-row vs batched property reads
+    /// and can inject a store error for one property key.
+    struct CountingPropertyStore {
+        inner: Arc<RowGroupStore>,
+        node_point_reads: std::sync::atomic::AtomicUsize,
+        node_batch_calls: std::sync::atomic::AtomicUsize,
+        edge_point_reads: std::sync::atomic::AtomicUsize,
+        edge_batch_calls: std::sync::atomic::AtomicUsize,
+        fail_property: Option<&'static str>,
+    }
+
+    impl CountingPropertyStore {
+        fn new(inner: Arc<RowGroupStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                node_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                node_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                edge_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                edge_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_property: None,
+            })
+        }
+
+        fn failing_on(inner: Arc<RowGroupStore>, property: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                node_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                node_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                edge_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                edge_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_property: Some(property),
+            })
+        }
+    }
+
+    impl GraphStore for CountingPropertyStore {
+        fn node(
+            &self,
+            id: NodeId,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<crate::graph::lpg::Node>> {
+            self.inner.node(id, view)
+        }
+
+        fn edge(
+            &self,
+            id: grafeo_common::types::EdgeId,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<crate::graph::lpg::Edge>> {
+            self.inner.edge(id, view)
+        }
+        fn edges(
+            &self,
+            node: grafeo_common::types::NodeId,
+            direction: crate::graph::Direction,
+            types: &[grafeo_common::types::ArcStr],
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<(grafeo_common::types::NodeId, grafeo_common::types::EdgeId)>>
+        {
+            self.inner.edges(node, direction, types, view)
+        }
+        fn has_backward_adjacency(&self) -> bool {
+            self.inner.has_backward_adjacency()
+        }
+        fn node_ids(
+            &self,
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<grafeo_common::types::NodeId>> {
+            self.inner.node_ids(view)
+        }
+        fn all_labels(&self) -> grafeo_common::Result<Vec<String>> {
+            self.inner.all_labels()
+        }
+        fn all_edge_types(&self) -> grafeo_common::Result<Vec<String>> {
+            self.inner.all_edge_types()
+        }
+        fn all_property_keys(&self) -> grafeo_common::Result<Vec<String>> {
+            self.inner.all_property_keys()
+        }
+        fn statistics(&self) -> Arc<crate::statistics::Statistics> {
+            self.inner.statistics()
+        }
+        fn committed_epoch(&self) -> grafeo_common::types::EpochId {
+            self.inner.committed_epoch()
+        }
+
+        fn node_property(
+            &self,
+            id: NodeId,
+            key: &str,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<Value>> {
+            self.node_point_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected node point failure".into(),
+                ));
+            }
+            self.inner.node_property(id, key, view)
+        }
+
+        fn node_property_batch(
+            &self,
+            ids: &[NodeId],
+            key: &PropertyKey,
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<Option<Value>>> {
+            let mut out = Vec::with_capacity(ids.len());
+            self.node_property_batch_into(ids, key, view, &mut out)?;
+            Ok(out)
+        }
+
+        fn node_property_batch_into(
+            &self,
+            ids: &[NodeId],
+            key: &PropertyKey,
+            view: ReadView,
+            out: &mut Vec<Option<Value>>,
+        ) -> grafeo_common::Result<()> {
+            self.node_batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key.as_str()) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected node batch failure".into(),
+                ));
+            }
+            self.inner.node_property_batch_into(ids, key, view, out)
+        }
+
+        fn edge_property(
+            &self,
+            id: grafeo_common::types::EdgeId,
+            key: &str,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<Value>> {
+            self.edge_point_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected edge point failure".into(),
+                ));
+            }
+            self.inner.edge_property(id, key, view)
+        }
+
+        fn edge_property_batch(
+            &self,
+            ids: &[grafeo_common::types::EdgeId],
+            key: &PropertyKey,
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<Option<Value>>> {
+            let mut out = Vec::with_capacity(ids.len());
+            self.edge_property_batch_into(ids, key, view, &mut out)?;
+            Ok(out)
+        }
+
+        fn edge_property_batch_into(
+            &self,
+            ids: &[grafeo_common::types::EdgeId],
+            key: &PropertyKey,
+            view: ReadView,
+            out: &mut Vec<Option<Value>>,
+        ) -> grafeo_common::Result<()> {
+            self.edge_batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key.as_str()) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected edge batch failure".into(),
+                ));
+            }
+            self.inner.edge_property_batch_into(ids, key, view, out)
+        }
+    }
+
+    #[test]
+    fn batch_filter_reads_node_properties_once_per_chunk() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n0 = inner.create_node(&["Person"]);
+        let n1 = inner.create_node(&["Person"]);
+        let n2 = inner.create_node(&["Person"]);
+        let n3 = inner.create_node(&["Person"]);
+        inner.set_node_property(n0, "age", Value::Int64(15));
+        inner.set_node_property(n1, "age", Value::Int64(25));
+        inner.set_node_property(n2, "age", Value::Int64(40));
+        // n3 has no age property
+
+        let spy = CountingPropertyStore::new(inner);
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Node]);
+        for node in [Some(n0), Some(n1), None, Some(n2), Some(n3)] {
+            let col = builder.column_mut(0).unwrap();
+            match node {
+                Some(id) => col.push_node_id(id),
+                None => col.push_value(Value::Null),
+            }
+            builder.advance_row();
+        }
+        let chunk = builder.finish();
+
+        // Repeated property across two AND conjuncts: n.age >= 20 AND n.age <= 40.
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Ge,
+                right: Box::new(FilterExpression::Literal(Value::Int64(20))),
+            }),
+            op: BinaryFilterOp::And,
+            right: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Le,
+                right: Box::new(FilterExpression::Literal(Value::Int64(40))),
+            }),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+
+        let pred = ExpressionPredicate::new(
+            expr,
+            vars,
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![chunk],
+                position: 0,
+            }),
+            Box::new(pred),
+        );
+        let out = filter.next().unwrap().expect("filtered chunk");
+        let kept: Vec<NodeId> = out
+            .selected_indices()
+            .filter_map(|row| out.column(0).unwrap().get_node_id(row))
+            .collect();
+        assert_eq!(kept, vec![n1, n2]);
+        assert_eq!(spy.node_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.node_point_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn batch_filter_reads_edge_properties_once_per_chunk() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let a = inner.create_node(&["Person"]);
+        let b = inner.create_node(&["Person"]);
+        let e0 = inner.create_edge(a, b, "KNOWS");
+        let e1 = inner.create_edge(b, a, "KNOWS");
+        let e2 = inner.create_edge(a, b, "KNOWS");
+        inner.set_edge_property(e0, "weight", Value::Int64(3));
+        inner.set_edge_property(e1, "weight", Value::Int64(10));
+        // e2 has no weight property
+
+        let spy = CountingPropertyStore::new(inner);
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Edge]);
+        for edge in [Some(e0), None, Some(e1), Some(e2)] {
+            let col = builder.column_mut(0).unwrap();
+            match edge {
+                Some(id) => col.push_edge_id(id),
+                None => col.push_value(Value::Null),
+            }
+            builder.advance_row();
+        }
+        let chunk = builder.finish();
+
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Property {
+                variable: "r".to_string(),
+                property: "weight".to_string(),
+            }),
+            op: BinaryFilterOp::Gt,
+            right: Box::new(FilterExpression::Literal(Value::Int64(5))),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("r".to_string(), 0);
+
+        let pred = ExpressionPredicate::new(
+            expr,
+            vars,
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![chunk],
+                position: 0,
+            }),
+            Box::new(pred),
+        );
+        let out = filter.next().unwrap().expect("filtered chunk");
+        let kept: Vec<grafeo_common::types::EdgeId> = out
+            .selected_indices()
+            .filter_map(|row| out.column(0).unwrap().get_edge_id(row))
+            .collect();
+        assert_eq!(kept, vec![e1]);
+        assert_eq!(spy.edge_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.edge_point_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn batch_filter_surfaces_store_error_once() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n0 = inner.create_node(&["Person"]);
+        let n1 = inner.create_node(&["Person"]);
+        let n2 = inner.create_node(&["Person"]);
+        let e0 = inner.create_edge(n0, n1, "KNOWS");
+        let e1 = inner.create_edge(n1, n2, "KNOWS");
+
+        // Node batch error surfaces once without falling back to per-row reads.
+        let spy_node = CountingPropertyStore::failing_on(Arc::clone(&inner), "age");
+        let mut nb = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [n0, n1, n2] {
+            nb.column_mut(0).unwrap().push_node_id(id);
+            nb.advance_row();
+        }
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+        let pred_node = ExpressionPredicate::new(
+            FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(10))),
+            },
+            vars.clone(),
+            Arc::clone(&spy_node) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter_node = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![nb.finish()],
+                position: 0,
+            }),
+            Box::new(pred_node),
+        );
+        let err = filter_node.next().unwrap_err();
+        assert!(err.to_string().contains("injected node batch failure"));
+        assert_eq!(spy_node.node_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy_node.node_point_reads.load(Ordering::SeqCst), 0);
+
+        // Edge batch error surfaces once without falling back to per-row reads.
+        let spy_edge = CountingPropertyStore::failing_on(inner, "weight");
+        let mut eb = DataChunkBuilder::new(&[LogicalType::Edge]);
+        for id in [e0, e1] {
+            eb.column_mut(0).unwrap().push_edge_id(id);
+            eb.advance_row();
+        }
+        let pred_edge = ExpressionPredicate::new(
+            FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "weight".to_string(),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(0))),
+            },
+            vars,
+            Arc::clone(&spy_edge) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter_edge = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![eb.finish()],
+                position: 0,
+            }),
+            Box::new(pred_edge),
+        );
+        let err = filter_edge.next().unwrap_err();
+        assert!(err.to_string().contains("injected edge batch failure"));
+        assert_eq!(spy_edge.edge_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy_edge.edge_point_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn batch_filter_matches_per_row_across_views() {
+        use crate::graph::conformance::Tx;
+
+        let store = Arc::new(RowGroupStore::new());
+        let mut tx1 = Tx::begin(store.as_ref(), 10);
+        let a = tx1
+            .create_node(&["Person"], &[("age", Value::Int64(20))])
+            .unwrap();
+        let b = tx1
+            .create_node(&["Person"], &[("age", Value::Int64(40))])
+            .unwrap();
+        let epoch1 = tx1.commit().unwrap();
+
+        let mut tx2 = Tx::begin(store.as_ref(), 11);
+        tx2.set_node(a, "age", Value::Int64(50)).unwrap();
+        tx2.delete_node(b).unwrap();
+        let epoch2 = tx2.commit().unwrap();
+
+        let mut tx3 = Tx::begin(store.as_ref(), 12);
+        tx3.set_node(a, "age", Value::Int64(10)).unwrap();
+        let c = tx3
+            .create_node(&["Person"], &[("age", Value::Int64(35))])
+            .unwrap();
+        let views = [
+            ReadView::committed(epoch1),
+            ReadView::committed(epoch2),
+            ReadView::latest(),
+            ReadView::transaction(tx3.id, tx3.snapshot),
+        ];
+
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [a, b, c] {
+            builder.column_mut(0).unwrap().push_node_id(id);
+            builder.advance_row();
+        }
+        let chunk = builder.finish();
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Property {
+                variable: "n".to_string(),
+                property: "age".to_string(),
+            }),
+            op: BinaryFilterOp::Ge,
+            right: Box::new(FilterExpression::Literal(Value::Int64(30))),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+
+        let expected = [vec![1usize], vec![0], vec![0], vec![2]];
+        for (view, want) in views.into_iter().zip(expected) {
+            let pred = ExpressionPredicate::new(
+                expr.clone(),
+                vars.clone(),
+                Arc::clone(&store) as Arc<dyn GraphStore>,
+                view,
+            );
+            let batched: Vec<usize> = pred.evaluate_batch(&chunk).unwrap().iter().collect();
+            let per_row: Vec<usize> = (0..chunk.total_row_count())
+                .filter(|&row| pred.evaluate(&chunk, row).unwrap())
+                .collect();
+            assert_eq!(batched, per_row, "batch and per-row must match at {view:?}");
+            assert_eq!(batched, want, "expected matching rows at {view:?}");
+        }
+    }
+
+    #[test]
+    fn batch_filter_preserves_and_short_circuit_3vl_and_unsorted_selection() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n_false = inner.create_node(&["Row"]);
+        let n_pass = inner.create_node(&["Row"]);
+        let n_null = inner.create_node(&["Row"]);
+        inner.set_node_property(n_false, "flag", Value::Bool(false));
+        inner.set_node_property(n_false, "denom", Value::Int64(0));
+        inner.set_node_property(n_pass, "flag", Value::Bool(true));
+        inner.set_node_property(n_pass, "denom", Value::Int64(2));
+        // n_null has no `flag` (NULL) and denom = 0: NULL AND (10 / 0 > 1) must still error.
+        inner.set_node_property(n_null, "denom", Value::Int64(0));
+
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "flag".to_string(),
+                }),
+                op: BinaryFilterOp::Eq,
+                right: Box::new(FilterExpression::Literal(Value::Bool(true))),
+            }),
+            op: BinaryFilterOp::And,
+            right: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Binary {
+                    left: Box::new(FilterExpression::Literal(Value::Int64(10))),
+                    op: BinaryFilterOp::Div,
+                    right: Box::new(FilterExpression::Property {
+                        variable: "n".to_string(),
+                        property: "denom".to_string(),
+                    }),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(1))),
+            }),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+
+        // 1. false AND (10 / 0 > 1) short-circuits safely and preserves unsorted/duplicate selection order.
+        let spy = CountingPropertyStore::new(Arc::clone(&inner));
+        let mut b1 = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [n_false, n_pass, n_false] {
+            b1.column_mut(0).unwrap().push_node_id(id);
+            b1.advance_row();
+        }
+        let mut c1 = b1.finish();
+        let mut sel = SelectionVector::new_empty();
+        sel.push(2);
+        sel.push(1);
+        sel.push(0);
+        sel.push(1);
+        c1.set_selection(sel);
+
+        let pred = ExpressionPredicate::new(
+            expr.clone(),
+            vars.clone(),
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let out = pred.evaluate_batch(&c1).unwrap();
+        assert_eq!(out.iter().collect::<Vec<_>>(), vec![1, 1]);
+        assert_eq!(spy.node_batch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(spy.node_point_reads.load(Ordering::SeqCst), 0);
+
+        // 2. NULL AND (10 / 0 > 1) still evaluates RHS and surfaces DivisionByZero.
+        let mut b2 = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [n_pass, n_null] {
+            b2.column_mut(0).unwrap().push_node_id(id);
+            b2.advance_row();
+        }
+        let c2 = b2.finish();
+        let pred_err =
+            ExpressionPredicate::new(expr, vars, inner as Arc<dyn GraphStore>, ReadView::latest());
+        assert!(pred_err.evaluate_batch(&c2).is_err());
+    }
+
+    #[test]
+    fn batch_filter_inner_list_predicate_isolated_from_outer_cache() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n0 = inner.create_node(&["Person"]);
+        let n1 = inner.create_node(&["Person"]);
+        inner.set_node_property(n0, "age", Value::Int64(50));
+        inner.set_node_property(n1, "age", Value::Int64(60));
+
+        let spy = CountingPropertyStore::new(inner);
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Node, LogicalType::Any]);
+        let mut small_map = BTreeMap::new();
+        small_map.insert(PropertyKey::new("age"), Value::Int64(5));
+        let mut large_map = BTreeMap::new();
+        large_map.insert(PropertyKey::new("age"), Value::Int64(99));
+
+        builder.column_mut(0).unwrap().push_node_id(n0);
+        builder
+            .column_mut(1)
+            .unwrap()
+            .push_value(Value::List(vec![Value::Map(Arc::new(small_map))].into()));
+        builder.advance_row();
+
+        builder.column_mut(0).unwrap().push_node_id(n1);
+        builder
+            .column_mut(1)
+            .unwrap()
+            .push_value(Value::List(vec![Value::Map(Arc::new(large_map))].into()));
+        builder.advance_row();
+        let chunk = builder.finish();
+
+        // Outer `x` is a Node (age 50/60); inner `ANY(x IN items WHERE x.age < 10)`
+        // shadows `x` with a Map element and must not read outer cached values.
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "x".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(20))),
+            }),
+            op: BinaryFilterOp::And,
+            right: Box::new(FilterExpression::ListPredicate {
+                kind: ListPredicateKind::Any,
+                variable: "x".to_string(),
+                list_expr: Box::new(FilterExpression::Variable("items".to_string())),
+                predicate: Box::new(FilterExpression::Binary {
+                    left: Box::new(FilterExpression::Property {
+                        variable: "x".to_string(),
+                        property: "age".to_string(),
+                    }),
+                    op: BinaryFilterOp::Lt,
+                    right: Box::new(FilterExpression::Literal(Value::Int64(10))),
+                }),
+            }),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("x".to_string(), 0);
+        vars.insert("items".to_string(), 1);
+
+        let pred = ExpressionPredicate::new(
+            expr,
+            vars,
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let out = pred.evaluate_batch(&chunk).unwrap();
+        assert_eq!(out.iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(spy.node_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.node_point_reads.load(Ordering::SeqCst), 0);
     }
 }
 

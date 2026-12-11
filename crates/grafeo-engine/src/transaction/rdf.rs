@@ -807,7 +807,7 @@ impl RdfWriter {
     /// Whether the transaction sees `triple` in `graph`: its own writes
     /// decide (its last write of the triple, or a graph operation that
     /// replaced the graph's committed triples), the store otherwise.
-    fn sees(&self, graph: Option<&str>, triple: &Triple) -> bool {
+    pub(crate) fn sees(&self, graph: Option<&str>, triple: &Triple) -> bool {
         self.changes
             .pending_triple(graph, triple)
             .unwrap_or_else(|| holds(&self.store, &self.view, graph, triple))

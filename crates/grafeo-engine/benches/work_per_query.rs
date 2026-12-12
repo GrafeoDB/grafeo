@@ -21,6 +21,11 @@
 //! of committed updates and deletes while an older transaction stays open, so the reads go
 //! through stamped vectors.
 //!
+//! A third state, `reopened`, has data and statements of its own: `people` (10,000 `Person`, each
+//! name once and 100 cities, `KNOWS` from the first to 50 others) is saved to a file and opened
+//! again, and five statements that return its texts run once each before they are counted. So
+//! their counts are those of a read of columns that stay encoded, without the first read's load.
+//!
 //! The bench sets the memory limit and the query timeout (the default limit follows the machine's
 //! memory, and without a timeout no deadline is checked). Each statement runs on the calling
 //! thread, so its whole tally is on one thread; no query here reaches the rayon pool.
@@ -97,6 +102,8 @@ mod counted {
     const VERTICES: usize = 10_000;
     /// The `V` pairs, each an `E` both ways: 140,000 edges.
     const PAIRS: usize = 70_000;
+    /// The persons of `people`, the graph read from a reopened file.
+    const PEOPLE: usize = 10_000;
     /// Set, so the grant step does not follow the machine's memory.
     const MEMORY_LIMIT: usize = 4 << 30;
     /// Set, so the deadline is checked.
@@ -512,6 +519,50 @@ mod counted {
         )
     }
 
+    /// A graph whose texts are read from a reopened file: each name once, 100 cities, and 50
+    /// `KNOWS` from the first person.
+    fn people() -> Graph {
+        const CITIES: [&str; 10] = [
+            "Amsterdam",
+            "Berlin",
+            "Paris",
+            "Prague",
+            "Barcelona",
+            "Vienna",
+            "Lisbon",
+            "Copenhagen",
+            "Warsaw",
+            "Dublin",
+        ];
+        let person = |i: usize| {
+            let (first, last) = (
+                FIRST_NAMES[i % FIRST_NAMES.len()],
+                LAST_NAMES[i % LAST_NAMES.len()],
+            );
+            format!("{i},{first} {last} {i},{} {}", CITIES[i % 10], i / 10 % 10)
+        };
+        Graph {
+            name: "people",
+            nodes: vec![Nodes {
+                label: "Person",
+                columns: &[
+                    ("id", ColumnKind::Int64),
+                    ("name", ColumnKind::String),
+                    ("city", ColumnKind::String),
+                ],
+                rows: (1..=PEOPLE).map(person).collect(),
+            }],
+            edges: vec![Edges {
+                edge_type: "KNOWS",
+                source: "Person",
+                target: "Person",
+                key: ColumnKind::Int64,
+                columns: &[],
+                rows: (2..=51).map(|i| format!("1,{i}")).collect(),
+            }],
+        }
+    }
+
     fn columns(columns: &[(&str, ColumnKind)]) -> Vec<Column> {
         columns
             .iter()
@@ -896,14 +947,58 @@ mod counted {
         ),
     ];
 
+    /// The statements of the third state, which return texts from a reopened file.
+    const REOPENED: &[Query] = &[
+        query(
+            "names",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.name",
+            &[],
+        ),
+        query(
+            "cities",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.city",
+            &[],
+        ),
+        query(
+            "expand_names",
+            "people",
+            Gql,
+            "MATCH (a:Person {id: 1})-[:KNOWS]->(b) RETURN b.name",
+            &[],
+        ),
+        query(
+            "top_names",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.name ORDER BY p.name LIMIT 10",
+            &[],
+        ),
+        query(
+            "city_counts",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.city, count(*)",
+            &[],
+        ),
+    ];
+
     /// Per state and query (`"<state> <query>"`), the count of each class above 0.
     type Counts = BTreeMap<String, BTreeMap<String, u64>>;
 
-    /// Runs every query once in `state`, each statement's whole tally taken around its call, and
-    /// returns each query's first row as text.
-    fn run_queries(db: &GrafeoDB, state: &str, counts: &mut Counts) -> Vec<(String, String)> {
+    /// Runs each of `queries` once in `state`, each statement's whole tally taken around its call,
+    /// and returns each query's first row as text.
+    fn run_queries(
+        db: &GrafeoDB,
+        queries: &[Query],
+        state: &str,
+        counts: &mut Counts,
+    ) -> Vec<(String, String)> {
         let mut answers = Vec::new();
-        for query in QUERIES {
+        for query in queries {
             db.set_current_graph(Some(query.graph)).expect("the graph");
             let parameters: HashMap<String, Value> = query
                 .parameters
@@ -1000,12 +1095,30 @@ mod counted {
         older
     }
 
-    /// Loads the data, runs every query in both states, and returns the counts and the answers.
-    fn run() -> (Counts, Vec<(String, String)>) {
-        let config = Config::in_memory()
+    /// A database of `config` under the bench's memory limit and query timeout.
+    fn open(config: Config) -> GrafeoDB {
+        let config = config
             .with_memory_limit(MEMORY_LIMIT)
             .with_query_timeout(QUERY_TIMEOUT);
-        let db = GrafeoDB::with_config(config).expect("a database");
+        GrafeoDB::with_config(config).expect("a database")
+    }
+
+    /// The third state: `people` saved and opened again, and each of its statements run once
+    /// before the counted run.
+    fn reopened(dir: &Path, counts: &mut Counts) -> Vec<(String, String)> {
+        let file = dir.join("people.grafeo");
+        let db = open(Config::persistent(&file));
+        load(&db, dir, &people());
+        db.close().expect("the file is saved");
+        drop(db);
+        let db = open(Config::persistent(&file));
+        run_queries(&db, REOPENED, "reopened", &mut Counts::new());
+        run_queries(&db, REOPENED, "reopened", counts)
+    }
+
+    /// Loads the data, runs every query in its states, and returns the counts and the answers.
+    fn run() -> (Counts, Vec<(String, String)>) {
+        let db = open(Config::in_memory());
         let mut random = Xorshift::new(SEED);
         let dir =
             std::env::temp_dir().join(format!("grafeo-work-per-query-{}", std::process::id()));
@@ -1013,12 +1126,11 @@ mod counted {
         for graph in [snb(&mut random), graphalytics(&mut random), multigraph()] {
             load(&db, &dir, &graph);
         }
-        let _ = std::fs::remove_dir_all(&dir);
 
         let mut counts = Counts::new();
-        let mut answers = run_queries(&db, "loaded", &mut counts);
+        let mut answers = run_queries(&db, QUERIES, "loaded", &mut counts);
         let mut older = change(&db, &mut random);
-        answers.extend(run_queries(&db, "changed", &mut counts));
+        answers.extend(run_queries(&db, QUERIES, "changed", &mut counts));
         older.rollback().expect("the older transaction ends");
         let stamped = counts["changed scan_label"]
             .get(Work::StampedRead.name())
@@ -1029,6 +1141,8 @@ mod counted {
             "the second state reads through stamped vectors: {:?}",
             counts["changed scan_label"]
         );
+        answers.extend(reopened(&dir, &mut counts));
+        let _ = std::fs::remove_dir_all(&dir);
         (counts, answers)
     }
 
@@ -1070,6 +1184,7 @@ mod counted {
             "comments": COMMENTS,
             "vertices": VERTICES,
             "edges": PAIRS * 2,
+            "people": PEOPLE,
             "memory limit": MEMORY_LIMIT,
             "query timeout seconds": QUERY_TIMEOUT.as_secs(),
         });

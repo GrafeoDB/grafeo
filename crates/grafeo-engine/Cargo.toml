@@ -155,7 +155,7 @@ harness = false
 [[bench]]
 name = "work_per_query"
 harness = false
-required-features = ["gql", "cypher", "sql-pgq", "algos"]
+required-features = ["gql", "cypher", "sql-pgq", "algos", "wal"]
 
 [[bench]]
 name = "algorithms_bench"

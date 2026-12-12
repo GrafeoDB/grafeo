@@ -803,11 +803,16 @@ mod triggers {
         );
     }
 
-    /// Deletes people one by one from `from` until more than half of a 64 KiB bound waits;
-    /// returns the next index.
+    /// Deletes people one by one from `from` until more than half of a 64 KiB bound waits, or
+    /// waited and went to a reclamation in the background before the next look; returns the
+    /// next index.
     fn delete_past_half(db: &GrafeoDB, from: usize) -> usize {
+        let reclaimed = db.reclaim_counts().task;
         let mut i = from;
-        while db.memory_usage().store.reclaimable_bytes <= 32 * KIB {
+        // The bytes first: a reclamation counts itself before it takes a row.
+        while db.memory_usage().store.reclaimable_bytes <= 32 * KIB
+            && db.reclaim_counts().task == reclaimed
+        {
             assert!(i < 400, "400 deletes stay under half the bound");
             db.execute_with_params(
                 "MATCH (p:Person {name: $n}) DETACH DELETE p",
@@ -987,7 +992,7 @@ mod triggers {
 
     /// A wake on its way to the reclaim thread when the checkpoint triggers are turned on
     /// reaches a stopped thread and is lost: the restart asks the ledger again, and the
-    /// checkpoint thread reclaims; the late wake starts no second thread.
+    /// checkpoint thread reclaims, before the late wake, which starts no second thread.
     #[cfg(all(feature = "wal", feature = "grafeo-file"))]
     #[test]
     fn a_wake_lost_to_a_trigger_change_goes_to_the_checkpoint_thread() {
@@ -1008,13 +1013,14 @@ mod triggers {
             // The commit past half holds the reclaim thread's waker, not yet called.
             stop.stopped();
             db.set_checkpoint_triggers(on).unwrap();
+            wait_for("the checkpoint thread to reclaim", || {
+                db.memory_usage().store.reclaimable_rows == 0
+            });
             stop.go();
             deleting.join().unwrap();
         });
         db.set_reclaim_wake_hook(None);
-        wait_for("the checkpoint thread to reclaim", || {
-            db.memory_usage().store.reclaimable_rows == 0
-        });
+        assert_eq!(db.memory_usage().store.reclaimable_rows, 0);
         assert_eq!(db.reclaim_counts().task, 1);
         assert_eq!(db.reclaim_counts().bound, 0, "no inline reclamation");
         assert!(

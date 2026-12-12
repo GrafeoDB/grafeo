@@ -618,6 +618,44 @@ mod triggers {
         assert!(db.reclaim_counts().bound > 0, "inline reclamations ran");
     }
 
+    /// The checkpoints a configuration change writes (change capture turned on, a history
+    /// retention stored) reclaim the waiting rows first, as every checkpoint does.
+    #[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
+    #[test]
+    fn a_configuration_checkpoint_reclaims_every_waiting_row() {
+        use grafeo_engine::HistoryRetention;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = people(
+            Config::persistent(dir.path().join("config.grafeo")).with_reclaim_limit(64 * MIB),
+            120,
+        );
+        let changes: [(&str, &dyn Fn(&GrafeoDB)); 2] = [
+            ("change capture", &|db| db.set_cdc(true).unwrap()),
+            ("history retention", &|db| {
+                db.set_stored_config(
+                    &Config::in_memory().with_history_retention(HistoryRetention::Off),
+                )
+                .unwrap();
+            }),
+        ];
+        for (age, (what, change)) in [30, 50].into_iter().zip(changes) {
+            db.execute(&format!(
+                "MATCH (p:Person) WHERE p.age >= {age} AND p.age < {} DETACH DELETE p",
+                age + 20
+            ))
+            .unwrap();
+            assert!(
+                db.memory_usage().store.reclaimable_rows > 0,
+                "{what}: rows wait"
+            );
+            let before = db.reclaim_counts().checkpoint;
+            change(&db);
+            assert_eq!(db.memory_usage().store.reclaimable_rows, 0, "{what}");
+            assert!(db.reclaim_counts().checkpoint > before, "{what}: reclaimed");
+        }
+    }
+
     /// A checkpoint reclaims every waiting row before it holds commits off, with commits still
     /// going on, and under the hold only the rows that died in between: at the hold no row
     /// waits but the gap's, however many the first pass took, and both passes ran.

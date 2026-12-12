@@ -302,7 +302,7 @@ impl Open {
                 },
             );
         }
-        // At or behind the cursor: acknowledged already.
+        // Behind the cursor: acknowledged already.
         if position.lsn() < cursor.lsn {
             return Ok(());
         }

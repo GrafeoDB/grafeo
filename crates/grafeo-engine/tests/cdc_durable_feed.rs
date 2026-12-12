@@ -1094,6 +1094,31 @@ mod idle {
         assert!(open(&path).read_cdc_feed(ALL).unwrap().is_empty());
     }
 
+    /// The last event commit read, then a graph change, imports and a checkpoint, and only then
+    /// its acknowledgement: the next checkpoint releases the log of the commits without events,
+    /// as no later commit holds one, and the read is empty.
+    #[test]
+    fn an_acknowledgement_after_quiet_commits_releases_their_log_at_the_next_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, db) = file_with_cdc(&dir);
+        three_groups(&db);
+        let last = db.read_cdc_feed(ALL).unwrap()[2].position;
+        db.create_graph("cities").unwrap();
+        for round in 1..=3 {
+            import(&db, round);
+        }
+        db.wal_checkpoint().unwrap();
+        assert!(
+            segments(&path) > 1,
+            "the unacknowledged commit keeps the log"
+        );
+        db.acknowledge_cdc_feed(last).unwrap();
+        assert!(db.read_cdc_feed(ALL).unwrap().is_empty());
+        db.wal_checkpoint().unwrap();
+        assert_eq!(segments(&path), 1, "only the segment written to is left");
+        assert!(db.read_cdc_feed(ALL).unwrap().is_empty());
+    }
+
     /// An idle consumer: imports and checkpoints past the retention limit with no read between,
     /// and the next read is empty, without `GRAFEO-S006`.
     #[test]

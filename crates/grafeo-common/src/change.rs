@@ -1456,7 +1456,9 @@ fn payload_address(value: &Value) -> Option<usize> {
         | Value::Time(_)
         | Value::Duration(_)
         | Value::ZonedDatetime(_)
-        | Value::Decimal(_) => None,
+        | Value::Decimal(_)
+        | Value::NodeRef(_)
+        | Value::EdgeRef(_) => None,
     }
 }
 

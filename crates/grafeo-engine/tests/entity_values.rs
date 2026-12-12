@@ -85,6 +85,7 @@ fn describe(value: &Value) -> String {
         }
         Value::String(s) => format!("'{s}'"),
         Value::Int64(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
         other => format!("{other:?}"),
     }
@@ -233,6 +234,634 @@ fn unwind_of_a_list_literal_of_nodes_gives_nodes() {
             vec![AMSTERDAM.to_string(), "'Amsterdam'".into()],
         ]
     );
+}
+
+/// UNWIND of a list of nodes and edges gives each item as its own kind: a
+/// property read takes that node or edge, never the other kind with the same
+/// ID (Alix and KNOWS are both 0, Gus and LIVES_IN both 1), and RETURN gives
+/// each as itself.
+#[test]
+fn unwind_of_a_list_of_nodes_and_edges_keeps_each_kind() {
+    let db = people();
+    assert_eq!(
+        rows(
+            &db,
+            "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b)-[s:LIVES_IN]->(c) \
+             UNWIND [a, r, b, s, c] AS x RETURN x, x.name AS name, x.w AS w"
+        ),
+        [
+            vec![ALIX.to_string(), "'Alix'".into(), "null".into()],
+            vec![KNOWS.to_string(), "null".into(), "3".into()],
+            vec![GUS.to_string(), "'Gus'".into(), "null".into()],
+            vec![LIVES_IN.to_string(), "null".into(), "19".into()],
+            vec![AMSTERDAM.to_string(), "'Amsterdam'".into(), "null".into()],
+        ]
+    );
+    // A number beside them stays a number: 1 is Gus's ID.
+    assert_eq!(
+        rows(
+            &db,
+            "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->() \
+             UNWIND [a, r, 1] AS x RETURN x"
+        ),
+        [[ALIX], [KNOWS], ["1"]]
+    );
+    // Over more rows than one list: the kinds alternate within a chunk.
+    assert_eq!(
+        rows(
+            &db,
+            "MATCH (a)-[r]->(b) UNWIND [a, r, b] AS x \
+             RETURN x.name AS name, x.w AS w ORDER BY w, name"
+        ),
+        [
+            vec!["null".to_string(), "3".into()],
+            vec!["null".to_string(), "19".into()],
+            vec!["'Alix'".to_string(), "null".into()],
+            vec!["'Amsterdam'".to_string(), "null".into()],
+            vec!["'Gus'".to_string(), "null".into()],
+            vec!["'Gus'".to_string(), "null".into()],
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The items of a mixed list through operators that hold rows
+// ---------------------------------------------------------------------------
+
+/// Alix, the KNOWS edge and Gus as `x`: Alix and KNOWS are both 0.
+const MIXED: &str = "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x";
+
+/// `rows` in a fixed order, for a query whose row order is not given.
+fn sorted(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    rows.sort();
+    rows
+}
+
+/// What `x.name` and `x.w` read for Alix, KNOWS and Gus.
+fn name_and_w() -> Vec<Vec<String>> {
+    sorted(vec![
+        vec!["'Alix'".into(), "null".into()],
+        vec!["'Gus'".into(), "null".into()],
+        vec!["null".into(), "3".into()],
+    ])
+}
+
+/// A sort, DISTINCT and grouping hold the rows and give them back: each item
+/// is still its own kind.
+#[test]
+fn items_of_a_mixed_list_keep_their_kind_through_sort_distinct_and_grouping() {
+    let db = people();
+    for tail in [
+        "WITH x ORDER BY x.name RETURN x.name AS name, x.w AS w",
+        "WITH x, 1 AS k ORDER BY k RETURN x.name AS name, x.w AS w",
+        "WITH DISTINCT x RETURN x.name AS name, x.w AS w",
+        "WITH x, count(*) AS n RETURN x.name AS name, x.w AS w",
+    ] {
+        assert_eq!(
+            sorted(rows(&db, &format!("{MIXED} {tail}"))),
+            name_and_w(),
+            "{tail}"
+        );
+    }
+    assert_eq!(
+        sorted(rows(&db, &format!("{MIXED} WITH DISTINCT x RETURN x"))),
+        sorted(vec![
+            vec![ALIX.into()],
+            vec![GUS.into()],
+            vec![KNOWS.into()]
+        ])
+    );
+    assert_eq!(
+        row(
+            &db,
+            &format!("{MIXED} RETURN count(x) AS c, count(DISTINCT x) AS d")
+        ),
+        ["3", "3"]
+    );
+    assert_eq!(
+        sorted(rows(
+            &db,
+            "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b, r] AS x \
+             WITH x, count(*) AS n RETURN x.name AS name, x.w AS w, n"
+        )),
+        sorted(vec![
+            vec!["'Alix'".into(), "null".into(), "1".into()],
+            vec!["'Gus'".into(), "null".into(), "1".into()],
+            vec!["null".into(), "3".into(), "2".into()],
+        ])
+    );
+    // Ordered by the item itself: nodes before edges.
+    assert_eq!(
+        rows(&db, &format!("{MIXED} RETURN x ORDER BY x")),
+        [[ALIX], [GUS], [KNOWS]]
+    );
+}
+
+/// `collect` holds the items in a list; RETURN gives each as its node or
+/// edge, also after the list went through WITH and back through UNWIND.
+#[test]
+fn a_collected_mixed_list_returns_its_nodes_and_edges() {
+    let db = people();
+    assert_eq!(
+        row(&db, &format!("{MIXED} RETURN collect(x) AS l")),
+        [format!("[{ALIX}, {KNOWS}, {GUS}]")]
+    );
+    assert_eq!(
+        rows(
+            &db,
+            &format!(
+                "{MIXED} WITH collect(x) AS l UNWIND l AS y \
+                 RETURN y, y.name AS name, y.w AS w"
+            )
+        ),
+        [
+            vec![ALIX.to_string(), "'Alix'".into(), "null".into()],
+            vec![KNOWS.to_string(), "null".into(), "3".into()],
+            vec![GUS.to_string(), "'Gus'".into(), "null".into()],
+        ]
+    );
+    assert_eq!(
+        row(
+            &db,
+            &format!("{MIXED} WITH collect(x) AS l RETURN {{k: l[1]}} AS m, [l[0], 1] AS p")
+        ),
+        [format!("{{k: {KNOWS}}}"), format!("[{ALIX}, 1]")]
+    );
+}
+
+/// An item compared with a matched node or edge matches only that node or
+/// edge, never the other kind with the same ID.
+#[test]
+fn an_item_of_a_mixed_list_equals_only_its_own_node_or_edge() {
+    let db = people();
+    assert_eq!(
+        rows(
+            &db,
+            &format!("{MIXED} RETURN x = a AS is_a, x = r AS is_r, x IN [a, b] AS in_nodes")
+        ),
+        [
+            ["true", "false", "true"],
+            ["false", "true", "false"],
+            ["false", "false", "true"]
+        ]
+    );
+    // A join of the item with a matched node.
+    assert_eq!(
+        sorted(rows(
+            &db,
+            &format!("{MIXED} MATCH (y:Person) WHERE y = x RETURN y.name AS name")
+        )),
+        [["'Alix'"], ["'Gus'"]]
+    );
+    // A join of the items with each other.
+    assert_eq!(
+        row(
+            &db,
+            &format!(
+                "{MIXED} WITH collect(x) AS l UNWIND l AS x1 UNWIND l AS x2 \
+                 WITH x1, x2 WHERE x1 = x2 RETURN count(*) AS n"
+            )
+        ),
+        ["3"]
+    );
+}
+
+/// Each row of `query` in `language`, each value described, or the
+/// GQLSTATUS of its error.
+fn outcome(db: &GrafeoDB, language: &str, query: &str) -> Result<Vec<Vec<String>>, String> {
+    db.execute_language(query, language, None)
+        .map(|result| {
+            result
+                .rows()
+                .iter()
+                .map(|row| row.iter().map(describe).collect())
+                .collect()
+        })
+        .map_err(|error| {
+            grafeo_common::utils::gqlstatus::GqlStatus::from(&error)
+                .as_str()
+                .to_string()
+        })
+}
+
+/// The functions and operators that take a value give for an item what they
+/// give for that node or edge matched by its own variable, the same value or
+/// the same error, in GQL and Cypher.
+#[test]
+fn functions_on_an_item_of_a_mixed_list_give_what_they_give_for_the_entity() {
+    let db = people();
+    for function in [
+        // The entity's own functions
+        "labels({})",
+        "type({})",
+        "keys({})",
+        "properties({})",
+        "id({})",
+        "startNode({})",
+        "endNode({})",
+        // Its properties
+        "{}.name",
+        "toString({}.w)",
+        "size(keys({}))",
+        // Null tests, coalesce and CASE
+        "{} IS NULL",
+        "{} IS NOT NULL",
+        "coalesce({}, 1)",
+        "CASE WHEN {}.w IS NULL THEN 'node' ELSE 'edge' END",
+        // Lists that hold it
+        "size([{}, 1])",
+        "head([{}])",
+        "[{}, 1][0].name",
+        "reverse([{}, 1])",
+        // A string function and `||` on what is no string
+        "toUpper({})",
+        "size({})",
+        "{} || 'a'",
+    ] {
+        for language in ["gql", "cypher"] {
+            let item = function.replace("{}", "x");
+            let mixed = outcome(&db, language, &format!("{MIXED} RETURN {item} AS v"));
+            let typed: Result<Vec<Vec<String>>, String> = ["a", "r", "b"]
+                .iter()
+                .map(|variable| {
+                    let one = function.replace("{}", variable);
+                    outcome(
+                        &db,
+                        language,
+                        &format!(
+                            "MATCH (a:Person {{name: 'Alix'}})-[r:KNOWS]->(b) RETURN {one} AS v"
+                        ),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|rows| rows.concat());
+            assert_eq!(mixed, typed, "{language}: {function}");
+        }
+    }
+    // A node or an edge is no number and has no text: arithmetic and text
+    // of an item are refused as a value of the wrong type (22G12), and a
+    // number function gives null. (The matched variable still answers with
+    // its ID here, which is no oracle.)
+    for (function, want) in [
+        ("{} + 1", Err("22G12")),
+        ("toString({})", Err("22G12")),
+        ("toString([{}])", Err("22G12")),
+        ("string_join([{}], ',')", Err("22G12")),
+        ("abs({})", Ok("null")),
+    ] {
+        for language in ["gql", "cypher"] {
+            let item = function.replace("{}", "x");
+            let want = want.map(|value| vec![vec![value.to_string()]; 3]);
+            assert_eq!(
+                outcome(&db, language, &format!("{MIXED} RETURN {item} AS v")),
+                want.map_err(str::to_string),
+                "{language}: {function}"
+            );
+        }
+    }
+    assert_eq!(
+        outcome(
+            &db,
+            "gql",
+            &format!("{MIXED} RETURN CAST(x AS STRING) AS v")
+        ),
+        Err("22G12".to_string())
+    );
+    // The text aggregate refuses them, with the code an aggregate gives any
+    // operand of the wrong type (22G03, as `sum` of a string).
+    for language in ["gql", "cypher"] {
+        assert_eq!(
+            outcome(
+                &db,
+                language,
+                &format!("{MIXED} RETURN listagg(x, ',') AS v")
+            ),
+            Err("22G03".to_string()),
+            "{language}: listagg"
+        );
+    }
+}
+
+/// A node or an edge is no property value: a write of an item of a mixed
+/// list, or of a list or map that holds one, is refused as a value of the
+/// wrong type (22G12), and nothing is written. The direct API refuses it
+/// too.
+#[test]
+fn setting_a_property_to_a_node_or_edge_of_a_mixed_list_is_refused() {
+    let db = people();
+    let alix = db
+        .execute("MATCH (a:Person {name: 'Alix'}) RETURN id(a)")
+        .unwrap()
+        .rows()[0][0]
+        .clone();
+    let Value::Int64(alix) = alix else {
+        panic!("id: {alix:?}")
+    };
+    let alix = grafeo_common::types::NodeId::new(u64::try_from(alix).unwrap());
+    // The change feed records nothing of a refused write.
+    #[cfg(feature = "cdc")]
+    let events = || {
+        db.cdc_log()
+            .history(grafeo_engine::cdc::EntityId::Node(alix))
+            .len()
+    };
+    #[cfg(feature = "cdc")]
+    let before = events();
+    for (language, write) in [
+        ("gql", "SET a.p = x"),
+        ("cypher", "SET a.p = x"),
+        ("gql", "SET a.p = [x]"),
+        ("cypher", "SET a.p = [1, x]"),
+        ("cypher", "SET a += {p: x}"),
+        ("gql", "INSERT (:Copy {p: x})"),
+        ("cypher", "CREATE (:Copy {p: x})"),
+        ("cypher", "MERGE (c:Copy {k: 1}) ON CREATE SET c.p = x"),
+    ] {
+        let query = format!("{MIXED} {write}");
+        let result = match language {
+            "gql" => db.execute(&query),
+            _ => db.execute_cypher(&query),
+        };
+        let error = result.expect_err(&query);
+        assert_eq!(
+            grafeo_common::utils::gqlstatus::GqlStatus::from(&error).as_str(),
+            "22G12",
+            "{query}: {error}"
+        );
+    }
+    assert_eq!(
+        row(
+            &db,
+            "MATCH (n) WHERE n.p IS NOT NULL OR n:Copy RETURN count(n) AS n"
+        ),
+        ["0"]
+    );
+    for value in [
+        Value::NodeRef(alix),
+        Value::List(vec![Value::EdgeRef(grafeo_common::types::EdgeId::new(0))].into()),
+    ] {
+        assert!(
+            db.set_node_property(alix, "p", value.clone()).is_err(),
+            "{value:?}"
+        );
+    }
+    assert_eq!(
+        row(&db, "MATCH (n) WHERE n.p IS NOT NULL RETURN count(n) AS n"),
+        ["0"]
+    );
+    #[cfg(feature = "cdc")]
+    assert_eq!(events(), before);
+}
+
+/// No result holds a node or edge reference, at any depth: every query above
+/// gives nodes and edges as records.
+#[test]
+fn no_node_or_edge_reference_reaches_a_query_result() {
+    fn holds_reference(value: &Value) -> bool {
+        match value {
+            Value::NodeRef(_) | Value::EdgeRef(_) => true,
+            Value::List(items) => items.iter().any(holds_reference),
+            Value::Map(map) => map.values().any(holds_reference),
+            Value::Path { nodes, edges } => {
+                nodes.iter().any(holds_reference) || edges.iter().any(holds_reference)
+            }
+            _ => false,
+        }
+    }
+    let db = people();
+    for tail in [
+        "RETURN x",
+        "RETURN collect(x) AS l",
+        "RETURN [x, 1] AS l, {k: x} AS m",
+        "WITH DISTINCT x RETURN x",
+        "WITH x ORDER BY x RETURN x",
+        "WITH collect(x) AS l UNWIND l AS y RETURN y, l",
+        "RETURN coalesce(x, 1) AS c, CASE WHEN x.w IS NULL THEN x ELSE [x] END AS v",
+    ] {
+        let query = format!("{MIXED} {tail}");
+        for result in [
+            db.execute(&query).unwrap(),
+            db.execute_cypher(&query).unwrap(),
+        ] {
+            for row in result.rows() {
+                assert!(!row.iter().any(holds_reference), "{query}: {row:?}");
+            }
+        }
+    }
+}
+
+/// The prefix that binds the matched variables `a`, `r` and `b`.
+const MATCHED: &str = "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b)";
+
+/// The node items of a mixed list, `a` and `b`, as `x`.
+const NODE_ITEMS: &str = "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x \
+                          WITH x WHERE x:Person";
+
+/// The edge item of a mixed list, `r`, as `x`.
+const EDGE_ITEM: &str = "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x \
+                         WITH x WHERE type(x) = 'KNOWS'";
+
+/// The outcome of `clause` with `{}` as the item `x` after `items`, and, as
+/// the oracle, the outcomes of `clause` with `{}` as each matched variable of
+/// `variables` after [`MATCHED`], joined; rows sorted.
+fn item_and_oracle(
+    db: &GrafeoDB,
+    language: &str,
+    items: &str,
+    variables: &[&str],
+    clause: &str,
+) -> (
+    Result<Vec<Vec<String>>, String>,
+    Result<Vec<Vec<String>>, String>,
+) {
+    let item = outcome(
+        db,
+        language,
+        &format!("{items} {}", clause.replace("{}", "x")),
+    )
+    .map(sorted);
+    let mut oracle = Ok(Vec::new());
+    for variable in variables {
+        let rows = outcome(
+            db,
+            language,
+            &format!("{MATCHED} {}", clause.replace("{}", variable)),
+        );
+        oracle = match (oracle, rows) {
+            (Ok(mut all), Ok(rows)) => {
+                all.extend(rows);
+                Ok(all)
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+    }
+    (item, oracle.map(sorted))
+}
+
+/// The graph as text, to compare what a write left.
+const GRAPH: &str = "MATCH (n) OPTIONAL MATCH (n)-[e]->(m) RETURN labels(n) AS l, \
+                     properties(n) AS p, type(e) AS t, properties(e) AS q, m.name AS m";
+
+/// Every clause that takes a node or an edge variable does with an item of a
+/// mixed list what it does with that node or edge matched by its own variable:
+/// the same rows, or the same graph after a write.
+#[test]
+fn every_clause_on_an_item_of_a_mixed_list_does_what_it_does_on_the_entity() {
+    let db = people();
+    let reads_on_nodes: &[(&str, &str)] = &[
+        (
+            "cypher",
+            "MATCH ({})-[e]->(y) RETURN {}.name AS n, y.name AS y",
+        ),
+        (
+            "cypher",
+            "MATCH ({})<-[e]-(y) RETURN {}.name AS n, y.name AS y",
+        ),
+        (
+            "cypher",
+            "OPTIONAL MATCH ({})-[e]->(y) RETURN {}.name AS n, y.name AS y",
+        ),
+        (
+            "cypher",
+            "OPTIONAL MATCH ({})<-[e]-(y) RETURN {}.name AS n, y.name AS y",
+        ),
+        (
+            "cypher",
+            "MATCH ({})-[*1..2]->(y) RETURN {}.name AS n, y.name AS y",
+        ),
+        (
+            "cypher",
+            "MATCH p = shortestPath(({})-[*]-(c:City)) RETURN {}.name AS n, length(p) AS l",
+        ),
+        ("cypher", "RETURN {}.name AS n, COUNT { ({})-->() } AS c"),
+        (
+            "gql",
+            "MATCH ({})-[e]->(y) RETURN {}.name AS n, y.name AS y",
+        ),
+        (
+            "gql",
+            "OPTIONAL MATCH ({})<-[e]-(y) RETURN {}.name AS n, y.name AS y",
+        ),
+    ];
+    for (language, clause) in reads_on_nodes {
+        let (item, oracle) = item_and_oracle(&db, language, NODE_ITEMS, &["a", "b"], clause);
+        assert_eq!(item, oracle, "{language}: {clause}");
+    }
+    let reads_on_edges: &[(&str, &str)] = &[
+        (
+            "cypher",
+            "RETURN startNode({}).name AS s, endNode({}).name AS t, {}.w AS w",
+        ),
+        (
+            "cypher",
+            "MATCH (s)-[{}]->(t) RETURN s.name AS s, t.name AS t",
+        ),
+    ];
+    for (language, clause) in reads_on_edges {
+        let (item, oracle) = item_and_oracle(&db, language, EDGE_ITEM, &["r"], clause);
+        assert_eq!(item, oracle, "{language}: {clause}");
+    }
+
+    // Writes: each on a fresh graph; the graph after the write on the items
+    // equals the graph after it on the matched variables, unwound from a list
+    // of one kind (in one statement, as a write on `a` can unmatch `b`).
+    let after = |items: &str, variables: &[&str], language: &str, clause: &str| {
+        let graph = |prefix: &str| {
+            let db = people();
+            outcome(
+                &db,
+                language,
+                &format!("{prefix} {}", clause.replace("{}", "x")),
+            )
+            .unwrap_or_else(|status| panic!("{language}: {clause}: {status}"));
+            sorted(rows(&db, GRAPH))
+        };
+        assert_eq!(
+            graph(items),
+            graph(&format!("{MATCHED} UNWIND [{}] AS x", variables.join(", "))),
+            "{language}: {clause}"
+        );
+    };
+    let writes_on_nodes: &[(&str, &str)] = &[
+        ("cypher", "MATCH (c:City) CREATE ({})-[:VISITS]->(c)"),
+        ("cypher", "MATCH (c:City) MERGE ({})-[:VISITS]->(c)"),
+        ("cypher", "SET {}.p = 1"),
+        ("cypher", "SET {}:Tagged"),
+        ("cypher", "REMOVE {}.age"),
+        ("cypher", "REMOVE {}:Person"),
+        ("cypher", "DETACH DELETE {}"),
+        ("gql", "SET {}.p = 1"),
+        ("gql", "SET {}:Tagged"),
+        ("gql", "REMOVE {}.age"),
+        ("gql", "DETACH DELETE {}"),
+    ];
+    for (language, clause) in writes_on_nodes {
+        after(NODE_ITEMS, &["a", "b"], language, clause);
+    }
+    let writes_on_edges: &[(&str, &str)] = &[
+        ("cypher", "SET {}.p = 1"),
+        ("cypher", "REMOVE {}.w"),
+        ("cypher", "DELETE {}"),
+        ("gql", "SET {}.p = 1"),
+        ("gql", "DELETE {}"),
+    ];
+    for (language, clause) in writes_on_edges {
+        after(EDGE_ITEM, &["r"], language, clause);
+    }
+}
+
+/// An edge item where a node belongs, or a node item where an edge belongs,
+/// is refused as a value of the wrong type (22G03), and nothing is written.
+#[test]
+fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
+    let refused: &[(&str, &str, &str)] = &[
+        ("cypher", EDGE_ITEM, "MATCH (x)-[e]->(y) RETURN y"),
+        ("cypher", EDGE_ITEM, "MATCH (x)<-[e]-(y) RETURN y"),
+        ("cypher", EDGE_ITEM, "OPTIONAL MATCH (x)-[e]->(y) RETURN y"),
+        ("cypher", EDGE_ITEM, "MATCH (x)-[*1..2]->(y) RETURN y"),
+        ("cypher", EDGE_ITEM, "RETURN COUNT { (x)-->() } AS c"),
+        ("cypher", EDGE_ITEM, "SET x:Tagged"),
+        (
+            "cypher",
+            EDGE_ITEM,
+            "MATCH (c:City) CREATE (x)-[:VISITS]->(c)",
+        ),
+        ("gql", EDGE_ITEM, "MATCH (x)-[e]->(y) RETURN y"),
+    ];
+    for (language, items, clause) in refused {
+        let db = people();
+        let before = sorted(rows(&db, GRAPH));
+        assert_eq!(
+            outcome(&db, language, &format!("{items} {clause}")),
+            Err("22G03".to_string()),
+            "{language}: {clause}"
+        );
+        assert_eq!(sorted(rows(&db, GRAPH)), before, "{language}: {clause}");
+    }
+    // A node item where an edge belongs is compared with the matched edge,
+    // which it never equals: it matches nothing.
+    assert_eq!(
+        outcome(
+            &people(),
+            "cypher",
+            &format!("{NODE_ITEMS} MATCH (s)-[x]->(t) RETURN s")
+        ),
+        Ok(Vec::new())
+    );
+}
+
+/// Gremlin: the vertices of an unfolded path expand and drop as vertices.
+#[cfg(feature = "gremlin")]
+#[test]
+fn gremlin_steps_on_an_unfolded_path_take_its_vertices() {
+    let db = people();
+    let path = "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().hasLabel('Person')";
+    assert_eq!(
+        sorted(outcome(&db, "gremlin", &format!("{path}.out().values('name')")).unwrap()),
+        [["'Amsterdam'"], ["'Gus'"]]
+    );
+    outcome(&db, "gremlin", &format!("{path}.drop()")).unwrap();
+    assert_eq!(rows(&db, "MATCH (n) RETURN n.name AS n"), [["'Amsterdam'"]]);
 }
 
 // ---------------------------------------------------------------------------

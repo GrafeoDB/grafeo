@@ -469,6 +469,20 @@ impl AggregateState {
         if matches!(value, Some(Value::Null)) {
             return;
         }
+        // A node or an edge has no text, as for toString.
+        if let Some(operand) = &value
+            && operand.holds_reference()
+            && matches!(
+                self,
+                AggregateState::GroupConcat(..) | AggregateState::GroupConcatDistinct(..)
+            )
+        {
+            *self = AggregateState::InvalidOperand(format!(
+                "group_concat takes no {}",
+                operand.type_name()
+            ));
+            return;
+        }
         if let Some(operand) = &value
             && let Some(next) = self.after_a_non_numeric_operand(operand)
         {

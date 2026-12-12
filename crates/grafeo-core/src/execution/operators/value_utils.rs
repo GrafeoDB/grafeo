@@ -418,6 +418,14 @@ pub fn equals(left: &Value, right: &Value, temporal: TemporalComparison) -> Opti
                 Some(false)
             }
         }
+        // A reference and a bare id: the evaluator keeps a node and an edge
+        // apart by their kinds first (`OperandKind`), so the ids decide.
+        (Value::NodeRef(id), Value::Int64(other)) | (Value::Int64(other), Value::NodeRef(id)) => {
+            Some(u64::try_from(*other) == Ok(id.as_u64()))
+        }
+        (Value::EdgeRef(id), Value::Int64(other)) | (Value::Int64(other), Value::EdgeRef(id)) => {
+            Some(u64::try_from(*other) == Ok(id.as_u64()))
+        }
         _ => Some(values_equal(left, right, temporal)),
     }
 }

@@ -257,6 +257,8 @@ impl ValueVector {
             // reason: ID encoding: i64 <-> u64 round-trip
             #[allow(clippy::cast_sign_loss)]
             (VectorData::EdgeId(vec), Value::Int64(i)) => vec.push(EdgeId::new(i as u64)),
+            (VectorData::NodeId(vec), Value::NodeRef(id)) => vec.push(id),
+            (VectorData::EdgeId(vec), Value::EdgeRef(id)) => vec.push(id),
             (VectorData::Generic(vec), value) => vec.push(value),
             (_, value) => self.push_unfit(value),
         }
@@ -323,11 +325,13 @@ impl ValueVector {
         }
         match &self.data {
             VectorData::NodeId(vec) => vec.get(index).copied(),
-            // Handle Generic vectors that contain node IDs stored as Int64
+            // Handle Generic vectors that contain node IDs stored as Int64,
+            // or a node reference (never an edge reference with the same id)
             VectorData::Generic(vec) => match vec.get(index) {
                 // reason: ID encoding: i64 <-> u64 round-trip
                 #[allow(clippy::cast_sign_loss)]
                 Some(Value::Int64(i)) => Some(NodeId::new(*i as u64)),
+                Some(Value::NodeRef(id)) => Some(*id),
                 _ => None,
             },
             _ => None,
@@ -342,11 +346,13 @@ impl ValueVector {
         }
         match &self.data {
             VectorData::EdgeId(vec) => vec.get(index).copied(),
-            // Handle Generic vectors that contain edge IDs stored as Int64
+            // Handle Generic vectors that contain edge IDs stored as Int64,
+            // or an edge reference (never a node reference with the same id)
             VectorData::Generic(vec) => match vec.get(index) {
                 // reason: ID encoding: i64 <-> u64 round-trip
                 #[allow(clippy::cast_sign_loss)]
                 Some(Value::Int64(i)) => Some(EdgeId::new(*i as u64)),
+                Some(Value::EdgeRef(id)) => Some(*id),
                 _ => None,
             },
             _ => None,

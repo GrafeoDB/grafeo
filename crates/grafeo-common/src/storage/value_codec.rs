@@ -90,15 +90,16 @@ const MIN_MAP_ENTRY_BYTES: usize = 5;
 /// The fewest bytes a counter entry takes: a replica length and a count.
 const MIN_COUNTER_ENTRY_BYTES: usize = 12;
 
-/// Appends the encoding of `value`. Every `Value` kind round trips exactly
-/// (floats by their bits).
+/// Appends the encoding of `value`. Every `Value` kind a property can hold
+/// round trips exactly (floats by their bits).
 ///
 /// # Errors
 ///
 /// Returns [`Error::Serialization`] when `value` nests lists, maps and paths
 /// deeper than [`MAX_VALUE_DEPTH`], or holds a string, byte string, list,
-/// map, vector, path or counter whose length does not fit a u32. `out` is
-/// then left as it was.
+/// map, vector, path or counter whose length does not fit a u32, or a node
+/// or edge reference, which no property holds (the write that would store
+/// one is refused before it gets here). `out` is then left as it was.
 pub fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
     let start = out.len();
     let result = encode_nested(value, out, 0);
@@ -202,6 +203,12 @@ fn encode_nested(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             out.push(TAG_DECIMAL);
             out.push(decimal.scale());
             out.extend_from_slice(&decimal.mantissa().to_le_bytes());
+        }
+        Value::NodeRef(_) | Value::EdgeRef(_) => {
+            return Err(Error::Serialization(format!(
+                "value codec: cannot encode a {}: a node or edge is no property value",
+                value.type_name()
+            )));
         }
         Value::RdfTerm(term) => {
             out.push(TAG_RDF_TERM);
@@ -329,7 +336,11 @@ pub fn encoded_len(value: &Value) -> usize {
     let fields = match value {
         Value::Null => 0,
         Value::Bool(_) => 1,
-        Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 8,
+        Value::Int64(_)
+        | Value::Float64(_)
+        | Value::Timestamp(_)
+        | Value::NodeRef(_)
+        | Value::EdgeRef(_) => 8,
         Value::String(string) => 4usize.saturating_add(string.len()),
         Value::Bytes(bytes) => 4usize.saturating_add(bytes.len()),
         Value::Date(_) => 4,
@@ -1612,6 +1623,27 @@ mod tests {
         assert_eq!(pos, bytes.len());
     }
 
+    /// A node or an edge is no property value: its reference is never encoded,
+    /// alone or inside a list, map or path, and `out` keeps what it held.
+    #[test]
+    fn a_node_or_edge_reference_is_never_encoded() {
+        use crate::types::{EdgeId, NodeId};
+        for value in [
+            Value::NodeRef(NodeId::new(0)),
+            Value::EdgeRef(EdgeId::new(0)),
+            list(vec![Value::Int64(1), Value::NodeRef(NodeId::new(3))]),
+            map(vec![("e", Value::EdgeRef(EdgeId::new(7)))]),
+        ] {
+            let mut out = vec![3, 19, 88];
+            let error = encode_value(&value, &mut out).unwrap_err();
+            assert!(
+                matches!(error, Error::Serialization(_)),
+                "{value:?}: {error:?}"
+            );
+            assert_eq!(out, [3, 19, 88], "{value:?}");
+        }
+    }
+
     #[test]
     fn encoding_refuses_what_decoding_would_refuse() {
         let deepest = nested(MAX_VALUE_DEPTH);
@@ -1780,7 +1812,8 @@ mod tests {
 
     /// The tag a value of `value`'s kind is written with. A match over every
     /// kind with no other arm: a new kind does not compile until it has a tag
-    /// here and a case in [`skip_cases`], so [`value_end`] is tested on it.
+    /// here and a case in [`skip_cases`], so [`value_end`] is tested on it, or
+    /// is refused by `encode_value` and has none.
     fn tag_of(value: &Value) -> u8 {
         match value {
             Value::Null => TAG_NULL,
@@ -1802,6 +1835,11 @@ mod tests {
             Value::OnCounter { .. } => TAG_ON_COUNTER,
             Value::Decimal(_) => TAG_DECIMAL,
             Value::RdfTerm(_) => TAG_RDF_TERM,
+            Value::NodeRef(_) | Value::EdgeRef(_) => {
+                unreachable!(
+                    "a reference is never encoded (a_node_or_edge_reference_is_never_encoded)"
+                )
+            }
         }
     }
 

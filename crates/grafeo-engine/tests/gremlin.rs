@@ -1103,6 +1103,53 @@ fn project_by_modulators_cycle_over_the_keys() {
     );
 }
 
+/// An unfolded path gives each element as its own kind: Alix and the edge
+/// are both 0, so a property read that took the other kind with the same id
+/// gave the edge's `since` for Alix and Alix's `name` for the edge.
+#[test]
+fn an_unfolded_path_reads_each_element_as_its_own_kind() {
+    let db = GrafeoDB::new_in_memory();
+    let alix = db
+        .create_node_with_props(&["Person"], [("name", Value::from("Alix"))])
+        .unwrap();
+    let gus = db
+        .create_node_with_props(&["Person"], [("name", Value::from("Gus"))])
+        .unwrap();
+    db.create_edge_with_props(alix, gus, "KNOWS", [("since", Value::Int64(2020))])
+        .unwrap();
+    let path = "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold()";
+    assert_eq!(
+        sorted_rows(&db, &format!("{path}.values('since')")),
+        strings(&[&["2020"]])
+    );
+    assert_eq!(
+        sorted_rows(&db, &format!("{path}.values('name')")),
+        strings(&[&["Alix"], &["Gus"]])
+    );
+    assert_eq!(
+        sorted_rows(&db, &format!("{path}.count()")),
+        strings(&[&["3"]])
+    );
+    // dedup and order hold the elements and give them back as their kind:
+    // Alix and the edge stay two elements.
+    assert_eq!(
+        sorted_rows(&db, &format!("{path}.dedup().count()")),
+        strings(&[&["3"]])
+    );
+    assert_eq!(
+        sorted_rows(&db, &format!("{path}.dedup().values('since')")),
+        strings(&[&["2020"]])
+    );
+    assert_eq!(
+        sorted_rows(&db, &format!("{path}.order().values('name')")),
+        strings(&[&["Alix"], &["Gus"]])
+    );
+    assert_eq!(
+        sorted_rows(&db, &format!("{path}.order().values('since')")),
+        strings(&[&["2020"]])
+    );
+}
+
 // ============================================================================
 // Coalesce
 // ============================================================================

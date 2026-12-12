@@ -329,14 +329,16 @@ impl super::Planner {
             }
 
             let operator = Box::new(
-                ProjectOperator::with_store(
-                    input_op,
-                    projections,
-                    output_types,
-                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                    self.read_view(),
-                )
-                .with_session_context(self.session_context.clone()),
+                self.returning(
+                    ProjectOperator::with_store(
+                        input_op,
+                        projections,
+                        output_types,
+                        Arc::clone(&self.store) as Arc<dyn GraphStore>,
+                        self.read_view(),
+                    )
+                    .with_session_context(self.session_context.clone()),
+                ),
             );
 
             // RETURN materializes all outputs (PropertyAccess, NodeResolve,
@@ -385,8 +387,10 @@ impl super::Planner {
 
             // Skip ProjectOperator only when all projections are plain Column pass-throughs
             // (i.e., only scalar variables with no reordering). NodeResolve/EdgeResolve
-            // always require a ProjectOperator with store access.
-            if projections.len() == input_columns.len()
+            // always require a ProjectOperator with store access, and so does a
+            // value that can hold a node or edge reference.
+            if !self.references.get()
+                && projections.len() == input_columns.len()
                 && projections
                     .iter()
                     .enumerate()
@@ -396,17 +400,29 @@ impl super::Planner {
                 Ok((input_op, columns))
             } else {
                 let operator = Box::new(
-                    ProjectOperator::with_store(
-                        input_op,
-                        projections,
-                        output_types,
-                        Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                        self.read_view(),
-                    )
-                    .with_session_context(self.session_context.clone()),
+                    self.returning(
+                        ProjectOperator::with_store(
+                            input_op,
+                            projections,
+                            output_types,
+                            Arc::clone(&self.store) as Arc<dyn GraphStore>,
+                            self.read_view(),
+                        )
+                        .with_session_context(self.session_context.clone()),
+                    ),
                 );
                 Ok((operator, columns))
             }
+        }
+    }
+
+    /// `project`, a RETURN's projection, resolving node and edge references
+    /// when a value of the query can hold one (see [`Self::references`]).
+    fn returning(&self, project: ProjectOperator) -> ProjectOperator {
+        if self.references.get() {
+            project.resolving_references()
+        } else {
+            project
         }
     }
 

@@ -8,8 +8,8 @@
 
 use arcstr::ArcStr;
 use grafeo_common::storage::MAX_VALUE_DEPTH;
-use grafeo_common::types::Value;
 use grafeo_common::types::rdf::Term;
+use grafeo_common::types::{EdgeId, NodeId, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -34,6 +34,8 @@ const TAG_GCOUNTER: u8 = 15;
 const TAG_PNCOUNTER: u8 = 16;
 const TAG_DECIMAL: u8 = 17;
 const TAG_RDF_TERM: u8 = 18;
+const TAG_NODE_REF: u8 = 19;
+const TAG_EDGE_REF: u8 = 20;
 
 /// The kind byte after [`TAG_RDF_TERM`], as in the storage codec.
 const RDF_IRI: u8 = 0;
@@ -242,6 +244,17 @@ fn serialize_value_at<W: Write + ?Sized>(
                 }
             };
             Ok(2 + written)
+        }
+        // A node or an edge reference: its kind's tag and its id.
+        Value::NodeRef(id) => {
+            w.write_all(&[TAG_NODE_REF])?;
+            w.write_all(&id.as_u64().to_le_bytes())?;
+            Ok(1 + 8)
+        }
+        Value::EdgeRef(id) => {
+            w.write_all(&[TAG_EDGE_REF])?;
+            w.write_all(&id.as_u64().to_le_bytes())?;
+            Ok(1 + 8)
         }
         // `Value` is `#[non_exhaustive]`: a kind added without a tag here
         // fails the spill instead of coming back as null.
@@ -467,6 +480,16 @@ fn deserialize_value_at<R: Read + ?Sized>(r: &mut R, depth: usize) -> std::io::R
             };
             Ok(Value::RdfTerm(Arc::new(term)))
         }
+        TAG_NODE_REF | TAG_EDGE_REF => {
+            let mut id = [0u8; 8];
+            r.read_exact(&mut id)?;
+            let id = u64::from_le_bytes(id);
+            Ok(if tag[0] == TAG_NODE_REF {
+                Value::NodeRef(NodeId::new(id))
+            } else {
+                Value::EdgeRef(EdgeId::new(id))
+            })
+        }
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("Unknown value tag: {}", tag[0]),
@@ -663,6 +686,12 @@ mod tests {
             },
             Value::Decimal(Decimal::parse("1.50").unwrap()),
             Value::RdfTerm(Arc::new(Term::lang_literal("Kraków", "pl"))),
+            Value::NodeRef(NodeId::new(3)),
+            Value::EdgeRef(EdgeId::new(3)),
+            list(vec![
+                Value::NodeRef(NodeId::new(0)),
+                Value::EdgeRef(EdgeId::new(0)),
+            ]),
         ] {
             assert_eq!(
                 format!("{:?}", roundtrip_value(value.clone())),

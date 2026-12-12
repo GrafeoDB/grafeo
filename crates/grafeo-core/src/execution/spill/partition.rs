@@ -625,6 +625,14 @@ fn hash_key(key: &[Value]) -> u64 {
                 18u8.hash(&mut hasher);
                 term.hash(&mut hasher);
             }
+            Value::NodeRef(id) => {
+                19u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            Value::EdgeRef(id) => {
+                20u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
             _ => {
                 255u8.hash(&mut hasher);
             }

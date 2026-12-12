@@ -1220,6 +1220,33 @@ impl ExpressionPredicate {
         }
     }
 
+    /// Whether the row holds, for the pattern variable `name`, a reference of
+    /// the other kind (an edge where a node belongs, or the reverse; an item of
+    /// a list that mixes nodes and edges), which is recorded as a value of the
+    /// wrong type (22G03).
+    fn refused_reference(&self, name: &str, edge: bool, chunk: &DataChunk, row: usize) -> bool {
+        let value = self
+            .variable_columns
+            .get(name)
+            .and_then(|&index| chunk.column(index))
+            .filter(|column| !matches!(column.data_type(), LogicalType::Node | LogicalType::Edge))
+            .and_then(|column| column.get_value(row));
+        let refused = match value {
+            Some(Value::EdgeRef(_)) => !edge,
+            Some(Value::NodeRef(_)) => edge,
+            _ => false,
+        };
+        if refused {
+            self.errors
+                .record(OperatorError::invalid_value_type(format!(
+                    "'{name}' is a {} here, not a {}",
+                    if edge { "edge" } else { "node" },
+                    if edge { "node" } else { "edge" },
+                )));
+        }
+        refused
+    }
+
     /// The nodes this query sees, its transaction's own included.
     fn visible_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.seen(self.store.node_ids(self.view), Vec::new())
@@ -1242,6 +1269,13 @@ impl ExpressionPredicate {
         row: usize,
         limit: usize,
     ) -> usize {
+        if [(pattern.start, false), (pattern.end, false)]
+            .into_iter()
+            .chain(pattern.edge.map(|edge| (edge, true)))
+            .any(|(name, edge)| self.refused_reference(name, edge, chunk, row))
+        {
+            return 0;
+        }
         let (start, end) = match (
             self.bound(pattern.start, chunk, row, ValueVector::get_node_id),
             self.bound(pattern.end, chunk, row, ValueVector::get_node_id),
@@ -2199,13 +2233,17 @@ impl ExpressionPredicate {
                         };
                         Some(Value::String(joined.into()))
                     }
-                    // A path is no text in openCypher either, on either side (a node and an edge,
-                    // which evaluate to their ids, are refused where their shape is known, see
-                    // `entity_beside_a_string`).
-                    (Value::String(_), Value::Path { .. })
-                    | (Value::Path { .. }, Value::String(_)) => {
-                        self.fail(wrong_kinds(left, op, right))
-                    }
+                    // A path is no text in openCypher either, on either side, and neither is a
+                    // node or an edge reference (a node and an edge, which evaluate to their ids,
+                    // are refused where their shape is known, see `entity_beside_a_string`).
+                    (
+                        Value::String(_),
+                        Value::Path { .. } | Value::NodeRef(_) | Value::EdgeRef(_),
+                    )
+                    | (
+                        Value::Path { .. } | Value::NodeRef(_) | Value::EdgeRef(_),
+                        Value::String(_),
+                    ) => self.fail(wrong_kinds(left, op, right)),
                     (Value::String(a), other) => {
                         let b = match other {
                             Value::Bool(b) => b.to_string(),
@@ -2742,7 +2780,7 @@ impl ExpressionPredicate {
         // `compare_across_kinds`), item by item as the list's shape types
         // them. A needle of no known kind is apart from nothing, so no item's
         // kind is read; only a list value's shape types its items.
-        let needle_kind = self.operand_kind(needle, chunk, row);
+        let needle_kind = self.value_kind(needle, left, chunk, row);
         let list_shape = match (needle_kind, right) {
             (OperandKind::Unknown, _) | (_, FilterExpression::List(_)) => LogicalType::Any,
             _ => self.shape(right, chunk, row),
@@ -2759,9 +2797,11 @@ impl ExpressionPredicate {
             }
             // An item of a list written in the query has the kind of
             // its expression; one of a list value, its shape's
-            let item_kind = match (needle_kind, right) {
-                (OperandKind::Unknown, _) => OperandKind::Unknown,
-                (_, FilterExpression::List(expressions)) => expressions
+            let item_kind = match (needle_kind, right, item) {
+                (_, _, Value::NodeRef(_)) => OperandKind::Node,
+                (_, _, Value::EdgeRef(_)) => OperandKind::Edge,
+                (OperandKind::Unknown, ..) => OperandKind::Unknown,
+                (_, FilterExpression::List(expressions), _) => expressions
                     .get(position)
                     .map_or(OperandKind::Unknown, |expression| {
                         self.operand_kind(expression, chunk, row)
@@ -3043,6 +3083,10 @@ impl ExpressionPredicate {
                 }
                 match self.eval_expr(&args[0], chunk, row)? {
                     Value::Null => Some(Value::Null),
+                    // A node or an edge has no text (openCypher's toString takes a value).
+                    value if value.holds_reference() => self.fail(OperatorError::wrong_kind(
+                        format!("toString takes no {}", value.type_name()),
+                    )),
                     value => Some(Value::String(value_text(&value).into())),
                 }
             }
@@ -3550,6 +3594,15 @@ impl ExpressionPredicate {
                 let list_val = self.eval_expr(&args[0], chunk, row)?;
                 let sep_val = self.eval_expr(&args[1], chunk, row)?;
                 match (list_val, sep_val) {
+                    // A node or an edge has no text, as for toString.
+                    (Value::List(ref items), Value::String(_))
+                        if let Some(item) = items.iter().find(|item| item.holds_reference()) =>
+                    {
+                        self.fail(OperatorError::wrong_kind(format!(
+                            "string_join takes no {}",
+                            item.type_name()
+                        )))
+                    }
                     (Value::List(items), Value::String(sep)) => {
                         let sep_str: &str = &sep;
                         let joined: String = items
@@ -4846,6 +4899,14 @@ impl ExpressionPredicate {
                 | Value::Duration(_),
                 Value::String(key),
             ) => base_val.temporal_component(key),
+            // A node or edge reference (an item of a list whose items differ
+            // in kind) says its kind itself.
+            (Value::NodeRef(id), Value::String(key)) => self
+                .resolve_node(*id)
+                .and_then(|node| node.get_property(key.as_str()).cloned()),
+            (Value::EdgeRef(id), Value::String(key)) => self
+                .resolve_edge(*id)
+                .and_then(|edge| edge.get_property(key.as_str()).cloned()),
             (_, Value::String(key)) => {
                 // Node/edge bracket access: n['name'] looks up a property
                 // via the store when the base variable refers to a node or edge.
@@ -5011,11 +5072,28 @@ impl ExpressionPredicate {
         {
             return None;
         }
-        let left_kind = self.operand_kind(left, chunk, row);
-        let right_kind = self.operand_kind(right, chunk, row);
+        let left_kind = self.value_kind(left, left_val, chunk, row);
+        let right_kind = self.value_kind(right, right_val, chunk, row);
         left_kind
             .apart_from(right_kind)
             .then_some((left_kind, right_kind))
+    }
+
+    /// The kind of an operand whose value is `value`: a node or edge
+    /// reference says its own, any other value its expression's (see
+    /// [`operand_kind`](Self::operand_kind)).
+    fn value_kind(
+        &self,
+        expr: &FilterExpression,
+        value: &Value,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> OperandKind {
+        match value {
+            Value::NodeRef(_) => OperandKind::Node,
+            Value::EdgeRef(_) => OperandKind::Edge,
+            _ => self.operand_kind(expr, chunk, row),
+        }
     }
 
     /// The kind of the node or edge that a `+` or a `||` joins to a string, on either side: it

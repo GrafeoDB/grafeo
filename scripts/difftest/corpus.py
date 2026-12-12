@@ -4001,5 +4001,19 @@ case("FL3", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 
 case("FL4", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name').by('age')", GREMLIN)
 # FL5: path().by() applies its modulators to the path's elements in turn (0.6.4)
 case("FL5", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().by('name').by(label)", GREMLIN)
+# FL6 to FL8: an item of a list of nodes and edges keeps its kind after unfold() or UNWIND (0.6.4;
+#     a property read took the node or edge with the same id), also through DISTINCT and a sort (FL8):
+#     node `w` values are 100 and up, edge ones below 100
+case("FL6", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().values('w')", GREMLIN)
+case("FL7", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x RETURN x.w AS w, x.name AS name")
+case("FL8", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b, r] AS x WITH DISTINCT x RETURN x.w AS w ORDER BY w")
+# FL9 to FL11: a pattern starts from a node item of such a list (0.6.4; an OPTIONAL MATCH from it found
+#     nothing, a Gremlin vertex step after unfold() was refused), and an edge item where a node belongs
+#     is refused (FL10)
+case("FL9", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
+     "OPTIONAL MATCH (x)-[e]->(y) RETURN x.name AS x, y.name AS y ORDER BY x, y")
+case("FL10", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE type(x) = 'KNOWS' "
+     "MATCH (x)-[e]->(y) RETURN y.name AS y")
+case("FL11", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().hasLabel('Person').out().values('name')", GREMLIN)
 
 # fmt: on

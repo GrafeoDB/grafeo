@@ -144,7 +144,7 @@ impl FactorizedExpandOperator {
             let neighbors = if source_col.is_null(row_idx) {
                 Vec::new()
             } else {
-                let source_id = source_col.get_node_id(row_idx).ok_or_else(|| {
+                let source_id = super::node_at(source_col, row_idx)?.ok_or_else(|| {
                     OperatorError::Internal("Expected node ID in source column".into())
                 })?;
                 self.get_neighbors(source_id)?
@@ -449,7 +449,7 @@ impl FactorizedExpandChain {
             let neighbors = if source_col.data().is_null(idx) {
                 Vec::new()
             } else {
-                let source_id = source_col.data().get_node_id(idx).ok_or_else(|| {
+                let source_id = super::node_at(source_col.data(), idx)?.ok_or_else(|| {
                     OperatorError::Internal("Expected node ID in source column".into())
                 })?;
                 visible_edges_from(

@@ -590,6 +590,13 @@ fn id_at(
     match value {
         // Ids travel as the bits of an i64.
         Value::Int64(id) => Ok(id.cast_unsigned()),
+        // An item of a list that mixes nodes and edges names its kind.
+        Value::NodeRef(id) if id_kind == "node" => Ok(id.as_u64()),
+        Value::EdgeRef(id) if id_kind == "edge" => Ok(id.as_u64()),
+        Value::NodeRef(_) | Value::EdgeRef(_) => Err(OperatorError::invalid_value_type(format!(
+            "{column_name} is a {id_kind}, not a value of type {}",
+            value.type_name()
+        ))),
         // A node an OPTIONAL MATCH did not find, for one.
         Value::Null => Err(OperatorError::TypeMismatch {
             expected: format!("a {id_kind} for {column_name}"),
@@ -602,22 +609,48 @@ fn id_at(
     }
 }
 
-/// The id of the node or edge a SET, REMOVE or DELETE writes to in `row`, or
-/// `None` when it is null (a node an OPTIONAL MATCH did not find): such a write
-/// is a no-op for the row (ISO/IEC 39075 13.3 GR 8, 13.4 GR 4, 13.5 GR 4), which
-/// is passed on unchanged. CREATE and MERGE endpoints read [`id_at`], which
-/// refuses a null.
+/// The node or edge a SET, REMOVE or DELETE writes to in a row.
+#[derive(Clone, Copy)]
+enum Target {
+    /// An id, of the kind the operator was planned for.
+    Planned(u64),
+    /// A node reference: an item of a list that mixes nodes and edges.
+    Node(NodeId),
+    /// An edge reference, as [`Target::Node`].
+    Edge(EdgeId),
+}
+
+impl Target {
+    /// The node, for a write that only a node takes (a label); an edge
+    /// reference is refused as a value of the wrong type (22G03).
+    fn node(self, what: &str) -> Result<NodeId, OperatorError> {
+        match self {
+            Target::Planned(id) => Ok(NodeId(id)),
+            Target::Node(id) => Ok(id),
+            Target::Edge(_) => Err(OperatorError::invalid_value_type(format!(
+                "{what} takes a node, not an edge"
+            ))),
+        }
+    }
+}
+
+/// What a SET, REMOVE or DELETE writes to in `row`, or `None` when it is null
+/// (a node an OPTIONAL MATCH did not find): such a write is a no-op for the
+/// row (ISO/IEC 39075 13.3 GR 8, 13.4 GR 4, 13.5 GR 4), which is passed on
+/// unchanged. CREATE and MERGE endpoints read [`id_at`], which refuses a null.
 fn target_at(
     chunk: &DataChunk,
     column: usize,
     row: usize,
     kind: &str,
-) -> Result<Option<u64>, OperatorError> {
+) -> Result<Option<Target>, OperatorError> {
     match chunk.column(column).and_then(|c| c.get_value(row)) {
         Some(Value::Null) => Ok(None),
-        Some(Value::Int64(id)) => Ok(Some(id.cast_unsigned())),
+        Some(Value::Int64(id)) => Ok(Some(Target::Planned(id.cast_unsigned()))),
+        Some(Value::NodeRef(id)) => Ok(Some(Target::Node(id))),
+        Some(Value::EdgeRef(id)) => Ok(Some(Target::Edge(id))),
         // Missing or another type: `id_at` names the error.
-        _ => id_at(chunk, column, row, kind, kind).map(Some),
+        _ => id_at(chunk, column, row, kind, kind).map(|id| Some(Target::Planned(id))),
     }
 }
 
@@ -1107,9 +1140,13 @@ impl Operator for DeleteNodeOperator {
         let mut builder = DataChunkBuilder::with_capacity(&types, chunk.row_count());
 
         for row in chunk.selected_indices() {
-            if let Some(node_id) = target_at(&chunk, self.node_column, row, "node")? {
-                self.writer.delete_node(NodeId(node_id), self.detach)?;
-            }
+            // DELETE takes an edge item too.
+            match target_at(&chunk, self.node_column, row, "node")? {
+                Some(Target::Planned(id)) => self.writer.delete_node(NodeId(id), self.detach)?,
+                Some(Target::Node(id)) => self.writer.delete_node(id, self.detach)?,
+                Some(Target::Edge(id)) => self.writer.delete_edge(id)?,
+                None => false,
+            };
 
             // Pass through all input columns so downstream RETURN can
             // reference the variable (e.g., count(n) after DELETE n).
@@ -1171,9 +1208,12 @@ impl Operator for DeleteEdgeOperator {
         let mut builder = DataChunkBuilder::with_capacity(&types, chunk.row_count());
 
         for row in chunk.selected_indices() {
-            if let Some(edge_id) = target_at(&chunk, self.edge_column, row, "edge")? {
-                self.writer.delete_edge(EdgeId(edge_id))?;
-            }
+            match target_at(&chunk, self.edge_column, row, "edge")? {
+                Some(Target::Planned(id)) => self.writer.delete_edge(EdgeId(id))?,
+                Some(Target::Edge(id)) => self.writer.delete_edge(id)?,
+                Some(Target::Node(id)) => self.writer.delete_node(id, false)?,
+                None => false,
+            };
             copy_columns(&chunk, row, &mut builder, chunk.column_count());
             builder.advance_row();
         }
@@ -1241,7 +1281,9 @@ impl Operator for AddLabelOperator {
 
         for row in chunk.selected_indices() {
             let added = match target_at(&chunk, self.node_column, row, "node")? {
-                Some(node_id) => self.writer.add_labels(NodeId(node_id), &self.labels)?,
+                Some(target) => self
+                    .writer
+                    .add_labels(target.node("a label")?, &self.labels)?,
                 None => 0,
             };
 
@@ -1315,7 +1357,9 @@ impl Operator for RemoveLabelOperator {
 
         for row in chunk.selected_indices() {
             let removed = match target_at(&chunk, self.node_column, row, "node")? {
-                Some(node_id) => self.writer.remove_labels(NodeId(node_id), &self.labels)?,
+                Some(target) => self
+                    .writer
+                    .remove_labels(target.node("a label")?, &self.labels)?,
                 None => 0,
             };
 
@@ -1418,7 +1462,7 @@ impl Operator for SetPropertyOperator {
         let mut builder = DataChunkBuilder::with_capacity(&types, chunk.row_count());
 
         for row in chunk.selected_indices() {
-            if let Some(entity_id) = target_at(&chunk, self.entity_column, row, "entity")? {
+            if let Some(target) = target_at(&chunk, self.entity_column, row, "entity")? {
                 let assignments: Vec<(String, Value)> = self
                     .properties
                     .iter()
@@ -1426,18 +1470,24 @@ impl Operator for SetPropertyOperator {
                         Ok((name.clone(), source.resolve(&chunk, row, &self.writer)?))
                     })
                     .collect::<Result<_, OperatorError>>()?;
-                if self.is_edge {
-                    self.writer.set_edge_properties(
-                        EdgeId(entity_id),
-                        &assignments,
-                        self.replace,
-                    )?;
-                } else {
-                    self.writer.set_node_properties(
-                        NodeId(entity_id),
-                        &assignments,
-                        self.replace,
-                    )?;
+                // A reference names its kind; an id has the planned one.
+                match target {
+                    Target::Planned(id) if self.is_edge => {
+                        self.writer
+                            .set_edge_properties(EdgeId(id), &assignments, self.replace)?;
+                    }
+                    Target::Planned(id) => {
+                        self.writer
+                            .set_node_properties(NodeId(id), &assignments, self.replace)?;
+                    }
+                    Target::Node(id) => {
+                        self.writer
+                            .set_node_properties(id, &assignments, self.replace)?;
+                    }
+                    Target::Edge(id) => {
+                        self.writer
+                            .set_edge_properties(id, &assignments, self.replace)?;
+                    }
                 }
             }
 

@@ -372,6 +372,9 @@ pub struct ProjectOperator {
     /// Output chunks still to give: the runs after the first of an input
     /// chunk whose per-row column changes type (see [`EntityValue::PerRow`]).
     pending: VecDeque<DataChunk>,
+    /// Whether node and edge references in the output become records (see
+    /// [`resolving_references`](Self::resolving_references)).
+    resolves_references: bool,
 }
 
 impl ProjectOperator {
@@ -394,6 +397,7 @@ impl ProjectOperator {
             store: None,
             session_context: SessionContext::default(),
             pending: VecDeque::new(),
+            resolves_references: false,
         }
     }
 
@@ -419,6 +423,7 @@ impl ProjectOperator {
             store: Some((store, view)),
             session_context: SessionContext::default(),
             pending: VecDeque::new(),
+            resolves_references: false,
         }
     }
 
@@ -434,6 +439,48 @@ impl ProjectOperator {
     pub fn with_session_context(mut self, context: SessionContext) -> Self {
         self.session_context = context;
         self
+    }
+
+    /// Gives every node and edge reference in a column of any value (an item
+    /// of a list whose items differ in kind, see [`Value::NodeRef`]) as its
+    /// node or edge record, at any depth, and types each row by what it holds,
+    /// as an [`EntityValue::PerRow`] column is typed: for a RETURN, which no
+    /// reference leaves.
+    #[must_use]
+    pub fn resolving_references(mut self) -> Self {
+        self.resolves_references = true;
+        self
+    }
+
+    /// The columns of `output` of any value that hold a reference, resolved
+    /// and typed per row, added to `per_row`.
+    fn resolve_references(
+        &self,
+        output: &DataChunk,
+        per_row: &mut Vec<(usize, Vec<Value>, Vec<LogicalType>)>,
+    ) -> Result<(), OperatorError> {
+        for (index, column) in output.columns().iter().enumerate() {
+            if *column.data_type() != LogicalType::Any
+                || per_row
+                    .iter()
+                    .any(|(per_row_index, ..)| *per_row_index == index)
+                || !(0..column.len())
+                    .any(|row| column.get_value(row).is_some_and(|v| v.holds_reference()))
+            {
+                continue;
+            }
+            let (store, view) = self.reader("reference resolution")?;
+            let mut values = Vec::with_capacity(column.len());
+            let mut types = Vec::with_capacity(column.len());
+            for row in 0..column.len() {
+                let value = column.get_value(row).unwrap_or(Value::Null);
+                let shape = reference_shape(&value);
+                values.push(resolve_entities(store.as_ref(), view, &value, &shape)?);
+                types.push(shape);
+            }
+            per_row.push((index, values, types));
+        }
+        Ok(())
     }
 
     /// Decomposes this operator into its child and projections for push-based conversion.
@@ -756,6 +803,9 @@ impl Operator for ProjectOperator {
         }
 
         output.set_count(input.row_count());
+        if self.resolves_references {
+            self.resolve_references(&output, &mut per_row)?;
+        }
         // An empty chunk stays one chunk: no chunk would end the stream.
         if per_row.is_empty() || input.row_count() == 0 {
             return Ok(Some(output));
@@ -926,6 +976,13 @@ fn resolve_entities(
             .collect::<Result<Vec<_>, OperatorError>>()
     };
     Ok(match (shape, value) {
+        // A reference says its kind itself.
+        (_, Value::NodeRef(id)) => store
+            .node(*id, view)?
+            .map_or(Value::Null, |n| node_to_map(&n)),
+        (_, Value::EdgeRef(id)) => store
+            .edge(*id, view)?
+            .map_or(Value::Null, |e| edge_to_map(&e)),
         (LogicalType::Node, Value::Int64(id)) => match u64::try_from(*id) {
             Ok(id) => store
                 .node(NodeId::new(id), view)?
@@ -958,6 +1015,25 @@ fn resolve_entities(
         },
         _ => value.clone(),
     })
+}
+
+/// The shape of `value` for [`resolve_entities`]: where in it the node and
+/// edge references sit (`Node`, `Edge`, a tuple per list item, a struct per
+/// map key, a path), `Any` for a value that holds none.
+fn reference_shape(value: &Value) -> LogicalType {
+    match value {
+        Value::NodeRef(_) => LogicalType::Node,
+        Value::EdgeRef(_) => LogicalType::Edge,
+        _ if !value.holds_reference() => LogicalType::Any,
+        Value::List(items) => LogicalType::Tuple(items.iter().map(reference_shape).collect()),
+        Value::Map(map) => LogicalType::Struct(
+            map.iter()
+                .map(|(key, value)| (key.as_str().to_string(), reference_shape(value)))
+                .collect(),
+        ),
+        Value::Path { .. } => LogicalType::Path,
+        _ => LogicalType::Any,
+    }
 }
 
 /// The output types of `projections`: a projection that builds node and edge

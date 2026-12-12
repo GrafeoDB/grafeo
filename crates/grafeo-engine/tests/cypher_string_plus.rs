@@ -303,6 +303,9 @@ fn probe(db: &GrafeoDB, name: &str) -> Probe {
             "a counter lives inside a CRDT property and reaches no expression as a value",
         ),
         "RdfTerm" => Probe::NotReachable("an RDF term reaches no LPG expression"),
+        "NodeRef" | "EdgeRef" => Probe::OwnCase(
+            "an item of a list of mixed items: `an_entity_beside_a_string_is_refused_in_both_languages`",
+        ),
         other => panic!("`{other}` is new in the catalogue: give it a probe or a reason here"),
     }
 }
@@ -411,7 +414,8 @@ fn cypher_answers_each_kind_as_it_does_today() {
     }
 }
 
-/// A node, an edge and a path beside a string raise 22G12 in both languages, either way round.
+/// A node, an edge and a path beside a string raise 22G12 in both languages, either way round; so
+/// do a node and an edge taken from a list of mixed items (`x`).
 #[test]
 fn an_entity_beside_a_string_is_refused_in_both_languages() {
     let db = GrafeoDB::new_in_memory();
@@ -419,9 +423,10 @@ fn an_entity_beside_a_string_is_refused_in_both_languages() {
         .unwrap();
     for language in ["gql", "cypher"] {
         for expression in [
-            "n.s + n", "n + n.s", "n.s + r", "r + n.s", "n.s + p", "p + n.s",
+            "n.s + n", "n + n.s", "n.s + r", "r + n.s", "n.s + p", "p + n.s", "n.s + x", "x + n.s",
         ] {
-            let query = format!("MATCH p = (n:E)-[r:R]->() RETURN {expression} AS v");
+            let query =
+                format!("MATCH p = (n:E)-[r:R]->() UNWIND [n, r] AS x RETURN {expression} AS v");
             let error = db
                 .execute_language(&query, language, None)
                 .expect_err(&format!("{language}: {expression}"));

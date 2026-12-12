@@ -67,6 +67,24 @@ struct GremlinTranslator {
     var_gen: VarGen,
 }
 
+/// `input` for a step that walks from the vertex `var`. An unfolded item
+/// (`path().unfold().out()`) is of unknown kind: a scan of it, which reads
+/// nothing, binds it as a vertex, and an edge there is refused as it runs.
+fn from_a_vertex(input: LogicalOperator, var: &str) -> LogicalOperator {
+    fn unwinds(op: &LogicalOperator, var: &str) -> bool {
+        matches!(op, LogicalOperator::Unwind(unwind) if unwind.variable == var)
+            || op.children().into_iter().any(|child| unwinds(child, var))
+    }
+    if !unwinds(&input, var) {
+        return input;
+    }
+    LogicalOperator::NodeScan(NodeScanOp {
+        variable: var.to_string(),
+        label: None,
+        input: Some(Box::new(input)),
+    })
+}
+
 /// Context for building an edge during traversal processing.
 struct PendingEdge {
     edge_type: String,
@@ -873,6 +891,17 @@ impl GremlinTranslator {
         // A step may walk the plan below it: refuse one already too deep.
         let mut input = input;
         crate::query::limits::check_partial_plan_depth(&mut input)?;
+        if matches!(
+            step,
+            ast::Step::Out(_)
+                | ast::Step::In(_)
+                | ast::Step::Both(_)
+                | ast::Step::OutE(_)
+                | ast::Step::InE(_)
+                | ast::Step::BothE(_)
+        ) {
+            input = from_a_vertex(input, current_var);
+        }
         match step {
             // Navigation steps
             ast::Step::Out(labels) => {

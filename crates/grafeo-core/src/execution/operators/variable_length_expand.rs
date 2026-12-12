@@ -670,7 +670,7 @@ impl VariableLengthExpandOperator {
                 if col.is_null(row_idx) {
                     continue;
                 }
-                let source_node = col.get_node_id(row_idx).ok_or_else(|| {
+                let source_node = super::node_at(col, row_idx)?.ok_or_else(|| {
                     OperatorError::Internal("Expected node ID in source column".into())
                 })?;
 

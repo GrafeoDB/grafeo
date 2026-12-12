@@ -344,6 +344,26 @@ pub enum BulkRows {
 /// Result of executing an operator.
 pub type OperatorResult = Result<Option<DataChunk>, OperatorError>;
 
+/// The node `column` holds at `row` where a pattern needs one: `None` for a
+/// null. A value of another kind, such as an edge of a list of nodes and
+/// edges, is refused as a value of the wrong type (22G03).
+pub(crate) fn node_at(
+    column: &super::ValueVector,
+    row: usize,
+) -> Result<Option<NodeId>, OperatorError> {
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    column.get_node_id(row).map(Some).ok_or_else(|| {
+        OperatorError::invalid_value_type(format!(
+            "a node is needed here, not a value of type {}",
+            column
+                .get_value(row)
+                .map_or("missing", |value| value.type_name())
+        ))
+    })
+}
+
 // ============================================================================
 // Factorized Data Traits
 // ============================================================================

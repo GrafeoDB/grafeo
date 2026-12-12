@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use arcstr::ArcStr;
 use grafeo_common::types::rdf::Term;
-use grafeo_common::types::{Decimal, HashableValue, LogicalType, TemporalComparison, Value};
+use grafeo_common::types::{
+    Decimal, EdgeId, HashableValue, LogicalType, NodeId, TemporalComparison, Value,
+};
 
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::{
@@ -65,6 +67,11 @@ pub enum HashKey {
     Decimal(Decimal),
     /// RDF term key, by term identity (SPARQL `sameTerm`).
     Term(Arc<Term>),
+    /// A node, by id: from a node column or a node reference alike, and
+    /// never meeting the edge with the same id.
+    Node(u64),
+    /// An edge, by id, as [`Node`](Self::Node) is a node.
+    Edge(u64),
 }
 
 impl Ord for HashKey {
@@ -91,6 +98,11 @@ impl Ord for HashKey {
             (HashKey::Decimal(a), HashKey::Decimal(b)) => a.cmp(b),
             (HashKey::Decimal(_), _) => Ordering::Less,
             (_, HashKey::Decimal(_)) => Ordering::Greater,
+            (HashKey::Node(a), HashKey::Node(b)) | (HashKey::Edge(a), HashKey::Edge(b)) => a.cmp(b),
+            (HashKey::Node(_), _) => Ordering::Less,
+            (_, HashKey::Node(_)) => Ordering::Greater,
+            (HashKey::Edge(_), _) => Ordering::Less,
+            (_, HashKey::Edge(_)) => Ordering::Greater,
             // Equal only for the same term, as `Eq`
             (HashKey::Term(a), HashKey::Term(b)) => grafeo_common::types::sparql_order(a, b),
         }
@@ -179,13 +191,26 @@ impl HashKey {
             Value::Decimal(decimal) => HashKey::Decimal(*decimal),
             // Term identity: two terms join only when they are the same term.
             Value::RdfTerm(term) => HashKey::Term(Arc::clone(term)),
+            // Kind, then id, as a node or edge column keys: node n and edge n
+            // never meet.
+            Value::NodeRef(id) => HashKey::Node(id.as_u64()),
+            Value::EdgeRef(id) => HashKey::Edge(id.as_u64()),
             _ => HashKey::Null,
         }
     }
 
     /// Creates a hash key from a column value at a given row.
     pub fn from_column(column: &ValueVector, row: usize) -> Option<Self> {
-        column.get_value(row).map(|v| Self::from_value(&v))
+        // A node or edge column keys by kind, as a reference does.
+        match column.data_type() {
+            LogicalType::Node if !column.is_null(row) => {
+                column.get_node_id(row).map(|id| HashKey::Node(id.as_u64()))
+            }
+            LogicalType::Edge if !column.is_null(row) => {
+                column.get_edge_id(row).map(|id| HashKey::Edge(id.as_u64()))
+            }
+            _ => column.get_value(row).map(|v| Self::from_value(&v)),
+        }
     }
 
     /// The key of `value` for a join on `=` (see
@@ -217,6 +242,11 @@ impl HashKey {
             // this `f64`.
             Value::Int64(i) => Self::number_key(*i as f64),
             Value::Float64(f) => Self::number_key(*f),
+            // `=` meets a node or an edge with its id (an id column holds
+            // integers), and `=` itself keeps node n and edge n apart.
+            Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id)) => {
+                return key(&Value::Int64(id.cast_signed()));
+            }
             // A decimal equals the integer and the float of its value.
             Value::Decimal(d) => Self::number_key(d.to_f64()),
             // A string equals only itself, never the number it spells.
@@ -2070,6 +2100,31 @@ mod tests {
     /// A decimal key is its value, apart from integers and floats: `1.50`
     /// meets `1.5`, not `2.5`, and no decimal is a NULL key (which an inner
     /// join skips and an outer join matches with every NULL).
+    /// A node or edge reference is keyed by kind and id, as a node or edge
+    /// column is: it meets only the same node or edge, and is no NULL key.
+    #[test]
+    fn a_node_or_edge_reference_keys_as_its_column_does() {
+        let node = |id| HashKey::from_value(&Value::NodeRef(NodeId::new(id)));
+        let edge = |id| HashKey::from_value(&Value::EdgeRef(EdgeId::new(id)));
+        assert_eq!(node(3), node(3));
+        assert_ne!(node(3), node(4));
+        assert_ne!(node(3), edge(3));
+        assert_ne!(node(3), HashKey::Int64(3));
+        assert_ne!(node(3), HashKey::Null);
+        assert_ne!(edge(3), HashKey::Null);
+        let mut nodes = ValueVector::with_type(LogicalType::Node);
+        nodes.push_node_id(NodeId::new(3));
+        let mut edges = ValueVector::with_type(LogicalType::Edge);
+        edges.push_edge_id(EdgeId::new(3));
+        assert_eq!(HashKey::from_column(&nodes, 0), Some(node(3)));
+        assert_eq!(HashKey::from_column(&edges, 0), Some(edge(3)));
+        // `=` meets a reference and its id, as an id column holds it.
+        assert_eq!(
+            HashKey::for_equality(&Value::NodeRef(NodeId::new(3))),
+            HashKey::for_equality(&Value::Int64(3))
+        );
+    }
+
     #[test]
     fn test_hash_key_from_decimal() {
         let key = |text: &str| HashKey::from_value(&Value::Decimal(Decimal::parse(text).unwrap()));

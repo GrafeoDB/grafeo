@@ -1653,6 +1653,14 @@ fn substitute_in_expression(expr: &mut LogicalExpression, params: &Substitution<
     match expr {
         LogicalExpression::Parameter(name) => {
             if let Some(value) = params.values.get(name) {
+                // A node or edge reference is made inside a query and never
+                // leaves one: a caller passes the id instead (`id(n) = $id`).
+                if value.holds_reference() {
+                    return Err(Error::InvalidValue(format!(
+                        "parameter ${name}: a node or edge reference is no parameter value; \
+                         pass its id and match it with id()"
+                    )));
+                }
                 *expr = LogicalExpression::Literal(value.clone());
             } else if let Some(missing) = &params.missing {
                 missing.borrow_mut().push(name.clone());

@@ -240,6 +240,11 @@ pub struct Planner {
     /// inside the statement's memory scope (see [`Self::in_session`]).
     #[cfg(any(lpg_language, rdf_language))]
     planned_for: super::PlannedFor,
+    /// Whether a value of the query can hold a node or edge reference (an
+    /// UNWIND of a list whose items differ in kind, a literal that holds
+    /// one): a RETURN planned after that resolves them (see
+    /// `ProjectOperator::resolving_references`), and only then.
+    pub(super) references: std::cell::Cell<bool>,
     /// Variables that hold scalar values (from UNWIND/FOR), not node/edge IDs.
     /// Used by plan_return to assign `LogicalType::Any` instead of `Node`.
     pub(super) scalar_columns: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -366,6 +371,7 @@ impl Planner {
             delivery: Delivery::Collected,
             #[cfg(any(lpg_language, rdf_language))]
             planned_for: super::PlannedFor::Standalone,
+            references: std::cell::Cell::new(false),
             scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             entity_list_columns: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -436,6 +442,7 @@ impl Planner {
             delivery: Delivery::Collected,
             #[cfg(any(lpg_language, rdf_language))]
             planned_for: super::PlannedFor::Standalone,
+            references: std::cell::Cell::new(false),
             scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             entity_list_columns: std::cell::RefCell::new(std::collections::HashMap::new()),

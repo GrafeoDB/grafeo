@@ -52,7 +52,6 @@
 //!   search using Hierarchical Navigable Small World graphs" (2018)
 
 use super::compute_distance;
-use super::paged_topology::{MmapTopology, NeighborsIter as MmapNeighborsIter};
 use super::{TopologyVisitor, VectorAccessor};
 use crate::index::vector::HnswConfig;
 use grafeo_common::types::NodeId;
@@ -106,24 +105,6 @@ impl Ord for FurthestCandidate {
         // Max-heap: larger distance = higher priority
         OrderedFloat(self.distance).cmp(&OrderedFloat(other.distance))
     }
-}
-
-/// Materializes every node's neighbor lists from an [`MmapTopology`]
-/// into the heap representation expected by `snapshot_topology`.
-///
-/// Used only during checkpoint of an mmap-backed index.
-fn snapshot_mmap_topology(topo: &MmapTopology) -> Vec<(NodeId, Vec<Vec<NodeId>>)> {
-    let mut out = Vec::with_capacity(topo.len());
-    for id in topo.iter_node_ids() {
-        let mut layers: Vec<Vec<NodeId>> = Vec::new();
-        let mut layer = 0usize;
-        while let Some(iter) = topo.neighbors_at(id, layer) {
-            layers.push(iter.collect());
-            layer += 1;
-        }
-        out.push((id, layers));
-    }
-    out
 }
 
 /// A breadth-first walk along the links of one level, from one node, that
@@ -256,19 +237,11 @@ fn map_bytes(map: &FxHashMap<NodeId, HnswNode>) -> usize {
     map.capacity() * (std::mem::size_of::<NodeId>() + std::mem::size_of::<HnswNode>() + 1)
 }
 
-/// Topology storage backend for [`HnswIndex`].
-///
-/// Two variants: [`Heap`](Self::Heap) is the build/mutation-friendly
-/// representation (HashMap of node neighbor lists); [`Mmap`](Self::Mmap)
-/// is a zero-copy view into a [`MmapTopology`] buffer, used when the
-/// section was loaded from a `.grafeo` mmap. Reads are unified through
-/// [`Self::neighbors_at`]; mutations require [`Self::Heap`].
+/// Topology storage of [`HnswIndex`]: each node's neighbor lists, on the
+/// heap. Reads go through [`Self::neighbors_at`].
 enum TopologyBackend {
     /// Heap-resident, build-and-mutation friendly.
     Heap(FxHashMap<NodeId, HnswNode>),
-    /// Zero-copy `Bytes`-backed view (Phase 7c). Read-only — mutations
-    /// will panic.
-    Mmap(MmapTopology),
 }
 
 impl TopologyBackend {
@@ -286,21 +259,18 @@ impl TopologyBackend {
     fn len(&self) -> usize {
         match self {
             Self::Heap(map) => map.len(),
-            Self::Mmap(topo) => topo.len(),
         }
     }
 
     fn is_empty(&self) -> bool {
         match self {
             Self::Heap(map) => map.is_empty(),
-            Self::Mmap(topo) => topo.is_empty(),
         }
     }
 
     fn contains(&self, id: NodeId) -> bool {
         match self {
             Self::Heap(map) => map.contains_key(&id),
-            Self::Mmap(topo) => topo.contains(id),
         }
     }
 
@@ -315,7 +285,6 @@ impl TopologyBackend {
                     None
                 }
             }),
-            Self::Mmap(topo) => topo.neighbors_at(id, layer).map(HnswNeighborsIter::Mmap),
         }
     }
 
@@ -323,24 +292,13 @@ impl TopologyBackend {
     fn level_count(&self, id: NodeId) -> Option<usize> {
         match self {
             Self::Heap(map) => map.get(&id).map(|node| node.neighbors.len()),
-            Self::Mmap(topo) => topo.contains(id).then(|| {
-                let mut levels = 0;
-                while topo.neighbors_at(id, levels).is_some() {
-                    levels += 1;
-                }
-                levels
-            }),
         }
     }
 
-    /// Borrow the heap representation for mutation, panicking if the
-    /// backend is in [`Self::Mmap`] mode.
+    /// Borrow the heap representation for mutation.
     fn as_heap_mut(&mut self) -> &mut FxHashMap<NodeId, HnswNode> {
         match self {
             Self::Heap(map) => map,
-            Self::Mmap(_) => {
-                panic!("HNSW topology is in mmap mode; cannot mutate. Reload to RAM first.")
-            }
         }
     }
 }
@@ -351,8 +309,6 @@ impl TopologyBackend {
 pub enum HnswNeighborsIter<'a> {
     /// Iterating a heap-stored `Vec<NodeId>`.
     Heap(std::slice::Iter<'a, NodeId>),
-    /// Iterating an mmap-backed packed neighbor list.
-    Mmap(MmapNeighborsIter<'a>),
 }
 
 impl Iterator for HnswNeighborsIter<'_> {
@@ -361,14 +317,12 @@ impl Iterator for HnswNeighborsIter<'_> {
     fn next(&mut self) -> Option<NodeId> {
         match self {
             Self::Heap(iter) => iter.next().copied(),
-            Self::Mmap(iter) => iter.next(),
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             Self::Heap(iter) => iter.size_hint(),
-            Self::Mmap(iter) => iter.size_hint(),
         }
     }
 }
@@ -381,8 +335,7 @@ impl Iterator for HnswNeighborsIter<'_> {
 pub struct HnswIndex {
     /// Index configuration.
     config: HnswConfig,
-    /// Node storage. May be a heap HashMap (build/mutate path) or a
-    /// zero-copy [`MmapTopology`] view (post-Phase-7c).
+    /// Node storage: each node's neighbor lists.
     nodes: RwLock<TopologyBackend>,
     /// Entry point for search (node at the highest layer).
     entry_point: RwLock<Option<NodeId>>,
@@ -821,7 +774,6 @@ impl HnswIndex {
     fn topology_bytes(nodes: &TopologyBackend, lists: usize) -> usize {
         match nodes {
             TopologyBackend::Heap(map) => map_bytes(map) + lists,
-            TopologyBackend::Mmap(_) => std::mem::size_of::<TopologyBackend>(),
         }
     }
 
@@ -846,7 +798,6 @@ impl HnswIndex {
     fn recount_lists(&self, nodes: &TopologyBackend) {
         let lists = match nodes {
             TopologyBackend::Heap(map) => map.values().map(node_bytes).sum(),
-            TopologyBackend::Mmap(_) => 0,
         };
         self.node_bytes.store(lists, Ordering::Relaxed);
     }
@@ -889,10 +840,6 @@ impl HnswIndex {
     ///
     /// Returns (entry_point, max_level, node_neighbors) where node_neighbors
     /// is a vec of (NodeId, neighbor_layers).
-    ///
-    /// Works on both heap and mmap backends; the mmap path materializes
-    /// neighbor `Vec`s on the fly (used during checkpoint when the
-    /// in-memory index is mmap-backed but needs to be re-serialized).
     #[must_use]
     pub fn snapshot_topology(&self) -> (Option<NodeId>, usize, Vec<(NodeId, Vec<Vec<NodeId>>)>) {
         let nodes = self.nodes.read();
@@ -904,12 +851,6 @@ impl HnswIndex {
                 .iter()
                 .map(|(id, node)| (*id, node.neighbors.clone()))
                 .collect(),
-            TopologyBackend::Mmap(topo) => {
-                // Read-out path used during checkpoint of an mmap-backed
-                // index. Iterate every node by binary-searching the
-                // page index. Materializes neighbor Vecs.
-                snapshot_mmap_topology(topo)
-            }
         };
         node_data.sort_by_key(|(id, _)| *id);
 
@@ -918,8 +859,7 @@ impl HnswIndex {
 
     /// Restore topology from a snapshot. Replaces all current data.
     ///
-    /// Always switches the backend to the heap representation; subsequent
-    /// mutations work without needing a reload. Equivalent to constructing
+    /// Equivalent to constructing
     /// a fresh index and calling `insert` for each node, but skips the
     /// graph-build cost.
     pub fn restore_topology(
@@ -948,9 +888,8 @@ impl HnswIndex {
     /// increasing id order, under one read lock of the topology, the entry
     /// point and the level (so the visitor sees one consistent state).
     ///
-    /// A heap topology lends each node's lists as they are, after sorting
-    /// references to its nodes by id; an mmap-backed topology materializes
-    /// one node's lists at a time, in buffers reused from node to node.
+    /// Each node's lists are lent as they are, after sorting references to
+    /// the nodes by id.
     ///
     /// The read locks are held until the visitor has taken the last node. A
     /// checkpoint writes the topology from inside the visit, so for as long
@@ -976,24 +915,6 @@ impl HnswIndex {
                     visitor.node(*id, &node.neighbors)?;
                 }
             }
-            TopologyBackend::Mmap(topo) => {
-                // The page index is in id order. `layers` keeps the lists of
-                // the node with the most layers so far, for the next nodes.
-                let mut layers: Vec<Vec<NodeId>> = Vec::new();
-                for id in topo.iter_node_ids() {
-                    let mut count = 0;
-                    while let Some(neighbors) = topo.neighbors_at(id, count) {
-                        if count == layers.len() {
-                            layers.push(Vec::new());
-                        }
-                        let layer = &mut layers[count];
-                        layer.clear();
-                        layer.extend(neighbors);
-                        count += 1;
-                    }
-                    visitor.node(id, &layers[..count])?;
-                }
-            }
         }
         Ok(())
     }
@@ -1016,11 +937,6 @@ impl HnswIndex {
 
     /// Restores node `id` with its neighbor lists (layer 0 first), replacing
     /// any lists it had.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the topology is mmap-backed: call
-    /// [`begin_restore`](Self::begin_restore) first.
     pub fn restore_node(&self, id: NodeId, layers: Vec<Vec<NodeId>>) {
         let mut nodes = self.nodes.write();
         let node = HnswNode { neighbors: layers };
@@ -1039,7 +955,6 @@ impl HnswIndex {
         let duplicates = self.duplicates.read();
         let mut ids: Vec<NodeId> = match &*nodes {
             TopologyBackend::Heap(map) => map.keys().copied().collect(),
-            TopologyBackend::Mmap(topo) => topo.iter_node_ids().collect(),
         };
         ids.extend(duplicates.representative.keys().copied());
         ids.sort_unstable();
@@ -1051,8 +966,7 @@ impl HnswIndex {
     /// `None` when `id` is no member.
     ///
     /// A graph node restored without its hash (by
-    /// [`restore_topology`](Self::restore_topology),
-    /// [`adopt_mmap_topology`](Self::adopt_mmap_topology) or the readers of
+    /// [`restore_topology`](Self::restore_topology) or the readers of
     /// the older sections) has hash 0, which a check of its vector against
     /// the hash takes as changed.
     #[must_use]
@@ -1064,16 +978,6 @@ impl HnswIndex {
         }
         let levels = match &*nodes {
             TopologyBackend::Heap(map) => map.get(&id)?.neighbors.clone(),
-            TopologyBackend::Mmap(topo) => {
-                if !topo.contains(id) {
-                    return None;
-                }
-                let mut levels: Vec<Vec<NodeId>> = Vec::new();
-                while let Some(neighbors) = topo.neighbors_at(id, levels.len()) {
-                    levels.push(neighbors.collect());
-                }
-                levels
-            }
         };
         Some(SavedNode::Graph {
             hash: duplicates.hash_of.get(&id).copied().unwrap_or(0),
@@ -1085,11 +989,6 @@ impl HnswIndex {
     /// into a topology begun with [`begin_restore`](Self::begin_restore): a
     /// graph node with its lists and its vector's hash, or an alias of its
     /// representative (which may be restored before or after it).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the topology is mmap-backed: call
-    /// [`begin_restore`](Self::begin_restore) first.
     pub fn restore_saved(&self, id: NodeId, node: SavedNode) {
         match node {
             SavedNode::Graph { hash, levels } => {
@@ -1137,10 +1036,6 @@ impl HnswIndex {
     /// Makes the graph node with the most levels (the lowest id among them)
     /// the entry point, its top level the index's: after a restore whose
     /// saved entry point is re-derived.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the topology is mmap-backed.
     pub(crate) fn repick_entry_point(&self) {
         let mut nodes = self.nodes.write();
         let mut entry_point = self.entry_point.write();
@@ -1161,12 +1056,6 @@ impl HnswIndex {
     #[must_use]
     pub fn take_touched(&self) -> FxHashSet<u64> {
         std::mem::take(&mut *self.touched.lock())
-    }
-
-    /// Gives back what [`take_touched`](Self::take_touched) took, after a
-    /// save that failed: the next one rewrites those pieces too.
-    pub fn restore_touched(&self, touched: &FxHashSet<u64>) {
-        self.touched.lock().extend(touched.iter().copied());
     }
 
     /// Begins a save of the index: from now until the guard finishes, every
@@ -1284,8 +1173,7 @@ impl HnswIndex {
     /// itself. `None` when every reference keeps them.
     ///
     /// Reads the topology in place under its read lock and allocates
-    /// nothing: one pass over every list, and a lookup of each node listed
-    /// (in an mmap topology, a search of its page index per level).
+    /// nothing: one pass over every list, and a lookup of each node listed.
     pub(crate) fn first_broken_link(&self) -> Option<BrokenLink> {
         self.first_broken_link_unless(|_| false)
     }
@@ -1311,9 +1199,6 @@ impl HnswIndex {
         }
         match backend {
             TopologyBackend::Heap(map) => map.keys().copied().filter(|id| !seen.contains(id)).min(),
-            TopologyBackend::Mmap(topo) => {
-                topo.iter_node_ids().filter(|id| !seen.contains(id)).min()
-            }
         }
     }
 
@@ -1355,52 +1240,12 @@ impl HnswIndex {
                     }
                 }
             }
-            TopologyBackend::Mmap(topo) => {
-                for id in topo.iter_node_ids() {
-                    let mut level = 0;
-                    while let Some(mut neighbors) = topo.neighbors_at(id, level) {
-                        check(id, level, &mut neighbors);
-                        level += 1;
-                    }
-                }
-            }
         }
         first
     }
 
-    /// Adopt a [`MmapTopology`] as the topology backend (Phase 7c).
-    ///
-    /// Replaces any existing topology with a zero-copy view of the
-    /// given mmap-backed buffer. Reads through the backend will serve
-    /// from the [`bytes::Bytes`] without rebuilding a `HashMap`.
-    /// Mutating operations ([`Self::insert`], [`Self::remove`]) will
-    /// panic until the backend is reloaded into RAM via
-    /// [`Self::restore_topology`].
-    ///
-    /// `entry_point` and `max_level` are taken from the topology header.
-    pub fn adopt_mmap_topology(&self, topo: MmapTopology) {
-        let entry_point = topo.entry_point();
-        let max_level = topo.max_level();
-        let mut backend = self.nodes.write();
-        *backend = TopologyBackend::Mmap(topo);
-        *self.entry_point.write() = entry_point;
-        *self.max_level.write() = max_level;
-        *self.duplicates.write() = Duplicates::default();
-        self.node_bytes.store(0, Ordering::Relaxed);
-        self.publish(&backend, 0);
-    }
-
-    /// Returns true if the backend is currently mmap-backed.
-    #[must_use]
-    pub fn is_mmap_backed(&self) -> bool {
-        matches!(*self.nodes.read(), TopologyBackend::Mmap(_))
-    }
-
     /// Returns estimated heap memory in bytes for the HNSW topology and its
     /// exact duplicates.
-    ///
-    /// In mmap mode, returns only the small struct overhead — the
-    /// neighbor data lives in the mmap.
     #[must_use]
     pub fn heap_memory_bytes(&self) -> usize {
         let nodes = self.nodes.read();
@@ -1409,7 +1254,6 @@ impl HnswIndex {
                 TopologyBackend::Heap(map) => {
                     map_bytes(map) + map.values().map(node_bytes).sum::<usize>()
                 }
-                TopologyBackend::Mmap(_) => std::mem::size_of::<TopologyBackend>(),
             }
     }
 
@@ -1469,10 +1313,6 @@ impl HnswIndex {
         let node = HnswNode {
             neighbors: vec![Vec::new(); level + 1],
         };
-
-        // Insert path always operates on the heap backend; calling
-        // `as_heap_mut` panics if the topology is mmap-backed. Reload
-        // to RAM via `restore_topology` first if needed.
 
         // Capacity check + first-insertion path. Scoped so the mutable
         // borrow ends before the per-layer search loop reborrows `&nodes`.
@@ -2144,11 +1984,6 @@ impl HnswIndex {
     /// one pass over every neighbor list.
     ///
     /// Returns true if the vector was found and removed.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the topology is mmap-backed (see
-    /// [`adopt_mmap_topology`](Self::adopt_mmap_topology)).
     pub fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
         let mut nodes = self.nodes.write();
         let mut entry_point = self.entry_point.write();
@@ -3691,7 +3526,6 @@ mod tests {
         let nodes = index.nodes.read();
         match &*nodes {
             TopologyBackend::Heap(map) => map.get(&entry).map(|node| node.neighbors.len() - 1),
-            TopologyBackend::Mmap(_) => None,
         }
     }
 
@@ -3703,7 +3537,6 @@ mod tests {
                 .map(|node| node.neighbors.len() - 1)
                 .max()
                 .unwrap_or(0),
-            TopologyBackend::Mmap(_) => 0,
         }
     }
 
@@ -4749,337 +4582,6 @@ mod tests {
         assert_eq!(results[0].0, NodeId::new(3));
     }
 
-    // ── Phase 7c-2: HnswIndex with mmap-backed topology ─────────────
-
-    use crate::index::vector::paged_topology::{MmapTopology, serialize_topology};
-    use bytes::Bytes;
-
-    /// Build a small index in heap mode, snapshot its topology, swap
-    /// the backend to mmap mode, and verify search returns identical
-    /// results.
-    #[test]
-    fn alix_mmap_backed_search_matches_heap_search() {
-        let config = HnswConfig::new(8, DistanceMetric::Euclidean);
-        let heap_index = HnswIndex::with_seed(config.clone(), 42);
-
-        let map: HashMap<NodeId, Arc<[f32]>> = (1..=20u64)
-            .map(|i| {
-                let v: Arc<[f32]> = (0..8u64)
-                    .map(|j| (i.wrapping_mul(31).wrapping_add(j) % 17) as f32 / 17.0)
-                    .collect::<Vec<_>>()
-                    .into();
-                (NodeId::new(i), v)
-            })
-            .collect();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-
-        for (id, v) in &map {
-            heap_index.insert(*id, v, &accessor);
-        }
-
-        // Reference: search results from heap-backed index.
-        let query: Vec<f32> = vec![0.1, 0.4, 0.6, 0.2, 0.8, 0.5, 0.3, 0.7];
-        let heap_results = heap_index.search(&query, 5, &accessor);
-        assert!(!heap_results.is_empty(), "heap_results is empty");
-
-        // Snapshot + serialize + load back as mmap topology.
-        let (ep, ml, nodes) = heap_index.snapshot_topology();
-        let bytes = serialize_topology(ep, ml, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let mmap_index = HnswIndex::new(config);
-        mmap_index.adopt_mmap_topology(topo);
-        assert!(mmap_index.is_mmap_backed());
-
-        let mmap_results = mmap_index.search(&query, 5, &accessor);
-
-        // Same NodeIds in the same order, same distances.
-        assert_eq!(mmap_results.len(), heap_results.len());
-        for ((id_h, d_h), (id_m, d_m)) in heap_results.iter().zip(mmap_results.iter()) {
-            assert_eq!(id_h, id_m);
-            assert!((d_h - d_m).abs() < 1e-6);
-        }
-    }
-
-    /// Mutating an mmap-backed index must panic with a clear message,
-    /// not silently no-op or corrupt state.
-    #[test]
-    #[should_panic(expected = "mmap mode")]
-    fn gus_mmap_backed_insert_panics() {
-        let config = HnswConfig::new(4, DistanceMetric::Cosine);
-        let nodes = vec![(NodeId::new(1), vec![vec![]])];
-        let bytes = serialize_topology(Some(NodeId::new(1)), 0, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let index = HnswIndex::new(config);
-        index.adopt_mmap_topology(topo);
-
-        let map: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-        index.insert(NodeId::new(2), &[0.0, 0.0, 0.0, 0.0], &accessor);
-    }
-
-    /// Removing on an mmap-backed index must panic.
-    #[test]
-    #[should_panic(expected = "mmap mode")]
-    fn vincent_mmap_backed_remove_panics() {
-        let config = HnswConfig::new(4, DistanceMetric::Cosine);
-        let nodes = vec![(NodeId::new(1), vec![vec![]])];
-        let bytes = serialize_topology(Some(NodeId::new(1)), 0, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let index = HnswIndex::new(config);
-        index.adopt_mmap_topology(topo);
-        let accessor = |_: NodeId| -> Option<Arc<[f32]>> { None };
-        index.remove(NodeId::new(1), &accessor);
-    }
-
-    /// `restore_topology` after `adopt_mmap_topology` must put the
-    /// index back in heap mode and accept mutations again.
-    #[test]
-    fn jules_restore_topology_returns_to_heap_mode() {
-        let config = HnswConfig::new(4, DistanceMetric::Cosine);
-        let nodes = vec![(NodeId::new(1), vec![vec![]])];
-        let bytes = serialize_topology(Some(NodeId::new(1)), 0, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let index = HnswIndex::new(config);
-        index.adopt_mmap_topology(topo);
-        assert!(index.is_mmap_backed());
-
-        index.restore_topology(
-            Some(NodeId::new(1)),
-            0,
-            vec![(NodeId::new(1), vec![vec![]])],
-        );
-        assert!(!index.is_mmap_backed());
-
-        // Now insert should work without panicking.
-        let map: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-        index.insert(NodeId::new(2), &[0.0, 0.0, 0.0, 0.0], &accessor);
-        assert_eq!(index.len(), 2);
-    }
-
-    /// Heap memory savings: an mmap-backed index reports nearly zero
-    /// heap usage (just the small struct), while the heap-backed
-    /// equivalent reports significant overhead.
-    #[test]
-    fn mia_mmap_backed_heap_overhead_is_tiny() {
-        let config = HnswConfig::new(8, DistanceMetric::Euclidean);
-        let heap_index = HnswIndex::with_seed(config.clone(), 42);
-
-        // Distinct vectors: exact duplicates would share one graph node.
-        let map: HashMap<NodeId, Arc<[f32]>> = (1..=50u64)
-            .map(|i| {
-                let v: Arc<[f32]> = vec![i as f32 * 0.1; 8].into();
-                (NodeId::new(i), v)
-            })
-            .collect();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-
-        for (id, v) in &map {
-            heap_index.insert(*id, v, &accessor);
-        }
-        let heap_bytes = heap_index.heap_memory_bytes();
-        assert!(
-            heap_bytes > 1000,
-            "heap-mode should report > 1KB heap usage"
-        );
-
-        let (ep, ml, nodes) = heap_index.snapshot_topology();
-        let bytes = serialize_topology(ep, ml, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let mmap_index = HnswIndex::new(config);
-        mmap_index.adopt_mmap_topology(topo);
-        let mmap_bytes = mmap_index.heap_memory_bytes();
-        assert!(
-            mmap_bytes < 256,
-            "mmap-mode heap overhead should be < 256 bytes, got {mmap_bytes}"
-        );
-        assert!(
-            mmap_bytes < heap_bytes / 10,
-            "mmap-mode {mmap_bytes} should be far smaller than heap-mode {heap_bytes}"
-        );
-    }
-
-    // ── Phase 7d: recall regression + variant coverage ──────────────
-
-    /// Builds a 200-vector HNSW deterministically and runs the four
-    /// search variants in both heap and mmap modes. Each variant must
-    /// return identical (id, distance) sequences across modes.
-    #[test]
-    fn shosanna_all_search_variants_match_across_modes() {
-        let config = HnswConfig::new(8, DistanceMetric::Euclidean);
-        let heap_index = HnswIndex::with_seed(config.clone(), 7);
-
-        // Deterministic pseudo-random vectors.
-        let map: HashMap<NodeId, Arc<[f32]>> = (1..=200u64)
-            .map(|i| {
-                let v: Arc<[f32]> = (0..8u64)
-                    .map(|j| {
-                        let s = i.wrapping_mul(37).wrapping_add(j.wrapping_mul(101));
-                        ((s % 1000) as f32) / 1000.0
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
-                (NodeId::new(i), v)
-            })
-            .collect();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-
-        for (id, v) in &map {
-            heap_index.insert(*id, v, &accessor);
-        }
-
-        let (ep, ml, nodes) = heap_index.snapshot_topology();
-        let bytes = serialize_topology(ep, ml, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-        let mmap_index = HnswIndex::new(config);
-        mmap_index.adopt_mmap_topology(topo);
-
-        let query: Vec<f32> = vec![0.31, 0.42, 0.55, 0.18, 0.77, 0.91, 0.05, 0.62];
-
-        // search()
-        let h = heap_index.search(&query, 10, &accessor);
-        let m = mmap_index.search(&query, 10, &accessor);
-        assert_eq!(h.len(), m.len());
-        for ((hid, hd), (mid, md)) in h.iter().zip(m.iter()) {
-            assert_eq!(hid, mid);
-            assert!((hd - md).abs() < 1e-6);
-        }
-
-        // search_with_ef()
-        let h = heap_index.search_with_ef(&query, 10, 50, &accessor);
-        let m = mmap_index.search_with_ef(&query, 10, 50, &accessor);
-        assert_eq!(h, m);
-
-        // search_with_filter()
-        let allowlist: HashSet<NodeId> = (1..=100u64).map(NodeId::new).collect();
-        let h = heap_index.search_with_filter(&query, 5, &allowlist, &accessor);
-        let m = mmap_index.search_with_filter(&query, 5, &allowlist, &accessor);
-        assert_eq!(h, m);
-
-        // search_with_ef_and_filter()
-        let h = heap_index.search_with_ef_and_filter(&query, 5, 80, &allowlist, &accessor);
-        let m = mmap_index.search_with_ef_and_filter(&query, 5, 80, &allowlist, &accessor);
-        assert_eq!(h, m);
-
-        // batch_search()
-        let queries = vec![query.clone(), vec![0.5; 8], vec![0.0; 8]];
-        let h = heap_index.batch_search(&queries, 5, &accessor);
-        let m = mmap_index.batch_search(&queries, 5, &accessor);
-        assert_eq!(h, m);
-    }
-
-    /// Recall@k: search results from the heap-backed and mmap-backed
-    /// indexes must be identical, so recall is trivially 100%. The
-    /// test exists to fail loudly if a future refactor introduces any
-    /// divergence (e.g. iterator order shift).
-    #[test]
-    fn butch_mmap_recall_at_10_is_100_percent() {
-        let config = HnswConfig::new(16, DistanceMetric::Cosine);
-        let heap_index = HnswIndex::with_seed(config.clone(), 1234);
-
-        let map: HashMap<NodeId, Arc<[f32]>> = (1..=300u64)
-            .map(|i| {
-                let v: Arc<[f32]> = (0..16u64)
-                    .map(|j| {
-                        let s = i.wrapping_mul(53).wrapping_add(j.wrapping_mul(149));
-                        ((s % 997) as f32) / 997.0
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
-                (NodeId::new(i), v)
-            })
-            .collect();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-
-        for (id, v) in &map {
-            heap_index.insert(*id, v, &accessor);
-        }
-
-        let (ep, ml, nodes) = heap_index.snapshot_topology();
-        let bytes = serialize_topology(ep, ml, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-        let mmap_index = HnswIndex::new(config);
-        mmap_index.adopt_mmap_topology(topo);
-
-        // Run 20 different queries; each must match exactly.
-        for q in 0..20u64 {
-            let query: Vec<f32> = (0..16u64)
-                .map(|j| {
-                    let s = q.wrapping_mul(71).wrapping_add(j.wrapping_mul(211));
-                    ((s % 991) as f32) / 991.0
-                })
-                .collect();
-
-            let heap_results: HashSet<NodeId> = heap_index
-                .search(&query, 10, &accessor)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            let mmap_results: HashSet<NodeId> = mmap_index
-                .search(&query, 10, &accessor)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-
-            // Recall@10 = |heap ∩ mmap| / |heap| = 1.0 because results
-            // must be identical (deterministic byte-format read).
-            let intersection = heap_results.intersection(&mmap_results).count();
-            assert_eq!(
-                intersection,
-                heap_results.len(),
-                "query {q}: recall@10 must be 100% (heap={heap_results:?}, mmap={mmap_results:?})"
-            );
-        }
-    }
-
-    /// Empty-allowlist filter must short-circuit cleanly in mmap mode.
-    #[test]
-    fn django_mmap_empty_allowlist_returns_empty() {
-        let config = HnswConfig::new(4, DistanceMetric::Euclidean);
-        let heap_index = HnswIndex::with_seed(config.clone(), 99);
-        let map: HashMap<NodeId, Arc<[f32]>> = (1..=10u64)
-            .map(|i| (NodeId::new(i), vec![0.1; 4].into()))
-            .collect();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-        for (id, v) in &map {
-            heap_index.insert(*id, v, &accessor);
-        }
-
-        let (ep, ml, nodes) = heap_index.snapshot_topology();
-        let bytes = serialize_topology(ep, ml, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-        let mmap_index = HnswIndex::new(config);
-        mmap_index.adopt_mmap_topology(topo);
-
-        let allowlist: HashSet<NodeId> = HashSet::new();
-        let results = mmap_index.search_with_filter(&[0.1; 4], 5, &allowlist, &accessor);
-        assert!(results.is_empty(), "{results:?}");
-    }
-
-    /// Mmap-backed search on an empty index must not panic.
-    #[test]
-    fn beatrix_mmap_empty_topology_search_returns_empty() {
-        let config = HnswConfig::new(4, DistanceMetric::Euclidean);
-        let bytes = serialize_topology(None, 0, &[]);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let mmap_index = HnswIndex::new(config);
-        mmap_index.adopt_mmap_topology(topo);
-
-        let map: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
-        let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-
-        let results = mmap_index.search(&[0.1; 4], 5, &accessor);
-        assert!(results.is_empty(), "{results:?}");
-        assert_eq!(mmap_index.len(), 0);
-        assert!(mmap_index.is_empty());
-    }
-
     // ── Streaming the topology one node at a time ──────────────────
 
     use crate::index::vector::TopologyVisitor;
@@ -5162,33 +4664,6 @@ mod tests {
         );
     }
 
-    /// An mmap-backed topology is visited with the same nodes and lists as
-    /// the heap one it was serialized from, layers above 0 included.
-    #[test]
-    fn an_mmap_backed_topology_streams_node_by_node() {
-        let heap = layered_index();
-        let (entry_point, max_level, nodes) = heap.snapshot_topology();
-        assert!(
-            nodes.iter().any(|(_, layers)| layers.len() > 1),
-            "some node has lists above layer 0"
-        );
-        let topo = MmapTopology::from_bytes(Bytes::from(serialize_topology(
-            entry_point,
-            max_level,
-            &nodes,
-        )))
-        .unwrap();
-        let mmap = HnswIndex::new(heap.config().clone());
-        mmap.adopt_mmap_topology(topo);
-        assert!(mmap.is_mmap_backed());
-
-        let mut recorded = Recorded::default();
-        mmap.visit_topology(&mut recorded).unwrap();
-        assert_eq!(recorded.headers, [(entry_point, max_level, nodes.len())]);
-        assert_eq!(recorded.nodes, nodes, "the same nodes and lists");
-        assert!(mmap.is_mmap_backed(), "a visit leaves the backend as it is");
-    }
-
     /// A visitor's error stops the visit and is returned as it is.
     #[test]
     fn a_visitor_error_stops_the_visit() {
@@ -5210,19 +4685,20 @@ mod tests {
     }
 
     /// `begin_restore` and `restore_node` rebuild a topology node by node,
-    /// in heap mode also when the index was mmap-backed before.
+    /// replacing the lists the index had.
     #[test]
     fn a_topology_is_restored_node_by_node() {
         let source = layered_index();
         let (entry_point, max_level, nodes) = source.snapshot_topology();
 
-        let bytes =
-            serialize_topology(Some(NodeId::new(88)), 0, &[(NodeId::new(88), vec![vec![]])]);
         let index = HnswIndex::new(source.config().clone());
-        index.adopt_mmap_topology(MmapTopology::from_bytes(Bytes::from(bytes)).unwrap());
+        index.restore_topology(
+            Some(NodeId::new(88)),
+            0,
+            vec![(NodeId::new(88), vec![vec![]])],
+        );
 
         index.begin_restore(entry_point, max_level, nodes.len());
-        assert!(!index.is_mmap_backed(), "a restore replaces the mmap view");
         assert!(index.is_empty(), "a restore starts from an empty topology");
         for (id, layers) in nodes.iter().rev() {
             index.restore_node(*id, layers.clone());
@@ -5255,7 +4731,7 @@ mod tests {
 
     /// Every neighbor of a topology an index built is a node with a list at
     /// that level; a restored topology that lists anything else is reported,
-    /// the lowest node id (then level) first, on a heap or mmap topology.
+    /// the lowest node id (then level) first.
     #[test]
     fn a_broken_neighbor_reference_is_reported_lowest_node_first() {
         let id = NodeId::new;
@@ -5320,10 +4796,7 @@ mod tests {
         ];
         for (case, nodes, expected) in cases {
             index.restore_topology(Some(id(3)), 1, nodes.clone());
-            assert_eq!(index.first_broken_link(), expected, "heap: {case}");
-            let bytes = serialize_topology(Some(id(3)), 1, &nodes);
-            index.adopt_mmap_topology(MmapTopology::from_bytes(Bytes::from(bytes)).unwrap());
-            assert_eq!(index.first_broken_link(), expected, "mmap: {case}");
+            assert_eq!(index.first_broken_link(), expected, "{case}");
         }
     }
 }
@@ -5639,23 +5112,15 @@ mod touched_tests {
         assert_eq!(index.saving_walk_bytes(), 0);
     }
 
-    /// Taking the touched groups starts them over; a failed save gives them
-    /// back, merged with what was touched since.
+    /// Taking the touched groups starts them over. A failed save gives none
+    /// back: it drops the image the next save would follow, so that save
+    /// writes every piece.
     #[test]
-    fn touched_groups_are_taken_and_given_back() {
+    fn touched_groups_are_taken_and_start_over() {
         let (index, store) = base();
         store.insert(&index, node(3, 50), &vector(9012));
-        let taken = index.take_touched();
-        assert!(taken.contains(&3));
+        assert!(index.take_touched().contains(&3));
         assert!(index.take_touched().is_empty());
-        index.restore_touched(&taken);
-        assert_eq!(index.take_touched(), taken);
-        // Given back to what later writes touched, both are kept: group 9
-        // holds no node, so no write touches it.
-        store.insert(&index, node(0, 50), &vector(9013));
-        index.restore_touched(&FxHashSet::from_iter([9]));
-        let now = index.take_touched();
-        assert!(now.contains(&9) && now.contains(&0), "{now:?}");
     }
 
     /// A touched group is a row group of the row-group store.

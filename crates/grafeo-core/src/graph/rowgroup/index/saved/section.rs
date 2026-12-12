@@ -159,9 +159,8 @@ impl VectorIndexSection {
         // `unindex_vectors` (a collected delete, a rolled-back create), and
         // an index built again is a new index built by `insert`. The restore
         // functions (`restore_saved`, `restore_code`, `restore_quantizer`,
-        // `begin_restore`, `restore_node`, `repick_entry_point`) and
-        // `adopt_mmap_topology` run when an index is loaded, before a
-        // checkpoint follows its image. A row, key, label or settle mark
+        // `begin_restore`, `restore_node`, `repick_entry_point`) run when an
+        // index is loaded, before a checkpoint follows its image. A row, key, label or settle mark
         // without a touched group leaves the pieces as they were.
         let changed = |group: u64| taken.touched.contains(&group);
         let reusable = match (followed, before) {

@@ -1805,6 +1805,14 @@ mod tests {
         }
     }
 
+    /// What the tests below set each byte of a case to; fewer under Miri, which reads every
+    /// change of every case.
+    const CHANGED_BYTES: &[u8] = if cfg!(miri) {
+        &[0x00, 0xFF]
+    } else {
+        &[0x00, 0x01, 0x02, 0x0B, 0x7F, 0x80, 0xFF]
+    };
+
     /// A value of every kind (each RDF term kind too), nested as deep as a
     /// decode accepts, each encoded.
     fn skip_cases() -> Vec<(Value, Vec<u8>)> {
@@ -1814,7 +1822,9 @@ mod tests {
                 .into_iter()
                 .map(|term| Value::RdfTerm(Arc::new(term))),
         );
-        values.push(nested(MAX_VALUE_DEPTH));
+        // The tests read a case again for each of its cuts and changed bytes, quadratic in its
+        // depth: too slow for Miri, which gets a container of each kind instead.
+        values.push(nested(if cfg!(miri) { 4 } else { MAX_VALUE_DEPTH }));
         let tags: std::collections::BTreeSet<u8> = values.iter().map(tag_of).collect();
         assert_eq!(
             tags,
@@ -1863,7 +1873,7 @@ mod tests {
                 assert_skip_agrees(&bytes[..cut], 0, &format!("{case} cut at {cut}"));
             }
             for at in 0..bytes.len() {
-                for byte in [0x00, 0x01, 0x02, 0x0B, 0x7F, 0x80, 0xFF] {
+                for &byte in CHANGED_BYTES {
                     let mut changed = bytes.clone();
                     changed[at] = byte;
                     assert_skip_agrees(&changed, 0, &format!("{case} byte {at} = {byte:#x}"));
@@ -1893,7 +1903,7 @@ mod tests {
                 assert_eq!(skip_value(&bytes[..cut], 0), None, "{case} cut at {cut}");
             }
             for at in 0..bytes.len() {
-                for byte in [0x00, 0x01, 0x02, 0x0B, 0x7F, 0x80, 0xFF] {
+                for &byte in CHANGED_BYTES {
                     let mut changed = bytes.clone();
                     changed[at] = byte;
                     let skipped = skip_value(&changed, 0);

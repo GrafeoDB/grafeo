@@ -554,8 +554,12 @@ impl Inner {
             if base + ROWS_PER_GROUP <= resume.get() {
                 continue;
             }
-            // A group without the range's column holds no row in range.
+            // A group without the range's column holds no row in range, but
+            // a whole group on file holds no column until it loads.
             let Some(column) = group.columns.column(key) else {
+                if group.whole.is_some() {
+                    group.versions()?;
+                }
                 continue;
             };
             let columns: Vec<Option<&super::column::Column>> = keys

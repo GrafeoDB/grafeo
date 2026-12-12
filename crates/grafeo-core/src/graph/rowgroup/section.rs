@@ -2283,13 +2283,23 @@ impl Loading {
         bytes: &Bytes,
         epoch: u64,
     ) -> std::result::Result<(), String> {
-        read_history_into(&self.inner, &mut self.history, chunk, bytes, epoch, true)
+        read_history_into(
+            &self.inner,
+            &mut self.history,
+            chunk,
+            bytes,
+            epoch,
+            true,
+            None,
+        )
     }
 }
 
 /// Takes the cells of a `History` chunk into `history`, the rows they name
 /// in `inner`: the reader's (`checked`: the keys and labels named against
-/// the dictionaries) and a whole group's load from chunks the open checked.
+/// the dictionaries) and a whole group's load from chunks the open checked,
+/// which takes the rows of its store group `group` alone (a chunk can run
+/// into the next group, see `store_groups`).
 pub(super) fn read_history_into(
     inner: &Inner,
     history: &mut LoadedHistory,
@@ -2297,6 +2307,7 @@ pub(super) fn read_history_into(
     bytes: &Bytes,
     epoch: u64,
     checked: bool,
+    group: Option<u64>,
 ) -> std::result::Result<(), String> {
     enum Kind {
         Versions(bool),
@@ -2324,6 +2335,9 @@ pub(super) fn read_history_into(
     }
     for (offset, cell) in decoded.values {
         let id = chunk.row_start + u64::from(offset);
+        if group.is_some_and(|group| locate(id).0 != group) {
+            continue;
+        }
         let node = match kind {
             Kind::Versions(node) | Kind::Values(node) => node,
             Kind::Labels => true,

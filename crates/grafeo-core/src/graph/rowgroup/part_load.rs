@@ -550,7 +550,15 @@ fn build_whole(
     // chunks were checked against the dictionaries and the epoch at the open.
     let mut kept = super::section::LoadedHistory::default();
     for (meta, bytes) in &history {
-        super::section::read_history_into(&scratch, &mut kept, meta, bytes, u64::MAX, false)?;
+        super::section::read_history_into(
+            &scratch,
+            &mut kept,
+            meta,
+            bytes,
+            u64::MAX,
+            false,
+            Some(index),
+        )?;
     }
     kept.apply(&mut scratch)?;
     let built = if nodes {

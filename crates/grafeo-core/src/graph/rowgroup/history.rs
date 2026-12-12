@@ -385,10 +385,8 @@ impl Inner {
             for (_, stamp, ids) in group.label_updates.stamped() {
                 add(stamp, Before::Labels(self.label_names(ids)));
             }
-            // Versions on file are clean: no delete kept there.
-            let Some(versions) = group.versions.get() else {
-                continue;
-            };
+            // Versions on file keep the deletes a history keeps too: they load.
+            let versions = group.versions()?;
             for (row, deleted) in versions.deleted_rows() {
                 // A row its own commit created replaced no committed state (the ledger counts
                 // such a write as 0, and a checkpoint leaves the row out); replay rebuilds it.
@@ -404,9 +402,7 @@ impl Inner {
             for (_, stamp, value) in group.columns.stamped_kept() {
                 add(stamp, Before::Value(value.clone()));
             }
-            let Some(versions) = group.versions.get() else {
-                continue;
-            };
+            let versions = group.versions()?;
             for (row, deleted) in versions.deleted_rows() {
                 // A row its own commit created replaced no committed state (the ledger counts
                 // such a write as 0, and a checkpoint leaves the row out); replay rebuilds it.

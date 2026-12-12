@@ -2025,19 +2025,61 @@ fn a_history_chunk_across_two_store_groups_reads_back_with_its_group() {
         "in memory, the old state"
     );
     let store = db.store().unwrap();
-    xfail(
-        "lazy parts: a whole-group reload reads only its group's rows of a history chunk",
-        "#713, fix in 0.6.4",
-        || {
-            store.drop_every_part();
-            assert_eq!(
-                format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
-                then
-            );
-            store.drop_every_part();
-            assert_eq!(rows_of(&db, query), now);
-        },
+    store.drop_every_part();
+    assert_eq!(
+        format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
+        then
     );
+    store.drop_every_part();
+    assert_eq!(rows_of(&db, query), now);
+    drop(store);
+    db.close().unwrap();
+}
+
+/// Every read of a group that holds history and loads whole gives at an old epoch with the group
+/// on file what it gives with the group in memory: range folds, filters, lookups, label scans.
+#[test]
+fn every_read_at_an_old_epoch_is_the_same_with_a_whole_group_on_file() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history-whole.grafeo");
+    let open = || {
+        GrafeoDB::with_config(
+            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap()
+    };
+    let queries = [
+        "MATCH (c:City) WHERE c.id > 1500 RETURN sum(c.pop) AS s",
+        "MATCH (c:City) WHERE c.id > 1500 RETURN count(c) AS n, min(c.pop) AS lo",
+        "MATCH (c:City) WHERE c.pop > 1900 RETURN count(c) AS n",
+        "MATCH (c:City) RETURN count(c) AS n, sum(c.pop) AS s",
+        "MATCH (c:City {id: 1600}) RETURN c.pop AS p",
+        "MATCH (c:City) WHERE c.id >= 1998 RETURN c.id AS id, c.pop AS p ORDER BY id",
+    ];
+    let (epoch, then) = {
+        let db = open();
+        db.execute("UNWIND range(1, 2000) AS i INSERT (:City {id: i, pop: i})")
+            .unwrap();
+        let epoch = db.current_epoch();
+        let then: Vec<String> = queries.iter().map(|query| rows_of(&db, query)).collect();
+        db.execute("MATCH (c:City) WHERE c.id > 1500 SET c.pop = 0")
+            .unwrap();
+        db.close().unwrap();
+        (epoch, then)
+    };
+    let db = open();
+    let store = db.store().unwrap();
+    for (query, then) in queries.iter().zip(&then) {
+        let read = || format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows());
+        assert_eq!(&read(), then, "{query}");
+        assert!(
+            store.drop_every_part() > 0,
+            "{query}: the parts go to the file"
+        );
+        assert_eq!(&read(), then, "{query}, on file");
+    }
     drop(store);
     db.close().unwrap();
 }
@@ -2074,11 +2116,7 @@ fn kept_superseded_states_are_the_same_with_every_part_on_file() {
     let resident = kept();
     assert!(!resident.is_empty(), "the deletes are kept");
     assert!(store.drop_every_part() > 0, "the parts go to the file");
-    xfail(
-        "lazy parts: the kept superseded states count a group whose versions are on file",
-        "#713, fix in 0.6.4",
-        || assert_eq!(kept(), resident),
-    );
+    assert_eq!(kept(), resident);
     drop(store);
     db.close().unwrap();
 }

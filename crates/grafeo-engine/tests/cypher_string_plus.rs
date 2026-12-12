@@ -415,26 +415,40 @@ fn cypher_answers_each_kind_as_it_does_today() {
 }
 
 /// A node, an edge and a path beside a string raise 22G12 in both languages, either way round; so
-/// do a node and an edge taken from a list of mixed items (`x`).
+/// do a node and an edge taken from a list of mixed items (`x`), each in a query of its own: in one
+/// query the first item's error would hide the second's answer.
 #[test]
 fn an_entity_beside_a_string_is_refused_in_both_languages() {
     let db = GrafeoDB::new_in_memory();
-    db.execute("INSERT (:E {s: 'x'})-[:R]->(:E {s: 'y'})")
+    db.execute("INSERT (:E {s: 'node'})-[:R {s: 'edge'}]->(:E {s: 'y'})")
         .unwrap();
     for language in ["gql", "cypher"] {
-        for expression in [
-            "n.s + n", "n + n.s", "n.s + r", "r + n.s", "n.s + p", "p + n.s", "n.s + x", "x + n.s",
-        ] {
-            let query =
-                format!("MATCH p = (n:E)-[r:R]->() UNWIND [n, r] AS x RETURN {expression} AS v");
+        let refused = |query: &str| {
             let error = db
-                .execute_language(&query, language, None)
-                .expect_err(&format!("{language}: {expression}"));
+                .execute_language(query, language, None)
+                .expect_err(&format!("{language}: {query}"));
             assert_eq!(
                 GqlStatus::from(&error).as_str(),
                 "22G12",
-                "{language}: {expression}: {error}"
+                "{language}: {query}: {error}"
             );
+        };
+        for expression in [
+            "n.s + n", "n + n.s", "n.s + r", "r + n.s", "n.s + p", "p + n.s",
+        ] {
+            refused(&format!(
+                "MATCH p = (n:E)-[r:R]->() RETURN {expression} AS v"
+            ));
+        }
+        for (item, only) in [("node", "x:E"), ("edge", "type(x) = 'R'")] {
+            let one =
+                format!("MATCH (n:E)-[r:R]->() UNWIND [n, r] AS x WITH n, x WHERE {only} RETURN");
+            let kept = db
+                .execute_language(&format!("{one} x.s AS v"), language, None)
+                .unwrap();
+            assert_eq!(kept.rows(), [vec![text(item)]], "{language}: {only}");
+            refused(&format!("{one} n.s + x AS v"));
+            refused(&format!("{one} x + n.s AS v"));
         }
     }
 }

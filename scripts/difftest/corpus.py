@@ -3937,7 +3937,7 @@ for case_id, query in [
 
 # FF4, FF5: the 4-cycle split in two halves at the person opposite the bound one (0.6.4): a
 #     repeated VALUES row multiplies its rows once, and a cycle in a named graph splits there too
-case(
+ordered(
     "FF4",
     "PREFIX v: <http://graph-bench.example/v/> SELECT ?b ?c ?d WHERE { VALUES ?personId { \"p0\" \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . } ORDER BY ?b ?c ?d",
     SPARQL,
@@ -4006,11 +4006,11 @@ case("FL5", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().by('name').by(
 #     node `w` values are 100 and up, edge ones below 100
 case("FL6", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().values('w')", GREMLIN)
 case("FL7", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x RETURN x.w AS w, x.name AS name")
-case("FL8", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b, r] AS x WITH DISTINCT x RETURN x.w AS w ORDER BY w")
+ordered("FL8", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b, r] AS x WITH DISTINCT x RETURN x.w AS w ORDER BY w")
 # FL9 to FL11: a pattern starts from a node item of such a list (0.6.4; an OPTIONAL MATCH from it found
 #     nothing, a Gremlin vertex step after unfold() was refused), and an edge item where a node belongs
 #     is refused (FL10)
-case("FL9", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
+ordered("FL9", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
      "OPTIONAL MATCH (x)-[e]->(y) RETURN x.name AS x, y.name AS y ORDER BY x, y")
 case("FL10", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE type(x) = 'KNOWS' "
      "MATCH (x)-[e]->(y) RETURN y.name AS y")
@@ -4027,7 +4027,7 @@ case("FM1", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) "
 # FN: a pattern comprehension starts from a row's variable of unknown kind, an UNWIND item, as a
 #     MATCH does (0.6.4; it was refused as "not a node"): nodes of a collected list (FN1), the node
 #     of a mixed list a label keeps (FN2); one that holds a value is refused as a MATCH is (FN3)
-case("FN1", "MATCH (a:Person) WITH collect(a) AS l UNWIND l AS x "
+ordered("FN1", "MATCH (a:Person) WITH collect(a) AS l UNWIND l AS x "
      "RETURN x.name AS n, size([(x)-[:LIVES_IN]->(c) | c]) AS k ORDER BY n", CYPHER)
 case("FN2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [a, r, c] AS x WITH x WHERE x:Person "
      "RETURN [(x)-[:LIVES_IN]->(y) | y.name] AS m", CYPHER)

@@ -39,6 +39,19 @@ fn a_collected_list_of_nodes_and_edges_converts_to_records() {
         [None, Some(serde_json::json!("KNOWS")), None],
         "{json}"
     );
+    let labels: Vec<_> = items
+        .iter()
+        .map(|item| item.get("_labels").cloned())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            Some(serde_json::json!(["Person"])),
+            None,
+            Some(serde_json::json!(["Person"]))
+        ],
+        "{json}"
+    );
     assert_eq!(items[1].get("w"), Some(&serde_json::json!(3)), "{json}");
     for item in items {
         assert!(

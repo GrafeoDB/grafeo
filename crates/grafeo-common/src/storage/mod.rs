@@ -34,5 +34,6 @@ pub use section::{
     SectionType, TierOverride, check_version, legacy_bytes, read_raw, write_raw,
 };
 pub use value_codec::{
-    MAX_PROPERTY_VALUE_DEPTH, MAX_VALUE_DEPTH, decode_value, encode_value, encoded_len, value_end,
+    MAX_PROPERTY_VALUE_DEPTH, MAX_VALUE_DEPTH, decode_value, encode_value, encoded_len,
+    encoded_str, value_end,
 };

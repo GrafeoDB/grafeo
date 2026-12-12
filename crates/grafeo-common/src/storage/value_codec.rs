@@ -436,6 +436,18 @@ pub fn value_end(data: &[u8], pos: usize) -> Result<usize> {
     Ok(decoder.pos)
 }
 
+/// The bytes of the string value encoded at `pos`, read in place with nothing
+/// built; `None` when the value there is not a string, or ends past `data`.
+/// They are UTF-8 when [`decode_value`] reads the value.
+#[must_use]
+pub fn encoded_str(data: &[u8], pos: usize) -> Option<&[u8]> {
+    if *data.get(pos)? != TAG_STRING {
+        return None;
+    }
+    let (length, rest) = data.get(pos + 1..)?.split_first_chunk::<4>()?;
+    rest.get(..usize::try_from(u32::from_le_bytes(*length)).ok()?)
+}
+
 /// Reads values from `data`, starting at `pos`, inside `depth` lists, maps
 /// and paths.
 struct Decoder<'a> {
@@ -1794,5 +1806,32 @@ mod tests {
         assert!(value_end(&deep, 0).is_err(), "too deep is refused");
         assert_skip_agrees(&[], 0, "no bytes");
         assert_skip_agrees(&[TAG_NULL], 1, "a position at the end");
+    }
+
+    #[test]
+    fn encoded_str_reads_a_string_where_decode_value_does() {
+        let mut cases = skip_cases();
+        cases.extend(["", "Jules", "Zürich ünd 東京"].map(|text| {
+            let value = Value::from(text);
+            let mut bytes = Vec::new();
+            encode_value(&value, &mut bytes).unwrap();
+            (value, bytes)
+        }));
+        for (value, bytes) in cases {
+            let case = format!("{value:?}");
+            let mut framed = vec![TAG_NULL, TAG_NULL];
+            framed.extend_from_slice(&bytes);
+            framed.push(TAG_NULL);
+            let expected = match &value {
+                Value::String(text) => Some(text.as_bytes()),
+                _ => None,
+            };
+            assert_eq!(encoded_str(&framed, 2), expected, "{case}");
+            for cut in 0..bytes.len() {
+                assert_eq!(encoded_str(&bytes[..cut], 0), None, "{case} cut at {cut}");
+            }
+        }
+        assert_eq!(encoded_str(&[], 0), None);
+        assert_eq!(encoded_str(&[TAG_STRING], 3), None);
     }
 }

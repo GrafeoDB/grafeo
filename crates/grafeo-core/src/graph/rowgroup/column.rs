@@ -1009,6 +1009,7 @@ impl<'a> HotRows<'a> {
 }
 
 /// A cold chunk, read: its bytes outlive the column's lock, and a thaw.
+#[derive(Debug, Clone)]
 pub(super) struct ColdRows {
     first_row: usize,
     row_count: u32,
@@ -1017,6 +1018,7 @@ pub(super) struct ColdRows {
 }
 
 /// What a read of a cold chunk holds of it.
+#[derive(Debug, Clone)]
 enum RowsBody {
     /// Its bytes, in memory or mapped.
     Loaded {

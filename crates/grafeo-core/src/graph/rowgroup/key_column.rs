@@ -21,6 +21,7 @@ use crate::execution::operators::value_utils::{EqualAcrossKinds, ValueKinds, hol
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use grafeo_common::storage::{decode_value, encoded_str};
 use grafeo_common::types::{ArcStr, NodeId, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use smallvec::{SmallVec, smallvec};
@@ -85,11 +86,19 @@ struct DecodedChunk {
     values: KeptValues,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many values a compare in place built on this thread, for the tests of its cost.
+    static VALUES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A cold chunk's values as a read compares them.
 #[derive(Debug)]
 enum KeptValues {
     /// Its dictionary, with the entries found.
     Dict(DictView),
+    /// Its values, encoded, compared one by one in place.
+    Encoded(ColdRows),
     /// Its values, by offset, compared one by one.
     Decoded(Vec<(u32, Value)>),
 }
@@ -372,6 +381,21 @@ impl Targets {
         }
     }
 
+    /// Whether the value encoded at `pos` of `data` is found, as [`finds`](Self::finds) says: a
+    /// string by its bytes, with nothing built. Clears `exact` for one found other than exactly.
+    fn finds_encoded(&self, data: &[u8], pos: usize, exact: &mut bool) -> bool {
+        if let Some(text) = encoded_str(data, pos) {
+            return self.is_a_key(text);
+        }
+        #[cfg(test)]
+        VALUES_BUILT.with(|built| built.set(built.get() + 1));
+        decode_value(data, &mut pos.clone()).is_ok_and(|value| {
+            let found = self.finds(&value);
+            *exact &= !found || self.is_exact(&value);
+            found
+        })
+    }
+
     /// Whether a dictionary's entry, a string by its bytes, is found.
     fn entry_is_found(&self, entry: &[u8]) -> bool {
         self.is_a_key(entry)
@@ -552,6 +576,8 @@ impl Targets {
                 let dict = chunk.dict(|entry| self.entry_is_found(entry))?;
                 let values = match dict {
                     Some(view) => KeptValues::Dict(view),
+                    // Only a body of encoded values knows its kinds.
+                    None if point.value_kinds().is_some() => KeptValues::Encoded(chunk.clone()),
                     None => KeptValues::Decoded(chunk.decode()?.values),
                 };
                 *decoded = Some(DecodedChunk {
@@ -579,6 +605,20 @@ impl Targets {
                     // An entry found is a string key, which is exactly `=`.
                     answer.compared +=
                         view.find_codes(|word| chunk_scope(&scoped, first, word), hit);
+                }
+                KeptValues::Encoded(kept_rows) => {
+                    let rows = |row: usize| u32::try_from(row - first).unwrap_or(u32::MAX);
+                    let mut exact = true;
+                    answer.compared += kept_rows
+                        .point()?
+                        .find_in_values(
+                            rows(start)..rows(span.end),
+                            |word| chunk_scope(&scoped, first, word),
+                            |data, pos| self.finds_encoded(data, pos, &mut exact),
+                            hit,
+                        )
+                        .unwrap_or(0);
+                    answer.exact &= exact;
                 }
                 KeptValues::Decoded(values) => {
                     let from =
@@ -1588,6 +1628,43 @@ mod tests {
                     rows.len()
                 );
             }
+        }
+    }
+
+    /// A chunk of strings and integers holds encoded values, not a dictionary: a string key reads
+    /// each string in place, and only the integers are built.
+    #[test]
+    fn a_mixed_chunk_compares_its_strings_in_place() {
+        let pool = [
+            string("Hooli 300"),
+            Value::Int64(300),
+            string("Pied Piper"),
+            string("Hooli 30"),
+        ];
+        let targets = Targets::new(vec![string("Hooli 300")]).unwrap();
+        for (layout, held, built) in [
+            (chunk(0, 300, 1), 300, 75),
+            (chunk(0, 300, 3), 100, 25),
+            (chunk(61, 239, 5), 48, 12),
+        ] {
+            let rows = rows_of(&pool, &[layout]);
+            assert_eq!(rows.len(), held);
+            super::VALUES_BUILT.with(|count| count.set(0));
+            let (found, compared, exact) =
+                read_cold(&targets, &cold(&pool, &[layout]), &[u64::MAX; GROUP_WORDS]);
+            let wanted: Vec<usize> = rows
+                .iter()
+                .filter(|(_, value)| *value == string("Hooli 300"))
+                .map(|(row, _)| *row)
+                .collect();
+            assert_eq!(found, wanted, "first row {}", layout.first);
+            assert_eq!(compared, held);
+            assert!(exact);
+            assert_eq!(
+                super::VALUES_BUILT.with(std::cell::Cell::get),
+                built,
+                "only the integers"
+            );
         }
     }
 

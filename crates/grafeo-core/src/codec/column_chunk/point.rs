@@ -4,6 +4,7 @@
 //! a dictionary body by its code and entry, and a body of encoded values from
 //! the nearest recorded start (see [`values_step`]).
 
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arcstr::ArcStr;
@@ -669,6 +670,63 @@ impl PointView {
             }
             _ => None,
         }
+    }
+
+    /// Finds the rows of `rows` and of `scope` (by the word of rows) whose value `finds` takes, given
+    /// the body's bytes and where the value starts in them, calling `found` with each one's offset;
+    /// returns how many rows it compared, or `None` for a body other than encoded values. Values
+    /// are skipped to, from the nearest recorded start, and built only if `finds` builds them.
+    pub(crate) fn find_in_values(
+        &self,
+        rows: Range<u32>,
+        scope: impl Fn(usize) -> u64,
+        mut finds: impl FnMut(&[u8], usize) -> bool,
+        mut found: impl FnMut(u32),
+    ) -> Option<usize> {
+        let Body::Values {
+            data, starts, step, ..
+        } = &self.body
+        else {
+            return None;
+        };
+        let (from, to) = (rows.start, rows.end.min(self.row_count));
+        let mut compared = 0;
+        // The value `at` starts at `pos`; none read yet.
+        let (mut at, mut pos) = (usize::MAX, 0);
+        for (word, first) in
+            (from as usize / 64..(to as usize).div_ceil(64)).zip((from / 64 * 64..).step_by(64))
+        {
+            let mut asked =
+                scope(word) & present_in_word(self.presence.as_ref(), self.row_count, word);
+            while asked != 0 {
+                let row = first + asked.trailing_zeros();
+                asked &= asked - 1;
+                let Some(index) = (from..to)
+                    .contains(&row)
+                    .then(|| self.index_of(row))
+                    .flatten()
+                else {
+                    continue;
+                };
+                if at > index || index / step > at / step {
+                    let Some(start) = starts.get(index / step) else {
+                        break;
+                    };
+                    (at, pos) = (index / step * step, *start);
+                }
+                while at < index {
+                    let Ok(end) = value_end(data, pos) else {
+                        return Some(compared);
+                    };
+                    (at, pos) = (at + 1, end);
+                }
+                compared += 1;
+                if finds(data, pos) {
+                    found(row);
+                }
+            }
+        }
+        Some(compared)
     }
 
     /// The kinds of a body of encoded values (a null has none), `None` for

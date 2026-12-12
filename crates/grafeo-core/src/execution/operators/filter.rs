@@ -1247,6 +1247,31 @@ impl ExpressionPredicate {
         refused
     }
 
+    /// The element the SAME or ALL_DIFFERENT argument `arg` holds in the row:
+    /// its id and whether it is an edge, `None` for a bare id of unknown kind;
+    /// `None` in all for anything but a variable holding a node or an edge.
+    fn element_at(
+        &self,
+        arg: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<(u64, Option<bool>)> {
+        let FilterExpression::Variable(var) = arg else {
+            return None;
+        };
+        let column = chunk.column(*self.variable_columns.get(var)?)?;
+        Some(match column.data_type() {
+            LogicalType::Node => (column.get_node_id(row)?.0, Some(false)),
+            LogicalType::Edge => (column.get_edge_id(row)?.0, Some(true)),
+            _ => match column.get_value(row)? {
+                Value::NodeRef(id) => (id.0, Some(false)),
+                Value::EdgeRef(id) => (id.0, Some(true)),
+                Value::Int64(id) => (id.cast_unsigned(), None),
+                _ => return None,
+            },
+        })
+    }
+
     /// The nodes this query sees, its transaction's own included.
     fn visible_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.seen(self.store.node_ids(self.view), Vec::new())
@@ -3474,24 +3499,14 @@ impl ExpressionPredicate {
                         _ => Some(Value::Bool(true)),
                     };
                 }
-                // Multi-argument: compare element IDs
-                let mut ids: Vec<u64> = Vec::with_capacity(args.len());
-                for arg in args {
-                    let FilterExpression::Variable(var) = arg else {
-                        return None;
-                    };
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    if let Some(nid) = col.get_node_id(row) {
-                        ids.push(nid.0);
-                    } else {
-                        ids.push(col.get_edge_id(row)?.0);
-                    }
-                }
-                let length = ids.len();
-                ids.sort_unstable();
-                ids.dedup();
-                Some(Value::Bool(ids.len() == length))
+                // Multi-argument: no two arguments are the same element.
+                let elements = args
+                    .iter()
+                    .map(|arg| self.element_at(arg, chunk, row))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::Bool(every_pair(&elements, |a, b| {
+                    !same_element(a, b)
+                })))
             }
             BuiltinFunction::Same => {
                 // SAME - ISO GQL predicate (G114)
@@ -3517,26 +3532,13 @@ impl ExpressionPredicate {
                         _ => Some(Value::Bool(true)),
                     };
                 }
-                // Multi-argument: compare element IDs
-                let mut first_id: Option<u64> = None;
-                for arg in args {
-                    let FilterExpression::Variable(var) = arg else {
-                        return None;
-                    };
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    let current_id = if let Some(nid) = col.get_node_id(row) {
-                        nid.0
-                    } else {
-                        col.get_edge_id(row)?.0
-                    };
-                    match first_id {
-                        None => first_id = Some(current_id),
-                        Some(fid) if fid != current_id => return Some(Value::Bool(false)),
-                        _ => {}
-                    }
-                }
-                Some(Value::Bool(true))
+                // Multi-argument: every two arguments are one element, pair by
+                // pair (a bare id meets either kind, so not only the first).
+                let elements = args
+                    .iter()
+                    .map(|arg| self.element_at(arg, chunk, row))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::Bool(every_pair(&elements, same_element)))
             }
             BuiltinFunction::Range => {
                 if args.len() < 2 || args.len() > 3 {
@@ -5448,6 +5450,22 @@ impl Bound<NodeId> {
             Self::No | Self::Null => None,
         }
     }
+}
+
+/// Whether two elements ([`ExpressionPredicate::element_at`]) are one: the
+/// same id, and the same kind where both kinds are known (node n and edge n
+/// are two elements).
+fn same_element(a: (u64, Option<bool>), b: (u64, Option<bool>)) -> bool {
+    a.0 == b.0 && (a.1 == b.1 || a.1.is_none() || b.1.is_none())
+}
+
+/// Whether `test` holds for every two of `elements` (SAME and ALL_DIFFERENT
+/// compare every pair, as [`same_element`] is not transitive).
+fn every_pair<T: Copy>(elements: &[T], test: impl Fn(T, T) -> bool) -> bool {
+    elements
+        .iter()
+        .enumerate()
+        .all(|(i, &a)| elements[i + 1..].iter().all(|&b| test(a, b)))
 }
 
 /// The decimal `toDecimal` and a cast to `DECIMAL` make of `value`: an
@@ -8863,5 +8881,22 @@ mod text_fn_tests {
         );
         // No index → score_text returns None → eval returns None → evaluate returns false
         assert!(!predicate.evaluate(&chunk, 0).unwrap());
+    }
+
+    /// Node n and edge n are two elements; a bare id of unknown kind is the
+    /// element of either kind with that id, as it was before kinds counted.
+    #[test]
+    fn same_element_keeps_node_and_edge_apart_and_lets_a_bare_id_meet_either() {
+        let (node, edge, bare) = ((3, Some(false)), (3, Some(true)), (3, None));
+        assert!(same_element(node, node));
+        assert!(!same_element(node, edge));
+        assert!(!same_element(node, (4, Some(false))));
+        assert!(same_element(bare, node) && same_element(edge, bare));
+        assert!(!same_element(bare, (4, None)));
+        // SAME compares every pair, so the order of its arguments does not
+        // count: a bare id beside node n and edge n is no one element.
+        assert!(!every_pair(&[bare, node, edge], same_element));
+        assert!(!every_pair(&[node, bare, edge], same_element));
+        assert!(every_pair(&[bare, node, node], same_element));
     }
 }

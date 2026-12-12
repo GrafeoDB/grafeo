@@ -7,6 +7,11 @@
 # the same value, as 1 = 1.0 says. same(list) is true when all items are
 # that one value, by the same equality. Byte strings come only as parameters:
 # crates/grafeo-engine/tests/all_different_values.rs covers them.
+#
+# SAME(x, y, ...) and ALL_DIFFERENT(x, y, ...) over element variables (ISO/IEC
+# 39075 G113, G114) compare the elements: a node and an edge are never the
+# same element, also when their ids are equal (they compared the bare ids, so
+# the first node and the first edge were the same).
 
 meta:
   model: lpg
@@ -142,3 +147,27 @@ tests:
     expect:
       rows:
         - [true, true, true, true]
+
+  # ---------------------------------------------------------------------------
+  # Graph elements: a node and an edge are different elements
+  # ---------------------------------------------------------------------------
+
+  - name: a_node_and_an_edge_are_different_elements
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:R]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH (a:P {name: 'Alix'})-[r:R]->(b) RETURN all_different(a, r) AS d, same(a, r) AS s, all_different(a, b, r) AS three"
+      cypher: "MATCH (a:P {name: 'Alix'})-[r:R]->(b) RETURN all_different(a, r) AS d, same(a, r) AS s, all_different(a, b, r) AS three"
+    expect:
+      rows:
+        - [true, false, true]
+
+  - name: an_element_is_the_same_as_itself
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:R]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH (a:P {name: 'Alix'})-[r:R]->(b) RETURN same(a, a) AS n, same(r, r) AS e, all_different(a, r, a) AS repeat, same(a, b) AS two"
+      cypher: "MATCH (a:P {name: 'Alix'})-[r:R]->(b) RETURN same(a, a) AS n, same(r, r) AS e, all_different(a, r, a) AS repeat, same(a, b) AS two"
+    expect:
+      rows:
+        - [true, true, false, false]

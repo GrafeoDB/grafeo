@@ -4016,4 +4016,9 @@ case("FL10", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS
      "MATCH (x)-[e]->(y) RETURN y.name AS y")
 case("FL11", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().hasLabel('Person').out().values('name')", GREMLIN)
 
+# FM: SAME and ALL_DIFFERENT over element variables compare the elements: a node and an edge are two
+#     elements, also with equal ids (0.6.4; they compared the bare ids)
+case("FM1", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) "
+     "RETURN same(a, r) AS s, all_different(a, r) AS d, all_different(a, b, r) AS three, same(a, a) AS self")
+
 # fmt: on

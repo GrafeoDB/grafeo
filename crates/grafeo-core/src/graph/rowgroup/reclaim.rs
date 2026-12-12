@@ -146,12 +146,55 @@ pub(super) struct ReclaimLedger {
     /// The reclamations that ran, by cause (in the order of
     /// [`ReclaimCause`]).
     counts: [AtomicU64; 5],
+    /// What wakes the background reclamation, set by the engine.
+    waker: WakerSlot,
+    /// The waker was called and no reclamation of every row ran since.
+    woken: AtomicBool,
+    /// The collects that left rows waiting, counted: a reclamation of every
+    /// row wakes again for one that came while it ran.
+    additions: AtomicU64,
+    /// Test hook: runs in [`wake`](Self::wake) between the waker's clone and
+    /// its call.
+    #[cfg(any(test, feature = "testing-reclaim"))]
+    wake_hook: WakerSlot,
+    /// Test hook: runs in a reclamation of every row after its last slice,
+    /// before the gate opens.
+    #[cfg(any(test, feature = "testing-reclaim"))]
+    reclaiming_hook: WakerSlot,
+}
+
+/// What wakes the background reclamation.
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// The ledger's waker.
+#[derive(Default)]
+struct WakerSlot(parking_lot::Mutex<Option<Waker>>);
+
+impl std::fmt::Debug for WakerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.lock().is_some() {
+            "WakerSlot(set)"
+        } else {
+            "WakerSlot(none)"
+        })
+    }
+}
+
+#[cfg(any(test, feature = "testing-reclaim"))]
+impl WakerSlot {
+    fn run(&self) {
+        let hook = self.0.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 impl ReclaimLedger {
     fn add(&self, rows: usize, bytes: usize) {
         self.rows.fetch_add(rows, Ordering::AcqRel);
         self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.additions.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Takes `rows` and `bytes` out, never below 0 (a debug build stops at
@@ -175,6 +218,24 @@ impl ReclaimLedger {
             && (limit == 0
                 || self.bytes.load(Ordering::Acquire) > limit
                 || self.merge_due.load(Ordering::Acquire))
+    }
+
+    /// Whether rows wait past half the limit.
+    fn past_half(&self) -> bool {
+        let limit = self.limit.load(Ordering::Acquire);
+        limit > 0 && self.bytes.load(Ordering::Acquire) > limit / 2
+    }
+
+    /// Calls the waker, once until a reclamation of every row ran.
+    fn wake(&self) {
+        let waker = self.waker.0.lock().clone();
+        if let Some(waker) = waker
+            && !self.woken.swap(true, Ordering::SeqCst)
+        {
+            #[cfg(any(test, feature = "testing-reclaim"))]
+            self.wake_hook.run();
+            waker();
+        }
     }
 
     fn note(&self, cause: ReclaimCause) {
@@ -794,8 +855,14 @@ impl RowGroupStore {
             cause != ReclaimCause::Pressure || super::lock::guards_held() == 0,
             "a reclamation under pressure on a thread that holds a store lock"
         );
+        let additions = self.ledger.additions.load(Ordering::SeqCst);
         let graphs = self.graphs_with_waiting();
         if !self.has_waiting() && graphs.is_empty() {
+            // Another reclamation took the rows first (the inline bound,
+            // pressure): the gate opens all the same.
+            if budget == ReclaimBudget::All {
+                self.open_wake_gate(additions);
+            }
             return Reclaimed::default();
         }
         self.ledger.note(cause);
@@ -812,7 +879,24 @@ impl RowGroupStore {
             };
             reclaimed.add(graph.reclaim_own(budget, thaw_parked));
         }
+        if budget == ReclaimBudget::All {
+            #[cfg(any(test, feature = "testing-reclaim"))]
+            self.ledger.reclaiming_hook.run();
+            self.open_wake_gate(additions);
+        }
         reclaimed
+    }
+
+    /// Opens the wake gate after a reclamation of every row that began when
+    /// the ledger had taken `additions` collects' rows. A collect that left
+    /// rows while it ran found the gate shut: wake for them. Only a new row
+    /// counts, so rows a reclamation cannot take never make it run again and
+    /// again.
+    fn open_wake_gate(&self, additions: u64) {
+        self.ledger.woken.store(false, Ordering::SeqCst);
+        if self.ledger.additions.load(Ordering::SeqCst) != additions {
+            self.wake_reclaim_if_past_half();
+        }
     }
 
     /// [`reclaim`](Self::reclaim) of this store alone.
@@ -872,13 +956,62 @@ impl RowGroupStore {
         self.has_waiting.load(Ordering::Acquire)
     }
 
-    /// After a collect: reclaims every waiting row of this store when the
-    /// ledger is past its limit.
+    /// After a collect, with no lock held: reclaims every waiting row of
+    /// this store when the ledger is past its limit, and wakes the background
+    /// reclamation once it is past half (on wasm32, which has no threads,
+    /// reclaims one slice).
     pub(super) fn reclaim_past_limit(&self) {
-        if self.has_waiting() && self.ledger.over_limit() {
+        if !self.has_waiting() {
+            return;
+        }
+        if self.ledger.over_limit() {
+            let additions = self.ledger.additions.load(Ordering::SeqCst);
             self.ledger.note(ReclaimCause::Bound);
             self.reclaim_own(ReclaimBudget::All, false);
+            self.open_wake_gate(additions);
+        } else if self.ledger.past_half() {
+            // Without threads, each collect past half takes one slice here.
+            if cfg!(target_arch = "wasm32") {
+                self.ledger.note(ReclaimCause::Task);
+                self.reclaim_own(ReclaimBudget::Bytes(1), false);
+            } else {
+                self.ledger.wake();
+            }
         }
+    }
+
+    /// Sets what wakes the background reclamation once the waiting rows
+    /// pass half the limit (`None`: nothing). Named graphs share the root's.
+    /// The waker runs on the thread whose collect passed it, with no store
+    /// lock held.
+    pub fn set_reclaim_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.ledger.waker.0.lock() = waker;
+        self.ledger.woken.store(false, Ordering::SeqCst);
+    }
+
+    /// Wakes the background reclamation when the waiting rows are past half
+    /// the limit, once until a reclamation of every row: after the waker
+    /// changed, a wake meant for the old one may have been lost.
+    pub fn wake_reclaim_if_past_half(&self) {
+        if self.ledger.past_half() {
+            self.ledger.wake();
+        }
+    }
+
+    /// Sets the test hook run when the ledger wakes the background
+    /// reclamation, between the clone of the waker and its call (#660).
+    #[cfg(any(test, feature = "testing-reclaim"))]
+    #[doc(hidden)]
+    pub fn set_reclaim_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.ledger.wake_hook.0.lock() = hook;
+    }
+
+    /// Sets the test hook run in a reclamation of every row after its last
+    /// slice, before it opens the gate of the wake (#660).
+    #[cfg(any(test, feature = "testing-reclaim"))]
+    #[doc(hidden)]
+    pub fn set_reclaiming_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.ledger.reclaiming_hook.0.lock() = hook;
     }
 
     /// Whether the shared ledger is past its limit.

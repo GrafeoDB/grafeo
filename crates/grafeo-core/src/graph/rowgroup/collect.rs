@@ -125,7 +125,7 @@ fn fail_clear_after(succeeding: usize) {
 
 /// A test makes every clear fail from now on, or none.
 #[cfg(test)]
-fn fail_every_clear(fail: bool) {
+pub(super) fn fail_every_clear(fail: bool) {
     FAIL_EVERY_CLEAR.with(|cell| cell.set(fail));
 }
 

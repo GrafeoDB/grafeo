@@ -238,7 +238,7 @@ for batch in db.read_cdc_feed(limit)? {
   a commit: the first one comes whole even when it alone holds more. A read does
   not move the feed.
 - `acknowledge_cdc_feed(position)` moves the feed past the commit at `position`,
-  a position a read gave. A position at or behind the cursor is acknowledged
+  a position a read gave. A position behind the cursor is acknowledged
   already, so a retry changes nothing; acknowledgements are serialized, and the
   highest wins. A crash during one leaves the old cursor or the new one. A
   position the feed did not give is refused with GQLSTATUS `22023` (an invalid

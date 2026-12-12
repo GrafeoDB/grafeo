@@ -816,7 +816,7 @@ fn the_quantizer_stream_round_trips_and_refuses_what_breaks_it() {
             "{build:?}: another kind"
         );
         assert!(
-            decode_quantizer(&bytes[..bytes.len() - 1], kind).is_err() || bytes.len() == 2,
+            decode_quantizer(&bytes[..bytes.len() - 1], kind).is_err(),
             "{build:?}: short"
         );
         assert!(

@@ -376,6 +376,10 @@ impl BufferManager {
     /// Registers a memory consumer for eviction callbacks, held weakly: the
     /// caller keeps it alive (its owner holds the `Arc`), and it leaves the
     /// registry when it drops. Sweeps the entries whose consumer dropped.
+    ///
+    /// A consumer only the registry would hold (a temporary `Arc`) drops at
+    /// once and is never asked to evict: a release build registers nothing,
+    /// and a debug build panics on it.
     pub fn register_consumer(&self, consumer: Arc<dyn MemoryConsumer>) {
         debug_assert!(
             Arc::strong_count(&consumer) > 1,

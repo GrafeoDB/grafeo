@@ -1531,7 +1531,7 @@ impl ExpressionPredicate {
     }
 
     /// [`eval_at`](Self::eval_at), and which part of the expression the
-    /// value came from when it is a CASE, a `coalesce`, an index or a `+`
+    /// value came from when it is a CASE, a `coalesce`, an index, a `+` or a `||`
     /// (see [`ChosenPart`]); each part is evaluated once, as `eval_at` does.
     ///
     /// # Errors

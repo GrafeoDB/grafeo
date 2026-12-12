@@ -759,7 +759,9 @@ fn quantizer_kind(index: &VectorIndexKind) -> Option<u8> {
 /// Writes `index` into `sink` as column `column` of graph `graph_id`, every
 /// piece anew: its pieces, its list stream with `listed` (ascending), and
 /// for a quantized index its quantizer as stream `quantizer_column`. The
-/// entry point is read after the pieces.
+/// entry point is read after the pieces. A piece holds one row group's
+/// nodes and is cut on `caps.max_bytes` only: the row group bounds its rows,
+/// and `caps.max_rows` is not read.
 ///
 /// # Errors
 ///

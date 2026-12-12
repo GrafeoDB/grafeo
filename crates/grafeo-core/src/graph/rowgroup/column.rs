@@ -3197,6 +3197,9 @@ mod tests {
                 Value::Float64(-2.0),
             ],
             vec![Value::Int64(3), Value::Int64(9), Value::Int64(-2)],
+            // A later value strictly between the least and the greatest so far: it widens
+            // neither, compared with the least on one side and the greatest on the other.
+            vec![Value::Int64(1), Value::Float64(9.5), Value::Int64(5)],
             vec![
                 Value::from("Richard"),
                 Value::from("Dinesh"),

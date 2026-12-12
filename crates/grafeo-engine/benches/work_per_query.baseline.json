@@ -1021,7 +1021,7 @@
       "visibility_tests": 80
     },
     "reopened cities": {
-      "allocated_bytes": 2533750,
+      "allocated_bytes": 2533622,
       "allocations": 20192,
       "budget_checks": 6,
       "column_reads": 10000,
@@ -1033,7 +1033,7 @@
       "visibility_tests": 10157
     },
     "reopened city_counts": {
-      "allocated_bytes": 3057216,
+      "allocated_bytes": 3057088,
       "allocations": 51043,
       "budget_checks": 3,
       "chunks_built": 1,
@@ -1050,7 +1050,7 @@
     },
     "reopened expand_names": {
       "adjacency_reads": 1,
-      "allocated_bytes": 102854,
+      "allocated_bytes": 102726,
       "allocations": 286,
       "budget_checks": 1,
       "column_reads": 52,
@@ -1063,7 +1063,7 @@
       "visibility_tests": 104
     },
     "reopened names": {
-      "allocated_bytes": 2626565,
+      "allocated_bytes": 2626437,
       "allocations": 20192,
       "budget_checks": 6,
       "column_reads": 10000,
@@ -1075,7 +1075,7 @@
       "visibility_tests": 10157
     },
     "reopened top_names": {
-      "allocated_bytes": 1976663,
+      "allocated_bytes": 1976535,
       "allocations": 20273,
       "budget_checks": 3,
       "chunks_built": 1,

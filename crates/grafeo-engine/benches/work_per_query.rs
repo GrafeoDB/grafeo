@@ -1105,15 +1105,24 @@ mod counted {
 
     /// The third state: `people` saved and opened again, and each of its statements run once
     /// before the counted run.
+    ///
+    /// The file is opened by its name alone, from `dir`: a query builds the path of its spill
+    /// directory from it, so with a whole path the bytes would follow the machine's temporary
+    /// directory and the digits of the process id.
     fn reopened(dir: &Path, counts: &mut Counts) -> Vec<(String, String)> {
-        let file = dir.join("people.grafeo");
-        let db = open(Config::persistent(&file));
+        let before = std::env::current_dir().expect("a current directory");
+        std::env::set_current_dir(dir).expect("the bench's directory");
+        let file = "people.grafeo";
+        let db = open(Config::persistent(file));
         load(&db, dir, &people());
         db.close().expect("the file is saved");
         drop(db);
-        let db = open(Config::persistent(&file));
+        let db = open(Config::persistent(file));
         run_queries(&db, REOPENED, "reopened", &mut Counts::new());
-        run_queries(&db, REOPENED, "reopened", counts)
+        let answers = run_queries(&db, REOPENED, "reopened", counts);
+        drop(db);
+        std::env::set_current_dir(before).expect("the directory the bench started in");
+        answers
     }
 
     /// Loads the data, runs every query in its states, and returns the counts and the answers.

@@ -2050,7 +2050,7 @@ impl RowGroupStore {
                     "{missing}, again after {READ_RELOADS} loads"
                 )));
             }
-            self.load(missing)?;
+            self.load(missing, part_load::Room::Forced)?;
             let next = read(&self.inner.read());
             missing = match next {
                 Ok(value) => return Ok(value),

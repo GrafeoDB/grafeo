@@ -275,6 +275,12 @@ impl<T> Part<T> {
         self.value.is_some()
     }
 
+    /// Whether it is in memory and has chunks to be read from again. The
+    /// rest of the clean rule is its group's (`part_load`).
+    pub(crate) fn has_file_copy(&self) -> bool {
+        self.value.is_some() && !self.refs.is_empty()
+    }
+
     /// The chunks it is read from.
     pub(crate) fn refs(&self) -> &ChunkRefs {
         &self.refs
@@ -310,7 +316,7 @@ impl<T> Part<T> {
     /// Back to the file, when it has chunks to be read from: the value is
     /// returned to be dropped outside the lock.
     pub(crate) fn evict(&mut self) -> Option<T> {
-        if self.refs.is_empty() {
+        if !self.has_file_copy() {
             return None;
         }
         self.value.take()
@@ -346,6 +352,13 @@ pub struct ResidencyCounts {
     pub duplicate_installs: u64,
     /// Loads that read chunks a checkpoint had moved since, and read again.
     pub moved_retries: u64,
+    /// Parts installed whose grants the memory limit had room for.
+    pub loads_granted: u64,
+    /// Parts installed past the memory limit: a read's, an undo's or a
+    /// replay's load, which is never refused.
+    pub loads_forced: u64,
+    /// Loads of a write the memory limit refused.
+    pub loads_refused: u64,
 }
 
 /// The counters behind [`ResidencyCounts`]: relaxed adds, in every build
@@ -360,6 +373,9 @@ pub(crate) struct ResidencyCounters {
     pub(crate) parts_evicted: std::sync::atomic::AtomicU64,
     pub(crate) duplicate_installs: std::sync::atomic::AtomicU64,
     pub(crate) moved_retries: std::sync::atomic::AtomicU64,
+    pub(crate) loads_granted: std::sync::atomic::AtomicU64,
+    pub(crate) loads_forced: std::sync::atomic::AtomicU64,
+    pub(crate) loads_refused: std::sync::atomic::AtomicU64,
 }
 
 impl ResidencyCounters {
@@ -378,6 +394,9 @@ impl ResidencyCounters {
             parts_evicted: self.parts_evicted.load(Ordering::Relaxed),
             duplicate_installs: self.duplicate_installs.load(Ordering::Relaxed),
             moved_retries: self.moved_retries.load(Ordering::Relaxed),
+            loads_granted: self.loads_granted.load(Ordering::Relaxed),
+            loads_forced: self.loads_forced.load(Ordering::Relaxed),
+            loads_refused: self.loads_refused.load(Ordering::Relaxed),
         }
     }
 }

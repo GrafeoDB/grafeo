@@ -37,6 +37,7 @@ use grafeo_common::utils::hash::FxHashSet;
 use super::account::{Line, Needed};
 use super::checkpoint::Marks;
 use super::column::Columns;
+use super::part_load::Room;
 use super::residency::Missing;
 use super::versions::VECTOR_ROWS;
 use super::{
@@ -104,7 +105,7 @@ impl Mode {
     /// Whether the memory limit may refuse the write: a transaction's or an
     /// immediate one. Replay never refuses (the log holds what committed).
     fn refusable(self) -> bool {
-        !matches!(self.writer, Writer::Replay { .. })
+        Room::of(self.writer) == Room::Refusable
     }
 
     /// Whether a value or label write of a row created by `created` keeps
@@ -888,15 +889,17 @@ impl RowGroupStore {
     /// loads outside the store's lock, then it runs again, nothing changed
     /// before. Bounded: a part a concurrent eviction drops again after its
     /// load costs one more try, and a write that keeps losing its parts is
-    /// refused instead of running on.
+    /// refused instead of running on. `room` says whether the memory limit
+    /// may refuse a load.
     fn with_parts<T>(
         &self,
+        room: Room,
         attempt: impl Fn() -> Result<Attempt<T>, ApplyError>,
     ) -> Result<T, ApplyError> {
         for _ in 0..MAX_PART_LOADS {
             match attempt()? {
                 Attempt::Done(done) => return Ok(done),
-                Attempt::Load(missing) => self.load_for_write(missing)?,
+                Attempt::Load(missing) => self.load_for_write(missing, room)?,
             }
         }
         Err(ApplyError::Refused(format!(
@@ -908,10 +911,14 @@ impl RowGroupStore {
     ///
     /// # Errors
     ///
-    /// The load's error ([`ApplyError::Load`]): nothing changed.
-    fn load_for_write(&self, missing: Missing) -> Result<(), ApplyError> {
-        self.load(missing)
-            .map_err(|error| ApplyError::Load(crate::graph::apply::LoadFailure::new(error)))
+    /// The memory limit's refusal ([`ApplyError::Limit`]), or the load's own
+    /// error ([`ApplyError::Load`]): nothing changed.
+    fn load_for_write(&self, missing: Missing, room: Room) -> Result<(), ApplyError> {
+        self.load(missing, room)
+            .map_err(|error| match error.limit_refusal() {
+                Some(refusal) => ApplyError::Limit(Box::new(refusal.clone())),
+                None => ApplyError::Load(crate::graph::apply::LoadFailure::new(error)),
+            })
     }
 
     /// Runs `attempt`; when the memory limit refuses it before any change,
@@ -975,7 +982,9 @@ impl GraphBackend for RowGroupStore {
     /// change, frees what it can outside the store's lock and applies it once
     /// more (see `account`).
     fn apply(&self, op: &DataOp, writer: Writer) -> Result<Applied, ApplyError> {
-        self.with_parts(|| self.with_room(|| self.apply_once(op, writer)))
+        self.with_parts(Room::of(writer), || {
+            self.with_room(|| self.apply_once(op, writer))
+        })
     }
 
     /// Checks every row and admits the whole chunk before its first write,
@@ -991,7 +1000,9 @@ impl GraphBackend for RowGroupStore {
                 check_bulk_row(op, writer)?;
             }
         }
-        self.with_parts(|| self.with_room(|| self.apply_chunk_once(ops, writer)))
+        self.with_parts(Room::of(writer), || {
+            self.with_room(|| self.apply_chunk_once(ops, writer))
+        })
     }
 
     /// The row-group store's pending versions need no opening: the handle
@@ -1112,7 +1123,8 @@ impl RowGroupStore {
     /// Undoes `transaction`'s `entries`, last to first: drops the version an
     /// entry created, writes the before-image back into one it replaced; a
     /// bulk range drops its pending ids. Every part the undo reads is in
-    /// memory before it changes anything, loaded as a write's are (#713).
+    /// memory before it changes anything, loaded as a write's are (#713) but
+    /// whatever the memory limit: a rollback must not fail.
     fn undo(
         &self,
         transaction: TransactionId,
@@ -1120,7 +1132,7 @@ impl RowGroupStore {
     ) -> Result<(), ApplyError> {
         let pending = pending_stamp(transaction)?;
         let entries: Vec<&Change> = entries.collect();
-        self.with_parts(|| self.undo_once(pending, &entries))
+        self.with_parts(Room::Forced, || self.undo_once(pending, &entries))
     }
 
     /// Undoes `entries` once, or names a part on file and changes nothing.

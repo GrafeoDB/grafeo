@@ -42,6 +42,18 @@ pub struct StoreMemory {
     /// already, not added to them again.
     #[serde(default)]
     pub reclaimable_bytes: usize,
+    /// The bytes of rows, columns, labels and adjacency in memory that the
+    /// database file holds too: they could be dropped and read back.
+    #[serde(default)]
+    pub clean_bytes: usize,
+    /// The bytes of rows, columns, labels and adjacency that only memory
+    /// holds: changed since the last checkpoint, or kept for a running
+    /// reader; all of them in a database without a file. Indexes, names and
+    /// the tables of row groups are in neither this nor `clean_bytes`, and
+    /// adjacency, labels and versions are in other totals than this struct's,
+    /// so the two do not add up to `total_bytes`.
+    #[serde(default)]
+    pub pinned_bytes: usize,
 }
 
 impl StoreMemory {

@@ -1,7 +1,7 @@
 //! What the engine reads of a store to report on it (P7): the memory it
 //! holds by part, as its account counts it
-//! ([`RowGroupStore::counted_breakdown`], what the engine reports, in time
-//! independent of the store's size) and by a walk of every part, in its own
+//! ([`RowGroupStore::counted_breakdown`], what the engine reports, without a
+//! walk of its rows) and by a walk of every part, in its own
 //! terms ([`RowGroupStore::memory`]) and in `LpgStore`'s shape
 //! ([`RowGroupStore::memory_breakdown`]): the walk is the account's oracle,
 //! for tests and explicit checks only. Besides, its edges at an epoch, and
@@ -86,6 +86,15 @@ pub struct RowGroupMemory {
     pub label_count: usize,
     /// The edge types the dictionaries hold, in each graph.
     pub edge_type_count: usize,
+    /// What its parts hold that the database file holds too, so that it could
+    /// go back to it (#713).
+    pub clean_bytes: usize,
+    /// What its parts hold only in memory: changed since the last
+    /// checkpoint, or kept for a reader; every part of a store without a
+    /// database file. The row groups' entries, the dictionaries and the
+    /// indexes are in neither figure, so the two do not add up to
+    /// [`total_bytes`](Self::total_bytes).
+    pub pinned_bytes: usize,
 }
 
 impl RowGroupMemory {
@@ -136,6 +145,8 @@ impl RowGroupMemory {
         self.keys_bytes += other.keys_bytes;
         self.label_count += other.label_count;
         self.edge_type_count += other.edge_type_count;
+        self.clean_bytes += other.clean_bytes;
+        self.pinned_bytes += other.pinned_bytes;
     }
 }
 
@@ -213,6 +224,37 @@ impl Inner {
         }
     }
 
+    /// Sets `memory`'s figures by class, from each row group's counts: in time
+    /// proportional to the row groups, never to their rows. A store without a
+    /// file (`on_file` false) has nothing to read a part back from: its parts
+    /// are pinned whole, as `memory` counts them, without a walk.
+    fn add_classes(&self, memory: &mut RowGroupMemory, on_file: bool) {
+        if !on_file {
+            memory.pinned_bytes = memory.node_columns_bytes
+                + memory.edge_columns_bytes
+                + memory.node_cold_bytes
+                + memory.edge_cold_bytes
+                + memory.node_versions_bytes
+                + memory.edge_versions_bytes
+                + memory.outgoing_bytes
+                + memory.incoming_bytes
+                + memory.label_bitmaps_bytes
+                + memory.edge_tables_bytes.saturating_sub(
+                    memory.edge_groups * super::table_entry_bytes::<super::EdgeGroup>(),
+                );
+            return;
+        }
+        let mut classes = super::part_load::ClassBytes::default();
+        for group in self.nodes.values() {
+            group.add_class_bytes(self.marks_published, &mut classes);
+        }
+        for group in self.edges.values() {
+            group.add_class_bytes(self.marks_published, &mut classes);
+        }
+        memory.clean_bytes = classes.clean;
+        memory.pinned_bytes = classes.pinned;
+    }
+
     /// The lines of the account that differ from the walk's, with both
     /// figures: none with no reader running (see `account`). For tests and
     /// explicit checks.
@@ -270,7 +312,12 @@ impl RowGroupStore {
     /// figures of two graphs from different moments.
     #[must_use]
     pub fn memory(&self) -> RowGroupMemory {
-        let mut memory = self.inner.read().memory();
+        let mut memory = {
+            let inner = self.inner.read();
+            let mut memory = inner.memory();
+            inner.add_classes(&mut memory, self.files().is_some());
+            memory
+        };
         memory.degree_samples_bytes = self.degree_samples.memory_bytes();
         for name in self.graph_names() {
             // Dropped since the names were read: not counted.
@@ -283,10 +330,17 @@ impl RowGroupStore {
 
     /// [`memory`](Self::memory) as the accounts of the store and its named
     /// graphs count it: in time independent of the store's size (a read of
-    /// each graph's account). The spilled figures, off the heap, are 0.
+    /// each graph's account), but for the two figures by class of a store with
+    /// a file, which visit each row group. The spilled figures, off the heap,
+    /// are 0.
     #[must_use]
     pub fn counted_memory(&self) -> RowGroupMemory {
-        let mut memory = self.inner.read().counted_memory();
+        let mut memory = {
+            let inner = self.inner.read();
+            let mut memory = inner.counted_memory();
+            inner.add_classes(&mut memory, self.files().is_some());
+            memory
+        };
         memory.degree_samples_bytes = self.degree_samples.counted_bytes();
         for name in self.graph_names() {
             if let Some(graph) = self.graph(&name) {
@@ -371,8 +425,9 @@ impl RowGroupStore {
     }
 
     /// [`memory_breakdown`](Self::memory_breakdown) as the accounts of the
-    /// store and its named graphs count it, in time independent of the
-    /// store's size: what the engine reports.
+    /// store and its named graphs count it, as
+    /// [`counted_memory`](Self::counted_memory) reads it: what the engine
+    /// reports.
     #[must_use]
     pub fn counted_breakdown(&self) -> (StoreMemory, IndexMemory, MvccMemory, StringPoolMemory) {
         let memory = self.counted_memory();
@@ -394,6 +449,8 @@ impl RowGroupStore {
             memory.node_columns_bytes + memory.node_cold_bytes + memory.keys_bytes;
         store.edge_properties_bytes = memory.edge_columns_bytes + memory.edge_cold_bytes;
         store.property_column_count = memory.property_columns;
+        store.clean_bytes = memory.clean_bytes;
+        store.pinned_bytes = memory.pinned_bytes;
         store.compute_total();
 
         let mut indexes = IndexMemory::default();
@@ -1049,6 +1106,8 @@ mod tests {
         assert_eq!(
             RowGroupMemory {
                 incoming_bytes: with.incoming_bytes,
+                // Without a file, every part is pinned.
+                pinned_bytes: without.pinned_bytes + with.incoming_bytes,
                 ..without.clone()
             },
             with,
@@ -1099,7 +1158,18 @@ mod tests {
         let root = RowGroupStore::new();
         travels(&root);
         let trips = root.graph("trips").unwrap();
-        let own = root.inner.read().memory();
+        let mut own = root.inner.read().memory();
+        root.inner.read().add_classes(&mut own, false);
+        let named_or_entries = own.labels_bytes
+            + own.edge_types_bytes
+            + own.keys_bytes
+            + own.node_tables_bytes
+            + own.edge_groups * super::super::table_entry_bytes::<super::super::EdgeGroup>();
+        assert_eq!(
+            (own.clean_bytes, own.pinned_bytes),
+            (0, own.total_bytes() - named_or_entries),
+            "without a file every part is pinned: all but the dictionaries and the groups' entries"
+        );
         let mut expected = own.clone();
         expected.add(&trips.memory());
         let total = root.memory();

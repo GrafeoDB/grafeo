@@ -245,6 +245,7 @@ mod later_match_comma_patterns;
 mod lazy_column_chunks;
 mod lazy_file_lock;
 mod lazy_parts;
+mod lazy_parts_memory;
 mod leapfrog_integration;
 mod legacy_vector_topology;
 mod limit_after_a_range_scan;

@@ -98,7 +98,7 @@ Performance and memory release, in progress: this section lists what has landed 
 
 ### Deprecated
 
-- **`buffer_manager()`, `query_cache()`, `wal()` and `file_manager()` are deprecated**: each returns an owned handle, empty after `close()`, that keeps its part of the database alive while held; `memory_usage()`, `clear_plan_cache()`, `wal_status()`, `wal_checkpoint()` and `checkpoint_status()` reach the same data. They are removed in 0.7.0.
+- **`buffer_manager()`, `query_cache()`, `wal()` and `file_manager()` are deprecated**: each returns an owned handle, empty after `close()`, that keeps its part of the database alive while held; `memory_usage()`, `clear_plan_cache()`, `wal_status()`, `wal_checkpoint()` and `checkpoint_status()` reach the same data. They are removed in 0.7.0; a consumer registered through `buffer_manager()` is held weakly, so its caller keeps it alive.
 - **`GrafeoDB::set_cdc_enabled`, C `grafeo_set_cdc_enabled` and Go `SetCDCEnabled` are deprecated**: use `set_cdc`, `grafeo_set_cdc` and `SetCDC`, which store the setting and report a failure; the deprecated setters change the setting for the open only and are removed in 0.7.0.
 - **`GraphBackend::apply_bulk_row` is deprecated**: a bulk write now passes its rows to the store in chunks through the new `GraphBackend::apply_chunk`, whose default still calls an `apply_bulk_row` a store of one's own overrides. Removed in 0.7.0.
 
@@ -186,7 +186,7 @@ Performance and memory release, in progress: this section lists what has landed 
 - **A group variable keeps its edges through a second quantified edge pattern**: in `MATCH (a)-[x:R]->{0,10}(m)-[y:S]->{1,10}(c)`, `x` now holds its edges, as `y` does, where `[e IN x | e.k]` and `x[0].k` read the node with the same id, or null. `size(x)` and the rows were already right.
 - **PROFILE shows the top-k that runs**: an `ORDER BY ... LIMIT` is one `TopK` line naming its sort, where PROFILE showed a full sort the statement does not run.
 - **`PROFILE` of a GQL query runs the plan the query runs**: its lines show the sort, aggregate, distinct, skip and limit that execute, and a sort or grouping that spills spills under `PROFILE` too; it profiled a different plan before.
-- **The Python package carries its license**: the source distribution and the wheels include `LICENSE`, listed as `License-File` in their metadata; 0.6.3's named the license only.
+- **The Python package carries its license**: the source distribution and the wheels include `LICENSE`, listed as `License-File` in their metadata; 0.6.3 only named the license.
 - **A read of text past the memory limit reads one value, not its whole chunk**: in a database file opened under a memory limit too small to decode a text or mixed column, each read decoded the column's chunk from its start; a point read of one value now takes 119 thousand instructions where it took 28 million (Callgrind, 20,000 rows).
 
 ### Security

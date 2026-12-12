@@ -247,9 +247,12 @@ pub struct ChangeEvent {
     pub after: Option<HashMap<String, Value>>,
     /// Node labels: on a Create event the node's labels, on a Delete event
     /// the labels it had, on a label change the labels after the change.
+    /// None on a label change whose label set is too large for the WAL
+    /// record that holds it: the record keeps only the label changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
-    /// Node labels before a label change. Present only on label changes.
+    /// Node labels before a label change. Present only on label changes,
+    /// and None there when [`labels`](Self::labels) is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_labels: Option<Vec<String>>,
     /// Edge relationship type. Present on edge Create and Delete events.
@@ -1843,6 +1846,16 @@ pub(crate) fn events_for_ops<'a>(
                 event.before_labels = Some(before);
                 event.labels = Some(after);
             }
+            // A removal or a label change whose before-image the log refused:
+            // the old value, or the label set around the one label, is
+            // unknown, so the update reports neither (and is not folded).
+            (
+                DataOp::RemoveNodeProperty { .. }
+                | DataOp::RemoveEdgeProperty { .. }
+                | DataOp::AddNodeLabel { .. }
+                | DataOp::RemoveNodeLabel { .. },
+                Before::Absent,
+            ) => {}
             // The change set checks each entry's before-image against its
             // op (and keeps creates only with a bulk range), so no other
             // pair is recorded.
@@ -2855,6 +2868,49 @@ mod tests {
         assert_eq!(
             events[1].after,
             Some(HashMap::from([("x".to_string(), Value::Int64(2))]))
+        );
+    }
+
+    /// A label change whose label set the log refused reports an update of the node with
+    /// neither label list: the op names one label, and the set around it is unknown, so the
+    /// event does not make one up. The live feed and the durable one read the same.
+    #[test]
+    fn a_label_change_logged_without_its_labels_reports_neither_list() {
+        use grafeo_common::change::{Before, DataOp};
+        use grafeo_common::storage::log_record::ImageLogged;
+        let add = DataOp::AddNodeLabel {
+            id: NodeId::new(3),
+            label: "Person".into(),
+        };
+        let remove = DataOp::RemoveNodeLabel {
+            id: NodeId::new(4),
+            label: "City".into(),
+        };
+        let absent = Before::Absent;
+        let ops = [
+            (None, &add, &absent, ImageLogged::Nothing),
+            (None, &remove, &absent, ImageLogged::Nothing),
+        ];
+        let events = events_for_ops(ops.into_iter(), 2, EpochId(7), HlcTimestamp::new(1, 0));
+        let seen: Vec<_> = events
+            .iter()
+            .map(|event| {
+                (
+                    event.kind.clone(),
+                    event.entity_id.as_u64(),
+                    event.labels.clone(),
+                    event.before_labels.clone(),
+                    event.before.clone(),
+                    event.after.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (ChangeKind::Update, 3, None, None, None, None),
+                (ChangeKind::Update, 4, None, None, None, None),
+            ]
         );
     }
 

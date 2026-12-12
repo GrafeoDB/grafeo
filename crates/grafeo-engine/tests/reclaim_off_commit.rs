@@ -349,37 +349,45 @@ fn the_reclaim_limit_follows_its_default_and_setting() {
     }
 }
 
-/// Statement 5: deleting 20,000 people with ten edges each, one autocommit statement at a
-/// time, keeps the waiting estimate under the bound after every statement, and what a `gc()`
-/// frees at every 1,000th is at most the bound plus one grant step; at a 64 MiB limit and at
-/// the detected default.
+/// Statement 5: deleting people with ten edges each, one autocommit statement at a time, keeps
+/// the waiting estimate under the bound after every statement, and what a `gc()` frees with
+/// more than a third of the bound waiting is at most the bound plus one grant step; at a
+/// 64 MiB limit and at the detected default.
+///
+/// Each person's bio is sized so that the deletes free three times the bound: were nothing
+/// reclaimed for the bound, the estimate would pass it. An adjacency merge reclaims too, but
+/// only once half the edges are gone, so it cannot hide that.
 #[test]
 fn deleted_rows_stay_under_the_bound() {
-    const PEOPLE: usize = 20_000;
+    const PEOPLE: usize = 4_000;
     for config in [
         Config::in_memory().with_memory_limit(64 * MIB),
         Config::in_memory(),
     ] {
         let db = GrafeoDB::with_config(config).unwrap();
-        db.execute(&format!(
-            "UNWIND range(0, {}) AS i INSERT (:Person {{name: 'Person ' || toString(i), i: i}})",
-            PEOPLE - 1
-        ))
-        .unwrap();
-        db.create_property_index("name").unwrap();
-        db.create_property_index("i").unwrap();
-        // By 2,000 people a statement: one transaction of all 200,000 edges passes 64 MiB.
-        for from in (0..PEOPLE).step_by(2_000) {
-            db.execute(&format!(
-                "MATCH (a:Person) WHERE a.i >= {from} AND a.i < {} UNWIND range(1, 10) AS step \
-                 MATCH (b:Person {{i: (a.i + step) % {PEOPLE}}}) INSERT (a)-[:KNOWS]->(b)",
-                from + 2_000
-            ))
+        let bound = db.memory_usage().reclaim_limit_bytes;
+        let pad = Value::from("b".repeat(3 * bound / PEOPLE).as_str());
+        for from in (0..PEOPLE).step_by(500) {
+            db.execute_with_params(
+                &format!(
+                    "UNWIND range({from}, {}) AS i INSERT \
+                     (:Person {{name: 'Person ' || toString(i), i: i, bio: $pad || toString(i)}})",
+                    from + 499
+                ),
+                params(&[("pad", pad.clone())]),
+            )
             .unwrap();
         }
-        let bound = db.memory_usage().reclaim_limit_bytes;
+        db.create_property_index("name").unwrap();
+        db.create_property_index("i").unwrap();
+        db.execute(&format!(
+            "MATCH (a:Person) UNWIND range(1, 10) AS step \
+             MATCH (b:Person {{i: (a.i + step) % {PEOPLE}}}) INSERT (a)-[:KNOWS]->(b)"
+        ))
+        .unwrap();
         // The grant step: a 64th of the budget, at most 1 MiB; 1 MiB for both budgets here.
         let step = MIB;
+        let mut freed = None;
         for i in 0..PEOPLE {
             db.execute_with_params(
                 "MATCH (p:Person {name: $n}) DETACH DELETE p",
@@ -387,21 +395,26 @@ fn deleted_rows_stay_under_the_bound() {
             )
             .unwrap();
             let usage = db.memory_usage();
+            let waiting = usage.store.reclaimable_bytes;
             assert!(
-                usage.store.reclaimable_bytes <= bound,
-                "statement {i}: {} bytes wait, over the bound of {bound}",
-                usage.store.reclaimable_bytes
+                waiting <= bound,
+                "statement {i}: {waiting} bytes wait, over the bound of {bound}"
             );
-            if i % 1_000 == 999 {
-                let before = usage.total_bytes;
+            // In the second half, so the first half runs up to the bound without a `gc()`.
+            if freed.is_none() && i > PEOPLE / 2 && waiting > bound / 3 {
                 db.gc();
-                let freed = before.saturating_sub(db.memory_usage().total_bytes);
-                assert!(
-                    freed <= bound + step,
-                    "statement {i}: gc() freed {freed} bytes, over the bound {bound} and a step {step}"
+                freed = Some(
+                    usage
+                        .total_bytes
+                        .saturating_sub(db.memory_usage().total_bytes),
                 );
             }
         }
+        let freed = freed.expect("more than a third of the bound waits in the second half");
+        assert!(
+            freed <= bound + step,
+            "gc() freed {freed} bytes, over the bound {bound} and a step {step}"
+        );
     }
 }
 

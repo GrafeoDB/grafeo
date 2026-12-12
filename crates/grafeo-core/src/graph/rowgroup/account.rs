@@ -12,12 +12,13 @@
 //! (`StoreAccount::reset`), and a row group dropped whole leaves the account
 //! by its walk.
 //!
-//! A read may decode a cold column (a thaw) under the store's read lock,
-//! where the account cannot be written: the column reports the bytes it
-//! gained and freed to the store's thaws ([`Thaws`]), counters any thread
-//! can add to, which the report adds to the account's lines and the next
-//! write folds into them. A thaw takes a grant of the decoded bytes at once,
-//! which the account adopts when it folds them.
+//! A read never decodes a cold column: it reads the encoded chunks through
+//! their point views. A write that changes a cold column decodes it (a
+//! thaw), and the column reports the bytes it gained and freed to the
+//! store's thaws ([`Thaws`]), counters the report adds to the account's
+//! lines and the next write folds into them. A thaw takes a grant of the
+//! decoded bytes at once, whatever the limit (the write's admission covered
+//! it), which the account adopts when it folds them.
 //!
 //! The walks of the parts (`diagnostics`) stay as the account's oracle: with
 //! no reader running, the account of each line equals its walk.
@@ -237,35 +238,7 @@ impl std::fmt::Debug for Attached {
     }
 }
 
-/// The memory consumers registered for a store, each by its manager and
-/// name: unregistered when the store drops, so a consumer that reads the
-/// store (weakly) leaves the manager with it.
-#[derive(Default)]
-pub(super) struct Registered(Mutex<Vec<(Arc<BufferManager>, &'static str)>>);
-
-impl Registered {
-    /// Notes the consumer `name` of `manager`.
-    pub(super) fn add(&self, manager: &Arc<BufferManager>, name: &'static str) {
-        self.0.lock().push((Arc::clone(manager), name));
-    }
-}
-
-impl Drop for Registered {
-    fn drop(&mut self) {
-        for (manager, name) in self.0.get_mut().drain(..) {
-            manager.unregister_consumer(name);
-        }
-    }
-}
-
-impl std::fmt::Debug for Registered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<&str> = self.0.lock().iter().map(|(_, name)| *name).collect();
-        f.debug_tuple("Registered").field(&names).finish()
-    }
-}
-
-/// The bytes the store's cold columns gained and freed as reads decoded
+/// The bytes the store's cold columns gained and freed as writes decoded
 /// them, since the account last folded them in (see the module docs), with
 /// the grant those thaws took.
 #[derive(Debug, Default)]
@@ -282,42 +255,6 @@ pub(super) struct Thaws {
     manager: Attached,
     /// The grant of the bytes the thaws gained since the last fold.
     grant: Mutex<Option<MemoryGrant>>,
-    /// While above 0, a read's thaw takes its grant whatever the limit
-    /// (`RowGroupStore::with_unrefused`: the index rebuilds at open).
-    unrefused: AtomicUsize,
-}
-
-/// The grant a read's thaw asks for (see [`ThawSink::grant_thaw`]).
-pub(super) enum ThawGrant {
-    /// No buffer manager: nothing to grant.
-    Unbounded,
-    /// The bytes, granted.
-    Granted(MemoryGrant),
-    /// The memory limit has no room for them: the read decodes the chunk it
-    /// needs instead of the column.
-    Refused,
-}
-
-impl ThawGrant {
-    /// The grant, when one was taken.
-    pub(super) fn into_grant(self) -> Option<MemoryGrant> {
-        match self {
-            Self::Granted(grant) => Some(grant),
-            Self::Unbounded | Self::Refused => None,
-        }
-    }
-}
-
-/// Holds a store's reads' thaws unrefused while it lives (see
-/// `RowGroupStore::with_unrefused`).
-pub(super) struct Unrefused(Vec<Arc<Thaws>>);
-
-impl Drop for Unrefused {
-    fn drop(&mut self) {
-        for thaws in &self.0 {
-            thaws.unrefused.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
 }
 
 /// Where a cold column reports its thaw: its store's thaws, and its table.
@@ -328,38 +265,20 @@ pub(super) struct ThawSink {
 }
 
 impl ThawSink {
-    /// The grant of `bytes` a read's thaw needs: refused when the memory
-    /// limit has no room for them (no eviction runs under the store's
-    /// lock), granted whatever the limit while the store is
-    /// [unrefused](Unrefused).
-    pub(super) fn grant_thaw(&self, bytes: usize) -> ThawGrant {
-        let Some(manager) = self.thaws.manager.get() else {
-            return ThawGrant::Unbounded;
-        };
-        if self.thaws.unrefused.load(Ordering::Acquire) > 0 {
-            return ThawGrant::Granted(manager.reserve_forced(bytes, MemoryRegion::GraphStorage));
-        }
-        let mut grant = manager.empty_grant(MemoryRegion::GraphStorage);
-        if grant.try_grow(bytes) {
-            ThawGrant::Granted(grant)
-        } else {
-            ThawGrant::Refused
+    /// A sink of thaws of its own, which nothing folds: for a group built
+    /// outside the store, whose install counts what it holds by its walk.
+    pub(super) fn scratch(table: Table) -> Self {
+        Self {
+            thaws: Arc::default(),
+            table,
         }
     }
 
     /// Reports a thaw: the column gained `hot` decoded bytes and freed
     /// `meta` bytes of chunk metadata and `chunks` bytes of chunks. The
-    /// decoded bytes hold `granted` (a read's, from
-    /// [`grant_thaw`](Self::grant_thaw)), brought to `hot`, or a grant
-    /// taken at once whatever the limit (a write's, which its admission
-    /// covered).
-    pub(super) fn thawed(
-        &self,
-        hot: usize,
-        meta: usize,
-        chunks: usize,
-        granted: Option<MemoryGrant>,
-    ) {
+    /// decoded bytes take a grant at once, whatever the limit (the write's
+    /// admission covered it).
+    pub(super) fn thawed(&self, hot: usize, meta: usize, chunks: usize) {
         let index = table_index(self.table);
         self.thaws.gained[index].fetch_add(hot, Ordering::Relaxed);
         self.thaws.freed_meta[index].fetch_add(meta, Ordering::Relaxed);
@@ -368,18 +287,7 @@ impl ThawSink {
         if hot > 0
             && let Some(manager) = self.thaws.manager.get()
         {
-            let grant = match granted {
-                Some(mut grant) => {
-                    let size = grant.size();
-                    if size < hot {
-                        grant.grow_forced(hot - size);
-                    } else {
-                        grant.shrink(size - hot);
-                    }
-                    grant
-                }
-                None => manager.reserve_forced(hot, MemoryRegion::GraphStorage),
-            };
+            let grant = manager.reserve_forced(hot, MemoryRegion::GraphStorage);
             let mut held = self.thaws.grant.lock();
             match held.as_mut() {
                 Some(held) => held.merge(grant),
@@ -485,24 +393,6 @@ impl StoreAccount {
 
     /// Where a cold column of `table` reports its thaw.
     #[must_use]
-    /// Holds this store's reads' thaws unrefused (with `others`, its named
-    /// graphs') until the guard drops.
-    pub(super) fn unrefused(&self, others: impl IntoIterator<Item = Arc<Thaws>>) -> Unrefused {
-        let all: Vec<Arc<Thaws>> = std::iter::once(Arc::clone(&self.thaws))
-            .chain(others)
-            .collect();
-        for thaws in &all {
-            thaws.unrefused.fetch_add(1, Ordering::AcqRel);
-        }
-        Unrefused(all)
-    }
-
-    /// The thaws of this store, for a guard of its root's
-    /// ([`unrefused`](Self::unrefused)).
-    pub(super) fn thaws(&self) -> Arc<Thaws> {
-        Arc::clone(&self.thaws)
-    }
-
     pub(super) fn sink(&self, table: Table) -> ThawSink {
         ThawSink {
             thaws: Arc::clone(&self.thaws),
@@ -520,8 +410,7 @@ impl StoreAccount {
     }
 
     /// The counted bytes, line by line, without the thaws not folded in: for
-    /// a debug build's checks.
-    #[cfg(debug_assertions)]
+    /// a debug build's checks and a reclamation's estimates and freed bytes.
     pub(super) fn counted_lines(&self) -> Lines {
         self.counted
     }
@@ -804,7 +693,7 @@ impl StoreAccount {
     /// Folds the thaws since the last fold into the lines, and their grant
     /// into the storage grant. Under the store's write lock: no read thaws
     /// meanwhile.
-    fn fold_thaws(&mut self) {
+    pub(super) fn fold_thaws(&mut self) {
         if !self.thaws.pending.load(Ordering::Acquire) {
             return;
         }
@@ -1233,10 +1122,11 @@ mod tests {
         }
     }
 
-    /// A load counts what it loaded from one walk, its cold chunks hold
-    /// their grants, and a read that thaws a column is counted at once.
+    /// A load counts what it loaded from one walk and its cold chunks hold
+    /// their grants; a read keeps the column cold, and a write that thaws
+    /// one is counted at once.
     #[test]
-    fn a_load_and_a_thaw_are_counted() {
+    fn a_load_a_read_and_a_thaw_are_counted() {
         let source = RowGroupStore::new();
         let mut tx = Tx::begin(&source, 10);
         for i in 0..500_i64 {
@@ -1265,16 +1155,25 @@ mod tests {
         assert!(loaded.cold_columns() > 0, "the load keeps its chunks cold");
         assert_counted(&loaded, "the load");
         assert_granted(&loaded, &manager, "the load");
+        let storage = || manager.stats().region_usage(MemoryRegion::GraphStorage);
+        let before_read = storage();
         let name = loaded
             .node_property(NodeId::new(7), "name", ReadView::latest())
             .unwrap();
         assert_eq!(name, Some(Value::from("Paris 7")));
-        assert_counted(&loaded, "a read that thawed the column");
-        assert_granted(&loaded, &manager, "the thaw");
+        let cold = loaded.cold_columns();
+        assert_counted(&loaded, "a read");
+        assert_eq!(
+            (cold, storage()),
+            (loaded.memory().cold_columns, before_read),
+            "a read keeps it cold and takes no grant"
+        );
         let mut tx = Tx::begin(&loaded, 20);
         tx.set_node(NodeId::new(9), "i", Value::Int64(-9)).unwrap();
         tx.commit().unwrap();
-        assert_counted(&loaded, "a write after the thaw");
+        assert!(loaded.cold_columns() < cold, "the write thawed its column");
+        assert_counted(&loaded, "a write that thawed a column");
+        assert_granted(&loaded, &manager, "the thaw");
         loaded.compress().unwrap();
         assert_counted(&loaded, "a compression");
         loaded.collect_all(loaded.current_epoch());

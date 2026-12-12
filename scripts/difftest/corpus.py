@@ -15,6 +15,8 @@ start a new section.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from dataclasses import dataclass
 
 GQL = ("gql",)
@@ -24,7 +26,9 @@ BOTH = ("gql", "cypher")
 SQL = ("sql",)
 # SPARQL, on the RDF fixtures
 SPARQL = ("sparql",)
-LANGUAGES = frozenset(BOTH + SQL + SPARQL)
+# Gremlin, for its own cases
+GREMLIN = ("gremlin",)
+LANGUAGES = frozenset(BOTH + SQL + SPARQL + GREMLIN)
 
 
 @dataclass(frozen=True)
@@ -646,6 +650,41 @@ def rdf_path_budget(grafeo):
     return db
 
 
+def cycle_triples():
+    """30 persons with an id each and up to four KNOWS links out of each, for the
+    cycles of graph-bench's SPARQL twins, where each KNOWS step is `(v:KNOWS|^v:KNOWS)`."""
+    triples = []
+    for i in range(30):
+        triples.append(f'v:p{i} a v:Person ; v:id "p{i}" .')
+        for k in range(4):
+            j = (i * 7 + k * 13 + 3) % 30
+            if j != i:
+                triples.append(f"v:p{i} v:KNOWS v:p{j} .")
+    return " ".join(triples)
+
+
+def rdf_cycles(grafeo):
+    """The cycle triples (see `cycle_triples`) in the default graph."""
+    db = grafeo.GrafeoDB()
+    db.execute_sparql(
+        "PREFIX v: <http://graph-bench.example/v/> INSERT DATA { "
+        + cycle_triples()
+        + " }"
+    )
+    return db
+
+
+def rdf_cycles_in_a_graph(grafeo):
+    """The cycle triples (see `cycle_triples`) in the named graph `<urn:g>` only."""
+    db = grafeo.GrafeoDB()
+    db.execute_sparql(
+        "PREFIX v: <http://graph-bench.example/v/> INSERT DATA { GRAPH <urn:g> { "
+        + cycle_triples()
+        + " } }"
+    )
+    return db
+
+
 def rdf_sort_limit(grafeo):
     """20,000 subjects with one integer each, in descending order, under a per-query memory
     limit of 1 MiB: the pattern fits, a full sort of it does not. Loaded in statements of
@@ -657,6 +696,17 @@ def rdf_sort_limit(grafeo):
         )
         db.execute_sparql(f"INSERT DATA {{ {triples} }}")
     return db
+
+
+# Where the file fixtures write; the run removes it once their databases are closed.
+SCRATCH = tempfile.TemporaryDirectory(prefix="difftest-")
+
+
+def sort_spill(grafeo):
+    """An empty file database under a per-query memory limit of 1 MiB, so a sort past it
+    spills (an in-memory database spills nothing)."""
+    path = os.path.join(SCRATCH.name, "sort.grafeo")
+    return grafeo.GrafeoDB(path, query_memory_limit=1 << 20)
 
 
 def index_graphs(grafeo):
@@ -763,6 +813,9 @@ FIXTURES = {
     "path_budget": path_budget,
     "rdf_path_budget": rdf_path_budget,
     "rdf_sort_limit": rdf_sort_limit,
+    "rdf_cycles": rdf_cycles,
+    "rdf_cycles_in_a_graph": rdf_cycles_in_a_graph,
+    "sort_spill": sort_spill,
     "index_graphs": index_graphs,
     "listed_type": listed_type,
     "string_id_square": string_id_square,
@@ -2523,6 +2576,9 @@ for case_id, query in [
 ]:
     case(case_id, RDF_PREFIXES + query, SPARQL, "rdf")
 ordered("DC25", RDF_PREFIXES + "SELECT ?n WHERE { ?s ex:name ?n } ORDER BY DESC(?n) LIMIT 2 OFFSET 1", SPARQL, "rdf")
+# DC26, DC27: a CONSTRUCT orders, groups and cuts its solutions before its template (0.6.4)
+ordered("DC26", RDF_PREFIXES + "CONSTRUCT { ?s ex:called ?n } WHERE { ?s ex:name ?n } ORDER BY DESC(?n) LIMIT 2 OFFSET 1", SPARQL, "rdf")
+case("DC27", RDF_PREFIXES + "CONSTRUCT { ?s ex:many true } WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 3)", SPARQL, "rdf")
 
 # DD: SPARQL writes keep and remove exact terms (#464): a typed literal is removed only by
 #     itself (01 and 1 are two terms), a tagged one only with its tag (the reads are
@@ -3738,7 +3794,10 @@ for case_id, query in [
 
 # ER: a node or edge in a value an expression builds is the node or edge (0.6.4); in 0.6.3 these
 #     gave its id: a list comprehension's items, indexed and unwound (ER1 to ER3), a CASE (ER4),
-#     coalesce (ER5), the item `+` adds to a list (ER6) and what reduce collects (ER7)
+#     coalesce (ER5), the item `+` adds to a list (ER6) and what reduce collects (ER7); and with
+#     GQL's list concatenation `||`, a list of nodes (ER8), a list of mixed items (ER9), a chain
+#     (ER10), joins nested on both sides (ER11) and a side of mixed items (ER12); a node joined to
+#     a string with `||` is refused (ER13)
 case("ER1", "MATCH p = (a:Person {name: 'Alix'})-[:LIVES_IN]->(c) RETURN [x IN nodes(p) | x][0] AS m")
 case("ER2", "MATCH (a:Person {name: 'Gus'}) WITH collect(a) AS l RETURN [x IN l | x] AS m")
 case("ER3", "MATCH p = (a:Person {name: 'Mia'})-[:LIVES_IN]->(c) UNWIND [x IN relationships(p) | x] AS y RETURN y")
@@ -3746,6 +3805,12 @@ case("ER4", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN CASE WHEN 
 case("ER5", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN coalesce(null, r) AS m")
 case("ER6", "MATCH p = (a:Person {name: 'Gus'})-[:LIVES_IN]->(c) RETURN nodes(p) + [a] AS m", CYPHER)
 case("ER7", "MATCH p = (a:Person {name: 'Gus'})-[:LIVES_IN]->(c) RETURN reduce(acc = [], x IN nodes(p) | acc + [x]) AS m", CYPHER)
+case("ER8", "MATCH p = (a:Person {name: 'Gus'})-[:LIVES_IN]->(c) RETURN nodes(p) || [a] AS m")
+case("ER9", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a] || [1] AS m")
+case("ER10", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a] || [1] || [r] AS m")
+case("ER11", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN ([a] || [1]) || ([2] || [r]) AS m")
+case("ER12", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a, 1] || [c] AS m")
+case("ER13", "MATCH (a:Person {name: 'Alix'}) RETURN a || 'x' AS v")
 
 # ES: null as openCypher and GQL's three-valued logic give it (0.6.4): a quantifier over a list with
 #     a null item is null where that item could decide it (ES1 to ES4), a slice with a null bound is
@@ -3859,5 +3924,82 @@ case("FD2", "MATCH p = ALL SHORTEST (a:Person)-[:KNOWS]->{1,2}(b)-[l:LIVES_IN]->
 #     `b.id < d.id` under the intersection met 'x' and raised (0.6.4 development builds).
 case("FE1", "SELECT * FROM GRAPH_TABLE (MATCH (a:Person {n: 3})-[:KNOWS]-(b:Person)-[:FOLLOWS]-(c:Person)-[:FOLLOWS]-(d:Person)-[:KNOWS]-(a) WHERE b.id < d.id AND c.n <> 3 COLUMNS (b.id AS b, c.id AS c, d.id AS d))", SQL, "string_id_square")
 case("FE2", "MATCH (a:Person {n: 3})-[:KNOWS]-(b:Person)-[:FOLLOWS]-(c:Person)-[:FOLLOWS]-(d:Person)-[:KNOWS]-(a) WHERE b.id < d.id AND c.n <> 3 RETURN b.id AS b, c.id AS c, d.id AS d", GQL, "string_id_square")
+
+# FF: SPARQL triangles and 4-cycles through a person, in graph-bench's text: an alternative path
+#     with both ends bound is ordered as the patterns it is made of (0.6.4: it was costed as every
+#     KNOWS triple and joined last), with the same rows
+for case_id, query in [
+    ("FF1", "SELECT ?bid ?cid WHERE { VALUES ?personId { \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?cid) }"),
+    ("FF2", "SELECT (COUNT(*) AS ?triangles) WHERE { VALUES ?personId { \"p3\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?cid) }"),
+    ("FF3", "SELECT (COUNT(*) AS ?cycles) WHERE { VALUES ?personId { \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?did && ?cid != ?personId) }"),
+]:
+    case(case_id, "PREFIX v: <http://graph-bench.example/v/> " + query, SPARQL, "rdf_cycles")
+
+# FF4, FF5: the 4-cycle split in two halves at the person opposite the bound one (0.6.4): a
+#     repeated VALUES row multiplies its rows once, and a cycle in a named graph splits there too
+case(
+    "FF4",
+    "PREFIX v: <http://graph-bench.example/v/> SELECT ?b ?c ?d WHERE { VALUES ?personId { \"p0\" \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . } ORDER BY ?b ?c ?d",
+    SPARQL,
+    "rdf_cycles",
+)
+case(
+    "FF5",
+    "PREFIX v: <http://graph-bench.example/v/> SELECT (COUNT(*) AS ?cycles) WHERE { GRAPH <urn:g> { VALUES ?personId { \"p3\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?did && ?cid != ?personId) } }",
+    SPARQL,
+    "rdf_cycles_in_a_graph",
+)
+
+# FG: a LIMIT above 65,535 over a grouped or a sorted result of more than 65,535 rows returns its
+#     rows (0.6.4). FG1 guards the grouped path past 65,535 rows and counts its rows, as which
+#     groups a LIMIT keeps is not fixed. FG2, the sorted form, failed in 0.6.3.
+case("FG1", "UNWIND range(1, 100000) AS i WITH i % 90000 AS k, count(*) AS c LIMIT 70000 RETURN count(*) AS n", GQL)
+ordered("FG2", "UNWIND range(1, 200000) AS i WITH i % 100000 AS k ORDER BY k RETURN k LIMIT 70000", GQL)
+
+# FH: a sort under SKIP spills past the query memory limit and answers, as one without SKIP
+#     does (0.6.4; it failed with GRAFEO-S001, the skip kept the sort from spilling)
+ordered("FH1", "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199995", GQL, "sort_spill")
+ordered("FH2", "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199990 LIMIT 5", GQL, "sort_spill")
+# FH3, FH4: SKIP over a grouping or a DISTINCT without ORDER BY runs after it in the pipeline
+#     (0.6.4); the rows it drops follow the order they come in, compared in that order here
+ordered("FH3", "UNWIND range(1, 1000) AS i RETURN i % 7 AS k, count(*) AS c SKIP 2", GQL, "sort_spill")
+ordered("FH4", "UNWIND range(1, 1000) AS i RETURN DISTINCT i % 7 AS k SKIP 2", GQL, "sort_spill")
+
+# FI: GQL's `||` of a string with a value of another kind raises 22G12 (0.6.4; 0.6.3 wrote the value
+#     as text): a number (FI1), a boolean (FI2), a temporal value (FI3), a record (FI4), a list (FI5)
+case("FI1", "MATCH (a:Person {name: 'Alix'}) RETURN a.name || a.age AS v", GQL)
+case("FI2", "RETURN 'Alix ' || true AS v", GQL)
+case("FI3", "RETURN 'on ' || date('2026-11-29') AS v", GQL)
+case("FI4", "RETURN 'Alix: ' || {city: 'Amsterdam'} AS v", GQL)
+case("FI5", "RETURN 'Alix' || [' and ', 'Gus'] AS v", GQL)
+
+# FJ: a SPARQL HAVING without a GROUP BY or an aggregate in the SELECT makes the solutions one group
+#     (18.2.4.1), kept when the HAVING holds (0.6.4; it was ignored, a row per solution): it holds
+#     (FJ1), it does not (FJ2), over no solutions (FJ3), and in a CONSTRUCT (FJ4)
+case("FJ1", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+case("FJ2", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 3)", SPARQL, "rdf")
+case("FJ3", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:none ?a } HAVING (COUNT(*) = 0)", SPARQL, "rdf")
+case("FJ4", RDF_PREFIXES + "CONSTRUCT { ex:people ex:many true } WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+
+# FK: a SPARQL query that groups projects only its group keys, aggregates and expressions over them
+#     (11.4, 18.2.4.1); another variable is refused (0.6.4; it answered unbound, or its column was
+#     dropped): beside a HAVING alone (FK1), beside an aggregate (FK2), beside a group key (FK3), in
+#     an expression (FK4), with SELECT * (FK5); a group key beside an aggregate still runs (FK6)
+case("FK1", RDF_PREFIXES + "SELECT ?s WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+case("FK2", RDF_PREFIXES + "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s ex:age ?a }", SPARQL, "rdf")
+case("FK3", RDF_PREFIXES + "SELECT ?a ?s WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK4", RDF_PREFIXES + "SELECT ?a (STR(?s) AS ?text) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK5", RDF_PREFIXES + "SELECT * WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK6", RDF_PREFIXES + "SELECT ?a (COUNT(?s) AS ?n) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+
+# FL: Gremlin path() lists every vertex and traversed edge in order (0.6.4; it gave the last vertex):
+#     through an edge (FL1), two hops (FL2); select() applies its by() modulators to its keys in
+#     turn (0.6.4; it returned whole elements): one for every key (FL3), one per key (FL4)
+case("FL1", "g.V().has('name', 'Alix').outE('KNOWS').inV().path()", GREMLIN)
+case("FL2", "g.V().has('name', 'Alix').out('KNOWS').out('KNOWS').path()", GREMLIN)
+case("FL3", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name')", GREMLIN)
+case("FL4", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name').by('age')", GREMLIN)
+# FL5: path().by() applies its modulators to the path's elements in turn (0.6.4)
+case("FL5", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().by('name').by(label)", GREMLIN)
 
 # fmt: on

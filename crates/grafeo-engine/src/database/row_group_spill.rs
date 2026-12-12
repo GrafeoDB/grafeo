@@ -18,8 +18,9 @@
 //! named graph: under memory pressure it spills each vector index's
 //! embedding column, and its reload brings every spilled column back.
 //! `RowGroupTextConsumer` reports the text indexes; `RowGroupStoreConsumer`
-//! the store's own memory, as the grants of its account hold it
-//! ([`register_row_group_consumers`]). Each holds the root weakly: the
+//! the store's own memory, as the grants of its account hold it;
+//! `DeadRowsConsumer` the deleted rows waiting for their reclamation, which it
+//! reclaims under pressure ([`register_row_group_consumers`]). Each holds the root weakly: the
 //! store's grants hold the buffer manager, so a consumer that held the
 //! store would keep both alive past the database.
 
@@ -47,7 +48,7 @@ use grafeo_common::types::PropertyKey;
 use grafeo_core::execution::spill::{SpillAccount, SpillOwner, SpillReservation};
 #[cfg(all(feature = "wal", feature = "vector-index"))]
 use grafeo_core::graph::rowgroup::ColumnSpill;
-use grafeo_core::graph::rowgroup::RowGroupStore;
+use grafeo_core::graph::rowgroup::{ReclaimBudget, ReclaimCause, RowGroupStore};
 #[cfg(all(feature = "wal", feature = "vector-index"))]
 use grafeo_storage::container::{MmapSection, write_and_mmap_spill_file};
 
@@ -520,9 +521,68 @@ impl MemoryConsumer for RowGroupStoreConsumer {
     }
 }
 
+/// The memory consumer of the deleted rows waiting in the row-group store and
+/// its named graphs: it reports their estimate, and frees memory by reclaiming
+/// them. First in the eviction cycle (`priorities::DEAD_ROWS`): reclaiming
+/// loses nothing. The cycle runs on a thread that holds no store lock (the
+/// store grows its grants under its lock without eviction).
+pub(super) struct DeadRowsConsumer {
+    root: Weak<RowGroupStore>,
+}
+
+impl DeadRowsConsumer {
+    /// The consumer of `root`'s waiting rows and its named graphs'.
+    pub(super) fn new(root: &Arc<RowGroupStore>) -> Self {
+        Self {
+            root: Arc::downgrade(root),
+        }
+    }
+}
+
+impl MemoryConsumer for DeadRowsConsumer {
+    fn name(&self) -> &str {
+        "lpg:dead-rows"
+    }
+
+    fn memory_usage(&self) -> usize {
+        self.root
+            .upgrade()
+            .map_or(0, |root| root.reclaimable().bytes)
+    }
+
+    fn eviction_priority(&self) -> u8 {
+        priorities::DEAD_ROWS
+    }
+
+    fn region(&self) -> MemoryRegion {
+        MemoryRegion::GraphStorage
+    }
+
+    fn evict(&self, target_bytes: usize) -> usize {
+        self.root.upgrade().map_or(0, |root| {
+            root.reclaim(ReclaimBudget::Bytes(target_bytes), ReclaimCause::Pressure)
+                .bytes
+        })
+    }
+
+    fn can_evict(&self) -> bool {
+        true
+    }
+
+    fn current_tier(&self) -> grafeo_common::memory::StorageTier {
+        if self.memory_usage() == 0 {
+            grafeo_common::memory::StorageTier::Uninitialized
+        } else {
+            grafeo_common::memory::StorageTier::InMemory
+        }
+    }
+}
+
 /// Registers the row-group store's memory consumers with `buffer_manager`:
-/// the store itself, its vector indexes, spilling their columns into
-/// `vector_cache` (`None`: no spill), and its text indexes.
+/// its waiting rows, the store itself, its vector indexes, spilling their columns into
+/// `vector_cache` (`None`: no spill), and its text indexes. Returns them for
+/// the caller to own: the buffer manager holds them weakly.
+#[must_use = "the buffer manager holds the consumers weakly: they drop with the returned list"]
 pub(super) fn register_row_group_consumers(
     buffer_manager: &Arc<BufferManager>,
     root: &Arc<RowGroupStore>,
@@ -531,21 +591,27 @@ pub(super) fn register_row_group_consumers(
     >,
     #[cfg(all(feature = "wal", feature = "vector-index"))] spill_account: Option<Arc<SpillAccount>>,
     #[cfg(all(feature = "wal", feature = "vector-index"))] horizon: Option<CollectHorizon>,
-) {
-    buffer_manager.register_consumer(Arc::new(RowGroupStoreConsumer::new(root)));
-    root.unregister_on_drop(buffer_manager, "section:LpgStore");
-    #[cfg(all(feature = "wal", feature = "vector-index"))]
-    buffer_manager.register_consumer(Arc::new(
-        RowGroupVectorConsumer::new(
-            root,
-            vector_cache.map(|directory| ColumnSpillFiles::new(directory, spill_account)),
-        )
-        .collecting_at(horizon),
-    ));
-    #[cfg(all(feature = "vector-index", not(feature = "wal")))]
-    buffer_manager.register_consumer(Arc::new(RowGroupVectorConsumer::new(root)));
-    #[cfg(feature = "text-index")]
-    buffer_manager.register_consumer(Arc::new(RowGroupTextConsumer::new(root)));
+) -> Vec<Arc<dyn MemoryConsumer>> {
+    let consumers: Vec<Arc<dyn MemoryConsumer>> = vec![
+        Arc::new(DeadRowsConsumer::new(root)),
+        Arc::new(RowGroupStoreConsumer::new(root)),
+        #[cfg(all(feature = "wal", feature = "vector-index"))]
+        Arc::new(
+            RowGroupVectorConsumer::new(
+                root,
+                vector_cache.map(|directory| ColumnSpillFiles::new(directory, spill_account)),
+            )
+            .collecting_at(horizon),
+        ),
+        #[cfg(all(feature = "vector-index", not(feature = "wal")))]
+        Arc::new(RowGroupVectorConsumer::new(root)),
+        #[cfg(feature = "text-index")]
+        Arc::new(RowGroupTextConsumer::new(root)),
+    ];
+    for consumer in &consumers {
+        buffer_manager.register_consumer(Arc::clone(consumer));
+    }
+    consumers
 }
 
 #[cfg(all(test, feature = "wal"))]

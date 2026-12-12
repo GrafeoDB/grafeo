@@ -1,0 +1,69 @@
+# SQL/PGQ `||` of a string with a value of another kind raises 22G12 on either side, as GQL's
+# does (the two share the operator); 0.6.3 wrote the value as text. The message names
+# `CAST(x AS VARCHAR)`, which joins as written. A null beside a string gives null. The setup
+# runs in GQL (the file's language), each query in SQL/PGQ. Every kind: the GQL file
+# lpg/gql/16.1b_concatenation_of_kinds.gtest and the core's unit test.
+
+meta:
+  language: gql
+  model: lpg
+  section: "16.1"
+  title: Concatenation of a string with another kind in SQL/PGQ
+  dataset: empty
+  requires: [sql-pgq]
+
+tests:
+
+  - name: a_string_before_an_integer_raises
+    language: sql-pgq
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.name || p.age AS v))"
+    expect:
+      error: "no concatenation of STRING and INT64"
+      gql_status: "22G12"
+
+  - name: an_integer_before_a_string_raises
+    language: sql-pgq
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.age || p.name AS v))"
+    expect:
+      error: "no concatenation of INT64 and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_boolean_raises
+    language: sql-pgq
+    setup:
+      - "INSERT (:Person {name: 'Alix', active: true})"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.name || p.active AS v))"
+    expect:
+      error: "no concatenation of STRING and BOOL"
+      gql_status: "22G12"
+
+  - name: a_number_beside_a_string_names_the_varchar_cast
+    language: sql-pgq
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.name || p.age AS v))"
+    expect:
+      error: "write CAST(x AS VARCHAR) to join its text"
+      gql_status: "22G12"
+
+  - name: the_varchar_cast_joins_its_text
+    language: sql-pgq
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.name || ' is ' || CAST(p.age AS VARCHAR) AS v))"
+    expect:
+      rows:
+        - ['Alix is 30']
+
+  - name: a_missing_property_beside_a_string_gives_null
+    language: sql-pgq
+    setup:
+      - "INSERT (:Person {name: 'Alix'})"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.name || p.age AS v))"
+    expect:
+      rows:
+        - [null]

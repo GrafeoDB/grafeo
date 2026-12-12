@@ -137,10 +137,10 @@ fn a_text_index_is_counted() {
     assert_account_matches_walk(&db, "a text index");
 }
 
-/// A reopened database holds its cold chunks through grants, and a read that thaws a column
-/// takes a grant for the hot form.
+/// A reopened database holds its cold chunks through grants, and a read keeps them cold: the
+/// account equals the walk before and after it.
 #[test]
-fn a_reopened_database_and_a_thaw_are_counted() {
+fn a_reopened_database_and_a_read_are_counted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("amsterdam.grafeo");
     let db = GrafeoDB::open(&path).unwrap();
@@ -466,4 +466,54 @@ fn a_database_on_its_own_store_registers_its_consumers_and_keeps_the_cdc_retenti
         registered.iter().any(|name| name == "cdc_log"),
         "{registered:?}"
     );
+}
+
+/// A column dropped back to the file and read in again counts the thaw a later write makes of
+/// it: a delete, then a collect that takes the row out of every column, for integers, strings and
+/// values of mixed kinds; the account equals the walk after each step.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_column_dropped_to_the_file_counts_its_next_thaw() {
+    for (shape, value) in [
+        ("integers", "{i}"),
+        ("strings", "'Pied Piper build {i}'"),
+        (
+            "mixed kinds",
+            "CASE WHEN {i} % 2 = 0 THEN 'Hooli {i}' ELSE {i} END",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GrafeoDB::open(dir.path().join("dropped.grafeo")).unwrap();
+        let matches = |what: &str| {
+            assert_eq!(
+                db.store().unwrap().account_mismatches(),
+                Vec::new(),
+                "{shape}, {what}"
+            );
+        };
+        for i in 0..1_000 {
+            let value = value.replace("{i}", &i.to_string());
+            db.execute(&format!("INSERT (:Item {{id: {i}, note: {value}}})"))
+                .unwrap();
+        }
+        // A commit in another graph and a collect settle the writes' stamps, so the parts are
+        // clean and take the checkpoint's chunks.
+        db.execute("CREATE GRAPH settle").unwrap();
+        db.execute("USE settle INSERT (:Tick)").unwrap();
+        db.gc();
+        db.wal_checkpoint().unwrap();
+        let store = db.store().unwrap();
+        assert!(
+            store.drop_every_part() > 0,
+            "{shape}: the parts go to the file"
+        );
+        drop(store);
+        matches("dropped");
+        db.execute("MATCH (n:Item) WHERE n.id = 7 DETACH DELETE n")
+            .unwrap();
+        matches("deleted");
+        db.gc();
+        matches("collected");
+        db.close().unwrap();
+    }
 }

@@ -17,8 +17,12 @@ use grafeo_common::grafeo_debug_span;
 use grafeo_common::types::{LogicalType, Value};
 use grafeo_common::utils::error::{ConstraintKind, Error, QueryError, Result};
 use grafeo_common::utils::warning::WarningSink;
+use grafeo_core::execution::memory::HeapColumns;
 use grafeo_core::execution::operators::{Operator, OperatorError, ReadCounter, WriteCounter};
-use grafeo_core::execution::{DataChunk, Pipeline, deadline};
+use grafeo_core::execution::{
+    DataChunk, OperatorMemory, OperatorMemoryContext, Pipeline, Sink, current_operator_memory,
+    deadline,
+};
 
 /// Executes a physical operator tree and collects results.
 pub struct Executor {
@@ -36,6 +40,9 @@ pub struct Executor {
     read_counter: Option<Arc<ReadCounter>>,
     /// Where the statement raises its warnings, for the result's `warnings`.
     warnings: Option<Arc<WarningSink>>,
+    /// The memory of the statement planned on this thread when the executor
+    /// is built: its result counts against it while it is produced.
+    memory: Option<OperatorMemoryContext>,
 }
 
 impl Executor {
@@ -50,6 +57,7 @@ impl Executor {
             write_counter: None,
             read_counter: None,
             warnings: None,
+            memory: current_operator_memory(),
         }
     }
 
@@ -65,6 +73,7 @@ impl Executor {
             write_counter: None,
             read_counter: None,
             warnings: None,
+            memory: current_operator_memory(),
         }
     }
 
@@ -79,6 +88,7 @@ impl Executor {
             write_counter: None,
             read_counter: None,
             warnings: None,
+            memory: current_operator_memory(),
         }
     }
 
@@ -167,172 +177,168 @@ impl Executor {
     ///
     /// # Errors
     ///
-    /// Returns an error if operator execution fails or the query timeout is exceeded.
+    /// Returns an error if operator execution fails, the result passes the
+    /// statement's memory, or the query timeout is exceeded.
     pub fn execute(&self, operator: &mut dyn Operator) -> Result<QueryResult> {
-        let _span = grafeo_debug_span!("grafeo::query::execute");
-        let mut result = QueryResult::with_types(self.columns.clone(), self.column_types.clone())?;
-        // Types the planner declared stay; otherwise every chunk says its own.
-        let declared = !result.column_types.iter().all(|t| *t == LogicalType::Any);
-        // The operators check the deadline in their own loops too.
-        let _deadline = deadline::enter(self.deadline);
-
-        loop {
-            self.check_deadline()?;
-
-            match operator.next() {
-                Ok(Some(chunk)) => {
-                    if !declared {
-                        note_column_types(&chunk, &mut result);
-                    }
-                    self.collect_chunk(&chunk, &mut result)?;
-                }
-                Ok(None) => break,
-                Err(err) => return Err(self.operator_error(err)),
-            }
-        }
-
-        Ok(self.with_counters(result))
+        self.execute_with_limit(operator, usize::MAX)
     }
 
     /// Executes a push-based pipeline.
     ///
     /// The source operator is wrapped in `OperatorSource`, push operators form
-    /// the pipeline body, and a `ChunkCollector` gathers results.
+    /// the pipeline body, and a result sink turns each chunk into rows as it
+    /// comes.
     ///
     /// # Panics
     ///
     /// Panics if the internal sink downcast fails (should never happen since we
-    /// create the `ChunkCollector` ourselves).
+    /// create the `ResultSink` ourselves).
     ///
     /// # Errors
     ///
-    /// Returns an error if pipeline execution fails or the query timeout is exceeded.
+    /// Returns an error if pipeline execution fails, the result passes the
+    /// statement's memory, or the query timeout is exceeded.
     pub fn execute_pipeline(
         &self,
         source: Box<dyn Operator>,
         push_ops: Vec<Box<dyn grafeo_core::execution::pipeline::PushOperator>>,
     ) -> Result<QueryResult> {
-        use grafeo_core::execution::{ChunkCollector, OperatorSource};
+        use grafeo_core::execution::OperatorSource;
 
         let _span = grafeo_debug_span!("grafeo::query::execute_pipeline");
 
         // Reject a duplicate result schema before running: the pipeline may
         // contain mutations, which must not happen for a query that errors.
-        let mut result = QueryResult::with_types(self.columns.clone(), self.column_types.clone())?;
+        let result = QueryResult::with_types(self.columns.clone(), self.column_types.clone())?;
+        let sink = ResultSink::new(result, self.result_memory());
 
         let source = Box::new(OperatorSource::new(source));
-        let collector = ChunkCollector::new();
-
-        // Build and execute the pipeline with deadline enforcement
-        let mut pipeline = Pipeline::new(source, push_ops, Box::new(collector));
+        let mut pipeline = Pipeline::new(source, push_ops, Box::new(sink));
         pipeline.set_deadline(self.deadline);
         pipeline
             .execute()
             .map_err(|error| self.operator_error(error))?;
 
-        // Extract the sink (ChunkCollector) and get the chunks
-        // Safety: we know the sink is a ChunkCollector because we just created it
-        let sink_box = pipeline.into_sink();
-        let any_sink: Box<dyn std::any::Any> = sink_box.into_any();
-        let collector = any_sink
-            .downcast::<ChunkCollector>()
-            .expect("sink should be ChunkCollector");
-        let chunks = collector.into_chunks();
-
-        // Types the planner declared stay; otherwise every chunk says its own.
-        let declared = !result.column_types.iter().all(|t| *t == LogicalType::Any);
-
-        for chunk in &chunks {
-            if !declared {
-                note_column_types(chunk, &mut result);
-            }
-            self.collect_chunk(chunk, &mut result)?;
-        }
-
-        Ok(self.with_counters(result))
+        let sink = pipeline
+            .into_sink()
+            .into_any()
+            .downcast::<ResultSink>()
+            .expect("the pipeline's sink is the ResultSink built above");
+        Ok(self.with_counters(sink.result))
     }
 
     /// Executes and returns at most `limit` rows.
     ///
     /// # Errors
     ///
-    /// Returns an error if operator execution fails or the query timeout is exceeded.
+    /// Returns an error if operator execution fails, the result passes the
+    /// statement's memory, or the query timeout is exceeded.
     pub fn execute_with_limit(
         &self,
         operator: &mut dyn Operator,
         limit: usize,
     ) -> Result<QueryResult> {
-        let mut result = QueryResult::with_types(self.columns.clone(), self.column_types.clone())?;
+        let _span = grafeo_debug_span!("grafeo::query::execute");
+        let result = QueryResult::with_types(self.columns.clone(), self.column_types.clone())?;
+        let mut sink = ResultSink::new(result, self.result_memory());
         let mut collected = 0;
-        // Types the planner declared stay; otherwise every chunk says its own.
-        let declared = !result.column_types.iter().all(|t| *t == LogicalType::Any);
         // The operators check the deadline in their own loops too.
         let _deadline = deadline::enter(self.deadline);
 
-        loop {
-            if collected >= limit {
-                break;
-            }
-
+        while collected < limit {
             self.check_deadline()?;
-
             match operator.next() {
                 Ok(Some(chunk)) => {
-                    if !declared {
-                        note_column_types(&chunk, &mut result);
-                    }
-                    let remaining = limit - collected;
-                    collected += self.collect_chunk_limited(&chunk, &mut result, remaining)?;
+                    collected += sink
+                        .collect(&chunk, limit - collected)
+                        .map_err(|error| self.operator_error(error))?;
                 }
                 Ok(None) => break,
                 Err(err) => return Err(self.operator_error(err)),
             }
         }
 
-        Ok(self.with_counters(result))
+        Ok(self.with_counters(sink.result))
     }
 
-    /// Collects all rows from a DataChunk into the result.
-    ///
-    /// Uses `selected_indices()` to correctly handle chunks with selection vectors
-    /// (e.g., after filtering operations).
-    fn collect_chunk(&self, chunk: &DataChunk, result: &mut QueryResult) -> Result<usize> {
-        let col_count = chunk.column_count();
-        let mut collected = 0;
+    /// The memory the result counts against while the statement produces it:
+    /// the statement's, or none outside a budgeted statement. Every read
+    /// needs its result, so it binds at the query memory limit and is forced
+    /// against the memory limit: a read of a database at its limit answers.
+    fn result_memory(&self) -> OperatorMemory {
+        self.memory
+            .clone()
+            .map_or_else(OperatorMemory::unbudgeted, |context| {
+                OperatorMemory::new(context).forced()
+            })
+    }
+}
 
-        for row_idx in chunk.selected_indices() {
-            let mut row = Vec::with_capacity(col_count);
-            for col_idx in 0..col_count {
-                let value = chunk
-                    .column(col_idx)
-                    .and_then(|col| col.get_value(row_idx))
-                    .unwrap_or(Value::Null);
-                row.push(value);
-            }
-            result.rows.push(row);
-            collected += 1;
+/// The rows of a statement's result as the statement produces them, counted
+/// against the statement's memory (`GRAFEO-S001` past it). The count goes
+/// back when the query returns: a result the program holds counts nothing.
+struct ResultSink {
+    /// The result so far.
+    result: QueryResult,
+    /// Whether the planner declared the column types; otherwise every chunk
+    /// says its own.
+    declared: bool,
+    /// What the result holds, counted.
+    memory: OperatorMemory,
+    /// What the rows hold beyond their slots in the result's list.
+    rows_bytes: usize,
+}
+
+impl ResultSink {
+    fn new(result: QueryResult, memory: OperatorMemory) -> Self {
+        let declared = !result.column_types.iter().all(|t| *t == LogicalType::Any);
+        Self {
+            result,
+            declared,
+            memory,
+            rows_bytes: 0,
         }
-
-        Ok(collected)
     }
 
-    /// Collects up to `limit` rows from a DataChunk.
-    ///
-    /// Uses `selected_indices()` to correctly handle chunks with selection vectors
-    /// (e.g., after filtering operations).
-    fn collect_chunk_limited(
-        &self,
+    /// Adds up to `limit` rows of `chunk` to the result, the rows its
+    /// selection keeps, and counts them first: the rows and the list's
+    /// growth are charged before either is allocated, so a refusal adds
+    /// nothing.
+    fn collect(
+        &mut self,
         chunk: &DataChunk,
-        result: &mut QueryResult,
         limit: usize,
-    ) -> Result<usize> {
+    ) -> std::result::Result<usize, OperatorError> {
+        if !self.declared {
+            note_column_types(chunk, &mut self.result);
+        }
         let col_count = chunk.column_count();
-        let mut collected = 0;
-
-        for row_idx in chunk.selected_indices() {
-            if collected >= limit {
-                break;
-            }
+        let adding = chunk.row_count().min(limit);
+        if self.memory.counts() {
+            // The selection read in place: a boxed `selected_indices` allocates.
+            let heap = HeapColumns::of(chunk, None);
+            let held = match chunk.selection() {
+                Some(selection) => heap.rows_bytes(selection.iter().take(limit)),
+                None => heap.rows_bytes(0..adding),
+            };
+            let slots = adding
+                .saturating_mul(col_count)
+                .saturating_mul(std::mem::size_of::<Value>());
+            let rows = &mut self.result.rows;
+            let needed = rows.len().saturating_add(adding);
+            // The capacity a push would grow the list to: doubled, or the rows.
+            let capacity = if needed > rows.capacity() {
+                needed.max(rows.capacity().saturating_mul(2))
+            } else {
+                rows.capacity()
+            };
+            let rows_bytes = self.rows_bytes.saturating_add(slots).saturating_add(held);
+            let list = capacity.saturating_mul(std::mem::size_of::<Vec<Value>>());
+            self.memory.set(list.saturating_add(rows_bytes))?;
+            self.rows_bytes = rows_bytes;
+            rows.reserve_exact(capacity - rows.len());
+        }
+        for row_idx in chunk.selected_indices().take(limit) {
             let mut row = Vec::with_capacity(col_count);
             for col_idx in 0..col_count {
                 let value = chunk
@@ -341,11 +347,30 @@ impl Executor {
                     .unwrap_or(Value::Null);
                 row.push(value);
             }
-            result.rows.push(row);
-            collected += 1;
+            self.result.rows.push(row);
         }
+        Ok(adding)
+    }
+}
 
-        Ok(collected)
+impl Sink for ResultSink {
+    fn consume(&mut self, chunk: DataChunk) -> std::result::Result<bool, OperatorError> {
+        if !chunk.is_empty() {
+            self.collect(&chunk, usize::MAX)?;
+        }
+        Ok(true)
+    }
+
+    fn finalize(&mut self) -> std::result::Result<(), OperatorError> {
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ResultSink"
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
     }
 }
 
@@ -483,6 +508,45 @@ mod tests {
 
         fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
             self
+        }
+    }
+
+    /// A collect that would grow the result past the statement's limit is
+    /// refused before the result's list grows: a refusal allocates none of
+    /// the chunk's rows and leaves the list's capacity as it was, and after
+    /// each collect the count covers the list's whole capacity and its rows.
+    #[test]
+    fn a_collect_past_the_limit_is_refused_before_the_list_grows() {
+        use grafeo_common::memory::buffer::BufferManager;
+        use grafeo_core::execution::memory::{OperatorMemory, OperatorMemoryContext};
+
+        let ctx = OperatorMemoryContext::new(BufferManager::with_budget(256 << 20))
+            .with_query_limit(64 << 10);
+        let mut sink = ResultSink::new(
+            QueryResult::new(vec!["value".to_string()]).unwrap(),
+            OperatorMemory::new(ctx).forced(),
+        );
+        let mut op = MockIntOperator::new((0..100_000).collect(), 256);
+        loop {
+            let chunk = op.next().unwrap().expect("the rows outgrow the limit");
+            let (len, capacity) = (sink.result.rows.len(), sink.result.rows.capacity());
+            if sink.collect(&chunk, usize::MAX).is_err() {
+                assert_eq!(sink.result.rows.len(), len, "no row was added");
+                assert_eq!(
+                    sink.result.rows.capacity(),
+                    capacity,
+                    "the list did not grow"
+                );
+                assert!(len > 0, "rows fit before the refusal");
+                break;
+            }
+            let list = sink.result.rows.capacity() * std::mem::size_of::<Vec<Value>>();
+            assert!(
+                sink.memory.bytes() >= list + sink.rows_bytes,
+                "the count covers the list and its rows: {} of {list} and {}",
+                sink.memory.bytes(),
+                sink.rows_bytes
+            );
         }
     }
 

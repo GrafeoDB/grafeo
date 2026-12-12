@@ -136,6 +136,10 @@ pub trait MemoryConsumer: Send + Sync {
 ///
 /// Lower values = evict first, higher values = evict last.
 pub mod priorities {
+    /// Deleted rows waiting for their reclamation: freeing them loses nothing, so they go
+    /// first.
+    pub const DEAD_ROWS: u8 = 5;
+
     /// Spill staging buffers - evict first (already written to disk).
     pub const SPILL_STAGING: u8 = 10;
 

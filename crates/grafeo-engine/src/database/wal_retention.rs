@@ -104,6 +104,11 @@ pub(crate) struct WalRetention {
     cdc_limited_warned: AtomicBool,
     #[cfg(feature = "cdc")]
     cdc_unreadable_warned: AtomicBool,
+    /// Held while the change data capture cursor moves, by an
+    /// acknowledgement or by a checkpoint past commits without events: one
+    /// at a time, and the highest wins.
+    #[cfg(feature = "cdc")]
+    cdc_ack: parking_lot::Mutex<()>,
     /// The pins of running backups and how far checkpoints removed the log:
     /// one lock, so a pin is never taken between a checkpoint's floor and
     /// its removal.
@@ -149,6 +154,8 @@ impl WalRetention {
             cdc_limited_warned: AtomicBool::new(false),
             #[cfg(feature = "cdc")]
             cdc_unreadable_warned: AtomicBool::new(false),
+            #[cfg(feature = "cdc")]
+            cdc_ack: parking_lot::Mutex::new(()),
             state: parking_lot::Mutex::new(RetentionState::default()),
         }
     }
@@ -225,6 +232,12 @@ impl WalRetention {
     #[cfg(feature = "cdc")]
     pub(super) fn first_cdc_unreadable(&self) -> bool {
         !self.cdc_unreadable_warned.swap(true, Ordering::Relaxed)
+    }
+
+    /// The lock a move of the change data capture cursor holds.
+    #[cfg(feature = "cdc")]
+    pub(super) fn cdc_ack(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.cdc_ack.lock()
     }
 }
 

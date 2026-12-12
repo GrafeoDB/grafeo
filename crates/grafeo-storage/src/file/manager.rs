@@ -31,9 +31,14 @@ use super::v3::header::{
     check_format_revision, new_database_id, slot_offset,
 };
 use super::v3::{CheckpointStats, CheckpointWriter, ChunkCipher, ImageReader};
+use grafeo_common::storage::{ChunkFetch, ChunkPlace};
+use std::sync::Arc;
 
 /// Size of a page (and of each header) in bytes, as a `usize`.
 const PAGE_BYTES: usize = 4096;
+
+/// Pages [`GrafeoFileManager::zero_unused_pages`] writes per call.
+const ZERO_BLOCK_PAGES: usize = 64;
 
 /// The values a checkpoint records in its database header. The manager adds
 /// the iteration, the root of the new image and the time.
@@ -133,8 +138,13 @@ fn skipped_kinds(skipped: &[SkippedEntry]) -> Vec<(u8, u8)> {
 pub struct GrafeoFileManager {
     /// Path to the `.grafeo` file.
     path: PathBuf,
-    /// Open file handle (read/write or read-only), which holds the lock.
-    file: Mutex<File>,
+    /// The file's handle and its lock, shared with every [`ChunkReader`]
+    /// (#713): the lock goes with the last share.
+    file: Arc<LockedFile>,
+    /// Serializes what touches the handle beyond a chunk fetch: image
+    /// switches, header writes, length changes, `copy_to`, `close`. Every
+    /// access is positioned, so a fetch takes no lock.
+    io: Mutex<()>,
     /// File header (read once on open, immutable afterwards).
     file_header: FileHeaderV3,
     /// The active image. Changed only while `file` is locked.
@@ -145,22 +155,116 @@ pub struct GrafeoFileManager {
     checkpoint_lock: Mutex<()>,
     /// What the last checkpoint of this manager wrote and reused.
     last_checkpoint: Mutex<Option<CheckpointStats>>,
-    /// Encrypts and decrypts the images (`None` for a plain file).
-    cipher: Option<ChunkCipher>,
+    /// Encrypts and decrypts the images (`None` for a plain file), shared
+    /// with every [`ChunkReader`].
+    cipher: Option<Arc<ChunkCipher>>,
     /// The free space a checkpoint leaves for the WAL beyond the file's
     /// size, in bytes (see [`set_checkpoint_headroom`](Self::set_checkpoint_headroom)).
     checkpoint_headroom: AtomicU64,
     /// The free-space probe failed once and said so: later failures skip
     /// the check without another warning.
     space_probe_warned: AtomicBool,
-    /// Why this manager takes no more checkpoints: an earlier one failed
-    /// between the start of its header write and that header's sync, so only
-    /// a reopen knows which image the file holds (see
+    /// Why this manager takes no more checkpoints, said as "after `what`":
+    /// an earlier one failed between the start of its header write and that
+    /// header's sync, so only a reopen knows which image the file holds, or
+    /// its image could not be read back, so the parts read from the file
+    /// keep the chunks they knew (see
     /// [`write_checkpoint`](Self::write_checkpoint)).
     outcome_unknown: Mutex<Option<(std::io::ErrorKind, String)>>,
-    /// Registers the file as open in this process while the manager lives,
-    /// so a second open of it can say so (see [`holder`](super::holder)).
+}
+
+/// The database file's handle and its lock (#713, H3): one owner, shared by
+/// the manager and every [`ChunkReader`], so the file stays locked while any
+/// of them can read it. The last share's drop unlocks it.
+struct LockedFile {
+    file: File,
+    path: PathBuf,
+    /// Set once the lock is released, so the drop does not release it again.
+    unlocked: AtomicBool,
+    /// Registers the file as open in this process while a share lives, so a
+    /// second open of it can say so (see [`holder`](super::holder)).
     _open_here: OpenHere,
+    /// A read of the file met damage, once, through the manager or a
+    /// [`ChunkReader`]: see
+    /// [`corruption_met`](GrafeoFileManager::corruption_met).
+    corruption_met: AtomicBool,
+}
+
+impl LockedFile {
+    /// Locks nothing: takes `file`, locked by the open, as the share's handle.
+    fn new(file: File, path: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            file,
+            path: path.to_path_buf(),
+            unlocked: AtomicBool::new(false),
+            _open_here: OpenHere::register(path),
+            corruption_met: AtomicBool::new(false),
+        })
+    }
+
+    /// Notes `error` when it is damage (see
+    /// [`corruption_met`](GrafeoFileManager::corruption_met)), and names this
+    /// file in it.
+    fn failed_read(&self, error: Error) -> Error {
+        if matches!(error, Error::Corruption(_) | Error::Serialization(_)) {
+            self.corruption_met.store(true, Ordering::Release);
+        }
+        error.in_file(&self.path)
+    }
+
+    /// Releases the lock, once.
+    fn unlock(&self) -> std::io::Result<()> {
+        if self.unlocked.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        FileExt::unlock(&self.file)
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        if let Err(error) = self.unlock() {
+            grafeo_warn!(
+                "could not unlock the database file {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Reads chunks of a database file after its open (#713): a share of the
+/// file and its lock, and the file's cipher. A store holds one, never the
+/// manager, so what holds the store keeps the file, not the checkpoint lock
+/// or the write paths.
+#[derive(Clone)]
+pub struct ChunkReader {
+    file: Arc<LockedFile>,
+    cipher: Option<Arc<ChunkCipher>>,
+}
+
+impl ChunkFetch for ChunkReader {
+    fn fetch(
+        &self,
+        section_type: grafeo_common::storage::SectionType,
+        meta: &grafeo_common::storage::ChunkMeta,
+        place: ChunkPlace,
+    ) -> Result<bytes::Bytes> {
+        super::v3::reader::fetch_stored(
+            &self.file.file,
+            self.cipher.as_deref(),
+            section_type,
+            meta,
+            place,
+        )
+    }
+
+    /// A failed load's error, once final (not a fetch the store retries
+    /// after a checkpoint moved the chunks): damage sets the manager's
+    /// [`corruption_met`](GrafeoFileManager::corruption_met), as a read
+    /// through the manager does.
+    fn in_file(&self, error: Error) -> Error {
+        self.file.failed_read(error)
+    }
 }
 
 impl GrafeoFileManager {
@@ -217,7 +321,7 @@ impl GrafeoFileManager {
         // take turns; it moves with the file to `path` and stays the
         // manager's exclusive lock.
         let creating = creating_path(&path);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -246,19 +350,19 @@ impl GrafeoFileManager {
             timestamp_ms: now_ms(),
             ..DbHeaderV3::default()
         };
-        write_page(&mut file, 0, &file_header.encode())?;
-        write_page(&mut file, slot_offset(0), &header.encode())?;
-        write_page(&mut file, slot_offset(1), &[0u8; PAGE_BYTES])?;
+        write_page(&file, 0, &file_header.encode())?;
+        write_page(&file, slot_offset(0), &header.encode())?;
+        write_page(&file, slot_offset(1), &[0u8; PAGE_BYTES])?;
         file.set_len(image_end(&runs)?)?;
         file.sync_all()?;
         maybe_crash("create:after_write");
         fs::rename(&creating, &path)?;
         sync_parent_dir(&path)?;
 
-        let open_here = OpenHere::register(&path);
         Ok(Self {
+            file: LockedFile::new(file, &path),
+            io: Mutex::new(()),
             path,
-            file: Mutex::new(file),
             file_header,
             active: Mutex::new(ActiveImage {
                 header,
@@ -268,11 +372,10 @@ impl GrafeoFileManager {
             read_only: false,
             checkpoint_lock: Mutex::new(()),
             last_checkpoint: Mutex::new(None),
-            cipher,
+            cipher: cipher.map(Arc::new),
             checkpoint_headroom: AtomicU64::new(0),
             space_probe_warned: AtomicBool::new(false),
             outcome_unknown: Mutex::new(None),
-            _open_here: open_here,
         })
     }
 
@@ -362,20 +465,19 @@ impl GrafeoFileManager {
             file
         };
         let (file_header, active, cipher) = read_active_image(&mut file, &path, cipher_for)?;
-        let open_here = OpenHere::register(&path);
         Ok(Self {
+            file: LockedFile::new(file, &path),
+            io: Mutex::new(()),
             path,
-            file: Mutex::new(file),
             file_header,
             active: Mutex::new(active),
             read_only,
             checkpoint_lock: Mutex::new(()),
             last_checkpoint: Mutex::new(None),
-            cipher,
+            cipher: cipher.map(Arc::new),
             checkpoint_headroom: AtomicU64::new(0),
             space_probe_warned: AtomicBool::new(false),
             outcome_unknown: Mutex::new(None),
-            _open_here: open_here,
         })
     }
 
@@ -452,7 +554,7 @@ impl GrafeoFileManager {
         sections: &[&dyn Section],
         header: &CheckpointHeader,
     ) -> Result<CheckpointStats> {
-        self.write_checkpoint_releasing(sections, sections.len(), || {}, header)
+        self.write_checkpoint_releasing(sections, sections.len(), || {}, |_| Ok(()), header)
     }
 
     /// Writes `sections` as [`write_checkpoint`](Self::write_checkpoint)
@@ -470,6 +572,9 @@ impl GrafeoFileManager {
         sections: &[&dyn Section],
         held: usize,
         release: impl FnOnce(),
+        published: impl FnOnce(
+            &grafeo_common::storage::PublishedImage<'_>,
+        ) -> std::result::Result<(), String>,
         header: &CheckpointHeader,
     ) -> Result<CheckpointStats> {
         if self.read_only {
@@ -477,7 +582,8 @@ impl GrafeoFileManager {
                 "cannot write a checkpoint: the database is open in read-only mode".to_string(),
             ));
         }
-        let mut file = self.file.lock();
+        let _io = self.io.lock();
+        let file: &File = &self.file.file;
         // Under the file lock: a checkpoint that poisons holds it.
         self.check_checkpoint_allowed()?;
         let (iteration, revision, slot, spared, active_root) = {
@@ -502,14 +608,13 @@ impl GrafeoFileManager {
         // length before the call: the new image's pages lie past it or in
         // pages no image uses, and a full disk gets its room back (#726).
         let written = (|| -> Result<_> {
-            let file: &File = &file;
             // The active image's pages are among `spared`, so a chunk the
             // sections reuse is never written over.
-            let active = ImageReader::open(file, active_root, self.cipher.as_ref()).ok();
+            let active = ImageReader::open(file, active_root, self.cipher.as_deref()).ok();
             let mut writer = CheckpointWriter::new(
                 file,
                 PageAllocator::from_used(spared)?,
-                self.cipher.as_ref(),
+                self.cipher.as_deref(),
             );
             if let Some(active) = &active {
                 writer = writer.following(
@@ -589,7 +694,7 @@ impl GrafeoFileManager {
         // From the header write to its sync, a failure leaves the outcome to
         // the reopen: this manager takes no more checkpoints.
         let header_synced = (|| -> Result<()> {
-            write_page(&mut file, slot_offset(next_slot), &next.encode())?;
+            write_page(file, slot_offset(next_slot), &next.encode())?;
             maybe_crash("checkpoint:after_header");
             maybe_fail("checkpoint:after_header")?;
             maybe_fail("checkpoint:header_sync")?;
@@ -602,7 +707,12 @@ impl GrafeoFileManager {
                 _ => std::io::ErrorKind::Other,
             };
             let reason = error.to_string();
-            *self.outcome_unknown.lock() = Some((kind, reason.clone()));
+            *self.outcome_unknown.lock() = Some((
+                kind,
+                format!(
+                    "one that failed between its header write and the header's sync ({reason})"
+                ),
+            ));
             return Err(Error::from(StorageError::CheckpointOutcomeUnknown(
                 format!(
                     "the checkpoint of {} failed between its header write and the header's sync \
@@ -623,6 +733,73 @@ impl GrafeoFileManager {
         };
         *self.last_checkpoint.lock() = Some(stats);
 
+        // The caller learns where the new image's chunks are before the
+        // trim cuts the old ones: a part read from the old image is read
+        // from the new one from here on (#713). An image that cannot be read
+        // back stops the checkpoint here: no part is remapped (each keeps the
+        // chunks it reads), the old image is neither cut nor reused, and the
+        // caller keeps the WAL; the manager takes no more checkpoints, and a
+        // reopen reads the new image.
+        maybe_crash("checkpoint:read_back");
+        let image = match maybe_fail("checkpoint:read_back")
+            .and_then(|()| ImageReader::open(file, root, self.cipher.as_deref()))
+        {
+            Ok(image) => image,
+            Err(error) => {
+                let kind = match &error {
+                    Error::Io(io) => io.kind(),
+                    _ => std::io::ErrorKind::Other,
+                };
+                let reason = error.to_string();
+                *self.outcome_unknown.lock() = Some((
+                    kind,
+                    format!("one whose image could not be read back ({reason})"),
+                ));
+                return Err(Error::from(StorageError::CheckpointOutcomeUnknown(
+                    format!(
+                        "the checkpoint of {} is written, but its image could not be read back \
+                         ({reason}): the database reads on from the chunks it knows; reopen the \
+                         database",
+                        self.path.display()
+                    ),
+                )));
+            }
+        };
+        let chunks = |section_type: grafeo_common::storage::SectionType| {
+            image
+                .section_source(section_type)
+                .map_or_else(Vec::new, |source| {
+                    source
+                        .chunks()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, meta)| source.place(index).map(|place| (*meta, place)))
+                        .collect()
+                })
+        };
+        // The parts take the new image's chunks; one on file it holds none
+        // for stops the checkpoint as an image not read back does.
+        let remapped = published(&grafeo_common::storage::PublishedImage {
+            image: ImageId {
+                database_id: self.file_header.database_id,
+                iteration: next_iteration,
+            },
+            chunks: &chunks,
+        });
+        if let Err(part) = remapped {
+            *self.outcome_unknown.lock() = Some((
+                std::io::ErrorKind::InvalidData,
+                format!("one whose image holds no chunks for {part}"),
+            ));
+            return Err(Error::from(StorageError::CheckpointOutcomeUnknown(
+                format!(
+                    "the checkpoint of {} is written, but its image holds no chunks for {part}: the \
+                 database reads on from the chunks it knows; reopen the database",
+                    self.path.display()
+                ),
+            )));
+        }
+
         // Drop the pages after the new image. A failed cut leaves them: the
         // next checkpoint cuts the file.
         maybe_crash("checkpoint:before_trim");
@@ -639,6 +816,77 @@ impl GrafeoFileManager {
         Ok(stats)
     }
 
+    /// Overwrites with zeros every page of the file that the active image
+    /// does not use, and returns the number of bytes it wrote that way.
+    ///
+    /// A checkpoint writes its image next to the previous one, so the pages
+    /// of earlier images keep their bytes, deleted values among them, until a
+    /// later image reuses them. This removes them.
+    ///
+    /// The active database header is first copied into the other slot and
+    /// synced: the other slot describes the previous image, whose pages are
+    /// about to be zeroed, and a reopen that finds the active slot damaged
+    /// falls back to it. A crash at any point leaves both slots describing
+    /// the active image, or the other slot still describing the previous one
+    /// with none of its pages zeroed yet, so the reopen finds a whole image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manager is read-only, when a checkpoint
+    /// failed with an unknown outcome (see
+    /// [`check_checkpoint_allowed`](Self::check_checkpoint_allowed)), or when
+    /// a write or a sync fails.
+    pub fn zero_unused_pages(&self) -> Result<u64> {
+        if self.read_only {
+            return Err(Error::Internal(
+                "cannot zero unused pages: the database is open in read-only mode".to_string(),
+            ));
+        }
+        let _io = self.io.lock();
+        let file: &File = &self.file.file;
+        self.check_checkpoint_allowed()?;
+        let (header, slot, runs) = {
+            let active = self.active.lock();
+            (active.header.clone(), active.slot, active.runs.clone())
+        };
+
+        write_page(file, slot_offset(1 - slot), &header.encode())?;
+        maybe_crash("zero_unused:after_header_copy");
+        maybe_fail("zero_unused:after_header_copy")?;
+        file.sync_all()?;
+        maybe_crash("zero_unused:after_header_sync");
+
+        let used = PageAllocator::from_used(runs)?;
+        let mut unused = used.free_runs();
+        let length = file.metadata()?.len();
+        let length_pages = length.div_ceil(PAGE_SIZE);
+        if length_pages > used.end_page() {
+            unused.push(PageRun {
+                first: used.end_page(),
+                count: length_pages - used.end_page(),
+            });
+        }
+        let block = vec![0u8; ZERO_BLOCK_PAGES * PAGE_BYTES];
+        let mut zeroed = 0u64;
+        for run in unused {
+            let mut offset = run.offset()?;
+            // The last page of the file may be short: never grow the file.
+            let end = (run.end()? * PAGE_SIZE).min(length);
+            while offset < end {
+                let bytes =
+                    usize::try_from(end - offset).map_or(block.len(), |left| left.min(block.len()));
+                write_page(file, offset, &block[..bytes])?;
+                maybe_crash("zero_unused:after_write");
+                maybe_fail("zero_unused:after_write")?;
+                offset += bytes as u64;
+                zeroed += bytes as u64;
+            }
+        }
+        file.sync_all()?;
+        maybe_crash("zero_unused:after_sync");
+        Ok(zeroed)
+    }
+
     /// Refuses a checkpoint after one whose outcome is unknown (it failed
     /// between its header write and the header's sync): only a reopen knows
     /// which image the file holds.
@@ -649,11 +897,10 @@ impl GrafeoFileManager {
     /// and asking for a reopen.
     pub fn check_checkpoint_allowed(&self) -> Result<()> {
         match &*self.outcome_unknown.lock() {
-            Some((_, reason)) => Err(Error::from(StorageError::CheckpointOutcomeUnknown(
+            Some((_, after)) => Err(Error::from(StorageError::CheckpointOutcomeUnknown(
                 format!(
-                    "the database file {} takes no more checkpoints after one that failed \
-                 between its header write and the header's sync ({reason}): reopen the \
-                 database",
+                    "the database file {} takes no more checkpoints after {after}: reopen the \
+                     database",
                     self.path.display()
                 ),
             ))),
@@ -702,7 +949,7 @@ impl GrafeoFileManager {
     /// [`StorageFull`](std::io::ErrorKind::StorageFull), and the error of
     /// reading the file's length.
     pub fn check_checkpoint_space(&self) -> Result<()> {
-        let length = self.file.lock().metadata()?.len();
+        let length = self.file.file.metadata()?.len();
         self.check_free_space(length)
     }
 
@@ -802,13 +1049,30 @@ impl GrafeoFileManager {
     /// long as it takes to read its root) is the order of `write_checkpoint`.
     ///
     /// Damage found in the image, by the reader or by `read`, names this
-    /// file.
+    /// file; it and an undecodable section set
+    /// [`corruption_met`](Self::corruption_met).
     fn with_active_reader<T>(&self, read: impl FnOnce(&ImageReader<'_>) -> Result<T>) -> Result<T> {
-        let file = self.file.lock();
+        let _io = self.io.lock();
+        let file = &self.file.file;
         let root = self.active.lock().header.root;
-        let reader = ImageReader::open(&file, root, self.cipher.as_ref())
-            .map_err(|error| error.in_file(&self.path))?;
-        read(&reader).map_err(|error| error.in_file(&self.path))
+        ImageReader::open(file, root, self.cipher.as_deref())
+            .and_then(|reader| read(&reader))
+            .map_err(|error| self.file.failed_read(error))
+    }
+
+    /// Whether a read of the image met damage since the manager opened the
+    /// file, through the manager or a part's load through a
+    /// [`ChunkReader`]: a [`Corruption`], or a [`Serialization`] error from a section
+    /// whose bytes do not decode (damage behind a valid checksum, which a
+    /// reader cannot tell from a newer release's bytes). It stays set:
+    /// whoever writes what it rebuilt on its own, rather than what a user
+    /// changed, holds off.
+    ///
+    /// [`Corruption`]: grafeo_common::utils::error::Error::Corruption
+    /// [`Serialization`]: grafeo_common::utils::error::Error::Serialization
+    #[must_use]
+    pub fn corruption_met(&self) -> bool {
+        self.file.corruption_met.load(Ordering::Acquire)
     }
 
     /// Returns the path for the sidecar WAL directory.
@@ -938,8 +1202,7 @@ impl GrafeoFileManager {
     ///
     /// Returns an error if the file metadata cannot be read.
     pub fn file_size(&self) -> Result<u64> {
-        let file = self.file.lock();
-        let metadata = file.metadata()?;
+        let metadata = self.file.file.metadata()?;
         Ok(metadata.len())
     }
 
@@ -950,8 +1213,8 @@ impl GrafeoFileManager {
     /// Returns an error if sync fails.
     pub fn sync(&self) -> Result<()> {
         if !self.read_only {
-            let file = self.file.lock();
-            file.sync_all()?;
+            let _io = self.io.lock();
+            self.file.file.sync_all()?;
         }
         Ok(())
     }
@@ -966,35 +1229,51 @@ impl GrafeoFileManager {
     ///
     /// Returns an error if the read or write fails.
     pub fn copy_to(&self, dest: &Path) -> Result<u64> {
-        let mut file = self.file.lock();
-        file.seek(SeekFrom::Start(0))?;
-
+        /// The bytes one positioned read copies.
+        const BLOCK: u64 = 1 << 20;
+        let _io = self.io.lock();
+        let file = &self.file.file;
+        let length = file.metadata()?.len();
         let mut dest_file = fs::File::create(dest)?;
-        let bytes = std::io::copy(&mut *file, &mut dest_file).map_err(Error::Io)?;
+        let mut offset = 0;
+        while offset < length {
+            let block = usize::try_from((length - offset).min(BLOCK))
+                .map_err(|_| Error::Internal("a copy block past usize".to_string()))?;
+            dest_file.write_all(&super::v3::reader::read_at(file, offset, block)?)?;
+            offset += BLOCK.min(length - offset);
+        }
         dest_file.sync_all()?;
-        Ok(bytes)
+        Ok(length)
     }
 
-    /// Releases the file lock and syncs.
+    /// A reader of the file's chunks, sharing the file and its lock (#713):
+    /// while it lives, the file stays locked, past this manager's `close()`
+    /// and drop.
+    #[must_use]
+    pub fn chunk_reader(&self) -> ChunkReader {
+        ChunkReader {
+            file: Arc::clone(&self.file),
+            cipher: self.cipher.clone(),
+        }
+    }
+
+    /// Syncs the file and, when no [`ChunkReader`] shares it, releases its
+    /// lock; otherwise the last reader's drop releases it.
     ///
     /// # Errors
     ///
     /// Returns an error if sync or unlock fails.
     pub fn close(&self) -> Result<()> {
-        let file = self.file.lock();
+        let _io = self.io.lock();
         if !self.read_only {
-            file.sync_all()?;
+            self.file.file.sync_all()?;
         }
-        file.unlock()
-            .map_err(|e| Error::Internal(format!("failed to unlock database file: {e}")))?;
+        if Arc::strong_count(&self.file) == 1 {
+            self.file
+                .unlock()
+                .map_err(|e| Error::Internal(format!("failed to unlock database file: {e}")))?;
+        }
         Ok(())
-    }
-}
-
-impl Drop for GrafeoFileManager {
-    fn drop(&mut self) {
-        // Best effort: closing the file, right after, releases the lock too.
-        let _ = self.file.lock().unlock();
     }
 }
 
@@ -1192,11 +1471,9 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` at `offset`.
-fn write_page(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(bytes)?;
-    Ok(())
+/// Writes `bytes` at `offset`, positioned: no write moves a shared cursor.
+fn write_page(file: &File, offset: u64, bytes: &[u8]) -> Result<()> {
+    super::v3::writer::write_at(file, offset, bytes)
 }
 
 /// The end of the last page an image uses, where the file is cut.
@@ -1402,7 +1679,6 @@ mod tests {
 
     /// The bytes of the database file, read through the locked handle
     /// (reading the path directly fails on Windows while it is locked).
-    #[cfg(feature = "testing-crash-injection")]
     fn file_bytes(manager: &GrafeoFileManager, dir: &TempDir) -> Vec<u8> {
         let copy = dir.path().join("copy.bin");
         manager.copy_to(&copy).unwrap();
@@ -1410,7 +1686,6 @@ mod tests {
     }
 
     /// The pages the image rooted at `root` uses, read from a copy of the file.
-    #[cfg(feature = "testing-crash-injection")]
     fn image_runs(
         bytes: &[u8],
         root: super::super::v3::header::BlockRef,
@@ -1440,7 +1715,6 @@ mod tests {
 
     /// Asserts that every page of `runs` holds the same bytes in `now` as in
     /// `before` (a file cut inside a run fails too).
-    #[cfg(feature = "testing-crash-injection")]
     fn assert_runs_unchanged(now: &[u8], before: &[u8], runs: &[PageRun], what: &str) {
         for run in runs {
             let start = usize::try_from(run.offset().unwrap()).unwrap();
@@ -1990,7 +2264,7 @@ mod tests {
             root,
             ..DbHeaderV3::default()
         };
-        write_page(&mut file, slot_offset(1), &next.encode()).unwrap();
+        write_page(&file, slot_offset(1), &next.encode()).unwrap();
         file.sync_all().unwrap();
         ImageReader::open(&file, root, None)
             .unwrap()
@@ -2318,10 +2592,11 @@ mod tests {
     ) -> (usize, usize) {
         use grafeo_common::testing::crash::{CrashResult, with_crash_at};
 
-        const POINTS: [&str; 4] = [
+        const POINTS: [&str; 5] = [
             "checkpoint:after_chunks",
             "checkpoint:after_data_sync",
             "checkpoint:after_header",
+            "checkpoint:read_back",
             "checkpoint:before_trim",
         ];
         let mut sizes = (0, 0);
@@ -2718,6 +2993,50 @@ mod tests {
             );
             checkpoint(&reopened, &[fixed(SectionType::LpgStore, "Rome")], 5).unwrap();
         }
+    }
+
+    /// An image that cannot be read back after its header's sync stops the checkpoint there
+    /// (#713): the call returns S008 naming the read-back, the new image is active, the manager
+    /// refuses every later checkpoint until a reopen and writes nothing more, and the reopen
+    /// reads the new image.
+    #[cfg(feature = "testing-crash-injection")]
+    #[test]
+    fn an_image_that_cannot_be_read_back_stops_the_checkpoint() {
+        let point = "checkpoint:read_back";
+        let (manager, dir, result) =
+            checkpoint_failing_at(point, &[fixed(SectionType::LpgStore, "Paris")]);
+        let path = dir.path().join("db.grafeo");
+        let error = result.expect_err(point);
+        assert!(is_outcome_unknown(&error), "{error:?}");
+        assert_eq!(error.error_code().as_str(), "GRAFEO-S008");
+        assert!(
+            error.to_string().contains("read back") && error.to_string().contains(point),
+            "names the read-back: {error}"
+        );
+        assert_eq!(manager.active_header().epoch, 3, "the new image is active");
+
+        let length = std::fs::metadata(&path).unwrap().len();
+        let refused = checkpoint(&manager, &[fixed(SectionType::LpgStore, "Rome")], 4)
+            .expect_err("a later checkpoint is refused");
+        assert!(is_outcome_unknown(&refused), "{refused:?}");
+        assert!(
+            refused.to_string().contains("read back"),
+            "names the cause: {refused}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            length,
+            "the refused checkpoint wrote nothing"
+        );
+
+        drop(manager);
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert_eq!(
+            read(&reopened, SectionType::LpgStore).as_deref(),
+            Some(&b"Paris"[..]),
+            "the reopen reads the new image"
+        );
+        checkpoint(&reopened, &[fixed(SectionType::LpgStore, "Rome")], 5).unwrap();
     }
 
     /// `create_with_id` writes the given id into the file header, and both
@@ -3699,5 +4018,479 @@ mod tests {
         let chunks = stored_chunks(&reopened);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].1, vec![7u8; 3 * 4096]);
+    }
+
+    /// A fetch reads at its chunk's place and moves no shared cursor, so it needs no lock of the
+    /// manager (#713): while threads fetch every chunk of the active image without pause through
+    /// the manager's chunk reader,
+    /// checkpoints that reuse those chunks write their headers and `copy_to` copies the file.
+    /// Every fetch returns its chunk's bytes, every copy opens with the image it copied, and the
+    /// file reopens with the last checkpoint's header and chunks. On Windows a read moves the
+    /// handle's file pointer, so a header written or a copy taken through that pointer would land
+    /// at a fetch's offset.
+    #[test]
+    fn fetches_run_beside_header_writes_and_copies() {
+        use grafeo_common::storage::section::{ChunkFetch, ChunkPlace};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = test_dir();
+        let path = dir.path().join("fetch.grafeo");
+        let manager = Arc::new(GrafeoFileManager::create(&path, None).unwrap());
+        // Distinct bytes per chunk, three pages each: a fetch at the wrong offset fails its CRC.
+        let chunk_len = usize::try_from(3 * PAGE_SIZE).unwrap();
+        let chunks: Vec<(u32, &'static [u8])> = (1..=8u32)
+            .map(|column| {
+                let bytes: &'static [u8] =
+                    Box::leak(vec![u8::try_from(column).unwrap(); chunk_len].into_boxed_slice());
+                (column, bytes)
+            })
+            .collect();
+        let section = Reusing {
+            version: 4,
+            chunks: chunks.clone(),
+            reuse: (1..=8).collect(),
+        };
+        manager
+            .write_checkpoint(&[&section as &dyn Section], &header(1))
+            .unwrap();
+        let expected: Vec<(u32, Vec<u8>)> = chunks
+            .iter()
+            .map(|(column, bytes)| (*column, bytes.to_vec()))
+            .collect();
+        let placed: Vec<(ChunkMeta, ChunkPlace, Vec<u8>)> = manager
+            .with_active_reader(|reader| {
+                let section = reader.section(SectionType::LpgStore).unwrap();
+                Ok((0..section.chunks().len())
+                    .map(|index| {
+                        (
+                            section.chunks()[index],
+                            section.place(index).expect("a file's chunk has a place"),
+                            section.fetch(index).unwrap().to_vec(),
+                        )
+                    })
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(placed.len(), 8);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let fetchers: Vec<_> = (0..3)
+            .map(|_| {
+                // The reader a store holds: the file and its cipher, shared with the manager.
+                let reader = manager.chunk_reader();
+                let placed = placed.clone();
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut fetched = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for (meta, place, bytes) in &placed {
+                            let got = reader
+                                .fetch(SectionType::LpgStore, meta, *place)
+                                .unwrap_or_else(|error| panic!("{meta:?}: {error}"));
+                            assert_eq!(&got[..], &bytes[..], "{meta:?}");
+                            fetched += 1;
+                        }
+                    }
+                    fetched
+                })
+            })
+            .collect();
+
+        let mut epoch = 1;
+        for round in 0..40u64 {
+            epoch = round + 2;
+            let stats = manager
+                .write_checkpoint(&[&section as &dyn Section], &header(epoch))
+                .unwrap();
+            assert_eq!(
+                (
+                    stats.chunks_written,
+                    stats.chunks_reused,
+                    stats.chunks_moved
+                ),
+                (0, 8, 0),
+                "round {round}: every chunk stays where the fetches read it"
+            );
+            if round % 8 == 0 {
+                let copy = dir.path().join(format!("copy-{round}.grafeo"));
+                manager.copy_to(&copy).unwrap();
+                let opened = GrafeoFileManager::open_read_only(&copy, None).unwrap();
+                assert_eq!(opened.active_header().epoch, epoch, "copy {round}");
+                let copied: Vec<(u32, Vec<u8>)> = stored_chunks(&opened)
+                    .into_iter()
+                    .map(|(column, bytes, _)| (column, bytes))
+                    .collect();
+                assert_eq!(copied, expected, "copy {round}");
+                opened.close().unwrap();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for fetcher in fetchers {
+            assert!(fetcher.join().unwrap() > 0, "every fetcher fetched");
+        }
+        manager.close().unwrap();
+        drop(manager);
+
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert_eq!(reopened.active_header().epoch, epoch);
+        let read: Vec<(u32, Vec<u8>)> = stored_chunks(&reopened)
+            .into_iter()
+            .map(|(column, bytes, _)| (column, bytes))
+            .collect();
+        assert_eq!(read, expected);
+    }
+
+    /// A chunk reader held past the manager's `close()` keeps the file locked (#713, H3): the
+    /// close syncs and returns `Ok`, a second open fails as locked while the reader reads on, and
+    /// dropping the reader releases the lock.
+    #[test]
+    fn a_held_chunk_reader_keeps_the_file_locked_past_close() {
+        static BYTES: [u8; 4096] = [5; 4096];
+        let dir = test_dir();
+        let path = dir.path().join("held.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        let section = Reusing {
+            version: 4,
+            chunks: vec![(1, &BYTES[..])],
+            reuse: Vec::new(),
+        };
+        manager
+            .write_checkpoint(&[&section as &dyn Section], &header(1))
+            .unwrap();
+        let (meta, place) = manager
+            .with_active_reader(|reader| {
+                let section = reader.section(SectionType::LpgStore).unwrap();
+                Ok((
+                    section.chunks()[0],
+                    section.place(0).expect("a file's chunk has a place"),
+                ))
+            })
+            .unwrap();
+
+        let reader = manager.chunk_reader();
+        manager.close().unwrap();
+        drop(manager);
+        let Err(locked) = GrafeoFileManager::open(&path, None) else {
+            panic!("a second open succeeded: the reader holds the lock");
+        };
+        assert!(locked.to_string().contains("locked"), "{locked}");
+        let fetched = reader.fetch(SectionType::LpgStore, &meta, place).unwrap();
+        assert_eq!(&fetched[..], &BYTES[..], "the reader reads on");
+
+        drop(reader);
+        GrafeoFileManager::open(&path, None)
+            .expect("dropping the reader released the lock")
+            .close()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_corruption_a_read_meets_latches_the_manager() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &[fixed(SectionType::Catalog, "Gus")], 1).unwrap();
+        assert!(!manager.corruption_met());
+        manager.read_image(|_| Ok(())).unwrap();
+        manager
+            .read_image(|_| Err::<(), _>(Error::Internal("not damage".to_string())))
+            .unwrap_err();
+        assert!(!manager.corruption_met(), "only damage latches");
+        manager
+            .read_image(|_| Err::<(), _>(Error::corruption("damage")))
+            .unwrap_err();
+        assert!(manager.corruption_met());
+
+        // A section's bytes that do not decode: damage behind a valid
+        // checksum, or a newer release's bytes, which a reader cannot tell
+        // apart.
+        let fresh = test_dir();
+        let fresh_path = fresh.path().join("lyon.grafeo");
+        let fresh_manager = GrafeoFileManager::create(&fresh_path, None).unwrap();
+        fresh_manager
+            .read_image(|_| {
+                Err::<(), _>(Error::Serialization(
+                    "a chunk that does not decode".to_string(),
+                ))
+            })
+            .unwrap_err();
+        assert!(
+            fresh_manager.corruption_met(),
+            "an undecodable section latches"
+        );
+        manager.read_image(|_| Ok(())).unwrap();
+        assert!(manager.corruption_met(), "it stays");
+        drop(manager);
+
+        // A damaged chunk, met by a read of the reopened file.
+        let chunk = page_holding(&fs::read(&path).unwrap(), b"Gus");
+        overwrite(&path, chunk, b"g");
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert!(!reopened.corruption_met(), "the open read no chunk");
+        raw_section(&reopened, SectionType::Catalog).unwrap_err();
+        assert!(reopened.corruption_met());
+    }
+
+    /// A part's load through a [`ChunkReader`] that meets damage sets the manager's latch, as a
+    /// read through the manager does: the store fetches through the reader and, once a load
+    /// failed for good, hands its error to the reader's `in_file`.
+    #[test]
+    fn a_chunk_readers_load_that_meets_damage_latches_the_manager() {
+        use grafeo_common::storage::section::ChunkFetch;
+
+        let dir = test_dir();
+        let path = dir.path().join("nantes.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &[fixed(SectionType::Catalog, "Beatrix")], 1).unwrap();
+        let (meta, place) = manager
+            .with_active_reader(|reader| {
+                let section = reader.section(SectionType::Catalog).unwrap();
+                Ok((section.chunks()[0], section.place(0).unwrap()))
+            })
+            .unwrap();
+        let load = |reader: &ChunkReader| {
+            reader
+                .fetch(SectionType::Catalog, &meta, place)
+                .map_err(|error| reader.in_file(error))
+        };
+        let reader = manager.chunk_reader();
+        load(&reader).unwrap();
+        let _ = reader.in_file(Error::Internal("not damage".to_string()));
+        assert!(!manager.corruption_met(), "only damage latches");
+        drop(reader);
+        drop(manager);
+
+        let chunk = page_holding(&fs::read(&path).unwrap(), b"Beatrix");
+        overwrite(&path, chunk, b"b");
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert!(!reopened.corruption_met(), "the open read no chunk");
+        let reader = reopened.chunk_reader();
+        let error = load(&reader).unwrap_err();
+        assert!(matches!(error, Error::Corruption(_)), "{error}");
+        assert!(reopened.corruption_met(), "the reader's load latches");
+    }
+
+    /// Whether `needle` occurs anywhere in `bytes`.
+    fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+        bytes.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// An image whose pages the next one leaves behind: a large section, and
+    /// a name only it holds.
+    fn earlier_image() -> [Fixed; 2] {
+        [
+            fixed(SectionType::Catalog, "Shosanna"),
+            fixed(SectionType::LpgStore, vec![88u8; 300 * 1024]),
+        ]
+    }
+
+    fn later_image() -> [Fixed; 2] {
+        [
+            fixed(SectionType::Catalog, "Gus"),
+            fixed(SectionType::LpgStore, "Paris"),
+        ]
+    }
+
+    #[test]
+    fn zeroing_the_unused_pages_leaves_no_byte_of_an_earlier_image() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &earlier_image(), 1).unwrap();
+        checkpoint(&manager, &later_image(), 2).unwrap();
+        let before = file_bytes(&manager, &dir);
+        assert!(
+            holds(&before, b"Shosanna"),
+            "the earlier image's pages keep their bytes after a checkpoint"
+        );
+
+        let zeroed = manager.zero_unused_pages().unwrap();
+        let after = file_bytes(&manager, &dir);
+        assert!(!holds(&after, b"Shosanna"), "the earlier image is gone");
+        assert!(zeroed >= 300 * 1024, "zeroed {zeroed} bytes");
+        assert_eq!(after.len(), before.len(), "the file keeps its length");
+        let (slot, header) = active_slot_of(&after);
+        assert_eq!(header, manager.active_header());
+        let runs = image_runs(&before, header.root, &dir);
+        assert_runs_unchanged(&after, &before, &runs, "the active image");
+        let active = usize::try_from(slot_offset(slot)).unwrap();
+        assert_eq!(
+            after[active..active + PAGE_BYTES],
+            before[active..active + PAGE_BYTES],
+            "the active slot is not written"
+        );
+        for section in later_image() {
+            assert_eq!(
+                read(&manager, section.section_type).as_deref(),
+                Some(section.data.as_slice())
+            );
+        }
+        drop(manager);
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert_eq!(
+            read(&reopened, SectionType::Catalog).as_deref(),
+            Some(&b"Gus"[..])
+        );
+    }
+
+    #[test]
+    fn after_zeroing_both_header_slots_open_the_active_image() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &earlier_image(), 1).unwrap();
+        checkpoint(&manager, &later_image(), 2).unwrap();
+        manager.zero_unused_pages().unwrap();
+        let bytes = file_bytes(&manager, &dir);
+        let (slot, header) = active_slot_of(&bytes);
+        let other = DbHeaderV3::decode(slot_bytes(&bytes, 1 - slot));
+        assert!(
+            matches!(&other, HeaderSlot::Valid(copy) if *copy == header),
+            "the other slot describes the active image: {other:?}"
+        );
+        drop(manager);
+
+        overwrite(&path, slot_offset(slot) + 8, &[0xA5; 16]);
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        assert_eq!(
+            read(&reopened, SectionType::Catalog).as_deref(),
+            Some(&b"Gus"[..])
+        );
+        assert_eq!(
+            read(&reopened, SectionType::LpgStore).as_deref(),
+            Some(&b"Paris"[..])
+        );
+    }
+
+    #[test]
+    fn a_read_only_manager_zeroes_nothing() {
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &earlier_image(), 1).unwrap();
+        checkpoint(&manager, &later_image(), 2).unwrap();
+        drop(manager);
+        let before = fs::read(&path).unwrap();
+        let reader = GrafeoFileManager::open_read_only(&path, None).unwrap();
+        assert!(reader.zero_unused_pages().is_err());
+        drop(reader);
+        assert!(fs::read(&path).unwrap() == before, "the file is unchanged");
+    }
+
+    /// A checkpoint whose cut fails leaves the previous image's pages after
+    /// the new image's end: they are zeroed too, and the file keeps its
+    /// length.
+    #[cfg(feature = "testing-crash-injection")]
+    #[test]
+    fn zeroing_reaches_the_pages_after_the_image_a_failed_cut_left() {
+        use grafeo_common::testing::crash::with_failure_at_point;
+
+        let dir = test_dir();
+        let path = dir.path().join("lyon.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(
+            &manager,
+            &[fixed(SectionType::LpgStore, vec![19u8; 100 * 1024])],
+            1,
+        )
+        .unwrap();
+        checkpoint(&manager, &earlier_image(), 2).unwrap();
+        // The checkpoint fails before its cut.
+        with_failure_at_point("checkpoint:before_trim", || {
+            checkpoint(&manager, &later_image(), 3)
+        })
+        .unwrap();
+        let before = file_bytes(&manager, &dir);
+        let (_, header) = active_slot_of(&before);
+        let end = image_end(&image_runs(&before, header.root, &dir)).unwrap();
+        let end = usize::try_from(end).unwrap();
+        assert!(
+            before.len() > end && before[end..].iter().any(|&byte| byte != 0),
+            "earlier images lie after the new one's end"
+        );
+
+        manager.zero_unused_pages().unwrap();
+        let after = file_bytes(&manager, &dir);
+        assert!(
+            after[end..].iter().all(|&byte| byte == 0),
+            "the tail is zeroed"
+        );
+        assert!(!holds(&after, b"Shosanna"));
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            read(&manager, SectionType::Catalog).as_deref(),
+            Some(&b"Gus"[..])
+        );
+    }
+
+    /// A crash at any point of the zeroing leaves a file that opens the
+    /// active image, from either header slot. The database is built outside
+    /// the crash, and the on-disk state is checked before the reopen.
+    ///
+    /// In-process injection keeps every write in the page cache, so this
+    /// checks the order of the writes, not their durability.
+    #[cfg(feature = "testing-crash-injection")]
+    #[test]
+    fn a_crash_while_zeroing_leaves_a_file_that_opens_the_active_image() {
+        use grafeo_common::testing::crash::{CrashResult, with_crash_at};
+
+        let mut crash_after = 1;
+        loop {
+            let what = format!("crash at point {crash_after}");
+            let dir = test_dir();
+            let path = dir.path().join("lyon.grafeo");
+            let manager = GrafeoFileManager::create(&path, None).unwrap();
+            checkpoint(&manager, &earlier_image(), 1).unwrap();
+            checkpoint(&manager, &later_image(), 2).unwrap();
+            let before = file_bytes(&manager, &dir);
+            let (slot, header) = active_slot_of(&before);
+            let runs = image_runs(&before, header.root, &dir);
+
+            let target = AssertUnwindSafe(&manager);
+            let completed = match with_crash_at(crash_after, move || target.zero_unused_pages()) {
+                CrashResult::Crashed => false,
+                CrashResult::Completed(outcome) => {
+                    outcome.unwrap();
+                    true
+                }
+                _ => unreachable!(),
+            };
+            drop(manager);
+
+            let now = fs::read(&path).unwrap();
+            assert_eq!(now.len(), before.len(), "{what}: the length");
+            assert!(
+                slot_bytes(&now, slot) == slot_bytes(&before, slot),
+                "{what}: the active slot was written"
+            );
+            assert_runs_unchanged(&now, &before, &runs, &what);
+            let other = DbHeaderV3::decode(slot_bytes(&now, 1 - slot));
+            assert!(
+                matches!(&other, HeaderSlot::Valid(copy) if *copy == header),
+                "{what}: the other slot is copied before any page is zeroed"
+            );
+            // Either slot alone opens the active image.
+            for damaged in [slot, 1 - slot] {
+                let copy = dir.path().join(format!("damaged-{damaged}.grafeo"));
+                fs::write(&copy, &now).unwrap();
+                overwrite(&copy, slot_offset(damaged) + 8, &[0xA5; 16]);
+                let reopened = GrafeoFileManager::open(&copy, None).unwrap();
+                assert_eq!(
+                    read(&reopened, SectionType::Catalog).as_deref(),
+                    Some(&b"Gus"[..]),
+                    "{what}, slot {damaged} damaged"
+                );
+            }
+            if completed {
+                assert!(
+                    crash_after > 3,
+                    "{what}: the zeroing has more than three points"
+                );
+                assert!(!holds(&now, b"Shosanna"), "{what}");
+                break;
+            }
+            crash_after += 1;
+        }
     }
 }

@@ -83,6 +83,7 @@ use grafeo_common::utils::hash::FxHashMap;
 use super::adjacency::{Adjacency, Adjacent};
 use super::adjacency_chunk;
 use super::checkpoint::{CheckpointSnapshot, GraphMarks, Marks};
+use super::residency::{ChunkRef, ChunkRefs, Missing, PartKind, ReadError};
 use super::{
     ABSENT, IncomingEdges, Inner, LabelIds, PENDING, ROWS_PER_GROUP, Read, RowGroupStore,
     RowVersion, locate,
@@ -102,8 +103,8 @@ const META_LAYOUT: u8 = 2;
 /// Column 0 of the node structure namespace: which rows are nodes.
 const COLUMN_EXISTS: u32 = 0;
 /// The edge structure's columns.
-const COLUMN_SOURCE: u32 = 1;
-const COLUMN_TARGET: u32 = 2;
+pub(super) const COLUMN_SOURCE: u32 = 1;
+pub(super) const COLUMN_TARGET: u32 = 2;
 const COLUMN_EDGE_TYPE: u32 = 3;
 /// The `History` columns of the node and edge structure: the rows'
 /// versions, and (nodes only) the label sets label writes replaced.
@@ -639,20 +640,27 @@ fn write_adjacency(
 
 impl Inner {
     /// A node's edges in one direction that the window writes, sorted.
-    fn written_adjacency(&self, id: u64, outgoing: bool, window: Window) -> Vec<Adjacent> {
-        let Some((group, row)) = self.node(id) else {
-            return Vec::new();
+    fn written_adjacency(
+        &self,
+        id: u64,
+        outgoing: bool,
+        window: Window,
+    ) -> std::result::Result<Vec<Adjacent>, Missing> {
+        let Some((group, row)) = self.node(id)? else {
+            return Ok(Vec::new());
         };
-        let mut list: Vec<Adjacent> = group
-            .adjacency(outgoing)
-            .of(row)
-            .filter(|adjacent| {
-                self.edge(adjacent.edge)
-                    .is_some_and(|(group, row)| window.last(group.version(row)).is_some())
-            })
-            .collect();
+        let mut list = Vec::new();
+        for adjacent in group.adjacency(outgoing)?.of(row) {
+            let written = match self.edge(adjacent.edge)? {
+                Some((group, row)) => window.last(group.version(row)?).is_some(),
+                None => false,
+            };
+            if written {
+                list.push(adjacent);
+            }
+        }
         list.sort_unstable();
-        list
+        Ok(list)
     }
 
     /// The adjacency lists of the rows `written` of one file row group from
@@ -663,29 +671,34 @@ impl Inner {
         group_start: u64,
         outgoing: bool,
         window: Window,
-    ) -> Vec<(u32, Vec<Adjacent>)> {
-        written
-            .iter()
-            .map(|(id, _)| {
-                (
+    ) -> std::result::Result<Vec<(u32, Vec<Adjacent>)>, Missing> {
+        let mut lists = Vec::new();
+        for (id, _) in written {
+            let list = self.written_adjacency(*id, outgoing, window)?;
+            if !list.is_empty() {
+                lists.push((
                     u32::try_from(id - group_start).expect("a row below the row cap"),
-                    self.written_adjacency(*id, outgoing, window),
-                )
-            })
-            .filter(|(_, list)| !list.is_empty())
-            .collect()
+                    list,
+                ));
+            }
+        }
+        Ok(lists)
     }
 
     /// The history cells of the node rows `written`: each row's versions,
     /// label and value chains in the window, for the rows with any.
-    fn node_history(&self, written: &[(u64, u64)], window: Window) -> History<NodeHistoryCells> {
+    fn node_history(
+        &self,
+        written: &[(u64, u64)],
+        window: Window,
+    ) -> std::result::Result<History<NodeHistoryCells>, Missing> {
         let mut history = History {
             keys: BTreeSet::new(),
             cells: Vec::new(),
         };
         for &(id, last) in written {
-            let (group, row) = self.node(id).expect("a row it listed");
-            let versions = window.versions_cell(group.version(row));
+            let (group, row) = self.node(id)?.expect("a row it listed");
+            let versions = window.versions_cell(group.version(row)?);
             let labels = if group.label_updates.is_empty() {
                 None
             } else {
@@ -708,19 +721,23 @@ impl Inner {
                 history.cells.push((id, versions, labels, values));
             }
         }
-        history
+        Ok(history)
     }
 
     /// The history cells of the edge rows `written`: each row's versions and
     /// value chains in the window, for the rows with any.
-    fn edge_history(&self, written: &[(u64, u64)], window: Window) -> History<EdgeHistoryCells> {
+    fn edge_history(
+        &self,
+        written: &[(u64, u64)],
+        window: Window,
+    ) -> std::result::Result<History<EdgeHistoryCells>, Missing> {
         let mut history = History {
             keys: BTreeSet::new(),
             cells: Vec::new(),
         };
         for &(id, last) in written {
-            let (group, row) = self.edge(id).expect("a row it listed");
-            let versions = window.versions_cell(group.version(row));
+            let (group, row) = self.edge(id)?.expect("a row it listed");
+            let versions = window.versions_cell(group.version(row)?);
             let values: FxHashMap<u32, Value> = group
                 .columns
                 .keys()
@@ -736,7 +753,7 @@ impl Inner {
                 history.cells.push((id, versions, values));
             }
         }
-        history
+        Ok(history)
     }
 
     /// Refuses a value a file cannot hold: one that nests lists, maps and
@@ -779,7 +796,7 @@ impl Inner {
         group_start: u64,
         window: Window,
         adjacency: WrittenAdjacency,
-    ) -> Result<NodeRows> {
+    ) -> std::result::Result<NodeRows, ReadError> {
         let mut rows = NodeRows {
             labels: BTreeSet::new(),
             keys: BTreeSet::new(),
@@ -788,14 +805,14 @@ impl Inner {
             adjacency: Vec::new(),
         };
         for &(id, last) in written {
-            let (group, row) = self.node(id).expect("a row it listed");
+            let (group, row) = self.node(id)?.expect("a row it listed");
             let read = Read::At(last);
-            let row_labels = group.labels_at(row, read);
+            let row_labels = group.labels_at(row, read)?;
             let values: FxHashMap<u32, Value> = group
                 .columns
                 .row_at(row, read)
-                .filter(|(_, value)| !value.is_null())
-                .collect();
+                .filter(|found| !found.as_ref().is_ok_and(|(_, value)| value.is_null()))
+                .collect::<std::result::Result<_, Missing>>()?;
             self.refuse_too_deep(
                 graph.name,
                 "node",
@@ -807,7 +824,7 @@ impl Inner {
             rows.cells.push((id, row_labels, values));
         }
         if window.has_history() {
-            rows.history = Some(self.node_history(written, window));
+            rows.history = Some(self.node_history(written, window)?);
         }
         for (namespace, outgoing) in [
             (ChunkNamespace::OutgoingAdjacency, true),
@@ -816,7 +833,7 @@ impl Inner {
             if adjacency.holds(outgoing) {
                 rows.adjacency.push((
                     namespace,
-                    self.written_lists(written, group_start, outgoing, window),
+                    self.written_lists(written, group_start, outgoing, window)?,
                 ));
             }
         }
@@ -830,19 +847,19 @@ impl Inner {
         graph: &GraphPlan<'_>,
         written: &[(u64, u64)],
         window: Window,
-    ) -> Result<EdgeRows> {
+    ) -> std::result::Result<EdgeRows, ReadError> {
         let mut rows = EdgeRows {
             keys: BTreeSet::new(),
             cells: Vec::with_capacity(written.len()),
             history: None,
         };
         for &(id, last) in written {
-            let (group, row) = self.edge(id).expect("a row it listed");
+            let (group, row) = self.edge(id)?.expect("a row it listed");
             let values: FxHashMap<u32, Value> = group
                 .columns
                 .row_at(row, Read::At(last))
-                .filter(|(_, value)| !value.is_null())
-                .collect();
+                .filter(|found| !found.as_ref().is_ok_and(|(_, value)| value.is_null()))
+                .collect::<std::result::Result<_, Missing>>()?;
             self.refuse_too_deep(
                 graph.name,
                 "edge",
@@ -850,10 +867,10 @@ impl Inner {
                 values.iter().map(|(key, value)| (*key, value)),
             )?;
             rows.keys.extend(values.keys());
-            rows.cells.push((id, group.ends(row), values));
+            rows.cells.push((id, group.ends(row)?, values));
         }
         if window.has_history() {
-            rows.history = Some(self.edge_history(written, window));
+            rows.history = Some(self.edge_history(written, window)?);
         }
         Ok(rows)
     }
@@ -877,7 +894,7 @@ impl Inner {
         window: Window,
         caps: ChunkCaps,
         adjacency: WrittenAdjacency,
-    ) -> Result<(Gathered, u32)> {
+    ) -> std::result::Result<(Gathered, u32), ReadError> {
         let group_start = file_group * u64::from(caps.max_rows);
         let rows = u32::try_from(written.len()).expect("rows of one group");
         if let Some((reusable, indices, count)) =
@@ -949,7 +966,7 @@ impl Inner {
         window: Window,
         caps: ChunkCaps,
         adjacency: WrittenAdjacency,
-    ) -> Result<Option<Vec<Part>>> {
+    ) -> std::result::Result<Option<Vec<Part>>, ReadError> {
         let mut cuts: Vec<(u64, u32)> = Vec::new();
         let mut held: FxHashMap<(u8, u32, u64), usize> = FxHashMap::default();
         let mut labels: BTreeSet<u32> = marks.labels.ids().collect();
@@ -999,15 +1016,14 @@ impl Inner {
             let in_group = rows_in_group(start, count);
             for &label in &labels {
                 if marks.labels.touches(label, in_group.clone()) {
-                    let values: Vec<(u32, Value)> = rows
-                        .iter()
-                        .filter(|(id, last)| {
-                            self.node(*id).is_some_and(|(group, row)| {
-                                group.has_label_at(row, label, Read::At(*last))
-                            })
-                        })
-                        .map(|(id, _)| (offset_in(*id, start), Value::Bool(true)))
-                        .collect();
+                    let mut values: Vec<(u32, Value)> = Vec::new();
+                    for (id, last) in rows {
+                        if let Some((group, row)) = self.node(*id)?
+                            && group.has_label_at(row, label, Read::At(*last))?
+                        {
+                            values.push((offset_in(*id, start), Value::Bool(true)));
+                        }
+                    }
                     let cut = Cut {
                         graph_id: graph.id,
                         namespace: ChunkNamespace::NodeLabels,
@@ -1030,12 +1046,12 @@ impl Inner {
                 if marks.keys.touches(key, in_group.clone()) {
                     let mut values: Vec<(u32, Value)> = Vec::new();
                     for (id, last) in rows {
-                        let Some((group, row)) = self.node(*id) else {
+                        let Some((group, row)) = self.node(*id)? else {
                             return Ok(None);
                         };
                         if let Some(value) = group
                             .columns
-                            .get_at(key, row, Read::At(*last))
+                            .get_at(key, row, Read::At(*last))?
                             .filter(|value| !value.is_null())
                         {
                             self.refuse_too_deep(graph.name, "node", *id, [(key, &value)])?;
@@ -1074,15 +1090,10 @@ impl Inner {
             if !adjacency.holds(outgoing) {
                 continue;
             }
-            let changed = if outgoing {
-                marks.outgoing
-            } else {
-                marks.incoming
-            };
-            if changed {
+            if marks.adjacency_changed(outgoing) {
                 parts.push(Part::Adjacency(
                     namespace,
-                    self.written_lists(written, group_start, outgoing, window),
+                    self.written_lists(written, group_start, outgoing, window)?,
                 ));
             } else {
                 parts.extend(
@@ -1106,7 +1117,7 @@ impl Inner {
         marks: &Marks,
         written: &[(u64, u64)],
         caps: ChunkCaps,
-    ) -> Result<Option<Vec<Part>>> {
+    ) -> std::result::Result<Option<Vec<Part>>, ReadError> {
         let mut cuts: Vec<(u64, u32)> = Vec::new();
         let mut held: FxHashMap<(u8, u32, u64), usize> = FxHashMap::default();
         let mut keys: BTreeSet<u32> = marks.keys.ids().collect();
@@ -1147,12 +1158,12 @@ impl Inner {
                 if marks.keys.touches(key, in_group.clone()) {
                     let mut values: Vec<(u32, Value)> = Vec::new();
                     for (id, last) in rows {
-                        let Some((group, row)) = self.edge(*id) else {
+                        let Some((group, row)) = self.edge(*id)? else {
                             return Ok(None);
                         };
                         if let Some(value) = group
                             .columns
-                            .get_at(key, row, Read::At(*last))
+                            .get_at(key, row, Read::At(*last))?
                             .filter(|value| !value.is_null())
                         {
                             self.refuse_too_deep(graph.name, "edge", *id, [(key, &value)])?;
@@ -1248,7 +1259,7 @@ fn decide<'m>(
         .iter()
         .any(|index| chunks[*index].kind == ChunkKind::History);
     if window.has_history() {
-        return if marks.is_empty() {
+        return if marks.lpg_unchanged() {
             Decision::Reuse
         } else {
             Decision::Write
@@ -1257,7 +1268,7 @@ fn decide<'m>(
     if history_held || count != rows {
         return Decision::Write;
     }
-    if marks.is_empty() {
+    if marks.lpg_unchanged() {
         Decision::Reuse
     } else if marks.rows {
         Decision::Write
@@ -1682,18 +1693,18 @@ fn file_groups_of(
 
 /// A table's row groups whose rows a reader of the window sees.
 trait VersionedGroup {
-    fn versions(&self) -> &super::versions::Versions;
+    fn versions(&self) -> std::result::Result<&super::versions::Versions, Missing>;
 }
 
 impl VersionedGroup for super::NodeGroup {
-    fn versions(&self) -> &super::versions::Versions {
-        &self.versions
+    fn versions(&self) -> std::result::Result<&super::versions::Versions, Missing> {
+        super::NodeGroup::versions(self)
     }
 }
 
 impl VersionedGroup for super::EdgeGroup {
-    fn versions(&self) -> &super::versions::Versions {
-        &self.versions
+    fn versions(&self) -> std::result::Result<&super::versions::Versions, Missing> {
+        super::EdgeGroup::versions(self)
     }
 }
 
@@ -1706,21 +1717,25 @@ impl Inner {
         file_groups: &std::ops::RangeInclusive<u64>,
         max_rows: u64,
         window: Window,
-    ) -> Vec<(u64, u64)> {
+    ) -> std::result::Result<Vec<(u64, u64)>, Missing> {
         let start = file_groups.start() * max_rows;
         let end = (file_groups.end() + 1) * max_rows;
         let mut written = Vec::new();
         for (index, group) in groups.range(start / ROWS_PER_GROUP..=(end - 1) / ROWS_PER_GROUP) {
             let base = index * ROWS_PER_GROUP;
-            written.extend(group.versions().rows().filter_map(|(row, version)| {
-                let id = base + row as u64;
-                (start..end)
-                    .contains(&id)
-                    .then(|| window.last(version).map(|last| (id, last)))
-                    .flatten()
-            }));
+            written.extend(
+                VersionedGroup::versions(group)?
+                    .rows()
+                    .filter_map(|(row, version)| {
+                        let id = base + row as u64;
+                        (start..end)
+                            .contains(&id)
+                            .then(|| window.last(version).map(|last| (id, last)))
+                            .flatten()
+                    }),
+            );
         }
-        written
+        Ok(written)
     }
 }
 
@@ -1760,20 +1775,21 @@ fn write_table(
         let Some(file_groups) = file_groups_of(index, max_rows, &mut next) else {
             continue;
         };
-        let written = {
-            let inner = store.inner.read();
+        let written = store.read_with(|inner| {
             if node_table {
                 Inner::written_rows(&inner.nodes, &file_groups, max_rows, window)
             } else {
                 Inner::written_rows(&inner.edges, &file_groups, max_rows, window)
             }
-        };
+        })?;
         for rows in written.chunk_by(|a, b| a.0 / max_rows == b.0 / max_rows) {
             let file_group = rows[0].0 / max_rows;
             let marks = marks_of(file_group, max_rows, marked, &unmarked);
-            let (gathered, count) = store.inner.read().gather_file_group(
-                graph, node_table, reusable, marks, rows, file_group, window, caps, adjacency,
-            )?;
+            let (gathered, count) = store.read_or_fail(|inner| {
+                inner.gather_file_group(
+                    graph, node_table, reusable, marks, rows, file_group, window, caps, adjacency,
+                )
+            })?;
             gathered.write(graph.id, file_group * max_rows, caps, sink)?;
             written_groups.push((file_group, count));
             grafeo_common::testing::commit_hook::run_during_checkpoint_write();
@@ -2029,11 +2045,22 @@ struct Loading {
     edge_groups: BTreeMap<u64, u32>,
     /// What the `History` chunks hold, applied once every chunk is read.
     history: LoadedHistory,
+    /// The file chunks each part is read from (#713), as the loop meets
+    /// them: by table (nodes `true`), store group and part.
+    refs: BTreeMap<(bool, u64, PartKind), ChunkRefs>,
+    /// Every chunk of each store group, in file order: a group with
+    /// `History` chunks is read as one part (`PartKind::Whole`).
+    group_refs: BTreeMap<(bool, u64), ChunkRefs>,
+    /// The store groups the file holds `History` chunks of.
+    history_groups: BTreeSet<(bool, u64)>,
+    /// The parts a delete chunk changed: no longer their chunks, so pinned
+    /// until the next checkpoint writes them.
+    deleted_parts: BTreeSet<(bool, u64, PartKind)>,
 }
 
 /// What a section's `History` chunks hold of one graph.
 #[derive(Debug, Default)]
-struct LoadedHistory {
+pub(super) struct LoadedHistory {
     /// Per node row and per edge row: who created it (0: every reader in
     /// the window) and who deleted it ([`ABSENT`]: no one by the epoch).
     node_versions: Vec<(u64, u64, u64)>,
@@ -2122,6 +2149,131 @@ fn chain_of(cell: &Value, epoch: u64) -> std::result::Result<Vec<(u64, Value)>, 
     Ok(chain)
 }
 
+/// The store groups chunk `chunk`'s rows lie in: one, or two for a chunk of
+/// a file row group that runs into the next store group (caps whose row
+/// count does not divide the store's group).
+fn store_groups(chunk: &ChunkMeta) -> std::ops::RangeInclusive<u64> {
+    let end = chunk.row_start + u64::from(chunk.row_count.max(1)) - 1;
+    locate(chunk.row_start).0..=locate(end).0
+}
+
+impl Loading {
+    /// Gives each part the chunks the loop noted for it: a group with
+    /// `History` chunks all of its chunks as one, a part a delete chunk
+    /// changed none (it is pinned, and marked so the next checkpoint writes
+    /// it).
+    fn give_refs(&mut self) {
+        let mut refs = std::mem::take(&mut self.refs);
+        // A store that keeps no incoming edges dropped the file's incoming
+        // lists: nothing reads them back.
+        if !self.inner.keeps_incoming() {
+            refs.retain(|(_, _, kind), _| *kind != PartKind::Adjacency { outgoing: false });
+        }
+        let mut group_refs = std::mem::take(&mut self.group_refs);
+        let deleted = std::mem::take(&mut self.deleted_parts);
+        for &(node_table, index) in &self.history_groups {
+            let touched = deleted
+                .iter()
+                .any(|&(table, group, _)| table == node_table && group == index);
+            let whole = group_refs.remove(&(node_table, index)).filter(|_| !touched);
+            if node_table {
+                if let Some(group) = self.inner.nodes.get_mut(&index) {
+                    group.columns.forget_files();
+                    group.whole = whole;
+                }
+            } else if let Some(group) = self.inner.edges.get_mut(&index) {
+                group.columns.forget_files();
+                group.whole = whole;
+            }
+        }
+        for ((node_table, index, kind), chunks) in refs {
+            if self.history_groups.contains(&(node_table, index)) {
+                continue;
+            }
+            if deleted.contains(&(node_table, index, kind)) {
+                continue;
+            }
+            if node_table {
+                let Some(group) = self.inner.nodes.get_mut(&index) else {
+                    continue;
+                };
+                match kind {
+                    PartKind::Versions => group.versions.set_refs(chunks),
+                    PartKind::Label(label) => {
+                        if let Some(part) = group.labels.get_mut(&label) {
+                            part.set_refs(chunks);
+                        }
+                    }
+                    PartKind::Adjacency { outgoing: true } => group.outgoing.set_refs(chunks),
+                    PartKind::Adjacency { outgoing: false } => group.incoming.set_refs(chunks),
+                    PartKind::ColumnChunk { .. } | PartKind::Ends | PartKind::Whole => {}
+                }
+            } else {
+                let Some(group) = self.inner.edges.get_mut(&index) else {
+                    continue;
+                };
+                match kind {
+                    PartKind::Versions => group.versions.set_refs(chunks),
+                    PartKind::Ends => group.ends.set_refs(chunks),
+                    PartKind::ColumnChunk { .. }
+                    | PartKind::Label(_)
+                    | PartKind::Adjacency { .. }
+                    | PartKind::Whole => {}
+                }
+            }
+        }
+        for (node_table, index, kind) in deleted {
+            if node_table {
+                if let Some(group) = self.inner.nodes.get_mut(&index) {
+                    match kind {
+                        PartKind::Adjacency { outgoing } => group.marks.mark_adjacency(outgoing),
+                        _ => group.marks.rows = true,
+                    }
+                }
+            } else if let Some(group) = self.inner.edges.get_mut(&index) {
+                group.marks.rows = true;
+            }
+        }
+    }
+}
+
+impl Loading {
+    /// Notes that part `kind` of each store group `chunk` lies in is read
+    /// from `file` (`None`: a source that is not a file's image).
+    fn note(
+        &mut self,
+        node_table: bool,
+        chunk: &ChunkMeta,
+        kind: PartKind,
+        file: Option<ChunkRef>,
+    ) {
+        let Some(file) = file else {
+            return;
+        };
+        for group in store_groups(chunk) {
+            self.refs
+                .entry((node_table, group, kind))
+                .or_default()
+                .push(file);
+        }
+        self.note_group(node_table, chunk, Some(file));
+    }
+
+    /// Notes `file` as a chunk of each store group `chunk` lies in, for a
+    /// group read as one.
+    fn note_group(&mut self, node_table: bool, chunk: &ChunkMeta, file: Option<ChunkRef>) {
+        let Some(file) = file else {
+            return;
+        };
+        for group in store_groups(chunk) {
+            self.group_refs
+                .entry((node_table, group))
+                .or_default()
+                .push(file);
+        }
+    }
+}
+
 impl Loading {
     /// Takes in the cells of a `History` chunk, after the rows they name
     /// are read; the section's epoch is `epoch`.
@@ -2131,82 +2283,102 @@ impl Loading {
         bytes: &Bytes,
         epoch: u64,
     ) -> std::result::Result<(), String> {
-        enum Kind {
-            Versions(bool),
-            Labels,
-            Values(bool),
-        }
-        let kind = match (chunk.namespace, chunk.column_id) {
-            (ChunkNamespace::NodeStructure, HISTORY_VERSIONS) => Kind::Versions(true),
-            (ChunkNamespace::EdgeStructure, HISTORY_VERSIONS) => Kind::Versions(false),
-            (ChunkNamespace::NodeStructure, HISTORY_LABELS) => Kind::Labels,
-            (ChunkNamespace::NodeProperties, key) | (ChunkNamespace::EdgeProperties, key) => {
-                if self.inner.keys.get_name(key).is_none() {
-                    return Err(format!("column {key} is no property key of the graph"));
-                }
-                Kind::Values(chunk.namespace == ChunkNamespace::NodeProperties)
-            }
-            _ => {
-                return Err("a history chunk of a column that has no history".to_string());
-            }
-        };
-        let decoded = decode_column_chunk_bytes(bytes, chunk.codec, chunk.row_count)
-            .map_err(|error| error.to_string())?;
-        if decoded.epochs.is_some() {
-            return Err("epochs, which a history chunk never carries".to_string());
-        }
-        for (offset, cell) in decoded.values {
-            let id = chunk.row_start + u64::from(offset);
-            let node = match kind {
-                Kind::Versions(node) | Kind::Values(node) => node,
-                Kind::Labels => true,
-            };
-            let exists = if node {
-                self.inner.node(id).is_some()
-            } else {
-                self.inner.edge(id).is_some()
-            };
-            if !exists {
-                return Err(format!("row {id} is no node or edge of its group"));
-            }
-            match kind {
-                Kind::Versions(node) => {
-                    let (created, deleted) = versions_of(&cell, epoch)?;
-                    let versions = if node {
-                        &mut self.history.node_versions
-                    } else {
-                        &mut self.history.edge_versions
-                    };
-                    versions.push((id, created, deleted));
-                }
-                Kind::Labels => {
-                    for (at, kept) in chain_of(&cell, epoch)? {
-                        let ids = label_ids_of(&kept, &self.inner.labels)?;
-                        self.history.labels.push((id, at, ids));
-                    }
-                }
-                Kind::Values(node) => {
-                    let values = if node {
-                        &mut self.history.node_values
-                    } else {
-                        &mut self.history.edge_values
-                    };
-                    for (at, kept) in chain_of(&cell, epoch)? {
-                        let kept = (!kept.is_null()).then_some(kept);
-                        values.push((chunk.column_id, id, at, kept));
-                    }
-                }
-            }
-        }
-        Ok(())
+        read_history_into(&self.inner, &mut self.history, chunk, bytes, epoch, true)
     }
+}
+
+/// Takes the cells of a `History` chunk into `history`, the rows they name
+/// in `inner`: the reader's (`checked`: the keys and labels named against
+/// the dictionaries) and a whole group's load from chunks the open checked.
+pub(super) fn read_history_into(
+    inner: &Inner,
+    history: &mut LoadedHistory,
+    chunk: &ChunkMeta,
+    bytes: &Bytes,
+    epoch: u64,
+    checked: bool,
+) -> std::result::Result<(), String> {
+    enum Kind {
+        Versions(bool),
+        Labels,
+        Values(bool),
+    }
+    let kind = match (chunk.namespace, chunk.column_id) {
+        (ChunkNamespace::NodeStructure, HISTORY_VERSIONS) => Kind::Versions(true),
+        (ChunkNamespace::EdgeStructure, HISTORY_VERSIONS) => Kind::Versions(false),
+        (ChunkNamespace::NodeStructure, HISTORY_LABELS) => Kind::Labels,
+        (ChunkNamespace::NodeProperties, key) | (ChunkNamespace::EdgeProperties, key) => {
+            if checked && inner.keys.get_name(key).is_none() {
+                return Err(format!("column {key} is no property key of the graph"));
+            }
+            Kind::Values(chunk.namespace == ChunkNamespace::NodeProperties)
+        }
+        _ => {
+            return Err("a history chunk of a column that has no history".to_string());
+        }
+    };
+    let decoded = decode_column_chunk_bytes(bytes, chunk.codec, chunk.row_count)
+        .map_err(|error| error.to_string())?;
+    if decoded.epochs.is_some() {
+        return Err("epochs, which a history chunk never carries".to_string());
+    }
+    for (offset, cell) in decoded.values {
+        let id = chunk.row_start + u64::from(offset);
+        let node = match kind {
+            Kind::Versions(node) | Kind::Values(node) => node,
+            Kind::Labels => true,
+        };
+        let exists = if node {
+            inner
+                .node(id)
+                .map_err(|missing| missing.to_string())?
+                .is_some()
+        } else {
+            inner
+                .edge(id)
+                .map_err(|missing| missing.to_string())?
+                .is_some()
+        };
+        if !exists {
+            return Err(format!("row {id} is no node or edge of its group"));
+        }
+        match kind {
+            Kind::Versions(node) => {
+                let (created, deleted) = versions_of(&cell, epoch)?;
+                let versions = if node {
+                    &mut history.node_versions
+                } else {
+                    &mut history.edge_versions
+                };
+                versions.push((id, created, deleted));
+            }
+            Kind::Labels => {
+                for (at, kept) in chain_of(&cell, epoch)? {
+                    let ids = label_ids_of(&kept, checked.then_some(&inner.labels))?;
+                    history.labels.push((id, at, ids));
+                }
+            }
+            Kind::Values(node) => {
+                let values = if node {
+                    &mut history.node_values
+                } else {
+                    &mut history.edge_values
+                };
+                for (at, kept) in chain_of(&cell, epoch)? {
+                    let kept = (!kept.is_null()).then_some(kept);
+                    values.push((chunk.column_id, id, at, kept));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl LoadedHistory {
     /// Rebuilds in `inner` the versions and update chains the `History`
-    /// chunks held, once every row is in, and lists the vectors they are in
-    /// for `collect`.
-    fn apply(self, inner: &mut Inner) -> std::result::Result<(), String> {
+    /// chunks held, once every row is in; the caller lists the vectors they
+    /// are in for `collect` (`relist`).
+    pub(super) fn apply(self, inner: &mut Inner) -> std::result::Result<(), String> {
         let history = self;
         if history.is_empty() {
             return Ok(());
@@ -2214,14 +2386,22 @@ impl LoadedHistory {
         for (id, created, deleted) in history.node_versions {
             let (group, row) = inner
                 .node_mut(id)
+                .map_err(|missing| missing.to_string())?
                 .ok_or_else(|| format!("row {id} is no node of its group"))?;
-            restore_version(&mut group.versions, row, created, deleted);
+            let versions = group
+                .versions_mut()
+                .map_err(|missing| missing.to_string())?;
+            restore_version(versions, row, created, deleted);
         }
         for (id, created, deleted) in history.edge_versions {
             let (group, row) = inner
                 .edge_mut(id)
+                .map_err(|missing| missing.to_string())?
                 .ok_or_else(|| format!("row {id} is no edge of its group"))?;
-            restore_version(&mut group.versions, row, created, deleted);
+            let versions = group
+                .versions_mut()
+                .map_err(|missing| missing.to_string())?;
+            restore_version(versions, row, created, deleted);
         }
         let mut labels: BTreeMap<u64, Vec<(usize, u64, LabelIds)>> = BTreeMap::new();
         for (id, at, kept) in history.labels {
@@ -2254,10 +2434,10 @@ impl LoadedHistory {
                 };
                 columns
                     .ok_or_else(|| format!("row group {index} holds no rows"))?
-                    .load_kept(key, kept);
+                    .load_kept(key, kept)
+                    .map_err(|missing| missing.to_string())?;
             }
         }
-        inner.relist();
         Ok(())
     }
 }
@@ -2281,7 +2461,7 @@ fn restore_version(
 /// dictionary.
 fn label_ids_of(
     kept: &Value,
-    dictionary: &NameDictionary,
+    dictionary: Option<&NameDictionary>,
 ) -> std::result::Result<LabelIds, String> {
     let Value::List(items) = kept else {
         return Err(format!("{kept:?} where label ids are"));
@@ -2292,7 +2472,7 @@ fn label_ids_of(
             Value::Int64(id) => u32::try_from(*id).ok(),
             _ => None,
         }
-        .filter(|id| dictionary.get_name(*id).is_some())
+        .filter(|id| dictionary.is_none_or(|dictionary| dictionary.get_name(*id).is_some()))
         .ok_or_else(|| format!("{item:?} is no label of the graph"))?;
         if ids.last().is_some_and(|last| *last >= id) {
             return Err(format!("label ids {kept:?} are not ascending"));
@@ -2316,7 +2496,7 @@ fn place(index: usize, chunk: &ChunkMeta) -> String {
 }
 
 /// The rows of a `Bitmap` chunk of `true` values, as ids.
-fn true_rows(bytes: &Bytes, chunk: &ChunkMeta) -> std::result::Result<Vec<u64>, String> {
+pub(super) fn true_rows(bytes: &Bytes, chunk: &ChunkMeta) -> std::result::Result<Vec<u64>, String> {
     if chunk.codec != ChunkCodec::Bitmap.to_byte() {
         return Err(format!(
             "codec {}, where these chunks are bitmaps",
@@ -2342,7 +2522,10 @@ fn true_rows(bytes: &Bytes, chunk: &ChunkMeta) -> std::result::Result<Vec<u64>, 
 }
 
 /// The rows and `Int64` values of an edge structure chunk.
-fn id_rows(bytes: &Bytes, chunk: &ChunkMeta) -> std::result::Result<Vec<(u64, u64)>, String> {
+pub(super) fn id_rows(
+    bytes: &Bytes,
+    chunk: &ChunkMeta,
+) -> std::result::Result<Vec<(u64, u64)>, String> {
     let decoded = decode_column_chunk_bytes(bytes, chunk.codec, chunk.row_count)
         .map_err(|error| error.to_string())?;
     if decoded.epochs.is_some() {
@@ -2464,6 +2647,10 @@ pub(super) fn read_lpg_section_into(
             node_groups: BTreeMap::new(),
             edge_groups: BTreeMap::new(),
             history: LoadedHistory::default(),
+            refs: BTreeMap::new(),
+            group_refs: BTreeMap::new(),
+            history_groups: BTreeSet::new(),
+            deleted_parts: BTreeSet::new(),
         });
     }
     let position: FxHashMap<u32, usize> = meta
@@ -2565,7 +2752,17 @@ pub(super) fn read_lpg_section_into(
             ends.insert(identity, end);
         }
         let bytes = source.fetch(index)?;
+        // Where the chunk is, for a part read back from it later; `None`
+        // for a source that is not a file's image.
+        let file = source.place(index).map(|place| ChunkRef {
+            meta: *chunk,
+            place,
+        });
         if chunk.kind == ChunkKind::History {
+            graph.note(node_table, chunk, PartKind::Whole, file);
+            for group in store_groups(chunk) {
+                graph.history_groups.insert((node_table, group));
+            }
             graph
                 .read_history(chunk, &bytes, meta.epoch)
                 .map_err(refuse)?;
@@ -2580,6 +2777,7 @@ pub(super) fn read_lpg_section_into(
                         "the node structure holds column {COLUMN_EXISTS} only"
                     )));
                 }
+                graph.note(true, chunk, PartKind::Versions, file);
                 let rows = true_rows(&bytes, chunk).map_err(refuse)?;
                 *graph.node_groups.entry(file_group).or_default() +=
                     u32::try_from(rows.len()).unwrap_or(u32::MAX);
@@ -2589,8 +2787,9 @@ pub(super) fn read_lpg_section_into(
                         .inner
                         .nodes
                         .entry(group)
-                        .or_default()
-                        .versions
+                        .or_insert_with(|| super::NodeGroup::new(group))
+                        .versions_mut()
+                        .map_err(Missing::unexpected)?
                         .set_always(row);
                 }
             }
@@ -2601,11 +2800,17 @@ pub(super) fn read_lpg_section_into(
                         chunk.column_id
                     )));
                 }
+                graph.note(true, chunk, PartKind::Label(chunk.column_id), file);
                 for id in true_rows(&bytes, chunk).map_err(refuse)? {
-                    let Some((group, row)) = graph.inner.node_mut(id) else {
+                    let Some((group, row)) =
+                        graph.inner.node_mut(id).map_err(Missing::unexpected)?
+                    else {
                         return Err(refuse(format!("row {id} is no node of its group")));
                     };
-                    group.labels.entry(chunk.column_id).or_default().set(row);
+                    group
+                        .label_mut(chunk.column_id)
+                        .map_err(Missing::unexpected)?
+                        .set(row);
                 }
             }
             ChunkNamespace::NodeProperties | ChunkNamespace::EdgeProperties => {
@@ -2628,6 +2833,9 @@ pub(super) fn read_lpg_section_into(
                 let (group, first_row) = locate(chunk.row_start);
                 let cold = locate(end - 1).0 == group;
                 // What a thaw of the chunk takes, from this decode.
+                // The chunk itself is its part (`ColdChunk::file`); a group
+                // read as one reads it too.
+                graph.note_group(node_table, chunk, file);
                 let decoded_bytes = if cold {
                     super::column::decoded_size(first_row, &decoded.values)
                 } else {
@@ -2644,18 +2852,22 @@ pub(super) fn read_lpg_section_into(
                         graph
                             .inner
                             .node_mut(id)
+                            .map_err(Missing::unexpected)?
                             .map(|(group, row)| (&mut group.columns, row))
                     } else {
                         graph
                             .inner
                             .edge_mut(id)
+                            .map_err(Missing::unexpected)?
                             .map(|(group, row)| (&mut group.columns, row))
                     };
                     let Some((columns, row)) = columns else {
                         return Err(refuse(format!("row {id} is no node or edge of its group")));
                     };
                     if !cold {
-                        columns.set(chunk.column_id, row, &value);
+                        columns
+                            .set(chunk.column_id, row, &value)
+                            .map_err(|missing| refuse(missing.to_string()))?;
                     }
                 }
                 if cold {
@@ -2690,6 +2902,7 @@ pub(super) fn read_lpg_section_into(
                         super::account::granted_chunk(bytes, memory),
                         Some(thaws),
                         decoded_bytes,
+                        file,
                     );
                 }
             }
@@ -2705,9 +2918,17 @@ pub(super) fn read_lpg_section_into(
                 }
                 for id in &rows {
                     let exists = if node_table {
-                        graph.inner.node(*id).is_some()
+                        graph
+                            .inner
+                            .node(*id)
+                            .map_err(Missing::unexpected)?
+                            .is_some()
                     } else {
-                        graph.inner.edge(*id).is_some()
+                        graph
+                            .inner
+                            .edge(*id)
+                            .map_err(Missing::unexpected)?
+                            .is_some()
                     };
                     if !exists {
                         return Err(refuse(format!("row {id} is no node or edge of its group")));
@@ -2726,6 +2947,7 @@ pub(super) fn read_lpg_section_into(
                         chunk.column_id
                     )));
                 }
+                graph.note(false, chunk, PartKind::Versions, file);
                 let sources = id_rows(&bytes, chunk).map_err(refuse)?;
                 let mut partners = Vec::with_capacity(2);
                 for (step, column_id) in [(1, COLUMN_TARGET), (2, COLUMN_EDGE_TYPE)] {
@@ -2742,6 +2964,11 @@ pub(super) fn read_lpg_section_into(
                             "column {column_id} of the same rows does not follow"
                         )));
                     };
+                    let partner_file = source.place(index + step).map(|place| ChunkRef {
+                        meta: *partner,
+                        place,
+                    });
+                    graph.note(false, partner, PartKind::Ends, partner_file);
                     let rows = id_rows(&source.fetch(index + step)?, partner).map_err(|what| {
                         Error::corruption(format!("{}: {what}", place(index + step, partner)))
                     })?;
@@ -2768,15 +2995,34 @@ pub(super) fn read_lpg_section_into(
                             "edge {id} has type {edge_type}, which is not in the dictionary"
                         )));
                     };
-                    if graph.inner.node(*src).is_none() || graph.inner.node(dst).is_none() {
+                    if graph
+                        .inner
+                        .node(*src)
+                        .map_err(Missing::unexpected)?
+                        .is_none()
+                        || graph
+                            .inner
+                            .node(dst)
+                            .map_err(Missing::unexpected)?
+                            .is_none()
+                    {
                         return Err(refuse(format!(
                             "edge {id} runs {src} to {dst}, which are not both nodes"
                         )));
                     }
                     let (group, row) = locate(*id);
-                    let group = graph.inner.edges.entry(group).or_default();
-                    group.versions.set_always(row);
-                    group.set_ends(row, *src, dst, edge_type);
+                    let group = graph
+                        .inner
+                        .edges
+                        .entry(group)
+                        .or_insert_with(|| super::EdgeGroup::new(group));
+                    group
+                        .versions_mut()
+                        .map_err(Missing::unexpected)?
+                        .set_always(row);
+                    group
+                        .set_ends(row, *src, dst, edge_type)
+                        .map_err(Missing::unexpected)?;
                 }
                 index += 2;
             }
@@ -2800,6 +3046,14 @@ pub(super) fn read_lpg_section_into(
                     WrittenAdjacency::Both | WrittenAdjacency::Outgoing => {}
                 }
                 let direction = usize::from(chunk.namespace == ChunkNamespace::IncomingAdjacency);
+                graph.note(
+                    true,
+                    chunk,
+                    PartKind::Adjacency {
+                        outgoing: direction == 0,
+                    },
+                    file,
+                );
                 let decoded = adjacency_chunk::decode(&bytes, chunk.row_count, meta.caps.max_rows)
                     .map_err(|error| error.wrapped(place(index, chunk)))?;
                 let key = (chunk.graph_id, chunk.namespace.to_byte());
@@ -2850,7 +3104,7 @@ pub(super) fn read_lpg_section_into(
                             continue;
                         }
                         let id = chunk.row_start + offset as u64;
-                        if graph.inner.node(id).is_none() {
+                        if graph.inner.node(id).map_err(Missing::unexpected)?.is_none() {
                             return Err(refuse(format!("row {id} is no node of its group")));
                         }
                         let (group, row) = locate(id);
@@ -2923,10 +3177,16 @@ pub(super) fn read_lpg_section_into(
                 for (row, list) in adjacency.sorted_rows() {
                     let node = base + row as u64;
                     for adjacent in list {
-                        let ends = graph
+                        let ends = match graph
                             .inner
                             .edge(adjacent.edge)
-                            .map(|(group, row)| group.ends(row));
+                            .map_err(Missing::unexpected)?
+                        {
+                            Some((group, row)) => {
+                                Some(group.ends(row).map_err(Missing::unexpected)?)
+                            }
+                            None => None,
+                        };
                         let expected = if direction == 0 {
                             (node, adjacent.other, adjacent.edge_type)
                         } else {
@@ -2949,7 +3209,7 @@ pub(super) fn read_lpg_section_into(
             }
         }
         let keeps_incoming = graph.inner.keeps_incoming();
-        for (direction, groups) in graph.adjacency.into_iter().enumerate() {
+        for (direction, groups) in std::mem::take(&mut graph.adjacency).into_iter().enumerate() {
             // The incoming lists of a store that keeps none are dropped,
             // once checked.
             if direction == 1 && !keeps_incoming {
@@ -2963,7 +3223,9 @@ pub(super) fn read_lpg_section_into(
                     )));
                 };
                 adjacency.shrink_to_fit();
-                *group.adjacency_mut(direction == 0) = adjacency;
+                *group
+                    .adjacency_mut(direction == 0)
+                    .map_err(Missing::unexpected)? = adjacency;
             }
         }
         // What the file lacks of the adjacency the store keeps (a file
@@ -2974,17 +3236,15 @@ pub(super) fn read_lpg_section_into(
             keeps_incoming && !written.holds(false),
         ];
         if build.contains(&true) {
-            let edges: Vec<(u64, (u64, u64, u32))> = graph
-                .inner
-                .edges
-                .iter()
-                .flat_map(|(index, group)| {
-                    group
-                        .versions
-                        .rows()
-                        .map(move |(row, _)| (index * ROWS_PER_GROUP + row as u64, group.ends(row)))
-                })
-                .collect();
+            let mut edges: Vec<(u64, (u64, u64, u32))> = Vec::new();
+            for (index, group) in graph.inner.edge_groups() {
+                for (row, _) in group.versions().map_err(Missing::unexpected)?.rows() {
+                    edges.push((
+                        index * ROWS_PER_GROUP + row as u64,
+                        group.ends(row).map_err(Missing::unexpected)?,
+                    ));
+                }
+            }
             for (edge, (src, dst, edge_type)) in edges {
                 for (node, other, outgoing) in [(src, dst, true), (dst, src, false)] {
                     if !build[usize::from(!outgoing)] {
@@ -2997,20 +3257,26 @@ pub(super) fn read_lpg_section_into(
                             "LPG section: edge {edge} ends at node {node}, which is no node"
                         )));
                     };
-                    group.adjacency_mut(outgoing).push(
-                        row,
-                        Adjacent {
-                            edge_type,
-                            other,
-                            edge,
-                        },
-                    );
+                    group
+                        .adjacency_mut(outgoing)
+                        .map_err(Missing::unexpected)?
+                        .push(
+                            row,
+                            Adjacent {
+                                edge_type,
+                                other,
+                                edge,
+                            },
+                        );
                 }
             }
             for group in graph.inner.nodes.values_mut() {
                 for (direction, built) in build.iter().enumerate() {
                     if *built {
-                        group.adjacency_mut(direction == 0).merge();
+                        group
+                            .adjacency_mut(direction == 0)
+                            .map_err(Missing::unexpected)?
+                            .merge();
                     }
                 }
             }
@@ -3018,45 +3284,85 @@ pub(super) fn read_lpg_section_into(
 
         // The rows deleted since their group was written: edges first.
         for edge in std::mem::take(&mut graph.deleted_edges) {
-            graph.inner.remove_edge_row(edge);
+            // What the delete changes, before it: the edge group's versions
+            // and its ends' adjacency.
+            if let Some((group, row)) = graph.inner.edge(edge).map_err(Missing::unexpected)? {
+                let (src, dst, _) = group.ends(row).map_err(Missing::unexpected)?;
+                graph
+                    .deleted_parts
+                    .insert((false, locate(edge).0, PartKind::Versions));
+                for (node, _, outgoing) in graph.inner.kept_ends(src, dst) {
+                    graph.deleted_parts.insert((
+                        true,
+                        locate(node).0,
+                        PartKind::Adjacency { outgoing },
+                    ));
+                }
+            }
+            graph
+                .inner
+                .remove_edge_row(edge)
+                .map_err(|error| refuse(error.to_string()))?;
         }
         for node in std::mem::take(&mut graph.deleted_nodes) {
-            if graph.inner.sees_an_edge_of(node, Read::At(0)) {
+            if graph
+                .inner
+                .sees_an_edge_of(node, Read::At(0))
+                .map_err(Missing::unexpected)?
+            {
                 return Err(refuse(format!(
                     "node {node} is deleted, an edge of it is not"
                 )));
             }
-            if let Some((group, row)) = graph.inner.node_mut(node) {
-                group.remove(row);
+            if let Some((group, row)) = graph.inner.node_mut(node).map_err(Missing::unexpected)? {
+                // What the delete changes: the versions and the labels the
+                // row had (it has no edges, so its adjacency stays).
+                let index = locate(node).0;
+                graph
+                    .deleted_parts
+                    .insert((true, index, PartKind::Versions));
+                for label in super::kept_label_ids(&group.labels, row) {
+                    graph
+                        .deleted_parts
+                        .insert((true, index, PartKind::Label(label)));
+                }
+                group.remove(row).map_err(Missing::unexpected)?;
             }
         }
 
         // The versions and chains of the history, once every row is in.
-        std::mem::take(&mut graph.history)
-            .apply(&mut graph.inner)
-            .map_err(refuse)?;
+        let history = std::mem::take(&mut graph.history);
+        let kept_history = !history.is_empty();
+        history.apply(&mut graph.inner).map_err(refuse)?;
+        if kept_history {
+            graph.inner.relist();
+        }
+
+        // Each part's chunks, for a read back from the file (#713).
+        graph.give_refs();
+        graph.inner.file_max_rows = meta.caps.max_rows;
 
         // The counts of what a reader at the section's epoch sees.
         let at = Read::At(meta.epoch);
         let mut counts = super::Counts::default();
         for group in graph.inner.nodes.values() {
-            for (row, version) in group.versions.rows() {
+            for (row, version) in group.versions().map_err(Missing::unexpected)?.rows() {
                 if !version.visible(at) {
                     continue;
                 }
                 counts.nodes += 1;
-                for label in group.labels_at(row, at) {
+                for label in group.labels_at(row, at).map_err(Missing::unexpected)? {
                     counts.label(label, 1);
                 }
             }
         }
         for group in graph.inner.edges.values() {
-            for (row, version) in group.versions.rows() {
+            for (row, version) in group.versions().map_err(Missing::unexpected)?.rows() {
                 if !version.visible(at) {
                     continue;
                 }
                 counts.edges += 1;
-                counts.edge_type(group.ends(row).2, 1);
+                counts.edge_type(group.ends(row).map_err(Missing::unexpected)?.2, 1);
             }
         }
         graph.inner.counts = counts;
@@ -3965,10 +4271,10 @@ mod tests {
     }
 
     /// A loaded store keeps its property columns as the file's chunks until
-    /// a write or a read of a complex value needs decoding. Scalar reads
-    /// stay encoded, and writes preserve the column's other rows.
+    /// a write decodes one. Reads of every kind stay encoded, and writes
+    /// preserve the column's other rows.
     #[test]
-    fn loaded_columns_stay_encoded_until_their_first_use() {
+    fn loaded_columns_stay_encoded_until_a_write() {
         use grafeo_common::change::DataOp;
         use grafeo_common::types::{EpochId, PropertyKey};
 
@@ -4022,11 +4328,8 @@ mod tests {
                 .unwrap(),
             Some(Value::from("Mia"))
         );
-        assert_eq!(
-            loaded.cold_columns(),
-            3,
-            "the read decoded the name column alone"
-        );
+        assert_eq!(loaded.cold_columns(), 4, "a string read stays encoded");
+        assert_eq!(loaded.heap_bytes(), cold_bytes);
 
         // A write to the cold age column: Alix's age changes, Gus keeps his.
         let op = DataOp::SetNodeProperty {
@@ -4044,7 +4347,11 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(loaded.cold_columns(), 2);
+        assert_eq!(
+            loaded.cold_columns(),
+            3,
+            "the write decoded the age column alone"
+        );
         let age = PropertyKey::new("age");
         assert_eq!(
             loaded
@@ -4059,7 +4366,7 @@ mod tests {
             Some(Value::Int64(3))
         );
 
-        // Whole entities use the same scalar path; the city string decodes.
+        // Whole entities read through the same point views.
         assert!(loaded.node(alix, ReadView::latest()).unwrap().is_some());
         assert!(
             loaded
@@ -4067,14 +4374,10 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
-            loaded.cold_columns(),
-            1,
-            "the edge's scalar column stays encoded"
-        );
+        assert_eq!(loaded.cold_columns(), 3, "whole entity reads stay encoded");
         assert!(
             loaded.heap_bytes() != cold_bytes,
-            "the decoded columns are counted"
+            "the decoded column is counted"
         );
     }
 

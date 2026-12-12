@@ -8,9 +8,7 @@
 //! Q9). What snapshot isolation needs stays: a column with update chains
 //! stays hot, as the readers that must not see a write read the values the
 //! chains kept (a cold column holds none), so compressing after a collect
-//! takes every column no open reader still needs the chains of; a column
-//! whose chunks would have no point view (strings, values of several kinds)
-//! stays hot too, as its first read would decode it back. The rows' version
+//! takes every column no open reader still needs the chains of. The rows' version
 //! info is not touched: a collect folds it. Each node row group also merges
 //! its adjacency deltas, dropping the edges a collect took out.
 //!
@@ -19,10 +17,10 @@
 
 use grafeo_common::change::Table;
 use grafeo_common::utils::error::Result;
-use parking_lot::RwLockUpgradableReadGuard;
 
 use super::RowGroupStore;
 use super::column::Compressed;
+use super::residency::Missing;
 
 /// What [`RowGroupStore::compress`] did, over a root and its named graphs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,9 +32,6 @@ pub struct CompressReport {
     pub columns: usize,
     /// The columns it left hot for their update chains.
     pub kept_with_chains: usize,
-    /// The columns it left hot because their chunks would have no point
-    /// view.
-    pub kept_unsupported: usize,
     /// The heap bytes the encoded columns held, less what their chunks hold
     /// (an estimate, as the store's memory figures are).
     pub freed_bytes: usize,
@@ -47,14 +42,12 @@ impl CompressReport {
         self.rows += other.rows;
         self.columns += other.columns;
         self.kept_with_chains += other.kept_with_chains;
-        self.kept_unsupported += other.kept_unsupported;
         self.freed_bytes += other.freed_bytes;
     }
 
     fn count(&mut self, compressed: &Compressed, rows: usize) {
         self.columns += compressed.columns;
         self.kept_with_chains += compressed.kept_with_chains;
-        self.kept_unsupported += compressed.kept_unsupported;
         self.freed_bytes += compressed.freed_bytes;
         if compressed.columns > 0 {
             self.rows += rows;
@@ -76,6 +69,13 @@ impl RowGroupStore {
     /// row groups compressed before it stay so, the others stay as they
     /// were.
     pub fn compress(&self) -> Result<CompressReport> {
+        // The waiting rows' data goes first, parked values thawed out too:
+        // nothing compresses what no row holds.
+        self.reclaim_with(
+            super::ReclaimBudget::All,
+            super::ReclaimCause::Explicit,
+            true,
+        );
         let mut report = self.compress_graph()?;
         for name in self.graph_names() {
             if let Some(graph) = self.graph(&name) {
@@ -97,21 +97,34 @@ impl RowGroupStore {
         };
         for index in nodes {
             let inner = self.inner.upgradable_read();
-            let Some(group) = inner.nodes.get(&index) else {
+            // A group with a part on file is in its file form there: no
+            // compress until it loads.
+            let Some(group) = inner.node_group(index).filter(|group| group.all_resident()) else {
                 continue;
             };
             let plan = group.columns.plan_compress()?;
-            let merge = !group.outgoing.is_merged() || !group.incoming.is_merged();
+            let merge = !group
+                .adjacency(true)
+                .map_err(Missing::unexpected)?
+                .is_merged()
+                || !group
+                    .adjacency(false)
+                    .map_err(Missing::unexpected)?
+                    .is_merged();
             if plan.is_empty() && !merge {
                 report.count(&plan.counts(), 0);
                 continue;
             }
-            let rows = group.versions.rows().count();
-            let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
+            let rows = group
+                .versions()
+                .map_err(Missing::unexpected)?
+                .rows()
+                .count();
+            let mut inner = inner.upgrade();
             // Counted on its own: the writes' bracket closes first.
             inner.close_bracket();
             let thaws = inner.account.sink(Table::Nodes);
-            let Some(group) = inner.nodes.get_mut(&index) else {
+            let Some(group) = inner.node_group_mut(index) else {
                 continue;
             };
             let held = group.lines();
@@ -119,10 +132,16 @@ impl RowGroupStore {
                 .columns
                 .install_compressed(plan, self.memory_manager(), &thaws);
             if merge {
-                group.outgoing.merge();
-                group.incoming.merge();
+                group
+                    .adjacency_mut(true)
+                    .map_err(Missing::unexpected)?
+                    .merge();
+                group
+                    .adjacency_mut(false)
+                    .map_err(Missing::unexpected)?
+                    .merge();
             }
-            group.trim_head();
+            group.trim_head().map_err(Missing::unexpected)?;
             let moved = group.lines();
             inner.account.moved(&held, &moved);
             inner.settle_tight();
@@ -130,7 +149,7 @@ impl RowGroupStore {
         }
         for index in edges {
             let inner = self.inner.upgradable_read();
-            let Some(group) = inner.edges.get(&index) else {
+            let Some(group) = inner.edge_group(index).filter(|group| group.all_resident()) else {
                 continue;
             };
             let plan = group.columns.plan_compress()?;
@@ -138,19 +157,23 @@ impl RowGroupStore {
                 report.count(&plan.counts(), 0);
                 continue;
             }
-            let rows = group.versions.rows().count();
-            let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
+            let rows = group
+                .versions()
+                .map_err(Missing::unexpected)?
+                .rows()
+                .count();
+            let mut inner = inner.upgrade();
             // Counted on its own: the writes' bracket closes first.
             inner.close_bracket();
             let thaws = inner.account.sink(Table::Edges);
-            let Some(group) = inner.edges.get_mut(&index) else {
+            let Some(group) = inner.edge_group_mut(index) else {
                 continue;
             };
             let held = group.lines();
             let compressed = group
                 .columns
                 .install_compressed(plan, self.memory_manager(), &thaws);
-            group.trim_head();
+            group.trim_head().map_err(Missing::unexpected)?;
             let moved = group.lines();
             inner.account.moved(&held, &moved);
             inner.settle_tight();

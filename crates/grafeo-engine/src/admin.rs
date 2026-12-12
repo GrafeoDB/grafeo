@@ -726,6 +726,32 @@ mod tests {
         assert_ne!(DatabaseMode::Lpg, DatabaseMode::Rdf);
     }
 
+    #[test]
+    fn test_database_info_mode_and_features() {
+        let lpg = crate::GrafeoDB::new_in_memory();
+        let lpg_info = lpg.info().unwrap();
+        assert_eq!(lpg_info.mode, DatabaseMode::Lpg);
+        assert_eq!(
+            lpg_info.features.iter().any(|f| f == "gql"),
+            cfg!(feature = "gql")
+        );
+
+        let rdf_config =
+            crate::Config::in_memory().with_graph_model(crate::config::GraphModel::Rdf);
+        if cfg!(feature = "triple-store") {
+            let rdf = crate::GrafeoDB::with_config(rdf_config).unwrap();
+            let rdf_info = rdf.info().unwrap();
+            assert_eq!(rdf_info.mode, DatabaseMode::Rdf);
+            assert!(rdf_info.features.iter().any(|f| f == "rdf"));
+            assert_eq!(
+                rdf_info.features.iter().any(|f| f == "gql"),
+                cfg!(feature = "gql")
+            );
+        } else {
+            assert!(crate::GrafeoDB::with_config(rdf_config).is_err());
+        }
+    }
+
     // ---- DumpFormat ----
 
     #[test]

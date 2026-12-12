@@ -151,6 +151,29 @@ fn in_memory_config(options: Option<&js_sys::Object>) -> Result<grafeo_engine::C
     Ok(config)
 }
 
+/// Refuses, for `call`, a snapshot of `len` bytes past `options.maxSnapshotBytes`, by default
+/// the import's memory limit (`memoryLimit`, or its default), before any of it is decoded.
+fn check_snapshot_size(
+    call: &str,
+    len: usize,
+    options: Option<&js_sys::Object>,
+) -> Result<(), JsValue> {
+    let (cap, source) = match positive_bytes(options, "maxSnapshotBytes")? {
+        Some(bytes) => (bytes, "maxSnapshotBytes"),
+        None => (
+            positive_bytes(options, "memoryLimit")?
+                .unwrap_or_else(|| grafeo_common::memory::detect_memory().default_budget()),
+            "the memory limit, the default for maxSnapshotBytes",
+        ),
+    };
+    if len > cap {
+        return Err(js_error(&format!(
+            "{call}: the snapshot is {len} bytes, past {source} ({cap} bytes); set the maxSnapshotBytes option to import it"
+        )));
+    }
+    Ok(())
+}
+
 /// A JS `Error` with `message` and the GQLSTATUS `status` as `gqlStatus`,
 /// for an error the binding raises itself about the state of the database
 /// or of the data it is given.
@@ -677,7 +700,8 @@ impl Database {
     /// database opens with them, or with the defaults, never with the
     /// settings of the database that exported the snapshot. Data past the
     /// memory limit opens and reads; writes that need memory throw
-    /// `GRAFEO-S001`.
+    /// `GRAFEO-S001`. `options.maxSnapshotBytes` caps the snapshot's size,
+    /// by default at the memory limit.
     ///
     /// ```js
     /// const db = Database.importSnapshot(bytes, { memoryLimit: 256 * 1024 * 1024 });
@@ -685,26 +709,22 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns `JsError` if `data` is not a valid snapshot or deserialisation fails.
+    /// Returns `JsError` if `data` is past `maxSnapshotBytes`, is not a valid
+    /// snapshot or does not decode, or an option is not valid.
     #[wasm_bindgen(js_name = "importSnapshot")]
     pub fn import_snapshot(
         data: &[u8],
         options: Option<js_sys::Object>,
     ) -> Result<Database, JsValue> {
         utils::set_panic_hook();
-        if data.len() > signed_snapshot::MAX_SNAPSHOT_BYTES {
-            return Err(js_error(&format!(
-                "importSnapshot: snapshot exceeds {} MiB limit",
-                signed_snapshot::MAX_SNAPSHOT_BYTES / (1024 * 1024)
-            )));
-        }
+        let config = in_memory_config(options.as_ref())?;
+        check_snapshot_size("importSnapshot", data.len(), options.as_ref())?;
         if signed_snapshot::looks_signed(data) {
             return Err(js_error(
                 "importSnapshot: this snapshot was produced by exportSnapshotSigned. \
                  Use importSnapshotSigned(data, key) to verify and restore it.",
             ));
         }
-        let config = in_memory_config(options.as_ref())?;
         let inner = GrafeoDB::import_snapshot_with_config(data, config).map_err(database_error)?;
         Ok(Database::from_engine(inner))
     }
@@ -715,7 +735,8 @@ impl Database {
     /// constant time before deserialising. Rejects snapshots that are
     /// truncated, tagged with a different key, or missing the `GSN1` header.
     ///
-    /// `options` take the constructor's keys, as `importSnapshot`'s do.
+    /// `options` take the constructor's keys and `maxSnapshotBytes`, as
+    /// `importSnapshot`'s do.
     ///
     /// ```js
     /// const restored = Database.importSnapshotSigned(signed, key, { memoryLimit: 256 * 1024 * 1024 });
@@ -723,8 +744,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns `JsError` if the key is empty, the data exceeds the size
-    /// limit, the header is missing, the MAC does not verify, or
+    /// Returns `JsError` if the key is empty, the data is past
+    /// `maxSnapshotBytes`, the header is missing, the MAC does not verify, or
     /// deserialisation fails.
     #[wasm_bindgen(js_name = "importSnapshotSigned")]
     pub fn import_snapshot_signed(
@@ -736,18 +757,13 @@ impl Database {
         if key.is_empty() {
             return Err(js_error("importSnapshotSigned: key must not be empty"));
         }
-        if data.len() > signed_snapshot::MAX_SNAPSHOT_BYTES {
-            return Err(js_error(&format!(
-                "importSnapshotSigned: snapshot exceeds {} MiB limit",
-                signed_snapshot::MAX_SNAPSHOT_BYTES / (1024 * 1024)
-            )));
-        }
+        let config = in_memory_config(options.as_ref())?;
+        check_snapshot_size("importSnapshotSigned", data.len(), options.as_ref())?;
         // A snapshot that does not verify is data that is not what it should
         // be (GQLSTATUS 22000, as a damaged file is).
         let payload = signed_snapshot::unwrap(key, data).map_err(|message| {
             js_error_with_status(&message, &grafeo_common::utils::GqlStatus::DATA_EXCEPTION)
         })?;
-        let config = in_memory_config(options.as_ref())?;
         let inner =
             GrafeoDB::import_snapshot_with_config(payload, config).map_err(database_error)?;
         Ok(Database::from_engine(inner))
@@ -2781,11 +2797,14 @@ mod tests {
         }
 
         assert_eq!(db.node_count().unwrap(), 2);
-        let session = db.session();
-        let result = session
-            .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
-            .unwrap();
-        assert_eq!(result.rows().len(), 2);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
+                .unwrap();
+            assert_eq!(result.rows().len(), 2);
+        }
     }
 
     #[test]
@@ -2843,11 +2862,14 @@ mod tests {
         }
 
         assert_eq!(db.node_count().unwrap(), 1);
-        let session = db.session();
-        let result = session
-            .execute("MATCH (p:Person) RETURN p.nickname")
-            .unwrap();
-        assert_eq!(result.rows()[0][0], Value::Null);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (p:Person) RETURN p.nickname")
+                .unwrap();
+            assert_eq!(result.rows()[0][0], Value::Null);
+        }
     }
 
     #[test]
@@ -2927,11 +2949,14 @@ mod tests {
         assert_eq!(db.edge_count().unwrap(), 2);
 
         // Verify data via query
-        let session = db.session();
-        let result = session
-            .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
-            .unwrap();
-        assert_eq!(result.rows().len(), 2);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (p:Person) RETURN p.name ORDER BY p.name")
+                .unwrap();
+            assert_eq!(result.rows().len(), 2);
+        }
     }
 
     #[test]
@@ -2959,11 +2984,14 @@ mod tests {
         db.create_edge(id, id, "SELF_REF").unwrap();
         assert_eq!(db.edge_count().unwrap(), 1);
 
-        let session = db.session();
-        let result = session
-            .execute("MATCH (n)-[e:SELF_REF]->(n) RETURN n")
-            .unwrap();
-        assert_eq!(result.rows().len(), 1);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH (n)-[e:SELF_REF]->(n) RETURN n")
+                .unwrap();
+            assert_eq!(result.rows().len(), 1);
+        }
     }
 
     #[test]
@@ -3026,11 +3054,14 @@ mod tests {
         )
         .unwrap();
 
-        let session = db.session();
-        let result = session
-            .execute("MATCH ()-[e:REL]->() RETURN e.weight, e.label")
-            .unwrap();
-        assert_eq!(result.rows().len(), 1);
+        #[cfg(feature = "gql")]
+        {
+            let session = db.session();
+            let result = session
+                .execute("MATCH ()-[e:REL]->() RETURN e.weight, e.label")
+                .unwrap();
+            assert_eq!(result.rows().len(), 1);
+        }
     }
 
     // === RDF deserialization tests ===
@@ -3295,6 +3326,40 @@ mod tests {
             assert_eq!(
                 inserted, 1,
                 "duplicates within same batch should be deduped"
+            );
+        }
+
+        #[cfg(feature = "sparql")]
+        #[test]
+        fn sparql_query_runs_without_gql() {
+            use grafeo_core::graph::rdf::{Term, Triple};
+            use grafeo_engine::{Config, GraphModel};
+
+            let db = GrafeoDB::with_config(Config::in_memory().with_graph_model(GraphModel::Rdf))
+                .unwrap();
+            let triples = vec![Triple::new(
+                Term::iri("http://example.org/Alix"),
+                Term::iri("http://example.org/name"),
+                Term::literal("Alix"),
+            )];
+            assert_eq!(db.batch_insert_rdf(triples).unwrap(), 1);
+
+            let result = db
+                .execute_language(
+                    "SELECT ?name WHERE { <http://example.org/Alix> <http://example.org/name> ?name }",
+                    "sparql",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result.rows().len(), 1);
+            assert_eq!(
+                result.rows()[0][0],
+                Value::RdfTerm(std::sync::Arc::new(Term::literal("Alix")))
+            );
+            #[cfg(not(feature = "gql"))]
+            assert!(
+                db.execute("RETURN 1").is_err(),
+                "GQL should not be compiled in without the `gql` feature"
             );
         }
     }

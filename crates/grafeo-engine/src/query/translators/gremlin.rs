@@ -96,6 +96,61 @@ fn step_name(step: &ast::Step) -> String {
     })
 }
 
+/// What the `by()` modulators after a step apply to.
+enum ByTargets {
+    /// The element behind each key of a `select()` or `project()`.
+    Keys(Vec<String>),
+    /// The elements of a `path()`, each with whether it is an edge.
+    Path(Vec<(String, bool)>),
+}
+
+/// The label of an element, as `label()` gives it: an edge's type, a node's
+/// first label (`Labels` is a list).
+fn label_of(var: &str, is_edge: bool) -> LogicalExpression {
+    if is_edge {
+        LogicalExpression::Type(var.to_string())
+    } else {
+        LogicalExpression::IndexAccess {
+            base: Box::new(LogicalExpression::Labels(var.to_string())),
+            index: Box::new(LogicalExpression::Literal(Value::Int64(0))),
+        }
+    }
+}
+
+/// Whether the elements a later `path()` lists stay bound after this step:
+/// navigation adds one, filters and labels keep them.
+fn keeps_path(step: &ast::Step) -> bool {
+    matches!(
+        step,
+        ast::Step::Out(_)
+            | ast::Step::In(_)
+            | ast::Step::Both(_)
+            | ast::Step::OutE(_)
+            | ast::Step::InE(_)
+            | ast::Step::BothE(_)
+            | ast::Step::OutV
+            | ast::Step::InV
+            | ast::Step::BothV
+            | ast::Step::OtherV
+            | ast::Step::Has(_)
+            | ast::Step::HasLabel(_)
+            | ast::Step::HasId(_)
+            | ast::Step::HasNot(_)
+            | ast::Step::Filter(_)
+            | ast::Step::Where(_)
+            | ast::Step::And(_)
+            | ast::Step::Or(_)
+            | ast::Step::Not(_)
+            | ast::Step::Dedup(_)
+            | ast::Step::Limit(_)
+            | ast::Step::Skip(_)
+            | ast::Step::Range(..)
+            | ast::Step::Order(_)
+            | ast::Step::By(_)
+            | ast::Step::As(_)
+    )
+}
+
 /// TinkerPop `not()` semantics: a traverser missing the property is *retained*.
 /// SQL `NOT NULL` is `NULL` (row dropped), so use `NOT coalesce(p, false)`; `p` appears
 /// once, so nested `not()` stays linear in size.
@@ -188,6 +243,19 @@ impl GremlinTranslator {
         // Override for multi-column Return (e.g., select('a', 'b'))
         let mut return_items_override: Option<Vec<ReturnItem>> = None;
 
+        // The elements path() lists, each with whether it is an edge, and the
+        // first step after which it cannot.
+        let mut path_vars = vec![(
+            current_var.clone(),
+            matches!(&stmt.source, ast::TraversalSource::E(_)),
+        )];
+        let mut path_cut: Option<String> = None;
+
+        // What the by() modulators after a select(), project() or path() apply
+        // to, round-robin as in TinkerPop: the element behind each key, or each
+        // element of the path. The modulators seen so far go with it.
+        let mut by_targets: Option<(ByTargets, Vec<&ast::ByModifier>)> = None;
+
         // For g.E(), initialize edge context from the source Expand
         if matches!(&stmt.source, ast::TraversalSource::E(_)) {
             edge_ctx = Self::extract_edge_context(&plan);
@@ -264,6 +332,73 @@ impl GremlinTranslator {
                 }
             }
 
+            if let ast::Step::Path = step {
+                if let Some(cut) = &path_cut {
+                    return Err(Error::from(QueryError::new(
+                        QueryErrorKind::Unsupported,
+                        format!("path() after {cut}() is not supported yet"),
+                    )));
+                }
+                let alias = "path".to_string();
+                plan = LogicalOperator::Project(ProjectOp {
+                    projections: vec![Projection {
+                        expression: LogicalExpression::List(
+                            path_vars
+                                .iter()
+                                .map(|(var, _)| LogicalExpression::Variable(var.clone()))
+                                .collect(),
+                        ),
+                        alias: Some(alias.clone()),
+                    }],
+                    input: Box::new(plan),
+                    pass_through_input: false,
+                });
+                current_var = alias;
+                edge_ctx = None;
+                path_cut = Some(step_name(step));
+                by_targets = Some((ByTargets::Path(path_vars.clone()), Vec::new()));
+                continue;
+            }
+
+            if let ast::Step::By(by) = step
+                && let Some((targets, bys)) = &mut by_targets
+            {
+                bys.push(by);
+                let by_of = |index: usize| bys[index % bys.len()];
+                if let LogicalOperator::Project(project) = &mut plan {
+                    match targets {
+                        ByTargets::Keys(vars) => {
+                            for (index, (projection, var)) in
+                                project.projections.iter_mut().zip(vars.iter()).enumerate()
+                            {
+                                projection.expression =
+                                    self.translate_by_modifier(by_of(index), var);
+                            }
+                        }
+                        ByTargets::Path(elements) => {
+                            project.projections[0].expression = LogicalExpression::List(
+                                elements
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, (var, is_edge))| match by_of(index) {
+                                        ast::ByModifier::Token(ast::TokenType::Label) => {
+                                            label_of(var, *is_edge)
+                                        }
+                                        by => self.translate_by_modifier(by, var),
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            by_targets = None;
+
+            if path_cut.is_none() && !keeps_path(step) {
+                path_cut = Some(step_name(step));
+            }
+
             // Handle edge vertex steps (InV, OutV, BothV) using edge context
             match step {
                 ast::Step::InV => {
@@ -273,6 +408,7 @@ impl GremlinTranslator {
                             ExpandDirection::Outgoing | ExpandDirection::Both => ctx.target_var,
                             ExpandDirection::Incoming => ctx.source_var,
                         };
+                        path_vars.push((current_var.clone(), false));
                     }
                     continue;
                 }
@@ -283,6 +419,7 @@ impl GremlinTranslator {
                             ExpandDirection::Outgoing | ExpandDirection::Both => ctx.source_var,
                             ExpandDirection::Incoming => ctx.target_var,
                         };
+                        path_vars.push((current_var.clone(), false));
                     }
                     continue;
                 }
@@ -297,6 +434,7 @@ impl GremlinTranslator {
                         });
                         plan = per_row(plan, endpoints);
                         current_var = alias;
+                        path_vars.push((current_var.clone(), false));
                     }
                     continue;
                 }
@@ -307,6 +445,7 @@ impl GremlinTranslator {
                         // traverser's current node and to_variable is the node
                         // reached by following the edge, regardless of direction.
                         current_var = ctx.target_var;
+                        path_vars.push((current_var.clone(), false));
                     }
                     continue;
                 }
@@ -324,6 +463,7 @@ impl GremlinTranslator {
                 if keys.len() == 1 {
                     // select('a') - project the stored variable
                     if let Some(var) = labels.get(&keys[0]) {
+                        by_targets = Some((ByTargets::Keys(vec![var.clone()]), Vec::new()));
                         let alias = keys[0].clone();
                         plan = LogicalOperator::Project(ProjectOp {
                             projections: vec![Projection {
@@ -347,6 +487,12 @@ impl GremlinTranslator {
                         })
                         .collect();
                     if !projections.is_empty() {
+                        by_targets = Some((
+                            ByTargets::Keys(
+                                keys.iter().filter_map(|k| labels.get(k).cloned()).collect(),
+                            ),
+                            Vec::new(),
+                        ));
                         // Build multi-column Return items so all keys appear in output
                         return_items_override = Some(
                             projections
@@ -389,6 +535,13 @@ impl GremlinTranslator {
             let (new_plan, new_var) =
                 self.translate_step(step, plan, &current_var, edge_ctx.is_some())?;
             plan = new_plan;
+
+            if let ast::Step::Project(keys) = step {
+                by_targets = Some((
+                    ByTargets::Keys(vec![current_var.clone(); keys.len()]),
+                    Vec::new(),
+                ));
+            }
 
             // When a Project step with multiple projections is produced,
             // set up a multi-column Return so all projected columns appear.
@@ -458,6 +611,15 @@ impl GremlinTranslator {
 
             if let Some(v) = new_var {
                 current_var = v;
+            }
+            match step {
+                ast::Step::Out(_) | ast::Step::In(_) | ast::Step::Both(_) => {
+                    path_vars.push((current_var.clone(), false));
+                }
+                ast::Step::OutE(_) | ast::Step::InE(_) | ast::Step::BothE(_) => {
+                    path_vars.push((current_var.clone(), true));
+                }
+                _ => {}
             }
         }
 
@@ -1038,17 +1200,9 @@ impl GremlinTranslator {
                 // For edges, use Type(var) which returns the edge type directly.
                 // For nodes, Labels(var) returns a list, so use IndexAccess to
                 // extract element [0] as a scalar string.
-                let label_expr = if is_edge {
-                    LogicalExpression::Type(current_var.to_string())
-                } else {
-                    LogicalExpression::IndexAccess {
-                        base: Box::new(LogicalExpression::Labels(current_var.to_string())),
-                        index: Box::new(LogicalExpression::Literal(Value::Int64(0))),
-                    }
-                };
                 let plan = LogicalOperator::Project(ProjectOp {
                     projections: vec![Projection {
-                        expression: label_expr,
+                        expression: label_of(current_var, is_edge),
                         alias: Some("label".to_string()),
                     }],
                     input: Box::new(input),

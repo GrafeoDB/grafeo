@@ -357,6 +357,12 @@ jobs:
 
       - uses: actions/checkout@v7
 
+      # 335 `-L dependency=` paths put a rustc line over the 32K Windows limit (os error 206); a short target directory keeps it under.
+      - name: Short target directory (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'CARGO_TARGET_DIR=D:/t' >> "$GITHUB_ENV"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
 
@@ -628,6 +634,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+
+      # 335 `-L dependency=` paths put a rustc line over the 32K Windows limit (os error 206); a short target directory keeps it under.
+      - name: Short target directory (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'CARGO_TARGET_DIR=D:/t' >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1736,7 +1748,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: crate-ci/typos@v1.52.2
+      - uses: crate-ci/typos@v1.53.0
 
   # The manifest of @grafeo-db/js as a release publishes it: the repository's leaves out
   # its platform packages, so a mistake in adding them would ship a package with no

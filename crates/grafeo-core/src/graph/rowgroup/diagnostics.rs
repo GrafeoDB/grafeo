@@ -20,6 +20,7 @@ use grafeo_common::types::EpochId;
 use grafeo_common::utils::hash::FxHashSet;
 
 use super::account::{LINES, Line, Lines};
+use super::residency::Missing;
 use super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore};
 use crate::graph::lpg::{Edge, Node};
 
@@ -230,33 +231,33 @@ impl Inner {
     }
 
     /// The node ids `read` sees, ascending.
-    fn visible_nodes(&self, read: Read) -> Vec<u64> {
+    fn visible_nodes(&self, read: Read) -> Result<Vec<u64>, Missing> {
         let mut ids = Vec::new();
-        for (index, group) in &self.nodes {
+        for (index, group) in self.node_groups() {
             ids.extend(
                 group
-                    .versions
+                    .versions()?
                     .rows()
                     .filter(|(_, version)| version.visible(read))
                     .map(|(row, _)| index * ROWS_PER_GROUP + row as u64),
             );
         }
-        ids
+        Ok(ids)
     }
 
     /// The edge ids `read` sees, ascending.
-    fn visible_edges(&self, read: Read) -> Vec<u64> {
+    fn visible_edges(&self, read: Read) -> Result<Vec<u64>, Missing> {
         let mut ids = Vec::new();
-        for (index, group) in &self.edges {
+        for (index, group) in self.edge_groups() {
             ids.extend(
                 group
-                    .versions
+                    .versions()?
                     .rows()
                     .filter(|(_, version)| version.visible(read))
                     .map(|(row, _)| index * ROWS_PER_GROUP + row as u64),
             );
         }
-        ids
+        Ok(ids)
     }
 }
 
@@ -566,14 +567,18 @@ impl RowGroupStore {
     /// the ids are taken at once, each node is read as the iterator is
     /// advanced (at the same epoch), and a node a `collect` took out
     /// meanwhile is left out.
-    pub fn all_nodes(&self) -> impl Iterator<Item = Node> + '_ {
+    pub fn all_nodes(
+        &self,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Node>> + '_ {
         self.nodes_at(self.current_epoch())
     }
 
     /// Every edge a committed reader at the store's current epoch sees, in
     /// id order, with its ends, type and values, as `LpgStore`'s
     /// `all_edges` (see [`all_nodes`](Self::all_nodes)).
-    pub fn all_edges(&self) -> impl Iterator<Item = Edge> + '_ {
+    pub fn all_edges(
+        &self,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Edge>> + '_ {
         self.edges_at(self.current_epoch())
     }
 
@@ -582,20 +587,53 @@ impl RowGroupStore {
     /// or of a graph holds of the store (P5). Read as
     /// [`all_nodes`](Self::all_nodes) reads, one node at a time; `epoch` is
     /// at or after the horizon the store was last collected at.
-    pub fn nodes_at(&self, epoch: EpochId) -> impl Iterator<Item = Node> + '_ {
+    ///
+    /// # Errors
+    ///
+    /// An item is the error of a part on file the store cannot read (see
+    /// `read_with`).
+    pub fn nodes_at(
+        &self,
+        epoch: EpochId,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Node>> + '_ {
         let read = Read::at(epoch);
-        let ids = self.inner.read().visible_nodes(read);
-        ids.into_iter()
-            .filter_map(move |id| self.inner.read().read_node(id, read))
+        let ids = self.read_with(|inner| inner.visible_nodes(read));
+        let (ids, failed) = match ids {
+            Ok(ids) => (ids, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        failed
+            .into_iter()
+            .map(Err)
+            .chain(ids.into_iter().filter_map(move |id| {
+                self.read_with(|inner| inner.read_node(id, read))
+                    .transpose()
+            }))
     }
 
     /// Every edge a committed reader at `epoch` sees, in id order, with its
     /// ends, type and values at `epoch` (see [`nodes_at`](Self::nodes_at)).
-    pub fn edges_at(&self, epoch: EpochId) -> impl Iterator<Item = Edge> + '_ {
+    ///
+    /// # Errors
+    ///
+    /// As [`nodes_at`](Self::nodes_at).
+    pub fn edges_at(
+        &self,
+        epoch: EpochId,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Edge>> + '_ {
         let read = Read::at(epoch);
-        let ids = self.inner.read().visible_edges(read);
-        ids.into_iter()
-            .filter_map(move |id| self.inner.read().read_edge(id, read))
+        let ids = self.read_with(|inner| inner.visible_edges(read));
+        let (ids, failed) = match ids {
+            Ok(ids) => (ids, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        failed
+            .into_iter()
+            .map(Err)
+            .chain(ids.into_iter().filter_map(move |id| {
+                self.read_with(|inner| inner.read_edge(id, read))
+                    .transpose()
+            }))
     }
 }
 
@@ -691,7 +729,10 @@ mod tests {
     fn the_iterators_list_the_visible_committed_entities() {
         let store = RowGroupStore::new();
         let vincent = scene(&store);
-        let (nodes, edges) = listed(store.all_nodes(), store.all_edges());
+        let (nodes, edges) = listed(
+            store.all_nodes().map(Result::unwrap),
+            store.all_edges().map(Result::unwrap),
+        );
         let text = |value: &str| Value::from(value);
         assert_eq!(
             nodes,
@@ -736,7 +777,10 @@ mod tests {
             "Alix's edge to Gus until its delete commits; not the edge to Jules"
         );
         assert_eq!(
-            store.all_nodes().map(|node| node.id).collect::<Vec<_>>(),
+            store
+                .all_nodes()
+                .map(|node| node.unwrap().id)
+                .collect::<Vec<_>>(),
             [NodeId::new(0), NodeId::new(1), vincent],
             "in id order"
         );
@@ -1088,7 +1132,7 @@ mod tests {
     }
 
     /// A loaded root's cold columns and chunks include its named graphs',
-    /// and a read of a named graph's node decodes that graph's columns.
+    /// and a read of a named graph's node keeps them encoded.
     #[test]
     fn a_loaded_roots_cold_columns_cover_its_named_graphs() {
         let root = RowGroupStore::new();
@@ -1109,12 +1153,13 @@ mod tests {
         assert_eq!(loaded.cold_columns(), 6);
         assert!(trips.memory().node_cold_bytes > 0);
 
+        let cold = trips.memory();
         assert!(trips.node(vincent, ReadView::latest()).unwrap().is_some());
-        let decoded = trips.memory();
-        assert_eq!(decoded.cold_columns, 1, "the edges' since stays encoded");
-        assert_eq!(decoded.node_cold_bytes, 0);
-        assert!(decoded.edge_cold_bytes > 0);
-        assert_eq!(loaded.cold_columns(), 5);
+        let read = trips.memory();
+        assert_eq!(read.cold_columns, 2, "a read keeps them encoded");
+        assert_eq!(read.node_cold_bytes, cold.node_cold_bytes);
+        assert_eq!(read.edge_cold_bytes, cold.edge_cold_bytes);
+        assert_eq!(loaded.cold_columns(), 6);
         assert_eq!(loaded.heap_bytes(), loaded.memory().total_bytes());
     }
 }

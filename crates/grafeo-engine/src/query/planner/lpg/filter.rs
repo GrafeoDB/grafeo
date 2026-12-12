@@ -131,6 +131,15 @@ pub(super) enum FilterRoute<'a> {
         label: &'a str,
         extracted: super::filter_hybrid::ExtractedTextPredicate,
     },
+    /// A read of a key's column for a `var.prop STARTS WITH 'text'` conjunct on the scanned node,
+    /// where no index holds the key: the strings that start with the text.
+    PrefixColumn {
+        checked: CheckedScan<'a>,
+        property: &'a str,
+        prefix: &'a str,
+        required: Vec<&'a str>,
+        one_of: Vec<&'a str>,
+    },
     /// A scan of the nodes of the labels of an `OR` the predicate requires.
     LabelUnion {
         scan: &'a NodeScanOp,
@@ -162,6 +171,7 @@ impl FilterRoute<'_> {
             Self::VectorIndex { .. } => "VectorIndex",
             #[cfg(feature = "text-index")]
             Self::TextIndex { .. } => "TextIndex",
+            Self::PrefixColumn { .. } => "PrefixColumn",
             Self::LabelUnion { .. } => "LabelUnion",
             Self::Generic => "Generic",
         }
@@ -336,6 +346,11 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
         return route;
     }
 
+    // A `STARTS WITH` on a key no index holds: a read of the key's column
+    if let Some(route) = Planner::prefix_route(reads, filter) {
+        return route;
+    }
+
     // An `OR` of labels: the scan reads the nodes of those labels only
     Planner::label_union_route(reads, filter).unwrap_or(Ok(FilterRoute::Generic))
 }
@@ -460,6 +475,17 @@ impl super::Planner {
                     label,
                     extracted,
                 } => return self.plan_filter_with_text_index(scan, label, &extracted),
+                FilterRoute::PrefixColumn {
+                    ref checked,
+                    property,
+                    prefix,
+                    ref required,
+                    ref one_of,
+                } => {
+                    return self.plan_filter_with_prefix_column(
+                        filter, checked, property, prefix, required, one_of,
+                    );
+                }
                 FilterRoute::LabelUnion { scan, labels } => {
                     return self.plan_filter_with_label_union(filter, scan, labels);
                 }
@@ -1270,6 +1296,68 @@ impl super::Planner {
         Ok(Some((found, columns)))
     }
 
+    /// [`FilterRoute::PrefixColumn`] for a filter with a `var.prop STARTS WITH 'text'` conjunct
+    /// (the whole predicate, a conjunct of its `AND` chain, or of a check below it) on the nodes
+    /// of a scan without input, where the rule reads keys' columns and no index holds the key for
+    /// the scan's labels. A prepared plan's `STARTS WITH $text` reads the store to tell.
+    fn prefix_route<'a, R: FilterRouteReads>(reads: &R, filter: &'a FilterOp) -> Guarded<'a, R> {
+        // `lookup_read` checks the rule too; this one keeps a recipe that reads no store. Most
+        // filters hold no prefix: look for one before `checked_scan` collects the checks.
+        if !reads
+            .rules()
+            .has(crate::query::optimizer::PlannerRule::KeyColumnLookup)
+            || !holds_a_prefix(filter)
+        {
+            return None;
+        }
+        let checked = super::seek::checked_scan(filter)?;
+        let scan = checked.scan;
+        if scan.input.is_some() {
+            return None;
+        }
+        let (property, prefix) = std::iter::once(&filter.predicate)
+            .chain(checked.checks.iter().map(|(_, check)| *check))
+            .find_map(|predicate| starts_with_text(predicate, &scan.variable))?;
+        let planner = planner_of!(reads);
+        // A parameter is a value by the time the planner plans.
+        let prefix = prefix?;
+        let labels = LookupLabels::of(filter, &scan.variable);
+        match labels.lookup_read(planner.store.as_ref(), property, planner.rules) {
+            LookupRead::Column { required, one_of } => Some(Ok(FilterRoute::PrefixColumn {
+                checked,
+                property,
+                prefix,
+                required,
+                one_of,
+            })),
+            _ => None,
+        }
+    }
+
+    /// Plans [`FilterRoute::PrefixColumn`]: a read of `property`'s column for the strings that
+    /// start with `prefix`, among the nodes with every label of `required` and one of `one_of`;
+    /// the whole predicate decides each node found.
+    fn plan_filter_with_prefix_column(
+        &self,
+        filter: &FilterOp,
+        checked: &CheckedScan<'_>,
+        property: &str,
+        prefix: &str,
+        required: &[&str],
+        one_of: &[&str],
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let columns = vec![checked.scan.variable.clone()];
+        let checks = KeyColumnChecks::Always(
+            self.predicate_over(&columns, &whole_predicate(filter, checked))?,
+        );
+        let query = KeyColumnQuery::starting_with(required, one_of, &[], property, prefix.into());
+        self.record_absorbed_scan_entry("NodeScan", checked.operator);
+        for (check, _) in &checked.checks {
+            self.record_absorbed_scan_entry("Filter", check);
+        }
+        Ok((Box::new(self.key_column_operator(query, checks)), columns))
+    }
+
     /// [`FilterRoute::LabelUnion`] for a filter whose predicate requires one of several labels
     /// of the node a scan of every node reads (see [`label_union`](super::scan::label_union)).
     fn label_union_route<'a, R: FilterRouteReads>(
@@ -1889,17 +1977,27 @@ impl super::Planner {
         });
         let query = KeyColumnQuery::new(required, one_of, &except, property, probes)
             .with_equal_across_kinds(self.equal_across_kinds());
-        let mut scan = KeyColumnScanOperator::new(
+        let mut scan = self.key_column_operator(query, checks);
+        if let Some(indexes) = indexes {
+            scan = scan.with_indexes(indexes);
+        }
+        Some(Box::new(scan))
+    }
+
+    /// The operator that reads `query` as it runs, at the query's view, `checks` deciding each
+    /// node found.
+    fn key_column_operator(
+        &self,
+        query: KeyColumnQuery,
+        checks: KeyColumnChecks,
+    ) -> KeyColumnScanOperator {
+        KeyColumnScanOperator::new(
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             query,
             self.read_view(),
             checks,
         )
-        .with_read_counter(self.read_counter());
-        if let Some(indexes) = indexes {
-            scan = scan.with_indexes(indexes);
-        }
-        Some(Box::new(scan))
+        .with_read_counter(self.read_counter())
     }
 
     /// Whether the store's range lookups and zone maps order `value` against
@@ -2162,6 +2260,64 @@ fn indexed_in_list<'a>(
     }
 }
 
+/// Whether `filter` or a filter below it, down to a node scan, has a `STARTS WITH` conjunct on
+/// the scanned variable (see [`starts_with_text`]), told with nothing allocated.
+fn holds_a_prefix(filter: &FilterOp) -> bool {
+    let mut below = filter.input.as_ref();
+    while let LogicalOperator::Filter(check) = below {
+        below = check.input.as_ref();
+    }
+    let LogicalOperator::NodeScan(scan) = below else {
+        return false;
+    };
+    let (mut predicate, mut below) = (&filter.predicate, filter.input.as_ref());
+    loop {
+        if starts_with_text(predicate, &scan.variable).is_some() {
+            return true;
+        }
+        let LogicalOperator::Filter(check) = below else {
+            return false;
+        };
+        (predicate, below) = (&check.predicate, check.input.as_ref());
+    }
+}
+
+/// The property and the text of a `var.prop STARTS WITH 'text'` conjunct of `predicate` on
+/// `variable`, the text `None` for a parameter; `None` without such a conjunct.
+fn starts_with_text<'a>(
+    predicate: &'a LogicalExpression,
+    variable: &str,
+) -> Option<(&'a str, Option<&'a str>)> {
+    match predicate {
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => starts_with_text(left, variable).or_else(|| starts_with_text(right, variable)),
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::StartsWith,
+            right,
+        } => match (left.as_ref(), right.as_ref()) {
+            (
+                LogicalExpression::Property {
+                    variable: read,
+                    property,
+                },
+                text,
+            ) if read == variable => match text {
+                LogicalExpression::Literal(Value::String(text)) => {
+                    Some((property, Some(text.as_str())))
+                }
+                LogicalExpression::Parameter(_) => Some((property, None)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The values the index path of `var.prop IN list` looks up: a list of
 /// literals that are not NULL (`None` when an element is something else,
 /// which the plan cannot enumerate), or a literal list without its NULLs.
@@ -2191,7 +2347,8 @@ fn in_list_values(list: &LogicalExpression) -> Option<Vec<Value>> {
 /// the key's column for equalities without an index, the label-first scan of
 /// the label of equalities when that rule is off,
 /// the range scan of a range of constants (with or without an index), a
-/// vector or text index search (no hint), and otherwise the scan of the label
+/// vector or text index search (no hint), a read of the key's column for a
+/// `STARTS WITH` text without an index, and otherwise the scan of the label
 /// with the filter above it. A scan per input row takes none of them.
 ///
 /// [pf]: super::Planner::plan_filter
@@ -2281,6 +2438,14 @@ pub(crate) fn scan_hint(
         && super::scan::search_index_covers(predicate, variable, [label, label], store)
     {
         return None;
+    }
+    if let Some((property, Some(_))) = starts_with_text(predicate, variable)
+        && rules.has(crate::query::optimizer::PlannerRule::KeyColumnLookup)
+        && column(property)
+    {
+        return Some(PushdownHint::KeyColumn {
+            property: property.to_string(),
+        });
     }
     if let Some(labels) = super::scan::label_union(predicate, scan, store) {
         return Some(PushdownHint::LabelUnion { labels });

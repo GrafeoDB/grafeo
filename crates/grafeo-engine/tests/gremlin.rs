@@ -783,6 +783,326 @@ fn test_path() {
     );
 }
 
+/// One path element: a vertex by its name, an edge by its type and endpoints' names.
+fn path_element(element: &Value, names: &std::collections::HashMap<i64, String>) -> String {
+    let Value::Map(map) = element else {
+        panic!("a path holds elements, got {element:?}")
+    };
+    let field = |key: &str| {
+        map.get(&grafeo_common::types::PropertyKey::new(key))
+            .cloned()
+    };
+    let name_of = |id: Option<Value>| match id {
+        Some(Value::Int64(id)) => names[&id].clone(),
+        other => panic!("an endpoint id, got {other:?}"),
+    };
+    match field("_type") {
+        Some(Value::String(edge_type)) => format!(
+            "{}-{edge_type}->{}",
+            name_of(field("_source")),
+            name_of(field("_target"))
+        ),
+        _ => match field("name") {
+            Some(Value::String(name)) => name.to_string(),
+            other => panic!("a vertex name, got {other:?}"),
+        },
+    }
+}
+
+/// The paths a `path()` query returns, each as its elements in order, sorted.
+fn paths(db: &GrafeoDB, query: &str) -> Vec<Vec<String>> {
+    let names = db
+        .execute_gremlin("g.V().project('i', 'n').by(id).by('name')")
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| match (&row[0], &row[1]) {
+            (Value::Int64(id), Value::String(name)) => (*id, name.to_string()),
+            other => panic!("an id and a name, got {other:?}"),
+        })
+        .collect();
+    let result = db.execute_gremlin(query).unwrap();
+    assert_eq!(result.columns.len(), 1, "{query}: one path column");
+    let mut paths: Vec<Vec<String>> = result
+        .rows()
+        .iter()
+        .map(|row| match &row[0] {
+            Value::List(elements) => elements.iter().map(|e| path_element(e, &names)).collect(),
+            other => panic!("{query}: a path is a list, got {other:?}"),
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn strings(rows: &[&[&str]]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| row.iter().map(ToString::to_string).collect())
+        .collect()
+}
+
+#[test]
+fn path_lists_every_vertex_in_order() {
+    let db = create_social_network();
+    assert_eq!(
+        paths(&db, "g.V().has('name', 'Alix').path()"),
+        strings(&[&["Alix"]])
+    );
+    assert_eq!(
+        paths(
+            &db,
+            "g.V().has('name', 'Alix').out('KNOWS').out('KNOWS').path()"
+        ),
+        strings(&[&["Alix", "Gus", "Vincent"]])
+    );
+    assert_eq!(
+        paths(&db, "g.V().has('name', 'Gus').both('KNOWS').path()"),
+        strings(&[&["Gus", "Alix"], &["Gus", "Vincent"]])
+    );
+}
+
+#[test]
+fn path_lists_traversed_edges_between_their_vertices() {
+    let db = create_social_network();
+    assert_eq!(
+        paths(&db, "g.V().has('name', 'Alix').outE('KNOWS').inV().path()"),
+        strings(&[
+            &["Alix", "Alix-KNOWS->Gus", "Gus"],
+            &["Alix", "Alix-KNOWS->Vincent", "Vincent"],
+        ])
+    );
+    assert_eq!(
+        paths(
+            &db,
+            "g.V().has('name', 'Vincent').inE('KNOWS').outV().path()"
+        ),
+        strings(&[
+            &["Vincent", "Alix-KNOWS->Vincent", "Alix"],
+            &["Vincent", "Gus-KNOWS->Vincent", "Gus"],
+        ])
+    );
+    assert_eq!(
+        paths(
+            &db,
+            "g.V().has('name', 'Gus').bothE('KNOWS').otherV().path()"
+        ),
+        strings(&[
+            &["Gus", "Alix-KNOWS->Gus", "Alix"],
+            &["Gus", "Gus-KNOWS->Vincent", "Vincent"],
+        ])
+    );
+    // An edge traversal starts the path at the edge.
+    assert_eq!(
+        paths(&db, "g.E().hasLabel('WORKS_AT').inV().path()"),
+        strings(&[&["Alix-WORKS_AT->Acme", "Acme"]])
+    );
+}
+
+#[test]
+fn path_skips_filters_and_labels() {
+    let db = create_social_network();
+    assert_eq!(
+        paths(
+            &db,
+            "g.V().has('name', 'Alix').as('a').outE().hasLabel('WORKS_AT').inV().path()"
+        ),
+        strings(&[&["Alix", "Alix-WORKS_AT->Acme", "Acme"]])
+    );
+    assert_eq!(
+        paths(
+            &db,
+            "g.V().has('name', 'Alix').as('a').out('KNOWS').has('age', gt(30)).as('b').path()"
+        ),
+        strings(&[&["Alix", "Vincent"]])
+    );
+    assert_eq!(
+        paths(
+            &db,
+            "g.V().hasLabel('Person').out('KNOWS').where(out('KNOWS')).dedup().order().by('age').path()"
+        ),
+        strings(&[&["Alix", "Gus"]])
+    );
+}
+
+/// The paths a `path().by(...)` query returns, each as its values, sorted.
+fn value_paths(db: &GrafeoDB, query: &str) -> Vec<Vec<String>> {
+    let mut paths: Vec<Vec<String>> = db
+        .execute_gremlin(query)
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| match &row[0] {
+            Value::List(values) => values
+                .iter()
+                .map(|value| match value {
+                    Value::String(s) => s.to_string(),
+                    other => other.to_string(),
+                })
+                .collect(),
+            other => panic!("{query}: a path is a list, got {other:?}"),
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn path_by_applies_its_modulators_to_the_elements_in_turn() {
+    let db = create_social_network();
+    let alix = "g.V().has('name', 'Alix')";
+    assert_eq!(
+        value_paths(&db, &format!("{alix}.out('KNOWS').path().by('name')")),
+        strings(&[&["Alix", "Gus"], &["Alix", "Vincent"]])
+    );
+    assert_eq!(
+        value_paths(
+            &db,
+            &format!("{alix}.out('KNOWS').out('KNOWS').path().by('name').by('age')")
+        ),
+        strings(&[&["Alix", "25", "Vincent"]])
+    );
+    // label of a vertex is its label, of an edge its type.
+    assert_eq!(
+        value_paths(
+            &db,
+            &format!("{alix}.outE().inV().path().by('name').by(label)")
+        ),
+        strings(&[
+            &["Alix", "KNOWS", "Gus"],
+            &["Alix", "KNOWS", "Vincent"],
+            &["Alix", "WORKS_AT", "Acme"],
+        ])
+    );
+    assert_eq!(
+        value_paths(&db, &format!("{alix}.out('WORKS_AT').path().by(label)")),
+        strings(&[&["Person", "Company"]])
+    );
+    assert_eq!(
+        value_paths(
+            &db,
+            &format!("{alix}.out('KNOWS').path().by('age').limit(1)")
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn path_rows_can_be_limited() {
+    let db = create_social_network();
+    let found = paths(
+        &db,
+        "g.V().hasLabel('Person').outE('KNOWS').inV().path().limit(2)",
+    );
+    assert_eq!(found.len(), 2);
+    let all = paths(&db, "g.V().hasLabel('Person').outE('KNOWS').inV().path()");
+    assert_eq!(all.len(), 3);
+    for path in found {
+        assert_eq!(path.len(), 3, "{path:?}");
+        assert!(all.contains(&path), "{path:?}");
+    }
+}
+
+#[test]
+fn path_after_a_step_it_cannot_follow_is_an_error() {
+    let db = create_social_network();
+    for query in [
+        "g.V().has('name', 'Alix').values('name').path()",
+        "g.V().has('name', 'Alix').as('a').out('KNOWS').select('a').path()",
+        "g.V().has('name', 'Alix').repeat(out('KNOWS')).times(2).path()",
+    ] {
+        let error = db.execute_gremlin(query).unwrap_err().to_string();
+        assert!(error.contains("path()"), "{query}: {error}");
+    }
+}
+
+/// The rows of a query, as strings, sorted.
+fn sorted_rows(db: &GrafeoDB, query: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = db
+        .execute_gremlin(query)
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|value| match value {
+                    Value::String(s) => s.to_string(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn select_by_applies_each_modulator_to_its_key() {
+    let db = create_social_network();
+    let start = "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b')";
+    assert_eq!(
+        sorted_rows(
+            &db,
+            &format!("{start}.select('a', 'b').by('name').by('age')")
+        ),
+        strings(&[&["Alix", "25"], &["Alix", "35"]])
+    );
+    assert_eq!(
+        sorted_rows(
+            &db,
+            &format!("{start}.select('b', 'a').by('age').by('city')")
+        ),
+        strings(&[&["25", "Amsterdam"], &["35", "Amsterdam"]])
+    );
+    assert_eq!(
+        sorted_rows(&db, &format!("{start}.select('a', 'b').by(id)")),
+        strings(&[&["0", "1"], &["0", "2"]])
+    );
+}
+
+#[test]
+fn select_by_modulators_cycle_over_the_keys() {
+    let db = create_social_network();
+    assert_eq!(
+        sorted_rows(
+            &db,
+            "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name')"
+        ),
+        strings(&[&["Alix", "Gus"], &["Alix", "Vincent"]])
+    );
+    assert_eq!(
+        sorted_rows(
+            &db,
+            "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').out('KNOWS').as('c')\
+             .select('a', 'b', 'c').by('name').by('age')"
+        ),
+        strings(&[&["Alix", "25", "Vincent"]])
+    );
+    assert_eq!(
+        sorted_rows(
+            &db,
+            "g.V().has('name', 'Alix').as('a').out('KNOWS').select('a').by('city')"
+        ),
+        strings(&[&["Amsterdam"], &["Amsterdam"]])
+    );
+}
+
+#[test]
+fn project_by_modulators_cycle_over_the_keys() {
+    let db = create_social_network();
+    assert_eq!(
+        sorted_rows(&db, "g.V().hasLabel('Person').project('x', 'y').by('name')"),
+        strings(&[&["Alix", "Alix"], &["Gus", "Gus"], &["Vincent", "Vincent"]])
+    );
+    assert_eq!(
+        sorted_rows(
+            &db,
+            "g.V().has('name', 'Gus').project('x', 'y', 'z').by('name').by('age')"
+        ),
+        strings(&[&["Gus", "25", "Gus"]])
+    );
+}
+
 // ============================================================================
 // Coalesce
 // ============================================================================

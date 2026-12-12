@@ -131,6 +131,11 @@ MATCH (p:Person)
 RETURN p.firstName || ' ' || p.lastName AS full_name
 ```
 
+Both sides are strings, or both are lists (`[1, 2] || [3]` is `[1, 2, 3]`). Any other pair raises
+`22G12`: a number, a boolean, a temporal value, a record or a list beside a string, and two byte
+strings, two durations or two vectors. A null on either side gives null. Write
+`CAST(p.age AS STRING) || ' years'` to join a value's text.
+
 ## toString
 
 Convert any value to its string representation:

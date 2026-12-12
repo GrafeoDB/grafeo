@@ -24,6 +24,8 @@ mod inner {
         static BEFORE_INSTALL: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static HIDDEN_GRAPH: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
         static DECODING: RefCell<Option<Box<dyn FnMut(usize)>>> = const { RefCell::new(None) };
+        /// How often a hook was armed or disarmed, so a run sees that its hook did either.
+        static DECODING_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// Hides the chunks of graph `graph_id` from the next image this thread
@@ -55,25 +57,32 @@ mod inner {
 
     /// Arms `hook` to run in every vector index restore on this thread, for
     /// each piece or stream it fetched while it holds the bytes, until
-    /// [`disarm_while_restores_decode`]; `hook` takes their length.
+    /// [`disarm_while_restores_decode`]; `hook` takes their length. It may
+    /// disarm or replace itself; a restore it starts does not run it again.
     pub fn while_restores_decode(hook: impl FnMut(usize) + 'static) {
-        DECODING.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        DECODING_CHANGES.set(DECODING_CHANGES.get().wrapping_add(1));
+        DECODING.set(Some(Box::new(hook)));
     }
 
     /// Disarms the [`while_restores_decode`] hook of this thread.
     pub fn disarm_while_restores_decode() {
-        DECODING.with(|slot| *slot.borrow_mut() = None);
+        DECODING_CHANGES.set(DECODING_CHANGES.get().wrapping_add(1));
+        DECODING.set(None);
     }
 
     /// Runs the [`while_restores_decode`] hook armed on this thread, if any,
     /// with `length`, the bytes of the piece or stream the restore holds.
     #[inline]
     pub fn run_while_restore_decodes(length: usize) {
-        DECODING.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().as_mut() {
-                hook(length);
+        // Taken out while it runs, so it can reach the slot itself.
+        if let Some(mut hook) = DECODING.take() {
+            let changes = DECODING_CHANGES.get();
+            hook(length);
+            // Back unless it disarmed or replaced itself.
+            if DECODING_CHANGES.get() == changes {
+                DECODING.set(Some(hook));
             }
-        });
+        }
     }
 }
 
@@ -108,3 +117,85 @@ mod inner {
 }
 
 pub use inner::*;
+
+#[cfg(all(test, feature = "testing-residency"))]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// What the hooks of a test saw, in order.
+    fn log() -> (Rc<RefCell<Vec<String>>>, impl Fn(&str) + Clone + 'static) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        (seen, move |entry: &str| {
+            log.borrow_mut().push(entry.to_string());
+        })
+    }
+
+    #[test]
+    fn a_decode_hook_runs_for_each_piece_until_disarmed() {
+        let (seen, log) = log();
+        while_restores_decode(move |length| log(&length.to_string()));
+        run_while_restore_decodes(1);
+        run_while_restore_decodes(2);
+        disarm_while_restores_decode();
+        run_while_restore_decodes(3);
+        assert_eq!(*seen.borrow(), ["1", "2"]);
+    }
+
+    #[test]
+    fn a_decode_hook_can_disarm_itself() {
+        let (seen, log) = log();
+        while_restores_decode(move |length| {
+            log(&length.to_string());
+            disarm_while_restores_decode();
+        });
+        run_while_restore_decodes(1);
+        run_while_restore_decodes(2);
+        assert_eq!(*seen.borrow(), ["1"], "disarmed by its first run");
+    }
+
+    #[test]
+    fn a_decode_hook_can_replace_itself() {
+        let (seen, log) = log();
+        while_restores_decode(move |length| {
+            log(&format!("first {length}"));
+            let log = log.clone();
+            while_restores_decode(move |length| log(&format!("second {length}")));
+        });
+        for length in 1..=3 {
+            run_while_restore_decodes(length);
+        }
+        disarm_while_restores_decode();
+        assert_eq!(*seen.borrow(), ["first 1", "second 2", "second 3"]);
+    }
+
+    #[test]
+    fn a_restore_inside_a_decode_hook_does_not_run_it_again() {
+        let (seen, log) = log();
+        while_restores_decode(move |length| {
+            log(&length.to_string());
+            run_while_restore_decodes(length + 10);
+        });
+        run_while_restore_decodes(1);
+        run_while_restore_decodes(2);
+        disarm_while_restores_decode();
+        assert_eq!(*seen.borrow(), ["1", "2"], "armed for the next restore");
+    }
+
+    #[test]
+    fn an_install_hook_can_arm_the_next_one() {
+        let (seen, log) = log();
+        before_next_install(move || {
+            log("first");
+            let log = log.clone();
+            before_next_install(move || log("second"));
+        });
+        for _ in 0..3 {
+            run_before_install();
+        }
+        assert_eq!(*seen.borrow(), ["first", "second"]);
+    }
+}

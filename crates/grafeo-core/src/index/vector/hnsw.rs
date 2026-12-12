@@ -175,7 +175,7 @@ impl<'a> Walk<'a> {
 
     /// Walks on along the links at `level` until every target is reached,
     /// the budget is spent or no link leads further.
-    fn run(&mut self, nodes_map: &HashMap<NodeId, HnswNode>, level: usize) {
+    fn run(&mut self, nodes_map: &FxHashMap<NodeId, HnswNode>, level: usize) {
         while !self.unreached.is_empty()
             && self.budget > 0
             && let Some(current) = self.queue.pop_front()
@@ -252,7 +252,7 @@ fn node_bytes(node: &HnswNode) -> usize {
 }
 
 /// The heap bytes of a heap topology's map, without its nodes' lists.
-fn map_bytes(map: &HashMap<NodeId, HnswNode>) -> usize {
+fn map_bytes(map: &FxHashMap<NodeId, HnswNode>) -> usize {
     map.capacity() * (std::mem::size_of::<NodeId>() + std::mem::size_of::<HnswNode>() + 1)
 }
 
@@ -265,7 +265,7 @@ fn map_bytes(map: &HashMap<NodeId, HnswNode>) -> usize {
 /// [`Self::neighbors_at`]; mutations require [`Self::Heap`].
 enum TopologyBackend {
     /// Heap-resident, build-and-mutation friendly.
-    Heap(HashMap<NodeId, HnswNode>),
+    Heap(FxHashMap<NodeId, HnswNode>),
     /// Zero-copy `Bytes`-backed view (Phase 7c). Read-only — mutations
     /// will panic.
     Mmap(MmapTopology),
@@ -273,11 +273,14 @@ enum TopologyBackend {
 
 impl TopologyBackend {
     fn new_heap() -> Self {
-        Self::Heap(HashMap::new())
+        Self::Heap(FxHashMap::default())
     }
 
     fn with_capacity(capacity: usize) -> Self {
-        Self::Heap(HashMap::with_capacity(capacity))
+        Self::Heap(FxHashMap::with_capacity_and_hasher(
+            capacity,
+            Default::default(),
+        ))
     }
 
     fn len(&self) -> usize {
@@ -332,7 +335,7 @@ impl TopologyBackend {
 
     /// Borrow the heap representation for mutation, panicking if the
     /// backend is in [`Self::Mmap`] mode.
-    fn as_heap_mut(&mut self) -> &mut HashMap<NodeId, HnswNode> {
+    fn as_heap_mut(&mut self) -> &mut FxHashMap<NodeId, HnswNode> {
         match self {
             Self::Heap(map) => map,
             Self::Mmap(_) => {
@@ -646,7 +649,7 @@ fn same_values(a: &[f32], b: &[f32]) -> bool {
 /// link to it, and the entry point. `successor` has the same vector, so the
 /// graph stays as it was.
 fn rename_node(
-    nodes_map: &mut HashMap<NodeId, HnswNode>,
+    nodes_map: &mut FxHashMap<NodeId, HnswNode>,
     entry_point: &mut Option<NodeId>,
     id: NodeId,
     successor: NodeId,
@@ -680,7 +683,7 @@ fn rename_node(
 /// over every list: each node whose lists lose one goes to `changed`, and the nodes that
 /// linked to them at each level below `levels` come back per level, in the map's order.
 fn drop_links_to(
-    nodes_map: &mut HashMap<NodeId, HnswNode>,
+    nodes_map: &mut FxHashMap<NodeId, HnswNode>,
     gone: &[NodeId],
     levels: usize,
     changed: &mut Vec<NodeId>,
@@ -702,7 +705,7 @@ fn drop_links_to(
 }
 
 fn reset_entry_point(
-    nodes_map: &HashMap<NodeId, HnswNode>,
+    nodes_map: &FxHashMap<NodeId, HnswNode>,
     entry_point: &mut Option<NodeId>,
     max_level: &mut usize,
 ) {
@@ -926,7 +929,8 @@ impl HnswIndex {
         node_data: Vec<(NodeId, Vec<Vec<NodeId>>)>,
     ) {
         let mut backend = self.nodes.write();
-        let mut fresh: HashMap<NodeId, HnswNode> = HashMap::with_capacity(node_data.len());
+        let mut fresh: FxHashMap<NodeId, HnswNode> =
+            FxHashMap::with_capacity_and_hasher(node_data.len(), Default::default());
         for (id, neighbors) in node_data {
             fresh.insert(id, HnswNode { neighbors });
         }
@@ -1655,7 +1659,7 @@ impl HnswIndex {
     )]
     fn take_out_entry(
         &self,
-        nodes_map: &mut HashMap<NodeId, HnswNode>,
+        nodes_map: &mut FxHashMap<NodeId, HnswNode>,
         entry_point: &mut Option<NodeId>,
         max_level: &mut usize,
         duplicates: &mut Duplicates,
@@ -1702,7 +1706,7 @@ impl HnswIndex {
     /// topology on every run.
     fn take_out(
         &self,
-        nodes_map: &mut HashMap<NodeId, HnswNode>,
+        nodes_map: &mut FxHashMap<NodeId, HnswNode>,
         entry_point: &mut Option<NodeId>,
         max_level: &mut usize,
         id: NodeId,
@@ -1821,7 +1825,7 @@ impl HnswIndex {
     )]
     fn reconnect_unreached(
         &self,
-        nodes_map: &mut HashMap<NodeId, HnswNode>,
+        nodes_map: &mut FxHashMap<NodeId, HnswNode>,
         level: usize,
         bypasses: &[NodeId],
         sources: &[NodeId],
@@ -1890,7 +1894,7 @@ impl HnswIndex {
     /// the removed node goes on past it.
     fn link_past(
         &self,
-        nodes_map: &mut HashMap<NodeId, HnswNode>,
+        nodes_map: &mut FxHashMap<NodeId, HnswNode>,
         level: usize,
         bypasses: &[NodeId],
         in_neighbors: &[NodeId],
@@ -2289,8 +2293,10 @@ impl HnswIndex {
             results.push(FurthestCandidate { id: ep, distance });
         }
 
-        let mut visited: HashSet<NodeId> =
-            HashSet::with_capacity(nodes.len().min(ef.saturating_mul(2)));
+        let mut visited: FxHashSet<NodeId> = FxHashSet::with_capacity_and_hasher(
+            nodes.len().min(ef.saturating_mul(2)),
+            Default::default(),
+        );
         visited.insert(ep);
 
         while let Some(current) = candidates.pop() {
@@ -2306,10 +2312,9 @@ impl HnswIndex {
             // Explore neighbors
             if let Some(neighbors) = nodes.neighbors_at(current.id, layer) {
                 for neighbor in neighbors {
-                    if visited.contains(&neighbor) {
+                    if !visited.insert(neighbor) {
                         continue;
                     }
-                    visited.insert(neighbor);
 
                     let Some(dist) = self.distance_to(accessor, query, neighbor) else {
                         // No vector: explored while there is room, as the
@@ -2411,8 +2416,10 @@ impl HnswIndex {
             });
         }
 
-        let mut visited: HashSet<NodeId> =
-            HashSet::with_capacity(nodes.len().min(ef.saturating_mul(4)));
+        let mut visited: FxHashSet<NodeId> = FxHashSet::with_capacity_and_hasher(
+            nodes.len().min(ef.saturating_mul(4)),
+            Default::default(),
+        );
         visited.insert(ep);
 
         while let Some(current) = candidates.pop() {
@@ -2428,10 +2435,9 @@ impl HnswIndex {
             // Explore neighbors
             if let Some(neighbors) = nodes.neighbors_at(current.id, layer) {
                 for neighbor in neighbors {
-                    if visited.contains(&neighbor) {
+                    if !visited.insert(neighbor) {
                         continue;
                     }
-                    visited.insert(neighbor);
 
                     let vector = self.distance_to(accessor, query, neighbor);
                     let dist = vector.unwrap_or(f32::MAX);
@@ -4268,7 +4274,7 @@ mod tests {
         };
         // Source 1 lists bypass 10 and three others: full at m_max 4. Bypass 11
         // is not reached from it, bypass 10 has room.
-        let mut nodes_map: HashMap<NodeId, HnswNode> = HashMap::new();
+        let mut nodes_map: FxHashMap<NodeId, HnswNode> = FxHashMap::default();
         nodes_map.insert(id(1), node(&[10, 20, 21, 22]));
         for empty in [10, 11, 20, 21, 22] {
             nodes_map.insert(id(empty), node(&[]));

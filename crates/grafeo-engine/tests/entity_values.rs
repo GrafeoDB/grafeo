@@ -844,6 +844,11 @@ fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
         ("cypher", NODE_ITEMS, "MATCH (s)-[x]->(t) RETURN s"),
         ("cypher", NODE_ITEMS, "MATCH (s)<-[x]-(t) RETURN s"),
         ("gql", NODE_ITEMS, "MATCH (s)-[x]->(t) RETURN s"),
+        (
+            "cypher",
+            "UNWIND [0, 1, 2] AS x",
+            "MATCH (s)-[x]->(t) RETURN s",
+        ),
     ];
     for (language, items, clause) in refused {
         let db = people();

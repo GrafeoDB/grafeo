@@ -171,3 +171,15 @@ tests:
     expect:
       rows:
         - [true, true, false, false]
+
+  - name: an_integer_is_no_element
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:R]->(:P {name: 'Gus'})"
+    variants:
+      gql: "UNWIND [0, 1, 2] AS x MATCH (a:P {name: 'Alix'}) RETURN same(x, a) AS s, all_different(x, a) AS d"
+      cypher: "UNWIND [0, 1, 2] AS x MATCH (a:P {name: 'Alix'}) RETURN same(x, a) AS s, all_different(x, a) AS d"
+    expect:
+      rows:
+        - [null, null]
+        - [null, null]
+        - [null, null]

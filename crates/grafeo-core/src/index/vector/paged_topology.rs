@@ -213,7 +213,7 @@ pub fn serialize_topology(
 }
 
 /// Deserializes a v2 paged topology buffer into the heap representation
-/// expected by [`super::HnswIndex::restore_topology`].
+/// expected by `HnswIndex::restore_topology`.
 ///
 /// The output `node_data` is sorted ascending by NodeId (preserved from
 /// the on-disk page index).

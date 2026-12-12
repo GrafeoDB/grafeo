@@ -538,12 +538,13 @@ fn vector_index_at(
         )));
     };
 
-    let index =
-        super::Open::build_vector_index(dims, metric, m, ef_construction, quantization, count);
+    let mut builder = grafeo_core::index::vector::VectorIndexBuilder::new(
+        super::Open::build_vector_index(dims, metric, m, ef_construction, quantization, count),
+    );
     let accessor = grafeo_core::index::vector::PropertyVectorAccessor::new(graph, property, latest);
     for &node_id in &nodes {
         if let Some(v) = vector_of(node_id)? {
-            index.insert(node_id, &v, &accessor);
+            builder.insert(node_id, &v, &accessor);
             accessor.check()?;
         }
     }
@@ -551,7 +552,7 @@ fn vector_index_at(
         "Vector index built: :{label}({property}) - {count} vectors, {dims} dimensions, metric={}",
         metric.name()
     );
-    Ok(index)
+    Ok(builder.finish())
 }
 
 /// About the heap bytes a text index takes per node it holds: its

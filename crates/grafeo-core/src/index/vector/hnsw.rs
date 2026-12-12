@@ -24,13 +24,15 @@
 //! # Example
 //!
 //! ```
-//! use grafeo_core::index::vector::{HnswIndex, HnswConfig, DistanceMetric, VectorAccessor};
+//! use grafeo_core::index::vector::{
+//!     DistanceMetric, HnswConfig, HnswIndex, VectorAccessor, VectorIndexBuilder,
+//! };
 //! use grafeo_common::types::NodeId;
 //! use std::sync::Arc;
 //! use std::collections::HashMap;
 //!
 //! let config = HnswConfig::new(384, DistanceMetric::Cosine);
-//! let index = HnswIndex::new(config);
+//! let mut builder = VectorIndexBuilder::new(HnswIndex::new(config));
 //!
 //! // Build an accessor backed by a HashMap
 //! let mut map: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
@@ -38,8 +40,9 @@
 //! map.insert(NodeId::new(1), vec1.clone());
 //! let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
 //!
-//! // Insert vectors
-//! index.insert(NodeId::new(1), &vec1, &accessor);
+//! // Insert vectors while building
+//! builder.insert(NodeId::new(1), &vec1, &accessor);
+//! let index = builder.finish();
 //!
 //! // Search for nearest neighbors
 //! let query = vec![0.15f32; 384];
@@ -391,12 +394,12 @@ impl Saves {
     }
 }
 
-/// The rows of a touched group (see [`HnswIndex::take_touched`]): a row
+/// The rows of a touched group (see `HnswIndex::take_touched`): a row
 /// group of the row-group store, whose `ROWS_PER_GROUP` is `1 << 16`.
 pub const TOUCH_SHIFT: u32 = 16;
 
 /// A save of an [`HnswIndex`] in progress (see
-/// [`HnswIndex::begin_saving`]). Dropped without
+/// `HnswIndex::begin_saving`). Dropped without
 /// [`finish`](Self::finish), after an error, it lists nothing more.
 #[must_use = "a save lists what changed until it finishes"]
 pub struct SavingGuard<'a> {
@@ -823,7 +826,7 @@ impl HnswIndex {
     }
 
     /// Returns the number of vectors in the index, exact duplicates (see
-    /// [`insert`](Self::insert)) included.
+    /// `insert`) included.
     #[must_use]
     pub fn len(&self) -> usize {
         let nodes = self.nodes.read();
@@ -862,7 +865,7 @@ impl HnswIndex {
     /// Equivalent to constructing
     /// a fresh index and calling `insert` for each node, but skips the
     /// graph-build cost.
-    pub fn restore_topology(
+    pub(crate) fn restore_topology(
         &self,
         entry_point: Option<NodeId>,
         max_level: usize,
@@ -925,7 +928,12 @@ impl HnswIndex {
     /// `node_count` (the number of nodes the restore announces) only sizes
     /// the map, for at most 1 << 16 nodes up front: a count read from a file
     /// is not trusted with an allocation.
-    pub fn begin_restore(&self, entry_point: Option<NodeId>, max_level: usize, node_count: usize) {
+    pub(crate) fn begin_restore(
+        &self,
+        entry_point: Option<NodeId>,
+        max_level: usize,
+        node_count: usize,
+    ) {
         let mut backend = self.nodes.write();
         *backend = TopologyBackend::with_capacity(node_count.min(MAX_RESTORE_CAPACITY));
         *self.entry_point.write() = entry_point;
@@ -937,7 +945,7 @@ impl HnswIndex {
 
     /// Restores node `id` with its neighbor lists (layer 0 first), replacing
     /// any lists it had.
-    pub fn restore_node(&self, id: NodeId, layers: Vec<Vec<NodeId>>) {
+    pub(crate) fn restore_node(&self, id: NodeId, layers: Vec<Vec<NodeId>>) {
         let mut nodes = self.nodes.write();
         let node = HnswNode { neighbors: layers };
         let added = node_bytes(&node);
@@ -966,7 +974,7 @@ impl HnswIndex {
     /// `None` when `id` is no member.
     ///
     /// A graph node restored without its hash (by
-    /// [`restore_topology`](Self::restore_topology) or the readers of
+    /// `restore_topology` or the readers of
     /// the older sections) has hash 0, which a check of its vector against
     /// the hash takes as changed.
     #[must_use]
@@ -989,7 +997,7 @@ impl HnswIndex {
     /// into a topology begun with [`begin_restore`](Self::begin_restore): a
     /// graph node with its lists and its vector's hash, or an alias of its
     /// representative (which may be restored before or after it).
-    pub fn restore_saved(&self, id: NodeId, node: SavedNode) {
+    pub(crate) fn restore_saved(&self, id: NodeId, node: SavedNode) {
         match node {
             SavedNode::Graph { hash, levels } => {
                 let mut nodes = self.nodes.write();
@@ -1054,7 +1062,7 @@ impl HnswIndex {
     /// changed since the last take, which start over: the pieces a save
     /// writes again, the others it reuses.
     #[must_use]
-    pub fn take_touched(&self) -> FxHashSet<u64> {
+    pub(crate) fn take_touched(&self) -> FxHashSet<u64> {
         std::mem::take(&mut *self.touched.lock())
     }
 
@@ -1062,7 +1070,7 @@ impl HnswIndex {
     /// member a write changes is listed (see [`SavingGuard::finish`]), so a
     /// save that reads the members at different moments knows which ones
     /// may have changed in between. One save at a time.
-    pub fn begin_saving(&self) -> SavingGuard<'_> {
+    pub(crate) fn begin_saving(&self) -> SavingGuard<'_> {
         SavingGuard {
             index: self,
             token: self.start_saving(),
@@ -1117,7 +1125,7 @@ impl HnswIndex {
         let _ = self.finish_saving(token);
     }
 
-    /// Whether the index is being saved (see [`begin_saving`](Self::begin_saving)).
+    /// Whether the index is being saved (see `begin_saving`).
     #[must_use]
     pub fn is_saving(&self) -> bool {
         !self.saving.lock().open.is_empty()
@@ -1268,7 +1276,7 @@ impl HnswIndex {
     /// # Panics
     ///
     /// Panics if the vector dimensions don't match the configuration.
-    pub fn insert(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
+    pub(crate) fn insert(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
         assert_eq!(
             vector.len(),
             self.config.dimensions,
@@ -1984,7 +1992,7 @@ impl HnswIndex {
     /// one pass over every neighbor list.
     ///
     /// Returns true if the vector was found and removed.
-    pub fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
+    pub(crate) fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
         let mut nodes = self.nodes.write();
         let mut entry_point = self.entry_point.write();
         let mut max_level = self.max_level.write();
@@ -2412,54 +2420,6 @@ impl HnswIndex {
     // ========================================================================
     // Batch Operations
     // ========================================================================
-
-    /// Inserts multiple vectors in batch.
-    ///
-    /// This method inserts vectors sequentially into the HNSW graph structure
-    /// but with optimized internal operations. For truly parallel construction
-    /// of very large indexes, consider using multiple indexes and merging.
-    ///
-    /// # Arguments
-    ///
-    /// * `vectors` - Iterator of (NodeId, vector) pairs to insert
-    /// * `accessor` - Vector accessor for reading vectors by ID
-    ///
-    /// # Panics
-    ///
-    /// Panics if any vector dimensions don't match the configuration.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use grafeo_core::index::vector::{HnswIndex, HnswConfig, DistanceMetric, VectorAccessor};
-    /// use grafeo_common::types::NodeId;
-    /// use std::sync::Arc;
-    /// use std::collections::HashMap;
-    ///
-    /// let config = HnswConfig::new(384, DistanceMetric::Cosine);
-    /// let index = HnswIndex::new(config);
-    ///
-    /// let vectors: Vec<(NodeId, Vec<f32>)> = (0..100)
-    ///     .map(|i| (NodeId::new(i), vec![0.1f32; 384]))
-    ///     .collect();
-    ///
-    /// // Build an accessor backed by a HashMap
-    /// let map: HashMap<NodeId, Arc<[f32]>> = vectors
-    ///     .iter()
-    ///     .map(|(id, v)| (*id, Arc::from(v.as_slice())))
-    ///     .collect();
-    /// let accessor = move |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
-    ///
-    /// index.batch_insert(vectors.iter().map(|(id, v)| (*id, v.as_slice())), &accessor);
-    /// ```
-    pub fn batch_insert<'a, I>(&self, vectors: I, accessor: &impl VectorAccessor)
-    where
-        I: IntoIterator<Item = (NodeId, &'a [f32])>,
-    {
-        for (id, vector) in vectors {
-            self.insert(id, vector, accessor);
-        }
-    }
 
     /// Searches for k nearest neighbors for multiple queries in parallel.
     ///
@@ -3085,37 +3045,6 @@ mod tests {
             index.search(&[3.0, 3.0, 19.0, 88.0], 1, &accessor)[0].0,
             NodeId::new(3)
         );
-    }
-
-    #[test]
-    fn test_hnsw_batch_insert() {
-        let config = HnswConfig::new(4, DistanceMetric::Euclidean);
-        let index = HnswIndex::with_seed(config, 42);
-
-        let vectors = create_test_vectors(100, 4);
-
-        let mut map: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
-        for (i, vec) in vectors.iter().enumerate() {
-            let id = NodeId::new(i as u64 + 1);
-            let arc: Arc<[f32]> = vec.as_slice().into();
-            map.insert(id, arc);
-        }
-        let accessor = make_accessor(&map);
-
-        let pairs: Vec<_> = vectors
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (NodeId::new(i as u64 + 1), v.as_slice()))
-            .collect();
-
-        index.batch_insert(pairs, &accessor);
-
-        assert_eq!(index.len(), 100);
-
-        // Verify search still works
-        let results = index.search(&vectors[50], 5, &accessor);
-        assert_eq!(results.len(), 5);
-        assert_eq!(results[0].0, NodeId::new(51));
     }
 
     #[test]
@@ -4989,20 +4918,6 @@ mod touched_tests {
             ("remove the entry point", |index, store| {
                 let entry = index.entry_and_top().0.expect("an entry point");
                 assert!(store.remove(index, entry));
-            }),
-            ("batch insert", |index, store| {
-                let vectors = [
-                    (node(3, 50), vector(9005)),
-                    (node(0, 51), vector(9006)),
-                    (node(2, 52), vector(9007)),
-                ];
-                for (id, vector) in &vectors {
-                    store.0.write().insert(*id, vector.as_slice().into());
-                }
-                index.batch_insert(
-                    vectors.iter().map(|(id, vector)| (*id, vector.as_slice())),
-                    store,
-                );
             }),
         ]
     }

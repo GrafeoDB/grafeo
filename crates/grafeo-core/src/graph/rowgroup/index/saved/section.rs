@@ -149,12 +149,12 @@ impl VectorIndexSection {
         // when a write to the index touched the group. Every write that
         // changes it records the groups it changed (`note_changed`), under
         // the topology's write lock: `HnswIndex::insert` (an alias, a first
-        // node, a node with its relinked neighbours; `batch_insert` inserts
-        // one by one), `HnswIndex::remove` (an alias, a promoted successor
-        // and its aliases, a node with its mended neighbours), the quantized
-        // index's insert and remove through them (a code changes only with
-        // its node), and a quantizer fit (every member). The store writes
-        // the index only through these: `sync_vector_entry` (a value, a
+        // node, a node with its relinked neighbours), `HnswIndex::remove` (an
+        // alias, a promoted successor and its aliases, a node with its mended
+        // neighbours), the quantized index's insert and remove through them
+        // (a code changes only with its node), and a quantizer fit (every
+        // member). The store writes the index only through these:
+        // `sync_vector_entry` (a value, a
         // label or a created row, their rollback, and `reconcile_vectors`),
         // `unindex_vectors` (a collected delete, a rolled-back create), and
         // an index built again is a new index built by `insert`. The restore

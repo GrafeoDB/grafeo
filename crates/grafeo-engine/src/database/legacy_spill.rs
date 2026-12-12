@@ -550,7 +550,9 @@ fn rebuild_index<S: RootStore>(
     label: &str,
     property: &str,
 ) -> grafeo_common::utils::error::Result<()> {
-    use grafeo_core::index::vector::{PropertyVectorAccessor, QuantizationType, VectorAccessor};
+    use grafeo_core::index::vector::{
+        PropertyVectorAccessor, QuantizationType, VectorAccessor, VectorIndexBuilder,
+    };
 
     let Some(old) = store.get_vector_index(label, property) else {
         return Ok(());
@@ -569,19 +571,19 @@ fn rebuild_index<S: RootStore>(
         })
         .collect();
     accessor.check()?;
-    let index = super::Open::build_vector_index(
+    let mut builder = VectorIndexBuilder::new(super::Open::build_vector_index(
         config.dimensions,
         config.metric,
         Some(config.m),
         Some(config.ef_construction),
         old.quantization_type().unwrap_or(QuantizationType::None),
         vectors.len(),
-    );
+    ));
     for (id, vector) in &vectors {
-        index.insert(*id, vector, &accessor);
+        builder.insert(*id, vector, &accessor);
         accessor.check()?;
     }
-    store.add_vector_index(label, property, std::sync::Arc::new(index));
+    store.add_vector_index(label, property, std::sync::Arc::new(builder.finish()));
     Ok(())
 }
 

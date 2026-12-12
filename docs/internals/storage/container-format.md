@@ -174,10 +174,11 @@ block.
 | Value | Name | Version | Description |
 |-------|------|---------|-------------|
 | 1 | `CATALOG` | 2 | Schema definitions, index definitions and index names, as [records](#catalog-records) |
-| 2 | `LPG_STORE` | 3 | Nodes, edges, properties, named graphs |
+| 2 | `LPG_STORE` | 4 | Nodes, edges, properties, named graphs, and the nodes' adjacency (version 3 is read to migrate it, see below) |
 | 3 | `RDF_STORE` | 4 | RDF triples, named graphs, their term table |
 | 4 | `COMPACT_STORE` | - | Reserved, never written: the columnar base that `compact()` of 0.5.40 to 0.5.44 wrote to a 0.5.x file, which an open folds into the LPG store |
 | 5 | `OVERLAY_DELETIONS` | - | Reserved, never written: the base nodes and edges deleted after that `compact()` (0.5.42 to 0.5.44), as `COMPACT_STORE` |
+| 6 | `TIME_INDEX` | 1 | The history's time index, written only by a database that keeps history: one byte stream (stream 0) without a metadata chunk, of a layout byte (`1`), the oldest epoch a read may ask for, the count of commits, and each commit's epoch and time in milliseconds (`u64` little endian each) |
 | 10 | `VECTOR_STORE` | 4 | Each [vector index](#saved-vector-indexes) as a checkpoint saved it: its HNSW graph by node row group, its quantizer, and the nodes written while it was saved (the embeddings are node properties) |
 | 11 | `TEXT_INDEX` | 2 | BM25 document lengths and posting lists |
 | 12 | `RDF_RING` | 4 | Term dictionary, wavelet trees and permutations of the RDF ring |
@@ -228,7 +229,7 @@ of the image: if no RDF data exists, there is no `RDF_STORE` chunk. The
 A section is written as a stream of chunks, which the reader gathers back by
 section type. The chunk fields (graph, column, rows, codec) let a section split
 its data into many independently addressable chunks. Every section of a
-checkpoint writes a metadata chunk (`chunk_kind` 1), first (in `LPG_STORE`
+checkpoint but `TIME_INDEX` writes a metadata chunk (`chunk_kind` 1), first (in `LPG_STORE`
 and `VECTOR_STORE` last), and its data in chunks of their own. A file
 written by 0.5.x holds every section as one raw chunk (`chunk_kind` 0) of
 its serialized bytes, which the section's 0.5.x reader reads.
@@ -236,10 +237,11 @@ its serialized bytes, which the section's 0.5.x reader reads.
 | Kind | Name | Holds | Written by |
 |------|------|-------|------------|
 | 0 | `Raw` | A section's bytes, whole | Every section of a 0.5.x file |
-| 1 | `Meta` | The section's metadata: a layout byte, the caps it was written with, and its graphs, columns or streams | Every section, once |
+| 1 | `Meta` | The section's metadata: a layout byte, the caps it was written with, and its graphs, columns or streams | Every section but `TIME_INDEX`, once |
 | 2 | `Column` | The values of one column over a range of rows | `LPG_STORE` and `RDF_STORE`; in `VECTOR_STORE`, a piece of a vector index |
 | 3 | `History` | The older versions of one property column's values over a range of rows | `LPG_STORE`: a database that keeps history; in version 3, a 0.6.0-beta.1 build with the `temporal` feature |
-| 4 | `Stream` | A piece of a byte stream | The [stream sections](#stream-sections), `CATALOG` included, and the streams of `VECTOR_STORE` |
+| 4 | `Stream` | A piece of a byte stream | The [stream sections](#stream-sections), `CATALOG` included, the streams of `VECTOR_STORE`, and `TIME_INDEX` |
+| 5 | `Adjacency` | The adjacency lists of a range of a node row group's rows in one direction (namespace 48 outgoing, 49 incoming): each node's edges sorted by edge type and other node | `LPG_STORE` version 4 |
 
 A raw or metadata chunk has every other field of its directory entry set to 0.
 All chunks of a section carry the same `section_version`, and no two of them

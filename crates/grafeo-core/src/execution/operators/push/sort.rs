@@ -769,7 +769,11 @@ mod tests {
 
     /// Two chunks of mixed values with nulls.
     fn mixed_chunks() -> Vec<DataChunk> {
+        use grafeo_common::types::{EdgeId, NodeId};
+
         let first = [
+            Value::EdgeRef(EdgeId::new(0)),
+            Value::NodeRef(NodeId::new(9)),
             Value::Int64(3),
             Value::String("a".into()),
             Value::Null,
@@ -780,6 +784,8 @@ mod tests {
             Value::Null,
             Value::Int64(1),
             Value::List(vec![Value::Int64(1)].into()),
+            Value::NodeRef(NodeId::new(4)),
+            Value::EdgeRef(EdgeId::new(5)),
         ];
         vec![
             DataChunk::new(vec![ValueVector::from_values(&first)]),
@@ -788,8 +794,10 @@ mod tests {
     }
 
     /// `ORDER BY x DESC NULLS LAST` over [`mixed_chunks`].
-    const MIXED_DESC_NULLS_LAST: [&str; 8] =
-        ["3", "2.5", "1", "true", "\"a\"", "[1]", "NULL", "NULL"];
+    const MIXED_DESC_NULLS_LAST: [&str; 12] = [
+        "3", "2.5", "1", "true", "\"a\"", "[1]", "edge 5", "edge 0", "node 9", "node 4", "NULL",
+        "NULL",
+    ];
 
     fn first_column_texts(sink: CollectorSink) -> Vec<String> {
         sink.into_chunks()

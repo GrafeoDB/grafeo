@@ -5098,11 +5098,18 @@ impl ExpressionPredicate {
                 | BinaryFilterOp::Gt
                 | BinaryFilterOp::Ge
         );
-        // An entity evaluates to its id, an integer: only then can the kinds differ
+        // An entity evaluates to its id, an integer, or to its reference: only then can the kinds
+        // differ
+        let may_be_entity = |value: &Value| {
+            matches!(
+                value,
+                Value::Int64(_) | Value::NodeRef(_) | Value::EdgeRef(_)
+            )
+        };
         if !comparison
             || left_val.is_null()
             || right_val.is_null()
-            || !(matches!(left_val, Value::Int64(_)) || matches!(right_val, Value::Int64(_)))
+            || !(may_be_entity(left_val) || may_be_entity(right_val))
         {
             return None;
         }
@@ -5372,6 +5379,16 @@ impl ExpressionPredicate {
                 left.compare_decimal(right).map(|o| o as i32)
             }
             (Value::Int64(a), Value::Int64(b)) => Some(a.cmp(b) as i32),
+            // Two nodes, or two edges, by id, as the ids of two plain columns compare.
+            (Value::NodeRef(a), Value::NodeRef(b)) => Some(a.cmp(b) as i32),
+            (Value::EdgeRef(a), Value::EdgeRef(b)) => Some(a.cmp(b) as i32),
+            // A reference and a bare id (see `value_utils::equals`).
+            (Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id)), Value::Int64(other)) => {
+                Some(i128::from(*id).cmp(&i128::from(*other)) as i32)
+            }
+            (Value::Int64(other), Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id))) => {
+                Some(i128::from(*other).cmp(&i128::from(*id)) as i32)
+            }
             // False is below true (ISO/IEC 39075 19.3).
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b) as i32),
             // NaN is neither less nor greater than anything (IEEE).
@@ -8147,6 +8164,93 @@ mod tests {
                 eval(language, text(), Value::String(" Gus".into())).unwrap(),
                 Some(Value::String("Alix Gus".into()))
             );
+        }
+    }
+
+    /// A node or edge reference compares as the node or edge of a plain column does: two of one
+    /// kind by id, a node and an edge not equal, and `<` across kinds null in Cypher and not
+    /// comparable (22G04) in GQL; SQL/PGQ raises that for `=` and `<>` too.
+    #[test]
+    fn a_reference_compares_as_its_node_or_edge() {
+        use grafeo_common::types::{EdgeId, NodeId};
+        let node = |id| Value::NodeRef(NodeId::new(id));
+        let edge = |id| Value::EdgeRef(EdgeId::new(id));
+        let yes = Ok(Some(Value::Bool(true)));
+        let no = Ok(Some(Value::Bool(false)));
+        let raises = Err("22G04".to_string());
+        let null = Ok(None);
+        for (left, right, less, equal) in [
+            (node(0), node(1), &yes, &no),
+            (node(1), node(1), &no, &yes),
+            (node(1), node(0), &no, &no),
+            (edge(0), edge(1), &yes, &no),
+        ] {
+            for language in [
+                StatementLanguage::Gql,
+                StatementLanguage::Cypher,
+                StatementLanguage::SqlPgq,
+            ] {
+                let eval = |op| eval_in(language, left.clone(), op, right.clone());
+                let label = format!("{language:?}: {left:?} and {right:?}");
+                assert_eq!(&eval(BinaryFilterOp::Lt), less, "{label}");
+                assert_eq!(&eval(BinaryFilterOp::Eq), equal, "{label}");
+            }
+        }
+        for (left, right) in [
+            (node(1), edge(1)),
+            (edge(1), node(1)),
+            (node(1), Value::Int64(1)),
+            (Value::String("a".into()), edge(1)),
+        ] {
+            for (language, less, equal, not_equal) in [
+                (StatementLanguage::Gql, &raises, &no, &yes),
+                (StatementLanguage::Cypher, &null, &no, &yes),
+                (StatementLanguage::SqlPgq, &raises, &raises, &raises),
+            ] {
+                let eval = |op| eval_in(language, left.clone(), op, right.clone());
+                let label = format!("{language:?}: {left:?} and {right:?}");
+                for op in [
+                    BinaryFilterOp::Lt,
+                    BinaryFilterOp::Le,
+                    BinaryFilterOp::Gt,
+                    BinaryFilterOp::Ge,
+                ] {
+                    assert_eq!(&eval(op), less, "{label}: {op:?}");
+                }
+                assert_eq!(&eval(BinaryFilterOp::Eq), equal, "{label}");
+                assert_eq!(&eval(BinaryFilterOp::Ne), not_equal, "{label}");
+            }
+        }
+    }
+
+    /// `left op right` of two literals in `language`, or the GQLSTATUS of its error; `None` for
+    /// null, which an evaluator writes either way.
+    fn eval_in(
+        language: StatementLanguage,
+        left: Value,
+        op: BinaryFilterOp,
+        right: Value,
+    ) -> Result<Option<Value>, String> {
+        let store: Arc<dyn GraphStore> = Arc::new(crate::graph::rowgroup::RowGroupStore::new());
+        let pred = ExpressionPredicate::new(
+            binary(left, op, right),
+            HashMap::new(),
+            store,
+            ReadView::latest(),
+        )
+        .with_session_context(SessionContext {
+            language,
+            ..SessionContext::default()
+        });
+        let chunk = DataChunkBuilder::new(&[LogicalType::Int64]).finish();
+        match pred.eval_at(&chunk, 0) {
+            Ok(value) => Ok(value.filter(|value| !value.is_null())),
+            Err(OperatorError::Wrapped(inner)) => Err(
+                grafeo_common::utils::gqlstatus::GqlStatus::from(inner.as_ref())
+                    .as_str()
+                    .to_string(),
+            ),
+            Err(error) => panic!("a query error, not {error:?}"),
         }
     }
 

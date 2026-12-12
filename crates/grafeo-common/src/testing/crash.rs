@@ -51,30 +51,44 @@ mod inner {
     thread_local! {
         static CRASH_COUNTER: Cell<u64> = const { Cell::new(u64::MAX) };
         static CRASH_ENABLED: Cell<bool> = const { Cell::new(false) };
-        static AT_EACH_POINT: std::cell::RefCell<Option<Box<dyn Fn(&'static str)>>> =
+        /// The hook [`at_each_point`] set, with the token of its guard.
+        static AT_EACH_POINT: std::cell::RefCell<Option<(u64, Box<dyn Fn(&'static str)>)>> =
             const { std::cell::RefCell::new(None) };
+        static NEXT_HOOK_TOKEN: Cell<u64> = const { Cell::new(0) };
     }
 
     /// Runs `hook` at each [`maybe_crash`] point this thread reaches while
     /// injection is armed, before the point counts (and before it crashes):
     /// a test changes the state the code meets between its steps. Only
-    /// affects the calling thread. The hook is removed when the returned
-    /// guard drops (a panic included) or by [`disable_crash`], so it never
-    /// reaches the next test on the thread.
+    /// affects the calling thread. A later call replaces the hook. The hook
+    /// is removed when the returned guard drops (a panic included) or by
+    /// [`disable_crash`], so it never reaches the next test on the thread.
     #[must_use = "the hook is removed when the guard drops"]
     pub fn at_each_point(hook: impl Fn(&'static str) + 'static) -> PointHook {
-        AT_EACH_POINT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-        PointHook(())
+        let token = NEXT_HOOK_TOKEN.with(|next| {
+            let token = next.get();
+            next.set(token.wrapping_add(1));
+            token
+        });
+        AT_EACH_POINT.with(|slot| *slot.borrow_mut() = Some((token, Box::new(hook))));
+        PointHook(token, std::marker::PhantomData)
     }
 
-    /// Removes the hook [`at_each_point`] set when dropped.
+    /// Removes the hook [`at_each_point`] set when dropped, unless a later
+    /// call replaced it. Not `Send`: it clears the slot of the thread that
+    /// set the hook.
     #[derive(Debug)]
-    pub struct PointHook(());
+    pub struct PointHook(u64, std::marker::PhantomData<*const ()>);
 
     impl Drop for PointHook {
         fn drop(&mut self) {
             // Not `with`: a thread that is ending may have dropped the slot.
-            let _ = AT_EACH_POINT.try_with(|slot| slot.borrow_mut().take());
+            let _ = AT_EACH_POINT.try_with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.as_ref().is_some_and(|(token, _)| *token == self.0) {
+                    *slot = None;
+                }
+            });
         }
     }
 
@@ -96,11 +110,14 @@ mod inner {
                 return;
             }
             // Taken out while it runs, so a point it reaches does not run it again.
-            if let Some(hook) = AT_EACH_POINT.with(std::cell::RefCell::take) {
+            if let Some((token, hook)) = AT_EACH_POINT.with(std::cell::RefCell::take) {
                 hook(point);
-                AT_EACH_POINT.with(|slot| {
-                    slot.borrow_mut().get_or_insert(hook);
-                });
+                // Back unless it disabled injection or set another hook.
+                if enabled.get() {
+                    AT_EACH_POINT.with(|slot| {
+                        slot.borrow_mut().get_or_insert((token, hook));
+                    });
+                }
             }
             CRASH_COUNTER.with(|counter| {
                 let prev = counter.get();
@@ -253,12 +270,12 @@ mod inner {
     /// No-op when crash injection is disabled: no point runs `hook`.
     #[must_use = "the hook is removed when the guard drops"]
     pub fn at_each_point(_hook: impl Fn(&'static str) + 'static) -> PointHook {
-        PointHook(())
+        PointHook(std::marker::PhantomData)
     }
 
     /// What [`at_each_point`] returns; nothing to remove without the feature.
     #[derive(Debug)]
-    pub struct PointHook(());
+    pub struct PointHook(std::marker::PhantomData<*const ()>);
 
     /// Always `Ok` when crash injection is disabled.
     ///
@@ -402,6 +419,56 @@ mod tests {
         assert!(unwound.is_err());
         let _ = with_crash_at(1, || maybe_crash("after the unwind"));
         assert_eq!(seen.borrow().len(), 2, "the unwind removed the hook");
+    }
+
+    #[test]
+    #[cfg(feature = "testing-crash-injection")]
+    fn an_older_guard_leaves_a_newer_hook_in_place() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = std::rc::Rc::clone(&seen);
+        let older = at_each_point(move |point| record.borrow_mut().push(("older", point)));
+        let record = std::rc::Rc::clone(&seen);
+        let newer = at_each_point(move |point| record.borrow_mut().push(("newer", point)));
+        drop(older);
+        enable_crash_at(u64::MAX);
+        maybe_crash("after the older guard");
+        drop(newer);
+        maybe_crash("after the newer guard");
+        disable_crash();
+        assert_eq!(
+            *seen.borrow(),
+            [("newer", "after the older guard")],
+            "each guard removes its own hook only"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "testing-crash-injection")]
+    fn a_hook_that_disables_injection_is_not_put_back() {
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&runs);
+        let _hook = at_each_point(move |_point| {
+            count.set(count.get() + 1);
+            disable_crash();
+        });
+        enable_crash_at(u64::MAX);
+        maybe_crash("disables injection");
+        enable_crash_at(u64::MAX);
+        maybe_crash("armed again");
+        disable_crash();
+        assert_eq!(runs.get(), 1, "disable_crash removed the running hook");
+    }
+
+    /// The guard clears the slot of the thread that drops it, so it stays on
+    /// the thread that set it: this fails to compile when `PointHook` is `Send`.
+    #[test]
+    fn the_point_hook_guard_is_not_send() {
+        trait AmbiguousIfSend<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        <PointHook as AmbiguousIfSend<_>>::check();
     }
 
     #[test]

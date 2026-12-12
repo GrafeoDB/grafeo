@@ -619,9 +619,16 @@ fn a_read_over_the_limit_reads_the_cold_form() {
         "MATCH (f:Fill) WHERE f.n = 4097 RETURN f.status AS s, size(f.text) AS t",
     ];
     let answers = |db: &GrafeoDB| -> Vec<Vec<Vec<Value>>> {
+        let cold = || db.store().unwrap().cold_columns();
+        let encoded = cold();
+        assert!(encoded >= 3, "n, status and text open encoded: {encoded}");
         queries
             .iter()
-            .map(|query| db.execute(query).unwrap().rows().to_vec())
+            .map(|query| {
+                let rows = db.execute(query).unwrap().rows().to_vec();
+                assert_eq!(cold(), encoded, "decoded a column: {query}");
+                rows
+            })
             .collect()
     };
     let roomy = open(512 * MIB);

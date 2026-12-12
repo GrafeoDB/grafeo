@@ -69,6 +69,7 @@ mod history;
 mod index;
 mod key_column;
 mod load;
+mod lock;
 mod missing_for;
 mod part_load;
 mod read;
@@ -90,7 +91,6 @@ use grafeo_common::change::{DataOp, EdgeImage, Labels, NodeImage, Properties, Ta
 use grafeo_common::memory::buffer::BufferManager;
 use grafeo_common::types::{EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, Value};
 use grafeo_common::utils::hash::FxHashMap;
-use parking_lot::RwLock;
 use smallvec::SmallVec;
 
 use self::account::{LINES, Line, Lines, StoreAccount, add_lines};
@@ -1904,7 +1904,7 @@ impl Inner {
 /// One graph's store of row groups.
 #[derive(Debug, Default)]
 pub struct RowGroupStore {
-    inner: RwLock<Inner>,
+    inner: lock::StoreLock<Inner>,
     next_node_id: AtomicU64,
     next_edge_id: AtomicU64,
     /// The latest epoch a write was stamped at.

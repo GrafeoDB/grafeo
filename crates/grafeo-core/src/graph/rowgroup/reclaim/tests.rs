@@ -724,3 +724,17 @@ fn dead_edges_that_would_let_a_merge_run_are_reclaimed_at_the_collect() {
         assert_eq!(store.reclaim_counts().bound, 1, "into the hub: {into_hub}");
     }
 }
+
+/// The eviction cycle reclaims under pressure only on a thread that holds no
+/// store lock (a debug build checks it): a store's lock taken again by its own
+/// thread would never be granted. Another store's lock is held here, so a
+/// missing check returns instead of waiting forever.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "holds a store lock")]
+fn a_reclamation_under_pressure_refuses_a_thread_that_holds_a_store_lock() {
+    let held = RowGroupStore::new();
+    let store = keeping();
+    let _guard = held.inner.read();
+    store.reclaim(ReclaimBudget::Bytes(1), ReclaimCause::Pressure);
+}

@@ -28,7 +28,6 @@
 use bytes::Bytes;
 use grafeo_common::types::PropertyKey;
 use grafeo_common::utils::error::{Error, Result};
-use parking_lot::RwLockUpgradableReadGuard;
 
 use super::RowGroupStore;
 use super::column::SpillPlan;
@@ -175,7 +174,7 @@ impl RowGroupStore {
             };
             let resident = chunks.resident;
             let file_bytes = chunks.bytes.len();
-            let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
+            let mut inner = inner.upgrade();
             // Counted on its own: the writes' bracket closes first.
             inner.close_bracket();
             let thaws = inner.account.sink(grafeo_common::change::Table::Nodes);

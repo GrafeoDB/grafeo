@@ -786,6 +786,14 @@ impl RowGroupStore {
         cause: ReclaimCause,
         thaw_parked: bool,
     ) -> Reclaimed {
+        // The eviction cycle runs where grants grow with eviction, which no
+        // store does under its lock; this thread's own lock would never be
+        // granted to it again.
+        #[cfg(debug_assertions)]
+        assert!(
+            cause != ReclaimCause::Pressure || super::lock::guards_held() == 0,
+            "a reclamation under pressure on a thread that holds a store lock"
+        );
         let graphs = self.graphs_with_waiting();
         if !self.has_waiting() && graphs.is_empty() {
             return Reclaimed::default();

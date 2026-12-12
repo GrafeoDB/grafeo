@@ -656,6 +656,106 @@ mod triggers {
         }
     }
 
+    /// A consumer at the operators' priority that counts the times the eviction cycle asks it
+    /// to free memory, and frees nothing.
+    struct OperatorProbe(std::sync::atomic::AtomicUsize);
+
+    impl grafeo_common::memory::buffer::MemoryConsumer for OperatorProbe {
+        fn name(&self) -> &str {
+            "test:operator-probe"
+        }
+
+        fn memory_usage(&self) -> usize {
+            GIB
+        }
+
+        fn eviction_priority(&self) -> u8 {
+            grafeo_common::memory::buffer::priorities::EXECUTION_BUFFERS
+        }
+
+        fn region(&self) -> grafeo_common::memory::buffer::MemoryRegion {
+            grafeo_common::memory::buffer::MemoryRegion::ExecutionBuffers
+        }
+
+        fn evict(&self, _target_bytes: usize) -> usize {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+
+        fn can_evict(&self) -> bool {
+            true
+        }
+
+        fn current_tier(&self) -> grafeo_common::memory::buffer::StorageTier {
+            grafeo_common::memory::buffer::StorageTier::InMemory
+        }
+    }
+
+    /// Statement 6: under memory pressure, waiting rows go first. A write they make room for
+    /// succeeds, and no operator is asked to free memory for it; one larger than everything is
+    /// refused and changes nothing.
+    #[test]
+    fn under_pressure_waiting_rows_go_first() {
+        use grafeo_common::utils::error::ErrorCode;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let db = GrafeoDB::with_config(
+            Config::in_memory()
+                .with_memory_limit(16 * MIB)
+                .with_reclaim_limit(8 * MIB),
+        )
+        .unwrap();
+        let batch = |round: usize| {
+            format!(
+                "UNWIND range(1, 500) AS i INSERT (:Fill {{round: {round}, text: '{}'}})",
+                "x".repeat(400)
+            )
+        };
+        let mut round = 0;
+        let refused = loop {
+            match db.execute(&batch(round)) {
+                Ok(_) => round += 1,
+                Err(error) => break error,
+            }
+            assert!(round < 10_000, "the limit never bound");
+        };
+        assert_eq!(refused.error_code(), ErrorCode::StorageFull, "{refused}");
+        // A quarter of the rounds deleted: they wait, under the 8 MiB bound, and hold more
+        // than twice a round, so the first pass of the eviction cycle frees enough.
+        db.execute(&format!(
+            "MATCH (f:Fill) WHERE f.round < {} DELETE f",
+            round / 4
+        ))
+        .unwrap();
+        assert!(db.memory_usage().store.reclaimable_rows > 0, "rows wait");
+        let probe = Arc::new(OperatorProbe(AtomicUsize::new(0)));
+        db.buffer_manager().register_consumer(
+            Arc::clone(&probe) as Arc<dyn grafeo_common::memory::buffer::MemoryConsumer>
+        );
+        let pressure = db.reclaim_counts().pressure;
+        db.execute(&batch(round)).expect("reclamation made room");
+        assert!(
+            db.reclaim_counts().pressure > pressure,
+            "the pressure path ran"
+        );
+        assert_eq!(probe.0.load(Ordering::Relaxed), 0, "no operator was asked");
+        let count = |db: &GrafeoDB| {
+            db.execute("MATCH (f:Fill) RETURN count(f) AS c")
+                .unwrap()
+                .rows()[0][0]
+                .clone()
+        };
+        let held = count(&db);
+        let huge = format!(
+            "UNWIND range(1, 100000) AS i INSERT (:Fill {{text: '{}'}})",
+            "x".repeat(400)
+        );
+        let error = db.execute(&huge).expect_err("larger than all room");
+        assert_eq!(error.error_code(), ErrorCode::StorageFull, "{error}");
+        assert_eq!(count(&db), held, "the refused write changed nothing");
+    }
+
     /// A checkpoint reclaims every waiting row before it holds commits off, with commits still
     /// going on, and under the hold only the rows that died in between: at the hold no row
     /// waits but the gap's, however many the first pass took, and both passes ran.

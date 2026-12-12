@@ -17,7 +17,6 @@
 
 use grafeo_common::change::Table;
 use grafeo_common::utils::error::Result;
-use parking_lot::RwLockUpgradableReadGuard;
 
 use super::RowGroupStore;
 use super::column::Compressed;
@@ -121,7 +120,7 @@ impl RowGroupStore {
                 .map_err(Missing::unexpected)?
                 .rows()
                 .count();
-            let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
+            let mut inner = inner.upgrade();
             // Counted on its own: the writes' bracket closes first.
             inner.close_bracket();
             let thaws = inner.account.sink(Table::Nodes);
@@ -163,7 +162,7 @@ impl RowGroupStore {
                 .map_err(Missing::unexpected)?
                 .rows()
                 .count();
-            let mut inner = RwLockUpgradableReadGuard::upgrade(inner);
+            let mut inner = inner.upgrade();
             // Counted on its own: the writes' bracket closes first.
             inner.close_bracket();
             let thaws = inner.account.sink(Table::Edges);

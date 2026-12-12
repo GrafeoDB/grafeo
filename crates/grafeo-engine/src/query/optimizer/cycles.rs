@@ -98,11 +98,21 @@ fn close(
         let target = std::mem::replace(&mut expand.to_variable, fresh.next("_cycle_end"));
         checks.push(same(&expand.to_variable, target));
     }
+    let edge_list = expand.is_variable_length();
     if let Some(edge) = &mut expand.edge_variable
         && bound.contains(edge.as_str())
     {
         let bound_edge = std::mem::replace(edge, fresh.next("_bound_edge"));
-        checks.push(same(edge, bound_edge));
+        // A variable-length pattern binds a list of edges, compared as a value.
+        checks.push(LogicalExpression::Binary {
+            left: Box::new(LogicalExpression::Variable(edge.clone())),
+            op: if edge_list {
+                BinaryOp::Eq
+            } else {
+                BinaryOp::SameElement
+            },
+            right: Box::new(LogicalExpression::Variable(bound_edge)),
+        });
     }
     let Some(predicate) = checks
         .into_iter()

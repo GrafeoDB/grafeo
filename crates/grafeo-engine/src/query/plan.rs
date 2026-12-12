@@ -5056,6 +5056,10 @@ pub enum BinaryOp {
     Regex,
     /// Power/exponentiation (^).
     Pow,
+    /// The edge a pattern meets is the one a variable bound before holds (a
+    /// planner check, no language writes it): a value that is no edge is
+    /// refused (22G03), where `=` would find them apart.
+    SameElement,
 }
 
 /// Unary operator.
@@ -7245,7 +7249,7 @@ mod catalogue {
     catalogue!(
         binary_op_name,
         BINARY_OP_NAMES,
-        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow
+        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow, SameElement
     );
 
     catalogue!(

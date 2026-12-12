@@ -4015,6 +4015,9 @@ case("FL9", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS 
 case("FL10", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE type(x) = 'KNOWS' "
      "MATCH (x)-[e]->(y) RETURN y.name AS y")
 case("FL11", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().hasLabel('Person').out().values('name')", GREMLIN)
+# FL12: a node item of such a list where an edge belongs is refused (0.6.4; it matched nothing)
+case("FL12", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
+     "MATCH (s)-[x]->(t) RETURN s.name AS s")
 
 # FM: SAME and ALL_DIFFERENT over element variables compare the elements: a node and an edge are two
 #     elements, also with equal ids (0.6.4; they compared the bare ids)

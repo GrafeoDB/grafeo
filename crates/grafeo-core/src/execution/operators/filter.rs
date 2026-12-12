@@ -1022,6 +1022,9 @@ pub enum BinaryFilterOp {
     Like,
     /// String concatenation (||).
     Concat,
+    /// The edge a pattern meets is the one a variable bound before holds:
+    /// what is no edge is refused (22G03).
+    SameElement,
 }
 
 /// Unary operators for filter expressions.
@@ -1239,12 +1242,45 @@ impl ExpressionPredicate {
         if refused {
             self.errors
                 .record(OperatorError::invalid_value_type(format!(
-                    "'{name}' is a {} here, not a {}",
-                    if edge { "edge" } else { "node" },
-                    if edge { "node" } else { "edge" },
+                    "'{name}' is {} here, not {}",
+                    if edge { "an edge" } else { "a node" },
+                    if edge { "a node" } else { "an edge" },
                 )));
         }
         refused
+    }
+
+    /// Whether the element `fresh` a pattern met is `bound`, the one a variable
+    /// bound before holds: one of the other kind, or a value that is no node
+    /// or edge, has no place there (22G03); a null meets nothing.
+    fn same_element_again(
+        &self,
+        fresh: &FilterExpression,
+        bound: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        let (id, kind) = self.element_at(fresh, chunk, row)?;
+        match self.element_at(bound, chunk, row) {
+            Some((other, other_kind)) if other_kind.is_none() || other_kind == kind => {
+                Some(Value::Bool(other == id))
+            }
+            found => {
+                let value = self.eval_expr(bound, chunk, row).unwrap_or(Value::Null);
+                if found.is_none() && value.is_null() {
+                    return Some(Value::Null);
+                }
+                self.fail(OperatorError::invalid_value_type(format!(
+                    "{} is needed here, not a value of type {}",
+                    if kind == Some(true) {
+                        "an edge"
+                    } else {
+                        "a node"
+                    },
+                    value.type_name()
+                )))
+            }
+        }
     }
 
     /// The element the SAME or ALL_DIFFERENT argument `arg` holds in the row:
@@ -1744,6 +1780,9 @@ impl ExpressionPredicate {
                 set,
             } => self.eval_in_constant_list(needle, list, items, set.as_deref(), chunk, row),
             FilterExpression::Binary { left, op, right } => {
+                if *op == BinaryFilterOp::SameElement {
+                    return self.same_element_again(left, right, chunk, row);
+                }
                 // For IN operator, right side is a list that we evaluate specially
                 if *op == BinaryFilterOp::In {
                     // A needle with no value is a null, which `IN []` still
@@ -2194,7 +2233,10 @@ impl ExpressionPredicate {
                     OperandKind::Value,
                 ))
             }
-            BinaryFilterOp::Eq => Some(self.equals(left, right).map_or(Value::Null, Value::Bool)),
+            // `same_element_again` reads the columns' kinds; two values alone compare as `=`.
+            BinaryFilterOp::Eq | BinaryFilterOp::SameElement => {
+                Some(self.equals(left, right).map_or(Value::Null, Value::Bool))
+            }
             BinaryFilterOp::Ne => Some(
                 self.equals(left, right)
                     .map_or(Value::Null, |equal| Value::Bool(!equal)),

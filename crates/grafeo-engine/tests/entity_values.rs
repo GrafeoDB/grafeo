@@ -841,6 +841,9 @@ fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
             "MATCH (c:City) CREATE (x)-[:VISITS]->(c)",
         ),
         ("gql", EDGE_ITEM, "MATCH (x)-[e]->(y) RETURN y"),
+        ("cypher", NODE_ITEMS, "MATCH (s)-[x]->(t) RETURN s"),
+        ("cypher", NODE_ITEMS, "MATCH (s)<-[x]-(t) RETURN s"),
+        ("gql", NODE_ITEMS, "MATCH (s)-[x]->(t) RETURN s"),
     ];
     for (language, items, clause) in refused {
         let db = people();
@@ -852,16 +855,6 @@ fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
         );
         assert_eq!(sorted(rows(&db, GRAPH)), before, "{language}: {clause}");
     }
-    // A node item where an edge belongs is compared with the matched edge,
-    // which it never equals: it matches nothing.
-    assert_eq!(
-        outcome(
-            &people(),
-            "cypher",
-            &format!("{NODE_ITEMS} MATCH (s)-[x]->(t) RETURN s")
-        ),
-        Ok(Vec::new())
-    );
 }
 
 /// Gremlin: the vertices of an unfolded path expand and drop as vertices.

@@ -2206,6 +2206,7 @@ fn test_every_method_after_close_fails_with_t007() {
 
 /// A view held across `close()` fails every call with `GRAFEO-T007`, its
 /// epoch included; so does a graph handle.
+#[cfg(feature = "gql")]
 #[wasm_bindgen_test]
 fn test_what_the_database_handed_out_fails_after_close() {
     use wasm_bindgen::JsValue;

@@ -1568,6 +1568,10 @@ jobs:
       - name: Clippy (wasm32)
         run: cargo clippy -p grafeo-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
 
+      # The one profile without gql: what calls a GQL-only method must be gated.
+      - name: Clippy (wasm32, rdf-lite)
+        run: cargo clippy -p grafeo-wasm --target wasm32-unknown-unknown --no-default-features --features rdf-lite --all-targets -- -D warnings
+
       # The WASM binding's own tests (tests/web.rs), run in Node by
       # wasm-bindgen-test-runner, which wasm-bindgen-cli installs.
       - name: Test the WASM binding (wasm32)

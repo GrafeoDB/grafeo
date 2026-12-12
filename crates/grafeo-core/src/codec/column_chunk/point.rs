@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use arcstr::ArcStr;
 use bytes::Bytes;
-use grafeo_common::storage::{decode_value, value_end};
+use grafeo_common::storage::{decode_value, skip_value, value_end};
 use grafeo_common::types::{Decimal, Value};
 use grafeo_common::utils::error::Result;
 
@@ -605,7 +605,8 @@ impl PointView {
                 let mut pos = *starts.get(index / step)?;
                 let skips = index % step;
                 for _ in 0..skips {
-                    pos = value_end(data, pos).ok()?;
+                    // The build checked every value; a skip reads only tags and lengths.
+                    pos = skip_value(data, pos)?;
                 }
                 #[cfg(test)]
                 VALUES_READ.with(|read| {
@@ -715,7 +716,7 @@ impl PointView {
                     (at, pos) = (index / step * step, *start);
                 }
                 while at < index {
-                    let Ok(end) = value_end(data, pos) else {
+                    let Some(end) = skip_value(data, pos) else {
                         return Some(compared);
                     };
                     (at, pos) = (at + 1, end);

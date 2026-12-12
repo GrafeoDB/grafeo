@@ -35,5 +35,5 @@ pub use section::{
 };
 pub use value_codec::{
     MAX_PROPERTY_VALUE_DEPTH, MAX_VALUE_DEPTH, decode_value, encode_value, encoded_len,
-    encoded_str, value_end,
+    encoded_str, skip_value, value_end,
 };

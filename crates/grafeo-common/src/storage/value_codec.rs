@@ -436,6 +436,76 @@ pub fn value_end(data: &[u8], pos: usize) -> Result<usize> {
     Ok(decoder.pos)
 }
 
+/// Where the value at `pos` ends, from its tag, lengths and counts alone: no
+/// UTF-8, flag or order check runs and nothing is built, for bytes
+/// [`value_end`] has accepted once, where it ends where that does. On other
+/// bytes it returns an end within `data` or `None`; it never reads past `data`
+/// or nests deeper than [`MAX_VALUE_DEPTH`].
+#[must_use]
+pub fn skip_value(data: &[u8], pos: usize) -> Option<usize> {
+    skip_nested(data, pos, 0)
+}
+
+/// [`skip_value`] inside `depth` lists, maps and paths.
+fn skip_nested(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
+    // `n` bytes from `at`, all within `data`.
+    let ahead = |at: usize, n: usize| at.checked_add(n).filter(|&end| end <= data.len());
+    // A u32 length or count at `at`, and where what it counts starts.
+    let length = |at: usize| {
+        let (bytes, _) = data.get(at..)?.split_first_chunk::<4>()?;
+        Some((usize::try_from(u32::from_le_bytes(*bytes)).ok()?, at + 4))
+    };
+    // A length-prefixed string or byte string at `at`.
+    let text = |at: usize| length(at).and_then(|(n, at)| ahead(at, n));
+    // The replicas and counts of a counter at `at`.
+    let counter = |at: usize| {
+        let (count, mut at) = length(at)?;
+        for _ in 0..count {
+            at = ahead(text(at)?, 8)?;
+        }
+        Some(at)
+    };
+    // The values of a list or a path's side at `at`, one level down.
+    let values = |at: usize| {
+        let (count, mut at) = length(at)?;
+        for _ in 0..count {
+            at = skip_nested(data, at, depth + 1)?;
+        }
+        Some(at)
+    };
+    let at = pos.checked_add(1)?;
+    let nests = depth < MAX_VALUE_DEPTH;
+    match *data.get(pos)? {
+        TAG_NULL => Some(at),
+        TAG_BOOL => ahead(at, 1),
+        TAG_DATE => ahead(at, 4),
+        TAG_INT64 | TAG_FLOAT64 | TAG_TIMESTAMP => ahead(at, 8),
+        TAG_ZONED_DATETIME => ahead(at, 12),
+        TAG_TIME => ahead(at, 13),
+        TAG_DECIMAL => ahead(at, 17),
+        TAG_DURATION => ahead(at, 24),
+        TAG_STRING | TAG_BYTES => text(at),
+        TAG_VECTOR => length(at).and_then(|(n, at)| ahead(at, n.checked_mul(4)?)),
+        TAG_GCOUNTER => counter(at),
+        TAG_ON_COUNTER => counter(counter(at)?),
+        TAG_LIST if nests => values(at),
+        TAG_PATH if nests => values(values(at)?),
+        TAG_MAP if nests => {
+            let (count, mut at) = length(at)?;
+            for _ in 0..count {
+                at = skip_nested(data, text(at)?, depth + 1)?;
+            }
+            Some(at)
+        }
+        TAG_RDF_TERM => match *data.get(at)? {
+            RDF_IRI | RDF_BLANK_NODE => text(at + 1),
+            RDF_LITERAL => text(ahead(text(at + 1)?, 1)?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The bytes of the string value encoded at `pos`, read in place with nothing
 /// built; `None` when the value there is not a string, or ends past `data`.
 /// They are UTF-8 when [`decode_value`] reads the value.
@@ -1806,6 +1876,47 @@ mod tests {
         assert!(value_end(&deep, 0).is_err(), "too deep is refused");
         assert_skip_agrees(&[], 0, "no bytes");
         assert_skip_agrees(&[TAG_NULL], 1, "a position at the end");
+    }
+
+    /// `skip_value` ends where `value_end` ends on every value that accepts, after other bytes
+    /// and before more; it refuses every cut and a list one level too deep, and on a changed
+    /// byte it ends where `value_end` does when that accepts, or within the bytes, or refuses.
+    #[test]
+    fn skip_value_ends_where_value_end_does() {
+        for (value, bytes) in skip_cases() {
+            let case = format!("{value:?}");
+            let mut framed = vec![TAG_NULL, TAG_NULL];
+            framed.extend_from_slice(&bytes);
+            framed.push(TAG_NULL);
+            assert_eq!(skip_value(&framed, 2), Some(2 + bytes.len()), "{case}");
+            for cut in 0..bytes.len() {
+                assert_eq!(skip_value(&bytes[..cut], 0), None, "{case} cut at {cut}");
+            }
+            for at in 0..bytes.len() {
+                for byte in [0x00, 0x01, 0x02, 0x0B, 0x7F, 0x80, 0xFF] {
+                    let mut changed = bytes.clone();
+                    changed[at] = byte;
+                    let skipped = skip_value(&changed, 0);
+                    match value_end(&changed, 0) {
+                        Ok(end) => assert_eq!(skipped, Some(end), "{case} byte {at} = {byte:#x}"),
+                        Err(_) => assert!(
+                            skipped.is_none_or(|end| end <= changed.len()),
+                            "{case} byte {at} = {byte:#x}"
+                        ),
+                    }
+                }
+            }
+        }
+        let mut deep = [TAG_LIST, 1, 0, 0, 0].repeat(MAX_VALUE_DEPTH + 1);
+        deep.push(TAG_NULL);
+        assert_eq!(skip_value(&deep, 0), None, "a list one level too deep");
+        assert_eq!(
+            skip_value(&deep[5..], 0),
+            Some(deep.len() - 5),
+            "at the limit"
+        );
+        assert_eq!(skip_value(&[], 0), None);
+        assert_eq!(skip_value(&[TAG_NULL], 1), None);
     }
 
     #[test]

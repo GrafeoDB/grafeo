@@ -3771,25 +3771,18 @@ impl CypherTranslator {
 
     /// Starts a pattern subplan from the row it runs for, for correlated
     /// execution: the leaf `NodeScan` of `anchor` reads `ParameterScan(columns)`
-    /// (the row's variables the subplan uses), or becomes it when the row
-    /// binds `anchor` itself, under a check of the scan's label.
+    /// (the row's variables the subplan uses). When the row binds `anchor`
+    /// itself, the scan rebinds it as a node, as a `MATCH` after it does,
+    /// and checks its label.
     fn import_row(op: LogicalOperator, anchor: &str, columns: &[String]) -> LogicalOperator {
         match op {
             LogicalOperator::NodeScan(mut scan)
                 if scan.variable == anchor && scan.input.is_none() =>
             {
-                let row = LogicalOperator::ParameterScan(ParameterScanOp {
+                scan.input = Some(Box::new(LogicalOperator::ParameterScan(ParameterScanOp {
                     columns: columns.to_vec(),
-                });
-                if !columns.iter().any(|column| column == anchor) {
-                    scan.input = Some(Box::new(row));
-                    return LogicalOperator::NodeScan(scan);
-                }
-                let label = scan.label.as_slice();
-                match has_all_labels(anchor, label) {
-                    Some(predicate) => wrap_filter(row, predicate),
-                    None => row,
-                }
+                })));
+                LogicalOperator::NodeScan(scan)
             }
             LogicalOperator::Expand(mut expand) => {
                 expand.input = Box::new(Self::import_row(*expand.input, anchor, columns));
@@ -5580,19 +5573,19 @@ mod tests {
                 if let LogicalOperator::Aggregate(agg) = apply.subplan.as_ref() {
                     assert_eq!(agg.aggregates.len(), 1);
                     assert_eq!(agg.aggregates[0].function, AggregateFunction::Collect);
-                    // Aggregate input should contain an Expand over ParameterScan
-                    fn has_parameter_scan(op: &LogicalOperator) -> bool {
-                        match op {
-                            LogicalOperator::ParameterScan(_) => true,
-                            LogicalOperator::Expand(e) => has_parameter_scan(&e.input),
-                            LogicalOperator::Filter(f) => has_parameter_scan(&f.input),
-                            _ => false,
-                        }
-                    }
+                    // The Expand starts from a NodeScan of `p` over the row's
+                    // ParameterScan, which rebinds `p` as a node, as a MATCH does
+                    let scan = anchor_scan(&agg.input)
+                        .unwrap_or_else(|| panic!("Expected a NodeScan, got {:?}", agg.input));
+                    assert_eq!(scan.variable, "p");
+                    assert_eq!(scan.label, None);
                     assert!(
-                        has_parameter_scan(&agg.input),
-                        "Expected ParameterScan in inner plan, got {:?}",
-                        agg.input
+                        matches!(
+                            scan.input.as_deref(),
+                            Some(LogicalOperator::ParameterScan(param)) if param.columns == ["p"]
+                        ),
+                        "Expected the NodeScan over ParameterScan([p]), got {:?}",
+                        scan.input
                     );
                 } else {
                     panic!(
@@ -5606,6 +5599,31 @@ mod tests {
         } else {
             panic!("Expected Return");
         }
+    }
+
+    /// The leaf `NodeScan` of a pattern subplan, under its expands and filters.
+    fn anchor_scan(op: &LogicalOperator) -> Option<&NodeScanOp> {
+        match op {
+            LogicalOperator::NodeScan(scan) => Some(scan),
+            LogicalOperator::Expand(expand) => anchor_scan(&expand.input),
+            LogicalOperator::Filter(filter) => anchor_scan(&filter.input),
+            LogicalOperator::Aggregate(aggregate) => anchor_scan(&aggregate.input),
+            LogicalOperator::Apply(apply) => anchor_scan(&apply.subplan),
+            LogicalOperator::Return(ret) => anchor_scan(&ret.input),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_translate_pattern_comprehension_keeps_the_anchor_label() {
+        let plan = translate("MATCH (p) RETURN [(p:Person)-[:KNOWS]->(f) | f.name]").unwrap();
+        let scan = anchor_scan(&plan.root).expect("a NodeScan in the comprehension");
+        assert_eq!(scan.variable, "p");
+        assert_eq!(scan.label.as_deref(), Some("Person"));
+        assert!(matches!(
+            scan.input.as_deref(),
+            Some(LogicalOperator::ParameterScan(_))
+        ));
     }
 
     // === COUNT Subquery Tests ===

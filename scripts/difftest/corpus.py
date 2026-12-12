@@ -4021,4 +4021,13 @@ case("FL11", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().hasL
 case("FM1", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) "
      "RETURN same(a, r) AS s, all_different(a, r) AS d, all_different(a, b, r) AS three, same(a, a) AS self")
 
+# FN: a pattern comprehension starts from a row's variable of unknown kind, an UNWIND item, as a
+#     MATCH does (0.6.4; it was refused as "not a node"): nodes of a collected list (FN1), the node
+#     of a mixed list a label keeps (FN2); one that holds a value is refused as a MATCH is (FN3)
+case("FN1", "MATCH (a:Person) WITH collect(a) AS l UNWIND l AS x "
+     "RETURN x.name AS n, size([(x)-[:LIVES_IN]->(c) | c]) AS k ORDER BY n", CYPHER)
+case("FN2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [a, r, c] AS x WITH x WHERE x:Person "
+     "RETURN [(x)-[:LIVES_IN]->(y) | y.name] AS m", CYPHER)
+case("FN3", "WITH 1 AS x RETURN [(x)<--(y) | y] AS ys", CYPHER)
+
 # fmt: on

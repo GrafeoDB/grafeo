@@ -2149,6 +2149,13 @@ impl Columns {
                     *cold = on_file_chunks(&files, base);
                     column.files.get_mut().clear();
                 } else {
+                    // A group written anew read every chunk of its columns (a
+                    // delete loads all its parts, the writer every live row),
+                    // and a changed column is hot: none is only on file here.
+                    debug_assert!(
+                        !any_on_file,
+                        "a cold column cut otherwise keeps a chunk only the file held"
+                    );
                     for cold in cold.iter_mut() {
                         cold.file = None;
                     }

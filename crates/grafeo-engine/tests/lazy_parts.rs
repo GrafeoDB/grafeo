@@ -2084,8 +2084,80 @@ fn every_read_at_an_old_epoch_is_the_same_with_a_whole_group_on_file() {
     db.close().unwrap();
 }
 
+/// A write while a checkpoint writes a group's history for the first time (the image before kept
+/// none) leaves no part of the group naming a chunk of the image before it, and the group reads
+/// back from the file now and at an earlier epoch.
+#[cfg(feature = "testing-statement-injection")]
+#[test]
+fn a_write_during_a_groups_first_history_checkpoint_leaves_no_older_chunk_named() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history-first.grafeo");
+    {
+        let db = GrafeoDB::with_config(Config::persistent(&path)).unwrap();
+        db.execute("UNWIND range(1, 100) AS i INSERT (:City {id: i, pop: i})")
+            .unwrap();
+        db.execute(
+            "MATCH (a:City), (b:City) WHERE b.id = a.id + 1 INSERT (a)-[:ROAD {km: a.id}]->(b)",
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    let db = Arc::new(
+        GrafeoDB::with_config(
+            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap(),
+    );
+    let queries = [
+        "MATCH (c:City) RETURN count(c) AS n, sum(c.pop) AS s",
+        "MATCH (a:City)-[r:ROAD]->(b:City) RETURN count(r) AS n, sum(r.km) AS s, sum(b.id) AS t",
+        "MATCH (a:City)<-[r:ROAD]-(b:City) WHERE a.id > 90 RETURN a.id AS a, b.id AS b ORDER BY a",
+    ];
+    let epoch = db.current_epoch();
+    let then: Vec<String> = queries.iter().map(|query| rows_of(&db, query)).collect();
+    db.execute("UNWIND range(101, 120) AS i INSERT (:City {id: i, pop: i})")
+        .unwrap();
+    db.execute("MATCH (a:City {id: 100}), (b:City {id: 101}) INSERT (a)-[:ROAD {km: 100}]->(b)")
+        .unwrap();
+    db.execute("MATCH (c:City) WHERE c.id > 50 SET c.pop = 0")
+        .unwrap();
+    db.execute("MATCH ()-[r:ROAD]->() WHERE r.km > 50 SET r.km = 0")
+        .unwrap();
+    let hook_db = Arc::clone(&db);
+    grafeo_common::testing::commit_hook::during_next_checkpoint_write(move || {
+        std::thread::spawn(move || {
+            hook_db
+                .execute("MATCH (c:City {id: 1})-[r:ROAD]->() SET c.pop = 7, r.km = 7")
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+    });
+    db.wal_checkpoint().unwrap();
+    chunk_owners(&db, "after the checkpoint that first wrote the history");
+    db.gc();
+    let store = db.store().unwrap();
+    for (query, then) in queries.iter().zip(&then) {
+        let now = rows_of(&db, query);
+        store.drop_every_part();
+        assert_eq!(rows_of(&db, query), now, "{query}");
+        store.drop_every_part();
+        assert_eq!(
+            &format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
+            then,
+            "{query}, at the old epoch"
+        );
+    }
+    drop(store);
+    db.close().unwrap();
+}
+
 /// The superseded states a database keeps for its history are the same with every part on file:
-/// a group whose versions are on file still counts the deletes it keeps.
+/// a group whose versions are on file still counts the deletes it keeps, of nodes and of edges.
 #[test]
 fn kept_superseded_states_are_the_same_with_every_part_on_file() {
     use grafeo_engine::config::{Config, HistoryRetention};
@@ -2102,7 +2174,13 @@ fn kept_superseded_states_are_the_same_with_every_part_on_file() {
         let db = open();
         db.execute("UNWIND range(1, 100) AS i INSERT (:City {id: i, pop: i})")
             .unwrap();
-        db.execute("MATCH (c:City) WHERE c.id % 10 = 3 DELETE c")
+        db.execute(
+            "MATCH (a:City), (b:City) WHERE b.id = a.id + 1 INSERT (a)-[:ROAD {km: a.id}]->(b)",
+        )
+        .unwrap();
+        db.execute("MATCH ()-[r:ROAD]->() WHERE r.km % 10 = 5 DELETE r")
+            .unwrap();
+        db.execute("MATCH (c:City) WHERE c.id % 10 = 3 DETACH DELETE c")
             .unwrap();
         db.close().unwrap();
     }

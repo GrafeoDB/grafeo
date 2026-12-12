@@ -176,11 +176,25 @@ impl Inner {
         for (&index, group) in &mut self.nodes {
             group.diverged = false;
             if placed.history.contains(&(true, index)) {
+                // A group with marks since the snapshot, a settle included,
+                // gets no `whole`: its parts name no chunks, so it stays in
+                // memory until the next checkpoint gives it `whole` again.
                 group.whole = group
                     .marks
                     .is_empty()
                     .then(|| placed.groups.remove(&(true, index)))
                     .flatten();
+                debug_assert!(
+                    group.whole.is_some() || group.all_resident(),
+                    "a group written with its history and changed since is in memory"
+                );
+                // Read as one, from `whole`: no part keeps the chunks of an image before.
+                group.versions.set_refs(ChunkRefs::new());
+                for part in group.labels.values_mut() {
+                    part.set_refs(ChunkRefs::new());
+                }
+                group.outgoing.set_refs(ChunkRefs::new());
+                group.incoming.set_refs(ChunkRefs::new());
                 group.columns.forget_files();
                 continue;
             }
@@ -224,6 +238,12 @@ impl Inner {
                     .is_empty()
                     .then(|| placed.groups.remove(&(false, index)))
                     .flatten();
+                debug_assert!(
+                    group.whole.is_some() || group.all_resident(),
+                    "a group written with its history and changed since is in memory"
+                );
+                group.versions.set_refs(ChunkRefs::new());
+                group.ends.set_refs(ChunkRefs::new());
                 group.columns.forget_files();
                 continue;
             }

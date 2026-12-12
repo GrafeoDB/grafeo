@@ -253,31 +253,106 @@ impl GraphStore for GraphProjection {
         key: &PropertyKey,
         view: ReadView,
     ) -> Result<Vec<Option<Value>>> {
+        let mut values = Vec::with_capacity(ids.len());
+        self.node_property_batch_into(ids, key, view, &mut values)?;
+        Ok(values)
+    }
+
+    fn node_property_batch_into(
+        &self,
+        ids: &[NodeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
         // The nodes in the projection read through the inner store's batch;
         // the others have no value here.
         let mut included = Vec::with_capacity(ids.len());
+        let mut inside = Vec::with_capacity(ids.len());
         for &id in ids {
-            included.push(self.node_id_matches(id, view)?);
+            let matches = self.node_id_matches(id, view)?;
+            included.push(matches);
+            if matches {
+                inside.push(id);
+            }
         }
-        let inside: Vec<NodeId> = ids
-            .iter()
-            .zip(&included)
-            .filter_map(|(&id, &included)| included.then_some(id))
-            .collect();
-        let mut values = self
-            .inner
-            .node_property_batch(&inside, key, view)?
-            .into_iter();
-        Ok(included
-            .iter()
-            .map(|&included| {
-                if included {
-                    values.next().flatten()
-                } else {
-                    None
-                }
-            })
-            .collect())
+        if inside.len() == ids.len() {
+            return self.inner.node_property_batch_into(&inside, key, view, out);
+        }
+        if inside.is_empty() {
+            out.resize(ids.len(), None);
+            return Ok(());
+        }
+        self.inner
+            .node_property_batch_into(&inside, key, view, out)?;
+        let mut src = inside.len();
+        out.resize(ids.len(), None);
+        for dst in (0..ids.len()).rev() {
+            if included[dst] {
+                src -= 1;
+                out[dst] = out[src].take();
+            } else {
+                out[dst] = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn edge_property_batch(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+    ) -> Result<Vec<Option<Value>>> {
+        let mut values = Vec::with_capacity(ids.len());
+        self.edge_property_batch_into(ids, key, view, &mut values)?;
+        Ok(values)
+    }
+
+    fn edge_property_batch_into(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut included = Vec::with_capacity(ids.len());
+        let mut inside = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let matches = self.edge_type(id, view)?.is_some();
+            included.push(matches);
+            if matches {
+                inside.push(id);
+            }
+        }
+        if inside.len() == ids.len() {
+            return self.inner.edge_property_batch_into(&inside, key, view, out);
+        }
+        if inside.is_empty() {
+            out.resize(ids.len(), None);
+            return Ok(());
+        }
+        self.inner
+            .edge_property_batch_into(&inside, key, view, out)?;
+        let mut src = inside.len();
+        out.resize(ids.len(), None);
+        for dst in (0..ids.len()).rev() {
+            if included[dst] {
+                src -= 1;
+                out[dst] = out[src].take();
+            } else {
+                out[dst] = None;
+            }
+        }
+        Ok(())
     }
 
     fn node_properties_batch(
@@ -1428,6 +1503,33 @@ mod tests {
         assert_eq!(results[0], Some(Value::from("Alix"))); // Person: visible
         assert_eq!(results[1], None); // City: filtered out
         assert_eq!(results[2], Some(Value::from("Gus"))); // Person: visible
+    }
+
+    #[test]
+    fn edge_property_batch_mixed() {
+        let (store, _, edges) = setup_social_graph_with_ids();
+        let spec = ProjectionSpec::new().with_edge_types(["KNOWS"]);
+        let proj = GraphProjection::new(store, spec);
+
+        let key = PropertyKey::from("since");
+        // edges[0] = KNOWS (since: 2020), edges[1] = LIVES_IN (filtered out)
+        let ids = vec![edges[0], edges[1], edges[0]];
+        let results = proj
+            .edge_property_batch(&ids, &key, ReadView::latest())
+            .unwrap();
+        assert_eq!(
+            results,
+            vec![Some(Value::Int64(2020)), None, Some(Value::Int64(2020))]
+        );
+
+        // Reuse output buffer across calls via edge_property_batch_into.
+        let mut buf = vec![Some(Value::Int64(999))];
+        proj.edge_property_batch_into(&[edges[0]], &key, ReadView::latest(), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![Some(Value::Int64(2020))]);
+        proj.edge_property_batch_into(&[edges[1]], &key, ReadView::latest(), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![None]);
     }
 
     // 6. node_properties_batch and selective batch

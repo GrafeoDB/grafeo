@@ -1713,21 +1713,150 @@ impl GraphStore for RowGroupStore {
         key: &PropertyKey,
         view: ReadView,
     ) -> Result<Vec<Option<Value>>> {
+        let mut values = Vec::with_capacity(ids.len());
+        self.node_property_batch_into(ids, key, view, &mut values)?;
+        Ok(values)
+    }
+
+    fn node_property_batch_into(
+        &self,
+        ids: &[NodeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
         let read = Read::view(view);
         self.read_with(|inner| {
+            // Cleared inside `read_with` so a cold-part retry starts empty.
+            out.clear();
             // The key's id once for the batch: no node has a key the store has
             // no id for.
             let Some(key) = inner.keys.get_id(key.as_str()) else {
-                return Ok(vec![None; ids.len()]);
+                out.resize(ids.len(), None);
+                return Ok(());
             };
-            let mut values = Vec::with_capacity(ids.len());
+            out.reserve(ids.len());
+            // Cache the last group, its versions and target column across
+            // consecutive ids in the same row group.
+            let mut cached: Option<(
+                u64,
+                Option<(
+                    &super::NodeGroup,
+                    &super::Versions,
+                    Option<&super::column::Column>,
+                )>,
+            )> = None;
             for id in ids {
-                values.push(match inner.node_seen(id.as_u64(), read)? {
-                    Some((group, row)) => group.columns.get_at(key, row, read)?,
-                    None => None,
-                });
+                grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
+                let (index, row) = locate(id.as_u64());
+                let entry = match cached {
+                    Some((last_index, entry)) if last_index == index => entry,
+                    _ => {
+                        let resolved = match inner.node_group(index) {
+                            Some(group) => {
+                                let versions = group.versions()?;
+                                let col = group.columns.column(key);
+                                Some((group, versions, col))
+                            }
+                            None => None,
+                        };
+                        cached = Some((index, resolved));
+                        resolved
+                    }
+                };
+                let value = match entry {
+                    Some((group, versions, col)) if versions.visible(row, read) => {
+                        grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
+                        match col {
+                            Some(col) => col
+                                .value_at(row, read)
+                                .map_err(|chunk| group.columns.missing(key, chunk))?,
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                out.push(value);
             }
-            Ok(values)
+            Ok(())
+        })
+    }
+
+    fn edge_property_batch(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+    ) -> Result<Vec<Option<Value>>> {
+        let mut values = Vec::with_capacity(ids.len());
+        self.edge_property_batch_into(ids, key, view, &mut values)?;
+        Ok(values)
+    }
+
+    fn edge_property_batch_into(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let read = Read::view(view);
+        self.read_with(|inner| {
+            out.clear();
+            let Some(key) = inner.keys.get_id(key.as_str()) else {
+                out.resize(ids.len(), None);
+                return Ok(());
+            };
+            out.reserve(ids.len());
+            let mut cached: Option<(
+                u64,
+                Option<(
+                    &super::EdgeGroup,
+                    &super::Versions,
+                    Option<&super::column::Column>,
+                )>,
+            )> = None;
+            for id in ids {
+                grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
+                let (index, row) = locate(id.as_u64());
+                let entry = match cached {
+                    Some((last_index, entry)) if last_index == index => entry,
+                    _ => {
+                        let resolved = match inner.edge_group(index) {
+                            Some(group) => {
+                                let versions = group.versions()?;
+                                let col = group.columns.column(key);
+                                Some((group, versions, col))
+                            }
+                            None => None,
+                        };
+                        cached = Some((index, resolved));
+                        resolved
+                    }
+                };
+                let value = match entry {
+                    Some((group, versions, col)) if versions.visible(row, read) => {
+                        grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
+                        match col {
+                            Some(col) => col
+                                .value_at(row, read)
+                                .map_err(|chunk| group.columns.missing(key, chunk))?,
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                out.push(value);
+            }
+            Ok(())
         })
     }
 

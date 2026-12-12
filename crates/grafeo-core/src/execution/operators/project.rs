@@ -543,6 +543,25 @@ impl Operator for ProjectOperator {
                         }
                         continue;
                     }
+                    if *input_col.data_type() == LogicalType::Edge {
+                        let rows: Vec<usize> = input.selected_indices().collect();
+                        let edges: Vec<grafeo_common::types::EdgeId> = rows
+                            .iter()
+                            .filter_map(|&row| input_col.get_edge_id(row))
+                            .collect();
+                        let mut values = store
+                            .edge_property_batch(&edges, &prop_key, view)?
+                            .into_iter();
+                        for row in rows {
+                            let value = if input_col.get_edge_id(row).is_some() {
+                                values.next().flatten()
+                            } else {
+                                None
+                            };
+                            output_col.push_value(value.unwrap_or(Value::Null));
+                        }
+                        continue;
+                    }
 
                     // Extract property for each row.
                     // For typed columns (VectorData::NodeId / EdgeId) there is
@@ -1573,6 +1592,60 @@ mod tests {
     /// A property named like a structural key never replaces the node's or
     /// edge's identity in its map (#254); other properties, those that start
     /// with `_` too, keep their values.
+    /// A property of an edge column, read in one batch: the value of each
+    /// edge in row order, a null for a null row, for an edge without the
+    /// property and for an edge the view does not see.
+    #[test]
+    fn test_project_property_of_an_edge_column() {
+        let store = RowGroupStore::new();
+        let a = store.create_node(&["Person"]);
+        let b = store.create_node(&["Person"]);
+        let e1 = store.create_edge(a, b, "KNOWS");
+        let e2 = store.create_edge(b, a, "KNOWS");
+        let e3 = store.create_edge(a, b, "LIKES");
+        store.set_edge_property(e1, "since", Value::Int64(2019));
+        store.set_edge_property(e3, "since", Value::Int64(2024));
+
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Edge]);
+        for edge in [Some(e3), None, Some(e2), Some(e1), Some(EdgeId(99))] {
+            let column = builder.column_mut(0).unwrap();
+            match edge {
+                Some(edge) => column.push_edge_id(edge),
+                None => column.push_value(Value::Null),
+            }
+            builder.advance_row();
+        }
+        let mock_scan = MockScanOperator {
+            chunks: vec![builder.finish()],
+            position: 0,
+        };
+        let mut project = ProjectOperator::with_store(
+            Box::new(mock_scan),
+            vec![ProjectExpr::PropertyAccess {
+                column: 0,
+                property: "since".to_string(),
+            }],
+            vec![LogicalType::Any],
+            Arc::new(store),
+            ReadView::latest(),
+        );
+
+        let result = project.next().unwrap().unwrap();
+        let years: Vec<Option<Value>> = (0..result.row_count())
+            .map(|row| result.column(0).unwrap().get_value(row))
+            .collect();
+        assert_eq!(
+            years,
+            [
+                Some(Value::Int64(2024)),
+                Some(Value::Null),
+                Some(Value::Null),
+                Some(Value::Int64(2019)),
+                Some(Value::Null),
+            ]
+        );
+    }
+
     #[test]
     fn entity_maps_keep_their_identity() {
         let map = |value: Value| match value {

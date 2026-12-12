@@ -30,6 +30,10 @@ impl FilterPredicate for PredicateAdapter {
     fn evaluate(&self, chunk: &DataChunk, row: usize) -> Result<bool, OperatorError> {
         self.0.evaluate(chunk, row)
     }
+
+    fn evaluate_batch(&self, chunk: &DataChunk) -> Result<super::SelectionVector, OperatorError> {
+        self.0.evaluate_batch(chunk)
+    }
 }
 
 // NOTE: ProjectExprAdapter and is_simple_project are intentionally omitted.

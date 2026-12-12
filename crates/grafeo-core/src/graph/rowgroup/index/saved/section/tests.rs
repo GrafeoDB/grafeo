@@ -1585,3 +1585,54 @@ fn a_reclamation_ends_and_goes_past_rows_that_wait_for_a_part_on_file() {
     );
     assert!(waiting.iter().all(|&id| !index.contains(NodeId::new(id))));
 }
+
+/// Each piece and stream a restore fetches counts against the memory account
+/// while it decodes (#711): with the fetched bytes held, the manager holds at
+/// least their length more than before the restore, for the listed nodes,
+/// the quantizer of a quantized build and the pieces of both row groups, and
+/// nothing more once it ends.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_restore_counts_each_fetch_against_the_account_while_it_decodes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use grafeo_common::memory::buffer::BufferManager;
+    use grafeo_common::testing::residency;
+
+    for build in BUILDS {
+        let (root, index) = docs(build);
+        let image = checkpoint(&root, None, 1).image;
+        let meta = read_meta(&image).unwrap();
+        let manager = BufferManager::with_budget(64 << 20);
+        let before = manager.allocated();
+        // Each fetch's length and the account while it decodes.
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        residency::while_restores_decode({
+            let (seen, manager) = (Rc::clone(&seen), Arc::clone(&manager));
+            move |length| seen.borrow_mut().push((length, manager.allocated()))
+        });
+        let restored = empty(build, 4);
+        let result = read_vector_index(&image, &meta.indexes[0], &restored, Some(&manager));
+        residency::disarm_while_restores_decode();
+        result.unwrap();
+        let seen = seen.take();
+        // The listed nodes, the quantizer of a quantized build, and the pieces
+        // (cut by bytes: at least one per row group).
+        let streams = if matches!(build, Build::Plain) { 1 } else { 2 };
+        assert!(seen.len() >= streams + 2, "{build:?}: {seen:?}");
+        for (length, held) in seen {
+            assert!(length > 0, "{build:?}: an empty fetch");
+            assert!(
+                held >= before + length,
+                "{build:?}: {held} bytes held while a fetch of {length} decodes, from {before}"
+            );
+        }
+        assert_eq!(
+            manager.allocated(),
+            before,
+            "{build:?}: the grants outlive the restore"
+        );
+        assert_eq!(content(&restored), content(&index), "{build:?}");
+    }
+}

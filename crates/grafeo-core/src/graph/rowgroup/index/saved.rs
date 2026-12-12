@@ -1050,8 +1050,12 @@ pub fn read_listed(
     meta: &SavedIndexMeta,
     memory: Option<&Arc<BufferManager>>,
 ) -> Result<Vec<NodeId>> {
-    let bytes = read_stream(source, meta.graph_id, meta.column)?;
-    decode_list(&super::super::account::granted_chunk(bytes, memory))
+    let bytes = super::super::account::granted_chunk(
+        read_stream(source, meta.graph_id, meta.column)?,
+        memory,
+    );
+    grafeo_common::testing::residency::run_while_restore_decodes(bytes.len());
+    decode_list(&bytes)
 }
 
 /// Restores the index `meta` describes from `source` into `index`, a fresh
@@ -1105,6 +1109,7 @@ pub fn read_vector_index_listing(
     match (quantized, quantizer_kind(index), meta.quantizer_column) {
         (Some(quantized), Some(kind), Some(stream)) => {
             let bytes = counted(read_stream(source, meta.graph_id, stream)?);
+            grafeo_common::testing::residency::run_while_restore_decodes(bytes.len());
             quantized.restore_quantizer(decode_quantizer(&bytes, kind)?)?;
         }
         (_, None, None) => {}
@@ -1152,6 +1157,7 @@ pub fn read_vector_index_listing(
             )));
         }
         let bytes = counted(source.fetch(position)?);
+        grafeo_common::testing::residency::run_while_restore_decodes(bytes.len());
         let mut members: u64 = 0;
         for (id, node, code) in decode_piece(&bytes, chunk.row_start, chunk.row_count, code_length)?
         {

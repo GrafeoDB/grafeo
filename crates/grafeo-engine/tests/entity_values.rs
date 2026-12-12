@@ -820,6 +820,20 @@ fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
         ("cypher", EDGE_ITEM, "OPTIONAL MATCH (x)-[e]->(y) RETURN y"),
         ("cypher", EDGE_ITEM, "MATCH (x)-[*1..2]->(y) RETURN y"),
         ("cypher", EDGE_ITEM, "RETURN COUNT { (x)-->() } AS c"),
+        (
+            "cypher",
+            EDGE_ITEM,
+            "MATCH p = shortestPath((x)-[*]-(c:City)) RETURN length(p) AS l",
+        ),
+        (
+            "cypher",
+            EDGE_ITEM,
+            "MATCH p = shortestPath((c:City)-[*]-(x)) RETURN length(p) AS l",
+        ),
+        ("cypher", EDGE_ITEM, "MATCH (x)-->() RETURN count(*) AS c"),
+        ("gql", EDGE_ITEM, "MATCH (x)-->() RETURN count(*) AS c"),
+        ("cypher", NODE_ITEMS, "RETURN COUNT { ()-[x]->() } AS c"),
+        ("cypher", NODE_ITEMS, "RETURN EXISTS { ()-[x]->() } AS e"),
         ("cypher", EDGE_ITEM, "SET x:Tagged"),
         (
             "cypher",

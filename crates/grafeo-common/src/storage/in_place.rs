@@ -11,6 +11,12 @@
 //! with every `deserialize_string` and `deserialize_byte_buf` at every depth
 //! so redirected, so its allocations are bounded by a constant multiple of
 //! the input, whatever its prefixes claim.
+//!
+//! A type decoded this way takes a string through `visit_str` or
+//! `visit_borrowed_str` and a byte buffer through `visit_bytes` or
+//! `visit_borrowed_bytes`, as serde's `String` and byte buffers do: a visitor
+//! with only `visit_string` or `visit_byte_buf` fails with an invalid type
+//! (serde's default `visit_str`), since the owned calls never reach it.
 
 use std::fmt;
 

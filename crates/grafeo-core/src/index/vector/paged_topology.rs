@@ -356,7 +356,20 @@ pub fn deserialize_topology(
         let offset_usize = usize::try_from(offset).map_err(|_| PagedTopologyError::SizeOverflow)?;
 
         let payload = &data[payload_start..];
-        let layers = decode_node_payload(payload, offset_usize, id)?;
+        // A node's entry ends where the next one starts: its levels read no
+        // further (the offsets rise and lie within the payload, checked above).
+        let end = if i + 1 < n_nodes {
+            let next = HEADER_SIZE + (i + 1) * INDEX_ENTRY_SIZE + 8;
+            let next_offset = u64::from_le_bytes(
+                data[next..next + 8]
+                    .try_into()
+                    .expect("slice length 8 fits u64 array"),
+            );
+            usize::try_from(next_offset).map_err(|_| PagedTopologyError::SizeOverflow)?
+        } else {
+            payload.len()
+        };
+        let layers = decode_node_payload(&payload[..end], offset_usize, id)?;
         node_data.push((NodeId::new(id), layers));
     }
 
@@ -377,7 +390,7 @@ fn decode_node_payload(
             .expect("slice length 4 fits u32 array"),
     );
     let mut cursor = offset + 4;
-    // A damaged count reserves no more levels than the payload has headers for.
+    // A damaged count reserves no more levels than the node's bytes have headers for.
     let headers = (payload.len() - cursor) / 4;
     let mut layers: Vec<Vec<NodeId>> = Vec::with_capacity((n_levels as usize).min(headers));
 
@@ -902,6 +915,24 @@ mod tests {
         let mut bytes = serialize_topology(None, 0, &original);
         let levels = HEADER_SIZE + INDEX_ENTRY_SIZE;
         bytes[levels..levels + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = deserialize_topology(Bytes::from(bytes)).expect_err("must reject the count");
+        assert_eq!(
+            err,
+            PagedTopologyError::TruncatedLevelHeader { node: 1, level: 1 }
+        );
+    }
+
+    /// A level count that runs into the next node's bytes is refused as a
+    /// truncated level, not read from the next node.
+    #[test]
+    fn a_level_count_into_the_next_node_is_refused() {
+        let original = vec![
+            (NodeId::new(1), vec![vec![]]),
+            (NodeId::new(2), vec![vec![]]),
+        ];
+        let mut bytes = serialize_topology(None, 0, &original);
+        let levels = HEADER_SIZE + 2 * INDEX_ENTRY_SIZE;
+        bytes[levels..levels + 4].copy_from_slice(&2_u32.to_le_bytes());
         let err = deserialize_topology(Bytes::from(bytes)).expect_err("must reject the count");
         assert_eq!(
             err,

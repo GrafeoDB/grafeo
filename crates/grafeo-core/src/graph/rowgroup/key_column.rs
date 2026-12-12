@@ -27,7 +27,9 @@ use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use smallvec::{SmallVec, smallvec};
 
 use super::bitset::Bitset;
-use super::column::{ChunkRead, ColdRows, ColumnRead, HotRows, HotValues};
+use super::column::{
+    ChunkRead, ColdRows, ColumnRead, HotRows, HotValues, strings_might_start_with,
+};
 use super::index::MaybeEqual;
 use super::residency::{Missing, ReadError};
 use super::slots::GroupRows;
@@ -140,6 +142,22 @@ impl KeyColumnQuery {
         }
     }
 
+    /// A read of `property`'s column for the strings that start with `prefix`, by their bytes, as
+    /// `STARTS WITH` compares: a value of another kind starts with nothing.
+    #[must_use]
+    pub fn starting_with(
+        required: &[&str],
+        one_of: &[&str],
+        except: &[&str],
+        property: &str,
+        prefix: ArcStr,
+    ) -> Self {
+        Self {
+            targets: Some(Targets::starting_with(prefix)),
+            ..Self::new(required, one_of, except, property, Vec::new())
+        }
+    }
+
     /// Reads as a statement whose `=` gives `equal` across kinds compares: where it raises
     /// (SQL/PGQ), a row of the read's labels whose value is of another kind than the keys' fails
     /// the read (22G04), as the scan's `=` would meet it, whatever the read finds.
@@ -194,6 +212,8 @@ struct Targets {
     number_keys: bool,
     /// Whether every key is a string.
     string_keys: bool,
+    /// The prefix a `STARTS WITH` read finds strings by, in place of keys.
+    prefix: Option<ArcStr>,
     finders: OnceLock<Vec<MaybeEqual>>,
     forms: OnceLock<NumberForms>,
     strings: OnceLock<Vec<ArcStr>>,
@@ -226,10 +246,25 @@ impl Targets {
             values,
             number_keys,
             string_keys,
+            prefix: None,
             finders: OnceLock::new(),
             forms: OnceLock::new(),
             strings: OnceLock::new(),
         })
+    }
+
+    /// What finds the strings that start with `prefix`, and nothing else: no number, and no key
+    /// to find otherwise.
+    fn starting_with(prefix: ArcStr) -> Self {
+        Self {
+            values: Vec::new(),
+            number_keys: false,
+            string_keys: true,
+            prefix: Some(prefix),
+            finders: OnceLock::new(),
+            forms: OnceLock::new(),
+            strings: OnceLock::new(),
+        }
     }
 
     fn finders(&self) -> &[MaybeEqual] {
@@ -356,8 +391,11 @@ impl Targets {
         }
     }
 
-    /// Whether `text` is one of the string keys.
+    /// Whether `text` is one of the string keys, or starts with the prefix.
     fn is_a_key(&self, text: &[u8]) -> bool {
+        if let Some(prefix) = &self.prefix {
+            return text.starts_with(prefix.as_bytes());
+        }
         match self.strings() {
             [] => false,
             // Keys that share their start, as ids do, differ at their end.
@@ -386,6 +424,9 @@ impl Targets {
     fn finds_encoded(&self, data: &[u8], pos: usize, exact: &mut bool) -> bool {
         if let Some(text) = encoded_str(data, pos) {
             return self.is_a_key(text);
+        }
+        if self.prefix.is_some() {
+            return false;
         }
         #[cfg(test)]
         VALUES_BUILT.with(|built| built.set(built.get() + 1));
@@ -416,7 +457,10 @@ impl Targets {
                 .floats
                 .iter()
                 .any(|target| hot.might_equal(&Value::Float64(f64::from_bits(*target)))),
-            HotValues::String(_) => hot.might_hold_a_string_of(self.strings()),
+            HotValues::String(_) => match &self.prefix {
+                Some(prefix) => hot.might_hold_a_string_starting_with(prefix),
+                None => hot.might_hold_a_string_of(self.strings()),
+            },
             HotValues::Other => true,
         }
     }
@@ -436,7 +480,10 @@ impl Targets {
                     target.is_nan() || (*min..=*max).contains(&target)
                 })
             }
-            ZoneMap::Strings(zone) => !self.strings().iter().any(|string| zone.may_hold(string)),
+            ZoneMap::Strings(zone) => match &self.prefix {
+                Some(prefix) => !strings_might_start_with(zone, prefix.as_bytes()),
+                None => !self.strings().iter().any(|string| zone.may_hold(string)),
+            },
             ZoneMap::Values(..) => false,
         }
     }
@@ -1627,6 +1674,96 @@ mod tests {
                     "{name}: compared {compared} of {} rows",
                     rows.len()
                 );
+            }
+        }
+    }
+
+    /// A `STARTS WITH` read finds exactly the strings in scope that start with the prefix, by their
+    /// bytes, cold (dictionaries, encoded values, numbers, zone maps cut or whole) and hot, and calls
+    /// its answer exact.
+    #[test]
+    fn a_prefix_read_finds_the_strings_that_start_with_it() {
+        let long = "a".repeat(20);
+        let mut pools = pools();
+        pools.push((
+            "multibyte",
+            ["Zürich", "Zug", "東京", "東", "Z", "", "Zürichsee"]
+                .map(string)
+                .to_vec(),
+        ));
+        pools.push((
+            "past the zone's cut",
+            (0..40).map(|i| string(&format!("{long}{i:02}"))).collect(),
+        ));
+        pools.push((
+            "mixed text",
+            vec![
+                string("Hooli 300"),
+                Value::Int64(300),
+                string("Hooli"),
+                Value::Float64(3.0),
+                string("Pied Piper"),
+            ],
+        ));
+        let prefixes = [
+            String::new(),
+            "name-".to_string(),
+            "name-1".to_string(),
+            "name-299".to_string(),
+            "Am".to_string(),
+            "Amsterdam".to_string(),
+            "Amsterdamx".to_string(),
+            "42".to_string(),
+            "Zü".to_string(),
+            "東".to_string(),
+            "Zürichsee!".to_string(),
+            format!("{long}1"),
+            format!("{long}39"),
+            format!("{long}4"),
+            "a".repeat(17),
+            "b".to_string(),
+            "Hooli".to_string(),
+            "\u{10FFFF}".to_string(),
+        ];
+        for (pool_name, pool) in &pools {
+            for (layout_name, layout) in layouts() {
+                for (scope_name, scope) in scopes() {
+                    let rows = rows_of(pool, &layout);
+                    for prefix in &prefixes {
+                        let name = format!("{pool_name}, {layout_name}, {scope_name}, {prefix:?}");
+                        let wanted: Vec<usize> = rows
+                            .iter()
+                            .filter(|(row, value)| {
+                                scope[row / 64] & (1 << (row % 64)) != 0
+                                    && value
+                                        .as_str()
+                                        .is_some_and(|text| text.starts_with(prefix.as_str()))
+                            })
+                            .map(|(row, _)| *row)
+                            .collect();
+                        let targets = Targets::starting_with(super::ArcStr::from(prefix.as_str()));
+
+                        let (found, _, exact) = read_cold(&targets, &cold(pool, &layout), &scope);
+                        assert_eq!(found, wanted, "cold: {name}");
+                        assert!(exact, "cold, exact: {name}");
+
+                        let columns = hot(pool, &layout);
+                        let Some(ColumnRead::Hot(hot)) = columns.read(KEY) else {
+                            panic!("{name}: a hot column");
+                        };
+                        let mut words = vec![0_u64; GROUP_WORDS];
+                        let mut exact = true;
+                        if targets.may_be_in(&hot) {
+                            for word in 0..GROUP_WORDS {
+                                let to_compare = scope[word] & hot.present().word(word);
+                                words[word] =
+                                    targets.found_in_word(&hot, word, to_compare, &mut exact);
+                            }
+                        }
+                        assert_eq!(set_rows(&words), wanted, "hot: {name}");
+                        assert!(exact, "hot, exact: {name}");
+                    }
+                }
             }
         }
     }

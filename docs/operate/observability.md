@@ -259,6 +259,7 @@ Pushdown hints in square brackets indicate optimizer decisions:
 | `[range: prop]` | A range of constants read by a range scan, with or without an index |
 | `[label-first]` | Label filter applied at scan level |
 | `[index: prop]` | Property index used for filtering |
+| `[key column: prop]` | An equality, an `IN` list or a `STARTS WITH` text on a property no index serves, read in the property's column: only nodes whose value may match are read |
 | `[inline-filter]` | Filter merged into scan operator |
 | `[reachability]` | Variable-length expand that finds each node a row reaches once, for `DISTINCT`, `count(DISTINCT ...)`, `min` or `max`, instead of once per walk |
 | `[reachability: once]` | The same, and each node once over all rows, when nothing but the reached node is read (`RETURN DISTINCT m.id`) |

@@ -375,6 +375,23 @@ fn strings_might_match(
     }
 }
 
+/// Whether a string between `min` and `max`, as bounds order strings, may start with `prefix`: a
+/// string that does is at or above it, and below a least string that is past it without starting
+/// with it.
+fn bounds_might_start_with(min: &[u8], max_at_or_above: bool, prefix: &[u8]) -> bool {
+    max_at_or_above && (min <= prefix || min.starts_with(prefix))
+}
+
+/// Whether a string of a chunk with the zone map `zone` may start with `prefix` (see
+/// [`strings_might_match`]: a cut `min` is at or below the least string).
+pub(super) fn strings_might_start_with(zone: &StringZoneMap, prefix: &[u8]) -> bool {
+    bounds_might_start_with(
+        &zone.min,
+        strings_might_match(zone, crate::graph::lpg::CompareOp::Ge, prefix),
+        prefix,
+    )
+}
+
 /// Whether `value` is a null, which never compares and never raises, or of
 /// `kind`'s one kind.
 fn value_holds_only_kind(
@@ -998,6 +1015,17 @@ impl<'a> HotRows<'a> {
             _ => sorted
                 .iter()
                 .any(|target| self.might_equal(&Value::String(target.clone()))),
+        }
+    }
+
+    /// Whether a string the column held in any version a reader may see may start with `prefix`,
+    /// by the column's bounds.
+    pub(super) fn might_hold_a_string_starting_with(&self, prefix: &str) -> bool {
+        match self.0.bound_range() {
+            Some((Value::String(min), Value::String(max))) => {
+                bounds_might_start_with(min.as_bytes(), max.as_str() >= prefix, prefix.as_bytes())
+            }
+            _ => true,
         }
     }
 

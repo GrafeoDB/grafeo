@@ -230,6 +230,7 @@ mod intersect_expand;
 mod issue_308_text_match_via_gql;
 mod join_order_shapes;
 mod jsonl_wide_integers;
+mod key_column_prefix;
 mod key_column_read;
 mod key_holders;
 mod label_expressions_in_paths;

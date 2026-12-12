@@ -11,7 +11,7 @@ use grafeo_common::storage::{ImageSource, SectionType};
 use grafeo_common::types::EpochId;
 use grafeo_common::utils::error::Result;
 
-use crate::transaction::CommitsHeld;
+use crate::transaction::{CommitsHeld, ReadPin};
 
 use super::catalog_section::{CatalogSection, CatalogStore, GraphIndexes};
 #[cfg(feature = "grafeo-file")]
@@ -99,7 +99,12 @@ impl CheckpointSources {
     /// as a reader at it sees each row of every graph, so it needs neither
     /// the open transactions' change sets nor a committed copy. A database
     /// that keeps history writes it from its history floor, the oldest epoch
-    /// a read may ask for (H2c). No vector or text index section is built
+    /// a read may ask for (H2c), where the caller holds a read pinned
+    /// (`history`, from
+    /// [`pin_history_checkpoint`](crate::transaction::TransactionManager::pin_history_checkpoint))
+    /// until the sections are written: a collect waits for no commit hold
+    /// (`gc()`), so without the pin it could drop what the LPG section still
+    /// has to write. `None` writes the state at `epoch` only. No vector or text index section is built
     /// here: the indexes take what transactions write as they write it, the
     /// load builds them from the rows (see
     /// `row_group_sections::load_row_group_sections`), and a checkpoint saves
@@ -120,6 +125,7 @@ impl CheckpointSources {
         &self,
         commits: &CommitsHeld<'_>,
         epoch: EpochId,
+        history: Option<&ReadPin>,
     ) -> grafeo_common::utils::error::Result<Vec<Box<dyn Section>>> {
         // The hold is what makes the sections consistent; nothing reads it.
         let _ = commits;
@@ -132,8 +138,8 @@ impl CheckpointSources {
             move || transaction_manager.current_epoch().as_u64(),
         )));
         let section = RowGroupStoreSection::new(Arc::clone(&self.store)).at(epoch);
-        let section = match self.transaction_manager.history_checkpoint_floor() {
-            Some(floor) => section.with_history_from(floor),
+        let section = match history {
+            Some(pin) => section.with_history_from(pin.epoch()),
             None => section,
         };
         sections.push(Box::new(section));
@@ -183,7 +189,8 @@ impl CheckpointSources {
         feature = "text-index"
     ))]
     pub fn sections(&self, commits: &CommitsHeld<'_>) -> Vec<Box<dyn Section>> {
-        self.sections_at(commits, self.epoch(commits))
+        let history = self.transaction_manager.pin_history_checkpoint();
+        self.sections_at(commits, self.epoch(commits), history.as_ref())
             .expect("the published epoch has an RDF view")
     }
 
@@ -265,7 +272,7 @@ impl CheckpointSources {
         } else {
             CheckpointSnapshot::take(&self.store, epoch, history_from)
         });
-        for section in self.sections_at(commits, epoch)? {
+        for section in self.sections_at(commits, epoch, history_from.map(|_| &pin))? {
             match section.section_type() {
                 SectionType::LpgStore => {
                     after.push(Box::new(RowGroupStoreSection::from_snapshot(

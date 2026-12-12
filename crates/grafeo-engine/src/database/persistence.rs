@@ -918,7 +918,7 @@ impl super::Open {
         }
         #[cfg(not(feature = "grafeo-file"))]
         {
-            self.copy_held(target, &sources, &commits)
+            self.copy_held(target, &sources, commits)
         }
     }
 
@@ -929,14 +929,21 @@ impl super::Open {
         &self,
         target: &Self,
         sources: &super::sections::CheckpointSources,
-        commits: &crate::transaction::CommitsHeld<'_>,
+        commits: crate::transaction::CommitsHeld<'_>,
     ) -> Result<grafeo_common::storage::MemoryImage> {
+        // Pinned until the copy is written: the hold stops no collect.
+        let history = self.transaction_manager.pin_history_checkpoint();
+        // Bound after the pin, so the hold goes first: a reader ends with no lock held.
+        let commits = commits;
         let mut image = grafeo_common::storage::MemoryImage::new();
         // The epoch of the commits the copy holds, for `to_memory` to
         // continue from once its stores are loaded.
-        let epoch = sources.epoch(commits);
+        let epoch = sources.epoch(&commits);
         target.transaction_manager.sync_epoch(epoch);
-        for section in sources.sections_at(commits, epoch)? {
+        let sections = sources.sections_at(&commits, epoch, history.as_ref())?;
+        #[cfg(feature = "testing-statement-injection")]
+        grafeo_common::testing::commit_hook::run_during_checkpoint_write();
+        for section in sections {
             image.begin_section(section.section_type(), section.version())?;
             section.write_to(&mut image)?;
         }
@@ -2096,6 +2103,71 @@ mod tests {
     }
 
     // --- to_memory() ---
+
+    /// A copy holds every state its history floor promises, also when the window moves on and
+    /// a `gc()`, which waits for no commit hold, runs while the copy is written: the update,
+    /// the deleted node and the state at the floor itself. Checked in both builds of the copy
+    /// (CI runs it without `grafeo-file` too).
+    #[cfg(all(feature = "gql", feature = "testing-statement-injection"))]
+    #[test]
+    fn a_copy_keeps_its_history_through_a_gc_while_it_is_written() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::config::{Config, HistoryRetention};
+
+        let people = "MATCH (p:Person) RETURN p.name, p.city ORDER BY p.name";
+        let row = |name: &str, city: &str| vec![Value::from(name), Value::from(city)];
+        let db = Arc::new(
+            GrafeoDB::with_config(
+                Config::in_memory().with_history_retention(HistoryRetention::Forever),
+            )
+            .unwrap(),
+        );
+        db.execute(
+            "INSERT (:Person {name: 'Butch', city: 'Berlin'}), \
+             (:Person {name: 'Vincent', city: 'Paris'})",
+        )
+        .unwrap();
+        let before = db.current_epoch();
+        db.execute("MATCH (p:Person {name: 'Vincent'}) SET p.city = 'Amsterdam'")
+            .unwrap();
+        db.execute("MATCH (p:Person {name: 'Butch'}) DELETE p")
+            .unwrap();
+
+        let collected = Arc::new(AtomicBool::new(false));
+        grafeo_common::testing::commit_hook::during_next_checkpoint_write({
+            let (db, collected) = (Arc::clone(&db), Arc::clone(&collected));
+            move || {
+                db.live()
+                    .unwrap()
+                    .transaction_manager
+                    .set_history_retention(HistoryRetention::Duration(std::time::Duration::ZERO));
+                db.gc();
+                collected.store(true, Ordering::Relaxed);
+            }
+        });
+        let copy = db.to_memory().unwrap();
+        assert!(
+            collected.load(Ordering::Relaxed),
+            "the collect ran inside the copy"
+        );
+
+        assert_eq!(
+            copy.execute_at_epoch(people, before).unwrap().rows(),
+            [row("Butch", "Berlin"), row("Vincent", "Paris")]
+        );
+        assert_eq!(
+            copy.execute(people).unwrap().rows(),
+            [row("Vincent", "Amsterdam")]
+        );
+        // The copy's pin is gone: the same collect now drops what the source kept for it.
+        db.gc();
+        assert!(
+            db.execute_at_epoch(people, before).is_err(),
+            "the window moved past the old state"
+        );
+    }
 
     #[test]
     fn test_to_memory_empty() {

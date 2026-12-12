@@ -166,7 +166,11 @@ impl Database {
         let commits = self.transaction_manager.hold_commits().unwrap();
         let sources = self.sources();
         let epoch = sources.epoch(&commits);
-        for section in sources.sections_at(&commits, epoch).unwrap() {
+        let history = self.transaction_manager.pin_history_checkpoint();
+        for section in sources
+            .sections_at(&commits, epoch, history.as_ref())
+            .unwrap()
+        {
             image
                 .begin_section(section.section_type(), section.version())
                 .unwrap();

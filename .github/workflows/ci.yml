@@ -469,11 +469,11 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-      - name: Test the query memory limit without spilling
+      - name: Test the query memory limit without spilling, a copy without the file format
         run: |
           cargo nextest run -p grafeo-core --no-default-features --lib -E 'test(/memory::operator_memory_tests::/)'
           cargo nextest run -p grafeo-engine --no-default-features --features gql,cypher,sparql,triple-store,regex,algos --test memory_query_limit_operators --test sparql_order_under_limit
-          cargo nextest run -p grafeo-engine --no-default-features --features gql,regex-lite --test memory_query_limit_operators
+          cargo nextest run -p grafeo-engine --no-default-features --features gql,regex-lite,testing-statement-injection --lib --test memory_query_limit_operators -E 'binary(memory_query_limit_operators) or test(/a_copy_keeps_its_history/)'
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"

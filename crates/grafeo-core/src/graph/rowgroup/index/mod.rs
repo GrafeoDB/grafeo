@@ -687,9 +687,14 @@ impl Inner {
     /// group whose indexed values and labels are. Returns the groups it could
     /// not finish for a part on file: their chains wait, so their entries go
     /// at a later collect.
-    pub(super) fn unindex_collected(&self, horizon: u64, groups: &[u64]) -> Vec<u64> {
+    pub(super) fn unindex_collected(
+        &self,
+        horizon: u64,
+        groups: &[u64],
+    ) -> grafeo_common::utils::hash::FxHashSet<u64> {
+        let mut waiting = grafeo_common::utils::hash::FxHashSet::default();
         if self.indexes.is_empty() {
-            return Vec::new();
+            return waiting;
         }
         let keys: Vec<(u32, &PropertyIndex)> = self
             .indexes
@@ -703,13 +708,12 @@ impl Inner {
                     .filter_map(move |entry| Some((key?, &entry.index)))
             }))
             .collect();
-        let mut waiting = Vec::new();
         for (&number, group) in groups
             .iter()
             .filter_map(|number| Some((number, self.node_group(*number)?)))
         {
             if self.unindex_group(group, number, horizon, &keys).is_err() {
-                waiting.push(number);
+                waiting.insert(number);
             }
         }
         waiting

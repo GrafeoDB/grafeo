@@ -1963,18 +1963,27 @@ impl Columns {
         }
     }
 
-    /// Whether a chunk of a cold column in memory (a spilled one included)
-    /// covers `row`: where a parked row's value may still be, once its
-    /// group's parts went back to the file (`reclaim`).
+    /// Whether a column in memory may hold a value at `row`: a hot one that
+    /// [`clear_row_hot`](Self::clear_row_hot) would take one from, or a
+    /// chunk of a cold one in memory (a spilled one included) that covers
+    /// it. Where a parked row's value may still be once its group's parts
+    /// went back to the file (`reclaim`).
     #[cfg(feature = "testing-residency")]
-    pub(super) fn cold_in_memory_covers(&mut self, row: usize) -> bool {
+    pub(super) fn in_memory_holds(&mut self, row: usize) -> bool {
         self.by_key.values_mut().any(|column| {
-            column.is_cold()
-                && column
+            if column.is_cold() {
+                column
                     .cold
                     .get_mut()
                     .iter()
                     .any(|chunk| chunk.holds(row) && !matches!(chunk.body, Body::OnFile { .. }))
+            } else {
+                column
+                    .hot
+                    .get_mut()
+                    .as_ref()
+                    .is_some_and(|hot| hot.present.get(row) || !hot.updates.is_empty())
+            }
         })
     }
 
@@ -3008,6 +3017,18 @@ mod tests {
     use crate::codec::column_chunk::{
         LazyPointView, decode_column_chunk_bytes, encode_column_chunk,
     };
+
+    /// A hot column with a value at a row holds it in memory: a parked row
+    /// whose column thawed keeps its bit when its group's other parts go
+    /// back to the file, so no checkpoint writes the value.
+    #[cfg(feature = "testing-residency")]
+    #[test]
+    fn a_hot_value_is_held_in_memory() {
+        let mut columns = Columns::new(crate::graph::rowgroup::Table::Nodes, 0);
+        columns.set(0, 3, &Value::from("Jules")).unwrap();
+        assert!(columns.in_memory_holds(3));
+        assert!(!columns.in_memory_holds(4), "no value at the row");
+    }
 
     /// What [`super::decoded_size`] says a chunk takes decoded is what a
     /// thaw of it holds, for each kind of column and a column whose rows'

@@ -71,11 +71,16 @@ impl Graphs {
     }
 
     /// A new store for a named graph of `root`, with the next graph id,
-    /// keeping history and backward edges as the root does.
+    /// keeping history and backward edges as the root does. A named graph
+    /// creates none: what walks the graphs (the collect, the reclamation,
+    /// the section) goes one level deep.
     fn new_graph(
         &self,
         root: &RowGroupStore,
     ) -> std::result::Result<Arc<RowGroupStore>, AllocError> {
+        if self.id.load(Ordering::Acquire) != 0 {
+            return Err(AllocError::NestedGraph);
+        }
         let mut store = RowGroupStore::with_backward_edges(root.keeps_backward_edges());
         store.ledger = root.shared_ledger();
         store.graphs.id.store(self.take_id()?, Ordering::Release);
@@ -105,7 +110,7 @@ impl RowGroupStore {
     /// # Errors
     ///
     /// Returns [`AllocError::IdsExhausted`] once every graph id was given
-    /// out.
+    /// out, and [`AllocError::NestedGraph`] on a named graph.
     pub fn graph_or_create(
         &self,
         name: &str,
@@ -129,7 +134,7 @@ impl RowGroupStore {
     /// # Errors
     ///
     /// Returns [`AllocError::IdsExhausted`] once every graph id was given
-    /// out.
+    /// out, and [`AllocError::NestedGraph`] on a named graph.
     pub fn new_unnamed_graph(&self) -> std::result::Result<Arc<RowGroupStore>, AllocError> {
         // The lock of the names makes taking the next id one step.
         let _named = self.graphs.named.write();
@@ -153,7 +158,7 @@ impl RowGroupStore {
     /// # Errors
     ///
     /// Returns [`AllocError::IdsExhausted`] once every graph id was given
-    /// out.
+    /// out, and [`AllocError::NestedGraph`] on a named graph.
     pub fn create_graph(&self, name: &str) -> std::result::Result<bool, AllocError> {
         let mut named = self.graphs.named.write();
         if named.contains_key(name) {
@@ -495,7 +500,14 @@ impl RowGroupStore {
         if let Some(manager) = self.memory_manager() {
             inner.account.attach(Arc::clone(manager));
         }
-        *self.inner.write() = inner;
+        let mut current = self.inner.write();
+        // The replaced waiting rows leave the shared ledger, as in `clear`.
+        if !self.is_dropped() {
+            self.leave_ledger(&current);
+        }
+        self.has_waiting.store(false, Ordering::Release);
+        *current = inner;
+        drop(current);
         if listed {
             // The history it loaded: the next collect has work.
             self.note_listed();
@@ -594,6 +606,60 @@ mod tests {
             )
         };
         assert_eq!(next(loaded), next(store), "{what}: the next ids");
+    }
+
+    /// A section read over a root and a named graph whose deleted rows wait
+    /// replaces their data: what those rows held leaves the shared ledger.
+    #[test]
+    fn a_reread_section_takes_the_replaced_waiting_rows_off_the_ledger() {
+        use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
+
+        let root = RowGroupStore::new();
+        root.set_reclaim_limit(usize::MAX);
+        let trips = root.graph_or_create("trips").unwrap();
+        for store in [&root, &*trips] {
+            let people = people(store).unwrap();
+            let mut tx = Tx::begin(store, 10);
+            tx.delete_edge(people.gus_mia).unwrap();
+            tx.delete_node(people.mia).unwrap();
+            let deleted = tx.commit().unwrap();
+            store.collect(deleted);
+        }
+        assert_eq!(root.reclaimable().rows, 4, "a node and an edge each");
+
+        let written = image(|sink| root.write_section(ChunkCaps::DEFAULT, sink).unwrap());
+        root.read_section(&*source(&written)).unwrap();
+        let reread = root.graph("trips").unwrap();
+        assert!(Arc::ptr_eq(&reread, &trips), "the graph is reused");
+        assert_eq!(root.reclaimable().rows, 0, "{:?}", root.reclaimable());
+        assert_eq!(root.reclaimable().bytes, 0);
+        // Nothing waits, and nothing drifts.
+        root.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        assert_eq!(root.reclaimable().rows, 0);
+    }
+
+    /// A named graph creates no graph of its own, by any of the three calls:
+    /// the collect, the reclamation and the section go one level deep.
+    #[test]
+    fn a_named_graph_creates_no_graph_of_its_own() {
+        use grafeo_common::memory::arena::AllocError;
+
+        let root = RowGroupStore::new();
+        let trips = root.graph_or_create("trips").unwrap();
+        assert!(matches!(
+            trips.graph_or_create("legs"),
+            Err(AllocError::NestedGraph)
+        ));
+        assert!(matches!(
+            trips.create_graph("legs"),
+            Err(AllocError::NestedGraph)
+        ));
+        assert!(matches!(
+            trips.new_unnamed_graph(),
+            Err(AllocError::NestedGraph)
+        ));
+        assert!(trips.graph("legs").is_none());
+        assert!(root.graph_or_create("legs").is_ok(), "the root still does");
     }
 
     /// A root and its named graphs round trip through one section: the

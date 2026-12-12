@@ -293,7 +293,7 @@ impl Inner {
             group.listed = mask;
             self.account.moved(&held, &group.lines());
         }
-        for index in nodes.iter().filter(|index| !waiting.contains(index)) {
+        for index in nodes.iter().filter(|index| !waiting.contains(*index)) {
             let Some(group) = self.nodes.get_mut(index) else {
                 continue;
             };

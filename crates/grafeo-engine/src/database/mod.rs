@@ -4998,7 +4998,8 @@ impl GrafeoDB {
     }
 
     /// The node and edge rows the default graph's store holds, by a walk: the rows that exist
-    /// and the deleted rows whose data waits (#660, for tests); `(0, 0)` after `close()`.
+    /// and the deleted rows whose data waits, dead or parked (#660, for tests); `(0, 0)` after
+    /// `close()`.
     #[cfg(feature = "testing-reclaim")]
     #[doc(hidden)]
     #[must_use]

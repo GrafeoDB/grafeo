@@ -558,8 +558,10 @@ impl Inner {
             let Some(group) = self.edges.get(&index) else {
                 continue;
             };
-            if left == 0 && !thaw_parked {
-                slice.more |= !group.dead.is_empty();
+            // Past the budget, a group with dead rows waits for the next
+            // slice; one with parked rows alone costs none and goes on.
+            if left == 0 && !thaw_parked && !group.dead.is_empty() {
+                slice.more = true;
                 continue;
             }
             if group.all_resident() {
@@ -577,8 +579,10 @@ impl Inner {
             let Some(group) = self.nodes.get(&index) else {
                 continue;
             };
-            if left == 0 && !thaw_parked {
-                slice.more |= !group.dead.is_empty();
+            // Past the budget, a group with dead rows waits for the next
+            // slice; one with parked rows alone costs none and goes on.
+            if left == 0 && !thaw_parked && !group.dead.is_empty() {
+                slice.more = true;
                 continue;
             }
             if group.all_resident() {
@@ -1049,8 +1053,8 @@ impl RowGroupStore {
     }
 
     /// The node and edge rows this store holds, by a walk: the rows that
-    /// exist and the rows whose data waits (for tests; every group's
-    /// versions in memory).
+    /// exist and the rows whose data waits, dead or parked (for tests; every
+    /// group's versions in memory).
     ///
     /// # Panics
     ///
@@ -1059,19 +1063,23 @@ impl RowGroupStore {
     #[must_use]
     pub fn rows_held(&self) -> (usize, usize) {
         let inner = self.inner.read();
-        let held = |versions: Result<&super::versions::Versions, Missing>, dead: &Bitset| {
-            versions.expect("versions in memory").rows().count() + dead.rows().count()
+        let held = |versions: Result<&super::versions::Versions, Missing>,
+                    dead: &Bitset,
+                    parked: &Bitset| {
+            versions.expect("versions in memory").rows().count()
+                + dead.rows().count()
+                + parked.rows().count()
         };
         (
             inner
                 .nodes
                 .values()
-                .map(|group| held(group.versions(), &group.dead))
+                .map(|group| held(group.versions(), &group.dead, &group.parked))
                 .sum(),
             inner
                 .edges
                 .values()
-                .map(|group| held(group.versions(), &group.dead))
+                .map(|group| held(group.versions(), &group.dead, &group.parked))
                 .sum(),
         )
     }

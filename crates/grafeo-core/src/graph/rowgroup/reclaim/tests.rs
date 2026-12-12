@@ -300,6 +300,7 @@ fn a_reclamation_parks_a_value_only_a_cold_chunk_holds() {
 
     store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
     assert_eq!(store.parked_rows(), 1, "its age stays in the chunk");
+    assert_eq!(store.rows_held(), (2_000, 0), "its data waits: still held");
     assert_eq!(
         store.memory().node_columns_bytes,
         cold.node_columns_bytes,
@@ -336,6 +337,77 @@ fn a_reclamation_parks_a_value_only_a_cold_chunk_holds() {
     store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
     assert_eq!(store.parked_rows(), 0);
     assert_eq!(store.waiting_rows(), (0, 0));
+    assert_eq!(store.rows_held(), (1_999, 0), "only the live rows");
+}
+
+/// A group whose only waiting row is parked, met after a slice took its
+/// whole budget of dead rows, still has that row cleared once its column is
+/// hot: the reclamation does not end with it parked.
+#[test]
+fn a_parked_row_past_a_full_slice_goes_with_the_same_reclamation() {
+    let store = keeping();
+    let ids = store.reserve_node_ids(2_000).unwrap();
+    for id in ids.clone() {
+        immediately(
+            &store,
+            &DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: labels(&["Person"]),
+                properties: properties(&[("age", Value::Int64(i64::try_from(id % 90).unwrap()))]),
+            },
+        )
+        .unwrap();
+    }
+    store.collect(store.current_epoch());
+    store.compress().unwrap();
+    immediately(
+        &store,
+        &DataOp::DeleteNode {
+            id: NodeId::new(ids.start + 7),
+        },
+    )
+    .unwrap();
+    store.collect(store.current_epoch());
+    store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+    assert_eq!(store.parked_rows(), 1, "its age stays in the chunk");
+    // A write thaws the column, and a slice's worth of dead edges comes
+    // first in the next reclamation.
+    immediately(
+        &store,
+        &DataOp::SetNodeProperty {
+            id: NodeId::new(ids.start),
+            key: "age".into(),
+            value: Value::Int64(91),
+        },
+    )
+    .unwrap();
+    // One more edge stays, so its group is not dropped whole.
+    let edges = store.reserve_edge_ids(4_097).unwrap();
+    for id in edges.clone() {
+        immediately(
+            &store,
+            &DataOp::CreateEdge {
+                id: EdgeId::new(id),
+                src: NodeId::new(ids.start + 200 + id % 100),
+                dst: NodeId::new(ids.start + 300 + id % 100),
+                edge_type: "KNOWS".into(),
+                properties: properties(&[]),
+            },
+        )
+        .unwrap();
+    }
+    store.collect(store.current_epoch());
+    let mut tx = Tx::begin(&store, 10);
+    for id in edges.skip(1) {
+        tx.delete_edge(EdgeId::new(id)).unwrap();
+    }
+    let deleted = tx.commit().unwrap();
+    // Past the limit, the collect reclaims every row inline.
+    store.set_reclaim_limit(1);
+    store.collect(deleted);
+    assert_eq!(store.reclaim_counts().bound, 1);
+    assert_eq!(store.waiting_rows(), (0, 0));
+    assert_eq!(store.parked_rows(), 0, "the thawed value went too");
 }
 
 /// At limit 0, as a database has before its limit is a setting, a delete

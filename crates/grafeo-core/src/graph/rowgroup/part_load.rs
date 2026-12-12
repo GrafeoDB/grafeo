@@ -917,14 +917,15 @@ impl super::EdgeGroup {
     }
 }
 
-/// Unparks the rows of `parked` no cold column of `columns` in memory
-/// covers any more, once their group's parts went back to the file: their
-/// values went with them, and the file holds none (`evict_clean`).
+/// Unparks the rows of `parked` no column of `columns` in memory holds a
+/// value of any more, once their group's parts went back to the file: their
+/// values went with them, and the file holds none (`evict_clean`). A hot
+/// column that stayed keeps its rows parked.
 #[cfg(feature = "testing-residency")]
 fn forget_parked_on_file(parked: &mut super::bitset::Bitset, columns: &mut super::column::Columns) {
     let rows: Vec<usize> = parked.rows().collect();
     for row in rows {
-        if !columns.cold_in_memory_covers(row) {
+        if !columns.in_memory_holds(row) {
             parked.clear(row);
         }
     }

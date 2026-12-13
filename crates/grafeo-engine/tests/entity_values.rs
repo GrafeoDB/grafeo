@@ -1091,7 +1091,8 @@ fn every_clause_on_an_item_of_a_mixed_list_does_what_it_does_on_the_entity() {
 }
 
 /// An edge item where a node belongs, or a node item where an edge belongs,
-/// is refused as a value of the wrong type (22G03), and nothing is written.
+/// is refused as an operand of the wrong kind (22G12: the item is typed only
+/// as the statement runs), and nothing is written.
 #[test]
 fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
     let refused: &[(&str, &str, &str)] = &[
@@ -1114,6 +1115,11 @@ fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
         ("gql", EDGE_ITEM, "MATCH (x)-->() RETURN count(*) AS c"),
         ("cypher", NODE_ITEMS, "RETURN COUNT { ()-[x]->() } AS c"),
         ("cypher", NODE_ITEMS, "RETURN EXISTS { ()-[x]->() } AS e"),
+        (
+            "cypher",
+            NODE_ITEMS,
+            "MATCH (s) RETURN COUNT { (s)-[x]->() } AS c",
+        ),
         ("cypher", EDGE_ITEM, "SET x:Tagged"),
         (
             "cypher",
@@ -1124,10 +1130,51 @@ fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
         ("cypher", NODE_ITEMS, "MATCH (s)-[x]->(t) RETURN s"),
         ("cypher", NODE_ITEMS, "MATCH (s)<-[x]-(t) RETURN s"),
         ("gql", NODE_ITEMS, "MATCH (s)-[x]->(t) RETURN s"),
+        // Patterns that share only the item with the row, joined on it
         (
             "cypher",
-            "UNWIND [0, 1, 2] AS x",
-            "MATCH (s)-[x]->(t) RETURN s",
+            NODE_ITEMS,
+            "WITH x WHERE EXISTS { ()-[x]->() } RETURN 1 AS one",
+        ),
+        (
+            "cypher",
+            NODE_ITEMS,
+            "WITH x WHERE NOT EXISTS { ()-[x]->() } RETURN 1 AS one",
+        ),
+        (
+            "cypher",
+            NODE_ITEMS,
+            "WITH x WHERE ()-[x]->() RETURN 1 AS one",
+        ),
+        (
+            "cypher",
+            NODE_ITEMS,
+            "WITH x WHERE x.age > 0 AND EXISTS { ()-[x]->() } RETURN 1 AS one",
+        ),
+        (
+            "cypher",
+            EDGE_ITEM,
+            "WITH x WHERE EXISTS { (:Person)-->(x) } RETURN 1 AS one",
+        ),
+        (
+            "cypher",
+            NODE_ITEMS,
+            "MATCH (c:City), ()-[x]->() RETURN 1 AS one",
+        ),
+        (
+            "cypher",
+            NODE_ITEMS,
+            "OPTIONAL MATCH ()-[x]->() RETURN 1 AS one",
+        ),
+        (
+            "gql",
+            NODE_ITEMS,
+            "WITH x WHERE EXISTS { MATCH ()-[x]->() } RETURN 1 AS one",
+        ),
+        (
+            "gql",
+            NODE_ITEMS,
+            "WITH x WHERE NOT EXISTS { MATCH ()-[x]->() } RETURN 1 AS one",
         ),
     ];
     for (language, items, clause) in refused {
@@ -1135,10 +1182,91 @@ fn an_item_of_the_wrong_kind_for_its_place_is_refused() {
         let before = sorted(rows(&db, GRAPH));
         assert_eq!(
             outcome(&db, language, &format!("{items} {clause}")),
-            Err("22G03".to_string()),
+            Err("22G12".to_string()),
             "{language}: {clause}"
         );
         assert_eq!(sorted(rows(&db, GRAPH)), before, "{language}: {clause}");
+    }
+}
+
+/// The other conditions of a WHERE run before its `EXISTS`, wherever they
+/// stand in it: an item they drop is not refused by the pattern.
+#[test]
+fn a_condition_beside_an_exists_keeps_an_item_of_the_other_kind_out() {
+    let db = people();
+    let edge = || Ok(vec![vec!["'KNOWS'".to_string()]]);
+    let nodes = || Ok(vec![vec!["'Alix'".to_string()], vec!["'Gus'".to_string()]]);
+    for (language, exists) in [
+        ("cypher", "EXISTS { ()-[x]->() }"),
+        ("gql", "EXISTS { MATCH ()-[x]->() }"),
+    ] {
+        for condition in [
+            format!("type(x) = 'KNOWS' AND {exists}"),
+            format!("{exists} AND type(x) = 'KNOWS'"),
+            format!("{exists} AND {exists} AND type(x) = 'KNOWS'"),
+        ] {
+            let query = format!(
+                "{MATCHED} UNWIND [a, r, b] AS x WITH x WHERE {condition} RETURN type(x) AS t"
+            );
+            assert_eq!(
+                outcome(&db, language, &query),
+                edge(),
+                "{language}: {query}"
+            );
+        }
+        let query = format!(
+            "{MATCHED} UNWIND [a, r, b] AS x WITH x WHERE x:Person AND NOT EXISTS {{ {}(:City)-->(x) }} RETURN x.name AS n",
+            if language == "gql" { "MATCH " } else { "" }
+        );
+        assert_eq!(
+            outcome(&db, language, &query).map(sorted),
+            nodes(),
+            "{language}: {query}"
+        );
+    }
+}
+
+/// Only a place of a pattern refuses an item of the other kind: where an item
+/// is compared as a value (`=`, `IN`, EXCEPT, INTERSECT), one of another kind
+/// is not equal, however the comparison is joined.
+#[test]
+fn an_item_compared_as_a_value_is_unequal_to_another_kind() {
+    let db = people();
+    let items = format!("{MATCHED} UNWIND [a, r, b] AS x");
+    let both = || Ok(vec![vec![ALIX.to_string()], vec![GUS.to_string()]]);
+    for language in ["gql", "cypher"] {
+        for clause in [
+            "MATCH (c:Person) WHERE c = x RETURN c",
+            "WITH a, b, x WHERE x IN [a, b] RETURN x",
+            "WITH x WHERE EXISTS { MATCH (c:Person) WHERE c = x } RETURN x",
+            "WITH x WHERE NOT EXISTS { MATCH (c:Person) WHERE c = x } WITH x \
+             WHERE x:Person RETURN x",
+        ] {
+            let expected = if clause.contains("NOT") {
+                Ok(Vec::new())
+            } else {
+                both()
+            };
+            assert_eq!(
+                outcome(&db, language, &format!("{items} {clause}")).map(sorted),
+                expected.map(sorted),
+                "{language}: {clause}"
+            );
+        }
+    }
+    for (operator, expected) in [
+        ("EXCEPT", vec![vec![KNOWS.to_string()]]),
+        (
+            "INTERSECT",
+            vec![vec![ALIX.to_string()], vec![GUS.to_string()]],
+        ),
+    ] {
+        let query = format!("{items} RETURN x {operator} MATCH (n:Person) RETURN n AS x");
+        assert_eq!(
+            outcome(&db, "gql", &query).map(sorted),
+            Ok(sorted(expected)),
+            "{query}"
+        );
     }
 }
 

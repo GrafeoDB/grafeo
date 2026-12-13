@@ -98,12 +98,12 @@ fn close(
         let target = std::mem::replace(&mut expand.to_variable, fresh.next("_cycle_end"));
         checks.push(same(&expand.to_variable, target));
     }
+    // A variable-length hop binds a list of edges, which compares as a list.
     let edge_list = expand.is_variable_length();
     if let Some(edge) = &mut expand.edge_variable
         && bound.contains(edge.as_str())
     {
         let bound_edge = std::mem::replace(edge, fresh.next("_bound_edge"));
-        // A variable-length pattern binds a list of edges, compared as a value.
         checks.push(LogicalExpression::Binary {
             left: Box::new(LogicalExpression::Variable(edge.clone())),
             op: if edge_list {
@@ -131,11 +131,12 @@ fn close(
     })
 }
 
-/// `fresh = bound`: the fresh variable is the node or edge bound before.
+/// The fresh variable is the node bound before ([`BinaryOp::SameElement`]): a value bound
+/// there is refused, never read as the id of a node.
 pub(super) fn same(fresh: &str, bound: String) -> LogicalExpression {
     LogicalExpression::Binary {
         left: Box::new(LogicalExpression::Variable(fresh.to_string())),
-        op: BinaryOp::Eq,
+        op: BinaryOp::SameElement,
         right: Box::new(LogicalExpression::Variable(bound)),
     }
 }

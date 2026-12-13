@@ -792,9 +792,9 @@ impl Operator for ProjectOperator {
                     for row in input.selected_indices() {
                         let value = match first_col.get_value(row) {
                             Some(Value::Null) | None => {
-                                second_col.get_value(row).unwrap_or(Value::Null)
+                                second_col.kept_value(row).unwrap_or(Value::Null)
                             }
-                            Some(v) => v,
+                            Some(_) => first_col.kept_value(row).unwrap_or(Value::Null),
                         };
                         output_col.push_value(value);
                     }
@@ -1020,7 +1020,7 @@ fn resolve_entities(
 /// The shape of `value` for [`resolve_entities`]: where in it the node and
 /// edge references sit (`Node`, `Edge`, a tuple per list item, a struct per
 /// map key, a path), `Any` for a value that holds none.
-fn reference_shape(value: &Value) -> LogicalType {
+pub(super) fn reference_shape(value: &Value) -> LogicalType {
     match value {
         Value::NodeRef(_) => LogicalType::Node,
         Value::EdgeRef(_) => LogicalType::Edge,

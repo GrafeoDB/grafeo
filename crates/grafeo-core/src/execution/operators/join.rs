@@ -17,7 +17,7 @@ use grafeo_common::types::{
     Decimal, EdgeId, HashableValue, LogicalType, NodeId, TemporalComparison, Value,
 };
 
-use super::{Operator, OperatorError, OperatorResult};
+use super::{IdKind, Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::{
     ColumnTypes, DEFAULT_CHUNK_SIZE, DataChunkBuilder, copied_column_types,
 };
@@ -650,6 +650,37 @@ impl HashJoinOperator {
         }
     }
 
+    /// Refuses a probe row that holds anything but a node or an edge where a
+    /// key of the build side is one, so that a pattern joined on a variable
+    /// of the row (an item of a list of nodes, edges and values) refuses what
+    /// a pattern that starts from it refuses (see [`super::node_at`]). A null
+    /// matches nothing, as any null key. Keys by value equality are no pattern's.
+    fn check_probe_elements(&self, chunk: &DataChunk) -> Result<(), OperatorError> {
+        if self.keys != KeyMatch::Exact {
+            return Ok(());
+        }
+        for (&probe, &build) in self.probe_keys.iter().zip(&self.build_keys) {
+            let needed = match self.build_types.types().get(build) {
+                Some(LogicalType::Node) => IdKind::Node,
+                Some(LogicalType::Edge) => IdKind::Edge,
+                _ => continue,
+            };
+            let Some(column) = chunk.column(probe) else {
+                continue;
+            };
+            if super::id_kind(column) == Some(needed) {
+                continue;
+            }
+            for row in chunk.selected_indices() {
+                match needed {
+                    IdKind::Node => super::node_at(column, row).map(drop)?,
+                    IdKind::Edge => super::edge_at(column, row).map(drop)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Produces an output row from a probe row and build row.
     fn produce_output_row(
         &self,
@@ -670,11 +701,7 @@ impl HashJoinOperator {
                 .column_mut(col_idx)
                 .ok_or_else(|| OperatorError::ColumnNotFound(format!("output column {col_idx}")))?;
 
-            if let Some(value) = src_col.get_value(probe_row) {
-                dst_col.push_value(value);
-            } else {
-                dst_col.push_value(Value::Null);
-            }
+            src_col.copy_row_to(probe_row, dst_col);
         }
 
         // Copy build side columns
@@ -694,11 +721,7 @@ impl HashJoinOperator {
                                 ))
                             })?;
 
-                    if let Some(value) = src_col.get_value(row) {
-                        dst_col.push_value(value);
-                    } else {
-                        dst_col.push_value(Value::Null);
-                    }
+                    src_col.copy_row_to(row, dst_col);
                 }
             }
             _ => {
@@ -737,6 +760,7 @@ impl HashJoinOperator {
             ProbeInput::ReadFirst(None) | ProbeInput::Streamed => self.probe_side.next()?,
         };
         if let Some(ref c) = chunk {
+            self.check_probe_elements(c)?;
             // Initialize match tracking for outer joins
             if matches!(self.join_type, JoinType::Left | JoinType::Full) {
                 self.probe_matched = vec![false; c.row_count()];
@@ -785,11 +809,7 @@ impl HashJoinOperator {
                             chunk.column(col_idx),
                             builder.column_mut(probe_col_count + col_idx),
                         ) {
-                            if let Some(value) = src_col.get_value(self.unmatched_row_idx) {
-                                dst_col.push_value(value);
-                            } else {
-                                dst_col.push_value(Value::Null);
-                            }
+                            src_col.copy_row_to(self.unmatched_row_idx, dst_col);
                         }
                     }
 
@@ -918,9 +938,8 @@ impl Operator for HashJoinOperator {
                                 for col_idx in 0..probe_chunk.column_count() {
                                     if let (Some(src_col), Some(dst_col)) =
                                         (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                        && let Some(value) = src_col.get_value(probe_row)
                                     {
-                                        dst_col.push_value(value);
+                                        src_col.copy_row_to(probe_row, dst_col);
                                     }
                                 }
                                 builder.advance_row();
@@ -934,9 +953,8 @@ impl Operator for HashJoinOperator {
                                 for col_idx in 0..probe_chunk.column_count() {
                                     if let (Some(src_col), Some(dst_col)) =
                                         (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                        && let Some(value) = src_col.get_value(probe_row)
                                     {
-                                        dst_col.push_value(value);
+                                        src_col.copy_row_to(probe_row, dst_col);
                                     }
                                 }
                                 builder.advance_row();
@@ -950,9 +968,8 @@ impl Operator for HashJoinOperator {
                             for col_idx in 0..width {
                                 if let (Some(src_col), Some(dst_col)) =
                                     (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                    && let Some(value) = src_col.get_value(probe_row)
                                 {
-                                    dst_col.push_value(value);
+                                    src_col.copy_row_to(probe_row, dst_col);
                                 }
                             }
                             if let Some(mark) = builder.column_mut(width) {
@@ -1391,11 +1408,7 @@ impl NestedLoopJoinOperator {
             if let (Some(src), Some(dst)) =
                 (left_chunk.column(col_idx), builder.column_mut(col_idx))
             {
-                if let Some(val) = src.get_value(left_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(left_row, dst);
             }
         }
 
@@ -1406,11 +1419,7 @@ impl NestedLoopJoinOperator {
                 right_chunk.column(col_idx),
                 builder.column_mut(left_col_count + col_idx),
             ) {
-                if let Some(val) = src.get_value(right_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(right_row, dst);
             }
         }
 
@@ -1430,11 +1439,7 @@ impl NestedLoopJoinOperator {
             if let (Some(src), Some(dst)) =
                 (left_chunk.column(col_idx), builder.column_mut(col_idx))
             {
-                if let Some(val) = src.get_value(left_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(left_row, dst);
             }
         }
 
@@ -1942,6 +1947,121 @@ mod tests {
         assert_eq!(chunk.column(3).unwrap().get_edge_id(0).unwrap().as_u64(), 7);
         assert!(chunk.column(3).unwrap().get_node_id(0).is_none());
         assert!(join.next().unwrap().is_none());
+    }
+
+    /// A build side whose first rows hold nulls where later ones hold a node
+    /// and an edge gives that node and that edge, not their ids as integers,
+    /// in a hash join, as its unmatched rows, and in a nested loop join.
+    #[test]
+    fn a_join_keeps_the_elements_after_a_batch_of_nulls() {
+        use grafeo_common::types::{EdgeId, NodeId};
+
+        let build = || {
+            let mut nulls =
+                DataChunkBuilder::new(&[LogicalType::Int64, LogicalType::Any, LogicalType::Any]);
+            nulls.column_mut(0).unwrap().push_int64(1);
+            nulls.column_mut(1).unwrap().push_value(Value::Null);
+            nulls.column_mut(2).unwrap().push_value(Value::Null);
+            nulls.advance_row();
+            let mut elements =
+                DataChunkBuilder::new(&[LogicalType::Int64, LogicalType::Node, LogicalType::Edge]);
+            elements.column_mut(0).unwrap().push_int64(2);
+            elements.column_mut(1).unwrap().push_node_id(NodeId::new(7));
+            elements.column_mut(2).unwrap().push_edge_id(EdgeId::new(7));
+            elements.advance_row();
+            Box::new(MockOperator::new(vec![nulls.finish(), elements.finish()]))
+        };
+        let probe = |key: i64| {
+            let mut probe = DataChunkBuilder::new(&[LogicalType::Int64]);
+            probe.column_mut(0).unwrap().push_int64(key);
+            probe.advance_row();
+            Box::new(MockOperator::new(vec![probe.finish()]))
+        };
+        let schema = || vec![LogicalType::Any; 4];
+        let hash = |key, join_type| {
+            HashJoinOperator::new(probe(key), build(), vec![0], vec![0], join_type, schema())
+        };
+        let joins: [(&str, Box<dyn Operator>); 3] = [
+            ("hash", Box::new(hash(2, JoinType::Inner))),
+            ("unmatched", Box::new(hash(1, JoinType::Right))),
+            (
+                "nested loop",
+                Box::new(NestedLoopJoinOperator::new(
+                    probe(2),
+                    build(),
+                    None,
+                    JoinType::Cross,
+                    schema(),
+                )),
+            ),
+        ];
+        for (name, mut join) in joins {
+            let mut elements = Vec::new();
+            while let Some(chunk) = join.next().unwrap() {
+                for row in chunk.selected_indices() {
+                    let node = chunk.column(2).unwrap().get_node_id(row);
+                    let edge = chunk.column(3).unwrap().get_edge_id(row);
+                    elements.extend(node.zip(edge));
+                }
+            }
+            assert_eq!(elements, [(NodeId::new(7), EdgeId::new(7))], "{name}");
+        }
+    }
+
+    /// A probe key that is no node where the build side's key is one is
+    /// refused (22G12), a null matches nothing, and a node reference matches.
+    #[test]
+    fn a_probe_key_of_another_kind_is_refused() {
+        use grafeo_common::types::{EdgeId, NodeId};
+
+        let join = |join_type, probe: Value| {
+            let columns = if matches!(join_type, JoinType::Semi | JoinType::Anti) {
+                1
+            } else {
+                2
+            };
+            let schema = vec![LogicalType::Any; columns];
+            let mut left = DataChunkBuilder::new(&[LogicalType::Any]);
+            left.column_mut(0).unwrap().push_value(probe);
+            left.advance_row();
+            let mut right = DataChunkBuilder::new(&[LogicalType::Node]);
+            right.column_mut(0).unwrap().push_node_id(NodeId::new(3));
+            right.advance_row();
+            HashJoinOperator::new(
+                Box::new(MockOperator::new(vec![left.finish()])),
+                Box::new(MockOperator::new(vec![right.finish()])),
+                vec![0],
+                vec![0],
+                join_type,
+                schema,
+            )
+            .next()
+            .map(|chunk| chunk.map_or(0, |chunk| chunk.row_count()))
+        };
+        for join_type in [
+            JoinType::Semi,
+            JoinType::Anti,
+            JoinType::Inner,
+            JoinType::Left,
+        ] {
+            for value in [
+                Value::Int64(3),
+                Value::EdgeRef(EdgeId::new(3)),
+                Value::from("a"),
+            ] {
+                let error = join(join_type, value.clone()).unwrap_err().to_string();
+                assert!(
+                    error.contains("a node is needed here"),
+                    "{join_type:?} {value:?}: {error}"
+                );
+            }
+        }
+        assert_eq!(
+            join(JoinType::Semi, Value::NodeRef(NodeId::new(3))).unwrap(),
+            1
+        );
+        assert_eq!(join(JoinType::Semi, Value::Null).unwrap(), 0);
+        assert_eq!(join(JoinType::Anti, Value::Null).unwrap(), 1);
     }
 
     /// A semi-join returns its probe rows in their own types.

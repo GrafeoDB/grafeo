@@ -4033,4 +4033,18 @@ case("FN2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [a, r, c] 
      "RETURN [(x)-[:LIVES_IN]->(y) | y.name] AS m", CYPHER)
 case("FN3", "WITH 1 AS x RETURN [(x)<--(y) | y] AS ys", CYPHER)
 
+# FP: a value where a pattern needs a node or an edge is never read as an id (0.6.4; an integer
+#     found node or edge 0): an UNWIND list of values is refused before it runs (FP1, FP2), a value
+#     beside a node when its row is matched, as the start, the node the pattern comes back to, or
+#     an edge bound again (FP3 to FP5); a null matches nothing (FP6)
+case("FP1", "UNWIND [0] AS x MATCH (x)-->(y) RETURN y.name AS y")
+case("FP2", "UNWIND [0] AS r MATCH ()-[r]->(y) RETURN y.name AS y")
+case("FP3", "MATCH (a:Person {name: 'Alix'}) UNWIND [a, 0] AS x MATCH (x)-->(y) RETURN y.name AS y")
+case("FP4", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b) UNWIND [b, 0] AS n MATCH (m)-->(n) "
+     "RETURN m.name AS m")
+case("FP5", "MATCH (:Person {name: 'Alix'})-[r:KNOWS]->() UNWIND [r, 0] AS e MATCH ()-[e]->(m) "
+     "RETURN m.name AS m")
+case("FP6", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [b, null] AS n MATCH (m)-[:KNOWS]->(n) "
+     "RETURN m.name AS m")
+
 # fmt: on

@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 
 use grafeo_common::types::{Decimal, DecimalSum, Duration, LogicalType, Value};
 
-use super::accumulator::{AggregateExpr, AggregateFunction, HashableValue, RowKey};
+use super::accumulator::{AggregateExpr, AggregateFunction, HashableValue, RowKey, operand};
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::{ColumnTypes, DataChunkBuilder, copied_column_type};
 
@@ -780,6 +780,32 @@ impl AggregateState {
         }
     }
 
+    /// Adds the operand of a row to the state of `agg`: `read` gives it, a node
+    /// or an edge as its reference for `true` and as its column holds it for
+    /// `false`. A null or missing one is skipped, but a `collect` that keeps
+    /// nulls reads them too.
+    pub(crate) fn update_operand(
+        &mut self,
+        agg: &AggregateExpr,
+        read: impl Fn(bool) -> Option<Value>,
+    ) {
+        let value = read(agg.compares_operands());
+        if !agg.keep_nulls && matches!(value, None | Some(Value::Null)) {
+            return;
+        }
+        // The references tell the values apart; the list holds what a `collect`
+        // without DISTINCT does.
+        if let (Self::CollectDistinct(list, seen), Some(Value::NodeRef(_) | Value::EdgeRef(_))) =
+            (&mut *self, &value)
+        {
+            if value.is_some_and(|value| seen.insert(HashableValue::under(&value, agg.temporal))) {
+                list.extend(read(false));
+            }
+            return;
+        }
+        self.update_under(value, agg.temporal);
+    }
+
     /// The state a SUM or AVG moves to on an operand that is not a number:
     /// a sum or average of durations on the first operand, a duration, and
     /// [`InvalidOperand`](Self::InvalidOperand) on any other value, and on
@@ -1378,43 +1404,15 @@ impl HashAggregateOperator {
                         continue;
                     }
 
-                    let value = match (agg.function, agg.distinct) {
-                        // COUNT(*) without DISTINCT doesn't need a value
-                        (AggregateFunction::Count, false) => None,
-                        // COUNT DISTINCT needs the actual value to track unique values
-                        (AggregateFunction::Count, true) => agg
-                            .column
-                            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row))),
-                        _ => agg
-                            .column
-                            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row))),
-                    };
-
-                    // For COUNT without DISTINCT, always update. For others, skip nulls.
-                    match (agg.function, agg.distinct) {
-                        (AggregateFunction::Count, false) => {
-                            states[i].update_under(None, agg.temporal);
-                        }
-                        (AggregateFunction::Count, true) => {
-                            // COUNT DISTINCT needs the value to track unique values
-                            if value.is_some() && !matches!(value, Some(Value::Null)) {
-                                states[i].update_under(value, agg.temporal);
-                            }
-                        }
-                        (AggregateFunction::CountNonNull, _) => {
-                            if value.is_some() && !matches!(value, Some(Value::Null)) {
-                                states[i].update_under(value, agg.temporal);
-                            }
-                        }
-                        // A `collect` that keeps nulls reads them too.
-                        _ => {
-                            if agg.keep_nulls
-                                || (value.is_some() && !matches!(value, Some(Value::Null)))
-                            {
-                                states[i].update_under(value, agg.temporal);
-                            }
-                        }
+                    // COUNT(*) without DISTINCT needs no value
+                    if let (AggregateFunction::Count, false) = (agg.function, agg.distinct) {
+                        states[i].update_under(None, agg.temporal);
+                        continue;
                     }
+                    states[i].update_operand(agg, |kept| {
+                        agg.column
+                            .and_then(|column| operand(&chunk, column, row, kept))
+                    });
                 }
             }
             // The groups' table and their growing states, against the
@@ -1541,21 +1539,22 @@ pub struct SimpleAggregateOperator {
 }
 
 /// Adds one row to the states of an aggregate without grouping, each
-/// aggregate's value read from the row's column `value_at` gives: a
-/// `count(*)` reads none, a null or missing value is skipped, and the binary
-/// set functions read two. [`SimpleAggregateOperator`] and the range fold
+/// aggregate's value read from the row's column by `value_at` (see
+/// [`AggregateState::update_operand`]): a `count(*)` reads none, a null or
+/// missing value is skipped, and the binary set functions read two.
+/// [`SimpleAggregateOperator`] and the range fold
 /// ([`RangeFoldOperator`](super::RangeFoldOperator)) both add their rows here,
 /// so they reach the same states.
 pub(crate) fn update_row(
     aggregates: &[AggregateExpr],
     states: &mut [AggregateState],
-    mut value_at: impl FnMut(usize) -> Option<Value>,
+    value_at: impl Fn(usize, bool) -> Option<Value>,
 ) {
     for (state, agg) in states.iter_mut().zip(aggregates) {
         // Binary set functions: read two column values
         if agg.column2.is_some() {
-            let y_val = agg.column.and_then(&mut value_at);
-            let x_val = agg.column2.and_then(&mut value_at);
+            let y_val = agg.column.and_then(|column| value_at(column, false));
+            let x_val = agg.column2.and_then(|column| value_at(column, false));
             state.update_bivariate(y_val, x_val);
             continue;
         }
@@ -1566,10 +1565,9 @@ pub(crate) fn update_row(
             state.update_under(None, agg.temporal);
             continue;
         }
-        let value = agg.column.and_then(&mut value_at);
-        if agg.keep_nulls || (value.is_some() && !matches!(value, Some(Value::Null))) {
-            state.update_under(value, agg.temporal);
-        }
+        state.update_operand(agg, |kept| {
+            agg.column.and_then(|column| value_at(column, kept))
+        });
     }
 }
 
@@ -1615,8 +1613,8 @@ impl Operator for SimpleAggregateOperator {
         while let Some(chunk) = self.child.next()? {
             crate::execution::deadline::check()?;
             for row in chunk.selected_indices() {
-                update_row(&self.aggregates, &mut self.states, |col| {
-                    chunk.column(col).and_then(|c| c.get_value(row))
+                update_row(&self.aggregates, &mut self.states, |column, kept| {
+                    operand(&chunk, column, row, kept)
                 });
             }
             // Its growing states, against the statement's memory: a chunk at
@@ -1746,6 +1744,129 @@ mod tests {
             groups,
             [(101, Some(Value::Int64(2))), (102, Some(Value::Int64(1)))]
         );
+    }
+
+    /// Node 7 by its ID, then by its reference beside the integer 7: one node
+    /// and one integer to a grouping, a `count(DISTINCT ...)` and a
+    /// `collect(DISTINCT ...)`, whichever comes first, pulled or pushed.
+    #[test]
+    fn a_node_by_its_id_and_by_its_reference_is_one_node() {
+        use crate::execution::operators::AggregatePushOperator;
+        use crate::execution::pipeline::PushOperator;
+        use crate::execution::sink::CollectorSink;
+        use grafeo_common::types::NodeId;
+
+        let ids = || {
+            let mut builder = DataChunkBuilder::new(&[LogicalType::Node]);
+            builder.column_mut(0).unwrap().push_node_id(NodeId::new(7));
+            builder.advance_row();
+            builder.finish()
+        };
+        let mixed = || {
+            let mut builder = DataChunkBuilder::new(&[LogicalType::Any]);
+            for value in [Value::NodeRef(NodeId::new(7)), Value::Int64(7)] {
+                builder.column_mut(0).unwrap().push_value(value);
+                builder.advance_row();
+            }
+            builder.finish()
+        };
+        let distinct = || {
+            [AggregateExpr::count(0), AggregateExpr::collect(0)].map(AggregateExpr::with_distinct)
+        };
+        for chunks in [vec![ids(), mixed()], vec![mixed(), ids()]] {
+            let input = || Box::new(MockOperator::new(chunks.clone()));
+            let declared = || vec![LogicalType::Any; 2];
+            let mut grouped = HashAggregateOperator::new(
+                input(),
+                vec![0],
+                vec![AggregateExpr::count_star()],
+                declared(),
+            );
+            let mut counted =
+                SimpleAggregateOperator::new(input(), distinct().to_vec(), declared());
+            let pulled = [
+                grouped.next().unwrap().unwrap(),
+                counted.next().unwrap().unwrap(),
+            ];
+            let pushed = [
+                AggregatePushOperator::new(vec![0], vec![AggregateExpr::count_star()]),
+                AggregatePushOperator::new(vec![], distinct().to_vec()),
+            ]
+            .map(|mut aggregate| {
+                let mut sink = CollectorSink::new();
+                for chunk in chunks.clone() {
+                    aggregate.push(chunk, &mut sink).unwrap();
+                }
+                aggregate.finalize(&mut sink).unwrap();
+                sink.into_chunks().remove(0)
+            });
+            for [groups, distinct] in [pulled, pushed] {
+                let keys = groups.column(0).unwrap();
+                let count_of = |node: bool| {
+                    let row = (0..groups.row_count())
+                        .find(|&row| keys.get_node_id(row).is_some() == node)
+                        .unwrap();
+                    groups.column(1).unwrap().get_value(row)
+                };
+                assert_eq!(groups.row_count(), 2);
+                assert_eq!(count_of(true), Some(Value::Int64(2)));
+                assert_eq!(count_of(false), Some(Value::Int64(1)));
+                assert_eq!(
+                    distinct.column(0).unwrap().get_value(0),
+                    Some(Value::Int64(2))
+                );
+                let Some(Value::List(items)) = distinct.column(1).unwrap().get_value(0) else {
+                    panic!("a collect gives a list");
+                };
+                assert_eq!(items.len(), 2);
+            }
+        }
+    }
+
+    /// Nodes by their ids in one chunk and by their references in the other,
+    /// out of order, sort by id, whole or the first of them, and `min` and
+    /// `max` find the first and the last, whichever chunk comes first.
+    #[test]
+    fn node_ids_and_references_are_one_order() {
+        use crate::execution::operators::{SortKey, SortOperator, TopKOperator};
+        use grafeo_common::types::NodeId;
+
+        let chunk = |kind: LogicalType, ids: [u64; 3]| {
+            let mut builder = DataChunkBuilder::new(&[kind]);
+            for id in ids {
+                builder.column_mut(0).unwrap().push_node_id(NodeId::new(id));
+                builder.advance_row();
+            }
+            builder.finish()
+        };
+        let nodes = |operator: &mut dyn Operator| {
+            let mut nodes = Vec::new();
+            while let Some(chunk) = operator.next().unwrap() {
+                for row in chunk.selected_indices() {
+                    let node = chunk.column(0).unwrap().get_node_id(row).unwrap();
+                    nodes.push(node.as_u64());
+                }
+            }
+            nodes
+        };
+        let ids = || chunk(LogicalType::Node, [6, 1, 3]);
+        let references = || chunk(LogicalType::Any, [4, 5, 2]);
+        for chunks in [vec![ids(), references()], vec![references(), ids()]] {
+            let input = || Box::new(MockOperator::new(chunks.clone()));
+            let up = || vec![SortKey::ascending(0)];
+            let down = || vec![SortKey::descending(0)];
+            assert_eq!(
+                nodes(&mut SortOperator::new(input(), up())),
+                [1, 2, 3, 4, 5, 6]
+            );
+            assert_eq!(nodes(&mut TopKOperator::new(input(), up(), 2)), [1, 2]);
+            assert_eq!(nodes(&mut TopKOperator::new(input(), down(), 2)), [6, 5]);
+            for (aggregate, expected) in [(AggregateExpr::min(0), 1), (AggregateExpr::max(0), 6)] {
+                let mut operator =
+                    SimpleAggregateOperator::new(input(), vec![aggregate], vec![LogicalType::Any]);
+                assert_eq!(nodes(&mut operator), [expected]);
+            }
+        }
     }
 
     fn create_test_chunk() -> DataChunk {

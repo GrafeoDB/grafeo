@@ -1336,15 +1336,9 @@ impl CypherTranslator {
             wrap_filter(
                 expand,
                 LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::builtin(
-                        BuiltinFunction::Id,
-                        vec![LogicalExpression::Variable(expand_target)],
-                    )),
-                    op: BinaryOp::Eq,
-                    right: Box::new(LogicalExpression::builtin(
-                        BuiltinFunction::Id,
-                        vec![LogicalExpression::Variable(to_variable.clone())],
-                    )),
+                    left: Box::new(LogicalExpression::Variable(expand_target)),
+                    op: BinaryOp::SameElement,
+                    right: Box::new(LogicalExpression::Variable(to_variable.clone())),
                 },
             )
         } else {

@@ -17,7 +17,6 @@ mod always_bound;
 #[cfg(any(feature = "sparql", feature = "triple-store"))]
 pub(crate) use always_bound::always_bound;
 
-#[cfg(any(feature = "sparql", feature = "triple-store"))]
 pub(crate) mod subqueries;
 
 #[cfg(any(
@@ -2440,9 +2439,13 @@ fn binding_strength(op: BinaryOp) -> u8 {
         BinaryOp::Or => 1,
         BinaryOp::Xor => 2,
         BinaryOp::And => 3,
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            4
-        }
+        BinaryOp::Eq
+        | BinaryOp::Ne
+        | BinaryOp::Lt
+        | BinaryOp::Le
+        | BinaryOp::Gt
+        | BinaryOp::Ge
+        | BinaryOp::SameElement => 4,
         BinaryOp::Add | BinaryOp::Sub => 6,
         BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 7,
         _ => 5,
@@ -5056,9 +5059,10 @@ pub enum BinaryOp {
     Regex,
     /// Power/exponentiation (^).
     Pow,
-    /// The edge a pattern meets is the one a variable bound before holds (a
-    /// planner check, no language writes it): a value that is no edge is
-    /// refused (22G03), where `=` would find them apart.
+    /// The node or edge a pattern meets (the left variable) is the one a variable
+    /// bound before (the right) holds: a planner check, no language writes it. A
+    /// value, or an element of the other kind, is refused (22G12), where `=` would
+    /// find them apart or read an integer as an id; a null matches nothing.
     SameElement,
 }
 

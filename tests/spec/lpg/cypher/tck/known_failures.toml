@@ -329,10 +329,6 @@ s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_6 = { issue = "#7
 s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_7 = { issue = "#795", note = "an invalid query is accepted" }
 s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_8 = { issue = "#795", note = "an invalid query is accepted" }
 s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_9 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_5 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_6 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_7 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_8 = { issue = "#795", note = "an invalid query is accepted" }
 s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_1 = { issue = "#795", note = "an invalid query is accepted" }
 s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_10 = { issue = "#795", note = "an invalid query is accepted" }
 s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_11 = { issue = "#795", note = "an invalid query is accepted" }
@@ -377,10 +373,6 @@ s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_5 = { issue = "#7
 s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_6 = { issue = "#795", note = "an invalid query is accepted" }
 s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_7 = { issue = "#795", note = "an invalid query is accepted" }
 s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_8 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_5 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_6 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_7 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_8 = { issue = "#795", note = "an invalid query is accepted" }
 
 [Match3]
 s29_fail_when_re_using_a_relationship_in_the_same_pattern = { issue = "#795", note = "an invalid query is accepted" }

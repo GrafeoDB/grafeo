@@ -372,40 +372,7 @@ impl FactorizedExpandChain {
             return Ok(Some(chunks.remove(0)));
         }
 
-        // Merge multiple chunks into one
-        let first = &chunks[0];
-        let total_rows: usize = chunks.iter().map(|c| c.row_count()).sum();
-        let col_count = first.column_count();
-
-        // Create merged vectors for each column
-        let mut merged_cols: Vec<ValueVector> = (0..col_count)
-            .map(|i| {
-                let col_type = first
-                    .column(i)
-                    .map_or(&LogicalType::Any, |c| c.data_type())
-                    .clone();
-                ValueVector::with_type(col_type)
-            })
-            .collect();
-
-        // Copy data from all chunks
-        for chunk in &chunks {
-            for col_idx in 0..col_count {
-                if let Some(src_col) = chunk.column(col_idx) {
-                    let dst_col = &mut merged_cols[col_idx];
-                    for row_idx in 0..chunk.row_count() {
-                        if let Some(value) = src_col.get_value(row_idx) {
-                            dst_col.push_value(value);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut merged = DataChunk::new(merged_cols);
-        merged.set_count(total_rows);
-
-        Ok(Some(merged))
+        Ok(Some(DataChunk::concat(&chunks)))
     }
 
     /// Expands the deepest level of a factorized chunk, adding a new level.
@@ -1019,6 +986,50 @@ mod tests {
         assert_eq!(rows(&mut chain), 1);
         chain.reset();
         assert_eq!(rows(&mut chain), 1);
+    }
+
+    /// A chain whose input starts with a batch of nulls expands the nodes of
+    /// the next: merged, each is that node, not its id as an integer.
+    #[test]
+    fn a_chain_expands_the_nodes_after_a_batch_of_nulls() {
+        struct Chunks(std::vec::IntoIter<DataChunk>);
+        impl Operator for Chunks {
+            fn next(&mut self) -> OperatorResult {
+                Ok(self.0.next())
+            }
+            fn reset(&mut self) {}
+            fn name(&self) -> &'static str {
+                "Chunks"
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+                self
+            }
+        }
+
+        let store = Arc::new(RowGroupStore::new());
+        let alix = store.create_node(&["Person"]);
+        let gus = store.create_node(&["Person"]);
+        store.create_edge(alix, gus, "KNOWS");
+        let mut nulls = ValueVector::with_type(LogicalType::Any);
+        nulls.push_value(grafeo_common::types::Value::Null);
+        let mut nodes = ValueVector::with_type(LogicalType::Node);
+        nodes.push_node_id(alix);
+        let input = [nulls, nodes].map(|column| DataChunk::new(vec![column]));
+
+        let mut chain = LazyFactorizedChainOperator::new(
+            store,
+            Box::new(Chunks(Vec::from(input).into_iter())),
+            vec![ExpandStep {
+                source_column: 0,
+                direction: Direction::Outgoing,
+                edge_types: vec![],
+            }],
+            ReadView::latest(),
+        );
+        let row = chain.next().unwrap().expect("Alix knows Gus");
+        assert_eq!(row.row_count(), 1);
+        assert_eq!(row.column(0).unwrap().get_node_id(0), Some(alix));
+        assert_eq!(row.column(2).unwrap().get_node_id(0), Some(gus));
     }
 
     #[test]

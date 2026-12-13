@@ -97,9 +97,9 @@ pub(crate) fn seen_bytes(capacity: usize, width: usize) -> usize {
         .saturating_mul(std::mem::size_of::<RowKey>() + 1 + width * std::mem::size_of::<Value>())
 }
 
-/// The keys a distinct has seen. A key of one column of node ids keeps the ids (#789), a node
-/// being one value with its id as an integer; any other key keeps the keys of the rows' values,
-/// and a chunk whose key column holds other values turns the ids into theirs, once.
+/// The keys a distinct has seen. A key of one column of node ids keeps the ids (#789); any other
+/// key keeps the keys of the rows' values, and a chunk whose key column holds other values turns
+/// the ids into theirs (node references), once.
 #[derive(Debug)]
 pub(crate) enum SeenKeys {
     /// The node ids seen, and whether a null was.
@@ -164,10 +164,7 @@ impl SeenKeys {
             let mut rows = HashSet::default();
             rows.reserve(ids.len() + usize::from(*null));
             for id in ids.drain() {
-                rows.insert(RowKey::of_under(
-                    &[Value::Int64(id.as_u64().cast_signed())],
-                    temporal,
-                ));
+                rows.insert(RowKey::of_under(&[Value::NodeRef(id)], temporal));
             }
             if *null {
                 rows.insert(RowKey::of_under(&[Value::Null], temporal));
@@ -623,20 +620,23 @@ mod tests {
         }
     }
 
-    /// A chunk whose key column holds other values (an integer, a string, a float) after a
-    /// chunk of node ids, and node ids after it: every value seen before is a duplicate, a
-    /// node read as its id, as one column of values reads them.
+    /// A chunk whose key column holds other values (a node reference, an integer, a string, a
+    /// float) after a chunk of node ids, and node ids after it: every value seen before is a
+    /// duplicate, a node by its id and by its reference being one, and an integer never a node.
     #[test]
     fn node_ids_and_other_values_in_one_column_are_one_set() {
+        let node = |id: u64| Value::NodeRef(NodeId::new(id));
         let chunks = || {
             vec![
                 DataChunk::new(vec![node_ids(&[Some(1), Some(2), None])]),
                 DataChunk::new(vec![values(&[
+                    node(2),
                     Value::Int64(2),
                     Value::String("Alix".into()),
                     Value::Null,
-                    Value::Float64(1.0),
-                    Value::Int64(3),
+                    Value::Float64(2.0),
+                    node(3),
+                    node(5),
                 ])]),
                 DataChunk::new(vec![node_ids(&[Some(3), Some(4), None, Some(1)])]),
             ]
@@ -649,8 +649,10 @@ mod tests {
                         vec![Value::Int64(1)],
                         vec![Value::Int64(2)],
                         vec![Value::Null],
+                        vec![Value::Int64(2)],
                         vec![Value::String("Alix".into())],
-                        vec![Value::Int64(3)],
+                        vec![node(3)],
+                        vec![node(5)],
                         vec![Value::Int64(4)]
                     ],
                     "{temporal:?}"

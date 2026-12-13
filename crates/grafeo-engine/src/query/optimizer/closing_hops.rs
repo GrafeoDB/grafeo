@@ -90,11 +90,12 @@ fn says_same(conjunct: &LogicalExpression, fresh: &str, target: &str) -> bool {
         .is_some_and(|(a, b)| (a == fresh && b == target) || (a == target && b == fresh))
 }
 
-/// The two variables `conjunct` says are one: `a = b` or `id(a) = id(b)`.
+/// The two variables `conjunct` says are one: `a = b`, `id(a) = id(b)`, or the check
+/// that closes a cycle (see [`same`]).
 pub(super) fn compared_variables(conjunct: &LogicalExpression) -> Option<(&str, &str)> {
     let LogicalExpression::Binary {
         left,
-        op: BinaryOp::Eq,
+        op: BinaryOp::Eq | BinaryOp::SameElement,
         right,
     } = conjunct
     else {

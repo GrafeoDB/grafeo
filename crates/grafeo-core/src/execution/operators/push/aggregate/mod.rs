@@ -2,7 +2,7 @@
 
 use crate::execution::chunk::{ColumnTypes, DataChunk};
 use crate::execution::operators::OperatorError;
-use crate::execution::operators::accumulator::{AggregateExpr, AggregateState, RowKey};
+use crate::execution::operators::accumulator::{AggregateExpr, AggregateState, RowKey, operand};
 use crate::execution::operators::aggregate::GrowingStates;
 use crate::execution::pipeline::{ChunkSizeHint, PushOperator, Sink};
 #[cfg(feature = "spill")]
@@ -41,9 +41,7 @@ fn update_accumulator(
     }
 
     if let Some(col) = expr.column {
-        // An operand: a missing value is a null too, not a row to count.
-        let val = chunk.column(col).and_then(|c| c.get_value(row));
-        acc.update_under(Some(val.unwrap_or(Value::Null)), expr.temporal);
+        acc.update_operand(expr, |kept| operand(chunk, col, row, kept));
     } else {
         // COUNT(*)
         acc.update_under(None, expr.temporal);

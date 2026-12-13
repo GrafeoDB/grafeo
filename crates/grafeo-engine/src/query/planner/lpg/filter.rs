@@ -917,10 +917,23 @@ impl super::Planner {
         outer_input: &LogicalOperator,
         subquery: &LogicalOperator,
         is_negated: bool,
-        remaining_predicate: Option<LogicalExpression>,
+        mut remaining_predicate: Option<LogicalExpression>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let input_writes = outer_input.has_mutations();
-        let (left_op, left_columns) = self.plan_operator(outer_input)?;
+        // The join refuses a row whose shared variable is not the node or
+        // edge the pattern needs: where one may hold something else, the rest
+        // of the predicate first drops the rows it rejects.
+        let rest_first = remaining_predicate
+            .take_if(|rest| joins_on_an_item(outer_input, subquery, rest))
+            .map(|predicate| FilterOp {
+                predicate,
+                input: Box::new(outer_input.clone()),
+                pushdown_hint: None,
+            });
+        let (left_op, left_columns) = match &rest_first {
+            Some(filter) => self.plan_filter(filter)?,
+            None => self.plan_operator(outer_input)?,
+        };
         let (right_op, right_columns) = self.without_profiling(|| self.plan_operator(subquery))?;
 
         // Semi/anti join only outputs left (outer) columns
@@ -2794,6 +2807,30 @@ fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
         }
         _ => None,
     }
+}
+
+/// Whether `subquery`, or an `EXISTS` of `rest`, shares with the rows of
+/// `input` a variable not known to be a node or an edge there (an item of a
+/// list, say).
+fn joins_on_an_item(
+    input: &LogicalOperator,
+    subquery: &LogicalOperator,
+    rest: &LogicalExpression,
+) -> bool {
+    let Some(bound) = input.bound_variables(None) else {
+        return true;
+    };
+    let shares_one = |plan: &LogicalOperator| {
+        super::subquery::subplan_variables(plan).is_none_or(|names| {
+            names
+                .iter()
+                .any(|name| bound.contains(name) && binding_kind(input, name).is_none())
+        })
+    };
+    shares_one(subquery)
+        || crate::query::plan::subqueries::exists_plans(rest)
+            .iter()
+            .any(shares_one)
 }
 
 /// Adds the parts of an `AND` (the predicate itself when it is not one).

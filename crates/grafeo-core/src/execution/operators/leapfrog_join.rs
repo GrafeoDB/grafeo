@@ -6,7 +6,7 @@
 //! Traditional binary hash joins cascade O(N²) for triangle patterns; leapfrog
 //! achieves O(N^1.5) by processing all relations simultaneously.
 
-use grafeo_common::types::{EdgeId, LogicalType, NodeId, Value};
+use grafeo_common::types::{EdgeId, LogicalType, NodeId};
 
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
@@ -363,11 +363,7 @@ impl LeapfrogJoinOperator {
                 .ok_or_else(|| OperatorError::ColumnNotFound(out_col.to_string()))?;
 
             // Copy value from input to output
-            if let Some(value) = col.get_value(row) {
-                out_col_vec.push_value(value);
-            } else {
-                out_col_vec.push_value(Value::Null);
-            }
+            col.copy_row_to(row, out_col_vec);
         }
 
         builder.advance_row();

@@ -898,7 +898,9 @@ impl Planner {
     /// nothing about that name in the next (an edge `x` in one branch and a
     /// node `x` in the other, or a returned record and a bound ID). After the
     /// last branch the planner knows what any branch added, as the operators
-    /// above the set operation read the columns of every branch.
+    /// above the set operation read the columns of every branch. A column that
+    /// holds nodes in one branch and edges or values in another is a value of
+    /// any kind to them, as the item of a list such as `[a, r, 1]` is.
     pub(super) fn plan_branches<'a>(
         &self,
         branches: impl IntoIterator<Item = &'a LogicalOperator>,
@@ -906,14 +908,42 @@ impl Planner {
         let before = self.column_kinds();
         let mut after = ColumnKinds::default();
         let mut planned = Vec::new();
+        let mut held: Vec<Vec<Option<EntityValue>>> = Vec::new();
         for (index, branch) in branches.into_iter().enumerate() {
             if index > 0 {
                 self.set_column_kinds(before.clone());
             }
-            planned.push(self.plan_operator(branch)?);
+            let (operator, columns) = self.plan_operator(branch)?;
+            held.push(
+                columns
+                    .iter()
+                    .map(|name| self.column_entity(name))
+                    .collect(),
+            );
+            planned.push((operator, columns));
             after.add(self.column_kinds());
         }
         self.set_column_kinds(after);
+
+        let width = held.iter().map(Vec::len).max().unwrap_or(0);
+        for column in 0..width {
+            let kinds: Vec<_> = held
+                .iter()
+                .filter_map(|branch| branch.get(column))
+                .collect();
+            if kinds.iter().any(|&kind| kind != kinds[0])
+                && kinds
+                    .iter()
+                    .any(|kind| matches!(kind, Some(EntityValue::Node | EntityValue::Edge)))
+            {
+                self.references.set(true);
+                for (_, columns) in &planned {
+                    if let Some(name) = columns.get(column) {
+                        self.set_column_entity(name, None);
+                    }
+                }
+            }
+        }
         Ok(planned)
     }
 

@@ -96,14 +96,13 @@ impl IntersectExpandOperator {
         self
     }
 
-    /// The node in `column` of the current row, when it holds one.
-    fn node_at(&self, column: usize) -> Option<NodeId> {
-        let chunk = self.current_input.as_ref()?;
-        let column = chunk.column(column)?;
-        if column.is_null(self.current_row) {
-            return None;
-        }
-        column.get_node_id(self.current_row)
+    /// The node in `column` of the current row, `None` for a null (see
+    /// [`node_at`](super::node_at)).
+    fn node_at(&self, column: usize) -> Result<Option<NodeId>, OperatorError> {
+        self.current_input
+            .as_ref()
+            .and_then(|chunk| chunk.column(column))
+            .map_or(Ok(None), |column| super::node_at(column, self.current_row))
     }
 
     /// The edges in common of the current row.
@@ -111,8 +110,8 @@ impl IntersectExpandOperator {
         self.next_common = 0;
         self.common.clear();
         let (Some(near), Some(far)) = (
-            self.node_at(self.near.column),
-            self.node_at(self.far.column),
+            self.node_at(self.near.column)?,
+            self.node_at(self.far.column)?,
         ) else {
             return Ok(());
         };

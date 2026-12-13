@@ -1086,9 +1086,6 @@ struct Inner {
     /// How many parts only the file holds: with none, `missing_for` is one
     /// compare. Kept by the load and the eviction.
     on_file: usize,
-    /// The row cap of the image its parts are read from (the bound of an
-    /// adjacency chunk's entries); 0 before a section gives it one.
-    file_max_rows: u32,
     /// The checkpoints that took this store's marks, and the last of them
     /// whose image was published: a group parked after the published one
     /// took its marks stays in memory (a group's `parked_at`).

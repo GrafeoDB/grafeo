@@ -3354,7 +3354,6 @@ pub(super) fn read_lpg_section_into(
 
         // Each part's chunks, for a read back from the file (#713).
         graph.give_refs();
-        graph.inner.file_max_rows = meta.caps.max_rows;
 
         // The counts of what a reader at the section's epoch sees.
         let at = Read::At(meta.epoch);

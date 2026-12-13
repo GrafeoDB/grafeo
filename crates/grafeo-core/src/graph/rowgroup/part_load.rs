@@ -328,6 +328,7 @@ fn fetch(
     refs.iter()
         .map(|chunk| {
             ResidencyCounters::add(&counters.chunks_fetched, 1);
+            grafeo_common::testing::residency::run_instead_of_fetch()?;
             files.fetch(SectionType::LpgStore, &chunk.meta, chunk.place)
         })
         .collect()
@@ -341,7 +342,6 @@ fn decode(
     reading: &Reading,
     own: &[Bytes],
     sources: &[Bytes],
-    max_rows: u32,
 ) -> std::result::Result<Loaded, String> {
     let group = missing.group();
     let in_group = |id: u64| {
@@ -386,7 +386,10 @@ fn decode(
         PartKind::Adjacency { .. } => {
             let mut adjacency = Adjacency::default();
             for (chunk, bytes) in chunks() {
-                let decoded = adjacency_chunk::decode(bytes, chunk.meta.row_count, max_rows)
+                // The format's cap, not one an image was written with: the
+                // store's image changes with every checkpoint.
+                let cap = grafeo_common::storage::ChunkCaps::DEFAULT.max_rows;
+                let decoded = adjacency_chunk::decode(bytes, chunk.meta.row_count, cap)
                     .map_err(|error| error.to_string())?;
                 if chunk.meta.column_id > 0 {
                     // A piece continues the list of its row, which the chunk
@@ -463,26 +466,36 @@ impl RowGroupStore {
     ///
     /// The fetch's corruption or I/O error, or a decode that fails, naming
     /// the database file; the memory limit's refusal, as `room` says; an
-    /// internal error for a store without a file or a load a checkpoint
-    /// keeps overtaking.
+    /// internal error for a store without a file, a part on file that names
+    /// no chunk or a load a checkpoint keeps overtaking.
     pub(super) fn load(&self, missing: Missing, room: Room) -> Result<()> {
         let Some(files) = self.files() else {
             return Err(Error::Internal(format!(
                 "{missing}, and the store has no database file to read it from"
             )));
         };
-        let missing = self.inner.read().whole_of(missing);
-        if missing.kind() == PartKind::Whole {
-            return self.load_whole(files.as_ref(), missing, room);
-        }
         for _ in 0..MAX_MOVES {
-            let (reading, max_rows) = {
+            let reading = {
                 let inner = self.inner.read();
+                // At every try: the checkpoint that moved the chunks may have
+                // written the group's first history, and no part of the group
+                // has chunks of its own from then on.
+                let whole = inner.whole_of(missing);
+                if whole.kind() == PartKind::Whole {
+                    drop(inner);
+                    return self.load_whole(files.as_ref(), whole, room);
+                }
                 match inner.reading(missing) {
                     None => return Ok(()),
-                    Some(reading) => (reading, inner.file_max_rows),
+                    Some(reading) => reading,
                 }
             };
+            // Read from no chunk, it would come back empty, its rows gone.
+            if reading.own.is_empty() {
+                return Err(Error::Internal(format!(
+                    "{missing}, and it names no chunk of the file"
+                )));
+            }
             let fetched = fetch(files.as_ref(), &reading.own, &self.residency).and_then(|own| {
                 Ok((
                     own,
@@ -501,7 +514,7 @@ impl RowGroupStore {
                     return Err(files.in_file(error));
                 }
             };
-            let loaded = decode(missing, &reading, &own, &sources, max_rows).map_err(|what| {
+            let loaded = decode(missing, &reading, &own, &sources).map_err(|what| {
                 files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
             })?;
             let mut grants = Grants::new(self, room);
@@ -563,7 +576,6 @@ fn build_whole(
     missing: Missing,
     refs: &ChunkRefs,
     bytes: &[Bytes],
-    max_rows: u32,
     keeps_incoming: bool,
     thaws: &super::account::ThawSink,
 ) -> std::result::Result<WholeGroup, String> {
@@ -621,13 +633,7 @@ fn build_whole(
             },
         };
         let source_bytes: &[Bytes] = if ends { &sources.1 } else { &[] };
-        decode(
-            missing.with_kind(kind),
-            &reading,
-            &bytes,
-            source_bytes,
-            max_rows,
-        )
+        decode(missing.with_kind(kind), &reading, &bytes, source_bytes)
     };
     // The history's thaws are in the group's walk, which its install counts:
     // reported to a sink of their own, then the store's from the install on.
@@ -827,14 +833,13 @@ impl RowGroupStore {
     /// Loads a group the file holds `History` chunks of, as one part.
     fn load_whole(&self, files: &dyn ChunkFetch, missing: Missing, room: Room) -> Result<()> {
         for _ in 0..MAX_MOVES {
-            let (refs, max_rows, keeps_incoming, thaws) = {
+            let (refs, keeps_incoming, thaws) = {
                 let inner = self.inner.read();
                 let Some(refs) = inner.whole_on_file(missing) else {
                     return Ok(());
                 };
                 (
                     refs,
-                    inner.file_max_rows,
                     inner.keeps_incoming(),
                     inner.account.sink(missing.table()),
                 )
@@ -866,8 +871,8 @@ impl RowGroupStore {
                     *bytes = holding(std::mem::take(bytes), grant);
                 }
             }
-            let built = build_whole(missing, &refs, &bytes, max_rows, keeps_incoming, &thaws)
-                .map_err(|what| {
+            let built =
+                build_whole(missing, &refs, &bytes, keeps_incoming, &thaws).map_err(|what| {
                     files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
                 })?;
             let [storage, indexes] = bytes_by_region(&built.walk_lines());
@@ -1579,6 +1584,66 @@ impl RowGroupStore {
             before.len(),
             after.len(),
             "the reload mode changed the groups"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use grafeo_common::storage::{ChunkFetch, ChunkMeta, ChunkPlace, SectionType};
+    use grafeo_common::types::ReadView;
+    use grafeo_common::utils::error::{Error, Result};
+
+    use super::super::residency::{ChunkRef, ChunkRefs, Part};
+    use super::super::versions::Versions;
+    use crate::graph::rowgroup::RowGroupStore;
+    use crate::graph::traits::GraphStore;
+
+    /// A file no chunk is read from.
+    struct NoChunks;
+
+    impl ChunkFetch for NoChunks {
+        fn fetch(&self, _: SectionType, _: &ChunkMeta, _: ChunkPlace) -> Result<bytes::Bytes> {
+            Err(Error::Internal("a fetch of a part without chunks".into()))
+        }
+
+        fn in_file(&self, error: Error) -> Error {
+            error
+        }
+    }
+
+    /// A part on file that names no chunk is an error, never an empty part: an empty one would
+    /// take its group's rows out of every read without a word.
+    #[test]
+    fn a_part_on_file_without_chunks_is_an_error() {
+        let store = RowGroupStore::new();
+        let alix = store.create_node_with_props(&["Person"], &[]);
+        store.attach_files(Arc::new(NoChunks));
+        {
+            let mut inner = store.inner.write();
+            let chunk = ChunkRef {
+                meta: ChunkMeta::meta(),
+                place: ChunkPlace {
+                    offset: 4096,
+                    length: 8,
+                    crc: 1,
+                },
+            };
+            let mut versions = Part::loaded(Versions::default(), std::iter::once(chunk).collect());
+            assert!(versions.evict().is_some());
+            versions.set_refs(ChunkRefs::new());
+            inner.nodes.get_mut(&0).unwrap().versions = versions;
+        }
+        let error = store.node(alix, ReadView::latest()).unwrap_err();
+        assert!(
+            error.to_string().contains("names no chunk of the file"),
+            "{error}"
+        );
+        assert!(
+            !store.inner.read().nodes[&0].versions.is_resident(),
+            "nothing is installed"
         );
     }
 }

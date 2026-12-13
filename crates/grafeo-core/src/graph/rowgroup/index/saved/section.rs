@@ -10,10 +10,10 @@
 //! that safe: it holds every row whose state for the index may differ from
 //! its state at E, in written and reused groups alike, every node a write
 //! changed in the index while it was written, and the listed rows of the
-//! reused groups. A deleted node stays a member until its version is
-//! collected, while the rows at E hold no deleted row, so it is listed until
-//! then; a removed value or label leaves the index at its commit. An open
-//! derives the listed rows again from the rows at E.
+//! reused groups. A deleted node stays a member until its reclamation,
+//! while the rows at E hold no deleted row, so it is listed until then; a
+//! removed value or label leaves the index at its commit. An open derives
+//! the listed rows again from the rows at E.
 
 use std::sync::Arc;
 

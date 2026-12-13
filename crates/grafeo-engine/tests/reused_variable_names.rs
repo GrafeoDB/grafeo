@@ -1,0 +1,402 @@
+//! A variable name used again after its variable is out of scope (dropped by a
+//! `WITH`, or bound inside a subquery) names a new variable: nothing the first
+//! one held, an edge, a value or a list, says what the new one holds. A write
+//! to a node named as an earlier edge once changed or deleted the edge with the
+//! node's id, so each statement here runs twice, with the name used again and
+//! with a fresh name, and must give the same rows and leave the same graph.
+//!
+//! ```bash
+//! cargo test -p grafeo-engine --all-features --test main reused_variable_names::
+//! ```
+
+#![cfg(all(feature = "gql", feature = "cypher"))]
+
+use grafeo_engine::GrafeoDB;
+
+/// Three nodes and three edges, so each id names a node and an edge:
+/// Alix `-[:KNOWS]->` Gus `-[:LIVES_IN]->` Amsterdam `-[:HOSTS]->` Alix.
+fn people() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:Person {name: 'Alix'})-[:KNOWS {w: 3}]->(:Person {name: 'Gus'})\
+         -[:LIVES_IN {w: 19}]->(:City {name: 'Amsterdam'})-[:HOSTS {w: 1}]->(a)",
+    )
+    .unwrap();
+    db
+}
+
+/// The rows of `query`, each value written out and sorted, or the GQLSTATUS
+/// of its error.
+fn outcome(db: &GrafeoDB, language: &str, query: &str) -> Result<Vec<Vec<String>>, String> {
+    db.execute_language(query, language, None)
+        .map(|result| {
+            let mut rows: Vec<Vec<String>> = result
+                .rows()
+                .iter()
+                .map(|row| row.iter().map(|value| format!("{value:?}")).collect())
+                .collect();
+            rows.sort();
+            rows
+        })
+        .map_err(|error| {
+            grafeo_common::utils::gqlstatus::GqlStatus::from(&error)
+                .as_str()
+                .to_string()
+        })
+}
+
+/// Every node and every edge with its labels or type and its properties.
+fn graph(db: &GrafeoDB) -> [Vec<Vec<String>>; 2] {
+    [
+        "MATCH (n) RETURN labels(n) AS l, properties(n) AS p",
+        "MATCH (a)-[r]->(b) RETURN type(r) AS t, properties(r) AS p, a.name AS f, b.name AS g",
+    ]
+    .map(|query| outcome(db, "cypher", query).unwrap())
+}
+
+/// Runs `statement` with `{old}` as `x`, the name it binds again later, and as
+/// a name of its own, and asserts both give the same rows and graph. Returns
+/// what both gave.
+fn assert_as_with_a_fresh_name(
+    language: &str,
+    statement: &str,
+) -> Result<Vec<Vec<String>>, String> {
+    let run = |name: &str| {
+        let db = people();
+        let rows = outcome(&db, language, &statement.replace("{old}", name));
+        (rows, graph(&db))
+    };
+    let fresh = run("first");
+    assert_eq!(run("x"), fresh, "{language}: {statement}");
+    fresh.0
+}
+
+/// Clauses that bind `{old}` to an edge, a list of edges or a value and end
+/// its scope, one row each, with the languages that have them.
+const ENDED: &[(&str, &str)] = &[
+    ("gql cypher", "MATCH (p)-[{old}:KNOWS]->(q) WITH p"),
+    (
+        "gql cypher",
+        "MATCH (p)-[{old}:KNOWS]->(q) WITH count({old}) AS n",
+    ),
+    (
+        "gql cypher",
+        "MATCH (p)-[{old}:KNOWS]->(q) WITH DISTINCT p ORDER BY p.name LIMIT 1",
+    ),
+    (
+        "cypher",
+        "MATCH (p:Person {name: 'Alix'})-[{old}:KNOWS*1..2]->(q) WITH p",
+    ),
+    (
+        "gql cypher",
+        "MATCH (c:City) WITH c.name AS {old} WITH 1 AS n",
+    ),
+    (
+        "gql cypher",
+        "MATCH (p:Person {name: 'Alix'}) WHERE EXISTS { MATCH (p)-[{old}:KNOWS]->(q)-[:LIVES_IN]->() }",
+    ),
+    (
+        "gql cypher",
+        "MATCH (p:Person {name: 'Alix'}) WHERE COUNT { MATCH (p)-[{old}:KNOWS]->(q) } = 1",
+    ),
+    (
+        "gql cypher",
+        "CALL { MATCH (p)-[{old}:KNOWS]->(q) RETURN count(*) AS n }",
+    ),
+    (
+        "gql cypher",
+        "CALL { MATCH ()-[{old}:KNOWS]->() RETURN 1 AS n UNION MATCH (c:City) RETURN 1 AS n }",
+    ),
+    (
+        "cypher",
+        "MATCH (p:Person {name: 'Alix'}) CALL { MATCH ()-[{old}:KNOWS]->() SET {old}.w = 4 }",
+    ),
+];
+
+/// Clauses that bind `x` to the node Amsterdam.
+const NODE: &[(&str, &str)] = &[
+    ("gql cypher", "MATCH (x:City)"),
+    (
+        "gql cypher",
+        "MATCH (:Person {name: 'Gus'})-[:LIVES_IN]->(x)",
+    ),
+    ("gql cypher", "OPTIONAL MATCH (x:City)"),
+    ("gql cypher", "MATCH (c:City) WITH c AS x"),
+    ("gql cypher", "MATCH (c:City) UNWIND [c] AS x"),
+    (
+        "gql cypher",
+        "MATCH (c:City) WITH collect(c) AS cs UNWIND cs AS x",
+    ),
+    ("gql cypher", "CALL { MATCH (c:City) RETURN c AS x }"),
+    ("gql", "MATCH (c:City) LET x = c"),
+    ("cypher", "MERGE (x:City {name: 'Amsterdam'})"),
+];
+
+/// Clauses that bind `x` to the edge `LIVES_IN`.
+const EDGE: &[(&str, &str)] = &[
+    ("gql cypher", "MATCH ()-[x:LIVES_IN]->()"),
+    ("gql cypher", "OPTIONAL MATCH ()-[x:LIVES_IN]->()"),
+    ("gql cypher", "MATCH ()-[r:LIVES_IN]->() WITH r AS x"),
+    ("gql cypher", "MATCH ()-[r:LIVES_IN]->() UNWIND [r] AS x"),
+    (
+        "gql cypher",
+        "MATCH ()-[r:LIVES_IN]->() WITH collect(r) AS rs UNWIND rs AS x",
+    ),
+    (
+        "gql cypher",
+        "CALL { MATCH ()-[r:LIVES_IN]->() RETURN r AS x }",
+    ),
+];
+
+/// What a statement ends with: a write to `x`, or a read of it.
+const USES: &[(&str, &str)] = &[
+    ("gql cypher", "DETACH DELETE x"),
+    ("gql cypher", "SET x.seen = 1"),
+    ("cypher", "SET x = {seen: 1}"),
+    ("cypher", "SET x += {seen: 1}"),
+    ("gql cypher", "REMOVE x.name, x.w"),
+    ("gql cypher", "RETURN x"),
+    ("gql cypher", "RETURN x.name AS name, x.w AS w"),
+];
+
+/// Each combination of one of `first`, `binds` and `uses` as a statement, with
+/// its language.
+fn statements(
+    first: &'static [(&str, &str)],
+    binds: &'static [(&str, &str)],
+    uses: &'static [(&str, &str)],
+) -> impl Iterator<Item = (&'static str, String)> {
+    ["gql", "cypher"].into_iter().flat_map(move |language| {
+        let of = move |clauses: &'static [(&str, &str)]| {
+            clauses
+                .iter()
+                .filter(move |(languages, _)| languages.contains(language))
+                .map(|(_, clause)| *clause)
+        };
+        of(first).flat_map(move |first| {
+            of(binds).flat_map(move |binds| {
+                of(uses).map(move |uses| (language, format!("{first} {binds} {uses}")))
+            })
+        })
+    })
+}
+
+#[test]
+fn a_node_named_as_an_earlier_variable_is_the_node() {
+    for (language, statement) in statements(ENDED, NODE, USES) {
+        let rows = assert_as_with_a_fresh_name(language, &statement);
+        assert!(rows.is_ok(), "{language}: {statement}: {rows:?}");
+    }
+}
+
+#[test]
+fn an_edge_named_as_an_earlier_variable_is_the_edge() {
+    const ENDED_NODE: &[(&str, &str)] = &[
+        (
+            "gql cypher",
+            "MATCH ({old}:Person {name: 'Alix'}) WITH 1 AS n",
+        ),
+        (
+            "gql cypher",
+            "CALL { MATCH ({old}:City) RETURN count(*) AS n }",
+        ),
+        (
+            "gql cypher",
+            "MATCH (p:City) WHERE EXISTS { MATCH (p)-[:HOSTS]->({old})-[:KNOWS]->() }",
+        ),
+    ];
+    for first in [ENDED, ENDED_NODE] {
+        for (language, statement) in statements(first, EDGE, USES) {
+            let rows = assert_as_with_a_fresh_name(language, &statement);
+            assert!(rows.is_ok(), "{language}: {statement}: {rows:?}");
+        }
+    }
+}
+
+/// The writes only a node takes: an edge cannot have a label, and a node with
+/// edges needs DETACH.
+#[test]
+fn a_label_and_a_plain_delete_go_to_the_node() {
+    const NODE_USES: &[(&str, &str)] = &[
+        ("gql cypher", "SET x:Seen"),
+        ("gql cypher", "REMOVE x:City"),
+        ("gql cypher", "DELETE x"),
+    ];
+    for (language, statement) in statements(&ENDED[..1], NODE, NODE_USES) {
+        let rows = assert_as_with_a_fresh_name(language, &statement);
+        assert_eq!(
+            rows.is_err(),
+            statement.ends_with("DELETE x"),
+            "{language}: {statement}: {rows:?}"
+        );
+    }
+}
+
+/// The reported statements, with the graph they leave written out.
+#[test]
+fn a_city_named_as_an_earlier_edge_is_deleted_and_no_edge_of_its_id() {
+    for language in ["gql", "cypher"] {
+        let db = people();
+        outcome(
+            &db,
+            language,
+            "MATCH (p)-[x:KNOWS]->(q) WITH p MATCH (x:City) DETACH DELETE x",
+        )
+        .unwrap();
+        assert_eq!(
+            outcome(&db, "cypher", "MATCH (n) RETURN n.name AS name"),
+            Ok(vec![
+                vec!["String(\"Alix\")".into()],
+                vec!["String(\"Gus\")".into()]
+            ]),
+            "{language}"
+        );
+        assert_eq!(
+            outcome(&db, "cypher", "MATCH ()-[r]->() RETURN type(r) AS t"),
+            Ok(vec![vec!["String(\"KNOWS\")".into()]]),
+            "{language}"
+        );
+
+        let db = people();
+        outcome(
+            &db,
+            language,
+            "MATCH (p)-[x:KNOWS]->(q) WITH p MATCH (x:City) SET x.seen = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            outcome(&db, "cypher", "MATCH (n {seen: 1}) RETURN n.name AS name"),
+            Ok(vec![vec!["String(\"Amsterdam\")".into()]]),
+            "{language}"
+        );
+        assert_eq!(
+            outcome(&db, "cypher", "MATCH ()-[r {seen: 1}]->() RETURN r"),
+            Ok(Vec::new()),
+            "{language}"
+        );
+    }
+}
+
+/// A `WITH` reads every variable as it was before it, so one can take the name
+/// of another, and two can change places.
+#[test]
+fn a_with_gives_a_name_of_its_input_to_another_variable() {
+    const HOSTS: &str = "MATCH (c:City)-[r:HOSTS]->(p)";
+    for language in ["gql", "cypher"] {
+        for (renamed, fresh) in [
+            ("WITH c AS r SET r.seen = 1", "WITH c AS n SET n.seen = 1"),
+            ("WITH c AS r DETACH DELETE r", "WITH c AS n DETACH DELETE n"),
+            ("WITH r AS c DELETE c", "WITH r AS e DELETE e"),
+            (
+                "WITH c AS r, r AS c SET r.seen = 1, c.seen = 2",
+                "WITH c AS n, r AS e SET n.seen = 1, e.seen = 2",
+            ),
+            (
+                "WITH r AS c, c AS r SET r.seen = 1, c.seen = 2",
+                "WITH r AS e, c AS n SET n.seen = 1, e.seen = 2",
+            ),
+            ("WITH c AS r, r AS c DELETE c", "WITH r AS e DELETE e"),
+            ("WITH c AS r, r AS c RETURN r, c", "RETURN c, r"),
+            ("WITH 1 AS r, r AS c RETURN r, c", "RETURN 1 AS one, r"),
+            ("WITH c AS r, [r] AS c RETURN r, c", "RETURN c, [r] AS rs"),
+        ] {
+            let run = |clauses: &str| {
+                let db = people();
+                let rows = outcome(&db, language, &format!("{HOSTS} {clauses}"));
+                assert!(rows.is_ok(), "{language}: {clauses}: {rows:?}");
+                (rows, graph(&db))
+            };
+            assert_eq!(run(renamed), run(fresh), "{language}: {renamed}");
+        }
+    }
+}
+
+/// What a subquery binds ends with it, and the row's own variables keep what
+/// they hold: one the subquery does not import, or reads after an aggregation
+/// that leaves it out.
+#[test]
+fn a_variable_keeps_its_kind_past_a_subquery() {
+    let seen_edge = "MATCH ()-[r]->() WHERE r.seen = 1 RETURN type(r) AS t";
+    let seen_node = "MATCH (n) WHERE n.seen = 1 RETURN n.name AS t";
+    let knows = "MATCH (:Person {name: 'Alix'})-[x:KNOWS]->()";
+    for (language, statement, read, found) in [
+        // The subquery's own names do not change the row's `x`.
+        (
+            "gql cypher",
+            "MATCH (x:City) CALL { MATCH (p)-[r:KNOWS]->(q) RETURN count(*) AS n } SET x.seen = n"
+                .to_string(),
+            seen_node,
+            "Amsterdam",
+        ),
+        (
+            "gql cypher",
+            format!("{knows} CALL {{ MATCH (c:City) RETURN count(*) AS n }} SET x.seen = n"),
+            seen_edge,
+            "KNOWS",
+        ),
+        (
+            "gql cypher",
+            format!("{knows} WHERE EXISTS {{ MATCH (c:City)-[r:HOSTS]->() }} SET x.seen = 1"),
+            seen_edge,
+            "KNOWS",
+        ),
+        // Read after an aggregation inside the subquery.
+        (
+            "gql cypher",
+            format!(
+                "{knows} CALL (x) {{ MATCH (c:City) WITH count(c) AS n SET x.seen = n RETURN n AS m }} \
+                 RETURN m"
+            ),
+            seen_edge,
+            "KNOWS",
+        ),
+        // Not imported: the subquery's `x` is a node of its own.
+        (
+            "cypher",
+            format!(
+                "{knows} CALL {{ MATCH (x:City) SET x.seen = 1 RETURN count(*) AS n }} RETURN n"
+            ),
+            seen_node,
+            "Amsterdam",
+        ),
+    ] {
+        for language in language.split(' ') {
+            let db = people();
+            let rows = outcome(&db, language, &statement);
+            assert!(rows.is_ok(), "{language}: {statement}: {rows:?}");
+            assert_eq!(
+                outcome(&db, "cypher", read),
+                Ok(vec![vec![format!("String({found:?})")]]),
+                "{language}: {statement}"
+            );
+        }
+    }
+}
+
+/// A `SET` after a `MATCH` or a `MERGE` writes the node or edge its variable
+/// names, never the edge or node with the same id.
+#[test]
+fn a_set_goes_to_the_kind_its_variable_holds() {
+    let edge = [vec![], vec!["String(\"LIVES_IN\")".to_string()]];
+    let node = [vec!["String(\"Gus\")".to_string()], vec![]];
+    for (statement, written) in [
+        ("MATCH (a)-[r:LIVES_IN]->(b) SET r.seen = 1", &edge),
+        (
+            "MATCH (a {name: 'Gus'}), (b {name: 'Amsterdam'}) \
+             MERGE (a)-[r:LIVES_IN]->(b) SET r.seen = 1",
+            &edge,
+        ),
+        ("MATCH (n {name: 'Gus'}) SET n.seen = 1", &node),
+    ] {
+        for language in ["gql", "cypher"] {
+            let db = people();
+            outcome(&db, language, statement).unwrap();
+            let seen = [
+                "MATCH (n) WHERE n.seen = 1 RETURN n.name",
+                "MATCH ()-[r]->() WHERE r.seen = 1 RETURN type(r)",
+            ]
+            .map(|query| outcome(&db, "cypher", query).unwrap().concat());
+            assert_eq!(&seen, written, "{language}: {statement}");
+        }
+    }
+}

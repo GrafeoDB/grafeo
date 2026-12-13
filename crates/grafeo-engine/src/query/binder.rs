@@ -2452,7 +2452,6 @@ mod tests {
                 LogicalExpression::Literal(grafeo_common::types::Value::String("Alix".into())),
             )],
             replace: false,
-            is_edge: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "n".to_string(),
                 label: None,

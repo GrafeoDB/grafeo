@@ -200,9 +200,7 @@ pub(super) fn binds_a_node(op: &LogicalOperator, name: &str) -> bool {
         LogicalOperator::Limit(limit) => binds_a_node(&limit.input, name),
         LogicalOperator::Skip(skip) => binds_a_node(&skip.input, name),
         LogicalOperator::Distinct(distinct) => binds_a_node(&distinct.input, name),
-        LogicalOperator::Join(join) => {
-            binds_a_node(&join.left, name) || binds_a_node(&join.right, name)
-        }
+        LogicalOperator::Join(join) => join.passed_on().any(|side| binds_a_node(side, name)),
         LogicalOperator::LeftJoin(join) => {
             binds_a_node(&join.left, name) || binds_a_node(&join.right, name)
         }

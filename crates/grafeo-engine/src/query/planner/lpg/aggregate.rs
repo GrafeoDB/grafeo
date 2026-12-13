@@ -270,7 +270,7 @@ impl super::Planner {
             })
             .collect();
         for column in &columns {
-            self.scalar_columns.borrow_mut().insert(column.clone());
+            self.set_column_entity(column, None);
         }
         // PROFILE names the scan the count stands in for.
         self.record_absorbed_scan_entry("NodeScan", &agg.input);
@@ -344,7 +344,7 @@ impl super::Planner {
             })
             .collect();
         for column in &columns {
-            self.scalar_columns.borrow_mut().insert(column.clone());
+            self.set_column_entity(column, None);
         }
         // PROFILE names what the fold stands in for.
         let filter = match agg.input.as_ref() {
@@ -564,9 +564,7 @@ impl super::Planner {
             count_column.push('_');
         }
         columns.push(count_column.clone());
-        self.scalar_columns
-            .borrow_mut()
-            .insert(count_column.clone());
+        self.set_column_entity(&count_column, None);
         // Each count sums the rows' counts, under the name it had.
         let summed = AggregateOp {
             group_by: agg.group_by.clone(),
@@ -1153,7 +1151,7 @@ impl super::Planner {
         // projection would treat them as node IDs and attempt NodeResolve, which
         // corrupts the result on 3+ hop queries.
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         // Create the factorized aggregate operator

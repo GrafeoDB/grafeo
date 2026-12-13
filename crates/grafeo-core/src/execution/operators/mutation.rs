@@ -13,7 +13,7 @@ use std::sync::Arc;
 use grafeo_common::types::{EdgeId, LogicalType, NodeId, PropertyKey, Value};
 
 use super::filter::{ExpressionPredicate, FilterExpression};
-use super::{GraphWriter, Operator, OperatorError, OperatorResult, SessionContext};
+use super::{GraphWriter, IdKind, Operator, OperatorError, OperatorResult, SessionContext};
 use crate::execution::chunk::{DataChunk, DataChunkBuilder, copied_column_types};
 use crate::execution::vector::ValueVector;
 use crate::graph::GraphStore;
@@ -602,23 +602,23 @@ fn id_at(
     }
 }
 
-/// The node or edge a SET, REMOVE or DELETE writes to in a row.
+/// The node or edge a SET, REMOVE or DELETE writes to in a row: what the
+/// column holds there, an id of the column's kind (see [`super::id_kind`]) or
+/// a reference (an item of a list that mixes nodes and edges). The kind comes
+/// with the value, so no write reads a node's id as an edge's.
 #[derive(Clone, Copy)]
 enum Target {
-    /// An id, of the kind the operator was planned for.
-    Planned(u64),
-    /// A node reference: an item of a list that mixes nodes and edges.
+    /// A node.
     Node(NodeId),
-    /// An edge reference, as [`Target::Node`].
+    /// An edge.
     Edge(EdgeId),
 }
 
 impl Target {
-    /// The node, for a write that only a node takes (a label); an edge
-    /// reference is refused as an operand of the wrong kind (22G12).
+    /// The node, for a write that only a node takes (a label); an edge is
+    /// refused as an operand of the wrong kind (22G12).
     fn node(self, what: &str) -> Result<NodeId, OperatorError> {
         match self {
-            Target::Planned(id) => Ok(NodeId(id)),
             Target::Node(id) => Ok(id),
             Target::Edge(_) => Err(OperatorError::wrong_kind(format!(
                 "{what} takes a node, not an edge"
@@ -643,15 +643,17 @@ fn target_at(
     if vector.is_null(row) {
         return Ok(None);
     }
-    let value = vector.get_value(row);
-    match value {
+    match (vector.get_value(row), super::id_kind(vector)) {
         // Ids travel as the bits of an i64, in a column the plan typed so.
-        Some(Value::Int64(id)) if super::id_kind(vector).is_some() => {
-            Ok(Some(Target::Planned(id.cast_unsigned())))
+        (Some(Value::Int64(id)), Some(IdKind::Node)) => {
+            Ok(Some(Target::Node(NodeId(id.cast_unsigned()))))
         }
-        Some(Value::NodeRef(id)) => Ok(Some(Target::Node(id))),
-        Some(Value::EdgeRef(id)) => Ok(Some(Target::Edge(id))),
-        found => Err(super::not_an_element(
+        (Some(Value::Int64(id)), Some(IdKind::Edge)) => {
+            Ok(Some(Target::Edge(EdgeId(id.cast_unsigned()))))
+        }
+        (Some(Value::NodeRef(id)), _) => Ok(Some(Target::Node(id))),
+        (Some(Value::EdgeRef(id)), _) => Ok(Some(Target::Edge(id))),
+        (found, _) => Err(super::not_an_element(
             &format!("a node or an edge for the {kind}"),
             found.as_ref(),
         )),
@@ -1146,7 +1148,6 @@ impl Operator for DeleteNodeOperator {
         for row in chunk.selected_indices() {
             // DELETE takes an edge item too.
             match target_at(&chunk, self.node_column, row, "node")? {
-                Some(Target::Planned(id)) => self.writer.delete_node(NodeId(id), self.detach)?,
                 Some(Target::Node(id)) => self.writer.delete_node(id, self.detach)?,
                 Some(Target::Edge(id)) => self.writer.delete_edge(id)?,
                 None => false,
@@ -1213,7 +1214,6 @@ impl Operator for DeleteEdgeOperator {
 
         for row in chunk.selected_indices() {
             match target_at(&chunk, self.edge_column, row, "edge")? {
-                Some(Target::Planned(id)) => self.writer.delete_edge(EdgeId(id))?,
                 Some(Target::Edge(id)) => self.writer.delete_edge(id)?,
                 Some(Target::Node(id)) => self.writer.delete_node(id, false)?,
                 None => false,
@@ -1401,8 +1401,6 @@ pub struct SetPropertyOperator {
     input: Box<dyn Operator>,
     /// Column index containing entity IDs (node or edge).
     entity_column: usize,
-    /// Whether the entity is an edge (false = node).
-    is_edge: bool,
     /// Properties to set (name -> source).
     properties: Vec<(String, PropertySource)>,
     /// Output schema.
@@ -1412,38 +1410,19 @@ pub struct SetPropertyOperator {
 }
 
 impl SetPropertyOperator {
-    /// Creates a new set property operator for nodes.
-    pub fn new_for_node(
+    /// Creates a new set property operator for the nodes and edges in
+    /// `entity_column`.
+    pub fn new(
         writer: impl Into<GraphWriter>,
         input: Box<dyn Operator>,
-        node_column: usize,
+        entity_column: usize,
         properties: Vec<(String, PropertySource)>,
         output_schema: Vec<LogicalType>,
     ) -> Self {
         Self {
             writer: writer.into(),
             input,
-            entity_column: node_column,
-            is_edge: false,
-            properties,
-            output_schema,
-            replace: false,
-        }
-    }
-
-    /// Creates a new set property operator for edges.
-    pub fn new_for_edge(
-        writer: impl Into<GraphWriter>,
-        input: Box<dyn Operator>,
-        edge_column: usize,
-        properties: Vec<(String, PropertySource)>,
-        output_schema: Vec<LogicalType>,
-    ) -> Self {
-        Self {
-            writer: writer.into(),
-            input,
-            entity_column: edge_column,
-            is_edge: true,
+            entity_column,
             properties,
             output_schema,
             replace: false,
@@ -1474,16 +1453,7 @@ impl Operator for SetPropertyOperator {
                         Ok((name.clone(), source.resolve(&chunk, row, &self.writer)?))
                     })
                     .collect::<Result<_, OperatorError>>()?;
-                // A reference names its kind; an id has the planned one.
                 match target {
-                    Target::Planned(id) if self.is_edge => {
-                        self.writer
-                            .set_edge_properties(EdgeId(id), &assignments, self.replace)?;
-                    }
-                    Target::Planned(id) => {
-                        self.writer
-                            .set_node_properties(NodeId(id), &assignments, self.replace)?;
-                    }
                     Target::Node(id) => {
                         self.writer
                             .set_node_properties(id, &assignments, self.replace)?;
@@ -1867,7 +1837,7 @@ mod tests {
 
         let node = store.create_node(&["Person"]);
 
-        let mut op = SetPropertyOperator::new_for_node(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             MockInput::boxed(node_id_chunk(&[node])),
             0,
@@ -1908,7 +1878,7 @@ mod tests {
             .push_value(Value::String("Gus".into()));
         builder.advance_row();
 
-        let mut op = SetPropertyOperator::new_for_node(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             MockInput::boxed(builder.finish()),
             0,
@@ -1936,7 +1906,7 @@ mod tests {
         let n2 = store.create_node(&["N"]);
         let eid = store.create_edge(n1, n2, "KNOWS");
 
-        let mut op = SetPropertyOperator::new_for_edge(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             MockInput::boxed(edge_id_chunk(&[eid])),
             0,
@@ -1965,7 +1935,7 @@ mod tests {
 
         let node = store.create_node(&["Person"]);
 
-        let mut op = SetPropertyOperator::new_for_node(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             MockInput::boxed(node_id_chunk(&[node])),
             0,
@@ -2003,7 +1973,7 @@ mod tests {
     fn test_set_property_no_input_returns_none() {
         let store = create_test_store();
 
-        let mut op = SetPropertyOperator::new_for_node(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             Box::new(EmptyInput),
             0,
@@ -2142,7 +2112,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(PropertyKey::new("new_key"), Value::String("new_val".into()));
 
-        let mut op = SetPropertyOperator::new_for_node(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             MockInput::boxed(node_id_chunk(&[node])),
             0,
@@ -2185,7 +2155,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(PropertyKey::new("added"), Value::String("hello".into()));
 
-        let mut op = SetPropertyOperator::new_for_node(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             MockInput::boxed(node_id_chunk(&[node])),
             0,
@@ -2230,7 +2200,7 @@ mod tests {
         builder.column_mut(1).unwrap().push_node_id(target_node);
         builder.advance_row();
 
-        let mut op = SetPropertyOperator::new_for_node(
+        let mut op = SetPropertyOperator::new(
             Arc::clone(&store),
             MockInput::boxed(builder.finish()),
             1, // entity column = target node
@@ -2431,7 +2401,7 @@ mod tests {
         );
         assert_eq!(op.name(), "RemoveLabel");
 
-        let op = SetPropertyOperator::new_for_node(
+        let op = SetPropertyOperator::new(
             Arc::clone(&store),
             Box::new(EmptyInput),
             0,
@@ -2531,7 +2501,7 @@ mod tests {
     #[test]
     fn test_set_property_into_any() {
         let store = create_test_store();
-        let op = SetPropertyOperator::new_for_node(
+        let op = SetPropertyOperator::new(
             Arc::clone(&store),
             Box::new(EmptyInput),
             0,

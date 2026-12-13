@@ -392,6 +392,7 @@ mod result_cell_types;
 mod result_memory;
 mod returned_entities;
 mod reused_change_sets;
+mod reused_variable_names;
 mod review_threads;
 mod rollback_claims;
 mod rolled_back_graphs;

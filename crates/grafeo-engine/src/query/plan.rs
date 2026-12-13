@@ -1509,8 +1509,9 @@ impl LogicalOperator {
                 bound.insert(bind.variable.clone());
             }
             Self::Join(join) => {
-                bound = join.left.bound_variables(imports)?;
-                bound.extend(join.right.bound_variables(imports)?);
+                for side in join.passed_on() {
+                    bound.extend(side.bound_variables(imports)?);
+                }
             }
             Self::LeftJoin(join) => {
                 bound = join.left.bound_variables(imports)?;
@@ -2564,6 +2565,17 @@ pub struct JoinOp {
     pub conditions: Vec<JoinCondition>,
 }
 
+impl JoinOp {
+    /// The sides whose columns the joined rows hold: not the right side of a
+    /// semi- or anti-join, which only says whether a left row stays (an
+    /// `EXISTS`), so a name bound there is another variable than the same name
+    /// outside.
+    pub(crate) fn passed_on(&self) -> impl Iterator<Item = &LogicalOperator> {
+        let right = !matches!(self.join_type, JoinType::Semi | JoinType::Anti);
+        std::iter::once(self.left.as_ref()).chain(right.then_some(self.right.as_ref()))
+    }
+}
+
 /// Join type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -3410,8 +3422,6 @@ pub struct SetPropertyOp {
     pub properties: Vec<(String, LogicalExpression)>,
     /// Whether to replace all properties (vs. merge).
     pub replace: bool,
-    /// Whether the target variable is an edge (vs. node).
-    pub is_edge: bool,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }
@@ -5646,7 +5656,6 @@ mod tests {
             variable: "mia".into(),
             properties: vec![("city".into(), LogicalExpression::Literal(Value::Null))],
             replace: false,
-            is_edge: false,
             input: leaf_node_scan("mia"),
         });
         assert!(set_prop.has_mutations());
@@ -5684,7 +5693,6 @@ mod tests {
             variable: "mia".into(),
             properties: vec![("city".into(), LogicalExpression::Literal(Value::Null))],
             replace: false,
-            is_edge: false,
             input: leaf_node_scan("mia"),
         }));
         let scan = LogicalOperator::NodeScan(NodeScanOp {
@@ -5703,7 +5711,6 @@ mod tests {
                 variable: "butch".into(),
                 properties: vec![],
                 replace: false,
-                is_edge: false,
                 input: leaf_node_scan("butch"),
             })
         };
@@ -6403,7 +6410,6 @@ mod tests {
             variable: "beatrix".into(),
             properties: vec![],
             replace: false,
-            is_edge: false,
             input: leaf_empty(),
         });
         assert_eq!(set_prop.display_label(), "beatrix");
@@ -6926,7 +6932,6 @@ mod tests {
             variable: "n".into(),
             properties: vec![("name".into(), var("x")), ("age".into(), var("y"))],
             replace: false,
-            is_edge: false,
             input: leaf_empty(),
         });
         let s = set_prop.explain_tree();

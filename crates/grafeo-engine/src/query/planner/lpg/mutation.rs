@@ -163,7 +163,7 @@ impl super::Planner {
                     if let Some(variable) = variable {
                         positions.entry(variable.clone()).or_insert(columns.len());
                         columns.push(variable.clone());
-                        self.edge_columns.borrow_mut().insert(variable.clone());
+                        self.set_column_entity(variable, Some(EntityValue::Edge));
                     }
                     steps.push(CreateStep::edge(
                         from_column,
@@ -296,7 +296,9 @@ impl super::Planner {
                 return self.plan_optional_per_row(left_join, left_op, left_columns, left_writes);
             }
         }
-        let (right_op, right_columns) = self.plan_after_a_write(left_writes, &left_join.right)?;
+        let (right_op, right_columns) = self.plan_beside(&left_columns, || {
+            self.plan_after_a_write(left_writes, &left_join.right)
+        })?;
         let left_types = self.derive_schema_from_columns(&left_columns);
         let right_types = self.derive_schema_from_columns(&right_columns);
 
@@ -398,15 +400,9 @@ impl super::Planner {
         // Measure this whole correlated subplan instead, retaining the
         // original left/join/RETURN entries and their distinct row counts.
         let profiling = self.profiling.replace(false);
-        let planned = match &state {
-            Some(state) => {
-                let previous = self.correlated_param_state.replace(Some(Arc::clone(state)));
-                let planned = self.plan_after_a_write(left_writes, &inner);
-                *self.correlated_param_state.borrow_mut() = previous;
-                planned
-            }
-            None => self.plan_after_a_write(left_writes, &inner),
-        };
+        let planned = self.plan_beside(&left_columns, || {
+            self.plan_for_a_row(state.as_ref(), left_writes, &inner)
+        });
         self.profiling.set(profiling);
         let (mut right_op, right_columns) = planned?;
         if profiling {
@@ -473,7 +469,7 @@ impl super::Planner {
         anti_join: &AntiJoinOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, left_columns) = self.plan_operator(&anti_join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&anti_join.right)?;
+        let (right_op, right_columns) = self.plan_aside(|| self.plan_operator(&anti_join.right))?;
         let schema = self.derive_schema_from_columns(&left_columns);
         Ok(super::common::build_anti_join(
             left_op,
@@ -612,7 +608,7 @@ impl super::Planner {
         if let Some(ref ord_var) = unwind.ordinality_var {
             columns.push(ord_var.clone());
             output_schema.push(LogicalType::Int64);
-            self.scalar_columns.borrow_mut().insert(ord_var.clone());
+            self.set_column_entity(ord_var, None);
         }
 
         // Add OFFSET column (0-based index) if requested
@@ -620,7 +616,7 @@ impl super::Planner {
         if let Some(ref off_var) = unwind.offset_var {
             columns.push(off_var.clone());
             output_schema.push(LogicalType::Int64);
-            self.scalar_columns.borrow_mut().insert(off_var.clone());
+            self.set_column_entity(off_var, None);
         }
 
         let unwind_op = UnwindOperator::new(
@@ -813,9 +809,7 @@ impl super::Planner {
         // Add the edge variable to output columns and track it as an edge
         let edge_output_column = columns.len();
         columns.push(merge_rel.variable.clone());
-        self.edge_columns
-            .borrow_mut()
-            .insert(merge_rel.variable.clone());
+        self.set_column_entity(&merge_rel.variable, Some(EntityValue::Edge));
 
         // Build output schema: type-aware pass-through for input columns,
         // Edge for the newly-added merge relationship column.
@@ -981,7 +975,7 @@ impl super::Planner {
         columns.push(path_col_name.clone());
 
         // Mark path length as scalar so plan_return uses LogicalType::Any, not Node
-        self.scalar_columns.borrow_mut().insert(path_col_name);
+        self.set_column_entity(&path_col_name, None);
 
         // The edge variable: the list of the path's edges for a quantified
         // edge pattern (a group variable, as a variable-length expand binds
@@ -989,10 +983,7 @@ impl super::Planner {
         let edge_column = |edge_variable: &String, quantified: bool| {
             let edge_column = self.register_edge_column(&Some(edge_variable.clone()));
             if quantified {
-                self.edge_columns.borrow_mut().remove(&edge_column);
-                self.entity_list_columns
-                    .borrow_mut()
-                    .insert(edge_column.clone(), EntityValue::Edges);
+                self.set_column_entity(&edge_column, Some(EntityValue::Edges));
                 self.group_list_variables
                     .borrow_mut()
                     .insert(edge_column.clone());
@@ -1025,7 +1016,7 @@ impl super::Planner {
             format!("_path_nodes_{}", sp.path_alias),
             format!("_path_edges_{}", sp.path_alias),
         ] {
-            self.scalar_columns.borrow_mut().insert(column.clone());
+            self.set_column_entity(&column, None);
             columns.push(column);
         }
         self.set_column_entity(&sp.path_alias, Some(EntityValue::Nested(LogicalType::Path)));
@@ -1133,7 +1124,7 @@ impl super::Planner {
 
         // Procedure outputs are scalar values, not node/edge IDs
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         Ok((operator, output_columns))
@@ -1284,7 +1275,7 @@ impl super::Planner {
 
         // Static result outputs are scalar values, not node/edge IDs
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         Ok((operator, output_columns))
@@ -1396,7 +1387,7 @@ impl super::Planner {
 
         // Procedure outputs are scalar values, not node/edge IDs
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         Ok((operator, output_columns))
@@ -1583,33 +1574,16 @@ impl super::Planner {
         let output_schema = self.derive_schema_from_columns(&columns);
         let output_columns = columns.clone();
 
-        // Determine if this is a node or edge using tracked edge columns
-        let is_edge = set_prop.is_edge || self.edge_columns.borrow().contains(&set_prop.variable);
-        let operator: Box<dyn Operator> = if is_edge {
-            Box::new(
-                SetPropertyOperator::new_for_edge(
-                    self.graph_writer()?,
-                    actual_input,
-                    entity_column,
-                    properties,
-                    output_schema,
-                )
-                .with_replace(set_prop.replace),
-            )
-        } else {
-            Box::new(
-                SetPropertyOperator::new_for_node(
-                    self.graph_writer()?,
-                    actual_input,
-                    entity_column,
-                    properties,
-                    output_schema,
-                )
-                .with_replace(set_prop.replace),
-            )
-        };
+        let operator = SetPropertyOperator::new(
+            self.graph_writer()?,
+            actual_input,
+            entity_column,
+            properties,
+            output_schema,
+        )
+        .with_replace(set_prop.replace);
 
-        Ok((operator, output_columns))
+        Ok((Box::new(operator), output_columns))
     }
 
     /// Lowers an ON CREATE / ON MATCH SET expression for a MERGE clause.

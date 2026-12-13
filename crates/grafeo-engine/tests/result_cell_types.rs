@@ -653,6 +653,20 @@ fn a_subquery_output_keeps_its_types() {
             "cypher",
             "MATCH (a:A) CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b",
         ),
+        // An ORDER BY on a variable the RETURN leaves out.
+        (
+            "cypher",
+            "MATCH (a:A) CALL { WITH a MATCH (a)-[r]->(b) WITH r, collect(b) AS bs \
+             RETURN bs ORDER BY r.w } RETURN bs",
+        ),
+        (
+            "cypher",
+            "MATCH (a:A) CALL { WITH a MATCH (a)-[r]->(b) RETURN b ORDER BY r.w } RETURN b",
+        ),
+        (
+            "cypher",
+            "MATCH (a:A) CALL { WITH a MATCH (a)-[r]->(b) RETURN r ORDER BY b.n } RETURN r",
+        ),
     ] {
         let result = run(&db, language, query);
         let typed = typed(&result);

@@ -345,7 +345,7 @@ impl super::Planner {
             // expressions, etc.). Register them as scalar so enclosing Apply
             // operators do not misinterpret them as raw node/edge IDs.
             for col in &columns {
-                self.scalar_columns.borrow_mut().insert(col.clone());
+                self.set_column_entity(col, None);
             }
 
             Ok((operator, columns))
@@ -382,7 +382,7 @@ impl super::Planner {
 
             // RETURN materializes all outputs; register as scalar.
             for col in &columns {
-                self.scalar_columns.borrow_mut().insert(col.clone());
+                self.set_column_entity(col, None);
             }
 
             // Skip ProjectOperator only when all projections are plain Column pass-throughs
@@ -471,6 +471,10 @@ impl super::Planner {
         let mut projections = Vec::with_capacity(capacity);
         let mut output_types = Vec::with_capacity(capacity);
         let mut output_columns = Vec::with_capacity(capacity);
+        // What the projected columns hold, recorded once every item is
+        // planned: an item may give the name of a variable that another one
+        // still reads (`WITH a AS b, b AS a`).
+        let mut kinds = Vec::with_capacity(project_projections.len());
 
         // When pass_through_input is set (e.g. LET clause), first pass through
         // all existing input columns so they remain accessible to downstream
@@ -494,21 +498,12 @@ impl super::Planner {
                     projections.push(ProjectExpr::Column(col_idx));
                     // Use Any for scalar variables so string/numeric values
                     // are not coerced to NodeId by the typed vector push.
-                    let list_kind = self.entity_list_columns.borrow().get(name).cloned();
-                    if let Some(kind) = list_kind {
-                        output_types.push(kind.logical_type());
-                        self.entity_list_columns
-                            .borrow_mut()
-                            .insert(col_name.clone(), kind);
-                    } else if self.scalar_columns.borrow().contains(name) {
-                        output_types.push(LogicalType::Any);
-                        self.scalar_columns.borrow_mut().insert(col_name.clone());
-                    } else if self.edge_columns.borrow().contains(name) {
-                        output_types.push(LogicalType::Edge);
-                        self.edge_columns.borrow_mut().insert(col_name.clone());
-                    } else {
-                        output_types.push(LogicalType::Node);
-                    }
+                    let kind = self.column_entity(name);
+                    output_types.push(
+                        kind.as_ref()
+                            .map_or(LogicalType::Any, EntityValue::logical_type),
+                    );
+                    kinds.push(kind);
                 }
                 LogicalExpression::Property { variable, property } => {
                     let col_idx = *variable_columns.get(variable).ok_or_else(|| {
@@ -526,13 +521,13 @@ impl super::Planner {
                         kind.as_ref()
                             .map_or(LogicalType::Any, |kind| kind.logical_type()),
                     );
-                    self.set_column_entity(&col_name, kind);
+                    kinds.push(kind);
                 }
                 LogicalExpression::Literal(value) => {
                     projections.push(ProjectExpr::Constant(value.clone()));
                     output_types.push(value_to_logical_type(value));
                     // Literals are scalar values
-                    self.scalar_columns.borrow_mut().insert(col_name.clone());
+                    kinds.push(None);
                 }
                 _ => {
                     // For complex expressions, use full expression evaluation
@@ -552,11 +547,15 @@ impl super::Planner {
                         kind.as_ref()
                             .map_or(LogicalType::Any, EntityValue::logical_type),
                     );
-                    self.set_column_entity(&col_name, kind);
+                    kinds.push(kind);
                 }
             }
 
             output_columns.push(col_name);
+        }
+        let projected = &output_columns[output_columns.len() - kinds.len()..];
+        for (column, kind) in projected.iter().zip(kinds) {
+            self.set_column_entity(column, kind);
         }
 
         let operator = Box::new(

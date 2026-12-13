@@ -934,7 +934,8 @@ impl super::Planner {
             Some(filter) => self.plan_filter(filter)?,
             None => self.plan_operator(outer_input)?,
         };
-        let (right_op, right_columns) = self.without_profiling(|| self.plan_operator(subquery))?;
+        let (right_op, right_columns) =
+            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
 
         // Semi/anti join only outputs left (outer) columns
         let output_columns = left_columns.clone();
@@ -1003,7 +1004,8 @@ impl super::Planner {
         remaining_predicate: Option<LogicalExpression>,
         input_writes: bool,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (right_op, right_columns) = self.without_profiling(|| self.plan_operator(subquery))?;
+        let (right_op, right_columns) =
+            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
 
         let output_columns = left_columns.to_vec();
 
@@ -2799,9 +2801,9 @@ fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
         LogicalOperator::Limit(limit) => binding_kind(&limit.input, variable),
         LogicalOperator::Skip(skip) => binding_kind(&skip.input, variable),
         LogicalOperator::Distinct(distinct) => binding_kind(&distinct.input, variable),
-        LogicalOperator::Join(join) => {
-            binding_kind(&join.left, variable).or_else(|| binding_kind(&join.right, variable))
-        }
+        LogicalOperator::Join(join) => join
+            .passed_on()
+            .find_map(|side| binding_kind(side, variable)),
         LogicalOperator::LeftJoin(join) => {
             binding_kind(&join.left, variable).or_else(|| binding_kind(&join.right, variable))
         }

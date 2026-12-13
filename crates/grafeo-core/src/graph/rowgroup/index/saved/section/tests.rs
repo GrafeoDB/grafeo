@@ -655,6 +655,80 @@ fn an_index_built_again_on_its_definition_rewrites_every_group() {
     }
 }
 
+/// A fresh index of `build` over the first group's docs, with the vectors
+/// [`docs`] gave them, for a store whose second group has no member left.
+fn built_on_the_first_group(build: Build) -> Arc<VectorIndexKind> {
+    let index = Arc::new(empty(build, 4));
+    let vectors = |id: NodeId| match vector(id.as_u64() - 1) {
+        Value::Vector(vector) => Some(vector),
+        _ => None,
+    };
+    for id in (1..=40).map(NodeId::new) {
+        index.insert(id, &vectors(id).expect("a doc's vector"), &vectors);
+    }
+    index
+}
+
+/// An index built again after every member of a row group left it has no
+/// piece of that group: the ones the image followed holds are of members the
+/// index does not have, and nothing touched the group in the new index.
+#[test]
+fn an_index_built_again_without_a_group_writes_no_piece_of_it() {
+    for build in BUILDS {
+        let (root, _) = docs(build);
+        let first = checkpoint(&root, None, 1);
+        for id in SECOND_GROUP..SECOND_GROUP + 40 {
+            immediately(
+                &root,
+                &DataOp::RemoveNodeProperty {
+                    id: NodeId::new(id),
+                    key: PropertyKey::new("emb"),
+                },
+            );
+        }
+        assert!(root.remove_vector_index("Doc", "emb"));
+        let index = built_on_the_first_group(build);
+        root.add_vector_index("Doc", "emb", Arc::clone(&index));
+        let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+        let (meta, restored, _) = restored(&second.image, build);
+        assert_eq!(meta.indexes[0].groups, vec![(0, 40)], "{build:?}");
+        assert_eq!(content(&restored), content(&index), "{build:?}");
+    }
+}
+
+/// A search through the index of such an image finds no node that lost the
+/// label: the second group's only doc, saved as an alias of doc 7, would come
+/// back with its old piece.
+#[test]
+fn a_search_after_an_index_was_built_again_finds_no_node_without_the_label() {
+    let root = Arc::new(RowGroupStore::new());
+    let index = Arc::new(empty(Build::Plain, 4));
+    root.add_vector_index("Doc", "emb", Arc::clone(&index));
+    for i in 0..40 {
+        insert(&root, 1 + i, i);
+    }
+    insert(&root, SECOND_GROUP, 6);
+    assert_eq!(alias_sets(&index), vec![(SECOND_GROUP, 7)]);
+    let first = checkpoint(&root, None, 1);
+    immediately(
+        &root,
+        &DataOp::RemoveNodeLabel {
+            id: NodeId::new(SECOND_GROUP),
+            label: ArcStr::from("Doc"),
+        },
+    );
+    // Settled, as the rows of an open are: a restore reads a row with a stamp again.
+    root.collect(root.current_epoch());
+    assert!(root.remove_vector_index("Doc", "emb"));
+    root.add_vector_index("Doc", "emb", built_on_the_first_group(Build::Plain));
+    let found = nearest(&root, &[6]);
+    let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+    restored_into(&root, &second.image);
+    assert_eq!(nearest(&root, &[6]), found);
+    assert_eq!(found[0][0], (7, 0.0));
+    assert!(found[0].iter().all(|(id, _)| *id != SECOND_GROUP));
+}
+
 /// A row group whose rows, keys, labels or settled versions changed while
 /// what the index holds of it did not keeps its pieces: a node of another
 /// label, a vector on it, a label added to a doc and a committed write

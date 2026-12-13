@@ -917,9 +917,8 @@ pub(super) fn write_index(
         .iter()
         .map(|id| id.as_u64() / ROWS_PER_GROUP)
         .collect();
-    if let Some((reusable, _)) = &reusable {
-        to_write.extend(reusable.meta.groups.iter().map(|(group, _)| *group));
-    }
+    // Not the groups of the image followed: one without a member now has no piece, also when
+    // nothing touched it (an index built again).
     to_write.sort_unstable();
     to_write.dedup();
     let mut groups: Vec<(u64, u64)> = Vec::new();

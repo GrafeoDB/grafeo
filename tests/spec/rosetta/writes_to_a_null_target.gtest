@@ -1,0 +1,58 @@
+# Rosetta: a SET, REMOVE or DELETE of a null target does nothing
+#
+# An OPTIONAL MATCH that finds nothing binds null; a write to it succeeds and
+# changes nothing, in GQL and Cypher: the row stays, its target null, and the
+# graph is as before. It failed with a type error.
+
+meta:
+  model: lpg
+  section: rosetta
+  title: Writes to a null target
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: set_a_property_of_null
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "OPTIONAL MATCH (a:Missing) SET a.x = 1 RETURN count(*) AS c"
+      cypher: "OPTIONAL MATCH (a:Missing) SET a.x = 1 RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1]
+      side_effects: {}
+
+  - name: remove_a_property_of_null
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "OPTIONAL MATCH (a:Missing) REMOVE a.name RETURN count(*) AS c"
+      cypher: "OPTIONAL MATCH (a:Missing) REMOVE a.name RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1]
+      side_effects: {}
+
+  - name: delete_null
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "OPTIONAL MATCH (a:Missing) DELETE a RETURN count(*) AS c"
+      cypher: "OPTIONAL MATCH (a:Missing) DELETE a RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1]
+      side_effects: {}
+
+  - name: detach_delete_null
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "OPTIONAL MATCH (a:Missing) DETACH DELETE a RETURN count(*) AS c"
+      cypher: "OPTIONAL MATCH (a:Missing) DETACH DELETE a RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1]
+      side_effects: {}

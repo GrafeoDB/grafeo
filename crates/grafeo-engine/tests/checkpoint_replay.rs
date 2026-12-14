@@ -686,6 +686,9 @@ mod tests {
             "no group the file holds is replayed again"
         );
 
+        // The file and its lock go with the last holder (the manager here too).
+        drop(scan);
+        drop(fm);
         drop(db);
         let names = open(&path)
             .session()

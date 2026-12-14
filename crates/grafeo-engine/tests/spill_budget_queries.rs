@@ -19,8 +19,9 @@ use grafeo_engine::{Config, GrafeoDB};
 const MIB: usize = 1024 * 1024;
 
 /// A sort that materializes all its rows: no `LIMIT`, which a top-k rewrite would keep to its
-/// k rows; the test takes the first five itself.
-const SORT: &str = "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC";
+/// k rows. The skip leaves five, so the result stays small (the result counts against the query
+/// memory limit too).
+const SORT: &str = "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199995";
 
 fn sort_rows(db: &GrafeoDB) -> Result<Vec<Vec<Value>>, Error> {
     db.execute(SORT).map(|result| result.rows()[..5].to_vec())

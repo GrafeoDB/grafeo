@@ -163,9 +163,9 @@ impl ExpandOperator {
         }
     }
 
-    /// Sets the chunk capacity.
+    /// Sets the chunk capacity, at least 1 row.
     pub fn with_chunk_capacity(mut self, capacity: usize) -> Self {
-        self.chunk_capacity = capacity;
+        self.chunk_capacity = capacity.max(1);
         self
     }
 
@@ -330,8 +330,7 @@ impl ExpandOperator {
             self.current_edge_idx = 0;
             return Ok(true);
         }
-        let source_id = col
-            .get_node_id(self.current_row)
+        let source_id = super::node_at(col, self.current_row)?
             .ok_or_else(|| OperatorError::Internal("Expected node ID in source column".into()))?;
 
         let target = match &self.target {

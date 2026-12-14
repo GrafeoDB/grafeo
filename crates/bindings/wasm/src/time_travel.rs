@@ -12,7 +12,9 @@ use wasm_bindgen::prelude::*;
 use grafeo_common::types::{EpochId, Timestamp};
 use grafeo_engine::{AsOfView as EngineAsOfView, HistoryRetention, TimePoint};
 
-use crate::{Database, database_error, js_error, raw_result_to_js, rows_to_js};
+use crate::{Database, database_error, js_error};
+#[cfg(feature = "gql")]
+use crate::{raw_result_to_js, rows_to_js};
 
 const POINT_TYPES: &str =
     "a point in time is a bigint (an epoch), a Date (a time) or { ago: milliseconds }";
@@ -153,6 +155,7 @@ impl Database {
     /// # Errors
     ///
     /// As `epochAsOf`, and the query's errors.
+    #[cfg(feature = "gql")]
     #[wasm_bindgen(js_name = "executeAsOf")]
     pub fn execute_as_of(
         &self,
@@ -194,6 +197,7 @@ impl AsOfView {
         }
     }
 
+    #[cfg(feature = "gql")]
     fn run(
         &self,
         query: &str,
@@ -233,6 +237,7 @@ impl AsOfView {
     ///
     /// The query's errors, an error for a query that writes, and after
     /// `close()`.
+    #[cfg(feature = "gql")]
     pub fn execute(&self, query: &str) -> Result<JsValue, JsValue> {
         rows_to_js(&self.run(query, None)?)
     }
@@ -242,6 +247,7 @@ impl AsOfView {
     /// # Errors
     ///
     /// As `execute`, and for parameters that are not an object.
+    #[cfg(feature = "gql")]
     #[wasm_bindgen(js_name = "executeWithParams")]
     pub fn execute_with_params(&self, query: &str, params: JsValue) -> Result<JsValue, JsValue> {
         rows_to_js(&self.run(query, Some(params))?)
@@ -253,6 +259,7 @@ impl AsOfView {
     /// # Errors
     ///
     /// As `execute`.
+    #[cfg(feature = "gql")]
     #[wasm_bindgen(js_name = "executeRaw")]
     pub fn execute_raw(&self, query: &str) -> Result<JsValue, JsValue> {
         raw_result_to_js(&self.run(query, None)?)

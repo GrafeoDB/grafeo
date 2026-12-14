@@ -613,7 +613,12 @@ pub(crate) fn commit_copy<S: RootStore>(
         return Err(Error::Internal(message));
     };
     for op in source.copied(epoch) {
-        if let Err(error) = target.apply(&op, Writer::Replay { epoch }) {
+        let applied = op.and_then(|op| {
+            target
+                .apply(&op, Writer::Replay { epoch })
+                .map_err(|error| Error::Internal(error.to_string()))
+        });
+        if let Err(error) = applied {
             let message = format!("a logged copy into {dest} did not apply: {error}");
             manager.poison(&message);
             return Err(Error::Internal(message));

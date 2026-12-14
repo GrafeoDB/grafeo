@@ -7,9 +7,8 @@
 //! to multiple GB at million-vector scale).
 //!
 //! v2 stores topology in a flat, `Bytes`-backed byte format with a
-//! sorted page index for O(log n) neighbor-list lookup. Phase 7a
-//! delivers only the byte format and round-trip codec — Phase 7c wires
-//! it into a zero-copy [`super::HnswIndex`] accessor.
+//! sorted page index. [`deserialize_topology`] reads it back into the
+//! heap form an [`super::HnswIndex`] restores.
 //!
 //! ## Layout
 //!
@@ -36,12 +35,6 @@
 //!             4 bytes: n_neighbors u32
 //!             n_neighbors * 8 bytes: neighbor NodeIds (u64 LE)
 //! ```
-//!
-//! The page index is "paged" in the page-cache sense: at 16 bytes per
-//! node, 1M nodes occupies 16 MB, which the OS will demand-page from
-//! mmap as the binary search descends. The payload region is also
-//! paged but unaligned — Phase 7c may revisit alignment if measured
-//! page-fault counts justify it (see ARCHITECTURE.md vmcache exit).
 
 use bytes::Bytes;
 
@@ -220,7 +213,7 @@ pub fn serialize_topology(
 }
 
 /// Deserializes a v2 paged topology buffer into the heap representation
-/// expected by [`super::HnswIndex::restore_topology`].
+/// expected by `HnswIndex::restore_topology`.
 ///
 /// The output `node_data` is sorted ascending by NodeId (preserved from
 /// the on-disk page index).
@@ -356,7 +349,20 @@ pub fn deserialize_topology(
         let offset_usize = usize::try_from(offset).map_err(|_| PagedTopologyError::SizeOverflow)?;
 
         let payload = &data[payload_start..];
-        let layers = decode_node_payload(payload, offset_usize, id)?;
+        // A node's entry ends where the next one starts: its levels read no
+        // further (the offsets rise and lie within the payload, checked above).
+        let end = if i + 1 < n_nodes {
+            let next = HEADER_SIZE + (i + 1) * INDEX_ENTRY_SIZE + 8;
+            let next_offset = u64::from_le_bytes(
+                data[next..next + 8]
+                    .try_into()
+                    .expect("slice length 8 fits u64 array"),
+            );
+            usize::try_from(next_offset).map_err(|_| PagedTopologyError::SizeOverflow)?
+        } else {
+            payload.len()
+        };
+        let layers = decode_node_payload(&payload[..end], offset_usize, id)?;
         node_data.push((NodeId::new(id), layers));
     }
 
@@ -377,7 +383,9 @@ fn decode_node_payload(
             .expect("slice length 4 fits u32 array"),
     );
     let mut cursor = offset + 4;
-    let mut layers: Vec<Vec<NodeId>> = Vec::with_capacity(n_levels as usize);
+    // A damaged count reserves no more levels than the node's bytes have headers for.
+    let headers = (payload.len() - cursor) / 4;
+    let mut layers: Vec<Vec<NodeId>> = Vec::with_capacity((n_levels as usize).min(headers));
 
     for level in 0..n_levels {
         if payload.len() < cursor + 4 {
@@ -423,350 +431,6 @@ fn decode_node_payload(
 
     Ok(layers)
 }
-
-// ── MmapTopology: zero-allocation Bytes-backed reader (Phase 7c-1) ──
-
-/// Bytes-backed view of a v2 paged HNSW topology.
-///
-/// Unlike [`deserialize_topology`] which reconstructs a heap
-/// `Vec<(NodeId, Vec<Vec<NodeId>>)>`, [`MmapTopology`] holds the raw
-/// [`Bytes`] buffer and answers neighbor-list queries directly via
-/// binary search + payload-offset reads. No per-query allocation.
-///
-/// # Heap footprint
-///
-/// Just the struct itself (a few words) plus the [`Bytes`] refcount.
-/// The actual topology data lives in whatever the [`Bytes`] is backed
-/// by — typically an mmap of the `.grafeo` container, in which case
-/// this struct adds zero data heap.
-///
-/// # Lookup cost
-///
-/// - `contains`, `neighbors_at`: O(log n) binary search on the page
-///   index, then O(layer) linear scan to skip past prior layers in the
-///   payload.
-/// - `entry_point`, `max_level`, `len`: O(1) (cached).
-///
-/// # Concurrency
-///
-/// `MmapTopology` is `Send + Sync` because [`Bytes`] is. Multiple
-/// search threads may share an `Arc<MmapTopology>` and call
-/// [`Self::neighbors_at`] concurrently with no locking.
-#[derive(Clone)]
-pub struct MmapTopology {
-    data: Bytes,
-    n_nodes: usize,
-    payload_start: usize,
-    entry_point: Option<NodeId>,
-    max_level: usize,
-}
-
-impl MmapTopology {
-    /// Builds a [`MmapTopology`] view over a v2 paged buffer.
-    ///
-    /// Validates the header and index region size but does NOT
-    /// eagerly read the page-index entries — those are read on demand
-    /// during binary search. v1 bincode buffers are rejected; callers
-    /// must route v1 buffers through [`deserialize_topology`] (which
-    /// does not exist for v1) or fall back to the section-level v1 path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PagedTopologyError`] if the buffer is malformed:
-    /// missing/wrong magic, unsupported version, or truncated header.
-    ///
-    /// # Panics
-    ///
-    /// Internal `expect` calls assert that fixed-size byte slice
-    /// conversions succeed; the slice indices are pre-validated against
-    /// `data.len()` so these cannot fail.
-    pub fn from_bytes(data: Bytes) -> Result<Self, PagedTopologyError> {
-        if data.len() < HEADER_SIZE {
-            return Err(PagedTopologyError::TruncatedHeader);
-        }
-        if &data[0..4] != MAGIC {
-            return Err(PagedTopologyError::BadMagic);
-        }
-        let version = data[4];
-        if version != VERSION {
-            return Err(PagedTopologyError::UnsupportedVersion(version));
-        }
-        let has_entry_point = data[5];
-        if has_entry_point > 1 {
-            return Err(PagedTopologyError::InvalidEntryPointFlag(has_entry_point));
-        }
-
-        let n_nodes_u64 = u64::from_le_bytes(
-            data[8..16]
-                .try_into()
-                .expect("slice length 8 fits u64 array"),
-        );
-        let n_nodes = usize::try_from(n_nodes_u64).map_err(|_| PagedTopologyError::SizeOverflow)?;
-
-        let max_level_u32 = u32::from_le_bytes(
-            data[16..20]
-                .try_into()
-                .expect("slice length 4 fits u32 array"),
-        );
-        let max_level =
-            usize::try_from(max_level_u32).map_err(|_| PagedTopologyError::SizeOverflow)?;
-
-        let entry_raw = u64::from_le_bytes(
-            data[24..32]
-                .try_into()
-                .expect("slice length 8 fits u64 array"),
-        );
-        let entry_point = if has_entry_point == 1 {
-            Some(NodeId::new(entry_raw))
-        } else {
-            None
-        };
-
-        let index_size = n_nodes
-            .checked_mul(INDEX_ENTRY_SIZE)
-            .ok_or(PagedTopologyError::SizeOverflow)?;
-        let payload_start = HEADER_SIZE
-            .checked_add(index_size)
-            .ok_or(PagedTopologyError::SizeOverflow)?;
-        if data.len() < payload_start {
-            return Err(PagedTopologyError::TruncatedIndex {
-                expected: index_size,
-                actual: data.len().saturating_sub(HEADER_SIZE),
-            });
-        }
-
-        Ok(Self {
-            data,
-            n_nodes,
-            payload_start,
-            entry_point,
-            max_level,
-        })
-    }
-
-    /// Returns the entry point recorded in the topology header.
-    #[must_use]
-    pub fn entry_point(&self) -> Option<NodeId> {
-        self.entry_point
-    }
-
-    /// Returns the maximum layer recorded in the topology header.
-    #[must_use]
-    pub fn max_level(&self) -> usize {
-        self.max_level
-    }
-
-    /// Returns the number of nodes in the topology.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.n_nodes
-    }
-
-    /// Returns true if the topology has no nodes.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.n_nodes == 0
-    }
-
-    /// Returns true if `node` is present in the page index.
-    #[must_use]
-    pub fn contains(&self, node: NodeId) -> bool {
-        self.payload_offset_for(node).is_some()
-    }
-
-    /// Returns an iterator over the neighbors of `node` at the given
-    /// `layer`, or `None` if the node is not present or `layer`
-    /// exceeds the node's level count.
-    ///
-    /// The iterator reads `u64` neighbor IDs directly from the
-    /// underlying [`Bytes`] slice; no allocation per call.
-    ///
-    /// # Panics
-    ///
-    /// Internal `expect` calls assert that fixed-size byte slice
-    /// conversions succeed; the cursor is bounds-checked before each
-    /// such conversion so they cannot fail.
-    #[must_use]
-    pub fn neighbors_at(&self, node: NodeId, layer: usize) -> Option<NeighborsIter<'_>> {
-        let payload_off = self.payload_offset_for(node)?;
-        let payload = &self.data[self.payload_start..];
-        let payload_off_usize = usize::try_from(payload_off).ok()?;
-
-        // Read n_levels from payload[off..off+4].
-        if payload.len() < payload_off_usize + 4 {
-            return None;
-        }
-        let n_levels = u32::from_le_bytes(
-            payload[payload_off_usize..payload_off_usize + 4]
-                .try_into()
-                .expect("slice length 4 fits u32 array"),
-        );
-        let n_levels_usize = usize::try_from(n_levels).ok()?;
-        if layer >= n_levels_usize {
-            return None;
-        }
-
-        // Skip past layers 0..layer to reach the target layer's entry.
-        let mut cursor = payload_off_usize + 4;
-        for _ in 0..layer {
-            if payload.len() < cursor + 4 {
-                return None;
-            }
-            let n_neighbors = u32::from_le_bytes(
-                payload[cursor..cursor + 4]
-                    .try_into()
-                    .expect("slice length 4 fits u32 array"),
-            );
-            cursor += 4;
-            let n_neighbors_usize = usize::try_from(n_neighbors).ok()?;
-            let bytes = n_neighbors_usize.checked_mul(8)?;
-            cursor = cursor.checked_add(bytes)?;
-        }
-
-        // Now cursor points at the target layer's n_neighbors header.
-        if payload.len() < cursor + 4 {
-            return None;
-        }
-        let n_neighbors = u32::from_le_bytes(
-            payload[cursor..cursor + 4]
-                .try_into()
-                .expect("slice length 4 fits u32 array"),
-        );
-        cursor += 4;
-        let n_neighbors_usize = usize::try_from(n_neighbors).ok()?;
-        let bytes = n_neighbors_usize.checked_mul(8)?;
-        let end = cursor.checked_add(bytes)?;
-        if payload.len() < end {
-            return None;
-        }
-
-        Some(NeighborsIter {
-            bytes: &payload[cursor..end],
-            remaining: n_neighbors_usize,
-        })
-    }
-
-    /// Iterates every NodeId in the page index, in sorted order.
-    ///
-    /// Used by checkpoint paths that need to walk the whole topology
-    /// (e.g. re-serializing an mmap-backed index for snapshot).
-    pub fn iter_node_ids(&self) -> NodeIdIter<'_> {
-        NodeIdIter {
-            data: &self.data,
-            position: 0,
-            n_nodes: self.n_nodes,
-        }
-    }
-
-    /// Binary searches the page index for `node`, returning its
-    /// payload offset on hit.
-    fn payload_offset_for(&self, node: NodeId) -> Option<u64> {
-        let target = node.as_u64();
-        let mut lo: usize = 0;
-        let mut hi: usize = self.n_nodes;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let entry_start = HEADER_SIZE + mid * INDEX_ENTRY_SIZE;
-            let id = u64::from_le_bytes(
-                self.data[entry_start..entry_start + 8]
-                    .try_into()
-                    .expect("slice length 8 fits u64 array"),
-            );
-            match id.cmp(&target) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    let off = u64::from_le_bytes(
-                        self.data[entry_start + 8..entry_start + 16]
-                            .try_into()
-                            .expect("slice length 8 fits u64 array"),
-                    );
-                    return Some(off);
-                }
-            }
-        }
-        None
-    }
-}
-
-impl std::fmt::Debug for MmapTopology {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MmapTopology")
-            .field("n_nodes", &self.n_nodes)
-            .field("max_level", &self.max_level)
-            .field("entry_point", &self.entry_point)
-            .field("data_len", &self.data.len())
-            .finish()
-    }
-}
-
-/// Zero-allocation iterator over a node's neighbors at a given layer.
-///
-/// Yields [`NodeId`] values by reading 8-byte little-endian chunks from
-/// a [`Bytes`] slice held by [`MmapTopology`].
-pub struct NeighborsIter<'a> {
-    bytes: &'a [u8],
-    remaining: usize,
-}
-
-impl Iterator for NeighborsIter<'_> {
-    type Item = NodeId;
-
-    fn next(&mut self) -> Option<NodeId> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let raw = u64::from_le_bytes(
-            self.bytes[..8]
-                .try_into()
-                .expect("slice length 8 fits u64 array"),
-        );
-        self.bytes = &self.bytes[8..];
-        self.remaining -= 1;
-        Some(NodeId::new(raw))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl ExactSizeIterator for NeighborsIter<'_> {}
-
-/// Iterator over [`NodeId`]s in an [`MmapTopology`]'s page index.
-///
-/// Yields each node id in sorted (page-index) order. Backed by a slice
-/// view; allocates nothing per step.
-pub struct NodeIdIter<'a> {
-    data: &'a [u8],
-    position: usize,
-    n_nodes: usize,
-}
-
-impl Iterator for NodeIdIter<'_> {
-    type Item = NodeId;
-
-    fn next(&mut self) -> Option<NodeId> {
-        if self.position >= self.n_nodes {
-            return None;
-        }
-        let entry_start = HEADER_SIZE + self.position * INDEX_ENTRY_SIZE;
-        let id = u64::from_le_bytes(
-            self.data[entry_start..entry_start + 8]
-                .try_into()
-                .expect("slice length 8 fits u64 array"),
-        );
-        self.position += 1;
-        Some(NodeId::new(id))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.n_nodes - self.position;
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for NodeIdIter<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -892,6 +556,39 @@ mod tests {
         assert!(matches!(err, PagedTopologyError::UnsortedPageIndex { .. }));
     }
 
+    /// A level count past the payload is refused as a truncated level, with
+    /// no reservation for the levels it claims.
+    #[test]
+    fn a_level_count_past_the_payload_is_refused_without_its_allocation() {
+        let original = vec![(NodeId::new(1), vec![vec![]])];
+        let mut bytes = serialize_topology(None, 0, &original);
+        let levels = HEADER_SIZE + INDEX_ENTRY_SIZE;
+        bytes[levels..levels + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = deserialize_topology(Bytes::from(bytes)).expect_err("must reject the count");
+        assert_eq!(
+            err,
+            PagedTopologyError::TruncatedLevelHeader { node: 1, level: 1 }
+        );
+    }
+
+    /// A level count that runs into the next node's bytes is refused as a
+    /// truncated level, not read from the next node.
+    #[test]
+    fn a_level_count_into_the_next_node_is_refused() {
+        let original = vec![
+            (NodeId::new(1), vec![vec![]]),
+            (NodeId::new(2), vec![vec![]]),
+        ];
+        let mut bytes = serialize_topology(None, 0, &original);
+        let levels = HEADER_SIZE + 2 * INDEX_ENTRY_SIZE;
+        bytes[levels..levels + 4].copy_from_slice(&2_u32.to_le_bytes());
+        let err = deserialize_topology(Bytes::from(bytes)).expect_err("must reject the count");
+        assert_eq!(
+            err,
+            PagedTopologyError::TruncatedLevelHeader { node: 1, level: 1 }
+        );
+    }
+
     #[test]
     fn hans_payload_offset_out_of_range_rejected() {
         let original = vec![(NodeId::new(1), vec![vec![]])];
@@ -951,149 +648,5 @@ mod tests {
             v2.len(),
             v1.len()
         );
-    }
-
-    // ── MmapTopology zero-allocation reader (Phase 7c-1) ────────────
-
-    fn build_topology() -> Vec<(NodeId, Vec<Vec<NodeId>>)> {
-        // Sorted by NodeId. Mix of layer counts and neighbor counts.
-        vec![
-            (
-                NodeId::new(10),
-                vec![
-                    vec![NodeId::new(20), NodeId::new(30)],
-                    vec![NodeId::new(40)],
-                ],
-            ),
-            (NodeId::new(20), vec![vec![NodeId::new(10)]]),
-            (
-                NodeId::new(30),
-                vec![
-                    vec![NodeId::new(10), NodeId::new(20), NodeId::new(40)],
-                    vec![],
-                    vec![NodeId::new(20)],
-                ],
-            ),
-            (NodeId::new(40), vec![vec![]]),
-        ]
-    }
-
-    #[test]
-    fn alix_mmap_topology_header_round_trips() {
-        let nodes = build_topology();
-        let bytes = serialize_topology(Some(NodeId::new(10)), 2, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-        assert_eq!(topo.len(), 4);
-        assert!(!topo.is_empty());
-        assert_eq!(topo.entry_point(), Some(NodeId::new(10)));
-        assert_eq!(topo.max_level(), 2);
-    }
-
-    #[test]
-    fn gus_mmap_topology_neighbors_match_heap_round_trip() {
-        let nodes = build_topology();
-        let bytes = serialize_topology(Some(NodeId::new(10)), 2, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        for (id, layers) in &nodes {
-            for (layer, expected) in layers.iter().enumerate() {
-                let actual: Vec<NodeId> = topo
-                    .neighbors_at(*id, layer)
-                    .expect("neighbors present")
-                    .collect();
-                assert_eq!(&actual, expected, "node {id:?} layer {layer}");
-            }
-        }
-    }
-
-    #[test]
-    fn vincent_mmap_topology_unknown_node_returns_none() {
-        let nodes = build_topology();
-        let bytes = serialize_topology(Some(NodeId::new(10)), 2, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        assert!(!topo.contains(NodeId::new(999)));
-        assert!(topo.neighbors_at(NodeId::new(999), 0).is_none());
-    }
-
-    #[test]
-    fn jules_mmap_topology_layer_out_of_range_returns_none() {
-        let nodes = build_topology();
-        let bytes = serialize_topology(Some(NodeId::new(10)), 2, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        // Node 20 only has 1 layer. Layer 1 should be None.
-        assert!(topo.neighbors_at(NodeId::new(20), 1).is_none());
-        // Node 40 has an empty layer 0; that should yield an empty
-        // iterator, not None.
-        let layer0: Vec<NodeId> = topo
-            .neighbors_at(NodeId::new(40), 0)
-            .expect("layer 0 exists")
-            .collect();
-        assert!(layer0.is_empty(), "{layer0:?}");
-    }
-
-    #[test]
-    fn mia_mmap_topology_iterator_size_hint_is_exact() {
-        let nodes = build_topology();
-        let bytes = serialize_topology(Some(NodeId::new(10)), 2, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let iter = topo.neighbors_at(NodeId::new(30), 0).expect("layer 0");
-        let (lower, upper) = iter.size_hint();
-        assert_eq!(lower, 3);
-        assert_eq!(upper, Some(3));
-        assert_eq!(iter.count(), 3);
-    }
-
-    #[test]
-    fn shosanna_mmap_topology_no_per_query_allocation() {
-        // Build a topology with 1000 nodes, each with 16 neighbors at
-        // layer 0. Iterate every node's layer 0 — the iterator must
-        // reach exhaustion via 16 next() calls each, yielding 16k
-        // NodeIds total without ever allocating.
-        let base = 1u64 << 20;
-        let nodes: Vec<_> = (0..1000u64)
-            .map(|i| {
-                (
-                    NodeId::new(base + i),
-                    vec![
-                        (0..16u64)
-                            .map(|j| NodeId::new(base + (i + j) % 1000))
-                            .collect::<Vec<_>>(),
-                    ],
-                )
-            })
-            .collect();
-        let bytes = serialize_topology(Some(NodeId::new(base)), 0, &nodes);
-        let topo = MmapTopology::from_bytes(Bytes::from(bytes)).expect("from_bytes");
-
-        let mut total = 0usize;
-        for (id, _) in &nodes {
-            let iter = topo.neighbors_at(*id, 0).expect("layer 0 present");
-            total += iter.count();
-        }
-        assert_eq!(total, 16_000);
-    }
-
-    #[test]
-    fn beatrix_mmap_topology_rejects_bad_magic() {
-        let mut bytes = serialize_topology(None, 0, &[]);
-        bytes[0] = b'X';
-        let err = MmapTopology::from_bytes(Bytes::from(bytes)).expect_err("must reject bad magic");
-        assert_eq!(err, PagedTopologyError::BadMagic);
-    }
-
-    #[test]
-    fn butch_mmap_topology_rejects_truncated_index() {
-        // Manufacture a header that says n_nodes=5 but the buffer is
-        // truncated right after the header — index region missing.
-        let mut bytes = serialize_topology(None, 0, &[]);
-        // Patch n_nodes from 0 to 5.
-        let n = 5u64;
-        bytes[8..16].copy_from_slice(&n.to_le_bytes());
-        let err =
-            MmapTopology::from_bytes(Bytes::from(bytes)).expect_err("must reject truncated index");
-        assert!(matches!(err, PagedTopologyError::TruncatedIndex { .. }));
     }
 }

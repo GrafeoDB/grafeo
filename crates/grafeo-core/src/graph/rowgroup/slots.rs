@@ -1,141 +1,138 @@
-//! Values by row of one row group, held from the vector of its first row on.
+//! Values by row of one row group, in a page per vector of rows.
 //!
-//! A row group's dense per-row structures (hot property values, edge ends,
-//! adjacency offsets) are indexed by row. Held from row 0, the slots of the
-//! rows below the group's first live row stay allocated after those rows are
-//! deleted, and a rewrite that takes new ids allocates them again.
-//! [`GroupRows`] holds a structure from the vector of its first row instead,
-//! so those rows cost nothing, and [`GroupRows::trim_front`] gives the slots
-//! of a dead head back once the rows below a vector are gone.
+//! A row group's dense per-row structures (hot property values, edge ends)
+//! are indexed by row. Held as one vector from the group's first row, the
+//! slots of rows cleared between live rows stay allocated until the group
+//! drops, and a rewrite that takes new ids allocates more. [`GroupRows`]
+//! holds a page per vector of [`VECTOR_ROWS`] rows instead: a vector without
+//! a page costs nothing, and [`GroupRows::free_pages`] gives back the pages of
+//! vectors left without rows, wherever they are in the group.
 
 use super::versions::VECTOR_ROWS;
 
-/// The first row of the vector that holds `row`.
-pub(super) const fn vector_start(row: usize) -> usize {
-    row - row % VECTOR_ROWS
-}
-
-/// Whether a structure that holds rows from `first_row` on gives back the
-/// rows below `head`, the group's first vector with a row in any version:
-/// once at least one whole vector below it is dead (both are multiples of
-/// [`VECTOR_ROWS`]), so the dead slots it keeps stay under one vector. The
-/// trim copies the rows it keeps, at most a group's.
-pub(super) const fn trims(first_row: usize, head: usize) -> bool {
-    head > first_row
-}
-
-/// Values by row of one row group, held from the vector of its first row on:
-/// the rows below `first_row` hold none and cost nothing. `first_row` is a
-/// multiple of [`VECTOR_ROWS`].
-#[derive(Debug, Clone)]
+/// Values by row of one row group, a page per vector of [`VECTOR_ROWS`]
+/// rows: page `v` holds the rows of vector `v` from its first row up to the
+/// highest row put in it, and an empty page holds none and costs nothing.
+/// Not `Clone`: a clone's pages get new capacities, which `bytes` would not
+/// follow.
+#[derive(Debug)]
 pub(super) struct GroupRows<T> {
-    first_row: usize,
-    values: Vec<T>,
+    pages: Vec<Vec<T>>,
+    /// The heap bytes of the page list and the pages, kept as they change.
+    bytes: usize,
 }
 
 impl<T> Default for GroupRows<T> {
     fn default() -> Self {
         Self {
-            first_row: 0,
-            values: Vec::new(),
+            pages: Vec::new(),
+            bytes: 0,
         }
     }
 }
 
 impl<T: Clone> GroupRows<T> {
-    /// The value at `row`, `None` below the first row held or past the end.
+    /// The value at `row`, `None` in a vector without a page or past the
+    /// highest row put in its page.
     #[inline]
     pub(super) fn get(&self, row: usize) -> Option<&T> {
-        self.values.get(row.checked_sub(self.first_row)?)
+        self.pages.get(row / VECTOR_ROWS)?.get(row % VECTOR_ROWS)
     }
 
     /// The value at `row`, which it holds.
     #[inline]
     pub(super) fn at(&self, row: usize) -> &T {
-        &self.values[row - self.first_row]
+        &self.pages[row / VECTOR_ROWS][row % VECTOR_ROWS]
     }
 
-    /// The value at `row` to change, `None` below the first row held or past
-    /// the end.
+    /// The value at `row` to change, `None` where [`get`](Self::get) has
+    /// none.
     #[inline]
     pub(super) fn get_mut(&mut self, row: usize) -> Option<&mut T> {
-        self.values.get_mut(row.checked_sub(self.first_row)?)
+        self.pages
+            .get_mut(row / VECTOR_ROWS)?
+            .get_mut(row % VECTOR_ROWS)
     }
 
-    /// Sets the value at `row`, filling the rows between the held ones and
-    /// `row` with `filler`. An empty holder starts at the vector of `row`; a
-    /// row below the start moves the start down to its vector, with fillers in
-    /// front (one copy of the held values).
+    /// Sets the value at `row`, filling the rows of its page between the
+    /// highest one held and `row` with `filler`; the first put in a vector
+    /// starts its page.
     pub(super) fn put(&mut self, row: usize, value: T, filler: T) {
-        if self.values.is_empty() {
-            self.first_row = vector_start(row);
-        } else if row < self.first_row {
-            let start = vector_start(row);
-            let mut moved = Vec::with_capacity(self.first_row - start + self.values.len());
-            moved.resize(self.first_row - start, filler.clone());
-            moved.append(&mut self.values);
-            self.values = moved;
-            self.first_row = start;
+        let (vector, at) = (row / VECTOR_ROWS, row % VECTOR_ROWS);
+        if vector >= self.pages.len() {
+            let before = self.list_bytes();
+            self.pages.resize_with(vector + 1, Vec::new);
+            self.bytes = self.bytes - before + self.list_bytes();
         }
-        let at = row - self.first_row;
-        if at >= self.values.len() {
-            self.values.resize(at, filler);
-            self.values.push(value);
+        let page = &mut self.pages[vector];
+        let before = page.capacity();
+        if at >= page.len() {
+            page.resize(at, filler);
+            page.push(value);
         } else {
-            self.values[at] = value;
+            page[at] = value;
         }
+        self.bytes += (page.capacity() - before) * std::mem::size_of::<T>();
     }
 
-    /// The first row held: a multiple of [`VECTOR_ROWS`].
+    /// The pages held, ascending, each with the first row of its vector.
+    pub(super) fn pages(&self) -> impl Iterator<Item = (usize, &[T])> + '_ {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| !page.is_empty())
+            .map(|(vector, page)| (vector * VECTOR_ROWS, page.as_slice()))
+    }
+
+    /// The values of `row`'s page from `row` on: empty in a vector without
+    /// a page or past its highest row. A word of 64 rows never crosses a
+    /// page ([`VECTOR_ROWS`] is a multiple of 64).
     #[inline]
-    pub(super) fn first_row(&self) -> usize {
-        self.first_row
+    pub(super) fn run_from(&self, row: usize) -> &[T] {
+        self.pages
+            .get(row / VECTOR_ROWS)
+            .and_then(|page| page.get(row % VECTOR_ROWS..))
+            .unwrap_or(&[])
     }
 
-    /// One past the last row held (the first row held when it holds none).
-    #[cfg(test)]
-    fn end(&self) -> usize {
-        self.first_row + self.values.len()
-    }
-
-    /// The values of the rows `first_row()..end()`, in row order.
-    #[inline]
-    pub(super) fn as_slice(&self) -> &[T] {
-        &self.values
-    }
-
-    /// Drops the rows below `row` (a multiple of [`VECTOR_ROWS`]; at or past
-    /// the end, every row) into a new allocation of exactly the rest, so their
-    /// memory leaves the heap; returns the heap bytes freed.
-    pub(super) fn trim_front(&mut self, row: usize) -> usize {
-        debug_assert_eq!(row % VECTOR_ROWS, 0, "a trim keeps whole vectors");
-        if row <= self.first_row {
-            return 0;
+    /// Frees the pages of the vectors `vectors` names, a bit per vector; a
+    /// holder left without pages holds no page list either. Returns the heap
+    /// bytes freed.
+    pub(super) fn free_pages(&mut self, vectors: u32) -> usize {
+        let before = self.bytes;
+        let mut mask = vectors;
+        while mask != 0 {
+            let vector = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(page) = self.pages.get_mut(vector) {
+                *page = Vec::new();
+            }
         }
-        let before = self.heap_bytes();
-        let cut = (row - self.first_row).min(self.values.len());
-        let mut kept = Vec::with_capacity(self.values.len() - cut);
-        kept.extend(self.values.drain(cut..));
-        self.values = kept;
-        self.first_row = row;
-        before - self.heap_bytes()
-    }
-
-    /// Gives back the rows below `head` when they are due (see [`trims`]);
-    /// returns the heap bytes freed.
-    pub(super) fn trim_dead_head(&mut self, head: usize) -> usize {
-        if trims(self.first_row, head) {
-            self.trim_front(head)
-        } else {
-            0
+        while self.pages.last().is_some_and(Vec::is_empty) {
+            self.pages.pop();
         }
+        if self.pages.is_empty() {
+            self.pages = Vec::new();
+        }
+        self.bytes = self.list_bytes()
+            + self
+                .pages
+                .iter()
+                .map(|page| page.capacity() * std::mem::size_of::<T>())
+                .sum::<usize>();
+        before - self.bytes
     }
 
-    /// The heap bytes of the values: the allocation's capacity, which is what
-    /// the process holds.
+    /// The heap bytes of the page list and the pages: their capacities,
+    /// which is what the process holds.
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        self.values.capacity() * std::mem::size_of::<T>()
+        self.bytes
+    }
+
+    /// The heap bytes of the page list alone.
+    fn list_bytes(&self) -> usize {
+        self.pages.capacity() * std::mem::size_of::<Vec<T>>()
     }
 }
 
@@ -143,44 +140,59 @@ impl<T: Clone> GroupRows<T> {
 mod tests {
     use super::*;
 
+    /// The heap bytes by a walk of the page list and every page.
+    fn walked<T>(rows: &GroupRows<T>) -> usize {
+        rows.pages.capacity() * std::mem::size_of::<Vec<T>>()
+            + rows
+                .pages
+                .iter()
+                .map(|page| page.capacity() * std::mem::size_of::<T>())
+                .sum::<usize>()
+    }
+
     #[test]
     fn an_empty_holder_has_nothing_and_costs_nothing() {
         let rows = GroupRows::<u64>::default();
         assert_eq!(rows.get(0), None);
         assert_eq!(rows.get(VECTOR_ROWS * 3), None);
-        assert_eq!(rows.as_slice(), &[] as &[u64]);
+        assert_eq!(rows.pages().count(), 0);
+        assert_eq!(rows.run_from(0), &[] as &[u64]);
         assert_eq!(rows.heap_bytes(), 0);
     }
 
     #[test]
-    fn the_first_put_starts_at_the_vector_of_its_row() {
+    fn a_put_starts_the_page_of_its_vector_alone() {
         let mut rows = GroupRows::default();
         let row = 3 * VECTOR_ROWS + 17;
         rows.put(row, 7_u64, 0);
-        assert_eq!(rows.first_row(), 3 * VECTOR_ROWS);
-        assert_eq!(rows.end(), row + 1);
         assert_eq!(rows.get(row), Some(&7));
-        assert_eq!(
-            rows.get(3 * VECTOR_ROWS),
-            Some(&0),
-            "a filler in the vector"
+        assert_eq!(rows.get(3 * VECTOR_ROWS), Some(&0), "a filler in its page");
+        assert_eq!(rows.get(3 * VECTOR_ROWS - 1), None, "no page below");
+        assert_eq!(rows.get(row + 1), None, "past its highest row");
+        let pages: Vec<(usize, usize)> = rows
+            .pages()
+            .map(|(first, values)| (first, values.len()))
+            .collect();
+        assert_eq!(pages, [(3 * VECTOR_ROWS, 18)], "one page, of its vector");
+        assert!(
+            rows.heap_bytes() < VECTOR_ROWS * std::mem::size_of::<u64>(),
+            "the vectors below hold nothing"
         );
-        assert_eq!(rows.get(3 * VECTOR_ROWS - 1), None, "below the start");
-        assert_eq!(rows.get(row + 1), None, "past the end");
-        assert_eq!(rows.as_slice().len(), 18);
+        assert_eq!(rows.heap_bytes(), walked(&rows));
     }
 
     #[test]
-    fn a_put_below_the_start_moves_it_down_with_fillers() {
+    fn a_put_below_and_above_keeps_every_value_at_its_row() {
         let mut rows = GroupRows::default();
         rows.put(3 * VECTOR_ROWS + 1, 30_u32, 9);
         rows.put(VECTOR_ROWS + 5, 10, 9);
-        assert_eq!(rows.first_row(), VECTOR_ROWS);
         assert_eq!(rows.get(VECTOR_ROWS + 5), Some(&10));
         assert_eq!(rows.get(3 * VECTOR_ROWS + 1), Some(&30), "kept at its row");
         assert_eq!(rows.get(VECTOR_ROWS), Some(&9));
-        assert_eq!(rows.get(2 * VECTOR_ROWS + 100), Some(&9));
-        assert_eq!(rows.end(), 3 * VECTOR_ROWS + 2);
+        assert_eq!(rows.get(2 * VECTOR_ROWS + 100), None, "no page between");
+        let firsts: Vec<usize> = rows.pages().map(|(first, _)| first).collect();
+        assert_eq!(firsts, [VECTOR_ROWS, 3 * VECTOR_ROWS], "ascending");
+        assert_eq!(rows.heap_bytes(), walked(&rows));
     }
 
     #[test]
@@ -189,11 +201,11 @@ mod tests {
         rows.put(4, String::from("Alix"), String::new());
         rows.put(9, String::from("Gus"), String::new());
         rows.put(4, String::from("Vincent"), String::new());
-        assert_eq!(rows.first_row(), 0);
         assert_eq!(rows.get(4).map(String::as_str), Some("Vincent"));
         assert_eq!(rows.get(7).map(String::as_str), Some(""));
         assert_eq!(rows.get(9).map(String::as_str), Some("Gus"));
-        assert_eq!(rows.end(), 10);
+        assert_eq!(rows.get(10), None);
+        assert_eq!(*rows.at(9), "Gus");
     }
 
     #[test]
@@ -203,91 +215,71 @@ mod tests {
         *rows.get_mut(VECTOR_ROWS + 2).unwrap() = 5;
         assert_eq!(rows.get(VECTOR_ROWS + 2), Some(&5));
         assert!(rows.get_mut(VECTOR_ROWS - 1).is_none());
+        assert!(rows.get_mut(5 * VECTOR_ROWS).is_none());
     }
 
     #[test]
-    fn a_trim_frees_the_head_and_keeps_every_value_above_it() {
+    fn a_run_reads_the_rest_of_its_page_and_never_crosses_one() {
+        let mut rows = GroupRows::default();
+        for row in 0..VECTOR_ROWS + 70 {
+            rows.put(row, row, 0);
+        }
+        assert_eq!(rows.run_from(VECTOR_ROWS - 64).len(), 64, "the last word");
+        assert_eq!(rows.run_from(VECTOR_ROWS - 64)[63], VECTOR_ROWS - 1);
+        assert_eq!(rows.run_from(VECTOR_ROWS)[0], VECTOR_ROWS);
+        assert_eq!(rows.run_from(VECTOR_ROWS + 64).len(), 6, "a short word");
+        assert_eq!(rows.run_from(VECTOR_ROWS + 128), &[] as &[usize]);
+        assert_eq!(rows.run_from(3 * VECTOR_ROWS), &[] as &[usize], "no page");
+    }
+
+    /// Freeing a vector between live ones gives its page back and keeps
+    /// every other value; freeing every page empties the holder whole.
+    #[test]
+    fn a_free_gives_back_the_pages_it_names_anywhere_in_the_group() {
         let mut rows = GroupRows::default();
         for row in 0..4 * VECTOR_ROWS {
             rows.put(row, row as u64, 0);
         }
         let before = rows.heap_bytes();
-        let freed = rows.trim_front(3 * VECTOR_ROWS);
-        assert_eq!(rows.first_row(), 3 * VECTOR_ROWS);
+        let freed = rows.free_pages(0b0110);
         assert_eq!(
-            rows.heap_bytes(),
-            VECTOR_ROWS * std::mem::size_of::<u64>(),
-            "exactly the rest stays allocated"
+            freed,
+            2 * VECTOR_ROWS * std::mem::size_of::<u64>(),
+            "two full pages"
         );
-        assert_eq!(freed, before - rows.heap_bytes());
-        for row in 3 * VECTOR_ROWS..4 * VECTOR_ROWS {
-            assert_eq!(rows.get(row), Some(&(row as u64)));
+        assert_eq!(rows.heap_bytes(), before - freed);
+        assert_eq!(rows.heap_bytes(), walked(&rows));
+        for row in (0..VECTOR_ROWS).chain(3 * VECTOR_ROWS..4 * VECTOR_ROWS) {
+            assert_eq!(rows.get(row), Some(&(row as u64)), "row {row} kept");
         }
+        assert_eq!(rows.get(VECTOR_ROWS), None);
         assert_eq!(rows.get(3 * VECTOR_ROWS - 1), None);
+        assert_eq!(rows.free_pages(0b0110), 0, "nothing left to free there");
+        rows.put(2 * VECTOR_ROWS + 3, 7, 0);
+        assert_eq!(rows.get(2 * VECTOR_ROWS + 3), Some(&7), "a late put");
+        assert!(rows.free_pages(u32::MAX) > 0);
+        assert_eq!(rows.heap_bytes(), 0, "an emptied holder costs nothing");
+        assert_eq!(rows.pages().count(), 0);
     }
 
     #[test]
-    fn a_trim_at_the_start_frees_nothing_and_a_trim_at_the_end_empties() {
+    fn freeing_the_last_pages_shortens_the_list() {
         let mut rows = GroupRows::default();
-        rows.put(VECTOR_ROWS + 3, 1_u8, 0);
-        assert_eq!(rows.trim_front(VECTOR_ROWS), 0);
-        assert_eq!(rows.first_row(), VECTOR_ROWS);
+        rows.put(1, 1_u64, 0);
+        rows.put(5 * VECTOR_ROWS, 2, 0);
+        rows.free_pages(1 << 5);
+        assert_eq!(rows.pages.len(), 1, "the trailing empty pages go");
+        assert_eq!(rows.get(1), Some(&1));
+        assert_eq!(rows.heap_bytes(), walked(&rows));
+    }
 
-        let mut all = GroupRows::default();
-        for row in 0..VECTOR_ROWS {
-            all.put(row, 1_u16, 0);
+    #[test]
+    fn heap_bytes_follow_the_capacities() {
+        let mut rows = GroupRows::default();
+        for row in [VECTOR_ROWS + 99, 7, 3 * VECTOR_ROWS, VECTOR_ROWS + 1000] {
+            rows.put(row, 1_u64, 0);
+            assert_eq!(rows.heap_bytes(), walked(&rows), "after a put at {row}");
         }
-        assert!(all.trim_front(VECTOR_ROWS) > 0);
-        assert_eq!(all.as_slice(), &[] as &[u16]);
-        assert_eq!(all.heap_bytes(), 0);
-        assert_eq!(all.first_row(), VECTOR_ROWS);
-        all.put(5, 2, 0);
-        assert_eq!(all.first_row(), 0, "an empty holder starts at its new row");
-        assert_eq!(all.get(5), Some(&2));
-    }
-
-    #[test]
-    fn a_trim_past_the_end_empties_and_starts_at_its_row() {
-        let mut rows = GroupRows::default();
-        rows.put(10, 1_u64, 0);
-        assert!(rows.trim_front(3 * VECTOR_ROWS) > 0);
-        assert_eq!(rows.as_slice(), &[] as &[u64]);
-        assert_eq!(rows.first_row(), 3 * VECTOR_ROWS);
-        assert_eq!(rows.get(10), None);
-    }
-
-    #[test]
-    fn a_dead_head_trims_once_one_whole_vector_is_dead() {
-        assert!(!trims(0, 0), "no dead head");
-        assert!(
-            trims(0, VECTOR_ROWS),
-            "one dead vector, whatever lives above"
-        );
-        assert!(trims(VECTOR_ROWS, 3 * VECTOR_ROWS));
-        assert!(
-            !trims(2 * VECTOR_ROWS, 2 * VECTOR_ROWS),
-            "the start is the head"
-        );
-
-        let mut rows = GroupRows::default();
-        for row in 0..4 * VECTOR_ROWS {
-            rows.put(row, row, 0);
-        }
-        assert_eq!(rows.trim_dead_head(0), 0);
-        assert!(rows.trim_dead_head(VECTOR_ROWS) > 0);
-        assert_eq!(rows.first_row(), VECTOR_ROWS);
-        assert_eq!(rows.get(VECTOR_ROWS), Some(&VECTOR_ROWS));
-        assert_eq!(rows.get(4 * VECTOR_ROWS - 1), Some(&(4 * VECTOR_ROWS - 1)));
-    }
-
-    #[test]
-    fn heap_bytes_follow_the_capacity() {
-        let mut rows = GroupRows::default();
-        rows.put(VECTOR_ROWS + 99, 1_u64, 0);
-        assert!(rows.heap_bytes() >= 100 * std::mem::size_of::<u64>());
-        assert_eq!(
-            rows.heap_bytes(),
-            rows.values.capacity() * std::mem::size_of::<u64>()
-        );
+        assert!(rows.heap_bytes() >= 1001 * std::mem::size_of::<u64>());
     }
 }

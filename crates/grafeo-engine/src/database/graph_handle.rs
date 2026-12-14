@@ -71,8 +71,8 @@ impl GraphHandle<'_> {
 
     /// A [`Snapshot`](crate::Snapshot) of the graph, as a committed reader at
     /// the current epoch sees it, pinned while it lives: for reads such as
-    /// graph algorithms. Holding it keeps the graph alive past `close()`, and the spill files it
-    /// reads stay until it drops.
+    /// graph algorithms. Holding it keeps the graph alive past `close()`, and the database file
+    /// (locked) and the spill files it reads stay until it drops.
     ///
     /// # Errors
     ///

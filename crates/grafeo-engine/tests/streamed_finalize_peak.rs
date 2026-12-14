@@ -6,8 +6,9 @@
 //!
 //! Each plan here spills: without a spill path it refuses at the limit. The
 //! limit is a top-k whose 10,000 rows outgrow the statement's memory, so it
-//! goes on as the spilling sort and a limit; the others take no top-k (a filter
-//! or an aggregate follows the sort).
+//! goes on as the spilling sort and a limit; its offset leaves the last five,
+//! as a result counts against the limit too. The others take no top-k (a
+//! filter or an aggregate follows the sort).
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test streamed_finalize_peak
@@ -153,8 +154,8 @@ fn peak_of(db: &GrafeoDB, query: &str) -> (usize, Vec<Vec<Value>>) {
 /// after an augmenting projection, a filter, an aggregate.
 const SHAPES: &[(&str, &str)] = &[
     (
-        "MATCH (n:Person) RETURN n.bio ORDER BY n.age LIMIT 10000",
-        "MATCH (n:Person) RETURN n.bio LIMIT 10000",
+        "MATCH (n:Person) RETURN n.bio ORDER BY n.age SKIP 9995 LIMIT 5",
+        "MATCH (n:Person) RETURN n.bio SKIP 9995 LIMIT 5",
     ),
     (
         "MATCH (n:Person) WITH n.bio AS bio, n.age AS age ORDER BY age WHERE age % 1000 = 0 RETURN bio, age",
@@ -182,6 +183,7 @@ fn a_spilled_sort_followed_by_a_streaming_operator_holds_about_the_limit() {
     );
     let without_a_spill_path = people(Config::in_memory().with_query_memory_limit(MIB));
     let mut over = Vec::new();
+    let mut answers = Vec::new();
     for (query, baseline) in SHAPES {
         assert!(
             without_a_spill_path.execute(query).is_err(),
@@ -190,6 +192,7 @@ fn a_spilled_sort_followed_by_a_streaming_operator_holds_about_the_limit() {
         let (base, _) = peak_of(&db, baseline);
         let (peak, rows) = peak_of(&db, query);
         assert!(!rows.is_empty(), "{query}");
+        answers.push(rows);
         if peak > base + 4 * MIB {
             over.push(format!(
                 "{query}: held {} KiB beyond what was held before, its baseline {} KiB",
@@ -199,4 +202,15 @@ fn a_spilled_sort_followed_by_a_streaming_operator_holds_about_the_limit() {
         }
     }
     assert!(over.is_empty(), "{over:#?}");
+    let sorted = people(Config::in_memory())
+        .execute("MATCH (n:Person) RETURN n.bio ORDER BY n.age")
+        .unwrap()
+        .rows()
+        .to_vec();
+    assert_eq!(
+        answers[0],
+        sorted[9_995..10_000],
+        "{}: rows 9,995 to 9,999 of the sort without a limit, in order",
+        SHAPES[0].0
+    );
 }

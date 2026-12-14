@@ -1011,12 +1011,18 @@ fn what_the_database_handed_out_fails_after_close() {
 
     grafeo_free_as_of(view);
     grafeo_stream_free(stream);
-    grafeo_free_transaction(transaction);
     grafeo_free_session(session);
     grafeo_free_graph(graph);
     grafeo_free_database(db);
 
-    // The transaction open across close() left nothing in the file.
+    // The transaction stays alive on purpose: close() revoked it, so it holds nothing, and the
+    // file reopens while it is held, with nothing it wrote.
+    assert_eq!(
+        not_closed(vec![row("the held transaction", || {
+            grafeo_transaction_execute(transaction, query.as_ptr()).is_null()
+        })]),
+        Vec::<String>::new()
+    );
     let path = text(dir.join("amsterdam.grafeo").to_str().unwrap());
     let reopened = grafeo_open(path.as_ptr());
     assert!(!reopened.is_null(), "{}", last_error());
@@ -1025,7 +1031,8 @@ fn what_the_database_handed_out_fails_after_close() {
         grafeo_node_count(reopened, &raw mut count),
         GrafeoStatus::Ok
     );
-    assert_eq!(count, 2);
+    assert_eq!(count, 2, "the transaction open across close() left nothing");
     grafeo_free_database(reopened);
+    grafeo_free_transaction(transaction);
     let _ = std::fs::remove_dir_all(&dir);
 }

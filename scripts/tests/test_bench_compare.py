@@ -77,6 +77,7 @@ if os.environ["ALLOW_COMMENT"] != "yes":
         memory_blocks=True,
         core_threshold=30,
         summary=True,
+        group="",
     ):
         self.config.write_text(f"""[defaults]
 threshold_pct = 15
@@ -98,8 +99,8 @@ memory_fixture = 100
         query_ratio = "1.13" if query else "1.00"
         self.comparison.write_text(
             "group base pr\n-----\n"
-            f"core_fixture 1.00 100 ns {core_ratio} 131 ns\n"
-            f"query_fixture 1.00 100 ns {query_ratio} 113 ns\n"
+            f"{group}core_fixture 1.00 100 ns {core_ratio} 131 ns\n"
+            f"{group}query_fixture 1.00 100 ns {query_ratio} 113 ns\n"
         )
         (self.memory / "memory_snapshot_base.json").write_text(
             json.dumps({"memory_fixture": 40})
@@ -224,6 +225,14 @@ memory_fixture = 100
         self.assertEqual(
             self.summary.read_text(), "Earlier job output.\n\n\n" + body + "\n"
         )
+
+    def test_a_benchmark_in_a_group_takes_its_categorys_threshold(self):
+        # critcmp names a benchmark of a group `group/function`; a pattern names the function.
+        result = self.run_comparison(core=True, query=True, group="open/")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        body = json.loads(self.capture.read_text())["body"]
+        self.assertIn("| `open/core_fixture` | +31.0% | 30% | **BLOCKING**", body)
+        self.assertIn("| `open/query_fixture` | +13.0% | 12% |", body)
 
     def test_configured_threshold_override_is_preserved(self):
         result = self.run_comparison(core=True, core_threshold=40)

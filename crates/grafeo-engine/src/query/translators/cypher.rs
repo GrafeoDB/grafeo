@@ -15,12 +15,12 @@ use crate::query::functions::resolve_call;
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
-    CountExpr, CreateElement, CreateOp, DeleteEdgeOp, DeleteNodeOp, ExpandDirection, ExpandOp,
-    JoinCondition, JoinOp, JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp,
-    LogicalExpression, LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp,
-    OtherwiseOp, ParameterScanOp, PathMode, PathSelection, ProcedureYield, ProjectOp, Projection,
-    RemoveLabelOp, ReturnItem, ReturnOp, SetPropertyOp, ShortestPathCondition, ShortestPathOp,
-    SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
+    CountExpr, CreateElement, CreateOp, DeleteNodeOp, ExpandDirection, ExpandOp, JoinCondition,
+    JoinOp, JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression,
+    LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, OtherwiseOp,
+    ParameterScanOp, PathMode, PathSelection, ProcedureYield, ProjectOp, Projection, RemoveLabelOp,
+    ReturnItem, ReturnOp, SetPropertyOp, ShortestPathCondition, ShortestPathOp, SortKey, SortOrder,
+    UnaryOp, UnionOp, UnwindOp,
 };
 use grafeo_adapters::query::cypher::{self, ast};
 use grafeo_common::types::Value;
@@ -90,9 +90,6 @@ pub fn translate_full(
 
 /// Cypher AST to logical plan translator.
 struct CypherTranslator {
-    /// Variables bound to edges (from MATCH relationship patterns or MERGE relationships).
-    /// Used to set `is_edge: true` on `SetPropertyOp` when the SET target is an edge variable.
-    edge_variables: RefCell<HashSet<String>>,
     /// The names made up for anonymous elements, none of them one the
     /// statement spells.
     names: GeneratedNames,
@@ -152,7 +149,6 @@ struct ProjectedColumn {
 impl CypherTranslator {
     fn new(query: &str) -> Self {
         Self {
-            edge_variables: RefCell::new(HashSet::new()),
             names: GeneratedNames::new(query),
             return_aliases: RefCell::new(HashMap::new()),
             call_scope: RefCell::new(None),
@@ -167,18 +163,6 @@ impl CypherTranslator {
     /// not spell: a user variable named `_anon_0` stays the user's.
     fn next_anon_var(&self) -> String {
         self.names.next("_anon_")
-    }
-
-    /// Records a variable as an edge variable.
-    fn register_edge_variable(&self, variable: &str) {
-        self.edge_variables
-            .borrow_mut()
-            .insert(variable.to_string());
-    }
-
-    /// Returns true if the variable was bound to an edge.
-    fn is_edge_variable(&self, variable: &str) -> bool {
-        self.edge_variables.borrow().contains(variable)
     }
 
     fn translate_statement(&self, stmt: &ast::Statement) -> Result<LogicalPlan> {
@@ -1203,9 +1187,6 @@ impl CypherTranslator {
                 predicate,
             });
         let edge_variable = rel.variable.clone().filter(|_| bound_edge.is_none());
-        if let Some(name) = &edge_variable {
-            self.register_edge_variable(name);
-        }
         // A shortest path of at least one relationship from a node to itself
         // is no path: a pattern uses a relationship once, so the walk back
         // over the one it came along does not count, and a shortest path
@@ -1261,9 +1242,6 @@ impl CypherTranslator {
             .variable
             .clone()
             .or_else(|| (!rel.properties.is_empty() || name_edge).then(|| self.next_anon_var()));
-        if let Some(ref ev) = edge_variable {
-            self.register_edge_variable(ev);
-        }
         let edge_variable_for_filter = edge_variable.clone();
         let edge_types = rel.types.clone();
         let to_variable = rel
@@ -1336,15 +1314,9 @@ impl CypherTranslator {
             wrap_filter(
                 expand,
                 LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::builtin(
-                        BuiltinFunction::Id,
-                        vec![LogicalExpression::Variable(expand_target)],
-                    )),
-                    op: BinaryOp::Eq,
-                    right: Box::new(LogicalExpression::builtin(
-                        BuiltinFunction::Id,
-                        vec![LogicalExpression::Variable(to_variable.clone())],
-                    )),
+                    left: Box::new(LogicalExpression::Variable(expand_target)),
+                    op: BinaryOp::SameElement,
+                    right: Box::new(LogicalExpression::Variable(to_variable.clone())),
                 },
             )
         } else {
@@ -1910,9 +1882,7 @@ impl CypherTranslator {
         };
         let mut elements = vec![name(&mut path.start.variable)];
         for rel in &mut path.chain {
-            let edge = name(&mut rel.variable);
-            self.register_edge_variable(&edge);
-            elements.push(edge);
+            elements.push(name(&mut rel.variable));
             elements.push(name(&mut rel.target.variable));
         }
 
@@ -3235,18 +3205,12 @@ impl CypherTranslator {
         // Delete each expression (typically variables)
         for expr in &delete_clause.expressions {
             if let ast::Expression::Variable(var) = expr {
-                if self.is_edge_variable(var) {
-                    plan = LogicalOperator::DeleteEdge(DeleteEdgeOp {
-                        variable: var.clone(),
-                        input: Box::new(plan),
-                    });
-                } else {
-                    plan = LogicalOperator::DeleteNode(DeleteNodeOp {
-                        variable: var.clone(),
-                        detach: delete_clause.detach,
-                        input: Box::new(plan),
-                    });
-                }
+                // A node or an edge: the planner knows which the variable holds.
+                plan = LogicalOperator::DeleteNode(DeleteNodeOp {
+                    variable: var.clone(),
+                    detach: delete_clause.detach,
+                    input: Box::new(plan),
+                });
             } else {
                 return Err(Error::from(QueryError::new(
                     QueryErrorKind::Unsupported,
@@ -3282,13 +3246,7 @@ impl CypherTranslator {
                 } => {
                     // SET n.prop = value
                     let value_expr = self.translate_expression(value)?;
-                    plan = push_set_property(
-                        plan,
-                        variable,
-                        property.clone(),
-                        value_expr,
-                        self.is_edge_variable(variable),
-                    );
+                    plan = push_set_property(plan, variable, property.clone(), value_expr);
                 }
                 ast::SetItem::AllProperties {
                     variable,
@@ -3300,7 +3258,6 @@ impl CypherTranslator {
                         variable: variable.clone(),
                         properties: vec![("*".to_string(), value_expr)],
                         replace: true,
-                        is_edge: self.is_edge_variable(variable),
                         input: Box::new(plan),
                     });
                 }
@@ -3314,7 +3271,6 @@ impl CypherTranslator {
                         variable: variable.clone(),
                         properties: vec![("*".to_string(), value_expr)],
                         replace: false,
-                        is_edge: self.is_edge_variable(variable),
                         input: Box::new(plan),
                     });
                 }
@@ -3356,7 +3312,6 @@ impl CypherTranslator {
                     variable,
                     property.clone(),
                     LogicalExpression::Literal(Value::Null),
-                    self.is_edge_variable(variable),
                 );
             }
         }
@@ -3771,25 +3726,18 @@ impl CypherTranslator {
 
     /// Starts a pattern subplan from the row it runs for, for correlated
     /// execution: the leaf `NodeScan` of `anchor` reads `ParameterScan(columns)`
-    /// (the row's variables the subplan uses), or becomes it when the row
-    /// binds `anchor` itself, under a check of the scan's label.
+    /// (the row's variables the subplan uses). When the row binds `anchor`
+    /// itself, the scan rebinds it as a node, as a `MATCH` after it does,
+    /// and checks its label.
     fn import_row(op: LogicalOperator, anchor: &str, columns: &[String]) -> LogicalOperator {
         match op {
             LogicalOperator::NodeScan(mut scan)
                 if scan.variable == anchor && scan.input.is_none() =>
             {
-                let row = LogicalOperator::ParameterScan(ParameterScanOp {
+                scan.input = Some(Box::new(LogicalOperator::ParameterScan(ParameterScanOp {
                     columns: columns.to_vec(),
-                });
-                if !columns.iter().any(|column| column == anchor) {
-                    scan.input = Some(Box::new(row));
-                    return LogicalOperator::NodeScan(scan);
-                }
-                let label = scan.label.as_slice();
-                match has_all_labels(anchor, label) {
-                    Some(predicate) => wrap_filter(row, predicate),
-                    None => row,
-                }
+                })));
+                LogicalOperator::NodeScan(scan)
             }
             LogicalOperator::Expand(mut expand) => {
                 expand.input = Box::new(Self::import_row(*expand.input, anchor, columns));
@@ -5261,73 +5209,6 @@ mod tests {
     }
 
     #[test]
-    fn test_translate_set_edge_property_is_edge_true() {
-        // SET on an edge variable from MATCH should produce is_edge: true
-        let plan = translate("MATCH (a)-[r:KNOWS]->(b) SET r.weight = 1.0 RETURN r").unwrap();
-
-        // Walk the plan tree to find SetProperty
-        fn find_set_property(op: &LogicalOperator) -> Option<&SetPropertyOp> {
-            match op {
-                LogicalOperator::SetProperty(set_op) => Some(set_op),
-                LogicalOperator::Return(ret) => find_set_property(&ret.input),
-                _ => None,
-            }
-        }
-
-        let set_op = find_set_property(&plan.root).expect("Expected SetProperty in plan");
-        assert!(
-            set_op.is_edge,
-            "SET on edge variable 'r' should have is_edge: true"
-        );
-        assert_eq!(set_op.variable, "r");
-    }
-
-    #[test]
-    fn test_translate_set_node_property_is_edge_false() {
-        // SET on a node variable should produce is_edge: false
-        let plan = translate("MATCH (n:Person) SET n.age = 30 RETURN n").unwrap();
-
-        fn find_set_property(op: &LogicalOperator) -> Option<&SetPropertyOp> {
-            match op {
-                LogicalOperator::SetProperty(set_op) => Some(set_op),
-                LogicalOperator::Return(ret) => find_set_property(&ret.input),
-                _ => None,
-            }
-        }
-
-        let set_op = find_set_property(&plan.root).expect("Expected SetProperty in plan");
-        assert!(
-            !set_op.is_edge,
-            "SET on node variable 'n' should have is_edge: false"
-        );
-        assert_eq!(set_op.variable, "n");
-    }
-
-    #[test]
-    fn test_translate_set_edge_after_merge_relationship() {
-        // SET on edge variable from MERGE should also have is_edge: true
-        let plan = translate(
-            "MATCH (a {id: 'x'}), (b {id: 'y'}) MERGE (a)-[r:KNOWS]->(b) SET r.since = '2024' RETURN r",
-        )
-        .unwrap();
-
-        fn find_set_property(op: &LogicalOperator) -> Option<&SetPropertyOp> {
-            match op {
-                LogicalOperator::SetProperty(set_op) => Some(set_op),
-                LogicalOperator::Return(ret) => find_set_property(&ret.input),
-                _ => None,
-            }
-        }
-
-        let set_op = find_set_property(&plan.root).expect("Expected SetProperty in plan");
-        assert!(
-            set_op.is_edge,
-            "SET on MERGE edge variable 'r' should have is_edge: true"
-        );
-        assert_eq!(set_op.variable, "r");
-    }
-
-    #[test]
     fn test_translate_aggregate_count() {
         let plan = translate("MATCH (n:Person) RETURN count(n)").unwrap();
         // Should produce an Aggregate operator
@@ -5580,19 +5461,19 @@ mod tests {
                 if let LogicalOperator::Aggregate(agg) = apply.subplan.as_ref() {
                     assert_eq!(agg.aggregates.len(), 1);
                     assert_eq!(agg.aggregates[0].function, AggregateFunction::Collect);
-                    // Aggregate input should contain an Expand over ParameterScan
-                    fn has_parameter_scan(op: &LogicalOperator) -> bool {
-                        match op {
-                            LogicalOperator::ParameterScan(_) => true,
-                            LogicalOperator::Expand(e) => has_parameter_scan(&e.input),
-                            LogicalOperator::Filter(f) => has_parameter_scan(&f.input),
-                            _ => false,
-                        }
-                    }
+                    // The Expand starts from a NodeScan of `p` over the row's
+                    // ParameterScan, which rebinds `p` as a node, as a MATCH does
+                    let scan = anchor_scan(&agg.input)
+                        .unwrap_or_else(|| panic!("Expected a NodeScan, got {:?}", agg.input));
+                    assert_eq!(scan.variable, "p");
+                    assert_eq!(scan.label, None);
                     assert!(
-                        has_parameter_scan(&agg.input),
-                        "Expected ParameterScan in inner plan, got {:?}",
-                        agg.input
+                        matches!(
+                            scan.input.as_deref(),
+                            Some(LogicalOperator::ParameterScan(param)) if param.columns == ["p"]
+                        ),
+                        "Expected the NodeScan over ParameterScan([p]), got {:?}",
+                        scan.input
                     );
                 } else {
                     panic!(
@@ -5606,6 +5487,31 @@ mod tests {
         } else {
             panic!("Expected Return");
         }
+    }
+
+    /// The leaf `NodeScan` of a pattern subplan, under its expands and filters.
+    fn anchor_scan(op: &LogicalOperator) -> Option<&NodeScanOp> {
+        match op {
+            LogicalOperator::NodeScan(scan) => Some(scan),
+            LogicalOperator::Expand(expand) => anchor_scan(&expand.input),
+            LogicalOperator::Filter(filter) => anchor_scan(&filter.input),
+            LogicalOperator::Aggregate(aggregate) => anchor_scan(&aggregate.input),
+            LogicalOperator::Apply(apply) => anchor_scan(&apply.subplan),
+            LogicalOperator::Return(ret) => anchor_scan(&ret.input),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_translate_pattern_comprehension_keeps_the_anchor_label() {
+        let plan = translate("MATCH (p) RETURN [(p:Person)-[:KNOWS]->(f) | f.name]").unwrap();
+        let scan = anchor_scan(&plan.root).expect("a NodeScan in the comprehension");
+        assert_eq!(scan.variable, "p");
+        assert_eq!(scan.label.as_deref(), Some("Person"));
+        assert!(matches!(
+            scan.input.as_deref(),
+            Some(LogicalOperator::ParameterScan(_))
+        ));
     }
 
     // === COUNT Subquery Tests ===

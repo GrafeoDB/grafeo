@@ -142,6 +142,7 @@ fn reopen(path: &Path, retention: HistoryRetention) -> FileDatabase {
                 #[cfg(feature = "triple-store")]
                 &database.rdf_store,
             )
+            .map(|mut loaded| loaded.take_history())
         })
         .unwrap();
     database
@@ -163,7 +164,7 @@ fn reopen(path: &Path, retention: HistoryRetention) -> FileDatabase {
         )
         .unwrap();
     }
-    continue_row_group_epochs(&database.root, &database.transaction_manager);
+    continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
     FileDatabase { database, fm }
 }
 
@@ -566,11 +567,13 @@ fn assert_timeline(store: &RowGroupStore, timeline: Timeline, what: &str) {
             .unwrap()
     };
     let state = |epoch: EpochId| {
-        store.get_node_property_at_epoch(
-            timeline.subject,
-            &grafeo_common::types::PropertyKey::new("state"),
-            epoch,
-        )
+        store
+            .get_node_property_at_epoch(
+                timeline.subject,
+                &grafeo_common::types::PropertyKey::new("state"),
+                epoch,
+            )
+            .unwrap()
     };
     let weight = |epoch: EpochId| {
         store

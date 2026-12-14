@@ -1758,24 +1758,31 @@ fn test_gql_string_concat_operator() {
     assert_eq!(r.rows()[0][0], Value::String("Alix from NYC".into()));
 }
 
+/// `||` joins strings only: a number beside a string raises 22G12 and names the cast, which
+/// joins the number's text.
 #[test]
 fn test_gql_concat_with_non_string() {
     let db = create_test_graph();
     let session = db.session();
-    let r = session
+    let error = session
         .execute(
             "MATCH (p:Person) WHERE p.name = 'Alix' \
              RETURN p.name || ' age ' || p.age AS info",
         )
+        .expect_err("no concatenation of a string and a number");
+    let message = error.to_string();
+    assert!(
+        message.contains("no concatenation of STRING and INT64")
+            && message.contains("write CAST(x AS STRING) to join its text"),
+        "{message}"
+    );
+    let r = session
+        .execute(
+            "MATCH (p:Person) WHERE p.name = 'Alix' \
+             RETURN p.name || ' age ' || CAST(p.age AS STRING) AS info",
+        )
         .unwrap();
-    assert_eq!(r.rows().len(), 1);
-    // age is Int64(30), concatenation should coerce to string
-    if let Value::String(s) = &r.rows()[0][0] {
-        assert!(s.contains("Alix"), "should contain name: {s}");
-        assert!(s.contains("30"), "should contain age: {s}");
-    } else {
-        panic!("expected string, got {:?}", r.rows()[0][0]);
-    }
+    assert_eq!(r.rows(), [vec![Value::String("Alix age 30".into())]]);
 }
 
 #[test]

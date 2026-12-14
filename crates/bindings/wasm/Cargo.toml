@@ -12,7 +12,7 @@ description = "WebAssembly bindings for Grafeo graph database"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-grafeo-engine = { workspace = true, features = ["gql", "regex-lite"] }
+grafeo-engine = { workspace = true, features = ["regex-lite"] }
 grafeo-core = { workspace = true, default-features = false, optional = true }
 # The seed of rand() from the browser's crypto (with getrandom's wasm_js below)
 grafeo-common = { workspace = true, features = ["os-entropy"] }
@@ -60,6 +60,7 @@ compact-store = []  # Deprecated since 0.6.0: enables nothing (a build that open
 # Persona-based profiles
 lpg = ["lpg-model", "gql", "cypher", "gremlin", "sql-pgq", "direct-api"]  # Graph App Developer; every WASM build uses regex-lite (the full regex is 160 KB gzipped for a 2x faster regex step)
 rdf = ["rdf-model", "gql", "sparql", "graphql", "grafeo-engine/regex-lite"]  # Knowledge Engineer
+rdf-lite = ["rdf-model", "sparql", "grafeo-engine/regex-lite"]  # Lean RDF/SPARQL without GQL or GraphQL
 ai = ["gql", "vector-index", "text-index", "hybrid-search"]  # AI/Agent Developer
 analytics = ["gql", "ai", "algos"]  # Data Scientist (ai search + graph algorithms)
 edge = ["lpg-model", "gql", "grafeo-engine/regex-lite"]  # Frontend/Edge

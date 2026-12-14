@@ -473,9 +473,6 @@ tests:
 
   # [21] Sort distinct types in ascending order
   - name: s21_sort_distinct_types_in_ascending_order
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [21] Sort distinct types in ascending order"
-      issue: "fix in 0.6.4"
     setup:
       - |
         CREATE (:N)-[:REL]->()

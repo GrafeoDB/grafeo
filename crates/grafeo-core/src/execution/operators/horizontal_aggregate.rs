@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use grafeo_common::types::{EdgeId, LogicalType, NodeId, ReadView, TemporalComparison, Value};
+use grafeo_common::types::{LogicalType, ReadView, TemporalComparison, Value};
 
 use super::accumulator::AggregateFunction;
 use super::aggregate::AggregateState;
@@ -119,22 +119,17 @@ impl HorizontalAggregateOperator {
         self
     }
 
-    /// The value of the property of the entity `entity_value` (an id), as
-    /// the query's view sees the entity.
+    /// The value of the property of the node or edge `entity_value`, as the
+    /// query's view sees it.
     fn get_property_value(&self, entity_value: &Value) -> Result<Option<Value>, OperatorError> {
-        let Value::Int64(raw) = entity_value else {
-            return Ok(None);
-        };
-        let Ok(id) = u64::try_from(*raw) else {
-            return Ok(None);
-        };
-        Ok(match self.entity_kind {
-            EntityKind::Edge => self
-                .store
-                .edge_property(EdgeId(id), &self.property, self.view)?,
-            EntityKind::Node => self
-                .store
-                .node_property(NodeId(id), &self.property, self.view)?,
+        Ok(match (self.entity_kind, entity_value) {
+            (EntityKind::Edge, Value::EdgeRef(id)) => {
+                self.store.edge_property(*id, &self.property, self.view)?
+            }
+            (EntityKind::Node, Value::NodeRef(id)) => {
+                self.store.node_property(*id, &self.property, self.view)?
+            }
+            _ => None,
         })
     }
 }
@@ -219,8 +214,7 @@ mod tests {
     use super::*;
     use crate::execution::chunk::DataChunkBuilder;
     use crate::graph::rowgroup::RowGroupStore;
-    use grafeo_common::types::PropertyKey;
-    use grafeo_common::types::TransactionId;
+    use grafeo_common::types::{NodeId, PropertyKey, TransactionId};
 
     struct MockOperator {
         chunks: Vec<DataChunk>,
@@ -260,8 +254,6 @@ mod tests {
         }
     }
 
-    // reason: test IDs are small sequential counters
-    #[allow(clippy::cast_possible_wrap)]
     fn setup_store_with_edges() -> (Arc<dyn GraphStore>, Vec<Value>) {
         let store = RowGroupStore::new();
         let n1 = store.create_node(&[]);
@@ -275,16 +267,10 @@ mod tests {
         store.set_edge_property(e2, "weight", Value::Float64(2.5));
         store.set_edge_property(e3, "weight", Value::Float64(3.0));
 
-        let edge_ids: Vec<Value> = vec![
-            Value::Int64(e1.0 as i64),
-            Value::Int64(e2.0 as i64),
-            Value::Int64(e3.0 as i64),
-        ];
+        let edge_ids: Vec<Value> = vec![Value::EdgeRef(e1), Value::EdgeRef(e2), Value::EdgeRef(e3)];
         (Arc::new(store), edge_ids)
     }
 
-    // reason: test IDs are small sequential counters
-    #[allow(clippy::cast_possible_wrap)]
     fn setup_store_with_nodes() -> (Arc<dyn GraphStore>, Vec<Value>) {
         let store = RowGroupStore::new();
         // Use Float64 properties since the result column is Float64-typed
@@ -302,11 +288,7 @@ mod tests {
             &[(PropertyKey::new("pop"), Value::Float64(300.0))],
         );
 
-        let node_ids: Vec<Value> = vec![
-            Value::Int64(n1.0 as i64),
-            Value::Int64(n2.0 as i64),
-            Value::Int64(n3.0 as i64),
-        ];
+        let node_ids: Vec<Value> = vec![Value::NodeRef(n1), Value::NodeRef(n2), Value::NodeRef(n3)];
         (Arc::new(store), node_ids)
     }
 
@@ -341,7 +323,7 @@ mod tests {
             .map(|w| {
                 let edge = store.create_edge(a, b, "ROAD");
                 store.set_edge_property(edge, "w", Value::Int64(w));
-                Value::Int64(i64::try_from(edge.as_u64()).unwrap())
+                Value::EdgeRef(edge)
             })
             .collect();
         let store: Arc<dyn GraphStore> = Arc::new(store);
@@ -380,7 +362,7 @@ mod tests {
             .map(|w| {
                 let edge = store.create_edge(a, b, "ROAD");
                 store.set_edge_property(edge, "w", Value::Int64(w));
-                Value::Int64(i64::try_from(edge.as_u64()).unwrap())
+                Value::EdgeRef(edge)
             })
             .collect();
         let mut op = HorizontalAggregateOperator::new(
@@ -414,7 +396,7 @@ mod tests {
             .create_edge_versioned(a, b, "ROAD", epoch, transaction)
             .unwrap();
         store.set_edge_property_versioned(edge, "w", Value::Int64(88), transaction);
-        let ids = vec![Value::Int64(i64::try_from(edge.as_u64()).unwrap())];
+        let ids = vec![Value::EdgeRef(edge)];
         let store: Arc<dyn GraphStore> = Arc::new(store);
 
         let read = |context: Option<TransactionId>| {

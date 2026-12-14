@@ -107,15 +107,10 @@ pub struct AggregateExpr {
     pub temporal: TemporalComparison,
 }
 
-/// The value of `row` in `column`, a node or an edge as its reference when
-/// `kept` (see [`ValueVector::kept_value`](crate::execution::ValueVector::kept_value)).
-pub(crate) fn operand(chunk: &DataChunk, column: usize, row: usize, kept: bool) -> Option<Value> {
-    let values = chunk.column(column)?;
-    if kept {
-        values.kept_value(row)
-    } else {
-        values.get_value(row)
-    }
+/// The value of `row` in `column`, a node or an edge as its reference (see
+/// [`ValueVector::kept_value`](crate::execution::ValueVector::kept_value)).
+pub(crate) fn operand(chunk: &DataChunk, column: usize, row: usize) -> Option<Value> {
+    chunk.column(column)?.kept_value(row)
 }
 
 impl AggregateExpr {
@@ -124,17 +119,6 @@ impl AggregateExpr {
     pub fn with_temporal(mut self, temporal: TemporalComparison) -> Self {
         self.temporal = temporal;
         self
-    }
-
-    /// Whether it tells its operands apart: a DISTINCT aggregate, MIN and MAX
-    /// read a node or an edge as its reference, so one that comes by its ID in
-    /// one chunk and by its reference in another is one value, and no integer.
-    pub(crate) fn compares_operands(&self) -> bool {
-        self.distinct
-            || matches!(
-                self.function,
-                AggregateFunction::Min | AggregateFunction::Max
-            )
     }
 
     /// Creates a COUNT(*) expression.

@@ -1000,7 +1000,7 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
         let predicate = ExpressionPredicate::new(
-            self.convert_expression(having)?,
+            self.convert_predicate(having)?,
             having_columns,
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),

@@ -113,7 +113,7 @@ impl Operator for RangeFoldOperator {
                     return ControlFlow::Break(());
                 }
                 rows += 1;
-                update_row(aggregates, &mut states, |column, _| {
+                update_row(aggregates, &mut states, |column| {
                     values.get(column).cloned().flatten()
                 });
                 ControlFlow::Continue(())

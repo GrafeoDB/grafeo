@@ -200,8 +200,8 @@ impl ValueVector {
 
     /// Stores `value`, which does not fit this vector's typed storage, by
     /// turning the vector generic: every value so far is kept as a [`Value`]
-    /// (nulls stay null) and the type becomes [`LogicalType::Any`]. The
-    /// caller counts the row.
+    /// (nulls stay null, a node or edge is its reference) and the type becomes
+    /// [`LogicalType::Any`]. The caller counts the row.
     ///
     /// # Panics
     ///
@@ -215,7 +215,7 @@ impl ValueVector {
             self.data_type
         );
         let mut values: Vec<Value> = (0..self.len)
-            .map(|row| self.get_value(row).unwrap_or(Value::Null))
+            .map(|row| self.kept_value(row).unwrap_or(Value::Null))
             .collect();
         values.push(value);
         self.data = VectorData::Generic(values);
@@ -358,6 +358,15 @@ impl ValueVector {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Whether a value of the column is a node or edge reference or holds one
+    /// (see [`Value::holds_reference`]), read in place.
+    pub(crate) fn holds_reference(&self) -> bool {
+        match &self.data {
+            VectorData::Generic(values) => values.iter().any(Value::holds_reference),
+            _ => false,
         }
     }
 
@@ -749,6 +758,20 @@ mod tests {
         assert_eq!(vec.get_node_id(0), Some(NodeId::new(3)));
         assert_eq!(vec.get_value(1), Some(Value::String("Amsterdam".into())));
         assert_eq!(vec.get_node_id(1), None, "a string is no node");
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "does not fit"))]
+    fn a_node_in_an_edge_column_leaves_the_edges_edges() {
+        let mut vec = ValueVector::with_type(LogicalType::Edge);
+        vec.push_edge_id(EdgeId::new(3));
+        vec.push_value(Value::Null);
+        vec.push_value(Value::NodeRef(NodeId::new(3)));
+        assert_eq!(vec.get_edge_id(0), Some(EdgeId::new(3)));
+        assert_eq!(vec.get_node_id(0), None, "an edge is no node");
+        assert_eq!(vec.get_value(1), Some(Value::Null), "a null stays null");
+        assert_eq!(vec.get_node_id(2), Some(NodeId::new(3)));
+        assert_eq!(vec.get_edge_id(2), None, "a node is no edge");
     }
 
     #[test]

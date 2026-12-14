@@ -446,6 +446,46 @@ fn an_edge_and_a_node_from_one_union_step_are_both_records() {
     }
 }
 
+/// `group()` gathers the vertices or the edges themselves, as `fold()` does:
+/// the lists of its map hold records, not ids.
+#[cfg(feature = "gremlin")]
+#[test]
+fn a_gremlin_group_holds_records() {
+    let db = three_edges(Config::in_memory());
+    for (query, expected) in [
+        (
+            "g.V().hasLabel('A').group().by('n')",
+            [
+                ("1", "[n=Int64(1)]"),
+                ("3", "[n=Int64(3)]"),
+                ("5", "[n=Int64(5)]"),
+            ],
+        ),
+        (
+            "g.E().group().by('w')",
+            [
+                ("1", "[K w=Int64(1)]"),
+                ("2", "[K w=Int64(2)]"),
+                ("3", "[K w=Int64(3)]"),
+            ],
+        ),
+    ] {
+        let result = db.execute_gremlin(query).unwrap();
+        let [row] = result.rows() else {
+            panic!("{query}: {:?}", result.rows())
+        };
+        let [Value::Map(groups)] = row.as_slice() else {
+            panic!("{query}: {row:?}")
+        };
+        let groups: Vec<(String, String)> = groups
+            .iter()
+            .map(|(key, value)| (key.as_str().to_string(), describe(value)))
+            .collect();
+        let expected = expected.map(|(key, value)| (key.to_string(), value.to_string()));
+        assert_eq!(groups, expected, "{query}");
+    }
+}
+
 /// A subquery whose parts return an edge and a node under one name returns
 /// each as what it is, for every outer row the subquery runs for.
 #[test]

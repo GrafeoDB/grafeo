@@ -2,7 +2,7 @@
 
 use super::{Operator, OperatorResult};
 use crate::execution::chunk::{DataChunk, DataChunkBuilder, copied_column_types};
-use grafeo_common::types::{EdgeId, LogicalType, NodeId, PropertyKey, Value};
+use grafeo_common::types::{LogicalType, Value};
 
 /// Unwind operator that expands a list column into individual rows.
 ///
@@ -30,9 +30,6 @@ pub struct UnwindOperator {
     rows_per_chunk: RowsPerChunk,
     /// What the list column holds.
     list_column: ListColumn,
-    /// The kind of each item of a list whose items differ in kind (see
-    /// [`with_item_kinds`](Self::with_item_kinds)).
-    item_kinds: Option<Vec<LogicalType>>,
     /// The input chunk being unwound.
     current: Option<InputChunk>,
     /// Position in `current`'s rows.
@@ -172,7 +169,6 @@ impl UnwindOperator {
             passes_on_the_list: true,
             rows_per_chunk: RowsPerChunk::Full,
             list_column: ListColumn::List,
-            item_kinds: None,
             current: None,
             current_row: 0,
             current_list_idx: 0,
@@ -215,29 +211,6 @@ impl UnwindOperator {
     pub fn range_bounds(mut self) -> Self {
         self.list_column = ListColumn::RangeBounds;
         self
-    }
-
-    /// Reads the list as items of these kinds, one per position: a list
-    /// literal whose items differ in kind (`[a, r, 1]`, a Gremlin path),
-    /// whose node and edge items are IDs. Each node or edge item goes out as
-    /// a [`Value::NodeRef`] or [`Value::EdgeRef`], so every operator after it
-    /// tells a node from an edge with the same ID and an integer from both.
-    #[must_use]
-    pub fn with_item_kinds(mut self, item_kinds: Vec<LogicalType>) -> Self {
-        self.item_kinds = Some(item_kinds);
-        self
-    }
-
-    /// The kind of the current item, with
-    /// [`with_item_kinds`](Self::with_item_kinds).
-    fn item_kind(&self) -> Option<&LogicalType> {
-        let kinds = self.item_kinds.as_ref()?;
-        Some(
-            usize::try_from(self.current_list_idx)
-                .ok()
-                .and_then(|index| kinds.get(index))
-                .unwrap_or(&LogicalType::Any),
-        )
     }
 
     /// Returns the variable name for the unwound elements.
@@ -359,16 +332,12 @@ impl UnwindOperator {
 
 impl Operator for UnwindOperator {
     /// Up to a chunk of rows from one input chunk (one row with
-    /// [`row_at_a_time`](UnwindOperator::row_at_a_time)). A node or edge item that
-    /// is no ID goes into a column of any value; a chunk holds one type per
-    /// column, so such an item starts a new chunk, and so does the item
-    /// after it.
+    /// [`row_at_a_time`](UnwindOperator::row_at_a_time)). An item of a node or edge
+    /// list that is neither its kind nor null goes into a column of any value;
+    /// a chunk holds one type per column, so such an item starts a new chunk,
+    /// and so does the item after it.
     fn next(&mut self) -> OperatorResult {
         let element_col_idx = self.element_col_idx();
-        let entity_items = matches!(
-            self.output_schema[element_col_idx],
-            LogicalType::Node | LogicalType::Edge
-        );
         // The rows so far, and whether their element column is of any value.
         let mut out: Option<(DataChunkBuilder, bool)> = None;
         loop {
@@ -396,16 +365,15 @@ impl Operator for UnwindOperator {
                 }
             }
             let items = self.current_list.as_ref().expect("a list: set above");
-            // An item of a node or edge list is an ID (a returned node or
-            // edge, a map with `_id`, stands for its ID) or null; any other
-            // item goes into a column of any value, so it is never read as a
-            // node or an edge.
-            let item = items.item(self.current_list_idx);
-            let element = match self.item_kind() {
-                Some(kind) => as_reference(entity_item(item, kind), kind),
-                None => entity_item(item, &self.output_schema[element_col_idx]),
+            // A node or edge column takes the items of its kind and nulls; any
+            // other item goes into a column of any value, so it is never read
+            // as a node or an edge.
+            let element = items.item(self.current_list_idx);
+            let any = match self.output_schema[element_col_idx] {
+                LogicalType::Node => !matches!(element, Value::NodeRef(_) | Value::Null),
+                LogicalType::Edge => !matches!(element, Value::EdgeRef(_) | Value::Null),
+                _ => false,
             };
-            let any = entity_items && !matches!(element, Value::Int64(_) | Value::Null);
             if out.as_ref().is_some_and(|(_, out_any)| *out_any != any) {
                 let (builder, _) = out.take().expect("checked above");
                 return Ok(Some(builder.finish()));
@@ -443,34 +411,6 @@ impl Operator for UnwindOperator {
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self
-    }
-}
-
-/// The item of a node or edge list as the entity's ID: a map with `_id` (a
-/// node or edge a subquery returned) stands for that ID. Other items, and the
-/// items of other lists, stay as they are.
-fn entity_item(item: Value, item_type: &LogicalType) -> Value {
-    match (item_type, &item) {
-        (LogicalType::Node | LogicalType::Edge, Value::Map(map)) => {
-            match map.get(&PropertyKey::new("_id")) {
-                Some(id @ Value::Int64(_)) => id.clone(),
-                _ => item,
-            }
-        }
-        _ => item,
-    }
-}
-
-/// `element`, an item of kind `kind`, as a node or edge reference when it is
-/// the ID of one.
-fn as_reference(element: Value, kind: &LogicalType) -> Value {
-    let Value::Int64(id) = element else {
-        return element;
-    };
-    match (kind, u64::try_from(id)) {
-        (LogicalType::Node, Ok(id)) => Value::NodeRef(NodeId::new(id)),
-        (LogicalType::Edge, Ok(id)) => Value::EdgeRef(EdgeId::new(id)),
-        _ => element,
     }
 }
 
@@ -625,60 +565,57 @@ mod tests {
         assert_eq!(elements, [Some(Value::Int64(1)), Some(Value::Int64(2))]);
     }
 
-    /// The items of a node list go into a node column: IDs, a returned node (a
-    /// map with `_id`) as its ID, and null. Any other item goes into a column
-    /// of any value, so it is never read as a node.
+    /// The nodes of a node list, and its nulls, go into a node column, and the
+    /// edges of an edge list into an edge column. Any other item, an integer or
+    /// the other kind included, goes into a column of any value, so it is
+    /// never read as a node or an edge.
     #[test]
-    fn a_node_list_gives_nodes_and_other_items_stay_values() {
-        use grafeo_common::types::PropertyKey;
-        use std::collections::BTreeMap;
+    fn a_list_of_one_kind_gives_that_kind_and_other_items_stay_values() {
+        use grafeo_common::types::{EdgeId, NodeId};
 
-        let returned_node = Value::Map(Arc::new(BTreeMap::from([(
-            PropertyKey::new("_id"),
-            Value::Int64(5),
-        )])));
-        let mut builder = DataChunkBuilder::new(&[LogicalType::Any]);
-        builder.column_mut(0).unwrap().push_value(Value::List(
-            vec![
-                Value::Int64(3),
-                returned_node,
-                Value::String("x".into()),
-                Value::Null,
-            ]
-            .into(),
-        ));
-        builder.advance_row();
-        let child = MockOperator {
-            chunks: vec![builder.finish()],
-            position: 0,
-        };
-        let mut unwind = UnwindOperator::new(
-            Box::new(child),
-            0,
-            "n".to_string(),
-            vec![LogicalType::Node],
-            false,
-            false,
-        );
-
-        let mut items = Vec::new();
-        for chunk in rows_of(&mut unwind) {
-            let column = chunk.column(0).unwrap();
-            items.push((
-                column.data_type().clone(),
-                column.get_node_id(0).map(|id| id.as_u64()),
-                column.get_value(0),
+        let node = Value::NodeRef(NodeId::new(3));
+        let edge = Value::EdgeRef(EdgeId::new(3));
+        for (kind, item, other) in [
+            (LogicalType::Node, &node, &edge),
+            (LogicalType::Edge, &edge, &node),
+        ] {
+            let list = [item, &Value::Null, item, other, &Value::Int64(3), item];
+            let mut builder = DataChunkBuilder::new(&[LogicalType::Any]);
+            builder.column_mut(0).unwrap().push_value(Value::List(
+                list.into_iter().cloned().collect::<Vec<_>>().into(),
             ));
+            builder.advance_row();
+            let child = MockOperator {
+                chunks: vec![builder.finish()],
+                position: 0,
+            };
+            let mut unwind = UnwindOperator::new(
+                Box::new(child),
+                0,
+                "x".to_string(),
+                vec![kind.clone()],
+                false,
+                false,
+            );
+
+            let mut chunks = Vec::new();
+            while let Some(chunk) = unwind.next().unwrap() {
+                let column = chunk.column(0).unwrap();
+                let values: Vec<_> = (0..chunk.row_count())
+                    .map(|row| column.kept_value(row))
+                    .collect();
+                chunks.push((column.data_type().clone(), values));
+            }
+            let held = |value: &Value| Some(value.clone());
+            assert_eq!(
+                chunks,
+                [
+                    (kind.clone(), vec![held(item), None, held(item)]),
+                    (LogicalType::Any, vec![held(other), Some(Value::Int64(3))]),
+                    (kind, vec![held(item)]),
+                ]
+            );
         }
-        assert_eq!(items[0].0, LogicalType::Node);
-        assert_eq!(items[0].1, Some(3));
-        assert_eq!(items[1].0, LogicalType::Node);
-        assert_eq!(items[1].1, Some(5));
-        assert_eq!(items[2].0, LogicalType::Any);
-        assert_eq!(items[2].2, Some(Value::String("x".into())));
-        assert_eq!(items[3].0, LogicalType::Node);
-        assert_eq!(items[3].1, None);
-        assert_eq!(items.len(), 4);
     }
 
     /// The row is as wide as the declared schema: an input column past the
@@ -1237,31 +1174,24 @@ mod tests {
         ));
     }
 
-    /// The items of a list whose items differ in kind go out as references
-    /// by their kind, so a node and an edge with the same ID stay apart and a
-    /// number is no ID; a returned entity (a map with `_id`) as the reference
-    /// to its ID. All of them share one chunk.
+    /// The items of a list whose items differ in kind go out as they are, in
+    /// one chunk: a node and an edge with the same ID stay apart, and a number
+    /// is no ID.
     #[test]
-    fn a_list_of_items_of_different_kinds_gives_references() {
-        use grafeo_common::types::PropertyKey;
-        use std::collections::BTreeMap;
+    fn a_list_of_items_of_different_kinds_keeps_each_kind() {
+        use grafeo_common::types::{EdgeId, NodeId};
 
-        let returned_node = Value::Map(Arc::new(BTreeMap::from([(
-            PropertyKey::new("_id"),
+        let items = vec![
+            Value::NodeRef(NodeId::new(0)),
+            Value::EdgeRef(EdgeId::new(0)),
             Value::Int64(1),
-        )])));
-        let list = Value::List(
-            vec![
-                Value::Int64(0),
-                Value::Int64(0),
-                returned_node,
-                Value::Int64(1),
-                Value::String("x".into()),
-            ]
-            .into(),
-        );
+            Value::String("x".into()),
+        ];
         let mut builder = DataChunkBuilder::new(&[LogicalType::Any]);
-        builder.column_mut(0).unwrap().push_value(list);
+        builder
+            .column_mut(0)
+            .unwrap()
+            .push_value(Value::List(items.clone().into()));
         builder.advance_row();
         let child = MockOperator {
             chunks: vec![builder.finish()],
@@ -1274,30 +1204,14 @@ mod tests {
             vec![LogicalType::Any],
             false,
             false,
-        )
-        .with_item_kinds(vec![
-            LogicalType::Node,
-            LogicalType::Edge,
-            LogicalType::Node,
-            LogicalType::Any,
-            LogicalType::String,
-        ]);
+        );
 
         let chunk = unwind.next().unwrap().expect("one chunk");
         let column = chunk.column(0).unwrap();
-        let items: Vec<Value> = (0..chunk.row_count())
+        let unwound: Vec<Value> = (0..chunk.row_count())
             .map(|row| column.get_value(row).unwrap())
             .collect();
-        assert_eq!(
-            items,
-            [
-                Value::NodeRef(NodeId::new(0)),
-                Value::EdgeRef(EdgeId::new(0)),
-                Value::NodeRef(NodeId::new(1)),
-                Value::Int64(1),
-                Value::String("x".into()),
-            ]
-        );
+        assert_eq!(unwound, items);
         assert_eq!(column.get_node_id(1), None);
         assert_eq!(column.get_edge_id(0), None);
         assert!(unwind.next().unwrap().is_none());

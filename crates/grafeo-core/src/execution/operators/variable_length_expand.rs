@@ -1314,8 +1314,9 @@ impl Operator for VariableLengthExpandOperator {
                 if self.output_edge_list
                     && let Some(path_edges) = &out_row.path_edges
                 {
-                    let edges = edge_id_list(path_edges)?;
-                    col.push_value(grafeo_common::types::Value::List(edges.into()));
+                    col.push_value(grafeo_common::types::Value::List(super::edge_list(
+                        path_edges,
+                    )));
                 } else if let Some(edge_id) = out_row.edge_id {
                     col.push_edge_id(edge_id);
                 } else {
@@ -1350,69 +1351,22 @@ impl Operator for VariableLengthExpandOperator {
             // Add path detail columns if requested
             if self.output_path_detail {
                 let base = num_input_cols + 2 + usize::from(self.output_path_length);
+                let nodes = super::node_list(out_row.path_nodes.as_deref().unwrap_or(&[]));
+                let edges = super::edge_list(out_row.path_edges.as_deref().unwrap_or(&[]));
 
                 // Path nodes column
                 if let Some(col) = chunk.column_mut(base) {
-                    let nodes_list: Vec<grafeo_common::types::Value> = out_row
-                        .path_nodes
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|id| {
-                            let signed = i64::try_from(id.0).map_err(|_| {
-                                OperatorError::Internal(format!(
-                                    "NodeId {} exceeds i64 range",
-                                    id.0
-                                ))
-                            })?;
-                            Ok(grafeo_common::types::Value::Int64(signed))
-                        })
-                        .collect::<Result<Vec<_>, OperatorError>>()?;
-                    col.push_value(grafeo_common::types::Value::List(nodes_list.into()));
+                    col.push_value(grafeo_common::types::Value::List(Arc::clone(&nodes)));
                 }
 
                 // Path edges column
                 if let Some(col) = chunk.column_mut(base + 1) {
-                    let edges_list = edge_id_list(out_row.path_edges.as_deref().unwrap_or(&[]))?;
-                    col.push_value(grafeo_common::types::Value::List(edges_list.into()));
+                    col.push_value(grafeo_common::types::Value::List(Arc::clone(&edges)));
                 }
 
                 // Value::Path column (first-class path value)
                 if let Some(col) = chunk.column_mut(base + 2) {
-                    let nodes: Vec<grafeo_common::types::Value> = out_row
-                        .path_nodes
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|id| {
-                            let signed = i64::try_from(id.0).map_err(|_| {
-                                OperatorError::Internal(format!(
-                                    "NodeId {} exceeds i64 range",
-                                    id.0
-                                ))
-                            })?;
-                            Ok(grafeo_common::types::Value::Int64(signed))
-                        })
-                        .collect::<Result<Vec<_>, OperatorError>>()?;
-                    let edges: Vec<grafeo_common::types::Value> = out_row
-                        .path_edges
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|id| {
-                            let signed = i64::try_from(id.0).map_err(|_| {
-                                OperatorError::Internal(format!(
-                                    "EdgeId {} exceeds i64 range",
-                                    id.0
-                                ))
-                            })?;
-                            Ok(grafeo_common::types::Value::Int64(signed))
-                        })
-                        .collect::<Result<Vec<_>, OperatorError>>()?;
-                    col.push_value(grafeo_common::types::Value::Path {
-                        nodes: nodes.into(),
-                        edges: edges.into(),
-                    });
+                    col.push_value(grafeo_common::types::Value::Path { nodes, edges });
                 }
             }
         }
@@ -1463,18 +1417,6 @@ fn push_within<T>(
     budget.reserve_vec(items, 1)?;
     items.push(item);
     Ok(())
-}
-
-/// Edge ids as the `Value::Int64` items of an edge list.
-fn edge_id_list(edges: &[EdgeId]) -> Result<Vec<grafeo_common::types::Value>, OperatorError> {
-    edges
-        .iter()
-        .map(|id| {
-            i64::try_from(id.0)
-                .map(grafeo_common::types::Value::Int64)
-                .map_err(|_| OperatorError::Internal(format!("EdgeId {} exceeds i64 range", id.0)))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -2299,7 +2241,7 @@ mod tests {
                     && let Some(list) = val.as_list()
                 {
                     assert_eq!(list.len(), 1, "Single-hop path should have exactly 1 edge");
-                    assert_eq!(list[0].as_int64(), Some(e1.0.cast_signed()));
+                    assert_eq!(list[0], grafeo_common::types::Value::EdgeRef(e1));
                     found_edge_with_correct_id = true;
                 }
             }

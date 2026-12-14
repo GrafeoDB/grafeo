@@ -206,6 +206,7 @@ tests:
     xfail:
       spec: "openCypher TCK 2024.3 ReturnOrderBy1: [11] ORDER BY should order distinct types in the expected order"
       issue: "fix in 0.6.4"
+      passes_in: [csharp, dart, go]
     setup:
       - |
         CREATE (:N)-[:REL]->()
@@ -235,6 +236,7 @@ tests:
     xfail:
       spec: "openCypher TCK 2024.3 ReturnOrderBy1: [12] ORDER BY DESC should order distinct types in the expected order"
       issue: "fix in 0.6.4"
+      passes_in: [csharp, dart, go]
     setup:
       - |
         CREATE (:N)-[:REL]->()

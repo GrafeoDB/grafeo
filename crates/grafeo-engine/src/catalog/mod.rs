@@ -2866,15 +2866,16 @@ impl CatalogConstraintValidator {
     }
 }
 
-/// Refuses a property value that is or holds a node or an edge (an item of a
-/// list whose items differ in kind): no property holds one, as openCypher
+/// Refuses a property value that is or holds a node, an edge or a path (an
+/// item of a list, a value of a map): no property holds one, as openCypher
 /// refuses it (`InvalidPropertyType`) and ISO/IEC 39075 leaves the property
 /// value types to the implementation (4.3.4). An invalid value type of a
 /// dynamically typed operand (22G12).
 fn refuse_reference(key: &str, value: &Value) -> Result<(), OperatorError> {
     if value.holds_reference() {
         return Err(OperatorError::wrong_kind(format!(
-            "property '{key}': a node or an edge is no property value"
+            "property '{key}': a node, an edge or a path is no property value; store the id, \
+             id(x), or the ids of a list, [x IN xs | id(x)], for a path p of nodes(p)"
         )));
     }
     Ok(())

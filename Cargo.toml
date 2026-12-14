@@ -113,7 +113,7 @@ criterion = { package = "codspeed-criterion-compat", version = "6" }
 tempfile = "3"
 
 # Allocators (platform-optimized)
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 mimalloc = "0.1"
 
 # Vector index support

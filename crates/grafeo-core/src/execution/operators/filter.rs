@@ -398,6 +398,7 @@ fn binary_text(left: &Value, op: BinaryFilterOp, right: &Value) -> String {
         BinaryFilterOp::Mul => "*",
         BinaryFilterOp::Div => "/",
         BinaryFilterOp::Mod => "%",
+        BinaryFilterOp::Concat => "||",
         other => return format!("{other:?}({left}, {right})"),
     };
     format!("{left} {symbol} {right}")
@@ -442,7 +443,7 @@ fn list_position(len: usize, index: i64) -> Option<usize> {
 /// duration: invalid value type (22G12, see [`wrong_kinds`]).
 fn sign_of_a_non_number(sign: char, value: &Value) -> OperatorError {
     OperatorError::wrong_kind(format!(
-        "unary {sign} takes a number or a duration, got a {} value: {sign}{value}",
+        "unary {sign} takes a number or a duration, not a value of type {}: {sign}{value}",
         value.type_name()
     ))
 }
@@ -1767,7 +1768,7 @@ impl ExpressionPredicate {
             FilterExpression::Literal(v) => Some(v.clone()),
             FilterExpression::Variable(name) => {
                 let col_idx = *self.variable_columns.get(name)?;
-                chunk.column(col_idx)?.get_value(row)
+                chunk.column(col_idx)?.kept_value(row)
             }
             FilterExpression::Property { variable, property } => {
                 let col_idx = *self.variable_columns.get(variable)?;
@@ -3049,14 +3050,14 @@ impl ExpressionPredicate {
                     return None;
                 }
                 let edge = self.edge_of(&args[0], chunk, row)?;
-                i64::try_from(edge.src.as_u64()).ok().map(Value::Int64)
+                Some(Value::NodeRef(edge.src))
             }
             BuiltinFunction::EndNode => {
                 if args.len() != 1 {
                     return None;
                 }
                 let edge = self.edge_of(&args[0], chunk, row)?;
-                i64::try_from(edge.dst.as_u64()).ok().map(Value::Int64)
+                Some(Value::NodeRef(edge.dst))
             }
             BuiltinFunction::PropertyExists => {
                 // property_exists(entity, key) - checks if a property key exists on an entity
@@ -4517,28 +4518,7 @@ impl ExpressionPredicate {
                 }
                 let val = self.eval_expr(&args[0], chunk, row)?;
                 match val {
-                    Value::Path { nodes, .. } => {
-                        // Resolve Int64 node IDs to property maps for property access
-                        let resolved: Vec<Value> = nodes
-                            .iter()
-                            .map(|n| {
-                                if let Value::Int64(id) = n {
-                                    // reason: ID encoding: i64 <-> u64 round-trip
-                                    #[allow(clippy::cast_sign_loss)]
-                                    let node_id = NodeId(*id as u64);
-                                    if let Some(node) = self.resolve_node(node_id) {
-                                        // The same record a returned node is.
-                                        super::project::node_to_map(&node)
-                                    } else {
-                                        n.clone()
-                                    }
-                                } else {
-                                    n.clone()
-                                }
-                            })
-                            .collect();
-                        Some(Value::List(resolved.into()))
-                    }
+                    Value::Path { nodes, .. } => Some(Value::List(nodes)),
                     Value::Map(map) => map.get(&PropertyKey::from("nodes")).cloned(),
                     Value::List(items) => {
                         // Legacy: alternating node, edge, node, edge, ...
@@ -5186,8 +5166,14 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<OperandKind> {
         let beside = match (left_val, right_val) {
-            (Value::String(_), Value::Int64(_) | Value::Map(_)) => right,
-            (Value::Int64(_) | Value::Map(_), Value::String(_)) => left,
+            (Value::String(_), Value::NodeRef(_)) | (Value::NodeRef(_), Value::String(_)) => {
+                return Some(OperandKind::Node);
+            }
+            (Value::String(_), Value::EdgeRef(_)) | (Value::EdgeRef(_), Value::String(_)) => {
+                return Some(OperandKind::Edge);
+            }
+            (Value::String(_), Value::Map(_)) => right,
+            (Value::Map(_), Value::String(_)) => left,
             _ => return None,
         };
         let kind = self.operand_kind(beside, chunk, row);
@@ -5582,10 +5568,9 @@ fn edge_id_list(column: &ValueVector, row: usize) -> Option<Vec<EdgeId>> {
     };
     items
         .iter()
-        .map(|item| {
-            item.as_int64()
-                .and_then(|id| u64::try_from(id).ok())
-                .map(EdgeId::new)
+        .map(|item| match item {
+            Value::EdgeRef(id) => Some(*id),
+            _ => None,
         })
         .collect()
 }

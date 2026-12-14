@@ -209,6 +209,7 @@ Performance and memory release, in progress: this section lists what has landed 
 - **PROFILE shows the top-k that runs**: an `ORDER BY ... LIMIT` is one `TopK` line naming its sort, where PROFILE showed a full sort the statement does not run.
 - **`PROFILE` of a GQL query runs the plan the query runs**: its lines show the sort, aggregate, distinct, skip and limit that execute, and a sort or grouping that spills spills under `PROFILE` too; it profiled a different plan before.
 - **The Python package carries its license**: the source distribution and the wheels include `LICENSE`, listed as `License-File` in their metadata; 0.6.3 only named the license.
+- **The Linux Python wheels name their commit**: `build_info()["commit"]` gives the commit the wheel was built from, as on Windows; it was `None` in the 0.6.3 Linux wheels.
 - **A read of text past the memory limit reads one value, not its whole chunk**: in a database file opened under a memory limit too small to decode a text or mixed column, each read decoded the column's chunk from its start; a point read of one value now takes 119 thousand instructions where it took 28 million (Callgrind, 20,000 rows).
 
 ### Security

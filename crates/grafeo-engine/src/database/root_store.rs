@@ -48,7 +48,7 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
 
     /// Whether its values, or those of its named graphs, may hold a point:
     /// a group that logs them goes into a segment flagged for points.
-    #[cfg(feature = "wal")]
+    #[cfg(all(feature = "wal", feature = "gql"))]
     fn holds_points(&self) -> bool;
 
     /// Drops the property index on `key`; `false` when there is none.
@@ -252,7 +252,7 @@ impl RootStore for RowGroupStore {
         self.nodes_counted()
     }
 
-    #[cfg(feature = "wal")]
+    #[cfg(all(feature = "wal", feature = "gql"))]
     fn holds_points(&self) -> bool {
         Self::holds_points(self)
     }

@@ -4047,4 +4047,23 @@ case("FP5", "MATCH (:Person {name: 'Alix'})-[r:KNOWS]->() UNWIND [r, 0] AS e MAT
 case("FP6", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [b, null] AS n MATCH (m)-[:KNOWS]->(n) "
      "RETURN m.name AS m")
 
+# FR: points (0.6.4; these functions were unknown). The undotted names run in both languages (FR1 to
+#     FR6), Cypher's dotted ones name the same functions (FR7 and FR8), and a dotted name no function
+#     has is an unknown function (FR9; it was a syntax error)
+case("FR1", "UNWIND [point({longitude: 4.9041, latitude: 52.3676}), point({longitude: 1, latitude: 2, height: 3}), "
+     "point({x: 1, y: 2}), point({x: 1, y: 2, z: 3})] AS p "
+     "RETURN p.crs AS crs, p.srid AS srid, p.x AS x, p.y AS y, p.z AS z, p.latitude AS lat, p.height AS h")
+case("FR2", "RETURN point({longitude: 4.9, latitude: 90.5}) AS p")
+case("FR3", "RETURN point({longitude: 4.9, latitudes: 52.4}) AS p")
+case("FR4", "MATCH (a:Person), (b:Person {name: 'Alix'}) "
+     "RETURN a.name AS n, distance(point({x: a.age, y: a.w}), point({x: b.age, y: b.w})) AS d")
+case("FR5", "MATCH (p:Person) RETURN p.name AS n, "
+     "withinBBox(point({x: p.age, y: 0}), point({x: 28, y: 0}), point({x: 35, y: 0})) AS inside")
+case("FR6", "RETURN distance(1, point({x: 1, y: 2})) AS d")
+case("FR7", "MATCH (a:Person), (b:Person {name: 'Alix'}) "
+     "RETURN a.name AS n, point.distance(point({x: a.age, y: a.w}), point({x: b.age, y: b.w})) AS d", CYPHER)
+case("FR8", "MATCH (p:Person) RETURN p.name AS n, "
+     "point.withinBBox(point({x: p.age, y: 0}), point({x: 28, y: 0}), point({x: 35, y: 0})) AS inside", CYPHER)
+case("FR9", "RETURN point.length(point({x: 1, y: 2})) AS d", CYPHER)
+
 # fmt: on

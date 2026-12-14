@@ -77,6 +77,7 @@ shacl = ["triple-store"]  # SHACL shapes constraint language (W3C validation)
 vector-index = ["ordered-float"]  # HNSW vector index for approximate nearest neighbor search
 text-index = []  # BM25 inverted index for full-text search
 hybrid-search = ["text-index", "vector-index"]  # Combined text + vector search with score fusion
+spatial = []  # Point functions: point(), distance(), withinBBox(); a point itself is a value in every build
 
 # Data import
 jsonl-import = ["serde_json"]   # JSON Lines file import (LOAD DATA ... FORMAT JSONL)

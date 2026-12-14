@@ -310,6 +310,7 @@ fn generate_single_test(output: &mut String, spec: &TestSpec<'_>) {
         "text-index",
         "hybrid-search",
         "cdc",
+        "spatial",
         "tiered-storage",
         "succinct-indexes",
         "ring-index",

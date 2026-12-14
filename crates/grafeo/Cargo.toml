@@ -38,6 +38,7 @@ vector-index = ["grafeo-engine/vector-index"]
 text-index = ["grafeo-engine/text-index"]
 hybrid-search = ["grafeo-engine/hybrid-search"]
 cdc = ["grafeo-engine/cdc"]
+spatial = ["grafeo-engine/spatial"]  # Point functions: point(), distance(), withinBBox()
 embed = ["grafeo-engine/embed"]  # Opt-in ONNX embedding generation (~17MB)
 
 # Convenience groups
@@ -56,7 +57,7 @@ jsonl-import = ["grafeo-engine/jsonl-import"]  # JSON Lines bulk import
 parquet-import = ["grafeo-engine/parquet-import"]  # Apache Parquet bulk import
 
 # Persona-based profiles
-lpg = ["gql", "cypher", "gremlin", "sql-pgq", "storage", "regex"]  # Graph App Developer: LPG model + all LPG query languages
+lpg = ["gql", "cypher", "gremlin", "sql-pgq", "spatial", "storage", "regex"]  # Graph App Developer: LPG model + all LPG query languages
 rdf = ["triple-store", "gql", "sparql", "graphql", "storage", "regex", "shacl"]  # Knowledge Engineer: RDF model + SPARQL/GraphQL + SHACL validation
 analytics = ["algos", "vector-index", "text-index", "hybrid-search", "jsonl-import", "parquet-import"]  # Data Scientist: algorithms + search + bulk import
 ai = ["vector-index", "text-index", "hybrid-search", "cdc"]  # AI/Agent Developer: search + change tracking
@@ -64,7 +65,7 @@ edge = ["gql", "regex-lite"]  # Frontend/Edge: minimal WASM-friendly
 enterprise = ["metrics", "tracing", "async-storage"]  # Platform Operator: observability + async I/O
 
 # Deployment-based profiles (deprecated, use persona profiles instead)
-embedded = ["gql", "ai", "algos", "parallel", "regex", "storage", "arrow-export"]  # Deprecated: use lpg + ai + algos
+embedded = ["gql", "ai", "algos", "spatial", "parallel", "regex", "storage", "arrow-export"]  # Deprecated: use lpg + ai + algos
 browser = ["edge"]  # Deprecated: use edge
 server = ["embedded", "languages", "storage", "triple-store", "cdc", "async-storage", "tracing", "shacl"]  # Deprecated: use lpg + rdf + ai + enterprise
 full = ["server"]  # Deprecated: use lpg + rdf + analytics + ai

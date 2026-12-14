@@ -8,7 +8,7 @@ description = "Declarative .gtest spec tests for Grafeo"
 publish = false
 
 [features]
-default = ["gql", "cypher", "gremlin", "graphql", "sparql", "sql-pgq", "triple-store", "vector-index", "text-index", "algos"]
+default = ["gql", "cypher", "gremlin", "graphql", "sparql", "sql-pgq", "triple-store", "vector-index", "text-index", "algos", "spatial"]
 gql = []
 cypher = []
 gremlin = []
@@ -20,10 +20,11 @@ rdf = ["triple-store"]  # Deprecated: use triple-store
 vector-index = []
 text-index = []
 algos = []
+spatial = []
 shacl = ["triple-store", "grafeo-engine/shacl"]
 
 [dependencies]
-grafeo-engine = { workspace = true, features = ["gql", "ai", "algos", "parallel", "regex", "jsonl-import", "grafeo-file", "arrow-export", "languages", "triple-store", "wal"] }
+grafeo-engine = { workspace = true, features = ["gql", "ai", "algos", "spatial", "parallel", "regex", "jsonl-import", "grafeo-file", "arrow-export", "languages", "triple-store", "wal"] }
 grafeo-common = { workspace = true }
 md5 = { workspace = true }
 

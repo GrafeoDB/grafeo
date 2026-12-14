@@ -702,8 +702,8 @@ jobs:
             engine_features: "--features lpg,graphql"
           # LPG persona: Graph App Developer (LPG model + all LPG query languages)
           - profile: lpg
-            features: "--features gql,cypher,gremlin,sql-pgq,spill,mmap,regex"
-            engine_features: "--features gql,cypher,gremlin,sql-pgq,wal,grafeo-file,spill,mmap,regex"
+            features: "--features gql,cypher,gremlin,sql-pgq,spatial,spill,mmap,regex"
+            engine_features: "--features gql,cypher,gremlin,sql-pgq,spatial,wal,grafeo-file,spill,mmap,regex"
           # RDF persona: Knowledge Engineer (RDF model + SPARQL/GraphQL + SHACL)
           - profile: rdf
             features: "--features gql,sparql,graphql,triple-store,spill,mmap,regex"
@@ -729,7 +729,7 @@ jobs:
             engine_test: "--features gql,wal,grafeo-file,tracing,testing-crash-injection --test storage_events"
           # Full: all features combined (`full` is a deprecated alias, removed in 0.7.0 per #468; use persona combos)
           - profile: full
-            features: "--features gql,cypher,sparql,gremlin,graphql,sql-pgq,triple-store,algos,parallel,vector-index,text-index,hybrid-search,spill,mmap,regex,jsonl-import,parquet-import"
+            features: "--features gql,cypher,sparql,gremlin,graphql,sql-pgq,triple-store,algos,spatial,parallel,vector-index,text-index,hybrid-search,spill,mmap,regex,jsonl-import,parquet-import"
             engine_features: "--features full"
     steps:
       - uses: actions/checkout@v7

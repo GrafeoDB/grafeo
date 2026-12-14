@@ -103,6 +103,9 @@ DotProduct
 ManhattanDistance
 TextScore
 TextMatch
+Point
+Distance
+WithinBbox
 SessionUser
 CurrentSchema
 CurrentGraph

@@ -504,6 +504,26 @@ impl Point {
         }
     }
 
+    /// The component `name`, read like a property: `x`, `y`, `z`,
+    /// `longitude`, `latitude`, `height`, `crs` (the system's name) or
+    /// `srid`. `None` for a component the point lacks (`z` in a 2D system,
+    /// `latitude` in a Cartesian one) and for any other name. Names are
+    /// compared without case.
+    fn component(&self, name: &str) -> Option<Value> {
+        let coordinate = match name.to_ascii_lowercase().as_str() {
+            "x" => Some(self.x),
+            "y" => Some(self.y),
+            "z" => self.z(),
+            "longitude" => self.longitude(),
+            "latitude" => self.latitude(),
+            "height" => self.height(),
+            "crs" => return Some(Value::from(self.crs.name())),
+            "srid" => return Some(Value::Int64(self.srid().into())),
+            _ => None,
+        };
+        coordinate.map(Value::Float64)
+    }
+
     /// The distance to `other`, or `None` when the systems differ.
     ///
     /// WGS84: the great-circle distance on a sphere of
@@ -616,6 +636,35 @@ impl Point {
         let point =
             Self::new(crs, x, y, crs.is_3d().then_some(z)).map_err(|e| format!("point: {e}"))?;
         Ok((point, 1 + count * 8))
+    }
+}
+
+impl Value {
+    /// The component `name` of a point (`p.latitude`) or of a temporal value
+    /// (`d.month`, see [`Value::temporal_component`]), read like a property.
+    /// `None` for any other value and for a name the value has no component
+    /// of.
+    ///
+    /// A point has `x`, `y`, `z`, `longitude`, `latitude`, `height`, `crs`
+    /// and `srid`; on WGS84, `x` is the longitude and `y` the latitude. Names
+    /// are compared without case.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use grafeo_common::types::{Point, Value};
+    ///
+    /// let point = Value::Point(Point::wgs84(4.9041, 52.3676).unwrap());
+    /// assert_eq!(point.component("latitude"), Some(Value::Float64(52.3676)));
+    /// assert_eq!(point.component("srid"), Some(Value::Int64(4326)));
+    /// assert_eq!(point.component("height"), None);
+    /// ```
+    #[must_use]
+    pub fn component(&self, name: &str) -> Option<Value> {
+        match self {
+            Value::Point(point) => point.component(name),
+            other => other.temporal_component(name),
+        }
     }
 }
 
@@ -1386,6 +1435,62 @@ mod tests {
             (None, None, None, Some(3.0))
         );
         assert_eq!(cart(1.0, 2.0).z(), None);
+    }
+
+    /// Every name on every system; a component the point lacks and a name no
+    /// point has give none.
+    #[test]
+    fn components_read_by_name() {
+        let f = |number: f64| Some(Value::Float64(number));
+        let system = |crs: Crs| {
+            (
+                Some(Value::from(crs.name())),
+                Some(Value::Int64(crs.srid().into())),
+            )
+        };
+        for (point, [x, y, z, longitude, latitude, height]) in [
+            (
+                wgs(4.9, 52.4),
+                [f(4.9), f(52.4), None, f(4.9), f(52.4), None],
+            ),
+            (
+                wgs3(4.9, 52.4, 12.0),
+                [f(4.9), f(52.4), f(12.0), f(4.9), f(52.4), f(12.0)],
+            ),
+            (cart(1.0, 2.0), [f(1.0), f(2.0), None, None, None, None]),
+            (
+                cart3(1.0, 2.0, 3.0),
+                [f(1.0), f(2.0), f(3.0), None, None, None],
+            ),
+        ] {
+            let (crs, srid) = system(point.crs());
+            for (name, expected) in [
+                ("x", x),
+                ("y", y),
+                ("z", z),
+                ("longitude", longitude),
+                ("latitude", latitude),
+                ("height", height),
+                ("crs", crs),
+                ("srid", srid),
+                ("latitudes", None),
+                ("year", None),
+                ("", None),
+            ] {
+                let value = Value::Point(point);
+                assert_eq!(value.component(name), expected, "{point}.{name}");
+                assert_eq!(
+                    value.component(&name.to_uppercase()),
+                    expected,
+                    "{point}.{name} in capitals"
+                );
+            }
+        }
+        // A temporal value keeps its own, and any other value has none.
+        let date = Value::Date(crate::types::Date::from_ymd(2020, 5, 25).unwrap());
+        assert_eq!(date.component("month"), Some(Value::Int64(5)));
+        assert_eq!(date.component("x"), None);
+        assert_eq!(Value::Int64(3).component("x"), None);
     }
 
     #[test]

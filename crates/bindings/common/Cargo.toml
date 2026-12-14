@@ -30,6 +30,7 @@ text-index = ["grafeo-engine/text-index"]
 hybrid-search = ["grafeo-engine/hybrid-search"]
 cdc = ["grafeo-engine/cdc"]
 algos = ["grafeo-engine/algos"]
+spatial = ["grafeo-engine/spatial"]  # Point functions: point(), distance(), withinBBox()
 triple-store = ["grafeo-engine/triple-store", "grafeo-engine/regex"]
 shacl = ["grafeo-engine/shacl"]
 rdf = ["triple-store"]  # Deprecated: use triple-store
@@ -37,9 +38,9 @@ languages = ["gql", "cypher", "sparql", "gremlin", "graphql", "sql-pgq"]
 ai = ["vector-index", "text-index", "hybrid-search", "cdc"]
 storage = ["grafeo-engine/storage"]
 # Named profiles
-embedded = ["gql", "ai", "algos", "grafeo-engine/parallel", "grafeo-engine/regex"]
+embedded = ["gql", "ai", "algos", "spatial", "grafeo-engine/parallel", "grafeo-engine/regex"]
 browser = ["gql", "grafeo-engine/regex-lite"]
-full = ["languages", "ai", "algos", "triple-store"]
+full = ["languages", "ai", "algos", "spatial", "triple-store"]
 
 [lints]
 workspace = true

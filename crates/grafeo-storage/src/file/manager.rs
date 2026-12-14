@@ -54,6 +54,11 @@ pub struct CheckpointHeader {
     pub node_count: u64,
     /// Number of edges at the checkpoint.
     pub edge_count: u64,
+    /// The lowest format revision the image needs ([`FORMAT_REVISION`], or
+    /// [`POINTS_FORMAT_REVISION`](super::v3::header::POINTS_FORMAT_REVISION) when its values may use the point tag; 0
+    /// counts as needing nothing). The header written has the higher of it
+    /// and the revision of the header it replaces.
+    pub format_revision: u32,
 }
 
 /// What the active image holds, counted from its directory.
@@ -680,8 +685,8 @@ impl GrafeoFileManager {
         }
         let next_slot = 1 - slot;
         let next = DbHeaderV3 {
-            // A file keeps its revision: an upgrade is an explicit step.
-            format_revision: revision,
+            // The highest revision the image needs, never lower.
+            format_revision: revision.max(header.format_revision),
             iteration: next_iteration,
             checkpoint_lsn: header.checkpoint_lsn,
             epoch: header.epoch,
@@ -1510,7 +1515,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::super::v3::directory::{ENTRY_CHUNK_OPTIONAL, ENTRY_SECTION_OPTIONAL};
-    use super::super::v3::header::{HeaderSlot, MAX_FORMAT_REVISION};
+    use super::super::v3::header::{HeaderSlot, MAX_FORMAT_REVISION, POINTS_FORMAT_REVISION};
     use super::*;
 
     /// A section holding fixed bytes, written as one raw chunk.
@@ -1651,6 +1656,7 @@ mod tests {
             last_transaction_id: 88,
             node_count: 3,
             edge_count: 319,
+            format_revision: 0,
         }
     }
 
@@ -2091,7 +2097,7 @@ mod tests {
 
     /// Every header a manager writes carries a format revision: a new file
     /// the current one, a checkpoint the revision of the header it replaces
-    /// (a file is upgraded only by an explicit step, never by a checkpoint).
+    /// when its image needs no higher one.
     #[test]
     fn a_checkpoint_keeps_the_format_revision_of_the_file() {
         let dir = test_dir();
@@ -2117,6 +2123,46 @@ mod tests {
             (2, 7),
             "slot {slot}: the header on disk keeps the revision"
         );
+    }
+
+    /// A checkpoint writes the highest revision its image needs, never
+    /// lower: the first image that needs the points revision writes it, the
+    /// slot it replaces keeps revision 1, and a later image that needs
+    /// nothing more keeps 2.
+    #[test]
+    fn a_checkpoint_raises_the_revision_to_what_its_image_needs_and_never_lowers_it() {
+        let dir = test_dir();
+        let path = dir.path().join("mia.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        checkpoint(&manager, &[fixed(SectionType::Catalog, "Alix")], 3).unwrap();
+        assert_eq!(manager.active_header().format_revision, FORMAT_REVISION);
+        let sections = [fixed(SectionType::Catalog, "Gus")];
+        let sections: Vec<&dyn Section> = sections.iter().map(|s| s as &dyn Section).collect();
+        manager
+            .write_checkpoint(
+                &sections,
+                &CheckpointHeader {
+                    format_revision: POINTS_FORMAT_REVISION,
+                    ..header(5)
+                },
+            )
+            .unwrap();
+        assert_eq!(manager.active_header().format_revision, 2);
+        drop(manager);
+        let bytes = fs::read(&path).unwrap();
+        let (slot, written) = active_slot_of(&bytes);
+        let HeaderSlot::Valid(other) = DbHeaderV3::decode(slot_bytes(&bytes, 1 - slot)) else {
+            panic!("the replaced slot holds no header");
+        };
+        assert_eq!(
+            (written.format_revision, other.format_revision),
+            (2, 1),
+            "the slot the points image replaced keeps revision 1"
+        );
+        let manager = GrafeoFileManager::open(&path, None).unwrap();
+        assert_eq!(manager.active_header().format_revision, 2);
+        checkpoint(&manager, &[fixed(SectionType::Catalog, "Mia")], 7).unwrap();
+        assert_eq!(manager.active_header().format_revision, 2, "never lower");
     }
 
     /// A section of two chunks is served as both, in order; it is not the

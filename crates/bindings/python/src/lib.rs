@@ -47,6 +47,7 @@ mod error;
 mod gil;
 mod graph;
 mod graph_handle;
+mod point;
 mod quantization;
 mod query;
 mod session;
@@ -177,6 +178,7 @@ fn grafeo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<temporal::PyGrafeoTimestamp>()?;
     m.add_class::<temporal::PyGrafeoZonedDateTime>()?;
     m.add_class::<temporal::PyGrafeoDuration>()?;
+    m.add_class::<point::PyGrafeoPoint>()?;
     m.add_class::<PyIsolationLevel>()?;
     #[cfg(feature = "algos")]
     {

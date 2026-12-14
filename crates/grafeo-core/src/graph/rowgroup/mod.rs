@@ -1947,6 +1947,9 @@ pub struct RowGroupStore {
     files: residency::Files,
     /// What its loads did (`residency_counts`).
     residency: residency::ResidencyCounters,
+    /// Whether a write put a point into it, or it was marked as a store that
+    /// may hold one (`graphs`).
+    points: AtomicBool,
 }
 
 /// A number no other row-group store of the process has: a filter one store

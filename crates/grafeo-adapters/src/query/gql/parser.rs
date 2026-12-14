@@ -6878,7 +6878,7 @@ impl<'a> Parser<'a> {
     /// `<value type predicate>`) and returns its name as
     /// [`ValueType`](grafeo_common::types::ValueType) spells it: a type of
     /// type DDL (two-word names, `DECIMAL(p, s)` and nested `LIST<...>`
-    /// included), `NULL` or `PATH`. Reading only one word, it refused
+    /// included), `NULL`, `PATH` or `POINT`. Reading only one word, it refused
     /// `ZONED DATETIME` and `LIST<LIST<INT64>>`.
     ///
     /// # Errors
@@ -6895,7 +6895,7 @@ impl<'a> Parser<'a> {
         }
         if self.is_identifier() {
             let name = self.get_identifier_name().to_ascii_uppercase();
-            if matches!(name.as_str(), "PATH" | "GRAPH" | "NOTHING") {
+            if matches!(name.as_str(), "PATH" | "POINT" | "GRAPH" | "NOTHING") {
                 self.advance();
                 return Ok(name);
             }

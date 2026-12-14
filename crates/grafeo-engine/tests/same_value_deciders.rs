@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 use grafeo_common::types::rdf::Term;
 use grafeo_common::types::{
-    Date, Decimal, Duration, EdgeId, NodeId, PropertyKey, Time, Timestamp, Value, ZonedDatetime,
+    Crs, Date, Decimal, Duration, EdgeId, NodeId, Point, PropertyKey, Time, Timestamp, Value,
+    ZonedDatetime,
 };
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::query::optimizer::PlannerRules;
@@ -170,6 +171,14 @@ fn representatives(name: &str) -> Vec<Value> {
             Value::NodeRef(NodeId::new(1)),
         ],
         "EdgeRef" => vec![Value::EdgeRef(EdgeId::new(0))],
+        // `-0.0` and `0.0` are one point; equal coordinates in two systems are two.
+        "Point" => vec![
+            Value::Point(Point::cartesian(0.0, 1.0).unwrap()),
+            Value::Point(Point::cartesian(-0.0, 1.0).unwrap()),
+            Value::Point(Point::wgs84(0.0, 1.0).unwrap()),
+            Value::Point(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(0.0)).unwrap()),
+            Value::Point(Point::new(Crs::Wgs84_3d, 4.9041, 52.3676, Some(-2.0)).unwrap()),
+        ],
         other => panic!("the catalogue names {other}: give it a row in `representatives`"),
     }
 }

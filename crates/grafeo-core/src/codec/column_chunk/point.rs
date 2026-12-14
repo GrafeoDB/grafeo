@@ -981,6 +981,34 @@ mod tests {
         parity(1, &[(0, vector(&[0.25]))], None);
     }
 
+    /// Every row after a spatial point of each system reads its own value, whatever its kind: a
+    /// read steps over the points before it.
+    #[test]
+    fn spatial_points_among_other_values_match_full_decoder() {
+        use grafeo_common::types::{Crs, Point};
+
+        let values: Vec<(u32, Value)> = (0..200)
+            .map(|row| {
+                let at = f64::from(row % 80);
+                let value = match row % 6 {
+                    0 => Value::Point(Point::wgs84(at, -at).unwrap()),
+                    1 => Value::Int64(i64::from(row)),
+                    2 => Value::Point(Point::new(Crs::Wgs84_3d, at, at, Some(35.0)).unwrap()),
+                    3 => Value::String(format!("hooli campus {row}").into()),
+                    4 => Value::Point(Point::cartesian(at, 1.5).unwrap()),
+                    _ => Value::Point(Point::new(Crs::Cartesian3d, at, 1.0, Some(at)).unwrap()),
+                };
+                (row, value)
+            })
+            .collect();
+        parity(200, &values, None);
+        let only_points: Vec<_> = values
+            .into_iter()
+            .filter(|(_, value)| matches!(value, Value::Point(_)))
+            .collect();
+        parity(200, &only_points, None);
+    }
+
     /// A vector body whose component count disagrees with its vectors is
     /// refused, not read past.
     #[test]

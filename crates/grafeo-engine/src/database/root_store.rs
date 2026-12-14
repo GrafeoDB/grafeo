@@ -46,6 +46,11 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
     /// estimate).
     fn nodes_held(&self) -> usize;
 
+    /// Whether its values, or those of its named graphs, may hold a point:
+    /// a group that logs them goes into a segment flagged for points.
+    #[cfg(feature = "wal")]
+    fn holds_points(&self) -> bool;
+
     /// Drops the property index on `key`; `false` when there is none.
     fn drop_property_index(&self, key: &str) -> bool;
 
@@ -245,6 +250,11 @@ impl RootStore for RowGroupStore {
 
     fn nodes_held(&self) -> usize {
         self.nodes_counted()
+    }
+
+    #[cfg(feature = "wal")]
+    fn holds_points(&self) -> bool {
+        Self::holds_points(self)
     }
 
     /// Loads the sections into the root (see

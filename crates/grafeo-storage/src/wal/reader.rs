@@ -395,6 +395,8 @@ pub struct WalScan {
     unknown_files: Vec<PathBuf>,
     /// The segments are regions of files ([`open_regions`](Self::open_regions)).
     regions: bool,
+    /// A segment header it read carries the points flag.
+    points: bool,
 }
 
 impl WalScan {
@@ -433,6 +435,7 @@ impl WalScan {
             ending: None,
             unknown_files: Vec::new(),
             regions: false,
+            points: false,
         };
         let listing = match list_wal_directory(&scan.dir) {
             Ok(listing) => listing,
@@ -489,6 +492,7 @@ impl WalScan {
             }
             let header = SegmentHeader::decode(&bytes, &path)?;
             check_identity(&header, first_lsn, options.database_id, &path)?;
+            scan.points |= header.points;
             let end_lsn = first_lsn
                 .checked_add(length - SEGMENT_HEADER_BYTES as u64)
                 .ok_or(WalError::LsnOverflow)?;
@@ -546,7 +550,7 @@ impl WalScan {
                 reason: "a scan of regions does not salvage".to_string(),
             });
         }
-        let scan = Self {
+        let mut scan = Self {
             dir,
             database_id: options.database_id,
             salvage: false,
@@ -560,6 +564,7 @@ impl WalScan {
             ending: None,
             unknown_files: Vec::new(),
             regions: true,
+            points: false,
         };
         let mut used = Vec::new();
         // Where the log the regions so far hold ends.
@@ -584,6 +589,7 @@ impl WalScan {
             let header = SegmentHeader::decode(&bytes, &source.path)?;
             let first_lsn = header.first_lsn;
             check_identity(&header, first_lsn, options.database_id, &source.path)?;
+            scan.points |= header.points;
             let end_lsn = first_lsn
                 .checked_add(length - SEGMENT_HEADER_BYTES as u64)
                 .ok_or(WalError::LsnOverflow)?;
@@ -749,6 +755,13 @@ impl WalScan {
             lsn,
             reason,
         }
+    }
+
+    /// Whether a segment header the scan read carries the points flag: its
+    /// log may hold point values.
+    #[must_use]
+    pub fn holds_points(&self) -> bool {
+        self.points
     }
 
     /// Scans to the end of the log and says where it ends.
@@ -1548,6 +1561,27 @@ mod tests {
         "Butch 000",
     ];
 
+    /// A scan says whether a segment it read carries the points flag: one
+    /// group that may hold a point flags its segment and every later one.
+    #[test]
+    fn a_scan_knows_whether_its_log_holds_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), writer_options(3)).unwrap();
+        write_group(&wal, 1, &["Alix"]);
+        wal.rotate().unwrap();
+        drop(wal);
+        let scan = WalScan::open(dir.path(), ScanOptions::new(DATABASE, 3)).unwrap();
+        assert!(!scan.holds_points());
+        let end = scan.finish().unwrap().end_lsn;
+        let wal = Wal::open(dir.path(), writer_options(end)).unwrap();
+        let mut group = wal.begin_point_group(TransactionId::new(2)).unwrap();
+        group.push(&record("Amsterdam")).unwrap();
+        group.finish().unwrap();
+        drop(wal);
+        let scan = WalScan::open(dir.path(), ScanOptions::new(DATABASE, 3)).unwrap();
+        assert!(scan.holds_points());
+    }
+
     #[test]
     fn a_scan_returns_every_group_with_its_records_across_segments() {
         let dir = tempfile::tempdir().unwrap();
@@ -2176,6 +2210,7 @@ mod tests {
     fn put_segment(dir: &Path, first_lsn: u64, frames: &[(u64, FrameFlags, Vec<u8>)]) -> PathBuf {
         let header = SegmentHeader {
             encrypted: false,
+            points: false,
             database_id: DATABASE,
             first_lsn,
             creation_time_ms: 1988,

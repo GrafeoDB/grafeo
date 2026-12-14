@@ -982,9 +982,13 @@ impl GraphBackend for RowGroupStore {
     /// change, frees what it can outside the store's lock and applies it once
     /// more (see `account`).
     fn apply(&self, op: &DataOp, writer: Writer) -> Result<Applied, ApplyError> {
-        self.with_parts(Room::of(writer), || {
+        let applied = self.with_parts(Room::of(writer), || {
             self.with_room(|| self.apply_once(op, writer))
-        })
+        })?;
+        if op.holds_point() {
+            self.mark_points();
+        }
+        Ok(applied)
     }
 
     /// Checks every row and admits the whole chunk before its first write,
@@ -1002,7 +1006,11 @@ impl GraphBackend for RowGroupStore {
         }
         self.with_parts(Room::of(writer), || {
             self.with_room(|| self.apply_chunk_once(ops, writer))
-        })
+        })?;
+        if ops.iter().any(DataOp::holds_point) {
+            self.mark_points();
+        }
+        Ok(())
     }
 
     /// The row-group store's pending versions need no opening: the handle

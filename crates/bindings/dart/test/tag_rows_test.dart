@@ -60,6 +60,7 @@ void main() {
     r'$timestamp_us',
     r'$bytes',
     r'$decimal',
+    r'$point',
   ]) {
     test('a map with $key and a second key stays a map', () {
       final map = {

@@ -14,12 +14,16 @@ use grafeo_common::utils::error::{Error, Result};
 
 /// Container format version written by this module.
 pub const FORMAT_V3: u32 = 3;
-/// The format revision a new file gets. A file keeps the revision it was
-/// created with: every checkpoint writes the revision of the header it
-/// replaces.
+/// The format revision a new file gets. A checkpoint writes the highest
+/// revision its image needs, never lower than that of the header it
+/// replaces: a file stays at 1 until an image needs more.
 pub const FORMAT_REVISION: u32 = 1;
+/// The revision of an image whose values may use the point tag (0.6.4):
+/// 0.6.0 to 0.6.3 read revision 1 only, so they refuse the file as a newer
+/// version's instead of failing on a value they do not know.
+pub const POINTS_FORMAT_REVISION: u32 = 2;
 /// The highest format revision this build reads.
-pub const MAX_FORMAT_REVISION: u32 = 1;
+pub const MAX_FORMAT_REVISION: u32 = 2;
 // A build reads the revision it gives new files.
 const _: () = assert!(FORMAT_REVISION >= 1 && FORMAT_REVISION <= MAX_FORMAT_REVISION);
 /// Size of a page, and of each header, in bytes.
@@ -387,16 +391,26 @@ pub fn active_header(slots: [HeaderSlot; 2]) -> Result<Option<(u8, DbHeaderV3)>>
 /// Returns [`Error::Serialization`] naming the revision for 0 and for one
 /// above [`MAX_FORMAT_REVISION`].
 pub fn check_format_revision(revision: u32) -> Result<()> {
+    check_format_revision_up_to(revision, MAX_FORMAT_REVISION)
+}
+
+/// [`check_format_revision`] of a build that reads revisions 1 to `max`, so
+/// a test can show what an older build says about a file.
+///
+/// # Errors
+///
+/// As [`check_format_revision`], with `max` for [`MAX_FORMAT_REVISION`].
+pub fn check_format_revision_up_to(revision: u32, max: u32) -> Result<()> {
     match revision {
         0 => Err(Error::Serialization(
             "the file has format revision 0: it was written by a 0.6.0 development build \
              before format revisions, which no release reads; recreate the database"
                 .to_string(),
         )),
-        1..=MAX_FORMAT_REVISION => Ok(()),
+        _ if revision <= max => Ok(()),
         _ => Err(Error::Serialization(format!(
             "the file has format revision {revision}, written by a newer version of Grafeo: \
-             this version reads format revisions 1 to {MAX_FORMAT_REVISION}"
+             this version reads format revisions 1 to {max}"
         ))),
     }
 }
@@ -719,6 +733,24 @@ mod tests {
     fn a_new_header_has_the_current_format_revision() {
         assert_eq!(DbHeaderV3::default().format_revision, FORMAT_REVISION);
         assert_eq!(FORMAT_REVISION, 1, "0.6.0 writes revision 1");
+    }
+
+    /// Revision 2 says the image's values may use the point tag (0.6.4):
+    /// this build reads it, and a build that reads only revision 1 (0.6.0
+    /// to 0.6.3) refuses it as a newer version's file.
+    #[test]
+    fn revision_2_is_the_points_revision_and_older_builds_refuse_it() {
+        assert_eq!((POINTS_FORMAT_REVISION, MAX_FORMAT_REVISION), (2, 2));
+        check_format_revision(POINTS_FORMAT_REVISION).unwrap();
+        let error = check_format_revision_up_to(POINTS_FORMAT_REVISION, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("format revision 2")
+                && error.contains("newer version")
+                && error.contains("1 to 1"),
+            "{error}"
+        );
     }
 
     #[test]

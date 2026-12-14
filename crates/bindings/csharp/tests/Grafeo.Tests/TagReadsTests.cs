@@ -106,6 +106,7 @@ public sealed class TagReadsTests : IDisposable
     public static TheoryData<string> TagKeys() => new()
     {
         "$date", "$time", "$duration", "$zoned_datetime", "$timestamp_us", "$bytes", "$decimal", "$float",
+        "$point",
     };
 
     /// <summary>A map with a tag key and a second key is a map, not the tagged value.</summary>

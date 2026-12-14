@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::rdf::Term;
-use super::{Date, Duration, Time, Timestamp, ZonedDatetime};
+use super::{Date, Duration, Point, Time, Timestamp, ZonedDatetime};
 
 /// An interned property name - cheap to clone and compare.
 ///
@@ -195,6 +195,9 @@ pub enum Value {
     NodeRef(NodeId),
     /// An edge, by id only, as [`NodeRef`](Self::NodeRef) is a node.
     EdgeRef(EdgeId),
+    /// A spatial point: WGS84 or Cartesian, 2D or 3D. After `EdgeRef`, for
+    /// the same reason.
+    Point(Point),
 }
 
 // Every column, list and row holds values: a new variant may not grow one.
@@ -543,6 +546,21 @@ impl Value {
         }
     }
 
+    /// Whether the value is a point or holds one in a list, map or path, at
+    /// any depth.
+    #[must_use]
+    pub fn holds_point(&self) -> bool {
+        match self {
+            Value::Point(_) => true,
+            Value::List(items) => items.iter().any(Value::holds_point),
+            Value::Map(map) => map.values().any(Value::holds_point),
+            Value::Path { nodes, edges } => {
+                nodes.iter().chain(edges.iter()).any(Value::holds_point)
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the type name of this value.
     #[must_use]
     pub const fn type_name(&self) -> &'static str {
@@ -568,6 +586,7 @@ impl Value {
             Value::RdfTerm(_) => "RDF_TERM",
             Value::NodeRef(_) => "NODE",
             Value::EdgeRef(_) => "EDGE",
+            Value::Point(_) => "POINT",
         }
     }
 
@@ -613,7 +632,8 @@ impl Value {
             | Value::ZonedDatetime(_)
             | Value::Decimal(_)
             | Value::NodeRef(_)
-            | Value::EdgeRef(_) => 0,
+            | Value::EdgeRef(_)
+            | Value::Point(_) => 0,
             Value::String(s) => s.len(),
             _ => self.nested_size_bytes(),
         }
@@ -635,7 +655,8 @@ impl Value {
             | Value::ZonedDatetime(_)
             | Value::Decimal(_)
             | Value::NodeRef(_)
-            | Value::EdgeRef(_) => 0,
+            | Value::EdgeRef(_)
+            | Value::Point(_) => 0,
             Value::String(s) => s.len(),
             Value::Bytes(b) => b.len(),
             Value::Vector(v) => v.len() * size_of::<f32>(),
@@ -687,6 +708,7 @@ impl fmt::Debug for Value {
             Value::RdfTerm(term) => write!(f, "RdfTerm({})", term.to_ntriples()),
             Value::NodeRef(id) => write!(f, "NodeRef({})", id.0),
             Value::EdgeRef(id) => write!(f, "EdgeRef({})", id.0),
+            Value::Point(point) => write!(f, "Point({point})"),
             Value::String(s) => write!(f, "String({s:?})"),
             Value::Bytes(b) => write!(f, "Bytes([{}; {} bytes])", b.first().unwrap_or(&0), b.len()),
             Value::Timestamp(t) => write!(f, "Timestamp({t:?})"),
@@ -734,6 +756,7 @@ impl fmt::Display for Value {
             Value::RdfTerm(term) => f.write_str(&term.to_ntriples()),
             Value::NodeRef(id) => write!(f, "node {}", id.0),
             Value::EdgeRef(id) => write!(f, "edge {}", id.0),
+            Value::Point(point) => write!(f, "{point}"),
             Value::String(s) => write!(f, "{s:?}"),
             Value::Bytes(b) => write!(f, "<bytes: {} bytes>", b.len()),
             Value::Timestamp(t) => write!(f, "{t}"),
@@ -1108,7 +1131,8 @@ impl TryFrom<&Value> for OrderableValue {
             | Value::Decimal(_)
             | Value::RdfTerm(_)
             | Value::NodeRef(_)
-            | Value::EdgeRef(_) => Err(()),
+            | Value::EdgeRef(_)
+            | Value::Point(_) => Err(()),
         }
     }
 }
@@ -1271,6 +1295,7 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
         Value::RdfTerm(term) => term.hash(state),
         Value::NodeRef(id) => id.hash(state),
         Value::EdgeRef(id) => id.hash(state),
+        Value::Point(point) => point.hash(state),
         Value::String(s) => s.hash(state),
         Value::Bytes(b) => b.hash(state),
         Value::Timestamp(t) => t.hash(state),
@@ -2614,7 +2639,7 @@ mod catalogue {
     catalogue!(
         value_name,
         VALUE_NAMES,
-        Value: Null, Bool, Int64, Float64, String, Bytes, Timestamp, Date, Time, Duration, ZonedDatetime, List, Map, Vector, Path, GCounter, OnCounter, Decimal, RdfTerm, NodeRef, EdgeRef
+        Value: Null, Bool, Int64, Float64, String, Bytes, Timestamp, Date, Time, Duration, ZonedDatetime, List, Map, Vector, Path, GCounter, OnCounter, Decimal, RdfTerm, NodeRef, EdgeRef, Point
     );
 
     #[test]

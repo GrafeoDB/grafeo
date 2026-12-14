@@ -226,7 +226,8 @@ GrafeoResult* grafeo_execute_language(GrafeoDatabase* db, const char* language, 
 /* The rows as a JSON array of objects. Values JSON has no literal for are tagged
  * objects, each tag the object's only key, both here and in params and properties
  * JSON: {"$timestamp_us": 1700000000000000}, {"$date": "2024-01-15"}, {"$time": ...},
- * {"$duration": ...}, {"$zoned_datetime": ...}, {"$decimal": "1.50"}, and an RDF term
+ * {"$duration": ...}, {"$zoned_datetime": ...}, {"$decimal": "1.50"}, a point
+ * {"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676}}, and an RDF term
  * {"$term": {"type": "uri" | "bnode" | "literal", "value": ...}}, a literal with
  * "xml:lang" (a lowercase language tag) or "datatype" (any but xsd:string). A tagged
  * object with other keys, or one whose content does not read, is a map. */

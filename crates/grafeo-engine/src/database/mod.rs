@@ -881,6 +881,14 @@ impl Open {
                 // checkpoint writes only what changes from here on (the
                 // replay below included).
                 row_group_sections::follow_image(&store, fm.active_image());
+                // An image of the points revision may hold points: its next
+                // checkpoint and the WAL keep marking the database for older
+                // versions.
+                if fm.active_header().format_revision
+                    >= grafeo_storage::file::v3::header::POINTS_FORMAT_REVISION
+                {
+                    store.mark_points();
+                }
                 Self::continue_from_checkpoint(&fm, &store);
                 row_group_sections::restore_row_group_history(
                     &store,
@@ -1616,6 +1624,10 @@ impl Open {
                     durability,
                     segment_bytes: self.config.wal_segment_size(),
                     cipher_for_salt: keys.wal_segment_ciphers(database_id),
+                    points: self
+                        .store
+                        .as_ref()
+                        .is_some_and(|store| store.holds_points()),
                     ..WalOptions::new(database_id, start_lsn)
                 },
             )

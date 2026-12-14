@@ -122,6 +122,7 @@ fn a_zeroed_header_before_synced_frames_in_the_newest_segment_is_refused() {
 fn put_segment(dir: &Path, first_lsn: u64, frames: &[(u64, u8, Vec<u8>)]) -> PathBuf {
     let header = SegmentHeader {
         encrypted: false,
+        points: false,
         database_id: DATABASE,
         first_lsn,
         creation_time_ms: 1988,

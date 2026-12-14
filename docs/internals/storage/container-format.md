@@ -86,13 +86,24 @@ in the file. A new database gets a valid iteration-0 header in slot 0 that
 points at an image without sections.
 
 **Format revision:** the active header's `format_revision` says which additions
-to container v3 its image may use. 0.6.0 writes and reads revision 1. A reader
+to container v3 its image may use:
+
+| Revision | Adds | Read by |
+|----------|------|---------|
+| 1 | Nothing: the first format | 0.6.0 and later |
+| 2 | Point values (value tag 19) | 0.6.4 and later |
+
+A reader
 refuses a revision above the highest it knows ("written by a newer version of
 Grafeo") and revision 0 (a 0.6.0 development build from before revisions, which
 no release reads), before it reads the directory, and leaves the file as it is.
-A checkpoint writes the revision of the header it replaces, so a file keeps its
-revision: a 0.6.x release that adds a revision gives it to a file only through
-an explicit upgrade, and new files keep revision 1 throughout 0.6.x.
+A checkpoint writes the highest revision its image needs and never a lower one
+than the header it replaces. A new file has revision 1, the first checkpoint
+that holds a point makes it 2, and it stays 2 when the point is deleted.
+
+The log says the same: a WAL segment that may hold a point has incompatible
+flag bit 1 set, and so has every segment after it, so an older release refuses
+the log before the first checkpoint too.
 
 ---
 
@@ -389,6 +400,7 @@ zoned datetimes with their offsets, counters with every replica.
 | 16 | OnCounter | The positive entries, then the negative entries, each as in 15 |
 | 17 | Decimal | Scale `u8` (0 to 38), then the mantissa as a 16-byte little-endian `i128` (at most 38 digits); the value is the mantissa divided by 10 to the scale |
 | 18 | RdfTerm | Kind `u8` (0 IRI, 1 blank node, 2 literal), then the IRI, the blank node label or the literal's lexical form as in 4; a literal then has `u8` has a language tag (0 or 1) and its language tag or datatype IRI as in 4 |
+| 19 | Point | System `u8` (0 `wgs-84`, 1 `wgs-84-3d`, 2 `cartesian`, 3 `cartesian-3d`), then x and y, and z in the two 3D systems, each an `f64`: finite, never -0.0, and on WGS84 a longitude within 180 and a latitude within 90 degrees of 0 |
 
 A reader checks every length and count against the bytes left before it
 allocates, and refuses an unknown tag, a field the kind does not accept (such

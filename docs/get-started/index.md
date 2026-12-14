@@ -64,7 +64,7 @@ Welcome to Grafeo! This guide covers getting started with the high-performance g
 
 ### For C# Users
 
-- .NET 8 SDK or later
+- .NET 10 SDK or later
 
 ### For Dart Users
 

@@ -56,7 +56,7 @@ libc = "0.2"
 hashbrown = { version = "0.17", features = ["serde"] }
 smallvec = "1.16.5"
 bumpalo = "3.20.4"
-indexmap = "2"
+indexmap = "2.14.2"
 dashmap = "6"
 arcstr = { version = "1", features = ["serde"] }
 
@@ -118,7 +118,7 @@ mimalloc = "0.1"
 
 # Vector index support
 ordered-float = "5"
-rand = "0.10.3"
+rand = "0.10.5"
 
 [workspace.lints.cargo]
 # A dependency no target of its crate uses fails the build.

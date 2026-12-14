@@ -39,7 +39,7 @@ CGO bindings for cloud-native applications.
 
 ## C# / .NET API
 
-Full-featured .NET 8 bindings via source-generated P/Invoke.
+Full-featured .NET 10 bindings via source-generated P/Invoke.
 
 - **Package**: `GrafeoDB` (NuGet)
 - GQL + multi-language queries (sync and async), ACID transactions

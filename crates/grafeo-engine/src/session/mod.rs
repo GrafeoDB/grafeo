@@ -457,6 +457,9 @@ pub(crate) struct SessionConfig {
             std::collections::HashMap<String, Arc<grafeo_core::graph::GraphProjection>>,
         >,
     >,
+    /// The procedures registered on the database's configuration.
+    #[cfg(query_language)]
+    pub procedures: crate::procedures::RegisteredProcedures,
 }
 
 /// Whether a session runs the statements that start or end a transaction
@@ -625,6 +628,10 @@ pub(crate) struct SessionInner {
             std::collections::HashMap<String, Arc<grafeo_core::graph::GraphProjection>>,
         >,
     >,
+    /// The procedures registered on the database's configuration, which `CALL`
+    /// calls beside the built-in ones.
+    #[cfg(query_language)]
+    procedures: crate::procedures::RegisteredProcedures,
     /// The warning probe the tests set (see [`ProbeStage`]).
     #[cfg(feature = "testing-warning-probe")]
     warning_probe: parking_lot::Mutex<Option<ProbeStage>>,
@@ -743,6 +750,8 @@ impl SessionInner {
             tx_start_time: parking_lot::Mutex::new(None),
             #[cfg(lpg_language)]
             projections: cfg.projections,
+            #[cfg(query_language)]
+            procedures: cfg.procedures,
             #[cfg(feature = "testing-warning-probe")]
             warning_probe: parking_lot::Mutex::new(None),
         }
@@ -958,6 +967,8 @@ impl SessionInner {
             tx_start_time: parking_lot::Mutex::new(None),
             #[cfg(lpg_language)]
             projections: cfg.projections,
+            #[cfg(query_language)]
+            procedures: cfg.procedures,
             #[cfg(feature = "testing-warning-probe")]
             warning_probe: parking_lot::Mutex::new(None),
         })
@@ -3665,6 +3676,23 @@ impl SessionInner {
             SchemaStatement::CreateProcedure(stmt) => {
                 use crate::catalog::ProcedureDefinition;
 
+                // A name registered on the database's configuration exists: it is never
+                // replaced.
+                if self.procedures.get_by_name(&stmt.name).is_some() {
+                    if stmt.or_replace {
+                        return Err(semantic(format!(
+                            "Procedure '{}' is registered on the database's configuration: \
+                             CREATE OR REPLACE PROCEDURE does not replace it",
+                            stmt.name
+                        )));
+                    }
+                    if stmt.if_not_exists {
+                        return done(QueryResult::empty());
+                    }
+                    return Err(semantic(
+                        CatalogError::ProcedureAlreadyExists(stmt.name.clone()).to_string(),
+                    ));
+                }
                 if !stmt.or_replace && self.effective_catalog().get_procedure(&stmt.name).is_some()
                 {
                     if stmt.if_not_exists {
@@ -3697,6 +3725,12 @@ impl SessionInner {
                 )))
             }
             SchemaStatement::DropProcedure { name, if_exists } => {
+                if self.procedures.get_by_name(&name).is_some() {
+                    return Err(semantic(format!(
+                        "Procedure '{name}' is registered on the database's configuration: \
+                         DROP PROCEDURE drops only a stored procedure"
+                    )));
+                }
                 if self.effective_catalog().get_procedure(&name).is_none() {
                     if if_exists {
                         return done(QueryResult::empty());
@@ -7242,6 +7276,7 @@ impl SessionInner {
                 identity: Arc::clone(&self.identity),
                 plan_options: self.plan_options,
                 projections: Arc::clone(&self.projections),
+                procedures: self.procedures.clone(),
                 // A body is GQL: only an openCypher statement compares
                 // otherwise.
                 #[cfg(stored_procedures)]
@@ -7327,9 +7362,9 @@ impl SessionInner {
     /// What the procedure `call` calls reaches outside the database, resolved
     /// as the planner resolves it: a load procedure, else a stored procedure
     /// by its body (and the procedures that calls, a call nested deeper than
-    /// any that runs taken to reach outside), else the built-in procedure by
-    /// the access it states. An unknown name reaches nothing: planning
-    /// refuses it.
+    /// any that runs taken to reach outside), else the built-in or registered
+    /// procedure by the access it states. An unknown name reaches nothing:
+    /// planning refuses it.
     #[cfg(query_language)]
     fn call_reaches_outside(
         &self,
@@ -7361,13 +7396,21 @@ impl SessionInner {
                 .reaches_outside(&mut |inner| self.call_reaches_outside(inner, depth + 1));
         }
         let _ = depth;
-        let procedure = crate::procedures::registry().get(&call.name)?;
+        let (procedure, what) = match crate::procedures::registry().get(&call.name) {
+            Some(procedure) => {
+                let what = format!("grafeo.{}", procedure.name());
+                (procedure, what)
+            }
+            // A procedure registered on the database's configuration, by its whole name.
+            None => {
+                let procedure = self.procedures.get(&call.name)?;
+                let what = procedure.name().to_string();
+                (procedure, what)
+            }
+        };
         match procedure.external_access() {
             ExternalAccess::None => None,
-            how => Some(OutsideReach {
-                what: format!("grafeo.{}", procedure.name()),
-                how,
-            }),
+            how => Some(OutsideReach { what, how }),
         }
     }
 

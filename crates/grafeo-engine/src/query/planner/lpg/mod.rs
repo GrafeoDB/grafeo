@@ -289,6 +289,9 @@ pub struct Planner {
     /// The database's named projections, so `CALL grafeo.<algorithm>({projection: ...})`
     /// can run on one.
     pub(super) projections: Option<crate::session::ProjectionRegistry>,
+    /// The procedures registered on the database's configuration, which `CALL` calls by
+    /// their whole name beside the built-in ones.
+    pub(super) procedures: crate::procedures::RegisteredProcedures,
     /// The outer row of the correlated subquery being planned, which a
     /// `ParameterScan` in it reads (see [`Self::plan_for_a_row`]).
     correlated_row: std::cell::RefCell<Option<CorrelatedRow>>,
@@ -400,6 +403,7 @@ impl Planner {
             lpg_store: None,
             store_kind: StoreKind::BuiltIn,
             projections: None,
+            procedures: crate::procedures::RegisteredProcedures::default(),
             correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -471,6 +475,7 @@ impl Planner {
             lpg_store: None,
             store_kind: StoreKind::BuiltIn,
             projections: None,
+            procedures: crate::procedures::RegisteredProcedures::default(),
             correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -825,6 +830,14 @@ impl Planner {
     #[must_use]
     pub fn with_projections(mut self, projections: crate::session::ProjectionRegistry) -> Self {
         self.projections = Some(projections);
+        self
+    }
+
+    /// Attaches the procedures registered on the database's configuration, so `CALL`
+    /// calls them.
+    #[must_use]
+    pub fn with_procedures(mut self, procedures: crate::procedures::RegisteredProcedures) -> Self {
+        self.procedures = procedures;
         self
     }
 

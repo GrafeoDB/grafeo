@@ -215,7 +215,7 @@ impl ValueVector {
             self.data_type
         );
         let mut values: Vec<Value> = (0..self.len)
-            .map(|row| self.get_value(row).unwrap_or(Value::Null))
+            .map(|row| self.kept_value(row).unwrap_or(Value::Null))
             .collect();
         values.push(value);
         self.data = VectorData::Generic(values);
@@ -749,6 +749,19 @@ mod tests {
         assert_eq!(vec.get_node_id(0), Some(NodeId::new(3)));
         assert_eq!(vec.get_value(1), Some(Value::String("Amsterdam".into())));
         assert_eq!(vec.get_node_id(1), None, "a string is no node");
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "does not fit"))]
+    fn a_string_in_an_edge_column_keeps_the_edges_before_it() {
+        let mut vec = ValueVector::with_type(LogicalType::Edge);
+        vec.push_edge_id(EdgeId::new(3));
+
+        vec.push_value(Value::String("Amsterdam".into()));
+
+        assert_eq!(vec.get_edge_id(0), Some(EdgeId::new(3)));
+        assert_eq!(vec.get_value(1), Some(Value::String("Amsterdam".into())));
+        assert_eq!(vec.get_edge_id(1), None, "a string is no edge");
     }
 
     #[test]

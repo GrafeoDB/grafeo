@@ -27,6 +27,7 @@
 //! | 16 | OnCounter | the positive entries, then the negative entries, each as in 15 |
 //! | 17 | Decimal | u8 scale, i128 mantissa |
 //! | 18 | RdfTerm | u8 kind (0 IRI, 1 blank node, 2 literal), the IRI, blank node label or lexical form as in 4; a literal then has u8 has a language tag (0 or 1) and the tag or datatype IRI as in 4 |
+//! | 19 | Point | u8 system (0 wgs-84, 1 wgs-84-3d, 2 cartesian, 3 cartesian-3d), f64 x, f64 y, then f64 z for the 3D systems; finite, WGS84 degrees in range |
 //!
 //! The decoder checks every length and count against the bytes left before
 //! it allocates, and refuses an unknown tag, a field the type does not accept,
@@ -44,7 +45,9 @@ use std::sync::Arc;
 use arcstr::ArcStr;
 
 use crate::types::rdf::Term;
-use crate::types::{Date, Decimal, Duration, PropertyKey, Time, Timestamp, Value, ZonedDatetime};
+use crate::types::{
+    Date, Decimal, Duration, Point, PropertyKey, Time, Timestamp, Value, ZonedDatetime,
+};
 use crate::utils::error::{Error, Result};
 
 /// Deepest nesting of lists, maps and paths a decode accepts.
@@ -79,6 +82,7 @@ const TAG_GCOUNTER: u8 = 15;
 const TAG_ON_COUNTER: u8 = 16;
 const TAG_DECIMAL: u8 = 17;
 const TAG_RDF_TERM: u8 = 18;
+const TAG_POINT: u8 = 19;
 
 /// The kind byte after [`TAG_RDF_TERM`].
 const RDF_IRI: u8 = 0;
@@ -209,6 +213,10 @@ fn encode_nested(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<()> {
                 "value codec: cannot encode a {}: a node or edge is no property value",
                 value.type_name()
             )));
+        }
+        Value::Point(point) => {
+            out.push(TAG_POINT);
+            point.encode_into(out);
         }
         Value::RdfTerm(term) => {
             out.push(TAG_RDF_TERM);
@@ -359,6 +367,7 @@ pub fn encoded_len(value: &Value) -> usize {
         Value::GCounter(counts) => counter_len(counts),
         Value::OnCounter { pos, neg } => counter_len(pos).saturating_add(counter_len(neg)),
         Value::Decimal(_) => 1 + 16,
+        Value::Point(point) => point.encoded_len(),
         Value::RdfTerm(term) => {
             1 + match term.as_ref() {
                 Term::Iri(iri) => 4usize.saturating_add(iri.as_str().len()),
@@ -513,6 +522,8 @@ fn skip_nested(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
             RDF_LITERAL => text(ahead(text(at + 1)?, 1)?),
             _ => None,
         },
+        // Its system says how many coordinates follow.
+        TAG_POINT => ahead(at, Point::encoded_len_of(*data.get(at)?)?),
         _ => None,
     }
 }
@@ -786,6 +797,12 @@ impl<'a> Decoder<'a> {
                 };
                 term.map_or(Value::Null, |term| Value::RdfTerm(Arc::new(term)))
             }
+            TAG_POINT => {
+                let (point, used) = Point::decode(&self.data[self.pos..])
+                    .map_err(|message| Self::error(at, message))?;
+                self.pos += used;
+                Value::Point(point)
+            }
             other => return Err(Self::error(at, format_args!("unknown value tag {other}"))),
         };
         Ok(value)
@@ -998,7 +1015,7 @@ mod tests {
 
     use super::*;
     use crate::types::{
-        Date, Decimal, Duration, PropertyKey, Time, Timestamp, Value, ZonedDatetime,
+        Crs, Date, Decimal, Duration, Point, PropertyKey, Time, Timestamp, Value, ZonedDatetime,
     };
 
     fn list(items: Vec<Value>) -> Value {
@@ -1084,6 +1101,10 @@ mod tests {
             Value::Decimal(Decimal::parse("1.50").unwrap()),
             Value::Decimal(Decimal::parse("99999999999999999999999999999999999999").unwrap()),
             Value::Decimal(Decimal::new(-1, 38).unwrap()),
+            Value::Point(Point::wgs84(4.9041, 52.3676).unwrap()),
+            Value::Point(Point::new(Crs::Wgs84_3d, 2.3522, 48.8566, Some(35.0)).unwrap()),
+            Value::Point(Point::cartesian(-19.5, 88.0).unwrap()),
+            Value::Point(Point::new(Crs::Cartesian3d, 1.0, 2.0, Some(3.0)).unwrap()),
         ]
     }
 
@@ -1323,7 +1344,7 @@ mod tests {
             tags,
             [
                 0, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 7, 14, 11,
-                12, 15, 17, 17, 17, 17
+                12, 15, 17, 17, 17, 17, 19, 19, 19, 19
             ],
             "one tag per kind, in the order of every_kind"
         );
@@ -1835,6 +1856,7 @@ mod tests {
             Value::OnCounter { .. } => TAG_ON_COUNTER,
             Value::Decimal(_) => TAG_DECIMAL,
             Value::RdfTerm(_) => TAG_RDF_TERM,
+            Value::Point(_) => TAG_POINT,
             Value::NodeRef(_) | Value::EdgeRef(_) => {
                 unreachable!(
                     "a reference is never encoded (a_node_or_edge_reference_is_never_encoded)"
@@ -1866,7 +1888,7 @@ mod tests {
         let tags: std::collections::BTreeSet<u8> = values.iter().map(tag_of).collect();
         assert_eq!(
             tags,
-            (TAG_NULL..=TAG_RDF_TERM).collect(),
+            (TAG_NULL..=TAG_POINT).collect(),
             "a case of every tag"
         );
         values

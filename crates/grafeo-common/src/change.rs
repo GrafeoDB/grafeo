@@ -272,6 +272,28 @@ impl DataOp {
         }
     }
 
+    /// Whether a value the op writes is or holds a point (see
+    /// [`Value::holds_point`]).
+    #[must_use]
+    pub fn holds_point(&self) -> bool {
+        match self {
+            Self::CreateNode { properties, .. } | Self::CreateEdge { properties, .. } => {
+                properties.iter().any(|(_, value)| value.holds_point())
+            }
+            Self::SetNodeProperty { value, .. } | Self::SetEdgeProperty { value, .. } => {
+                value.holds_point()
+            }
+            Self::DeleteNode { .. }
+            | Self::DeleteEdge { .. }
+            | Self::RemoveNodeProperty { .. }
+            | Self::RemoveEdgeProperty { .. }
+            | Self::AddNodeLabel { .. }
+            | Self::RemoveNodeLabel { .. }
+            | Self::InsertTriple { .. }
+            | Self::DeleteTriple { .. } => false,
+        }
+    }
+
     /// The model of the graphs the op applies to: triples to RDF graphs,
     /// every other op to labeled property graphs.
     #[must_use]
@@ -927,12 +949,20 @@ impl ChangeSet {
         self.entries.clear();
         self.bulk_rows.clear();
         self.held.bytes = 0;
+        self.held.points = 0;
         // Small changes never allocate the shared-payload table. Keep its
         // empty hash state, but release every table that did allocate.
         if self.held.shared.capacity() != 0 {
             self.held.shared = GrafeoMap::default();
         }
         self.superseded = Held::default();
+    }
+
+    /// Whether an entry or a kept row holds a point value anywhere, its
+    /// before-image included: a log record of the set may then hold one.
+    #[must_use]
+    pub fn holds_point(&self) -> bool {
+        self.held.points > 0
     }
 
     /// How many entries the set holds room for without growing.
@@ -1241,6 +1271,8 @@ pub fn superseded_bytes(before: &Before) -> usize {
 struct Held {
     /// The bytes counted.
     bytes: usize,
+    /// The values counted that are or hold a point.
+    points: usize,
     /// The payloads of at least [`SHARED_FROM_BYTES`], by address: how many
     /// entries hold each, and its bytes, counted once.
     shared: GrafeoMap<usize, (usize, usize)>,
@@ -1391,6 +1423,12 @@ impl Held {
     }
 
     fn value(&mut self, value: &Value, count: Count) {
+        if value.holds_point() {
+            self.points = match count {
+                Count::Add => self.points + 1,
+                Count::Remove => self.points - 1,
+            };
+        }
         match payload_address(value) {
             Some(address) => self.payload(address, || value.estimated_size_bytes(), count),
             None => self.own(value.estimated_size_bytes(), count),
@@ -1458,7 +1496,8 @@ fn payload_address(value: &Value) -> Option<usize> {
         | Value::ZonedDatetime(_)
         | Value::Decimal(_)
         | Value::NodeRef(_)
-        | Value::EdgeRef(_) => None,
+        | Value::EdgeRef(_)
+        | Value::Point(_) => None,
     }
 }
 
@@ -1583,6 +1622,113 @@ mod tests {
                 Change::Bulk(_) | Change::RdfGraph { .. } => panic!("{change:?}"),
             })
             .collect()
+    }
+
+    /// An op holds a point when one of the values it writes is or contains
+    /// one: what a store notes to give its image the points revision.
+    #[test]
+    fn an_op_holds_a_point_in_any_value_it_writes() {
+        let point = Value::Point(crate::types::Point::wgs84(4.9041, 52.3676).unwrap());
+        let nested = Value::Map(
+            [("at".into(), Value::List(vec![point.clone()].into()))]
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into(),
+        );
+        let holding = [
+            set_node_property(1, "at", point.clone()),
+            set_node_property(1, "trip", nested),
+            DataOp::SetEdgeProperty {
+                id: EdgeId::new(3),
+                key: "at".into(),
+                value: point.clone(),
+            },
+            DataOp::CreateEdge {
+                id: EdgeId::new(4),
+                src: NodeId::new(1),
+                dst: NodeId::new(2),
+                edge_type: "ROUTE".into(),
+                properties: vec![("via".into(), point.clone())],
+            },
+            create_node(
+                2,
+                &["Place"],
+                vec![("n".into(), Value::Int64(1)), ("at".into(), point.clone())],
+            ),
+        ];
+        for op in &holding {
+            assert!(op.holds_point(), "{op:?}");
+        }
+        let without = [
+            set_node_property(1, "n", Value::Float64(52.3676)),
+            set_node_property(1, "l", Value::List(vec![Value::Int64(1)].into())),
+            create_node(
+                2,
+                &["Place"],
+                vec![("name".into(), Value::from("Amsterdam"))],
+            ),
+            DataOp::RemoveNodeProperty {
+                id: NodeId::new(1),
+                key: "at".into(),
+            },
+            DataOp::DeleteNode { id: NodeId::new(1) },
+        ];
+        for op in &without {
+            assert!(!op.holds_point(), "{op:?}");
+        }
+    }
+
+    /// The set knows whether it holds a point anywhere (inside a list, in a
+    /// before-image a change data capture group logs), so a commit decides
+    /// the log's point flag without walking its entries; a savepoint
+    /// rollback and a clear forget what they remove.
+    #[test]
+    fn the_set_knows_when_it_holds_a_point() {
+        let point = Value::Point(crate::types::Point::cartesian(1.0, 2.0).unwrap());
+        let mut set = ChangeSet::new();
+        let graph = set.slot(lpg(None)).unwrap();
+        assert!(!set.holds_point());
+        set.push(
+            graph,
+            set_node_property(1, "n", Value::Int64(1)),
+            Before::Value(None),
+            PendingVersion::Created,
+        )
+        .unwrap();
+        assert!(!set.holds_point());
+        let mark = set.mark();
+        set.push(
+            graph,
+            set_node_property(1, "at", Value::List(vec![point.clone()].into())),
+            Before::Value(Some(Value::Int64(0))),
+            PendingVersion::Replaced,
+        )
+        .unwrap();
+        assert!(set.holds_point(), "a point inside a list");
+        drop(set.split_off(mark));
+        assert!(!set.holds_point(), "rolled back to the savepoint");
+        set.push(
+            graph,
+            DataOp::RemoveNodeProperty {
+                id: NodeId::new(1),
+                key: "at".into(),
+            },
+            Before::Value(Some(point.clone())),
+            PendingVersion::Replaced,
+        )
+        .unwrap();
+        assert!(set.holds_point(), "a point in a before-image");
+        set.clear();
+        assert!(!set.holds_point(), "cleared");
+        let graph = set.slot(lpg(None)).unwrap();
+        set.push(
+            graph,
+            create_node(2, &["Place"], vec![("at".into(), point)]),
+            Before::Absent,
+            PendingVersion::Created,
+        )
+        .unwrap();
+        assert!(set.holds_point(), "a created node's property");
     }
 
     /// The data entries of the log record layouts the first log record

@@ -117,6 +117,7 @@ await db.executeSql(query, params?);      // SQL/PGQ
 | `{ $time: '12:30:00+02:00' }` | Time | With an offset (`Z`, `+02:00`) or without one (`12:30:00`), to the nanosecond. Only as an object's only key |
 | `{ $duration: 'P1Y2M3DT4H' }` | Duration | ISO 8601; months, days and the rest are kept apart. Only as an object's only key |
 | `{ $zoned_datetime: '2024-01-15T12:30:00+02:00' }` | Zoned datetime | An instant with its offset. Only as an object's only key |
+| `{ $point: { crs: 'wgs-84', longitude: 4.9041, latitude: 52.3676 } }` | Point | Both ways (experimental, new in 0.6.4). `wgs-84-3d` adds a `height`, `cartesian` has `x` and `y`, and `cartesian-3d` adds a `z`. Only as an object's only key; content that makes no point stays a map |
 | `Float32Array` | Vector | For embeddings and similarity search: it can be indexed and found by `vectorSearch` |
 | `Float64Array` | Vector | Each element stored as the nearest 32-bit float |
 

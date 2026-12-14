@@ -1716,6 +1716,31 @@ mod tests {
     /// versions.
     const NOW: ReadView = ReadView::committed(EpochId(0));
 
+    /// `<` between points is null, and every pruning site (zone maps, the
+    /// bounds of a column, an ordered index) reads `None` as "may match". An
+    /// order here would let one of them drop rows the filter keeps.
+    #[test]
+    fn a_point_has_no_order_for_a_range() {
+        use grafeo_common::types::{Decimal, Point, Timestamp};
+
+        let point = Value::Point(Point::cartesian(1.0, 2.0).unwrap());
+        for other in [
+            point.clone(),
+            Value::Point(Point::cartesian(3.0, 4.0).unwrap()),
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(1),
+            Value::Float64(1.0),
+            Value::Decimal(Decimal::from_i64(1)),
+            Value::from("Amsterdam"),
+            Value::Timestamp(Timestamp::from_secs(1)),
+            Value::List(vec![point.clone()].into()),
+        ] {
+            assert_eq!(compare_for_range(&point, &other), None, "{other}");
+            assert_eq!(compare_for_range(&other, &point), None, "{other}");
+        }
+    }
+
     #[test]
     fn the_null_store_sees_nothing() {
         let store = NullGraphStore;

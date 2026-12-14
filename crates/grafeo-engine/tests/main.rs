@@ -324,6 +324,8 @@ mod plan_shapes;
 mod planner_coverage;
 mod planner_lpg_coverage;
 mod planner_rules_results;
+mod point_values;
+mod points_persistence;
 mod post_compact_index;
 mod post_compact_numeric_content;
 mod post_compact_overlay_visibility;

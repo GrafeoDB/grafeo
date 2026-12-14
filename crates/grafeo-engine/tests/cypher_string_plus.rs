@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use grafeo_common::types::{Decimal, Value};
+use grafeo_common::types::{Decimal, Point, Value};
 use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::session::Session;
@@ -296,6 +296,7 @@ fn probe(db: &GrafeoDB, name: &str) -> Probe {
         "List" => Probe::Value(Value::List(vec![Value::Int64(1)].into())),
         "Map" => literal("{k: 1}"),
         "Vector" => Probe::Value(Value::Vector(vec![1.0f32, 2.0].into())),
+        "Point" => Probe::Value(Value::Point(Point::wgs84(4.9041, 52.3676).unwrap())),
         "Path" => Probe::OwnCase(
             "a path, with a node and an edge: `an_entity_beside_a_string_is_refused_in_both_languages`",
         ),
@@ -338,7 +339,7 @@ fn every_variant_of_the_catalogue_has_a_row() {
             }
         }
     }
-    assert_eq!(kinds(&db).len(), 13, "the probed variants");
+    assert_eq!(kinds(&db).len(), 14, "the probed variants");
 }
 
 /// `+` of the string `'x'` and `value` in `language`: `[parameters, string first; parameters,
@@ -387,8 +388,8 @@ fn gql_refuses_a_string_beside_every_other_kind() {
 
 /// Cypher's answer for each kind, string first and string last. A number becomes its
 /// `toString()` text and a list joins (the ruling); the rest is today's answer, which no TCK
-/// scenario pins: a boolean joins only after the string, and a temporal, a duration, a map, bytes
-/// and a vector give null.
+/// scenario pins: a boolean joins only after the string, and a temporal, a duration, a map, bytes,
+/// a vector and a point give null.
 #[test]
 fn cypher_answers_each_kind_as_it_does_today() {
     let db = GrafeoDB::new_in_memory();

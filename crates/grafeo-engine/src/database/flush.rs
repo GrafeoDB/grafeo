@@ -35,6 +35,9 @@ pub(super) struct FlushContext {
     pub transaction_id: u64,
     pub node_count: u64,
     pub edge_count: u64,
+    /// Whether a graph's values may hold a point: the image then needs the
+    /// points format revision.
+    pub holds_points: bool,
 }
 
 #[cfg(feature = "grafeo-file")]
@@ -49,6 +52,11 @@ impl FlushContext {
             last_transaction_id: self.transaction_id,
             node_count: self.node_count,
             edge_count: self.edge_count,
+            format_revision: if self.holds_points {
+                grafeo_storage::file::v3::header::POINTS_FORMAT_REVISION
+            } else {
+                grafeo_storage::file::v3::header::FORMAT_REVISION
+            },
         }
     }
 }
@@ -660,6 +668,7 @@ impl CheckpointSources {
             transaction_id,
             node_count: nodes as u64,
             edge_count: edges as u64,
+            holds_points: self.store.holds_points(),
         }
     }
 }
@@ -746,6 +755,7 @@ mod tests {
             transaction_id: 1,
             node_count: 0,
             edge_count: 0,
+            holds_points: false,
         };
         run_with(fm, sections, &context)
     }
@@ -771,6 +781,7 @@ mod tests {
             transaction_id: 88,
             node_count: 3,
             edge_count: 319,
+            holds_points: false,
         };
         assert_eq!(run_with(&fm, &[&catalog], &context), 1);
 

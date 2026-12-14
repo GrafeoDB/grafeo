@@ -91,9 +91,22 @@ export interface OpenWarning {
 export type RdfTerm = NamedNode | BlankNode | Literal
 
 /**
+ * A spatial point, as results hold it and parameters take it (a parameter may
+ * leave out `crs`): WGS84 in degrees, with a height in metres in 3D, or
+ * Cartesian.
+ */
+export type GrafeoPoint = {
+  $point:
+    | { crs: 'wgs-84'; longitude: number; latitude: number }
+    | { crs: 'wgs-84-3d'; longitude: number; latitude: number; height: number }
+    | { crs: 'cartesian'; x: number; y: number }
+    | { crs: 'cartesian-3d'; x: number; y: number; z: number }
+}
+
+/**
  * A value in a result row: `null`, a boolean, a number (a `bigint` past
  * 2^53), a string, a `Date` (a timestamp in whole milliseconds), a `Buffer`
- * (bytes), a `Float32Array` (a vector), an RDF term, a list or an object (a
+ * (bytes), a `Float32Array` (a vector), an RDF term, a point, a list or an object (a
  * map, or a tagged value: `{ $decimal: '1.50' }`, `{ $date: '2024-01-15' }`,
  * `{ $time: '12:30:00+02:00' }`, `{ $duration: 'P1DT2H' }`,
  * `{ $zoned_datetime: '2024-01-15T12:30:00+02:00' }` or
@@ -111,6 +124,7 @@ export type GrafeoValue =
   | Buffer
   | Float32Array
   | RdfTerm
+  | GrafeoPoint
   | GrafeoValue[]
   | { [key: string]: GrafeoValue }
 

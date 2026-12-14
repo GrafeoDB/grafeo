@@ -576,9 +576,12 @@ impl Open {
             Vec<(usize, grafeo_common::storage::log_record::ImageLogged)>,
         )>,
     > {
-        let mut group = wal
-            .begin_group(TransactionId::SYSTEM)
-            .map_err(crate::database::wal_log::commit_error)?;
+        let begun = if changes.holds_point() {
+            wal.begin_point_group(TransactionId::SYSTEM)
+        } else {
+            wal.begin_group(TransactionId::SYSTEM)
+        };
+        let mut group = begun.map_err(crate::database::wal_log::commit_error)?;
         let first = crate::database::wal_log::reserve_clock(clock, changes);
         // The image rule's verdicts, once per write, for the log and the events.
         let refused = if first.is_some() {

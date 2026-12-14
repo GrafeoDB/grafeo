@@ -20,7 +20,9 @@
 //! is the form a dump writes, since plain JSON has no dates, durations,
 //! bytes or vectors. A `DECIMAL` is tagged with its text and scale
 //! (`{"Decimal": "1.50"}`); a plain JSON integer past 64 bits reads as one,
-//! exact up to 38 digits. Inside a tagged list, map or path every value is tagged
+//! exact up to 38 digits. A point is tagged with its system and three numbers,
+//! longitude before latitude, the last one 0 for a 2D system
+//! (`{"Point": ["Wgs84", 4.9041, 52.3676, 0.0]}`). Inside a tagged list, map or path every value is tagged
 //! too, and a null is `"Null"`. JSON has no NaN or infinities: a dump writes
 //! them as the strings `"NaN"`, `"Infinity"` and `"-Infinity"` under their
 //! tag. A map whose only key is the name of a type reads as that type: write
@@ -148,7 +150,7 @@ fn read_properties(properties: Option<Json>) -> Result<Vec<(PropertyKey, Value)>
 
 /// The names of [`Value`]'s variants that tag a value (the names serde gives
 /// them). A null is not among them: tagged, it is the string `"Null"`.
-const TAGS: [&str; 17] = [
+const TAGS: [&str; 18] = [
     "Bool",
     "Int64",
     "Float64",
@@ -166,6 +168,7 @@ const TAGS: [&str; 17] = [
     "GCounter",
     "OnCounter",
     "Decimal",
+    "Point",
 ];
 
 /// Splits a tagged value into its tag and payload, or gives the object back
@@ -391,7 +394,8 @@ pub(super) fn write_value(value: &Value) -> Result<Json, String> {
         | Value::ZonedDatetime(_)
         | Value::GCounter(_)
         | Value::OnCounter { .. }
-        | Value::Decimal(_) => {
+        | Value::Decimal(_)
+        | Value::Point(_) => {
             serde_json::to_value(value).map_err(|e| format!("cannot write the value: {e}"))?
         }
         other => {
@@ -452,7 +456,9 @@ fn kind(json: &Json) -> &'static str {
 mod tests {
     use std::collections::HashMap;
 
-    use grafeo_common::types::{Date, Decimal, Duration, Time, Timestamp, ZonedDatetime};
+    use grafeo_common::types::{
+        Crs, Date, Decimal, Duration, Point, Time, Timestamp, ZonedDatetime,
+    };
     use serde_json::json;
 
     use super::*;
@@ -539,7 +545,19 @@ mod tests {
                     Value::Decimal(Decimal::parse(&"9".repeat(38)).expect("a decimal")),
                 )]),
             ]),
+            point(Crs::Wgs84, 4.9041, 52.3676, None),
+            point(Crs::Wgs84_3d, -180.0, 90.0, Some(-12.5)),
+            point(Crs::Cartesian, f64::MIN_POSITIVE, f64::MAX, None),
+            list(vec![
+                Value::Null,
+                point(Crs::Cartesian3d, 0.1, -0.2, Some(0.3)),
+                map(vec![("Point", point(Crs::Cartesian, 1.0, 2.0, None))]),
+            ]),
         ]
+    }
+
+    fn point(crs: Crs, x: f64, y: f64, z: Option<f64>) -> Value {
+        Value::Point(Point::new(crs, x, y, z).expect("a point"))
     }
 
     /// Reads back what [`write_value`] wrote, through the text of a line.
@@ -656,6 +674,21 @@ mod tests {
                 json!({"Date": 6652}),
                 Value::Date(Date::parse("1988-03-19").expect("a date")),
             ),
+            (
+                json!({"Point": ["Wgs84", 4.9041, 52.3676, 0.0]}),
+                point(Crs::Wgs84, 4.9041, 52.3676, None),
+            ),
+            (
+                json!({"Map": {"Point": {"String": "Gouda"}}}),
+                map(vec![("Point", Value::from("Gouda"))]),
+            ),
+            (
+                json!({"Point": "Gouda", "x": 1}),
+                map(vec![
+                    ("Point", Value::from("Gouda")),
+                    ("x", Value::Int64(1)),
+                ]),
+            ),
         ] {
             assert_eq!(read_value(json.clone()), Ok(value), "{json}");
         }
@@ -710,6 +743,12 @@ mod tests {
             json!({"Date": "someday"}),
             json!({"Bytes": [256]}),
             json!({"GCounter": {"amsterdam": -3}}),
+            json!({"Point": "Gouda"}),
+            json!({"Point": ["Mars", 1.0, 2.0, 0.0]}),
+            json!({"Point": ["Wgs84", 4.9041, 95.0, 0.0]}),
+            json!({"Point": ["Wgs84", 4.9041, 52.3676, 7.0]}),
+            json!({"Point": ["Wgs84", 4.9041, 52.3676]}),
+            json!({"Point": ["Cartesian", null, 2.0, 0.0]}),
             json!([{"Int64": "x"}]),
             json!({"address": {"Int64": "x"}}),
         ] {

@@ -769,7 +769,7 @@ mod tests {
 
     /// Two chunks of mixed values with nulls.
     fn mixed_chunks() -> Vec<DataChunk> {
-        use grafeo_common::types::{EdgeId, NodeId};
+        use grafeo_common::types::{Crs, EdgeId, NodeId, Point};
 
         let first = [
             Value::EdgeRef(EdgeId::new(0)),
@@ -777,6 +777,7 @@ mod tests {
             Value::Int64(3),
             Value::String("a".into()),
             Value::Null,
+            Value::Point(Point::new(Crs::Cartesian, 1.0, 2.0, None).unwrap()),
             Value::Float64(2.5),
         ];
         let second = [
@@ -794,8 +795,19 @@ mod tests {
     }
 
     /// `ORDER BY x DESC NULLS LAST` over [`mixed_chunks`].
-    const MIXED_DESC_NULLS_LAST: [&str; 12] = [
-        "3", "2.5", "1", "true", "\"a\"", "[1]", "edge 5", "edge 0", "node 9", "node 4", "NULL",
+    const MIXED_DESC_NULLS_LAST: [&str; 13] = [
+        "3",
+        "2.5",
+        "1",
+        "point({srid: 7203, x: 1.0, y: 2.0})",
+        "true",
+        "\"a\"",
+        "[1]",
+        "edge 5",
+        "edge 0",
+        "node 9",
+        "node 4",
+        "NULL",
         "NULL",
     ];
 

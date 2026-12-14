@@ -208,6 +208,26 @@ impl RowGroupStore {
             .fold(self.current_epoch(), EpochId::max)
     }
 
+    /// Whether a write put a point into the store or one of its named
+    /// graphs, or the store was marked as one that may hold points
+    /// ([`mark_points`](Self::mark_points)); it stays so.
+    #[must_use]
+    pub fn holds_points(&self) -> bool {
+        self.points.load(Ordering::Acquire)
+            || self
+                .graphs
+                .named
+                .read()
+                .values()
+                .any(|graph| graph.holds_points())
+    }
+
+    /// Marks the store as one that may hold points: a store loaded from an
+    /// image whose values may use the point tag.
+    pub fn mark_points(&self) {
+        self.points.store(true, Ordering::Release);
+    }
+
     /// Returns all named graph names, in no promised order (as `LpgStore`).
     #[must_use]
     pub fn graph_names(&self) -> Vec<String> {
@@ -577,6 +597,62 @@ mod tests {
         tx.commit().unwrap();
         assert!(root.drop_graph("travel"));
         root
+    }
+
+    fn paris() -> Value {
+        Value::Point(grafeo_common::types::Point::wgs84(2.3522, 48.8566).unwrap())
+    }
+
+    /// A store notes, for good, a point any write puts into it or into one of
+    /// its named graphs: what gives its image the points revision. A store
+    /// loaded from such an image is marked as one.
+    #[test]
+    fn a_store_notes_every_point_written_into_it_and_its_named_graphs() {
+        use grafeo_common::change::DataOp;
+        use grafeo_common::types::NodeId;
+
+        use crate::graph::apply::Writer;
+
+        let root = travels();
+        assert!(!root.holds_points(), "no point written");
+        let trips = root.graph("trips").unwrap();
+        let mut tx = Tx::begin(&*trips, 12);
+        tx.create_node(&["City"], &[("at", paris())]).unwrap();
+        tx.commit().unwrap();
+        assert!(trips.holds_points(), "a transaction's create");
+        assert!(root.holds_points(), "through a named graph");
+        assert!(!root.graph("archive").unwrap().holds_points());
+
+        let raw = RowGroupStore::new();
+        let node = raw.create_node(&["City"]);
+        raw.set_node_property(node, "name", Value::from("Paris"));
+        assert!(!raw.holds_points());
+        raw.set_node_property(node, "at", Value::List(vec![paris()].into()));
+        assert!(raw.holds_points(), "a raw write, inside a list");
+
+        let chunked = RowGroupStore::new();
+        let ids = chunked.reserve_node_ids(2).unwrap();
+        let ops: Vec<DataOp> = ids
+            .map(|id| DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: std::iter::once("City".into()).collect(),
+                properties: vec![("at".into(), paris())],
+            })
+            .collect();
+        chunked
+            .apply_chunk(
+                &ops,
+                Writer::Immediate {
+                    epoch: EpochId::new(1),
+                    before_images: false,
+                },
+            )
+            .unwrap();
+        assert!(chunked.holds_points(), "a chunk of creates");
+
+        let loaded = RowGroupStore::new();
+        loaded.mark_points();
+        assert!(loaded.holds_points(), "marked");
     }
 
     /// Checks that `loaded` holds what `store` had committed, and its ids.

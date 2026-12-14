@@ -75,6 +75,19 @@ price := result.Rows[0]["price"].(grafeo.Decimal)
 fmt.Println(price.String()) // 19.99
 ```
 
+## Points
+
+A point (experimental, new in 0.6.4) is a `grafeo.Point`, both ways: its `CRS`
+(`grafeo.WGS84`, `WGS843D`, `Cartesian` or `Cartesian3D`) and its `X`, `Y` and
+`Z`. On WGS84 `X` is the longitude and `Y` the latitude, in degrees, and `Z` the
+height in metres; `Z` is 0 in two dimensions. A point Grafeo does not have, such
+as one with a latitude of 91, fails the statement.
+
+```go
+amsterdam := grafeo.Point{CRS: grafeo.WGS84, X: 4.9041, Y: 52.3676}
+db.ExecuteParams("INSERT (:City {name: 'Amsterdam', at: $at})", map[string]any{"at": amsterdam})
+```
+
 ## Dates and Times
 
 Temporal values keep their GQL type both ways, and a value read back goes in

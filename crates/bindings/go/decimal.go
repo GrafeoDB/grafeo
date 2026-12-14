@@ -68,8 +68,9 @@ func decodeFields(fields map[string]any) map[string]any {
 // inside value into a Decimal, every {"$bytes": "..."} map into its
 // []byte, every {"$float": "NaN"} (or "Infinity",
 // "-Infinity") map into that float64, every {"$term": {...}} map into an
-// RdfTerm, and every temporal tag into its value (see temporalOf): a
-// time.Time, Date, Time or Duration, through lists and maps.
+// RdfTerm, every {"$point": {...}} map into a Point, and every temporal tag
+// into its value (see temporalOf): a time.Time, Date, Time or Duration,
+// through lists and maps.
 func decodeTags(value any) any {
 	switch v := value.(type) {
 	case map[string]any:
@@ -98,6 +99,9 @@ func decodeTags(value any) any {
 		}
 		if term, ok := rdfTermOf(v); ok {
 			return term
+		}
+		if point, ok := pointOf(v); ok {
+			return point
 		}
 		if temporal, ok := temporalOf(v); ok {
 			return temporal

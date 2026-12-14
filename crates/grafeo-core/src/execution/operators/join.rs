@@ -195,6 +195,14 @@ impl HashKey {
             // never meet.
             Value::NodeRef(id) => HashKey::Node(id.as_u64()),
             Value::EdgeRef(id) => HashKey::Edge(id.as_u64()),
+            // By system and coordinate bits: a point's zeros are normalized,
+            // so equal points have equal bits.
+            Value::Point(point) => HashKey::Composite(vec![
+                HashKey::Int64(i64::from(point.srid())),
+                HashKey::Int64(point.x().to_bits().cast_signed()),
+                HashKey::Int64(point.y().to_bits().cast_signed()),
+                HashKey::Int64(point.z().unwrap_or(0.0).to_bits().cast_signed()),
+            ]),
             _ => HashKey::Null,
         }
     }
@@ -2186,6 +2194,31 @@ mod tests {
 
         results.sort_unstable();
         assert_eq!(results, vec![1, 3]);
+    }
+
+    #[test]
+    fn test_hash_key_from_point_keys_system_and_coordinates() {
+        use grafeo_common::types::{Crs, Point};
+        let key = |point: Point| HashKey::from_value(&Value::Point(point));
+        let cartesian = |x: f64, y: f64| Point::cartesian(x, y).unwrap();
+        assert_eq!(key(cartesian(-0.0, 1.0)), key(cartesian(0.0, 1.0)));
+        assert_ne!(key(cartesian(0.0, 1.0)), HashKey::Null);
+        assert_ne!(key(cartesian(0.0, 1.0)), key(cartesian(1.0, 0.0)));
+        assert_ne!(
+            key(cartesian(0.0, 1.0)),
+            key(Point::wgs84(0.0, 1.0).unwrap())
+        );
+        assert_ne!(
+            key(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(2.0)).unwrap()),
+            key(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(3.0)).unwrap())
+        );
+        // The `=` key agrees: equal points share it, others do not.
+        let equality = |point: Point| HashKey::for_equality(&Value::Point(point)).unwrap();
+        assert_eq!(
+            equality(cartesian(-0.0, 1.0)),
+            equality(cartesian(0.0, 1.0))
+        );
+        assert_ne!(equality(cartesian(0.0, 1.0)), equality(cartesian(0.0, 2.0)));
     }
 
     #[test]

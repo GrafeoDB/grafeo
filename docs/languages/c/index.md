@@ -238,6 +238,10 @@ the same type. The temporal tags:
 | `$time` | `TIME` | `14:30:00`, `14:30:00.123456789`, and for a time with an offset `Z` or `+HH:MM` after it |
 | `$duration` | `DURATION` | ISO 8601: `P1Y2M3DT4H5M6.5S`, `-P1D`, `PT0S`; months, days and the rest are kept apart |
 
+A point (Experimental, new in 0.6.4) travels as `{"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude":
+52.3676}}`. Its `crs` is `wgs-84`, `wgs-84-3d` (with a `height`), `cartesian` (with `x` and `y`) or `cartesian-3d`
+(with `x`, `y` and `z`). A `$point` tag whose content makes no point, such as a latitude of 91, is a map.
+
 A SPARQL result's JSON holds each IRI, blank node and literal in the `$term` tag, around the term form of the SPARQL
 1.1 Query Results JSON format: `{"$term": {"type": "uri", "value": "http://ex.org/apple"}}`, `{"$term": {"type":
 "bnode", "value": "b0"}}` (the label, without `_:`), or `{"$term": {"type": "literal", "value": "Pomme", "xml:lang":

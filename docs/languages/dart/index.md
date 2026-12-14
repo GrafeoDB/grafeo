@@ -931,6 +931,22 @@ final opens = row['opens'] as GrafeoTime; // 12:30:00+02:00, offset 2:00:00
 db.executeWithParams(r'RETURN $t IS TYPED TIME AS typed', {'t': opens}); // true
 ```
 
+### GrafeoPoint
+
+A point (experimental, new in 0.6.4) comes back as a `GrafeoPoint` with its
+`crs`, `x`, `y` and `z` (null in two dimensions); passed as a parameter it is
+the same point. `GrafeoPoint.wgs84(longitude, latitude)` makes one in degrees,
+with an optional height in metres, where `x` is the longitude and `y` the
+latitude. `GrafeoPoint.cartesian(x, y)`, with an optional `z`, makes one on a
+plane. A coordinate that is not finite or out of range throws an
+`ArgumentError`.
+
+```dart
+final amsterdam = GrafeoPoint.wgs84(4.9041, 52.3676);
+db.executeWithParams(
+    r"INSERT (:City {name: 'Amsterdam', at: $at})", {'at': amsterdam});
+```
+
 ### RdfTerm
 
 An RDF term from a SPARQL result: its `type` (`RdfTermType.iri`, `blankNode`
@@ -1085,6 +1101,7 @@ enum GrafeoStatus {
 | `Duration`, `GrafeoDuration` | Duration | A `Duration` is one of its microseconds; every duration comes back as a `GrafeoDuration` |
 | `List` | List | Elements converted recursively |
 | `Map<String, dynamic>` | Map | Keys must be strings |
+| `GrafeoPoint` | Point | Comes back as a `GrafeoPoint` |
 | `Uint8List` | Bytes | Encoded as base64 |
 | `Float32List` | Vector | For embeddings and similarity search |
 | `Float64List` | Vector | Converted to list of doubles |

@@ -648,9 +648,12 @@ fn log_copy<S: RootStore>(
 
     use super::wal_log::{commit_error, write_copy};
 
-    let mut group = wal
-        .begin_group(TransactionId::SYSTEM)
-        .map_err(commit_error)?;
+    let begun = if source.holds_points() {
+        wal.begin_point_group(TransactionId::SYSTEM)
+    } else {
+        wal.begin_group(TransactionId::SYSTEM)
+    };
+    let mut group = begun.map_err(commit_error)?;
     write_copy(&mut group, change, epoch, dest, source.copied(epoch))?;
     match group.finish() {
         Ok(_) => Ok(()),

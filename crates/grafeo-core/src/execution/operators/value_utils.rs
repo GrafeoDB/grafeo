@@ -58,7 +58,7 @@ pub fn compare_values(a: &Value, b: &Value) -> Option<Ordering> {
 ///
 /// Values of different types order by type, ascending: maps, nodes, edges,
 /// lists, paths, vectors, zoned datetimes, datetimes, dates, zoned times, local
-/// times, durations, bytes, strings, booleans, counters, RDF terms, numbers,
+/// times, durations, bytes, strings, booleans, counters, RDF terms, points, numbers,
 /// then null. A sort key's own nulls do not get here: they go first or last as its
 /// `NULLS FIRST` / `NULLS LAST` says (see [`compare_sort_values`]); null
 /// inside a list or map is larger than any other value.
@@ -70,7 +70,8 @@ pub fn compare_values(a: &Value, b: &Value) -> Option<Ordering> {
 /// nanoseconds; nodes and edges by id; lists and paths element by element, a
 /// prefix first; maps by size, then their keys, then their values; vectors and bytes element by
 /// element; counters by their value; RDF terms in SPARQL order (see
-/// [`sparql_order`](grafeo_common::types::sparql_order)).
+/// [`sparql_order`](grafeo_common::types::sparql_order)); points by SRID,
+/// then x, y and z.
 #[must_use]
 pub fn compare_values_total(a: &Value, b: &Value) -> Ordering {
     grafeo_common::work::count(grafeo_common::work::Work::ValueCompare, 1);
@@ -119,6 +120,7 @@ pub fn compare_values_total(a: &Value, b: &Value) -> Ordering {
         (Value::RdfTerm(a), Value::RdfTerm(b)) => grafeo_common::types::sparql_order(a, b),
         (Value::NodeRef(a), Value::NodeRef(b)) => a.cmp(b),
         (Value::EdgeRef(a), Value::EdgeRef(b)) => a.cmp(b),
+        (Value::Point(a), Value::Point(b)) => a.cmp(b),
         // Values of the same rank not matched above are equal: nulls, and
         // values of a type added later.
         _ => Ordering::Equal,
@@ -302,8 +304,8 @@ const LOCAL_DATETIME_RANK: u8 = 7;
 const ZONED_TIME_RANK: u8 = 9;
 const LOCAL_TIME_RANK: u8 = 10;
 const STRING_RANK: u8 = 13;
-const NUMBER_RANK: u8 = 17;
-const NULL_RANK: u8 = 18;
+const NUMBER_RANK: u8 = 18;
+const NULL_RANK: u8 = 19;
 
 /// The position of a value's type in the order across types.
 fn type_rank(value: &Value) -> u8 {
@@ -329,6 +331,9 @@ fn type_rank(value: &Value) -> u8 {
         // RDF terms: SPARQL results order them among themselves; next to other
         // types they take the place openCypher leaves for types it does not define.
         Value::RdfTerm(_) => 16,
+        // Points: after every kind openCypher orders but the numbers, which
+        // keep its tail of numbers, then null.
+        Value::Point(_) => 17,
         // A type added later goes before the numbers: openCypher keeps types
         // it does not define out from after them.
         _ => 16,
@@ -726,6 +731,83 @@ mod tests {
 
     use super::*;
 
+    fn point(crs: grafeo_common::types::Crs, x: f64, y: f64, z: Option<f64>) -> Value {
+        Value::Point(grafeo_common::types::Point::new(crs, x, y, z).unwrap())
+    }
+
+    /// `ORDER BY` orders points by SRID, then x, y and z; `-0.0` and `0.0` are
+    /// one; points come after every other kind but the numbers (which keep
+    /// openCypher's tail of numbers, then null).
+    #[test]
+    fn points_order_by_srid_then_coordinates_after_the_other_kinds() {
+        use grafeo_common::types::Crs::{Cartesian, Cartesian3d, Wgs84, Wgs84_3d};
+        use grafeo_common::types::rdf::Term;
+        let ascending = [
+            Value::Bool(true),
+            Value::RdfTerm(Arc::new(Term::iri("urn:a"))),
+            point(Wgs84, -10.0, 5.0, None),
+            point(Wgs84, 10.0, -5.0, None),
+            point(Wgs84_3d, 0.0, 0.0, Some(5.0)),
+            point(Cartesian, 1.0, -9.0, None),
+            point(Cartesian, 1.0, 9.0, None),
+            point(Cartesian3d, 0.0, 0.0, Some(-1.0)),
+            point(Cartesian3d, 0.0, 0.0, Some(1.0)),
+            Value::Int64(-5),
+            Value::Null,
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(compare_values_total(a, b), i.cmp(&j), "{a:?} against {b:?}");
+            }
+        }
+        assert_eq!(
+            compare_values_total(
+                &point(Cartesian, -0.0, 1.0, None),
+                &point(Cartesian, 0.0, 1.0, None)
+            ),
+            Ordering::Equal
+        );
+    }
+
+    /// Points have no `<`: a range comparison of two points, or of a point and
+    /// another value, is unknown.
+    #[test]
+    fn a_range_comparison_with_a_point_is_unknown() {
+        use grafeo_common::types::Crs::Cartesian;
+        let (a, b) = (
+            point(Cartesian, 0.0, 0.0, None),
+            point(Cartesian, 1.0, 1.0, None),
+        );
+        assert_eq!(compare_values(&a, &b), None);
+        assert_eq!(compare_values(&a, &a), None);
+        assert_eq!(compare_values(&a, &Value::Int64(0)), None);
+        assert_eq!(compare_values(&Value::Float64(0.0), &a), None);
+    }
+
+    /// `=` takes points of one system with equal coordinates as equal, and a
+    /// point as apart from every other kind.
+    #[test]
+    fn points_are_equal_by_system_and_coordinates() {
+        use grafeo_common::types::Crs::{Cartesian, Wgs84};
+        let temporal = TemporalComparison::default();
+        let a = point(Cartesian, -0.0, 1.0, None);
+        assert_eq!(
+            equals(&a, &point(Cartesian, 0.0, 1.0, None), temporal),
+            Some(true)
+        );
+        assert_eq!(
+            equals(&a, &point(Wgs84, 0.0, 1.0, None), temporal),
+            Some(false)
+        );
+        assert_eq!(equals(&a, &Value::Null, temporal), None);
+        assert!(of_two_kinds(&a, &Value::Int64(0)));
+        assert!(of_two_kinds(
+            &a,
+            &Value::RdfTerm(Arc::new(grafeo_common::types::rdf::Term::iri("urn:a")))
+        ));
+        assert!(!of_two_kinds(&a, &point(Wgs84, 0.0, 1.0, None)));
+    }
+
     #[test]
     fn value_to_f64_int() {
         assert_eq!(value_to_f64(&Value::Int64(42)), Some(42.0));
@@ -852,6 +934,7 @@ mod tests {
             Value::Bool(false),
             Value::GCounter(Arc::new(HashMap::from([("r".to_string(), 3_u64)]))),
             Value::RdfTerm(Arc::new(grafeo_common::types::rdf::Term::blank("b0"))),
+            point(grafeo_common::types::Crs::Wgs84, 4.9, 52.37, None),
             Value::Int64(1),
             Value::Null,
         ]

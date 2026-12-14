@@ -1550,6 +1550,7 @@ mod tests {
                 last_transaction_id: active.last_transaction_id,
                 node_count: active.node_count,
                 edge_count: active.edge_count,
+                format_revision: active.format_revision,
             },
         )
         .unwrap();

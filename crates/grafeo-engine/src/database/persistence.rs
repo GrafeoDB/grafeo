@@ -72,6 +72,12 @@ const SNAPSHOT_VERSION: u8 = 5;
 /// The snapshot version of 0.5.x and 0.6.0-beta.1.
 const SNAPSHOT_V4: u8 = 4;
 
+/// The snapshot version of a snapshot that holds a point (0.6.4): version 5
+/// with the point value, which 0.6.0 to 0.6.3 refuse by its version byte
+/// instead of failing on a value they do not know. A snapshot without a
+/// point stays version 5.
+const SNAPSHOT_V6: u8 = 6;
+
 /// Binary snapshot format v5: the graph data of v4 (nodes and edges with
 /// their property histories, named graphs, RDF), and the catalog as the
 /// framed records the catalog section writes, so a snapshot holds every
@@ -94,6 +100,27 @@ struct SnapshotV5 {
     epoch: u64,
 }
 
+impl SnapshotV5 {
+    /// Whether a value of a graph's rows, an earlier version included, is
+    /// or holds a point: the snapshot is then written as version 6.
+    fn holds_point(&self) -> bool {
+        let rows = |nodes: &[SnapshotNode], edges: &[SnapshotEdge]| {
+            let held = |properties: &[(String, Vec<(EpochId, Value)>)]| {
+                properties
+                    .iter()
+                    .any(|(_, versions)| versions.iter().any(|(_, value)| value.holds_point()))
+            };
+            nodes.iter().any(|node| held(&node.properties))
+                || edges.iter().any(|edge| held(&edge.properties))
+        };
+        rows(&self.nodes, &self.edges)
+            || self
+                .named_graphs
+                .iter()
+                .any(|graph| rows(&graph.nodes, &graph.edges))
+    }
+}
+
 /// A snapshot as read: its data in the v4 layout (a v5 snapshot's schema
 /// and index definitions are empty there) and, for v5, its catalog records.
 struct DecodedSnapshot {
@@ -101,7 +128,7 @@ struct DecodedSnapshot {
     records: Vec<grafeo_common::storage::CatalogRecord>,
 }
 
-/// Reads a snapshot of version 4 or 5, for `action` (`import`, `restore`),
+/// Reads a snapshot of version 4, 5 or 6, for `action` (`import`, `restore`),
 /// with its strings read in place, so a length past the data is refused
 /// before it is allocated (see [`decode_in_place`](grafeo_common::storage::decode_in_place)).
 ///
@@ -111,6 +138,12 @@ struct DecodedSnapshot {
 /// [`Error::Serialization`] when the data or the catalog records do not
 /// decode.
 fn decode_snapshot(data: &[u8], action: &str) -> Result<DecodedSnapshot> {
+    decode_snapshot_up_to(data, action, SNAPSHOT_V6)
+}
+
+/// [`decode_snapshot`] of a build that reads versions 4 to `newest`, so a
+/// test can show what an older build says about a snapshot.
+fn decode_snapshot_up_to(data: &[u8], action: &str, newest: u8) -> Result<DecodedSnapshot> {
     let Some(&version) = data.first() else {
         return Err(Error::InvalidValue("empty snapshot data".to_string()));
     };
@@ -127,7 +160,7 @@ fn decode_snapshot(data: &[u8], action: &str) -> Result<DecodedSnapshot> {
                 records: Vec::new(),
             })
         }
-        SNAPSHOT_VERSION => {
+        SNAPSHOT_VERSION..=SNAPSHOT_V6 if version <= newest => {
             let (snapshot, _): (SnapshotV5, _) =
                 decode_in_place(data, bincode::config::standard()).map_err(failed)?;
             let mut records = Vec::new();
@@ -157,7 +190,7 @@ fn decode_snapshot(data: &[u8], action: &str) -> Result<DecodedSnapshot> {
             })
         }
         _ => Err(Error::InvalidValue(format!(
-            "unsupported snapshot version: {version} (expected 4 or 5)"
+            "unsupported snapshot version: {version} (expected 4 to {newest})"
         ))),
     }
 }
@@ -1226,8 +1259,8 @@ pub(super) mod row_groups {
         CatalogSection, GraphIndexes, TextIndexDefinition, VectorIndexDefinition,
     };
     use super::{
-        DecodedSnapshot, NamedGraphSnapshot, SNAPSHOT_VERSION, SnapshotEdge, SnapshotIndexes,
-        SnapshotNode, SnapshotV5, apply_catalog_records, decode_snapshot,
+        DecodedSnapshot, NamedGraphSnapshot, SNAPSHOT_V6, SNAPSHOT_VERSION, SnapshotEdge,
+        SnapshotIndexes, SnapshotNode, SnapshotV5, apply_catalog_records, decode_snapshot,
         populate_store_from_snapshot, refuse_unreadable_snapshot, restore_schema_from_snapshot,
         validate_snapshot_data,
     };
@@ -1342,7 +1375,7 @@ pub(super) mod row_groups {
         })
     }
 
-    /// The snapshot of version 5 of `held` as a committed reader at `epoch`
+    /// The snapshot of version 5, or 6 when it holds a point, of `held` as a committed reader at `epoch`
     /// sees it: every graph's rows at `epoch`, the RDF triples and the
     /// catalog's records with every graph's indexes. The caller pins a read
     /// at `epoch`, so its versions stay until the rows are read.
@@ -1386,7 +1419,7 @@ pub(super) mod row_groups {
                 })
             })
             .collect::<Result<_>>()?;
-        let snapshot = SnapshotV5 {
+        let mut snapshot = SnapshotV5 {
             version: SNAPSHOT_VERSION,
             nodes,
             edges,
@@ -1396,6 +1429,9 @@ pub(super) mod row_groups {
             catalog,
             epoch: epoch.as_u64(),
         };
+        if snapshot.holds_point() {
+            snapshot.version = SNAPSHOT_V6;
+        }
         bincode::serde::encode_to_vec(&snapshot, bincode::config::standard())
             .map_err(|e| Error::Internal(format!("snapshot export failed: {e}")))
     }
@@ -2836,9 +2872,10 @@ mod tests {
 
         use super::super::super::GrafeoDB;
         use super::super::{
-            NamedGraphSnapshot, RdfNamedGraphSnapshot, SNAPSHOT_V4, SNAPSHOT_VERSION, Snapshot,
-            SnapshotEdge, SnapshotIndexes, SnapshotNode, SnapshotSchema, SnapshotTextIndex,
-            SnapshotTriple, SnapshotV5, SnapshotVectorIndex, decode_snapshot,
+            NamedGraphSnapshot, RdfNamedGraphSnapshot, SNAPSHOT_V4, SNAPSHOT_V6, SNAPSHOT_VERSION,
+            Snapshot, SnapshotEdge, SnapshotIndexes, SnapshotNode, SnapshotSchema,
+            SnapshotTextIndex, SnapshotTriple, SnapshotV5, SnapshotVectorIndex, decode_snapshot,
+            decode_snapshot_up_to,
         };
         use crate::catalog::{GraphTypeDefinition, ProcedureDefinition, TypedProperty};
 
@@ -3167,6 +3204,42 @@ mod tests {
                 Err(error) => panic!("{what}: {error:?}, want a Serialization error"),
                 Ok(_) => panic!("{what}: imported"),
             }
+        }
+
+        /// A snapshot is version 6 only while a point is in it (#534): a
+        /// build that reads versions up to 5 (0.6.0 to 0.6.3) refuses it by
+        /// its version byte, before it meets the value.
+        #[test]
+        fn a_snapshot_is_version_6_while_it_holds_a_point_and_older_readers_refuse_it() {
+            use grafeo_common::types::{Point, Value};
+
+            let db = GrafeoDB::new_in_memory();
+            db.execute("INSERT (:City {name: 'Amsterdam'})").unwrap();
+            assert_eq!(db.export_snapshot().unwrap()[0], SNAPSHOT_VERSION);
+            let at = Value::List(vec![Value::Point(Point::wgs84(4.9041, 52.3676).unwrap())].into());
+            db.execute_with_params(
+                "MATCH (c:City) SET c.at = $at",
+                std::collections::HashMap::from([("at".to_string(), at)]),
+            )
+            .unwrap();
+            let data = db.export_snapshot().unwrap();
+            assert_eq!(data[0], SNAPSHOT_V6);
+            assert!(decode_snapshot(&data, "import").is_ok());
+            let Err(error) = decode_snapshot_up_to(&data, "import", SNAPSHOT_VERSION) else {
+                panic!("a reader of versions up to 5 read version 6");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported snapshot version: 6"),
+                "{error}"
+            );
+            db.execute("MATCH (c:City) REMOVE c.at").unwrap();
+            assert_eq!(
+                db.export_snapshot().unwrap()[0],
+                SNAPSHOT_VERSION,
+                "the point is gone"
+            );
         }
 
         /// Read in place, each fixture decodes to what bincode decodes it to.

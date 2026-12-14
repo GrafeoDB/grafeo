@@ -1597,6 +1597,7 @@ fn rewrite_until(
         WalOptions {
             durability: DurabilityMode::NoSync,
             cipher_for_salt,
+            points: scan.holds_points(),
             ..WalOptions::new(database_id, start_lsn)
         },
     )

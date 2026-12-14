@@ -166,6 +166,9 @@ RETURN i.name
 -- Lists, by the type of their elements (LIST<EDGE> for edges)
 MATCH (p:Person)
 RETURN collect(p) IS TYPED LIST<NODE>   -- true
+
+-- Points (from a parameter)
+RETURN $at IS TYPED POINT
 ```
 
 ### CAST

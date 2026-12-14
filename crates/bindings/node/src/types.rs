@@ -14,6 +14,7 @@
 //! | `BigInt`         | `Int64/Decimal` | Past 64 bits an exact `Decimal`, past 38 digits an error |
 //! | `Float32Array`   | `Vector`      |                                |
 //! | `Float64Array`   | `Vector`      | Each element the nearest 32-bit float |
+//! | `{ $point: { crs, ... } }` | `Point` | `longitude` and `latitude` (and `height`), or `x` and `y` (and `z`), as the tag's only key, both ways |
 //! | RDF/JS term      | `RdfTerm`     | `{ termType, value, language, datatype, equals }`, as results give it; read by `termType` and `value` |
 
 use std::collections::{BTreeMap, HashMap};
@@ -719,6 +720,8 @@ pub fn value_to_napi(env: sys::napi_env, value: &Value) -> Result<sys::napi_valu
             Ok(obj)
         }
         Value::RdfTerm(term) => term_to_napi(env, term),
+        // `{ $point: { crs: "wgs-84", longitude, latitude } }`, as parameters take it.
+        Value::Point(point) => value_to_napi(env, &grafeo_bindings_common::json::point_tag(point)),
         Value::OnCounter { pos, neg } => {
             let mut obj = std::ptr::null_mut();
             // SAFETY: env is valid; napi_create_object writes to our out-pointer

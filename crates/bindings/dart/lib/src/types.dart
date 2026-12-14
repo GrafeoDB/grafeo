@@ -279,6 +279,117 @@ final class GrafeoDecimal {
   }
 }
 
+/// A point from Grafeo: a coordinate reference system and two or three
+/// coordinates. As a query parameter it is the same point again.
+///
+/// Two points are equal when their system and coordinates are.
+///
+/// Experimental, new in 0.6.4.
+final class GrafeoPoint {
+  /// A point on the globe (WGS84), in degrees, with an optional [height] in
+  /// metres.
+  ///
+  /// Throws a [RangeError] when the longitude is outside -180 to 180 or the
+  /// latitude outside -90 to 90, and an [ArgumentError] when a coordinate is
+  /// not finite.
+  GrafeoPoint.wgs84(double longitude, double latitude, [double? height])
+      : this._(
+          height == null ? 'wgs-84' : 'wgs-84-3d',
+          _degrees(longitude, 180, 'longitude'),
+          _degrees(latitude, 90, 'latitude'),
+          _finite(height, 'height'),
+        );
+
+  /// A point on a plane, or in space with [z].
+  ///
+  /// Throws an [ArgumentError] when a coordinate is not finite.
+  GrafeoPoint.cartesian(double x, double y, [double? z])
+      : this._(
+          z == null ? 'cartesian' : 'cartesian-3d',
+          _finite(x, 'x')!,
+          _finite(y, 'y')!,
+          _finite(z, 'z'),
+        );
+
+  GrafeoPoint._(this.crs, this.x, this.y, this.z);
+
+  /// The coordinate reference system: `wgs-84`, `wgs-84-3d`, `cartesian` or
+  /// `cartesian-3d`.
+  final String crs;
+
+  /// The x coordinate: on WGS84 the longitude, in degrees.
+  final double x;
+
+  /// The y coordinate: on WGS84 the latitude, in degrees.
+  final double y;
+
+  /// The z coordinate, null in two dimensions: on WGS84 the height, in metres.
+  final double? z;
+
+  static double? _finite(double? value, String name) {
+    if (value != null && !value.isFinite) {
+      throw ArgumentError.value(value, name, 'not a finite number');
+    }
+    return value;
+  }
+
+  static double _degrees(double value, int limit, String name) {
+    _finite(value, name);
+    if (value.abs() > limit) {
+      throw RangeError.value(value, name, 'not from -$limit to $limit');
+    }
+    return value;
+  }
+
+  /// The names of the x, y and z coordinates in the tag.
+  static (String, String, String) _keys(String crs) => crs.startsWith('wgs')
+      ? ('longitude', 'latitude', 'height')
+      : ('x', 'y', 'z');
+
+  /// The `{"$point": {"crs": "wgs-84", ...}}` tag the engine reads.
+  Map<String, dynamic> toJson() {
+    final (xKey, yKey, zKey) = _keys(crs);
+    return {
+      r'$point': {'crs': crs, xKey: x, yKey: y, if (z != null) zKey: z},
+    };
+  }
+
+  /// The point of a tag as the engine writes it, with `$point` as the map's
+  /// only key; null for any other map, which stays a map.
+  static GrafeoPoint? fromJson(Map<dynamic, dynamic> map) {
+    final content = map[r'$point'];
+    if (map.length != 1 || content is! Map) return null;
+    final crs = content['crs'];
+    if (crs is! String) return null;
+    final (xKey, yKey, zKey) = _keys(crs);
+    final x = content[xKey], y = content[yKey], z = content[zKey];
+    if (x is! num || y is! num || z is! num?) return null;
+    if (content.length != (z == null ? 3 : 4)) return null;
+    try {
+      final point = (xKey == 'longitude'
+          ? GrafeoPoint.wgs84
+          : GrafeoPoint.cartesian)(x.toDouble(), y.toDouble(), z?.toDouble());
+      return point.crs == crs ? point : null;
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  @override
+  String toString() => 'GrafeoPoint($crs, $x, $y${z == null ? '' : ', $z'})';
+
+  @override
+  bool operator ==(Object other) =>
+      other is GrafeoPoint &&
+      other.crs == crs &&
+      other.x == x &&
+      other.y == y &&
+      other.z == z;
+
+  @override
+  int get hashCode => Object.hash(crs, x, y, z);
+}
+
 /// What a [QueryResult] holds.
 enum ResultKind {
   /// Rows: SPARQL SELECT and updates, and every other language.

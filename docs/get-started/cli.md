@@ -244,8 +244,9 @@ a new ID), and property values are plain JSON or tagged with their type, as `dat
 
 A plain integer that fits 64 bits loads as an `INT64`, a larger one up to 38 digits as an exact
 `DECIMAL` (past that the load fails, naming the line), and a number with a fraction or an exponent
-as a `FLOAT64`. A dump writes a `DECIMAL` with its text and scale, `{"Decimal":"1.50"}`, which a
-load reads back.
+as a `FLOAT64`. A dump writes a `DECIMAL` with its text and scale, `{"Decimal":"1.50"}`, and a point
+with its system and its x, y and z, `{"Point":["Wgs84",4.9041,52.3676,0.0]}` (z is 0 in two
+dimensions); a load reads both back.
 
 ### WAL Management
 

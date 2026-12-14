@@ -1817,14 +1817,27 @@ impl super::Planner {
 /// ([`PropertyDataType::convert`](grafeo_common::types::PropertyDataType::convert),
 /// ISO's store assignment): a null or a value of that type as it is, an
 /// integer for a `FLOAT` when the float is exact, a number for a `DECIMAL`, a
-/// zoned datetime for a `DATETIME` as its instant. A type name the catalog
-/// does not know takes any value.
+/// zoned datetime for a `DATETIME` as its instant. A `POINT` takes a point or
+/// a null, and any other type name the catalog does not know takes any value.
 ///
 /// # Errors
 ///
 /// A semantic error (42) for a value the type does not take.
 #[cfg(stored_procedures)]
 fn bind_argument(procedure: &str, parameter: &str, type_name: &str, value: Value) -> Result<Value> {
+    let not_of_type = |value: &Value| {
+        Error::from(QueryError::semantic(format!(
+            "argument '{parameter}' of procedure '{procedure}' is {}, not {type_name}",
+            value.type_name()
+        )))
+    };
+    // No property type, so the catalog does not know the name
+    if type_name.eq_ignore_ascii_case("POINT") {
+        return match value {
+            Value::Null | Value::Point(_) => Ok(value),
+            other => Err(not_of_type(&other)),
+        };
+    }
     let Some(declared) = grafeo_common::types::PropertyDataType::from_known_type_name(type_name)
     else {
         return Ok(value);
@@ -1832,12 +1845,7 @@ fn bind_argument(procedure: &str, parameter: &str, type_name: &str, value: Value
     if declared.matches(&value) {
         return Ok(value);
     }
-    declared.convert(&value).ok_or_else(|| {
-        Error::from(QueryError::semantic(format!(
-            "argument '{parameter}' of procedure '{procedure}' is {}, not {type_name}",
-            value.type_name()
-        )))
-    })
+    declared.convert(&value).ok_or_else(|| not_of_type(&value))
 }
 
 /// Whether any property value must be computed per input row.

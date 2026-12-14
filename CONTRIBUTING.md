@@ -89,7 +89,7 @@ python scripts/check_policy.py diff --base origin/release/0.5.44
 | `grafeo-node` | Node.js/TypeScript bindings (napi-rs) |
 | `grafeo-c` | C FFI layer (also used by Go via CGO) |
 | `grafeo-wasm` | WebAssembly bindings (wasm-bindgen) |
-| `grafeo-csharp` | C# / .NET 8 bindings (P/Invoke, wraps grafeo-c) |
+| `grafeo-csharp` | C# / .NET 10 bindings (P/Invoke, wraps grafeo-c) |
 | `grafeo-dart` | Dart bindings (dart:ffi, wraps grafeo-c) |
 
 ## Integration Tests

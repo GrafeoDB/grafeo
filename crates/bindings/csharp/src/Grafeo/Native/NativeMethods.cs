@@ -1,5 +1,5 @@
 // P/Invoke declarations for all grafeo-c exported functions.
-// Uses .NET 8 LibraryImport source generation for AOT-safe marshalling.
+// Uses LibraryImport source generation for AOT-safe marshalling.
 
 using System.Runtime.InteropServices;
 

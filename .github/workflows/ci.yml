@@ -215,7 +215,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0'
+          dotnet-version: '10.0'
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: actions/cache@v6
         with:
@@ -1417,7 +1417,7 @@ jobs:
       - name: Set up .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0'
+          dotnet-version: '10.0'
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0

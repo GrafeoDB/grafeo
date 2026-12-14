@@ -129,7 +129,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: actions/cache@v6
         with:
@@ -1063,7 +1063,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1129,7 +1129,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1207,7 +1207,7 @@ jobs:
 
       - name: Install uv
         if: steps.gate.outputs.run == 'true'
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Rust toolchain
         if: steps.gate.outputs.run == 'true'
@@ -1781,7 +1781,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: actions/cache@v6
         with:

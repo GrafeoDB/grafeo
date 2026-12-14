@@ -767,6 +767,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri changes the last digit of sin, cos and hypot at random"
+    )]
     fn a_point_is_at_distance_zero_from_itself() {
         for point in [
             wgs(4.9041, 52.3676),
@@ -797,6 +801,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri changes the last digit of sin, cos and hypot at random"
+    )]
     fn wgs84_3d_distance_adds_the_height_by_pythagoras() {
         let surface = wgs(4.9, 52.4).distance(&wgs(5.0, 52.4)).unwrap();
         let spatial = wgs3(4.9, 52.4, 0.0)
@@ -810,6 +818,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri changes the last digit of sin, cos and hypot at random"
+    )]
     fn cartesian_distance_is_pythagoras() {
         assert_eq!(cart(0.0, 0.0).distance(&cart(3.0, 4.0)), Some(5.0));
         assert_eq!(
@@ -821,6 +833,10 @@ mod tests {
     /// The squares of these coordinates are past the largest float, and those
     /// of the last pair below the smallest.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri changes the last digit of sin, cos and hypot at random"
+    )]
     fn cartesian_distance_holds_for_very_large_and_very_small_coordinates() {
         let long = cart(3e200, 0.0).distance(&cart(0.0, 4e200)).unwrap();
         assert!((long / 5e200 - 1.0).abs() < 1e-15, "{long}");
@@ -860,7 +876,13 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 512, rng_seed: proptest::test_runner::RngSeed::Fixed(534), ..ProptestConfig::default() })]
+        #![proptest_config(ProptestConfig {
+            // Miri checks memory safety; these cases test arithmetic, so a few do there.
+            cases: if cfg!(miri) { 8 } else { 512 },
+            failure_persistence: None,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(534),
+            ..ProptestConfig::default()
+        })]
 
         #[test]
         fn wgs84_distance_matches_the_oracle(
@@ -873,6 +895,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "Miri changes the last digit of sin, cos and hypot at random")]
         fn wgs84_distance_is_symmetric(
             lon1 in longitude(), lat1 in latitude(), lon2 in longitude(), lat2 in latitude()
         ) {
@@ -893,6 +916,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "Miri changes the last digit of sin, cos and hypot at random")]
         fn cartesian_distance_is_symmetric_and_keeps_the_triangle_inequality(
             a in proptest::array::uniform3(-1e6..1e6f64),
             b in proptest::array::uniform3(-1e6..1e6f64),

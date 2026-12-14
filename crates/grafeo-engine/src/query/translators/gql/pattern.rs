@@ -665,15 +665,9 @@ impl GqlTranslator {
                 plan = wrap_filter(
                     plan,
                     LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::builtin(
-                            BuiltinFunction::Id,
-                            vec![LogicalExpression::Variable(expand_target.clone())],
-                        )),
-                        op: BinaryOp::Eq,
-                        right: Box::new(LogicalExpression::builtin(
-                            BuiltinFunction::Id,
-                            vec![LogicalExpression::Variable(target_var.clone())],
-                        )),
+                        left: Box::new(LogicalExpression::Variable(expand_target.clone())),
+                        op: BinaryOp::SameElement,
+                        right: Box::new(LogicalExpression::Variable(target_var.clone())),
                     },
                 );
             }

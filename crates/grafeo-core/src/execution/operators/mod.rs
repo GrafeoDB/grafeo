@@ -171,7 +171,7 @@ pub use writer::{GraphWriter, MAP_ASSIGNMENT, NewEdge, Recording, WriteCounter, 
 use std::ops::Range;
 
 use grafeo_common::change::{Before, ChangeMark, DataOp, PendingVersion, Table};
-use grafeo_common::types::{EdgeId, NodeId};
+use grafeo_common::types::{EdgeId, LogicalType, NodeId, Value};
 use thiserror::Error;
 
 use crate::graph::apply::Writer;
@@ -343,6 +343,75 @@ pub enum BulkRows {
 
 /// Result of executing an operator.
 pub type OperatorResult = Result<Option<DataChunk>, OperatorError>;
+
+/// The kind of element a column holds the ids of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdKind {
+    /// Node ids.
+    Node,
+    /// Edge ids.
+    Edge,
+}
+
+/// The kind of element `column` holds ids of, by the plan's typing: a node or
+/// edge id vector, or a column the plan typed as nodes or edges. Only there is
+/// an integer an id ([`ValueVector::get_node_id`](super::ValueVector::get_node_id)
+/// reads it so); anywhere else it is a value, refused where a node or an edge
+/// belongs (see [`node_at`]).
+pub(crate) fn id_kind(column: &super::ValueVector) -> Option<IdKind> {
+    if column.as_node_id_slice().is_some() {
+        return Some(IdKind::Node);
+    }
+    if column.as_edge_id_slice().is_some() {
+        return Some(IdKind::Edge);
+    }
+    match column.data_type() {
+        LogicalType::Node => Some(IdKind::Node),
+        LogicalType::Edge => Some(IdKind::Edge),
+        _ => None,
+    }
+}
+
+/// The error for `found` where `needed` (a node, an edge, ...) belongs: an
+/// operand of the wrong kind (22G12), such as an edge of a list of nodes and
+/// edges, or an integer.
+pub(crate) fn not_an_element(needed: &str, found: Option<&Value>) -> OperatorError {
+    OperatorError::wrong_kind(format!(
+        "{needed} is needed here, not a value of type {}",
+        found.map_or("missing", Value::type_name)
+    ))
+}
+
+/// The node `column` holds at `row` where a pattern needs one: `None` for a
+/// null. Anything else, an edge or a value (an integer included, unless the
+/// plan typed the column as nodes, see [`id_kind`]), is refused (22G12).
+pub(crate) fn node_at(
+    column: &super::ValueVector,
+    row: usize,
+) -> Result<Option<NodeId>, OperatorError> {
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    column
+        .get_node_id(row)
+        .map(Some)
+        .ok_or_else(|| not_an_element("a node", column.get_value(row).as_ref()))
+}
+
+/// The edge `column` holds at `row` where a pattern needs one, as [`node_at`]
+/// reads a node.
+pub(crate) fn edge_at(
+    column: &super::ValueVector,
+    row: usize,
+) -> Result<Option<EdgeId>, OperatorError> {
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    column
+        .get_edge_id(row)
+        .map(Some)
+        .ok_or_else(|| not_an_element("an edge", column.get_value(row).as_ref()))
+}
 
 // ============================================================================
 // Factorized Data Traits
@@ -623,6 +692,20 @@ pub trait Operator: Send + Sync {
 
     /// Returns a name for debugging/explain output.
     fn name(&self) -> &'static str;
+
+    /// What PROFILE shows of a choice the operator made while it ran (a join
+    /// that chose to hash, and after how many rows); `None` for an operator
+    /// that makes none.
+    fn profile_note(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether this is a [`ProfiledOperator`](crate::execution::ProfiledOperator), whose `name`
+    /// is the operator it wraps: the pipeline conversion converts that operator and profiles what
+    /// it becomes.
+    fn is_profiled(&self) -> bool {
+        false
+    }
 
     /// Converts this boxed operator into `Box<dyn Any>` for type-based dispatch.
     ///

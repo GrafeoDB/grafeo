@@ -32,8 +32,10 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
         LogicalOperator::Sort(sort) => always_bound(&sort.input)?,
         LogicalOperator::Distinct(distinct) => always_bound(&distinct.input)?,
         LogicalOperator::Join(join) => {
-            let mut bound = always_bound(&join.left)?;
-            bound.extend(always_bound(&join.right)?);
+            let mut bound = HashSet::new();
+            for side in join.passed_on() {
+                bound.extend(always_bound(side)?);
+            }
             bound
         }
         LogicalOperator::MultiWayJoin(join) => {

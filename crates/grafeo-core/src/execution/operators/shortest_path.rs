@@ -2184,15 +2184,16 @@ impl ShortestPathOperator {
                     };
                     pending.next += 1;
                     // Get source and target nodes
-                    let source = input_chunk
-                        .column(self.source_column)
-                        .and_then(|c| c.get_node_id(row));
+                    let source = match input_chunk.column(self.source_column) {
+                        Some(column) => super::node_at(column, row)?,
+                        None => None,
+                    };
                     // `Some(None)`: the search binds the target
                     let target = match self.target_column {
-                        Some(column) => input_chunk
-                            .column(column)
-                            .and_then(|c| c.get_node_id(row))
-                            .map(Some),
+                        Some(column) => match input_chunk.column(column) {
+                            Some(column) => super::node_at(column, row)?.map(Some),
+                            None => None,
+                        },
                         None => Some(None),
                     };
 
@@ -2231,9 +2232,13 @@ impl ShortestPathOperator {
                     if let Some(in_col) = input_chunk.column(col_idx)
                         && let Some(out_col) = builder.column_mut(col_idx)
                     {
-                        if let Some(node_id) = in_col.get_node_id(row) {
+                        // A column of any values copies its value: a node or
+                        // edge reference keeps its kind.
+                        let typed =
+                            matches!(in_col.data_type(), LogicalType::Node | LogicalType::Edge);
+                        if typed && let Some(node_id) = in_col.get_node_id(row) {
                             out_col.push_node_id(node_id);
-                        } else if let Some(edge_id) = in_col.get_edge_id(row) {
+                        } else if typed && let Some(edge_id) = in_col.get_edge_id(row) {
                             out_col.push_edge_id(edge_id);
                         } else if let Some(value) = in_col.get_value(row) {
                             out_col.push_value(value);

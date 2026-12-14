@@ -1,0 +1,18 @@
+# GraphQL over RDF: EXPLAIN returns the plan
+#
+# EXPLAIN before a query gives its plan, one row; it was a syntax error.
+
+meta:
+  language: graphql-rdf
+  model: rdf
+  section: queries
+  title: GraphQL EXPLAIN on RDF triples
+  dataset: example_people
+  requires: [graphql, sparql, rdf]
+
+tests:
+
+  - name: explain_gives_one_plan_row
+    query: "EXPLAIN { person { name } }"
+    expect:
+      count: 1

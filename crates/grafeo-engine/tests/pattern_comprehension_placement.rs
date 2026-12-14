@@ -184,3 +184,45 @@ fn in_return_with_and_aggregates() {
         &int_rows(&[&[1]]),
     );
 }
+
+/// A comprehension starts from a row's variable of unknown kind, an `UNWIND`
+/// item, as `MATCH` does: as a node, its label checked.
+#[test]
+fn a_comprehension_starts_from_an_unwind_item() {
+    let db = database();
+    check(
+        &db,
+        "MATCH (n:X) WITH collect(n) AS ns UNWIND ns AS x RETURN x.n AS n, size([(x)-->(y) | y]) AS out ORDER BY n",
+        &int_rows(&[&[1, 1], &[2, 1]]),
+    );
+    check(
+        &db,
+        "MATCH (a:X {n: 1})-[r]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Y RETURN [(x)<--(y) | y.n] AS ns",
+        &[vec![Value::List(vec![Value::Int64(1)].into())]],
+    );
+    check(
+        &db,
+        "MATCH (n) WITH collect(n) AS ns UNWIND ns AS x RETURN sum(size([(x:Y)<--(y) | 1])) AS c",
+        &int_rows(&[&[1]]),
+    );
+}
+
+/// A row's variable that holds a value is refused as the start of a
+/// comprehension as it is as the start of a `MATCH` pattern (openCypher TCK
+/// Match1 [11]: VariableTypeConflict).
+#[test]
+fn a_comprehension_from_a_value_is_refused_as_a_match_is() {
+    let db = database();
+    let refusal = |query: &str| {
+        db.execute_cypher(query)
+            .expect_err(&format!("{query} should be refused"))
+    };
+    let matched = refusal("WITH 1 AS x MATCH (x)<--(y) RETURN y");
+    let comprehension = refusal("WITH 1 AS x RETURN [(x)<--(y) | y] AS ys");
+    assert_eq!(comprehension.error_code(), ErrorCode::QuerySemantic);
+    assert_eq!(
+        comprehension.to_string(),
+        matched.to_string(),
+        "the same refusal"
+    );
+}

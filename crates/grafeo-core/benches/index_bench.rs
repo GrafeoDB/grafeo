@@ -18,8 +18,8 @@ use grafeo_common::types::{EdgeId, NodeId};
 use grafeo_core::index::adjacency::ChunkedAdjacency;
 use grafeo_core::index::hash::HashIndex;
 use grafeo_core::index::vector::{
-    DistanceMetric, HnswConfig, HnswIndex, ProductQuantizer, ScalarQuantizer, brute_force_knn,
-    compute_distance,
+    DistanceMetric, HnswConfig, HnswIndex, ProductQuantizer, ScalarQuantizer, VectorIndexBuilder,
+    brute_force_knn, compute_distance,
 };
 
 fn bench_adjacency_insert(c: &mut Criterion) {
@@ -163,11 +163,11 @@ fn bench_hnsw_insert(c: &mut Criterion) {
     c.bench_function("hnsw_insert_500", |b| {
         b.iter(|| {
             let config = HnswConfig::new(dims, DistanceMetric::Cosine);
-            let index = HnswIndex::with_seed(config, 12345);
+            let mut builder = VectorIndexBuilder::new(HnswIndex::with_seed(config, 12345));
             for (i, vec) in vectors.iter().enumerate() {
-                index.insert(NodeId::new(i as u64), vec, &accessor);
+                builder.insert(NodeId::new(i as u64), vec, &accessor);
             }
-            black_box(index)
+            black_box(builder.finish())
         });
     });
 }
@@ -190,11 +190,11 @@ fn bench_hnsw_search(c: &mut Criterion) {
     let accessor = move |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
 
     let config = HnswConfig::new(dims, DistanceMetric::Cosine);
-    let index = HnswIndex::with_seed(config, 12345);
-
+    let mut builder = VectorIndexBuilder::new(HnswIndex::with_seed(config, 12345));
     for (i, vec) in vectors.iter().enumerate() {
-        index.insert(NodeId::new(i as u64), vec, &accessor);
+        builder.insert(NodeId::new(i as u64), vec, &accessor);
     }
+    let index = builder.finish();
 
     let query = generate_random_vectors(1, dims, 999)[0].clone();
 

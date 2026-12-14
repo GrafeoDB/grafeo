@@ -10,6 +10,7 @@ database kept taking writes.
 """
 
 import asyncio
+import gc
 import inspect
 
 import grafeo
@@ -460,6 +461,14 @@ def test_what_the_database_handed_out_before_close_raises_after_it(tmp_path):
         adapters["networkx.number_of_nodes"] = lambda: networkx.number_of_nodes
     assert failures(adapters, set(adapters)) == []
 
+    # Free every handle but the transaction (rebound, not deleted: the lambdas above close
+    # over these names). The transaction stays alive on purpose: close() revoked it, so it
+    # holds nothing, and the file reopens while it is held, with nothing it wrote.
+    session = view = stream = algorithms = networkx = None
+    calls = objects = rows = adapters = None
+    gc.collect()
+    with pytest.raises(grafeo.DatabaseClosedError):
+        transaction.execute("MATCH (p:Person) RETURN p.name")
     reopened = grafeo.GrafeoDB(str(tmp_path / "amsterdam.grafeo"))
     names = sorted(
         row["name"] for row in reopened.execute("MATCH (p:Person) RETURN p.name AS name")

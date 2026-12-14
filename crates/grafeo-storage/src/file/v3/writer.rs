@@ -83,7 +83,7 @@ fn check_stored_length(
 }
 
 /// Writes `bytes` at `offset`, extending the file when needed.
-fn write_at(file: &File, offset: u64, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_at(file: &File, offset: u64, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)

@@ -327,7 +327,6 @@ mod tests {
             variable: "h".to_string(),
             properties: vec![("c".to_string(), variable("i"))],
             replace: false,
-            is_edge: false,
             input: Box::new(LogicalOperator::CreateNode(CreateNodeOp {
                 variable: "h".to_string(),
                 labels: vec!["Hub".to_string()],

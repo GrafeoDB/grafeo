@@ -96,6 +96,7 @@ pub fn convert_binary_op(op: BinaryOp) -> Result<BinaryFilterOp> {
         BinaryOp::Pow => Ok(BinaryFilterOp::Pow),
         BinaryOp::Concat => Ok(BinaryFilterOp::Concat),
         BinaryOp::Like => Ok(BinaryFilterOp::Like),
+        BinaryOp::SameElement => Ok(BinaryFilterOp::SameElement),
     }
 }
 

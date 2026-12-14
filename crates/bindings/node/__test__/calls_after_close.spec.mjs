@@ -297,6 +297,14 @@ describe('what a closed database handed out', () => {
       expect(await failures(calls, available), kind).toEqual([])
     }
 
+    // Free every handle but the transaction. The transaction stays alive on purpose: close()
+    // revoked it, so it holds nothing, and the file reopens while it is held, with nothing it
+    // wrote.
+    session.close()
+    view.close()
+    await stream.close()
+    const held = { execute: () => transaction.execute(query) }
+    expect(await failures(held, new Set(['execute'])), 'the held transaction').toEqual([])
     const reopened = GrafeoDB.open(dbPath)
     expect(reopened.nodeCount(), 'the transaction open across close() left nothing').toBe(2)
     reopened.close()

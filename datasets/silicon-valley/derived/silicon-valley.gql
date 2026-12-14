@@ -179,6 +179,7 @@ MATCH (a:Person {key: 'erlich-bachman'}), (b:Place {key: 'hacker-hostel'}) INSER
 MATCH (a:Company {key: 'hooli'}), (b:Place {key: 'hooli-campus'}) INSERT (a)-[:OWNS]->(b)
 MATCH (a:Company {key: 'hooli'}), (b:Place {key: 'hooli-rooftop'}) INSERT (a)-[:OWNS]->(b)
 MATCH (a:Person {key: 'jian-yang'}), (b:AI {key: 'jian-yangs-fridge'}) INSERT (a)-[:OWNS]->(b)
+MATCH (a:Company {key: 'raviga'}), (b:AI {key: 'fiona'}) INSERT (a)-[:OWNS]->(b)
 MATCH (a:Person {key: 'russ-hanneman'}), (b:Product {key: 'russ-car'}) INSERT (a)-[:OWNS]->(b)
 MATCH (a:Person {key: 'bertram-gilfoyle'}), (b:Person {key: 'dinesh-chugtai'}) INSERT (a)-[:RIVAL_OF]->(b)
 MATCH (a:Person {key: 'dinesh-chugtai'}), (b:Person {key: 'bertram-gilfoyle'}) INSERT (a)-[:RIVAL_OF]->(b)

@@ -234,8 +234,9 @@ impl<'a> Parser<'a> {
         let template = self.parse_construct_template()?;
         let dataset = self.parse_dataset_clause()?;
         let where_clause = self.parse_where_clause()?;
-        let mut solution_modifiers = self.parse_solution_modifiers()?;
-        let where_clause = Self::with_values(where_clause, solution_modifiers.values.take());
+        // A trailing VALUES joins the solutions after GROUP BY and HAVING (18.2.4.3), as in a
+        // SELECT, so it stays a modifier
+        let solution_modifiers = self.parse_solution_modifiers()?;
 
         Ok(ConstructQuery {
             template,
@@ -1538,7 +1539,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `pattern` joined with a trailing VALUES clause: for a query form
-    /// without grouping (ASK, CONSTRUCT, DESCRIBE), the same as a VALUES at
+    /// without grouping (ASK, DESCRIBE), the same as a VALUES at
     /// the end of its WHERE clause.
     fn with_values(pattern: GraphPattern, values: Option<InlineDataClause>) -> GraphPattern {
         match values {

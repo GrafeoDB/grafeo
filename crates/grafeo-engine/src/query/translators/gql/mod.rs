@@ -877,7 +877,6 @@ impl GqlTranslator {
                                 &assignment.variable,
                                 assignment.property.clone(),
                                 value,
-                                false,
                             );
                         }
                         for map_assign in &set_clause.map_assignments {
@@ -886,7 +885,6 @@ impl GqlTranslator {
                                 variable: map_assign.variable.clone(),
                                 properties: vec![("*".to_string(), value)],
                                 replace: map_assign.replace,
-                                is_edge: false,
                                 input: Box::new(plan),
                             });
                         }
@@ -1044,7 +1042,6 @@ impl GqlTranslator {
                         &assignment.variable,
                         assignment.property.clone(),
                         value,
-                        false,
                     );
                 }
                 for map_assign in &set_clause.map_assignments {
@@ -1053,7 +1050,6 @@ impl GqlTranslator {
                         variable: map_assign.variable.clone(),
                         properties: vec![("*".to_string(), value)],
                         replace: map_assign.replace,
-                        is_edge: false,
                         input: Box::new(plan),
                     });
                 }
@@ -1767,7 +1763,6 @@ impl GqlTranslator {
                 variable: variable.clone(),
                 properties: vec![(property.clone(), LogicalExpression::Literal(Value::Null))],
                 replace: false,
-                is_edge: false,
                 input: Box::new(plan),
             });
         }
@@ -2994,7 +2989,6 @@ impl GqlTranslator {
             variable: var.clone(),
             properties,
             replace: false,
-            is_edge: false,
             input: Box::new(input),
         }))
     }

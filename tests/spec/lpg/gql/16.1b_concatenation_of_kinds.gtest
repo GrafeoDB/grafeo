@@ -1,0 +1,258 @@
+# GQL `||` of a string with a value of another kind: ISO/IEC 39075:2024 sec 16.1
+#
+# `||` joins character strings, byte strings, lists and paths. A string beside a number, a
+# boolean, a temporal value, a duration, a record, a list or a vector is a wrong kind (22G12),
+# on either side; 0.6.3 wrote the value as text. The message names the cast that keeps the
+# text where a cast writes the value as one (a number, a boolean, a temporal value, a
+# duration), and each such cast joins as written. A null beside a string gives null. GQL's
+# deprecated `+` refuses the same kinds. A node, an edge and a path: see
+# rosetta/entities_beside_a_string.gtest; byte strings and the other kinds: the core's unit
+# test of every value kind.
+
+meta:
+  language: gql
+  model: lpg
+  section: "16.1"
+  title: Concatenation of a string with another kind
+  dataset: empty
+
+tests:
+
+  - name: a_string_before_an_integer_raises
+    query: "RETURN 'Alix' || 30 AS v"
+    expect:
+      error: "no concatenation of STRING and INT64"
+      gql_status: "22G12"
+
+  - name: an_integer_before_a_string_raises
+    query: "RETURN 30 || ' years' AS v"
+    expect:
+      error: "no concatenation of INT64 and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_float_raises
+    query: "RETURN 'Alix' || 1.5e0 AS v"
+    expect:
+      error: "no concatenation of STRING and FLOAT64"
+      gql_status: "22G12"
+
+  - name: a_float_before_a_string_raises
+    query: "RETURN 1.5e0 || ' m' AS v"
+    expect:
+      error: "no concatenation of FLOAT64 and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_decimal_raises
+    query: "RETURN 'Alix' || CAST('1.50' AS DECIMAL) AS v"
+    expect:
+      error: "no concatenation of STRING and DECIMAL"
+      gql_status: "22G12"
+
+  - name: a_decimal_before_a_string_raises
+    query: "RETURN CAST('1.50' AS DECIMAL) || ' EUR' AS v"
+    expect:
+      error: "no concatenation of DECIMAL and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_boolean_raises
+    query: "RETURN 'Alix' || true AS v"
+    expect:
+      error: "no concatenation of STRING and BOOL"
+      gql_status: "22G12"
+
+  - name: a_boolean_before_a_string_raises
+    query: "RETURN false || ' Alix' AS v"
+    expect:
+      error: "no concatenation of BOOL and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_date_raises
+    query: "RETURN 'on ' || date('2026-11-29') AS v"
+    expect:
+      error: "no concatenation of STRING and DATE"
+      gql_status: "22G12"
+
+  - name: a_date_before_a_string_raises
+    query: "RETURN date('2026-11-29') || ' in Amsterdam' AS v"
+    expect:
+      error: "no concatenation of DATE and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_time_raises
+    query: "RETURN 'at ' || time('10:00:00') AS v"
+    expect:
+      error: "no concatenation of STRING and TIME"
+      gql_status: "22G12"
+
+  - name: a_time_before_a_string_raises
+    query: "RETURN time('10:00:00') || ' sharp' AS v"
+    expect:
+      error: "no concatenation of TIME and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_local_datetime_raises
+    query: "RETURN 'at ' || datetime('2026-11-29T10:00:00') AS v"
+    expect:
+      error: "no concatenation of STRING and TIMESTAMP"
+      gql_status: "22G12"
+
+  - name: a_local_datetime_before_a_string_raises
+    query: "RETURN datetime('2026-11-29T10:00:00') || ' local' AS v"
+    expect:
+      error: "no concatenation of TIMESTAMP and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_zoned_datetime_raises
+    query: "RETURN 'at ' || zoned_datetime('2026-11-29T10:00:00+01:00') AS v"
+    expect:
+      error: "no concatenation of STRING and ZONED DATETIME"
+      gql_status: "22G12"
+
+  - name: a_zoned_datetime_before_a_string_raises
+    query: "RETURN zoned_datetime('2026-11-29T10:00:00+01:00') || ' Amsterdam' AS v"
+    expect:
+      error: "no concatenation of ZONED DATETIME and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_duration_raises
+    query: "RETURN 'for ' || duration('P1D') AS v"
+    expect:
+      error: "no concatenation of STRING and DURATION"
+      gql_status: "22G12"
+
+  - name: a_duration_before_a_string_raises
+    query: "RETURN duration('P1D') || ' left' AS v"
+    expect:
+      error: "no concatenation of DURATION and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_record_raises
+    query: "RETURN 'Alix: ' || {city: 'Amsterdam'} AS v"
+    expect:
+      error: "no concatenation of STRING and MAP"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_list_of_strings_raises
+    query: "RETURN 'Alix' || [' and ', 'Gus'] AS v"
+    expect:
+      error: "no concatenation of STRING and LIST"
+      gql_status: "22G12"
+
+  - name: a_list_of_strings_before_a_string_raises
+    query: "RETURN ['Alix', 'Gus'] || ' Pied Piper' AS v"
+    expect:
+      error: "no concatenation of LIST and STRING"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_vector_raises
+    query: "RETURN 'v' || vector([1.0, 2.0]) AS v"
+    expect:
+      error: "no concatenation of STRING and VECTOR"
+      gql_status: "22G12"
+
+  # ---------------------------------------------------------------------------
+  # The hint: the cast it names, and the cast as written
+  # ---------------------------------------------------------------------------
+
+  - name: a_number_beside_a_string_names_the_cast
+    query: "RETURN 'Alix is ' || 30 AS v"
+    expect:
+      error: "write CAST(x AS STRING) to join its text"
+      gql_status: "22G12"
+
+  - name: a_duration_beside_a_string_names_the_cast
+    query: "RETURN duration('P1D') || ' left' AS v"
+    expect:
+      error: "write CAST(x AS STRING) to join its text"
+      gql_status: "22G12"
+
+  - name: a_record_beside_a_string_names_no_cast
+    query: "RETURN {city: 'Amsterdam'} || 'x' AS v"
+    expect:
+      error: "no concatenation of MAP and STRING: "
+      gql_status: "22G12"
+
+  - name: each_cast_the_hint_names_joins_its_text
+    query: "RETURN CAST(30 AS STRING) || ' years' AS i, CAST(1.5e0 AS STRING) || ' m' AS f, CAST(CAST('1.50' AS DECIMAL) AS STRING) || ' EUR' AS d, CAST(true AS STRING) || '!' AS b, CAST(date('2026-11-29') AS STRING) || '.' AS dt, CAST(time('10:00:00') AS STRING) || '.' AS t, CAST(datetime('2026-11-29T10:00:00') AS STRING) || '.' AS ldt, CAST(zoned_datetime('2026-11-29T10:00:00+01:00') AS STRING) || '.' AS zdt, CAST(duration('P1D') AS STRING) || '.' AS du"
+    expect:
+      rows:
+        - ['30 years', '1.5 m', '1.50 EUR', 'true!', '2026-11-29.', '10:00:00.', '2026-11-29T10:00:00.', '2026-11-29T10:00:00+01:00.', 'P1D.']
+
+  # ---------------------------------------------------------------------------
+  # Properties, parameters and nulls
+  # ---------------------------------------------------------------------------
+
+  - name: a_property_holding_a_number_in_one_row_raises
+    setup:
+      - "INSERT (:Person {name: 'Alix', tag: 'founder'}), (:Person {name: 'Gus', tag: 7})"
+    query: "MATCH (p:Person) RETURN p.name || ', ' || p.tag AS v ORDER BY v"
+    expect:
+      error: "no concatenation of STRING and INT64"
+      gql_status: "22G12"
+
+  - name: a_property_holding_strings_in_every_row_joins
+    setup:
+      - "INSERT (:Person {name: 'Alix', tag: 'founder'}), (:Person {name: 'Gus', tag: 'engineer'})"
+    query: "MATCH (p:Person) RETURN p.name || ', ' || p.tag AS v ORDER BY v"
+    expect:
+      rows:
+        - ['Alix, founder']
+        - ['Gus, engineer']
+
+  - name: a_parameter_holding_a_number_raises
+    query: "RETURN 'Alix is ' || $age AS v"
+    params:
+      age: 30
+    expect:
+      error: "no concatenation of STRING and INT64"
+      gql_status: "22G12"
+
+  - name: a_parameter_holding_a_string_joins
+    query: "RETURN 'Alix is ' || $age AS v"
+    params:
+      age: "thirty"
+    expect:
+      rows:
+        - ['Alix is thirty']
+
+  - name: a_missing_property_beside_a_string_gives_null
+    setup:
+      - "INSERT (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) RETURN p.name || p.tag AS a, p.tag || p.name AS b"
+    expect:
+      rows:
+        - [null, null]
+
+  # ---------------------------------------------------------------------------
+  # GQL's deprecated `+` refuses the same kinds
+  # ---------------------------------------------------------------------------
+
+  - name: the_deprecated_plus_of_a_string_and_a_number_raises
+    query: "RETURN 'Alix is ' + 30 AS v"
+    expect:
+      error: "no sum of STRING and INT64"
+      gql_status: "22G12"
+
+  - name: the_deprecated_plus_of_a_boolean_and_a_string_raises
+    query: "RETURN true + ' Alix' AS v"
+    expect:
+      error: "no sum of BOOL and STRING"
+      gql_status: "22G12"
+
+  - name: the_deprecated_plus_of_a_string_and_a_date_raises
+    query: "RETURN 'on ' + date('2026-11-29') AS v"
+    expect:
+      error: "no sum of STRING and DATE"
+      gql_status: "22G12"
+
+  - name: the_deprecated_plus_of_a_string_and_a_record_raises
+    query: "RETURN 'Alix: ' + {city: 'Amsterdam'} AS v"
+    expect:
+      error: "no sum of STRING and MAP"
+      gql_status: "22G12"
+
+  - name: the_deprecated_plus_of_a_list_and_a_string_raises
+    query: "RETURN ['Alix'] + 'Gus' AS v"
+    expect:
+      error: "no sum of LIST and STRING"
+      gql_status: "22G12"

@@ -1,4 +1,4 @@
-//! The plans an expression's subqueries hold, which the SPARQL translator and the RDF planner
+//! The plans an expression's subqueries hold, which the SPARQL translator and both planners
 //! read.
 
 use grafeo_common::types::Value;

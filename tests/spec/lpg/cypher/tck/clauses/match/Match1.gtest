@@ -1034,9 +1034,6 @@ tests:
   # [11] Fail when matching a node variable bound to a value #5
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s11_fail_when_matching_a_node_variable_bound_to_a_value_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Match1: [11] Fail when matching a node variable bound to a value #5"
-      issue: "#795"
     query: |
       WITH [] AS n
       MATCH (n)
@@ -1048,9 +1045,6 @@ tests:
   # [11] Fail when matching a node variable bound to a value #6
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s11_fail_when_matching_a_node_variable_bound_to_a_value_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Match1: [11] Fail when matching a node variable bound to a value #6"
-      issue: "#795"
     query: |
       WITH [10] AS n
       MATCH (n)
@@ -1062,9 +1056,6 @@ tests:
   # [11] Fail when matching a node variable bound to a value #7
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s11_fail_when_matching_a_node_variable_bound_to_a_value_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Match1: [11] Fail when matching a node variable bound to a value #7"
-      issue: "#795"
     query: |
       WITH {x: 1} AS n
       MATCH (n)
@@ -1076,9 +1067,6 @@ tests:
   # [11] Fail when matching a node variable bound to a value #8
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s11_fail_when_matching_a_node_variable_bound_to_a_value_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Match1: [11] Fail when matching a node variable bound to a value #8"
-      issue: "#795"
     query: |
       WITH {x: []} AS n
       MATCH (n)

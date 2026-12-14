@@ -364,6 +364,124 @@ fn within_a_session_the_store_stays_flat() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A node and an edge at row 0 live on while the rest of their row groups is cleared and written
+/// back ten times, then the database is reopened: the rounds, and the reopen, whose figures
+/// `within` refuses against the first round's.
+fn rounds_beside_anchors_at_zero(within: impl Fn(Figures, Figures) -> bool) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lyon.grafeo");
+    let db = GrafeoDB::open(&path).unwrap();
+    db.execute("INSERT (:Anchor {name: 'Alix'})-[:KNOWS {since: 2020}]->(:Anchor {name: 'Gus'})")
+        .unwrap();
+    write(&db);
+    let mut first = None;
+    let mut wrong = Vec::new();
+    for round in 1..=ROUNDS {
+        clear(&db, Clear::Gql);
+        write(&db);
+        db.gc();
+        let after = Figures::of(&db);
+        let first = *first.get_or_insert(after);
+        if !within(after, first) {
+            wrong.push(format!("round {round}: {after:?}, first {first:?}"));
+        }
+    }
+    db.close().unwrap();
+    drop(db);
+    let db = GrafeoDB::open(&path).unwrap();
+    let reopened = Figures::of(&db);
+    if !within(reopened, first.unwrap()) {
+        wrong.push(format!("after a reopen: {reopened:?}, first {first:?}"));
+    }
+    assert_eq!(
+        db.execute("MATCH (:Anchor {name: 'Alix'})-[k:KNOWS]->(g:Anchor) RETURN g.name, k.since")
+            .unwrap()
+            .rows(),
+        [vec![Value::from("Gus"), Value::Int64(2020)]],
+        "the anchors live on"
+    );
+    db.close().unwrap();
+    wrong
+}
+
+/// Beside anchors at row 0, the edge ends and the property values give back the pages of the
+/// vectors the clears left without rows, between live rows, so after each round they stay within
+/// one vector (and a vector of each key's values) of the first round's, in a session and after a
+/// reopen.
+#[test]
+fn a_live_row_at_zero_keeps_the_rewritten_slots_flat() {
+    let wrong = rounds_beside_anchors_at_zero(|after, first| {
+        let bound = first.bound(true);
+        after.edges <= bound.edges
+            && after.node_properties <= bound.node_properties
+            && after.edge_properties <= bound.edge_properties
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The forward and the backward adjacency's bytes.
+fn adjacency_bytes(db: &GrafeoDB) -> (usize, usize) {
+    let indexes = db.memory_usage().indexes;
+    (
+        indexes.forward_adjacency_bytes,
+        indexes.backward_adjacency_bytes,
+    )
+}
+
+/// A clear between live rows gives back the adjacency it held. Beside anchors at row 0, the
+/// adjacency gives back the offsets of the vectors the clears left without rows, forward and
+/// backward: twenty rounds hold what ten held, within one vector's offsets each way, and so does
+/// a reopen. After every round the anchors and the estate read as they were written: the expand
+/// from row 0, the anchor's degree, and every edge both ways.
+#[test]
+fn a_live_row_at_zero_keeps_the_rewritten_adjacency_flat() {
+    /// One vector's offsets, the margin each direction may differ by.
+    const MARGIN: usize = VECTOR * std::mem::size_of::<usize>();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rennes.grafeo");
+    let db = GrafeoDB::open(&path).unwrap();
+    db.execute("INSERT (:Anchor {name: 'Alix'})-[:KNOWS {since: 2020}]->(:Anchor {name: 'Gus'})")
+        .unwrap();
+    write(&db);
+    let expected = answers(&db);
+    let anchors = |db: &GrafeoDB| {
+        let rows = |query: &str| db.execute(query).unwrap().rows().to_vec();
+        (
+            rows("MATCH (:Anchor {name: 'Alix'})-[k:KNOWS]->(g) RETURN g.name, k.since"),
+            rows("MATCH (:Anchor {name: 'Gus'})<-[:KNOWS]-(a) RETURN count(a)"),
+        )
+    };
+    let anchored = (
+        vec![vec![Value::from("Gus"), Value::Int64(2020)]],
+        vec![vec![Value::Int64(1)]],
+    );
+    let mut at_ten = (0, 0);
+    for round in 1..=2 * ROUNDS {
+        clear(&db, Clear::Gql);
+        write(&db);
+        db.gc();
+        assert_eq!(anchors(&db), anchored, "round {round}: the anchors");
+        assert_eq!(answers(&db), expected, "round {round}: the estate");
+        if round == ROUNDS {
+            at_ten = adjacency_bytes(&db);
+        }
+    }
+    let at_twenty = adjacency_bytes(&db);
+    db.close().unwrap();
+    drop(db);
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_eq!(anchors(&db), anchored, "after a reopen: the anchors");
+    assert_eq!(answers(&db), expected, "after a reopen: the estate");
+    let reopened = adjacency_bytes(&db);
+    db.close().unwrap();
+    for (what, later) in [("twenty rounds", at_twenty), ("a reopen", reopened)] {
+        assert!(
+            later.0 <= at_ten.0 + MARGIN && later.1 <= at_ten.1 + MARGIN,
+            "{what}: forward and backward {later:?} against ten rounds' {at_ten:?}"
+        );
+    }
+}
+
 /// A clear rolled back changes nothing: the figures and the answers are what they were.
 #[test]
 fn a_clear_rolled_back_changes_nothing() {

@@ -116,18 +116,25 @@ def error_text(error: Exception) -> str:
 
 def run_case(db, language: str, query: str, params: dict | None = None) -> dict:
     """The result of one query: its columns and rows, or the first line of its error."""
-    execute = {
-        "gql": db.execute,
-        "cypher": db.execute_cypher,
-        "sql": db.execute_sql,
-        "sparql": db.execute_sparql,
-    }[language]
+    execute = getattr(
+        db,
+        {
+            "gql": "execute",
+            "cypher": "execute_cypher",
+            "sql": "execute_sql",
+            "sparql": "execute_sparql",
+            "gremlin": "execute_gremlin",
+        }[language],
+    )
     try:
         result = execute(query, params) if params else execute(query)
         if getattr(result, "kind", None) == "boolean":
             return {"boolean": result.boolean}
         records = [dict(row) for row in result]
-    except Exception as error:  # noqa: BLE001 (a failing query is a result too)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    # A failing query is a result too; a Rust panic raises pyo3's PanicException, a BaseException.
+    except BaseException as error:  # noqa: BLE001
         return {"error": error_text(error)}
     columns = list(getattr(result, "columns", None) or (records[0] if records else []))
     rows = [[normalize(value) for value in record.values()] for record in records]
@@ -138,22 +145,30 @@ def run_corpus(out: Path) -> None:
     # Imported here, so that comparing results works without grafeo installed.
     import grafeo
 
-    from corpus import CASES, FIXTURES
+    from corpus import CASES, FIXTURES, SCRATCH
 
     databases = {}
     results = {}
-    for case in CASES:
-        if case.fixture not in databases:
-            databases[case.fixture] = FIXTURES[case.fixture](grafeo)
-        for language in case.languages:
-            params = dict(case.params)
-            result = run_case(databases[case.fixture], language, case.query, params)
-            results[f"{case.id}|{language}"] = {
-                "query": case.query,
-                "ordered": case.ordered,
-                **({"params": params} if params else {}),
-                **result,
-            }
+    try:
+        for case in CASES:
+            if case.fixture not in databases:
+                databases[case.fixture] = FIXTURES[case.fixture](grafeo)
+            for language in case.languages:
+                params = dict(case.params)
+                result = run_case(databases[case.fixture], language, case.query, params)
+                results[f"{case.id}|{language}"] = {
+                    "query": case.query,
+                    "ordered": case.ordered,
+                    **({"params": params} if params else {}),
+                    **result,
+                }
+    finally:
+        # Closed first: an open database holds its files (on Windows they cannot be removed).
+        for db in databases.values():
+            close = getattr(db, "close", None)
+            if close is not None:
+                close()
+        SCRATCH.cleanup()
     build_info = getattr(grafeo, "build_info", None)
     meta = {
         "version": grafeo.__version__,

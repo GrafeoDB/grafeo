@@ -489,7 +489,7 @@ fn extract_sort_values(
         .map(|k| {
             chunk
                 .column(k.column)
-                .and_then(|c| c.get_value(row_idx))
+                .and_then(|c| c.kept_value(row_idx))
                 .map(|value| normalized(value, temporal))
         })
         .collect()
@@ -497,7 +497,7 @@ fn extract_sort_values(
 
 fn extract_row_values(chunk: &DataChunk, row_idx: usize, n_cols: usize) -> Vec<Option<Value>> {
     (0..n_cols)
-        .map(|i| chunk.column(i).and_then(|c| c.get_value(row_idx)))
+        .map(|i| chunk.column(i).and_then(|c| c.kept_value(row_idx)))
         .collect()
 }
 

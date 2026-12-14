@@ -790,7 +790,7 @@ impl RdfPlanner {
         &self,
         scan: &TripleScanOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>, Vec<LogicalType>)> {
-        let (scan_op, columns) = self.triple_scan(scan, [false; 3]);
+        let (scan_op, columns) = self.triple_scan(scan, [false; 4]);
         let types = vec![LogicalType::RdfTermId; columns.len()];
         Ok((Box::new(scan_op), columns, types))
     }
@@ -801,7 +801,7 @@ impl RdfPlanner {
     fn triple_scan(
         &self,
         scan: &TripleScanOp,
-        left_out: [bool; 3],
+        left_out: [bool; 4],
     ) -> (RdfTripleScanOperator, Vec<String>) {
         // Build the triple pattern for querying the store
         let pattern = self.build_triple_pattern(scan);
@@ -819,7 +819,7 @@ impl RdfPlanner {
             .chain(graph)
             .enumerate()
         {
-            if position < 3 && left_out[position] {
+            if left_out[position] {
                 continue;
             }
             let TripleComponent::Variable(name) = component else {
@@ -864,12 +864,13 @@ impl RdfPlanner {
     }
 
     /// The lookup join of `scan` with `other`, the join's other side, when
-    /// `other` always binds a variable of the pattern (see
+    /// `other` always binds a triple variable of the pattern and, if the
+    /// pattern has a graph variable (`GRAPH ?g`), also always binds it (see
     /// [`triple_lookup`]): the full scan, the scan a row fills in, the plan
-    /// and the columns the join adds. `None` when `other` binds none, holds
-    /// a free variable of the pattern without always binding it (a join
-    /// then checks the pairs), the pattern repeats a variable, or has a
-    /// graph variable or an input.
+    /// and the columns the join adds. `None` when `other` binds no triple
+    /// position, holds a free variable of the pattern without always binding
+    /// it (a join then checks the pairs), leaves a graph variable unbound, or
+    /// the pattern repeats a variable or has an input.
     fn triple_lookup(
         &self,
         scan: &TripleScanOp,
@@ -885,7 +886,7 @@ impl RdfPlanner {
             .collect();
         let (lookups, added_names) =
             self.pattern_lookups(&[scan], &full_columns, other, other_columns)?;
-        let (full, full_columns) = self.triple_scan(scan, [false; 3]);
+        let (full, full_columns) = self.triple_scan(scan, [false; 4]);
         Some(triple_lookup::TripleLookupParts {
             full: Box::new(full),
             full_types: vec![LogicalType::RdfTermId; full_columns.len()],
@@ -990,10 +991,11 @@ impl RdfPlanner {
     /// The lookup of each of `scans` per row of `other`, whose columns are
     /// `other_columns`, and the names of the columns the join adds: those of
     /// `full_columns` (the columns of the scan, or of the UNION of the scans)
-    /// `other` lacks. `None` when `other` binds no variable of a pattern,
-    /// holds a column of `full_columns` a pattern lacks or that it does not
-    /// always bind (a join then checks the pairs), or a pattern repeats a
-    /// variable, has a graph variable or an input.
+    /// `other` lacks. `None` when `other` binds no triple variable of a
+    /// pattern, holds a column of `full_columns` a pattern lacks or that it
+    /// does not always bind (a join then checks the pairs), leaves a pattern's
+    /// graph variable (`GRAPH ?g`) unbound, or a pattern repeats a variable or
+    /// has an input.
     fn pattern_lookups(
         &self,
         scans: &[&TripleScanOp],
@@ -1008,7 +1010,7 @@ impl RdfPlanner {
         let added_names: Vec<String> = added_names.into_iter().cloned().collect();
         let mut lookups = Vec::with_capacity(scans.len());
         for scan in scans {
-            if scan.input.is_some() || matches!(scan.graph, Some(TripleComponent::Variable(_))) {
+            if scan.input.is_some() {
                 return None;
             }
             let variables = pattern_variables(scan);
@@ -1016,27 +1018,42 @@ impl RdfPlanner {
             if !variables.iter().all(|(_, name)| seen.insert(*name)) {
                 return None;
             }
-            let mut left_out = [false; 3];
+            let mut left_out = [false; 4];
             let mut bound = Vec::new();
+            let mut graph_column = None;
             let mut targets = Vec::new();
             for &(position, name) in &variables {
                 match other_columns.iter().position(|column| column == name) {
                     Some(column) if bound_names.contains(name) => {
                         left_out[position] = true;
-                        bound.push((position, column));
+                        if position == 3 {
+                            graph_column = Some(column);
+                        } else {
+                            bound.push((position, column));
+                        }
                     }
                     Some(_) => return None,
-                    None => targets.push(added_names.iter().position(|added| added == name)?),
+                    None => {
+                        if position == 3 {
+                            // An unbound graph variable would probe every named graph per row.
+                            return None;
+                        }
+                        targets.push(added_names.iter().position(|added| added == name)?);
+                    }
                 }
             }
-            // Every column the sides share is a key of each pattern's lookup.
-            if bound.is_empty() || bound.len() != shared.len() {
+            // Every column the sides share is a key of each pattern's lookup, and at least one
+            // triple position (subject, predicate or object) is bound so each row does an
+            // indexed seek rather than scanning a whole graph.
+            let bound_count = bound.len() + usize::from(graph_column.is_some());
+            if bound.is_empty() || bound_count != shared.len() {
                 return None;
             }
             let (scan, _) = self.triple_scan(scan, left_out);
             lookups.push(triple_lookup::PatternLookup {
                 scan,
                 bound,
+                graph_column,
                 targets,
             });
         }
@@ -1808,10 +1825,9 @@ impl RdfPlanner {
             }
         }
 
-        if projections.is_empty() {
-            return Ok((input_op, input_columns, input_types));
-        }
-        // The input's columns in their order: only the names change.
+        // The input's columns in their order: only the names change. No
+        // projection is a solution with no variable (`SELECT *` over blank
+        // nodes alone): the rows with no column.
         let identity = projections.len() == input_columns.len()
             && projections
                 .iter()
@@ -2337,8 +2353,8 @@ impl RdfPlanner {
         // A triple pattern with a variable the other side binds: a lookup
         // per row of that side (the scan planned as an input reads nothing
         // until it runs, and is dropped). Of two patterns, the one estimated
-        // to match more triples is looked up; a wrong guess costs at most
-        // `LOOKUP_ROWS` lookups before the join hashes the scan.
+        // to match more triples is looked up; a wrong guess costs holding up
+        // to the limit's rows before the join hashes them.
         let left_estimate = estimate_operator_cardinality(&join.left, &self.store, &self.view);
         let right_estimate = estimate_operator_cardinality(&join.right, &self.store, &self.view);
         // A UNION of patterns with a variable the other side binds (an
@@ -4567,14 +4583,24 @@ impl RdfTripleScanOperator {
     }
 
     /// The same scan of `pattern`, nothing read yet (a lookup per row, see
-    /// [`triple_lookup`]).
-    fn with_pattern(&self, pattern: TriplePattern) -> Self {
+    /// [`triple_lookup`]). When `graph` is `Some(iri)`, the scan reads that
+    /// named graph alone (still subject to any `FROM NAMED` dataset
+    /// restriction) instead of scanning every named graph.
+    fn with_pattern(&self, pattern: TriplePattern, graph: Option<&str>) -> Self {
+        let graph_context = match graph {
+            Some(iri) => GraphContext {
+                graph: Some(iri.to_string()),
+                scan_all_graphs: false,
+                dataset: self.graph_context.dataset.clone(),
+            },
+            None => self.graph_context.clone(),
+        };
         Self {
             store: Arc::clone(&self.store),
             view: self.view.clone(),
             pattern,
             output_mask: self.output_mask,
-            graph_context: self.graph_context.clone(),
+            graph_context,
             chunk_size: self.chunk_size,
             triples: None,
             position: 0,
@@ -5097,7 +5123,7 @@ fn lookup_limit_against(
     let limit = triple_lookup::lookup_limit(triples);
     #[expect(
         clippy::cast_precision_loss,
-        reason = "the limit is at most LOOKUP_ROWS, which an f64 holds exactly"
+        reason = "a row count, compared with an estimate: past 2^53 only its magnitude counts"
     )]
     let limit_rows = limit as f64;
     (!other_estimate.is_some_and(|rows| rows > limit_rows)).then_some(limit)
@@ -5110,12 +5136,12 @@ type PlannedOperator = (Box<dyn Operator>, Vec<String>, Vec<LogicalType>);
 /// patterns, the names of the columns the join adds, the limit of rows.
 type UnionLookupPlan = (Vec<triple_lookup::PatternLookup>, Vec<String>, usize);
 
-/// The variables of `scan`'s subject, predicate and object, with their
-/// positions (0, 1 and 2), in that order: the columns of its scan, without a
-/// graph variable.
+/// The variables of `scan`'s subject, predicate, object and graph, with their
+/// positions (0, 1, 2 and 3), in that order: the columns of its scan.
 fn pattern_variables(scan: &TripleScanOp) -> Vec<(usize, &str)> {
     [&scan.subject, &scan.predicate, &scan.object]
         .into_iter()
+        .chain(scan.graph.as_ref())
         .enumerate()
         .filter_map(|(position, component)| match component {
             TripleComponent::Variable(name) => Some((position, name.as_str())),
@@ -5139,7 +5165,6 @@ fn union_branch_pattern(branch: &LogicalOperator) -> Option<&LogicalOperator> {
             let mut variables: Vec<&str> = pattern_variables(scan)
                 .into_iter()
                 .map(|(_, name)| name)
-                .chain(scan.graph.as_ref().and_then(TripleComponent::as_variable))
                 .collect();
             let mut kept = project
                 .projections

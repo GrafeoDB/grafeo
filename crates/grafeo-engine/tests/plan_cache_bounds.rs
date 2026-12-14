@@ -1027,6 +1027,32 @@ mod session_cache {
         assert_eq!(session_hits(&db), 0);
     }
 
+    /// A session's cache stays within a sixteenth of the plan cache limit, however many
+    /// statements it repeats.
+    #[test]
+    fn a_session_cache_stays_within_a_sixteenth_of_the_limit() {
+        let limit = 64 * KIB;
+        let db = database(limit);
+        let session = db.session();
+        let mut largest = 0;
+        for item in 0..2000 {
+            let query = format!("MATCH (p:Person) WHERE p.name <> 'Dinesh {item}' RETURN p.name");
+            session.execute(&query).unwrap();
+            session.execute(&query).unwrap();
+            let bytes = db.memory_usage().caches.session_plan_cache_bytes;
+            assert!(
+                bytes <= limit / 16,
+                "statement {item}: the session holds {bytes} bytes, past {}",
+                limit / 16
+            );
+            largest = largest.max(bytes);
+        }
+        assert!(
+            largest > 0,
+            "the positive control: the session cached plans"
+        );
+    }
+
     /// A transaction with a queued schema change plans privately: neither its session cache
     /// nor the shared cache sees its lookups.
     #[test]

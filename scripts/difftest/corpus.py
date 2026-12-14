@@ -470,6 +470,8 @@ WRITE_FIXTURES = {
     "listed_type": {"EP"},
     # A graph created, filled and replaced in one session
     "graph_replace": {"EQ"},
+    # Writes of a node, an edge or a path to a property (0.6.3 stored ids)
+    "element_writes": {"FS"},
 }
 
 
@@ -820,6 +822,7 @@ FIXTURES = {
     "listed_type": listed_type,
     "string_id_square": string_id_square,
     "graph_replace": empty,
+    "element_writes": social,
 }
 
 CASES: list[Case] = []
@@ -4069,11 +4072,11 @@ case("FS6", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) RETURN [x
 case("FS7", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [x IN [a] + [r] + [c] | x.w] AS ws")
 case("FS8", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, r, c] | q] AS x RETURN x")
 FS_PATH = "MATCH p = (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) "
-case("FS9", FS_PATH + "SET c.p = a RETURN c.p AS v")
-case("FS10", FS_PATH + "WITH c, collect(a) AS xs SET c.p = xs RETURN c.p AS v")
-case("FS11", FS_PATH + "SET c += {p: r} RETURN c.p AS v")
-case("FS12", FS_PATH + "SET r.p = p RETURN r.p AS v")
-case("FS13", FS_PATH + "OPTIONAL MATCH (c)-[:KNOWS]->(z) SET c.p = z RETURN c.p AS v")
+case("FS9", FS_PATH + "SET c.p = a RETURN c.p AS v", fixture="element_writes")
+case("FS10", FS_PATH + "WITH c, collect(a) AS xs SET c.p = xs RETURN c.p AS v", fixture="element_writes")
+case("FS11", FS_PATH + "SET c += {p: r} RETURN c.p AS v", fixture="element_writes")
+case("FS12", FS_PATH + "SET r.p = p RETURN r.p AS v", fixture="element_writes")
+case("FS13", FS_PATH + "OPTIONAL MATCH (c)-[:KNOWS]->(z) SET c.p = z RETURN c.p AS v", fixture="element_writes")
 case("FS14", FS_PATH + "RETURN a * 2 AS v")
 case("FS15", FS_PATH + "RETURN -r AS v")
 case("FS16", FS_PATH + "RETURN [1, 2, 3][a] AS v")

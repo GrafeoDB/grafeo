@@ -1,0 +1,119 @@
+# Rosetta: SET x = <value> and SET x += <value>
+#
+# The value is a map, null, or a node or relationship, whose properties are
+# copied (`=` replaces the properties, `+=` adds to them). Any other value,
+# written or as a parameter, is an invalid value type (22G12), in GQL and
+# Cypher, on nodes and relationships; it succeeded and set nothing.
+
+meta:
+  model: lpg
+  section: rosetta
+  title: SET from values and entities
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: plus_a_number_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) SET n += 5"
+      cypher: "MATCH (n:P) SET n += 5"
+    expect:
+      gql_status: "22G12"
+
+  - name: plus_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) SET n += 'a'"
+      cypher: "MATCH (n:P) SET n += 'a'"
+    expect:
+      gql_status: "22G12"
+
+  - name: plus_a_list_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) SET n += [1]"
+      cypher: "MATCH (n:P) SET n += [1]"
+    expect:
+      gql_status: "22G12"
+
+  - name: plus_a_boolean_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) SET n += true"
+      cypher: "MATCH (n:P) SET n += true"
+    expect:
+      gql_status: "22G12"
+
+  - name: a_number_as_a_parameter_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    params:
+      p: 1
+    variants:
+      gql: "MATCH (n:P) SET n += $p"
+      cypher: "MATCH (n:P) SET n += $p"
+    expect:
+      gql_status: "22G12"
+
+  - name: equals_a_number_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) SET n = 5"
+      cypher: "MATCH (n:P) SET n = 5"
+    expect:
+      gql_status: "22G12"
+
+  - name: a_number_on_a_relationship_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:R {w: 1}]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH ()-[r:R]->() SET r += 5"
+      cypher: "MATCH ()-[r:R]->() SET r += 5"
+    expect:
+      gql_status: "22G12"
+
+  - name: a_coalesce_that_gives_a_number_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) OPTIONAL MATCH (m:Missing) SET n += coalesce(m, 1)"
+      cypher: "MATCH (n:P) OPTIONAL MATCH (m:Missing) SET n += coalesce(m, 1)"
+    expect:
+      gql_status: "22G12"
+
+  - name: equals_a_node_copies_its_properties
+    setup:
+      - "INSERT (:P {name: 'Alix', age: 30}), (:P {name: 'Gus', city: 'Berlin'})"
+    variants:
+      gql: "MATCH (a:P {name: 'Alix'}), (b:P {name: 'Gus'}) SET b = a RETURN b.name AS name, b.age AS age, b.city AS city"
+      cypher: "MATCH (a:P {name: 'Alix'}), (b:P {name: 'Gus'}) SET b = a RETURN b.name AS name, b.age AS age, b.city AS city"
+    expect:
+      rows:
+        - [Alix, 30, null]
+
+  - name: plus_a_node_adds_its_properties
+    setup:
+      - "INSERT (:P {name: 'Alix', age: 30}), (:P {name: 'Gus', city: 'Berlin'})"
+    variants:
+      gql: "MATCH (a:P {name: 'Alix'}), (b:P {name: 'Gus'}) SET b += a RETURN b.name AS name, b.age AS age, b.city AS city"
+      cypher: "MATCH (a:P {name: 'Alix'}), (b:P {name: 'Gus'}) SET b += a RETURN b.name AS name, b.age AS age, b.city AS city"
+    expect:
+      rows:
+        - [Alix, 30, Berlin]
+
+  - name: equals_a_node_on_a_relationship_copies_its_properties
+    setup:
+      - "INSERT (:P {name: 'Alix', age: 30})-[:R {w: 1}]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH (a:P {name: 'Alix'})-[r:R]->() SET r = a RETURN r.name AS name, r.age AS age, r.w AS w"
+      cypher: "MATCH (a:P {name: 'Alix'})-[r:R]->() SET r = a RETURN r.name AS name, r.age AS age, r.w AS w"
+    expect:
+      rows:
+        - [Alix, 30, null]

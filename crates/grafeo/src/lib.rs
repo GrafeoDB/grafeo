@@ -164,6 +164,83 @@ pub use grafeo_common::utils::error::{Error, Result};
 /// suite, are experimental through 0.6.x: a release may add a required
 /// method or a case.
 pub mod store {
+    #![cfg_attr(
+        feature = "vector-index",
+        doc = r#"
+# Vector indexes are read-only
+
+A vector index the store hands out (`RowGroupStore::get_vector_index`) is read:
+a search reads it, and only the store's own writes change it.
+
+```
+# #![allow(deprecated, reason = "the store handle is what this shows")]
+# use std::sync::Arc;
+# use grafeo::{GrafeoDB, NodeId};
+# let db = GrafeoDB::new_in_memory();
+# db.batch_create_nodes("Doc", "embedding", vec![vec![1.0, 0.0, 0.0]]).unwrap();
+# db.create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None, None)
+#     .unwrap();
+# let index = db.store().unwrap().get_vector_index("Doc", "embedding").unwrap();
+# let accessor = |_: NodeId| -> Option<Arc<[f32]>> { None };
+let _found = index.search(&[1.0, 0.0, 0.0], 1, &accessor);
+```
+
+Inserting or removing through it does not compile, on the index or on its HNSW graph:
+
+```compile_fail
+# #![allow(deprecated, reason = "the store handle is what this shows")]
+# use std::sync::Arc;
+# use grafeo::{GrafeoDB, NodeId};
+# let db = GrafeoDB::new_in_memory();
+# db.batch_create_nodes("Doc", "embedding", vec![vec![1.0, 0.0, 0.0]]).unwrap();
+# db.create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None, None)
+#     .unwrap();
+# let index = db.store().unwrap().get_vector_index("Doc", "embedding").unwrap();
+# let accessor = |_: NodeId| -> Option<Arc<[f32]>> { None };
+index.insert(NodeId::new(9), &[0.0, 1.0, 0.0], &accessor);
+```
+
+```compile_fail
+# #![allow(deprecated, reason = "the store handle is what this shows")]
+# use std::sync::Arc;
+# use grafeo::{GrafeoDB, NodeId};
+# let db = GrafeoDB::new_in_memory();
+# db.batch_create_nodes("Doc", "embedding", vec![vec![1.0, 0.0, 0.0]]).unwrap();
+# db.create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None, None)
+#     .unwrap();
+# let index = db.store().unwrap().get_vector_index("Doc", "embedding").unwrap();
+# let accessor = |_: NodeId| -> Option<Arc<[f32]>> { None };
+index.remove(NodeId::new(0), &accessor);
+```
+
+```compile_fail
+# #![allow(deprecated, reason = "the store handle is what this shows")]
+# use std::sync::Arc;
+# use grafeo::{GrafeoDB, NodeId};
+# let db = GrafeoDB::new_in_memory();
+# db.batch_create_nodes("Doc", "embedding", vec![vec![1.0, 0.0, 0.0]]).unwrap();
+# db.create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None, None)
+#     .unwrap();
+# let index = db.store().unwrap().get_vector_index("Doc", "embedding").unwrap();
+# let accessor = |_: NodeId| -> Option<Arc<[f32]>> { None };
+index.hnsw().insert(NodeId::new(9), &[0.0, 1.0, 0.0], &accessor);
+```
+
+```compile_fail
+# #![allow(deprecated, reason = "the store handle is what this shows")]
+# use std::sync::Arc;
+# use grafeo::{GrafeoDB, NodeId};
+# let db = GrafeoDB::new_in_memory();
+# db.batch_create_nodes("Doc", "embedding", vec![vec![1.0, 0.0, 0.0]]).unwrap();
+# db.create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None, None)
+#     .unwrap();
+# let index = db.store().unwrap().get_vector_index("Doc", "embedding").unwrap();
+# let accessor = |_: NodeId| -> Option<Arc<[f32]>> { None };
+index.hnsw().remove(NodeId::new(0), &accessor);
+```
+"#
+    )]
+
     pub use grafeo_common::change::{
         Before, Change, ChangeMark, DataOp, Entity, Labels, PendingVersion, Properties,
     };

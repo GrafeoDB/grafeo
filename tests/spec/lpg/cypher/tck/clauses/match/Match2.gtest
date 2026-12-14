@@ -1027,9 +1027,6 @@ tests:
   # [13] Fail when matching a relationship variable bound to a value #5
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s13_fail_when_matching_a_relationship_variable_bound_to_a_value_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Match2: [13] Fail when matching a relationship variable bound to a value #5"
-      issue: "#795"
     query: |
       WITH [] AS r
       MATCH ()-[r]-()
@@ -1041,9 +1038,6 @@ tests:
   # [13] Fail when matching a relationship variable bound to a value #6
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s13_fail_when_matching_a_relationship_variable_bound_to_a_value_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Match2: [13] Fail when matching a relationship variable bound to a value #6"
-      issue: "#795"
     query: |
       WITH [10] AS r
       MATCH ()-[r]-()
@@ -1055,9 +1049,6 @@ tests:
   # [13] Fail when matching a relationship variable bound to a value #7
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s13_fail_when_matching_a_relationship_variable_bound_to_a_value_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Match2: [13] Fail when matching a relationship variable bound to a value #7"
-      issue: "#795"
     query: |
       WITH {x: 1} AS r
       MATCH ()-[r]-()
@@ -1069,9 +1060,6 @@ tests:
   # [13] Fail when matching a relationship variable bound to a value #8
   # TCK: SyntaxError at compile time: VariableTypeConflict
   - name: s13_fail_when_matching_a_relationship_variable_bound_to_a_value_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Match2: [13] Fail when matching a relationship variable bound to a value #8"
-      issue: "#795"
     query: |
       WITH {x: []} AS r
       MATCH ()-[r]-()

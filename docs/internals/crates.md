@@ -87,7 +87,7 @@ Core data structures and execution engine.
 |--------|---------|
 | `graph/rowgroup/` | The row-group store: LPG nodes, edges and properties as row groups of columns |
 | `graph/lpg/` | The LPG types (`Node`, `Edge`) and the readers of the LPG sections of earlier releases |
-| `index/` | Hash, B-tree, adjacency indexes |
+| `index/` | Hash, adjacency, trie, zone map, ring, text and vector indexes |
 | `execution/` | DataChunk, operators, pipelines |
 
 ```rust

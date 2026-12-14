@@ -146,13 +146,10 @@ tests:
     expect:
       error: "Expected integer for dimensions"
 
-  - name: create_index_using_btree
-    statements:
-      - "CREATE INDEX FOR (p:Person) ON (p.age) USING BTREE"
-      - "SHOW INDEXES"
+  - name: create_index_using_btree_is_refused
+    query: "CREATE INDEX FOR (p:Person) ON (p.age) USING BTREE"
     expect:
-      rows:
-        - [Person_age_index, BTree, Person, age]
+      error: "USING BTREE: an ordered index is not available yet"
 
   - name: create_index_using_an_unknown_kind_is_an_error
     query: "CREATE INDEX FOR (p:Person) ON (p.age) USING HASH"

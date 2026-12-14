@@ -465,8 +465,8 @@ fn typed_cells(result: &QueryResult) -> Vec<String> {
 }
 
 /// The limits of 0.6.4, until 0.7.0's entity values: a mixed column that a
-/// WITH (also a WITH DISTINCT) passes on gives ids, so does a mixed CASE
-/// inside another, and an ORDER BY gives the nodes as maps of no node type
+/// WITH (also a WITH DISTINCT) passes on gives ids, so do a mixed grouping
+/// key and a mixed CASE inside another, and an ORDER BY gives the nodes as maps of no node type
 /// (the sort keeps one type per column).
 #[test]
 fn the_forms_left_for_entity_values_keep_their_known_outcome() {
@@ -543,6 +543,17 @@ fn the_forms_left_for_entity_values_keep_their_known_outcome() {
                 format!("Any {}", int(0)),
                 format!("Any {}", int(five)),
             ],
+        );
+        xfail(
+            "a mixed RETURN column that is a grouping key gives each group its part",
+            "fix in 0.7.0",
+            typed_cells(&run(
+                &db,
+                language,
+                "MATCH (a:A) RETURN min(a.n) AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v",
+            )),
+            typed.clone(),
+            ids.clone(),
         );
     }
 }

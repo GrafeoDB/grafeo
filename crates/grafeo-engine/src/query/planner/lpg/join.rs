@@ -27,7 +27,11 @@ impl super::Planner {
         let (left_op, left_columns) = self.plan_operator(&join.left)?;
         // After a write the right side reads the store as the write left it.
         let left_writes = super::after_write::right_side_runs_after_a_write(&join.left);
-        let (right_op, right_columns) = self.plan_after_a_write(left_writes, &join.right)?;
+        let plan_right = || self.plan_after_a_write(left_writes, &join.right);
+        let (right_op, right_columns) = match join.join_type {
+            JoinType::Semi | JoinType::Anti => self.plan_aside(plan_right)?,
+            _ => self.plan_beside(&left_columns, plan_right)?,
+        };
 
         // Full column list before deduplication (HashJoin produces all columns)
         let mut all_columns = left_columns.clone();
@@ -144,7 +148,8 @@ impl super::Planner {
         let mut input_columns: Vec<Vec<String>> = Vec::with_capacity(mwj.inputs.len());
 
         for input in &mwj.inputs {
-            let (op, cols) = self.plan_operator(input)?;
+            let (op, cols) =
+                self.plan_beside(&input_columns.concat(), || self.plan_operator(input))?;
             input_ops.push(op);
             input_columns.push(cols);
         }
@@ -382,7 +387,7 @@ impl super::Planner {
         schema.push(LogicalType::Bool);
         let mut columns = sides.left_columns;
         columns.push(mark.column.clone());
-        self.scalar_columns.borrow_mut().insert(mark.column.clone());
+        self.set_column_entity(&mark.column, None);
         let operator: Box<dyn Operator> = Box::new(HashJoinOperator::new(
             sides.rows,
             sides.subquery,
@@ -420,8 +425,8 @@ impl super::Planner {
         let buffer = DelimBuffer::new(left_op, probe_keys.clone());
         self.delim_buffers
             .borrow_mut()
-            .push(std::sync::Arc::clone(&buffer));
-        let right = self.plan_operator(right);
+            .push((std::sync::Arc::clone(&buffer), self.column_kinds()));
+        let right = self.plan_aside(|| self.plan_operator(right));
         self.delim_buffers.borrow_mut().pop();
         let (subquery, right_columns) = right?;
         let build_keys = shared
@@ -442,12 +447,13 @@ impl super::Planner {
         &self,
         scan: &DelimScanOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let buffer = self
+        let (buffer, kinds) = self
             .delim_buffers
             .borrow()
             .last()
             .cloned()
             .ok_or_else(|| Error::Internal("a DelimScan outside a delim join".to_string()))?;
+        self.set_kinds_of(&scan.columns, kinds);
         Ok((
             Box::new(grafeo_core::execution::operators::DelimValuesOperator::new(
                 buffer,
@@ -460,14 +466,12 @@ impl super::Planner {
         &self,
         scan: &ParameterScanOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let state = self
-            .correlated_param_state
-            .borrow()
-            .clone()
-            .ok_or_else(|| {
+        let super::CorrelatedRow { state, kinds } =
+            self.correlated_row.borrow().clone().ok_or_else(|| {
                 Error::Internal("ParameterScan without correlated Apply context".to_string())
             })?;
         let columns = state.columns.clone();
+        self.set_kinds_of(&columns, kinds);
         let operator: Box<dyn Operator> = Box::new(ParameterScanOperator::new(state));
         if scan.columns.iter().any(|name| name == "*") || scan.columns == columns {
             return Ok((operator, columns));
@@ -528,16 +532,30 @@ impl super::Planner {
             op
         };
 
-        if apply.shared_variables.is_empty() {
-            // Uncorrelated Apply
-            let (inner_op, inner_columns) = self.plan_after_a_write(after_a_write, subplan)?;
+        // A unit subplan's columns are dropped: the outer row's own (an
+        // imported node among them) keep what they are.
+        let plan_inner = |state: Option<&std::sync::Arc<_>>, outer_columns: &[String]| {
+            let plan = || self.plan_for_a_row(state, after_a_write, subplan);
+            if unit {
+                return self.plan_aside(plan);
+            }
+            let (inner_op, inner_columns) = self.plan_beside(outer_columns, plan)?;
             // Any other subquery materializes values (PropertyAccess,
-            // NodeResolve, aggregates, etc.), so its output columns are scalar.
-            if output.is_none() && !unit {
-                for col in &inner_columns {
-                    self.scalar_columns.borrow_mut().insert(col.clone());
+            // NodeResolve, aggregates, etc.), so its output columns are scalar,
+            // but a list collected from nodes or edges stays one.
+            if output.is_none() {
+                for column in &inner_columns {
+                    if !self.entity_list_columns.borrow().contains_key(column) {
+                        self.set_column_entity(column, None);
+                    }
                 }
             }
+            Ok((inner_op, inner_columns))
+        };
+
+        if apply.shared_variables.is_empty() {
+            // Uncorrelated Apply
+            let (inner_op, inner_columns) = plan_inner(None, &outer_columns)?;
             let inner_col_count = inner_columns.len();
             let mut columns = outer_columns;
             if !unit {
@@ -572,25 +590,7 @@ impl super::Planner {
             })
             .collect::<Result<_>>()?;
 
-        // Set the parameter state so the inner plan's ParameterScan can find
-        // it; the state of an enclosing subquery comes back afterwards, for
-        // what is planned after this Apply inside that subquery.
-        let previous = self
-            .correlated_param_state
-            .replace(Some(std::sync::Arc::clone(&param_state)));
-        let planned = self.plan_after_a_write(after_a_write, subplan);
-        *self.correlated_param_state.borrow_mut() = previous;
-        let (inner_op, inner_columns) = planned?;
-
-        // Any other subquery materializes values, so register them as scalar
-        // to prevent the outer RETURN from misinterpreting them as node IDs.
-        // A unit subplan's columns are dropped: the outer row's own (an
-        // imported node among them) keep what they are.
-        if output.is_none() && !unit {
-            for col in &inner_columns {
-                self.scalar_columns.borrow_mut().insert(col.clone());
-            }
-        }
+        let (inner_op, inner_columns) = plan_inner(Some(&param_state), &outer_columns)?;
 
         // Build correlated Apply
         let mut columns = outer_columns;

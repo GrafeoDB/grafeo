@@ -90,11 +90,12 @@ fn says_same(conjunct: &LogicalExpression, fresh: &str, target: &str) -> bool {
         .is_some_and(|(a, b)| (a == fresh && b == target) || (a == target && b == fresh))
 }
 
-/// The two variables `conjunct` says are one: `a = b` or `id(a) = id(b)`.
+/// The two variables `conjunct` says are one: `a = b`, `id(a) = id(b)`, or the check
+/// that closes a cycle (see [`same`]).
 pub(super) fn compared_variables(conjunct: &LogicalExpression) -> Option<(&str, &str)> {
     let LogicalExpression::Binary {
         left,
-        op: BinaryOp::Eq,
+        op: BinaryOp::Eq | BinaryOp::SameElement,
         right,
     } = conjunct
     else {
@@ -199,9 +200,7 @@ pub(super) fn binds_a_node(op: &LogicalOperator, name: &str) -> bool {
         LogicalOperator::Limit(limit) => binds_a_node(&limit.input, name),
         LogicalOperator::Skip(skip) => binds_a_node(&skip.input, name),
         LogicalOperator::Distinct(distinct) => binds_a_node(&distinct.input, name),
-        LogicalOperator::Join(join) => {
-            binds_a_node(&join.left, name) || binds_a_node(&join.right, name)
-        }
+        LogicalOperator::Join(join) => join.passed_on().any(|side| binds_a_node(side, name)),
         LogicalOperator::LeftJoin(join) => {
             binds_a_node(&join.left, name) || binds_a_node(&join.right, name)
         }

@@ -90,15 +90,16 @@ const MIN_MAP_ENTRY_BYTES: usize = 5;
 /// The fewest bytes a counter entry takes: a replica length and a count.
 const MIN_COUNTER_ENTRY_BYTES: usize = 12;
 
-/// Appends the encoding of `value`. Every `Value` kind round trips exactly
-/// (floats by their bits).
+/// Appends the encoding of `value`. Every `Value` kind a property can hold
+/// round trips exactly (floats by their bits).
 ///
 /// # Errors
 ///
 /// Returns [`Error::Serialization`] when `value` nests lists, maps and paths
 /// deeper than [`MAX_VALUE_DEPTH`], or holds a string, byte string, list,
-/// map, vector, path or counter whose length does not fit a u32. `out` is
-/// then left as it was.
+/// map, vector, path or counter whose length does not fit a u32, or a node
+/// or edge reference, which no property holds (the write that would store
+/// one is refused before it gets here). `out` is then left as it was.
 pub fn encode_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
     let start = out.len();
     let result = encode_nested(value, out, 0);
@@ -202,6 +203,12 @@ fn encode_nested(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             out.push(TAG_DECIMAL);
             out.push(decimal.scale());
             out.extend_from_slice(&decimal.mantissa().to_le_bytes());
+        }
+        Value::NodeRef(_) | Value::EdgeRef(_) => {
+            return Err(Error::Serialization(format!(
+                "value codec: cannot encode a {}: a node or edge is no property value",
+                value.type_name()
+            )));
         }
         Value::RdfTerm(term) => {
             out.push(TAG_RDF_TERM);
@@ -329,7 +336,11 @@ pub fn encoded_len(value: &Value) -> usize {
     let fields = match value {
         Value::Null => 0,
         Value::Bool(_) => 1,
-        Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 8,
+        Value::Int64(_)
+        | Value::Float64(_)
+        | Value::Timestamp(_)
+        | Value::NodeRef(_)
+        | Value::EdgeRef(_) => 8,
         Value::String(string) => 4usize.saturating_add(string.len()),
         Value::Bytes(bytes) => 4usize.saturating_add(bytes.len()),
         Value::Date(_) => 4,
@@ -412,10 +423,110 @@ pub fn decode_value(data: &[u8], pos: &mut usize) -> Result<Value> {
         data,
         pos: *pos,
         depth: 0,
+        keep: true,
     };
     let value = decoder.value()?;
     *pos = decoder.pos;
     Ok(value)
+}
+
+/// Where the value at `pos` ends: the position [`decode_value`] would advance
+/// to, by the same reading with nothing built, so it allocates nothing.
+///
+/// # Errors
+///
+/// Returns what [`decode_value`] returns for the same bytes.
+pub fn value_end(data: &[u8], pos: usize) -> Result<usize> {
+    let mut decoder = Decoder {
+        data,
+        pos,
+        depth: 0,
+        keep: false,
+    };
+    decoder.value()?;
+    Ok(decoder.pos)
+}
+
+/// Where the value at `pos` ends, from its tag, lengths and counts alone: no
+/// UTF-8, flag or order check runs and nothing is built, for bytes
+/// [`value_end`] has accepted once, where it ends where that does. On other
+/// bytes it returns an end within `data` or `None`; it never reads past `data`
+/// or nests deeper than [`MAX_VALUE_DEPTH`].
+#[must_use]
+pub fn skip_value(data: &[u8], pos: usize) -> Option<usize> {
+    skip_nested(data, pos, 0)
+}
+
+/// [`skip_value`] inside `depth` lists, maps and paths.
+fn skip_nested(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
+    // `n` bytes from `at`, all within `data`.
+    let ahead = |at: usize, n: usize| at.checked_add(n).filter(|&end| end <= data.len());
+    // A u32 length or count at `at`, and where what it counts starts.
+    let length = |at: usize| {
+        let (bytes, _) = data.get(at..)?.split_first_chunk::<4>()?;
+        Some((usize::try_from(u32::from_le_bytes(*bytes)).ok()?, at + 4))
+    };
+    // A length-prefixed string or byte string at `at`.
+    let text = |at: usize| length(at).and_then(|(n, at)| ahead(at, n));
+    // The replicas and counts of a counter at `at`.
+    let counter = |at: usize| {
+        let (count, mut at) = length(at)?;
+        for _ in 0..count {
+            at = ahead(text(at)?, 8)?;
+        }
+        Some(at)
+    };
+    // The values of a list or a path's side at `at`, one level down.
+    let values = |at: usize| {
+        let (count, mut at) = length(at)?;
+        for _ in 0..count {
+            at = skip_nested(data, at, depth + 1)?;
+        }
+        Some(at)
+    };
+    let at = pos.checked_add(1)?;
+    let nests = depth < MAX_VALUE_DEPTH;
+    match *data.get(pos)? {
+        TAG_NULL => Some(at),
+        TAG_BOOL => ahead(at, 1),
+        TAG_DATE => ahead(at, 4),
+        TAG_INT64 | TAG_FLOAT64 | TAG_TIMESTAMP => ahead(at, 8),
+        TAG_ZONED_DATETIME => ahead(at, 12),
+        TAG_TIME => ahead(at, 13),
+        TAG_DECIMAL => ahead(at, 17),
+        TAG_DURATION => ahead(at, 24),
+        TAG_STRING | TAG_BYTES => text(at),
+        TAG_VECTOR => length(at).and_then(|(n, at)| ahead(at, n.checked_mul(4)?)),
+        TAG_GCOUNTER => counter(at),
+        TAG_ON_COUNTER => counter(counter(at)?),
+        TAG_LIST if nests => values(at),
+        TAG_PATH if nests => values(values(at)?),
+        TAG_MAP if nests => {
+            let (count, mut at) = length(at)?;
+            for _ in 0..count {
+                at = skip_nested(data, text(at)?, depth + 1)?;
+            }
+            Some(at)
+        }
+        TAG_RDF_TERM => match *data.get(at)? {
+            RDF_IRI | RDF_BLANK_NODE => text(at + 1),
+            RDF_LITERAL => text(ahead(text(at + 1)?, 1)?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The bytes of the string value encoded at `pos`, read in place with nothing
+/// built; `None` when the value there is not a string, or ends past `data`.
+/// They are UTF-8 when [`decode_value`] reads the value.
+#[must_use]
+pub fn encoded_str(data: &[u8], pos: usize) -> Option<&[u8]> {
+    if *data.get(pos)? != TAG_STRING {
+        return None;
+    }
+    let (length, rest) = data.get(pos + 1..)?.split_first_chunk::<4>()?;
+    rest.get(..usize::try_from(u32::from_le_bytes(*length)).ok()?)
 }
 
 /// Reads values from `data`, starting at `pos`, inside `depth` lists, maps
@@ -424,6 +535,9 @@ struct Decoder<'a> {
     data: &'a [u8],
     pos: usize,
     depth: usize,
+    /// Whether it builds the values it reads; without, every check still
+    /// runs and a value reads as `Null` ([`value_end`]).
+    keep: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -549,6 +663,11 @@ impl<'a> Decoder<'a> {
         self.depth -= 1;
     }
 
+    /// `build()` when it keeps what it reads, `Null` otherwise.
+    fn kept(&self, build: impl FnOnce() -> Value) -> Value {
+        if self.keep { build() } else { Value::Null }
+    }
+
     fn value(&mut self) -> Result<Value> {
         let at = self.pos;
         let value = match self.read_u8("value tag")? {
@@ -556,11 +675,15 @@ impl<'a> Decoder<'a> {
             TAG_BOOL => Value::Bool(self.read_flag("bool")?),
             TAG_INT64 => Value::Int64(self.read_i64("integer")?),
             TAG_FLOAT64 => Value::Float64(f64::from_bits(self.read_u64("float")?)),
-            TAG_STRING => Value::String(ArcStr::from(self.read_str("string")?)),
+            TAG_STRING => {
+                let string = self.read_str("string")?;
+                self.kept(|| Value::String(ArcStr::from(string)))
+            }
             TAG_BYTES => {
                 let bytes_at = self.pos;
                 let length = self.read_length("byte string")?;
-                Value::Bytes(Arc::from(self.take(length, "byte string", bytes_at)?))
+                let bytes = self.take(length, "byte string", bytes_at)?;
+                self.kept(|| Value::Bytes(Arc::from(bytes)))
             }
             TAG_DATE => Value::Date(Date::from_days(self.read_i32("date")?)),
             TAG_TIME => Value::Time(self.time()?),
@@ -583,37 +706,46 @@ impl<'a> Decoder<'a> {
                 self.enter(at)?;
                 let items = self.values("list")?;
                 self.leave();
-                Value::List(items)
+                self.kept(|| Value::List(items.into()))
             }
             TAG_MAP => {
                 self.enter(at)?;
                 let map = self.map()?;
                 self.leave();
-                Value::Map(Arc::new(map))
+                self.kept(|| Value::Map(Arc::new(map)))
             }
             TAG_VECTOR => {
                 let dimensions = self.read_count("vector", 4)?;
-                let mut components = Vec::with_capacity(dimensions);
+                let mut components = Vec::with_capacity(if self.keep { dimensions } else { 0 });
                 for _ in 0..dimensions {
-                    components.push(f32::from_bits(self.read_u32("vector component")?));
+                    let component = f32::from_bits(self.read_u32("vector component")?);
+                    if self.keep {
+                        components.push(component);
+                    }
                 }
-                Value::Vector(components.into())
+                self.kept(|| Value::Vector(components.into()))
             }
             TAG_PATH => {
                 self.enter(at)?;
                 let nodes = self.values("path node list")?;
                 let edges = self.values("path edge list")?;
                 self.leave();
-                Value::Path { nodes, edges }
+                self.kept(|| Value::Path {
+                    nodes: nodes.into(),
+                    edges: edges.into(),
+                })
             }
-            TAG_GCOUNTER => Value::GCounter(Arc::new(self.counter("counter")?)),
+            TAG_GCOUNTER => {
+                let counts = self.counter("counter")?;
+                self.kept(|| Value::GCounter(Arc::new(counts)))
+            }
             TAG_ON_COUNTER => {
                 let pos = self.counter("positive counter")?;
                 let neg = self.counter("negative counter")?;
-                Value::OnCounter {
+                self.kept(|| Value::OnCounter {
                     pos: Arc::new(pos),
                     neg: Arc::new(neg),
-                }
+                })
             }
             TAG_DECIMAL => {
                 let scale = self.read_u8("decimal scale")?;
@@ -627,14 +759,22 @@ impl<'a> Decoder<'a> {
             }
             TAG_RDF_TERM => {
                 let term = match self.read_u8("RDF term kind")? {
-                    RDF_IRI => Term::iri(self.read_str("RDF IRI")?),
-                    RDF_BLANK_NODE => Term::blank(self.read_str("RDF blank node")?),
+                    RDF_IRI => {
+                        let iri = self.read_str("RDF IRI")?;
+                        self.keep.then(|| Term::iri(iri))
+                    }
+                    RDF_BLANK_NODE => {
+                        let label = self.read_str("RDF blank node")?;
+                        self.keep.then(|| Term::blank(label))
+                    }
                     RDF_LITERAL => {
                         let value = self.read_str("RDF literal")?;
                         if self.read_flag("RDF language flag")? {
-                            Term::lang_literal(value, self.read_str("RDF language tag")?)
+                            let tag = self.read_str("RDF language tag")?;
+                            self.keep.then(|| Term::lang_literal(value, tag))
                         } else {
-                            Term::typed_literal(value, self.read_str("RDF datatype")?)
+                            let datatype = self.read_str("RDF datatype")?;
+                            self.keep.then(|| Term::typed_literal(value, datatype))
                         }
                     }
                     kind => {
@@ -644,7 +784,7 @@ impl<'a> Decoder<'a> {
                         ));
                     }
                 };
-                Value::RdfTerm(Arc::new(term))
+                term.map_or(Value::Null, |term| Value::RdfTerm(Arc::new(term)))
             }
             other => return Err(Self::error(at, format_args!("unknown value tag {other}"))),
         };
@@ -677,13 +817,17 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn values(&mut self, what: &str) -> Result<Arc<[Value]>> {
+    /// The values of a list or of a path's side; none kept without `keep`.
+    fn values(&mut self, what: &str) -> Result<Vec<Value>> {
         let count = self.read_count(what, 1)?;
         let mut values = Vec::new();
         for _ in 0..count {
-            values.push(self.value()?);
+            let value = self.value()?;
+            if self.keep {
+                values.push(value);
+            }
         }
-        Ok(values.into())
+        Ok(values)
     }
 
     /// Refuses `key`, read at `at`, unless it comes strictly after `previous`
@@ -713,7 +857,9 @@ impl<'a> Decoder<'a> {
             Self::check_increasing("map key", previous, key, at)?;
             previous = Some(key);
             let value = self.value()?;
-            map.insert(PropertyKey::new(key), value);
+            if self.keep {
+                map.insert(PropertyKey::new(key), value);
+            }
         }
         Ok(map)
     }
@@ -727,7 +873,10 @@ impl<'a> Decoder<'a> {
             let replica = self.read_str("counter replica")?;
             Self::check_increasing("counter replica", previous, replica, at)?;
             previous = Some(replica);
-            counts.insert(replica.to_owned(), self.read_u64("counter value")?);
+            let count = self.read_u64("counter value")?;
+            if self.keep {
+                counts.insert(replica.to_owned(), count);
+            }
         }
         Ok(counts)
     }
@@ -1474,6 +1623,27 @@ mod tests {
         assert_eq!(pos, bytes.len());
     }
 
+    /// A node or an edge is no property value: its reference is never encoded,
+    /// alone or inside a list, map or path, and `out` keeps what it held.
+    #[test]
+    fn a_node_or_edge_reference_is_never_encoded() {
+        use crate::types::{EdgeId, NodeId};
+        for value in [
+            Value::NodeRef(NodeId::new(0)),
+            Value::EdgeRef(EdgeId::new(0)),
+            list(vec![Value::Int64(1), Value::NodeRef(NodeId::new(3))]),
+            map(vec![("e", Value::EdgeRef(EdgeId::new(7)))]),
+        ] {
+            let mut out = vec![3, 19, 88];
+            let error = encode_value(&value, &mut out).unwrap_err();
+            assert!(
+                matches!(error, Error::Serialization(_)),
+                "{value:?}: {error:?}"
+            );
+            assert_eq!(out, [3, 19, 88], "{value:?}");
+        }
+    }
+
     #[test]
     fn encoding_refuses_what_decoding_would_refuse() {
         let deepest = nested(MAX_VALUE_DEPTH);
@@ -1638,5 +1808,189 @@ mod tests {
             .expect("a null followed by a stray byte")
             .to_string();
         assert!(error.contains("trailing"), "{error}");
+    }
+
+    /// The tag a value of `value`'s kind is written with. A match over every
+    /// kind with no other arm: a new kind does not compile until it has a tag
+    /// here and a case in [`skip_cases`], so [`value_end`] is tested on it, or
+    /// is refused by `encode_value` and has none.
+    fn tag_of(value: &Value) -> u8 {
+        match value {
+            Value::Null => TAG_NULL,
+            Value::Bool(_) => TAG_BOOL,
+            Value::Int64(_) => TAG_INT64,
+            Value::Float64(_) => TAG_FLOAT64,
+            Value::String(_) => TAG_STRING,
+            Value::Bytes(_) => TAG_BYTES,
+            Value::Date(_) => TAG_DATE,
+            Value::Time(_) => TAG_TIME,
+            Value::Timestamp(_) => TAG_TIMESTAMP,
+            Value::ZonedDatetime(_) => TAG_ZONED_DATETIME,
+            Value::Duration(_) => TAG_DURATION,
+            Value::List(_) => TAG_LIST,
+            Value::Map(_) => TAG_MAP,
+            Value::Vector(_) => TAG_VECTOR,
+            Value::Path { .. } => TAG_PATH,
+            Value::GCounter(_) => TAG_GCOUNTER,
+            Value::OnCounter { .. } => TAG_ON_COUNTER,
+            Value::Decimal(_) => TAG_DECIMAL,
+            Value::RdfTerm(_) => TAG_RDF_TERM,
+            Value::NodeRef(_) | Value::EdgeRef(_) => {
+                unreachable!(
+                    "a reference is never encoded (a_node_or_edge_reference_is_never_encoded)"
+                )
+            }
+        }
+    }
+
+    /// What the tests below set each byte of a case to; fewer under Miri, which reads every
+    /// change of every case.
+    const CHANGED_BYTES: &[u8] = if cfg!(miri) {
+        &[0x00, 0xFF]
+    } else {
+        &[0x00, 0x01, 0x02, 0x0B, 0x7F, 0x80, 0xFF]
+    };
+
+    /// A value of every kind (each RDF term kind too), nested as deep as a
+    /// decode accepts, each encoded.
+    fn skip_cases() -> Vec<(Value, Vec<u8>)> {
+        let mut values = every_kind();
+        values.extend(
+            crate::types::rdf::testing::unusual_terms()
+                .into_iter()
+                .map(|term| Value::RdfTerm(Arc::new(term))),
+        );
+        // The tests read a case again for each of its cuts and changed bytes, quadratic in its
+        // depth: too slow for Miri, which gets a container of each kind instead.
+        values.push(nested(if cfg!(miri) { 4 } else { MAX_VALUE_DEPTH }));
+        let tags: std::collections::BTreeSet<u8> = values.iter().map(tag_of).collect();
+        assert_eq!(
+            tags,
+            (TAG_NULL..=TAG_RDF_TERM).collect(),
+            "a case of every tag"
+        );
+        values
+            .into_iter()
+            .map(|value| {
+                let mut bytes = Vec::new();
+                encode_value(&value, &mut bytes).unwrap();
+                (value, bytes)
+            })
+            .collect()
+    }
+
+    /// `value_end` and `decode_value` over `bytes` from `pos`: the same end,
+    /// or the same refusal.
+    fn assert_skip_agrees(bytes: &[u8], pos: usize, case: &str) {
+        let mut decoded_to = pos;
+        let decoded = decode_value(bytes, &mut decoded_to).map(|_| decoded_to);
+        let skipped = value_end(bytes, pos);
+        match (decoded, skipped) {
+            (Ok(decoded), Ok(skipped)) => assert_eq!(skipped, decoded, "{case}"),
+            (Err(decoded), Err(skipped)) => {
+                assert_eq!(skipped.to_string(), decoded.to_string(), "{case}");
+            }
+            (decoded, skipped) => panic!("{case}: decode {decoded:?}, skip {skipped:?}"),
+        }
+    }
+
+    /// The skip reads as the decode reads: on every valid value it ends where
+    /// the decode ends, after other bytes and before more, and on every cut
+    /// and every changed byte of one it refuses exactly what the decode
+    /// refuses, with the same error.
+    #[test]
+    fn value_end_ends_and_refuses_where_decode_value_does() {
+        for (value, bytes) in skip_cases() {
+            let case = format!("{value:?}");
+            assert_eq!(value_end(&bytes, 0).unwrap(), bytes.len(), "{case}");
+            let mut framed = vec![TAG_NULL, TAG_NULL];
+            framed.extend_from_slice(&bytes);
+            framed.push(TAG_NULL);
+            assert_eq!(value_end(&framed, 2).unwrap(), 2 + bytes.len(), "{case}");
+            for cut in 0..bytes.len() {
+                assert_skip_agrees(&bytes[..cut], 0, &format!("{case} cut at {cut}"));
+            }
+            for at in 0..bytes.len() {
+                for &byte in CHANGED_BYTES {
+                    let mut changed = bytes.clone();
+                    changed[at] = byte;
+                    assert_skip_agrees(&changed, 0, &format!("{case} byte {at} = {byte:#x}"));
+                }
+            }
+        }
+        let mut deep = [TAG_LIST, 1, 0, 0, 0].repeat(MAX_VALUE_DEPTH + 1);
+        deep.push(TAG_NULL);
+        assert_skip_agrees(&deep, 0, "a list one level too deep");
+        assert!(value_end(&deep, 0).is_err(), "too deep is refused");
+        assert_skip_agrees(&[], 0, "no bytes");
+        assert_skip_agrees(&[TAG_NULL], 1, "a position at the end");
+    }
+
+    /// `skip_value` ends where `value_end` ends on every value that accepts, after other bytes
+    /// and before more; it refuses every cut and a list one level too deep, and on a changed
+    /// byte it ends where `value_end` does when that accepts, or within the bytes, or refuses.
+    #[test]
+    fn skip_value_ends_where_value_end_does() {
+        for (value, bytes) in skip_cases() {
+            let case = format!("{value:?}");
+            let mut framed = vec![TAG_NULL, TAG_NULL];
+            framed.extend_from_slice(&bytes);
+            framed.push(TAG_NULL);
+            assert_eq!(skip_value(&framed, 2), Some(2 + bytes.len()), "{case}");
+            for cut in 0..bytes.len() {
+                assert_eq!(skip_value(&bytes[..cut], 0), None, "{case} cut at {cut}");
+            }
+            for at in 0..bytes.len() {
+                for &byte in CHANGED_BYTES {
+                    let mut changed = bytes.clone();
+                    changed[at] = byte;
+                    let skipped = skip_value(&changed, 0);
+                    match value_end(&changed, 0) {
+                        Ok(end) => assert_eq!(skipped, Some(end), "{case} byte {at} = {byte:#x}"),
+                        Err(_) => assert!(
+                            skipped.is_none_or(|end| end <= changed.len()),
+                            "{case} byte {at} = {byte:#x}"
+                        ),
+                    }
+                }
+            }
+        }
+        let mut deep = [TAG_LIST, 1, 0, 0, 0].repeat(MAX_VALUE_DEPTH + 1);
+        deep.push(TAG_NULL);
+        assert_eq!(skip_value(&deep, 0), None, "a list one level too deep");
+        assert_eq!(
+            skip_value(&deep[5..], 0),
+            Some(deep.len() - 5),
+            "at the limit"
+        );
+        assert_eq!(skip_value(&[], 0), None);
+        assert_eq!(skip_value(&[TAG_NULL], 1), None);
+    }
+
+    #[test]
+    fn encoded_str_reads_a_string_where_decode_value_does() {
+        let mut cases = skip_cases();
+        cases.extend(["", "Jules", "Zürich ünd 東京"].map(|text| {
+            let value = Value::from(text);
+            let mut bytes = Vec::new();
+            encode_value(&value, &mut bytes).unwrap();
+            (value, bytes)
+        }));
+        for (value, bytes) in cases {
+            let case = format!("{value:?}");
+            let mut framed = vec![TAG_NULL, TAG_NULL];
+            framed.extend_from_slice(&bytes);
+            framed.push(TAG_NULL);
+            let expected = match &value {
+                Value::String(text) => Some(text.as_bytes()),
+                _ => None,
+            };
+            assert_eq!(encoded_str(&framed, 2), expected, "{case}");
+            for cut in 0..bytes.len() {
+                assert_eq!(encoded_str(&bytes[..cut], 0), None, "{case} cut at {cut}");
+            }
+        }
+        assert_eq!(encoded_str(&[], 0), None);
+        assert_eq!(encoded_str(&[TAG_STRING], 3), None);
     }
 }

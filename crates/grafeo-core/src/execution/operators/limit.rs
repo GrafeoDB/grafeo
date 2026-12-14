@@ -151,6 +151,11 @@ impl SkipOperator {
             skipped: 0,
         }
     }
+
+    /// Decomposes this operator for push-based conversion.
+    pub fn into_parts(self) -> (Box<dyn Operator>, usize) {
+        (self.child, self.skip)
+    }
 }
 
 impl Operator for SkipOperator {

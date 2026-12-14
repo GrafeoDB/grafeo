@@ -44,7 +44,7 @@ macro_rules! indexed {
                 <$store>::property_index_keys(self)
             }
             fn property_index_entries(&self, property: &str, value: &Value) -> Option<Vec<NodeId>> {
-                <$store>::property_index_entries(self, property, value)
+                <$store>::property_index_entries(self, property, value).unwrap()
             }
         }
     };

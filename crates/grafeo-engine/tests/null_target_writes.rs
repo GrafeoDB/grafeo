@@ -169,6 +169,73 @@ fn a_null_target_beside_a_real_one() {
     }
 }
 
+/// A null target beside a real one in the same DELETE deletes the real one, whichever comes
+/// first, in rows with a null and in rows without.
+#[test]
+fn a_delete_of_a_null_and_a_real_target() {
+    // Nodes and relationships deleted: three of `:E`, the first with one `:Answer`, the third
+    // with two.
+    for (query, nodes, edges) in [
+        (
+            "MATCH (e:E) OPTIONAL MATCH (e)-[:GAVE]->(a:Answer) DETACH DELETE a, e",
+            6,
+            3,
+        ),
+        (
+            "MATCH (e:E) OPTIONAL MATCH (e)-[:GAVE]->(a:Answer) DETACH DELETE e, a",
+            6,
+            3,
+        ),
+        (
+            "MATCH (e:E) OPTIONAL MATCH (e)-[:GAVE]->(a:Answer) DETACH DELETE a",
+            3,
+            3,
+        ),
+        (
+            "MATCH (e:E) WHERE e.k < 3 OPTIONAL MATCH (e)-[g:GAVE]->(a:Answer) DELETE g, a, e",
+            3,
+            1,
+        ),
+        (
+            "MATCH (e:E {k: 2}) OPTIONAL MATCH (e)-[:GAVE]->(a:Answer) DELETE a",
+            0,
+            0,
+        ),
+        (
+            "MATCH (e:E {k: 2}) OPTIONAL MATCH (e)-[:GAVE]->(a:Answer) DELETE a, e",
+            1,
+            0,
+        ),
+        (
+            "MATCH (e:E {k: 2}) OPTIONAL MATCH (e)-[:GAVE]->(a:Answer) DELETE e, a",
+            1,
+            0,
+        ),
+    ] {
+        for language in ["gql", "cypher"] {
+            let db = GrafeoDB::new_in_memory();
+            db.execute_cypher(
+                "CREATE (:E {k: 1})-[:GAVE]->(:Answer), (:E {k: 2}), (c:E {k: 3}), \
+                 (c)-[:GAVE]->(:Answer), (c)-[:GAVE]->(:Answer)",
+            )
+            .unwrap();
+            let counters = run(&db, language, query).counters;
+            assert_eq!(
+                (counters.nodes_deleted, counters.edges_deleted),
+                (nodes, edges),
+                "{language}: {query}"
+            );
+            let left = run(&db, "cypher", "MATCH (n) RETURN count(n) AS c");
+            let expected = i64::try_from(6 - nodes).unwrap();
+            assert_eq!(
+                left.rows(),
+                &[vec![Value::Int64(expected)]],
+                "{language}: {query}"
+            );
+        }
+    }
+}
+
 /// A write that needs its target still fails on a null one: the endpoint of a
 /// relationship a CREATE makes.
 #[test]

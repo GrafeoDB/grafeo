@@ -62,6 +62,13 @@ pub struct MemoryUsage {
     /// never above `limit_bytes`; the global limit when none is set.
     #[serde(default)]
     pub query_limit_bytes: usize,
+    /// How many bytes deleted rows may hold before a commit reclaims them:
+    /// the limit set
+    /// ([`Config::with_reclaim_limit`](crate::config::Config::with_reclaim_limit))
+    /// or a sixteenth of `limit_bytes` from 4 to 64 MiB, never above
+    /// `limit_bytes`; 0 reclaims at every collect.
+    #[serde(default)]
+    pub reclaim_limit_bytes: usize,
     /// Graph storage (nodes, edges, properties).
     pub store: StoreMemory,
     /// Index structures.

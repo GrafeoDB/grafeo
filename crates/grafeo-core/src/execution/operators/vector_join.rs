@@ -233,10 +233,10 @@ impl VectorJoinOperator {
         self
     }
 
-    /// Sets the output chunk capacity.
+    /// Sets the output chunk capacity, at least 1 row.
     #[must_use]
     pub fn with_chunk_capacity(mut self, capacity: usize) -> Self {
-        self.chunk_capacity = capacity;
+        self.chunk_capacity = capacity.max(1);
         self
     }
 

@@ -868,6 +868,7 @@ fn binary_op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::Like => "LIKE",
         BinaryOp::Regex => "=~",
         BinaryOp::Pow => "^",
+        BinaryOp::SameElement => "=",
     }
 }
 

@@ -129,10 +129,11 @@ impl Database {
                     &changes,
                     &[],
                     grafeo_common::storage::log_record::Origin::Transaction,
+                    None,
                 )
                 .unwrap();
                 if let Some(logged) = logged {
-                    super::super::wal_log::sync_commit(wal, logged).unwrap();
+                    super::super::wal_log::sync_commit(wal, &logged).unwrap();
                 }
                 commit
             }
@@ -165,7 +166,11 @@ impl Database {
         let commits = self.transaction_manager.hold_commits().unwrap();
         let sources = self.sources();
         let epoch = sources.epoch(&commits);
-        for section in sources.sections_at(&commits, epoch).unwrap() {
+        let history = self.transaction_manager.pin_history_checkpoint();
+        for section in sources
+            .sections_at(&commits, epoch, history.as_ref())
+            .unwrap()
+        {
             image
                 .begin_section(section.section_type(), section.version())
                 .unwrap();
@@ -195,9 +200,10 @@ impl Database {
             &database.catalog,
             #[cfg(feature = "triple-store")]
             &database.rdf_store,
-        )?;
+        )?
+        .take_history();
         restore_row_group_history(&database.root, &database.transaction_manager, history);
-        continue_row_group_epochs(&database.root, &database.transaction_manager);
+        continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
         Ok(database)
     }
 }
@@ -366,7 +372,7 @@ fn travels(database: &Database) -> Travellers {
             Some("cosine"),
             None,
             None,
-            None,
+            grafeo_core::index::vector::QuantizationType::None,
         )
         .unwrap();
         trips.add_vector_index("Doc", "embedding", Arc::new(index));
@@ -663,7 +669,7 @@ mod file {
             database
                 .root
                 .sync_epoch(EpochId::new(fm.active_header().epoch));
-            continue_row_group_epochs(&database.root, &database.transaction_manager);
+            continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
             Ok(Self { database, fm })
         }
 
@@ -762,13 +768,14 @@ mod file {
 /// and the file manager reach them; the new header is on disk from the
 /// sixth on.
 #[cfg(all(feature = "grafeo-file", feature = "testing-crash-injection"))]
-const CHECKPOINT_POINTS: [&str; 8] = [
+const CHECKPOINT_POINTS: [&str; 9] = [
     "flush:before_serialize",
     "flush:after_rotate",
     "flush:after_snapshot",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "flush:after_write",
 ];

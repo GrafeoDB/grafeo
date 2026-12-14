@@ -1,11 +1,11 @@
 ---
 title: C# / .NET API
-description: C# API reference for Grafeo via .NET 8 P/Invoke bindings.
+description: C# API reference for Grafeo via .NET 10 P/Invoke bindings.
 ---
 
 # C# / .NET API Reference
 
-Complete reference for the `Grafeo` NuGet package, .NET 8 bindings that wrap the `grafeo-c` native library via P/Invoke.
+Complete reference for the `Grafeo` NuGet package, .NET 10 bindings that wrap the `grafeo-c` native library via P/Invoke.
 
 ## Installation
 

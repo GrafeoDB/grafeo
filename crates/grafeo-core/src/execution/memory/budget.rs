@@ -26,18 +26,22 @@ pub struct QueryMemory {
     step: usize,
     /// What the statement's operators hold under the cap.
     used: AtomicUsize,
+    /// The bound its refusal names: the query memory limit when one was set,
+    /// else the memory limit, which is then the cap.
+    bound: LimitBound,
 }
 
 impl QueryMemory {
     /// A statement's memory under `limit` bytes, whose grants follow the
     /// grant rule at `step`, or at a 64th of the cap (from 4 KiB) when that is
-    /// smaller.
+    /// smaller; its refusal names `bound`.
     #[must_use]
-    pub fn new(limit: usize, step: usize) -> Arc<Self> {
+    pub fn new(limit: usize, step: usize, bound: LimitBound) -> Arc<Self> {
         Arc::new(Self {
             limit,
             step: step.min((limit / 64).max(4 << 10)).max(1),
             used: AtomicUsize::new(0),
+            bound,
         })
     }
 
@@ -53,9 +57,10 @@ impl QueryMemory {
         self.used.load(Ordering::Relaxed)
     }
 
-    /// Counts `bytes` more if the cap allows them; the refusal names the
-    /// query memory limit with the statement's figures.
+    /// Counts `bytes` more if the cap allows them; the refusal names its
+    /// bound with the statement's figures.
     fn take(&self, bytes: usize) -> Result<(), LimitRefusal> {
+        grafeo_common::work::count(grafeo_common::work::Work::BudgetCheck, 1);
         let as_u64 = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -63,7 +68,7 @@ impl QueryMemory {
             })
             .map(drop)
             .map_err(|used| LimitRefusal::Memory {
-                bound: LimitBound::QueryMemoryLimit,
+                bound: self.bound,
                 requested: as_u64(bytes),
                 used: as_u64(used),
                 limit: as_u64(self.limit),
@@ -112,12 +117,15 @@ impl Drop for OperatorGrant {
 /// An operator's memory consumer, registered with the buffer manager under a
 /// name of its own (see [`OperatorMemoryContext::consumer_name`]) and
 /// unregistered when this drops: one operator's end, or its failure, never
-/// unregisters another's.
+/// unregisters another's. It owns the consumer, which the manager holds
+/// weakly.
 pub struct ConsumerRegistration {
     /// The manager it is registered with.
     buffer_manager: Arc<BufferManager>,
     /// The consumer's name, its own.
     name: String,
+    /// The consumer, alive while the operator is.
+    _consumer: Arc<dyn grafeo_common::memory::buffer::MemoryConsumer>,
 }
 
 impl ConsumerRegistration {
@@ -155,6 +163,8 @@ struct Counted {
     grant: OperatorGrant,
     /// What the operator counts it holds.
     bytes: usize,
+    /// A source every read needs (see [`OperatorMemory::forced`]).
+    forced: bool,
 }
 
 impl OperatorMemory {
@@ -166,8 +176,22 @@ impl OperatorMemory {
                 ctx,
                 grant: OperatorGrant::default(),
                 bytes: 0,
+                forced: false,
             }),
         }
+    }
+
+    /// The memory of a source every read needs (a scan's list of IDs): its
+    /// grant is the exact bytes it counts, taken once, not grown by steps; it
+    /// binds at the query memory limit and is forced against the memory
+    /// limit, counted there but never refused, so reads of a database over
+    /// its memory limit answer.
+    #[must_use]
+    pub fn forced(mut self) -> Self {
+        if let Some(counted) = &mut self.counted {
+            counted.forced = true;
+        }
+        self
     }
 
     /// The memory of an operator that counts nothing (built outside a
@@ -305,6 +329,12 @@ impl Counted {
     /// Counts `bytes` in all.
     fn set(&mut self, bytes: usize) -> Result<(), crate::execution::operators::OperatorError> {
         self.bytes = bytes;
+        if self.forced {
+            return self
+                .ctx
+                .settle_forced(&mut self.grant, bytes)
+                .map_err(Into::into);
+        }
         if bytes <= self.grant.size() {
             return Ok(());
         }
@@ -341,7 +371,13 @@ impl OperatorMemoryContext {
     /// manager.
     #[must_use]
     pub fn new(buffer_manager: Arc<BufferManager>) -> Self {
-        let query = QueryMemory::new(buffer_manager.budget(), buffer_manager.grant_step());
+        // Without a query memory limit the cap is the budget, and refuses as
+        // the memory limit: that is the setting to raise.
+        let query = QueryMemory::new(
+            buffer_manager.budget(),
+            buffer_manager.grant_step(),
+            LimitBound::MemoryLimit,
+        );
         Self {
             buffer_manager,
             #[cfg(feature = "spill")]
@@ -371,6 +407,7 @@ impl OperatorMemoryContext {
         self.query = QueryMemory::new(
             limit.min(self.buffer_manager.budget()),
             self.buffer_manager.grant_step(),
+            LimitBound::QueryMemoryLimit,
         );
         self
     }
@@ -440,6 +477,41 @@ impl OperatorMemoryContext {
         Ok(())
     }
 
+    /// Brings `grant` to exactly `counted` bytes, for a source every read
+    /// needs (see [`OperatorMemory::forced`]): bytes more are taken from the
+    /// statement's cap, then forced on the buffer manager whatever its limit;
+    /// bytes less are given back to both.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of [`LimitBound::QueryMemoryLimit`] (`GRAFEO-S001`); the
+    /// grant is as it was.
+    pub fn settle_forced(&self, grant: &mut OperatorGrant, counted: usize) -> Result<(), Error> {
+        if counted > grant.held {
+            let more = counted - grant.held;
+            self.query.take(more)?;
+            grant
+                .grant
+                .get_or_insert_with(|| {
+                    self.buffer_manager
+                        .empty_grant(MemoryRegion::ExecutionBuffers)
+                })
+                .grow_forced(more);
+            grant.held = counted;
+            grant.query.get_or_insert_with(|| Arc::clone(&self.query));
+        } else if counted < grant.held {
+            let extra = grant.held - counted;
+            if let Some(held) = &mut grant.grant {
+                held.shrink(extra);
+            }
+            if let Some(query) = &grant.query {
+                query.give_back(extra);
+            }
+            grant.held = counted;
+        }
+        Ok(())
+    }
+
     /// Gives back what `grant` holds above `keep` bytes, rounded by the
     /// buffer manager's rule at the statement's step (see
     /// [`BufferManager::grant_size_by`]), to the statement's cap and the
@@ -491,10 +563,11 @@ impl OperatorMemoryContext {
         consumer: Arc<dyn grafeo_common::memory::buffer::MemoryConsumer>,
     ) -> ConsumerRegistration {
         let name = consumer.name().to_string();
-        self.buffer_manager.register_consumer(consumer);
+        self.buffer_manager.register_consumer(Arc::clone(&consumer));
         ConsumerRegistration {
             buffer_manager: Arc::clone(&self.buffer_manager),
             name,
+            _consumer: consumer,
         }
     }
 

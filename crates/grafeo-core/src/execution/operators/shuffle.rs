@@ -1,7 +1,5 @@
 //! Shuffle operator: returns its input's rows in random order.
 
-use grafeo_common::types::Value;
-
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
 use crate::execution::chunk::{ColumnTypes, DataChunkBuilder};
@@ -155,7 +153,7 @@ impl Operator for ShuffleOperator {
                 if let (Some(src_col), Some(dst_col)) =
                     (source_chunk.column(col_idx), builder.column_mut(col_idx))
                 {
-                    dst_col.push_value(src_col.get_value(row).unwrap_or(Value::Null));
+                    src_col.copy_row_to(row, dst_col);
                 }
             }
             builder.advance_row();
@@ -189,7 +187,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use grafeo_common::types::LogicalType;
+    use grafeo_common::types::{LogicalType, Value};
 
     /// Returns its chunks once, counting how many it handed out.
     struct Chunks(Vec<DataChunk>, Arc<AtomicUsize>);

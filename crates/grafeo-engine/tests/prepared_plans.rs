@@ -4,8 +4,8 @@
 //! its values written as literals answers, in GQL, Cypher and SQL/PGQ; no
 //! cached plan ever holds a value; a change of the indexes
 //! prepares it again; and a statement whose binding depends on a value
-//! (a WITH or RETURN item that is a parameter alone) is bound with its
-//! values on every call.
+//! (a WITH or RETURN item that is a parameter alone, a pattern's node or
+//! edge taken from a parameter) is bound with its values on every call.
 //!
 //! cargo test -p grafeo-engine --all-features --test main prepared_plans::
 
@@ -53,19 +53,26 @@ fn sorted(rows: &[Vec<Value>]) -> Vec<Vec<Value>> {
 /// float as a conversion: a number with a point is a decimal in GQL), in
 /// GQL, Cypher and SQL/PGQ syntax alike.
 fn with_literals(template: &str, values: &HashMap<String, Value>) -> String {
+    fn literal(value: &Value) -> String {
+        match value {
+            Value::Null => "null".to_string(),
+            Value::String(text) => format!("'{text}'"),
+            Value::Int64(number) => number.to_string(),
+            Value::Float64(number) => format!("toFloat({number:?})"),
+            Value::Bool(flag) => flag.to_string(),
+            Value::List(items) => {
+                let items: Vec<String> = items.iter().map(literal).collect();
+                format!("[{}]", items.join(", "))
+            }
+            other => panic!("no literal for {other:?}"),
+        }
+    }
     let mut names: Vec<&String> = values.keys().collect();
     // The longest name first, so `$ab` is not taken for `$a`.
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
     let mut text = template.to_string();
     for name in names {
-        let literal = match &values[name] {
-            Value::String(text) => format!("'{text}'"),
-            Value::Int64(number) => number.to_string(),
-            Value::Float64(number) => format!("toFloat({number:?})"),
-            Value::Bool(flag) => flag.to_string(),
-            other => panic!("no literal for {other:?}"),
-        };
-        text = text.replace(&format!("${name}"), &literal);
+        text = text.replace(&format!("${name}"), &literal(&values[name]));
     }
     text
 }
@@ -365,10 +372,10 @@ fn an_index_made_after_the_statement_was_prepared_is_used() {
 }
 
 /// A WITH or RETURN item that is a parameter alone binds by its value, as
-/// its literal does (a variable bound to a number or a text cannot be a
-/// node; one bound to a null or a list may be): such a statement is bound
-/// with its values on every call, so after a call whose value binds, a call
-/// whose value does not fails as the literal statement fails.
+/// its literal does (a variable bound to a number, a text or a list of such
+/// values cannot be a node; one bound to a null may be): such a statement is
+/// bound with its values on every call, so after a call whose value binds, a
+/// call whose value does not fails as the literal statement fails.
 #[test]
 fn a_projected_parameter_binds_by_its_value() {
     let db = people();
@@ -401,6 +408,142 @@ fn a_projected_parameter_binds_by_its_value() {
             .rows()
             .to_vec();
         assert_eq!(rows, [vec![Value::Int64(x)]]);
+    }
+}
+
+/// What a call gives: its rows, or its error's text.
+fn outcome(
+    session: &grafeo_engine::Session,
+    language: &str,
+    statement: &str,
+    values: Option<HashMap<String, Value>>,
+) -> Result<Vec<Vec<Value>>, String> {
+    session
+        .execute_language(statement, language, values)
+        .map(|result| sorted(result.rows()))
+        .map_err(|error| error.to_string())
+}
+
+/// A pattern's node or edge taken from a parameter's value (`UNWIND $xs AS x
+/// MATCH (x)`) binds by that value: a list of values is refused as its literal
+/// is, with the same text, whatever the calls before it gave, so an empty list
+/// or one of nulls, which bind, prepare no plan for the calls after them.
+#[test]
+fn an_element_from_a_parameter_binds_by_its_value() {
+    let list = |items: &[Value]| Value::List(items.to_vec().into());
+    let one = || Value::Int64(1);
+    let lists = [
+        list(&[]),
+        list(&[Value::Null]),
+        list(&[one()]),
+        list(&[]),
+        list(&[one()]),
+    ];
+    let one_first = [list(&[one()]), list(&[]), list(&[one()])];
+    let scalars = [Value::Null, one(), Value::Null, one()];
+    for (statement, values) in [
+        ("UNWIND $xs AS x MATCH (x) RETURN x", &lists[..]),
+        ("UNWIND $xs AS x MATCH (x) RETURN x", &one_first[..]),
+        (
+            "UNWIND $xs AS x MATCH (x)-[:KNOWS]->(b) RETURN b",
+            &lists[..],
+        ),
+        (
+            "UNWIND $xs AS x MATCH (a)-[:KNOWS]->(x) RETURN a",
+            &lists[..],
+        ),
+        ("UNWIND $xs AS x MATCH (a)-[x]->(b) RETURN a", &lists[..]),
+        (
+            "UNWIND $xs AS x MATCH (a)-[x]->(b) RETURN a",
+            &one_first[..],
+        ),
+        ("UNWIND $xs AS x WITH x AS y MATCH (y) RETURN y", &lists[..]),
+        (
+            "UNWIND $xs AS x WITH x AS y MATCH (a)-[y]->(b) RETURN a",
+            &lists[..],
+        ),
+        (
+            "WITH [$xs] AS l UNWIND l AS x MATCH (x) RETURN x",
+            &scalars[..],
+        ),
+        (
+            "WITH [$xs] AS l UNWIND l AS x MATCH (a)-[x]->(b) RETURN a",
+            &scalars[..],
+        ),
+        ("UNWIND [$xs] AS x MATCH (x) RETURN x", &scalars[..]),
+        (
+            "CALL { RETURN [$xs] AS l } UNWIND l AS x MATCH (x) RETURN x",
+            &scalars[..],
+        ),
+    ] {
+        for language in [
+            "gql",
+            #[cfg(feature = "cypher")]
+            "cypher",
+        ] {
+            let db = people();
+            let session = db.session();
+            // GQL starts with a LET where Cypher starts with a WITH.
+            let statement = if language == "gql" {
+                &statement.replace("WITH [$xs] AS l", "LET l = [$xs]")
+            } else {
+                statement
+            };
+            for (call, value) in values.iter().enumerate() {
+                let values = params(&[("xs", value.clone())]);
+                let expected =
+                    outcome(&session, language, &with_literals(statement, &values), None);
+                let got = outcome(&session, language, statement, Some(values));
+                assert_eq!(
+                    got, expected,
+                    "{language}: {statement}, call {call}: {value:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A batch whose row is only read keeps its prepared plan, and so does a
+/// statement whose element comes from the graph, not from its parameter.
+#[test]
+fn a_batch_of_rows_keeps_its_prepared_plan() {
+    let db = people();
+    let session = db.session();
+    let names = |names: &[&str]| {
+        Value::List(
+            names
+                .iter()
+                .map(|name| Value::from(*name))
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
+    for (statement, first, second) in [
+        (
+            "UNWIND $rows AS row MATCH (p:Person {name: row}) RETURN p.age",
+            names(&["Alix", "Gus"]),
+            names(&["Mia"]),
+        ),
+        (
+            "UNWIND $rows AS row INSERT (:Seen {name: row})",
+            names(&["Alix"]),
+            names(&["Gus", "Mia"]),
+        ),
+        (
+            "MATCH (a:Person {name: $rows})-[:KNOWS]->(b) WITH collect(b) AS l UNWIND l AS x \
+             MATCH (x)-[:KNOWS]->(c) RETURN c.name",
+            Value::from("Alix"),
+            Value::from("Gus"),
+        ),
+    ] {
+        session
+            .execute_with_params(statement, params(&[("rows", first)]))
+            .unwrap();
+        let (hits, misses) = lookups(&db);
+        session
+            .execute_with_params(statement, params(&[("rows", second)]))
+            .unwrap();
+        assert_eq!(lookups(&db), (hits + 1, misses), "{statement}");
     }
 }
 

@@ -460,6 +460,16 @@ Thank you to the people who supported Grafeo's development:
 - [**Thibaut Mélen**](https://github.com/ThibautMelen)
 - [**Mintactus**](https://github.com/Mintactus)
 
+[CodSpeed](https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=grafeodb) sponsors Grafeo's performance testing through its open source program:
+
+<a href="https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=grafeodb">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://codspeed.io/codspeed-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://codspeed.io/codspeed-logo-light.svg">
+    <img alt="CodSpeed logo" src="https://codspeed.io/codspeed-logo-light.svg" width="400">
+  </picture>
+</a>
+
 ## Acknowledgments
 
 Grafeo's execution engine draws inspiration from:

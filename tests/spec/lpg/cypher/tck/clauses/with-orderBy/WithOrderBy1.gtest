@@ -475,7 +475,7 @@ tests:
   - name: s21_sort_distinct_types_in_ascending_order
     xfail:
       spec: "openCypher TCK 2024.3 WithOrderBy1: [21] Sort distinct types in ascending order"
-      issue: "#799"
+      issue: "fix in 0.6.4"
     setup:
       - |
         CREATE (:N)-[:REL]->()
@@ -498,9 +498,6 @@ tests:
 
   # [22] Sort distinct types in descending order
   - name: s22_sort_distinct_types_in_descending_order
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [22] Sort distinct types in descending order"
-      issue: "#799"
     setup:
       - |
         CREATE (:N)-[:REL]->()

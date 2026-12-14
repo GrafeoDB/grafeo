@@ -1,4 +1,4 @@
-//! A 0.5.x file whose vector topology links to a node outside the index.
+//! A 0.5.x file whose vector topology holds a node outside the index.
 //!
 //! The `VectorStore` section of a 0.5.x file holds the HNSW topology of each
 //! vector index in the 0.5.x formats (v1 bincode, v2 paged envelope), which
@@ -7,9 +7,10 @@
 //! open of a database builds its vector indexes from the data and does not
 //! read that section, so such a topology is never served: these tests hold
 //! that for every open of a 0.5.x file (read-write, which migrates it,
-//! read-only and `open_in_memory`), with a `VectorStore` section in which a
-//! document lists Mia, a `:Person` with an embedding that the index on
-//! `:Document(embedding)` does not hold.
+//! read-only and `open_in_memory`), with a `VectorStore` section whose
+//! topology of `:Document(embedding)` holds Mia, a `:Person` with an
+//! embedding that the index does not hold, linked to the documents: a
+//! topology the readers accept, so an open that served it would find her.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --features full --test main legacy_vector_topology::
@@ -35,7 +36,7 @@ use std::sync::Arc;
 use grafeo_common::storage::section::{Section, SectionType};
 use grafeo_common::types::{NodeId, Value};
 use grafeo_core::index::vector::{
-    DistanceMetric, HnswConfig, HnswIndex, VectorIndexKind, VectorStoreSection,
+    DistanceMetric, HnswConfig, HnswIndex, VectorIndexBuilder, VectorIndexKind, VectorStoreSection,
 };
 use grafeo_engine::GrafeoDB;
 
@@ -83,25 +84,48 @@ fn ids() -> Ids {
 }
 
 /// A v2 `VectorStore` section (the paged envelope 0.5.x wrote) whose
-/// topology of `Document:embedding` holds the three documents, Canals
-/// listing Mia too.
-fn section_with_a_link_to_mia(ids: &Ids) -> Vec<u8> {
-    let index = Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
+/// topology of `Document:embedding` holds the three documents and Mia, all
+/// linked, Mia's vector closest to the searches' query. Checked to be one a
+/// 0.5.x read serves: read back into an empty index, its search for the
+/// query finds Mia first.
+fn section_holding_mia(ids: &Ids) -> Vec<u8> {
+    let vectors: HashMap<NodeId, Arc<[f32]>> = [
+        (ids.canals, [1.0, 0.0, 0.0]),
+        (ids.museums, [0.0, 1.0, 0.0]),
+        (ids.bridges, [0.5, 0.5, 0.0]),
+        (ids.mia, [0.0, 0.0, 1.0]),
+    ]
+    .into_iter()
+    .map(|(id, vector)| (id, Arc::from(vector.as_slice())))
+    .collect();
+    let accessor = |id: NodeId| vectors.get(&id).cloned();
+    let mut builder =
+        VectorIndexBuilder::new(HnswIndex::new(HnswConfig::new(3, DistanceMetric::Cosine)));
+    for id in [ids.canals, ids.museums, ids.bridges, ids.mia] {
+        builder.insert(id, &vectors[&id], &accessor);
+    }
+    let index = Arc::new(builder.finish());
+    let bytes = VectorStoreSection::new(vec![("Document:embedding".to_string(), index)])
+        .serialize()
+        .unwrap();
+
+    let served = Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
         3,
         DistanceMetric::Cosine,
     ))));
-    index.restore_topology(
-        Some(ids.canals),
-        0,
-        vec![
-            (ids.canals, vec![vec![ids.museums, ids.bridges, ids.mia]]),
-            (ids.museums, vec![vec![ids.canals, ids.bridges]]),
-            (ids.bridges, vec![vec![ids.canals, ids.museums]]),
-        ],
+    VectorStoreSection::new(vec![(
+        "Document:embedding".to_string(),
+        Arc::clone(&served),
+    )])
+    .deserialize(&bytes)
+    .expect("a 0.5.x read takes the section");
+    let found = served.search(&[0.0, 0.0, 1.0], 1, &accessor);
+    assert_eq!(
+        found.first().map(|(node, _)| *node),
+        Some(ids.mia),
+        "a 0.5.x read of the section serves Mia"
     );
-    VectorStoreSection::new(vec![("Document:embedding".to_string(), index)])
-        .serialize()
-        .unwrap()
+    bytes
 }
 
 /// Checks that the vector index of `db` never returns Mia: a search for her
@@ -144,13 +168,13 @@ fn assert_never_mia(db: &GrafeoDB, ids: &Ids, context: &str) {
 /// An open of a database file.
 type Open = fn(&Path) -> grafeo_common::utils::error::Result<GrafeoDB>;
 
-/// Control: every open of a 0.5.x file whose `VectorStore` section links a
-/// document to Mia (outside the index) builds the index from the data, and
-/// a search never returns Mia, also after the migrated file is reopened.
+/// Control: every open of a 0.5.x file whose `VectorStore` section holds
+/// Mia (outside the index) builds the index from the data, and a search
+/// never returns Mia, also after the migrated file is reopened.
 #[test]
-fn a_0_5_file_with_a_link_outside_the_index_never_serves_it() {
+fn a_0_5_file_holding_a_node_outside_the_index_never_serves_it() {
     let ids = ids();
-    let section = section_with_a_link_to_mia(&ids);
+    let section = section_holding_mia(&ids);
     let opens: [(&str, Open); 3] = [
         ("read-write", |path| GrafeoDB::open(path)),
         ("read-only", |path| GrafeoDB::open_read_only(path)),

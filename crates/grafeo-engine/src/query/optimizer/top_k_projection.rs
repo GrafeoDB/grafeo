@@ -194,9 +194,7 @@ fn binds_entity(op: &LogicalOperator, variable: &str) -> bool {
                 || binds_entity(&expand.input, variable)
         }
         LogicalOperator::Filter(filter) => binds_entity(&filter.input, variable),
-        LogicalOperator::Join(join) => {
-            binds_entity(&join.left, variable) || binds_entity(&join.right, variable)
-        }
+        LogicalOperator::Join(join) => join.passed_on().any(|side| binds_entity(side, variable)),
         LogicalOperator::LeftJoin(join) => {
             binds_entity(&join.left, variable) || binds_entity(&join.right, variable)
         }

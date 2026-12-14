@@ -3,7 +3,6 @@
 use crate::execution::chunk::DataChunk;
 use crate::execution::operators::OperatorError;
 use crate::execution::pipeline::{ChunkSizeHint, PushOperator, Sink};
-use crate::execution::selection::SelectionVector;
 
 /// Push-based limit operator.
 ///
@@ -53,14 +52,11 @@ impl PushOperator for LimitPushOperator {
             let should_continue = sink.consume(chunk)?;
             Ok(should_continue && self.passed < self.limit)
         } else {
-            // Need to truncate chunk
             self.passed += remaining;
 
-            // Create selection for first `remaining` rows
-            let selection = SelectionVector::new_all(remaining);
-            let truncated = chunk.filter(&selection);
-
-            sink.consume(truncated)?;
+            // A slice of its selected rows: a breaker's chunk can hold more
+            // rows than a selection vector indexes.
+            sink.consume(chunk.slice(0, remaining))?;
             Ok(false) // Limit reached
         }
     }
@@ -131,11 +127,9 @@ impl PushOperator for SkipPushOperator {
             // Skip first `remaining_to_skip` rows, pass the rest
             self.skipped = self.skip;
 
-            let start = remaining_to_skip;
-            let selection = SelectionVector::from_predicate(chunk_len, |i| i >= start);
-            let passed = chunk.filter(&selection);
-
-            sink.consume(passed)
+            // A slice of its selected rows: a breaker's chunk can hold more
+            // rows than a selection vector indexes.
+            sink.consume(chunk.slice(remaining_to_skip, chunk_len - remaining_to_skip))
         }
     }
 
@@ -186,10 +180,7 @@ impl PushOperator for SkipLimitPushOperator {
 
             // Partial skip
             self.skip.skipped = self.skip.skip;
-            let start = remaining_to_skip;
-            let selection = SelectionVector::from_predicate(chunk_len, |i| i >= start);
-            let passed = chunk.filter(&selection);
-
+            let passed = chunk.slice(remaining_to_skip, chunk_len - remaining_to_skip);
             return self.limit.push(passed, sink);
         }
 
@@ -214,6 +205,7 @@ impl PushOperator for SkipLimitPushOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::selection::SelectionVector;
     use crate::execution::sink::CollectorSink;
     use crate::execution::vector::ValueVector;
     use grafeo_common::types::Value;
@@ -222,6 +214,57 @@ mod tests {
         let v: Vec<Value> = values.iter().map(|&i| Value::Int64(i)).collect();
         let vector = ValueVector::from_values(&v);
         DataChunk::new(vec![vector])
+    }
+
+    /// The integers of the sink's chunks, in order.
+    fn values_of(sink: CollectorSink) -> Vec<i64> {
+        let mut values = Vec::new();
+        for chunk in sink.into_chunks() {
+            let column = chunk.column(0).unwrap();
+            for row in chunk.selected_indices() {
+                match column.get_value(row) {
+                    Some(Value::Int64(value)) => values.push(value),
+                    other => panic!("an integer, got {other:?}"),
+                }
+            }
+        }
+        values
+    }
+
+    /// A skip, a limit and a skip with a limit over one chunk larger than a
+    /// selection vector indexes (a sort's or a grouping's whole output),
+    /// and over a chunk with a selection, give the rows they name.
+    #[test]
+    fn skip_and_limit_cut_a_chunk_of_any_size_at_its_selected_rows() {
+        const ROWS: i64 = 200_000;
+        let big = || create_test_chunk(&(0..ROWS).collect::<Vec<_>>());
+        let odd = || {
+            let mut chunk = create_test_chunk(&(0..20).collect::<Vec<_>>());
+            chunk.set_selection(SelectionVector::from_predicate(20, |row| row % 2 == 1));
+            chunk
+        };
+        let run = |op: &mut dyn PushOperator, chunk: DataChunk| {
+            let mut sink = CollectorSink::new();
+            op.push(chunk, &mut sink).unwrap();
+            op.finalize(&mut sink).unwrap();
+            values_of(sink)
+        };
+
+        assert_eq!(
+            run(&mut SkipPushOperator::new(199_995), big()),
+            (199_995..ROWS).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            run(&mut LimitPushOperator::new(70_000), big()),
+            (0..70_000).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            run(&mut SkipLimitPushOperator::new(199_990, 5), big()),
+            (199_990..199_995).collect::<Vec<_>>()
+        );
+        assert_eq!(run(&mut SkipPushOperator::new(7), odd()), [15, 17, 19]);
+        assert_eq!(run(&mut LimitPushOperator::new(3), odd()), [1, 3, 5]);
+        assert_eq!(run(&mut SkipLimitPushOperator::new(2, 3), odd()), [5, 7, 9]);
     }
 
     #[test]

@@ -245,10 +245,18 @@ impl PathBudget {
     //
     // A table of fewer than 8 entries of 4 bytes or more has 4 or 8 buckets;
     // below the small budget that, not the floor, is what it reserves.
-    fn table_reservation<T>(&self, target: usize) -> Result<usize, OperatorError> {
+    //
+    // Of entries of `size` bytes aligned to `align`, not generic: one copy in
+    // the binary for every table type.
+    fn table_reservation(
+        &self,
+        target: usize,
+        size: usize,
+        align: usize,
+    ) -> Result<usize, OperatorError> {
         let buckets = match target {
-            0..4 if size_of::<T>() >= 4 => 4,
-            4..8 if size_of::<T>() >= 4 => 8,
+            0..4 if size >= 4 => 4,
+            4..8 if size >= 4 => 8,
             _ => (target
                 .checked_mul(8)
                 .ok_or_else(|| self.exceeded(usize::MAX))?
@@ -258,9 +266,9 @@ impl PathBudget {
         }
         .max(self.scaled(MIN_TABLE_BUCKETS));
         buckets
-            .checked_mul(size_of::<T>())
+            .checked_mul(size)
             .and_then(|data| data.checked_add(buckets))
-            .and_then(|data| data.checked_add(align_of::<T>().max(16) + 16))
+            .and_then(|data| data.checked_add(align.max(16) + 16))
             .ok_or_else(|| self.exceeded(usize::MAX))
     }
 
@@ -321,20 +329,40 @@ impl PathBudget {
         self.grow_map(values, additional)
     }
 
+    /// The capacity a table of `len` entries in `capacity` grows to for
+    /// `additional` more, and the bytes charged for it, charged now: the part
+    /// of [`grow_map`](Self::grow_map) and [`grow_set`](Self::grow_set) that
+    /// does not depend on the table's type, so the binary holds it once. Each
+    /// growth counts as a unit of the search's work.
+    #[inline(never)]
+    fn table_step(
+        &mut self,
+        (len, capacity): (usize, usize),
+        additional: usize,
+        (size, align): (usize, usize),
+    ) -> Result<(usize, usize), OperatorError> {
+        self.tick()?;
+        let target = self.growth(len, capacity, additional)?;
+        let reservation = self.table_reservation(target, size, align)?;
+        self.charge(reservation)?;
+        Ok((target, reservation))
+    }
+
     /// Grows `values` for `additional` more, to the doubled capacity, charged
     /// first: a refusal leaves it as it was, and a failed allocation gives the
-    /// charge back. Each growth counts as a unit of the search's work.
+    /// charge back (see [`table_step`](Self::table_step)).
     #[inline(never)]
     fn grow_map<K: Eq + Hash, V>(
         &mut self,
         values: &mut FxHashMap<K, V>,
         additional: usize,
     ) -> Result<(), OperatorError> {
-        self.tick()?;
-        let target = self.growth(values.len(), values.capacity(), additional)?;
-        let reservation = self.table_reservation::<(K, V)>(target)?;
         let old = values.allocation_size();
-        self.charge(reservation)?;
+        let (target, reservation) = self.table_step(
+            (values.len(), values.capacity()),
+            additional,
+            (size_of::<(K, V)>(), align_of::<(K, V)>()),
+        )?;
         if values.try_reserve(target - values.len()).is_err() {
             self.release(reservation);
             return Err(self.exceeded(reservation));
@@ -359,18 +387,19 @@ impl PathBudget {
 
     /// Grows `values` for `additional` more, to the doubled capacity, charged
     /// first: a refusal leaves it as it was, and a failed allocation gives the
-    /// charge back. Each growth counts as a unit of the search's work.
+    /// charge back (see [`table_step`](Self::table_step)).
     #[inline(never)]
     fn grow_set<T: Eq + Hash>(
         &mut self,
         values: &mut FxHashSet<T>,
         additional: usize,
     ) -> Result<(), OperatorError> {
-        self.tick()?;
-        let target = self.growth(values.len(), values.capacity(), additional)?;
-        let reservation = self.table_reservation::<T>(target)?;
         let old = values.allocation_size();
-        self.charge(reservation)?;
+        let (target, reservation) = self.table_step(
+            (values.len(), values.capacity()),
+            additional,
+            (size_of::<T>(), align_of::<T>()),
+        )?;
         if values.try_reserve(target - values.len()).is_err() {
             self.release(reservation);
             return Err(self.exceeded(reservation));
@@ -475,6 +504,29 @@ mod tests {
             crate::execution::operators::path_budget_message(&error).is_some()
         }));
         assert_eq!(values.allocation_size(), 0);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// A growth of a map or a set counts as a unit of the search's work
+    /// before it is sized: past its deadline, the search is refused as timed
+    /// out at its first growth, even one no budget could hold, and nothing is
+    /// allocated or charged.
+    #[test]
+    fn a_table_growth_past_the_deadline_is_refused() {
+        let mut budget = PathBudget::new(1 << 20, Some(Instant::now()));
+        let mut set = FxHashSet::<usize>::default();
+        assert!(matches!(
+            budget.reserve_set(&mut set, usize::MAX),
+            Err(OperatorError::Timeout)
+        ));
+        assert_eq!(set.allocation_size(), 0);
+        let mut budget = PathBudget::new(1 << 20, Some(Instant::now()));
+        let mut map = FxHashMap::<usize, usize>::default();
+        assert!(matches!(
+            budget.reserve_map(&mut map, usize::MAX),
+            Err(OperatorError::Timeout)
+        ));
+        assert_eq!(map.allocation_size(), 0);
         assert_eq!(budget.used(), 0);
     }
 

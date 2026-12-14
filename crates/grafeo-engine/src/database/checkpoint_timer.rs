@@ -122,11 +122,16 @@ pub(super) struct Job {
     /// The size a WAL segment grows to: after a failed checkpoint the size
     /// trigger waits for this much more log.
     pub segment_bytes: u64,
-    /// Without a WAL: whether a commit with changes came after the last
-    /// checkpoint. An interval tick without one writes nothing, so a
-    /// read-only workload never checkpoints. `None` with a WAL, whose
-    /// position tells.
+    /// Whether there is something to save: what the close would save (log
+    /// records past the last checkpoint, or a change no checkpoint covers,
+    /// the open's own included). An interval tick without it writes nothing,
+    /// so a read-only workload never checkpoints, and the arming starts the
+    /// thread at once with it. `None` in tests, where the log's position
+    /// tells.
     pub changed: Option<Box<dyn Fn() -> bool + Send>>,
+    /// Reclaims the store's waiting deleted rows, when its ledger passes half
+    /// its bound (#660): the thread's second wake reason. `None` in tests.
+    pub reclaim: Option<Box<dyn Fn() + Send>>,
 }
 
 /// What wakes the thread, under the lock the thread checks it with: a wake
@@ -138,6 +143,8 @@ struct Wake {
     signaled: bool,
     /// `stop()` was called.
     shutdown: bool,
+    /// The store's waiting deleted rows passed half their bound.
+    reclaim: bool,
 }
 
 /// The thread's condition variable and what it waits for.
@@ -283,6 +290,20 @@ impl Lazy {
         }
     }
 
+    /// The store's waiting rows passed half their bound: a running thread is
+    /// signaled, a waiting timer starts its thread, which reclaims first.
+    fn reclaim(self: &Arc<Self>) {
+        // Set before the start, so the thread's first wait finds it.
+        self.signal.wake.lock().reclaim = true;
+        let phase = self.phase.lock();
+        if matches!(*phase, Phase::Running(..)) {
+            drop(phase);
+            self.signal.condvar.notify_one();
+        } else {
+            self.start_locked(phase, false);
+        }
+    }
+
     /// Starts the thread if it waits for work and the timer is not stopped;
     /// nothing otherwise. It spawns the thread and returns: it never waits for
     /// a checkpoint.
@@ -370,10 +391,13 @@ impl CheckpointTimer {
         // Work already waiting starts the thread at once: a log past the size
         // mark, or, with an interval, changes since the last checkpoint.
         let unflushed = triggers.interval.is_some()
-            && job
-                .log
-                .as_deref()
-                .is_some_and(|log| log.end_lsn() > log.checkpoint_lsn());
+            && match &job.changed {
+                Some(changed) => changed(),
+                None => job
+                    .log
+                    .as_deref()
+                    .is_some_and(|log| log.end_lsn() > log.checkpoint_lsn()),
+            };
         let crossed = match (&job.log, mark) {
             (Some(log), Some(mark)) => log.arm_wake(mark),
             _ => false,
@@ -400,6 +424,17 @@ impl CheckpointTimer {
         Arc::new(move || {
             if let Some(lazy) = lazy.upgrade() {
                 lazy.start();
+            }
+        })
+    }
+
+    /// What the store's ledger calls past half its bound (#660): the thread
+    /// reclaims, started if it was not.
+    pub(super) fn reclaimer(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let lazy = Arc::downgrade(&self.lazy);
+        Arc::new(move || {
+            if let Some(lazy) = lazy.upgrade() {
+                lazy.reclaim();
             }
         })
     }
@@ -478,12 +513,19 @@ impl Run<'_> {
     }
 
     /// Parks until a commit takes the WAL past the mark or the interval
-    /// passes: `false` when the thread is to exit.
+    /// passes, reclaiming when asked meanwhile: `false` when the thread is to
+    /// exit.
     fn wait(&self, state: &State) -> bool {
         let mut wake = self.signal.wake.lock();
         loop {
             if wake.shutdown {
                 return false;
+            }
+            if std::mem::take(&mut wake.reclaim) {
+                if let Some(reclaim) = &self.job.reclaim {
+                    parking_lot::MutexGuard::unlocked(&mut wake, reclaim);
+                }
+                continue;
             }
             if wake.signaled {
                 wake.signaled = false;
@@ -550,6 +592,9 @@ impl Run<'_> {
             }
 
             self.shared.counts.attempts.fetch_add(1, Ordering::AcqRel);
+            // A test that drops the database while this thread works pauses here, holding no
+            // lock (a no-op without crash injection).
+            grafeo_common::testing::pause::maybe_pause("checkpoint_timer:before_checkpoint");
             let result = (self.job.checkpoint)();
             let now = Instant::now();
             let next_mark = match result {
@@ -695,6 +740,7 @@ mod tests {
             log: Some(Box::new(Arc::clone(log))),
             segment_bytes: SEGMENT,
             changed: None,
+            reclaim: None,
         }
     }
 
@@ -760,6 +806,40 @@ mod tests {
             );
             assert_eq!((wakes(&shared), attempts(&shared)), (0, 0));
         }
+    }
+
+    /// A reclaim wake starts a waiting timer's thread, which reclaims without a
+    /// checkpoint; a running thread reclaims again; a stopped timer ignores it.
+    #[test]
+    fn a_reclaim_wake_reclaims_on_the_thread_without_a_checkpoint() {
+        let (log, failing): (Arc<FakeLog>, _) = (Arc::default(), Arc::default());
+        let reclaims = Arc::new(AtomicU64::new(0));
+        let mut job = job(&log, &failing, false);
+        let counted = Arc::clone(&reclaims);
+        job.reclaim = Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        let shared = shared();
+        let counts = Arc::clone(&shared.counts);
+        let mut timer = CheckpointTimer::arm(
+            CheckpointTriggers::none().with_wal_bytes(LIMIT),
+            job,
+            shared,
+        );
+        assert!(!timer.is_running(), "no work, no thread");
+        let reclaim = timer.reclaimer();
+        reclaim();
+        wait_until("the first reclamation", || {
+            reclaims.load(Ordering::SeqCst) == 1
+        });
+        assert!(timer.is_running());
+        reclaim();
+        wait_until("the second", || reclaims.load(Ordering::SeqCst) == 2);
+        assert_eq!(counts.attempts.load(Ordering::SeqCst), 0, "no checkpoint");
+        timer.stop();
+        reclaim();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(reclaims.load(Ordering::SeqCst), 2, "stopped");
     }
 
     /// A timer armed below its mark starts no thread; the crossing starts it,

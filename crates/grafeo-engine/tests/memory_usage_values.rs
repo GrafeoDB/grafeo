@@ -5,8 +5,9 @@
 //! embeddings were reported as about 4.6 MB. Each test here writes one kind
 //! of value to 2,000 nodes and checks that the node property bytes grow by
 //! at least what the values hold and at most that plus two slots per row
-//! and 64 KiB, in memory and in a reopened file, and that the parts of the
-//! breakdown add up to its totals, each byte counted once.
+//! and 64 KiB in memory, that a reopened file counts the chunks it holds
+//! encoded, which a read keeps, and that the parts of the breakdown add up
+//! to its totals, each byte counted once.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main memory_usage_values::
@@ -119,8 +120,10 @@ fn memory_usage_counts_every_value_kind_in_memory() {
     }
 }
 
-/// After a reopen the values are read back from the file: once every value
-/// was read, they are counted as in memory.
+/// After a reopen the values stay as the file's chunks, which a read of
+/// every value keeps: the count is what the chunks hold (equal to the
+/// store's walk), more than nothing and no more than the values and the
+/// slack, and the read does not move it.
 #[cfg(all(feature = "grafeo-file", feature = "wal"))]
 #[test]
 fn memory_usage_counts_every_value_kind_after_a_reopen() {
@@ -133,10 +136,25 @@ fn memory_usage_counts_every_value_kind_after_a_reopen() {
         drop(db);
 
         let db = GrafeoDB::open(&path).unwrap();
+        let what = format!("{kind} after a reopen");
+        let cold = db.memory_usage().store.node_properties_bytes;
+        let slack = 2 * ROWS * size_of::<Value>() + 64 * 1024;
+        assert!(
+            cold > 0 && cold <= payload + slack,
+            "{what}: {cold} property bytes for {payload} bytes of values (slack {slack})"
+        );
         let read = db.execute("MATCH (n:K) RETURN n.p").unwrap();
         assert_eq!(read.rows().len(), ROWS, "{kind}");
         let usage = db.memory_usage();
-        assert_counted(&usage, 0, payload, &format!("{kind} after a reopen"));
+        assert_eq!(
+            usage.store.node_properties_bytes, cold,
+            "{what}: a read keeps the chunks encoded"
+        );
+        let (walked, ..) = db.store().unwrap().memory_breakdown();
+        assert_eq!(
+            usage.store.node_properties_bytes, walked.node_properties_bytes,
+            "{what}: the count is what the store holds"
+        );
         assert_sums(&usage, kind);
         db.close().unwrap();
     }

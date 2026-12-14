@@ -11,5 +11,6 @@
 //! this crate. A file that needs a process of its own, or a build with few features,
 //! is a `[[test]]` entry in `Cargo.toml` instead, with a comment saying why.
 
+mod json_entity_references;
 mod json_special_floats;
 mod json_temporal_tags;

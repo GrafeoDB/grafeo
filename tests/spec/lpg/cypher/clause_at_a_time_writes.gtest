@@ -1,0 +1,33 @@
+# A Cypher write clause finishes for every row before the next clause reads
+#
+# openCypher runs a query clause by clause: a CREATE has made its writes for
+# every incoming row before a later clause reads the graph. A second CREATE
+# whose properties count what the first one created therefore sees all of
+# the first CREATE's nodes, on every row.
+
+meta:
+  language: cypher
+  model: lpg
+  section: clauses
+  title: Clause-at-a-time writes
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: a_second_create_counts_every_node_the_first_one_made
+    xfail:
+      spec: "openCypher: a CREATE finishes for every row before a later clause reads the graph"
+      issue: "#808"
+    setup:
+      - "CREATE (:H)"
+      - |
+        MATCH (h:H) UNWIND [1, 2] AS i
+        CREATE (h)-[:R]->(:A)
+        CREATE (:B {n: COUNT { (h)-->(:A) }})
+    query: "MATCH (b:B) RETURN b.n AS n ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [2]

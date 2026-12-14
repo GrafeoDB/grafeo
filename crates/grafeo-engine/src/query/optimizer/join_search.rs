@@ -687,7 +687,7 @@ fn foreign_condition(
 }
 
 /// Whether a filter in `op` may raise, the checks made to close a cycle aside: they
-/// compare two nodes.
+/// compare an element the pattern finds with one bound before.
 fn holds_raising_filter(op: &LogicalOperator, closing_names: &HashSet<String>) -> bool {
     let closes_a_cycle = |conjunct: &LogicalExpression| {
         compared_variables(conjunct)

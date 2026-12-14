@@ -232,6 +232,9 @@ pub struct Wal {
     /// Where the last sync marker starts and ends (both 0 before the first).
     marker_start_lsn: AtomicU64,
     marker_end_lsn: AtomicU64,
+    /// A log position the log's user keeps here in memory: see
+    /// [`set_mark`](Self::set_mark).
+    mark: AtomicU64,
     poisoned: AtomicBool,
     poison_reason: Mutex<Option<String>>,
     /// The writer switched to a new segment whose name may not be durable
@@ -357,6 +360,7 @@ impl Wal {
             marker_due: AtomicBool::new(false),
             marker_start_lsn: AtomicU64::new(0),
             marker_end_lsn: AtomicU64::new(0),
+            mark: AtomicU64::new(u64::MAX),
             poisoned: AtomicBool::new(false),
             poison_reason: Mutex::new(None),
             directory_sync_due: AtomicBool::new(false),
@@ -623,6 +627,25 @@ impl Wal {
     #[must_use]
     pub fn end_lsn(&self) -> u64 {
         self.end_lsn.load(Ordering::Acquire)
+    }
+
+    /// Sets the mark: a log position the log's user keeps with the log, in
+    /// memory only (the engine: the end of the last group that reports
+    /// change events). It is `u64::MAX`, past every position, until set.
+    pub fn set_mark(&self, lsn: u64) {
+        self.mark.store(lsn, Ordering::Release);
+    }
+
+    /// Raises the mark (see [`set_mark`](Self::set_mark)) to `lsn`; a lower
+    /// one leaves it.
+    pub fn raise_mark(&self, lsn: u64) {
+        self.mark.fetch_max(lsn, Ordering::AcqRel);
+    }
+
+    /// The mark (see [`set_mark`](Self::set_mark)).
+    #[must_use]
+    pub fn mark(&self) -> u64 {
+        self.mark.load(Ordering::Acquire)
     }
 
     /// The end of the last group known to be durable.

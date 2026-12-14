@@ -59,6 +59,15 @@ def test_son_of_anton_was_trained_on_anton(loaded):
     assert rows == ["anton"]
 
 
+def test_raviga_owns_fiona(loaded):
+    rows = column(
+        loaded,
+        "MATCH (:Company {key: 'raviga'})-[:OWNS]->(n) RETURN n.key AS v",
+        "v",
+    )
+    assert rows == ["fiona"]
+
+
 def test_hooli_ceos_in_order(loaded):
     rows = list(
         loaded.execute(

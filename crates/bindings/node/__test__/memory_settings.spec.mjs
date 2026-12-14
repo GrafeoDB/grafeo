@@ -15,7 +15,7 @@ const MIB = 1024 * 1024
 const BATCH = `UNWIND range(1, 1024) AS i INSERT (:Fill {text: '${'x'.repeat(1000)}'})`
 
 async function count(db, label) {
-  return (await db.execute(`MATCH (n:${label}) RETURN n`)).toArray().length
+  return (await db.execute(`MATCH (n:${label}) RETURN count(n) AS c`)).toArray()[0].c
 }
 
 describe('memory settings', () => {

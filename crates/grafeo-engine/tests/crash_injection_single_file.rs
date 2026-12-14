@@ -54,7 +54,7 @@ fn sidecar_wal_path(path: &std::path::Path) -> std::path::PathBuf {
 /// snapshot and lets commits go on, the file manager writes the new image
 /// (its chunks, a sync, the header, the trim), then the flush removes the
 /// segment the image covers.
-const CHECKPOINT_POINTS: [&str; 16] = [
+const CHECKPOINT_POINTS: [&str; 17] = [
     "flush:before_serialize",
     "wal:after_segment_create",
     "wal:after_segment_header",
@@ -65,6 +65,7 @@ const CHECKPOINT_POINTS: [&str; 16] = [
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "flush:after_write",
     "flush:before_remove_segments",
@@ -76,7 +77,7 @@ const CHECKPOINT_POINTS: [&str; 16] = [
 /// The crash points of `close()` with the WAL enabled (in `NoSync` mode, so
 /// no background flusher syncs first): the sync of the WAL and its sync
 /// marker, the checkpoint's, then the removal of the sidecar WAL.
-const CLOSE_POINTS: [&str; 20] = [
+const CLOSE_POINTS: [&str; 21] = [
     "wal:before_sync",
     "wal:after_sync",
     "wal:after_frame",
@@ -96,6 +97,7 @@ const CLOSE_POINTS: [&str; 20] = [
     CHECKPOINT_POINTS[13],
     CHECKPOINT_POINTS[14],
     CHECKPOINT_POINTS[15],
+    CHECKPOINT_POINTS[16],
     "close:before_remove_sidecar_wal",
 ];
 
@@ -240,7 +242,9 @@ fn a_panic_at_each_point_of_a_checkpoint_leaves_a_usable_database() {
             CHECKPOINT_POINTS.len()
         );
 
-        // The drop closes the database, which completes a checkpoint.
+        // The drop closes the database, which completes a checkpoint; the file and its lock go
+        // with the last holder, the session.
+        drop(session);
         drop(db);
 
         // Reopen: every write is there
@@ -577,13 +581,14 @@ fn wal_disabled_crash_during_checkpoint_recovers() {
 
 /// The crash points of `close()` with the WAL disabled: the checkpoint's
 /// without the WAL mark, then the removal of the (absent) sidecar WAL.
-const WAL_DISABLED_CLOSE_POINTS: [&str; 9] = [
+const WAL_DISABLED_CLOSE_POINTS: [&str; 10] = [
     "flush:before_serialize",
     "flush:after_rotate",
     "flush:after_snapshot",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "flush:after_write",
     "close:before_remove_sidecar_wal",

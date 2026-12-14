@@ -422,13 +422,11 @@ impl FactorizedChunk {
     }
 
     /// The next rows of the flat form from where `cursor` stands, at most
-    /// `max_rows` of them, as one chunk; `None` once every row was given. A
-    /// chunk's selection holds at most [`SelectionVector::MAX_CAPACITY`]
-    /// rows, and the product of a node with many neighbors can hold more,
-    /// so an operator gives its flat rows a chunk at a time rather than as
-    /// one [`flatten`](Self::flatten).
-    ///
-    /// [`SelectionVector::MAX_CAPACITY`]: crate::execution::SelectionVector::MAX_CAPACITY
+    /// `max_rows` of them, as one chunk; `None` once every row was given. The
+    /// product of a node with many neighbors can hold far more rows than the
+    /// next operator needs at once, so an operator gives its flat rows a
+    /// chunk at a time rather than as one [`flatten`](Self::flatten), which
+    /// would hold them all.
     pub fn flatten_next(&self, cursor: &mut FlattenCursor, max_rows: usize) -> Option<DataChunk> {
         let max_rows = max_rows.max(1);
         let mut rows = match cursor.position.take() {

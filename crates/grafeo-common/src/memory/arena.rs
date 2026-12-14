@@ -40,6 +40,8 @@ pub enum AllocError {
         /// What the ids number, for the message.
         what: &'static str,
     },
+    /// A named graph was asked to create a graph: graphs are not nested.
+    NestedGraph,
 }
 
 impl fmt::Display for AllocError {
@@ -59,6 +61,7 @@ impl fmt::Display for AllocError {
                     "every {what} id was given out, so no {what} can be created"
                 )
             }
+            Self::NestedGraph => write!(f, "a named graph holds no graphs of its own"),
         }
     }
 }
@@ -77,7 +80,9 @@ impl From<AllocError> for crate::Error {
             AllocError::InvalidAlignment(align) => crate::Error::Internal(format!(
                 "alignment must be a non-zero power of two, got {align}"
             )),
-            AllocError::IdsExhausted { .. } => crate::Error::InvalidValue(e.to_string()),
+            AllocError::IdsExhausted { .. } | AllocError::NestedGraph => {
+                crate::Error::InvalidValue(e.to_string())
+            }
         }
     }
 }

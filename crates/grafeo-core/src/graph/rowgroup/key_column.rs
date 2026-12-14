@@ -21,13 +21,17 @@ use crate::execution::operators::value_utils::{EqualAcrossKinds, ValueKinds, hol
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use grafeo_common::storage::{decode_value, encoded_str};
 use grafeo_common::types::{ArcStr, NodeId, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use smallvec::{SmallVec, smallvec};
 
 use super::bitset::Bitset;
-use super::column::{ColdRows, ColumnRead, HotRows, HotValues};
+use super::column::{
+    ChunkRead, ColdRows, ColumnRead, HotRows, HotValues, strings_might_start_with,
+};
 use super::index::MaybeEqual;
+use super::residency::{Missing, ReadError};
 use super::slots::GroupRows;
 use super::{Inner, LabelIds, ROWS_PER_GROUP, Read};
 use crate::codec::column_chunk::{DictView, ZoneMap, bits_among};
@@ -84,11 +88,19 @@ struct DecodedChunk {
     values: KeptValues,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many values a compare in place built on this thread, for the tests of its cost.
+    static VALUES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A cold chunk's values as a read compares them.
 #[derive(Debug)]
 enum KeptValues {
     /// Its dictionary, with the entries found.
     Dict(DictView),
+    /// Its values, encoded, compared one by one in place.
+    Encoded(ColdRows),
     /// Its values, by offset, compared one by one.
     Decoded(Vec<(u32, Value)>),
 }
@@ -127,6 +139,22 @@ impl KeyColumnQuery {
             decoded: None,
             ids: None,
             equal: EqualAcrossKinds::False,
+        }
+    }
+
+    /// A read of `property`'s column for the strings that start with `prefix`, by their bytes, as
+    /// `STARTS WITH` compares: a value of another kind starts with nothing.
+    #[must_use]
+    pub fn starting_with(
+        required: &[&str],
+        one_of: &[&str],
+        except: &[&str],
+        property: &str,
+        prefix: ArcStr,
+    ) -> Self {
+        Self {
+            targets: Some(Targets::starting_with(prefix)),
+            ..Self::new(required, one_of, except, property, Vec::new())
         }
     }
 
@@ -184,6 +212,8 @@ struct Targets {
     number_keys: bool,
     /// Whether every key is a string.
     string_keys: bool,
+    /// The prefix a `STARTS WITH` read finds strings by, in place of keys.
+    prefix: Option<ArcStr>,
     finders: OnceLock<Vec<MaybeEqual>>,
     forms: OnceLock<NumberForms>,
     strings: OnceLock<Vec<ArcStr>>,
@@ -216,10 +246,25 @@ impl Targets {
             values,
             number_keys,
             string_keys,
+            prefix: None,
             finders: OnceLock::new(),
             forms: OnceLock::new(),
             strings: OnceLock::new(),
         })
+    }
+
+    /// What finds the strings that start with `prefix`, and nothing else: no number, and no key
+    /// to find otherwise.
+    fn starting_with(prefix: ArcStr) -> Self {
+        Self {
+            values: Vec::new(),
+            number_keys: false,
+            string_keys: true,
+            prefix: Some(prefix),
+            finders: OnceLock::new(),
+            forms: OnceLock::new(),
+            strings: OnceLock::new(),
+        }
     }
 
     fn finders(&self) -> &[MaybeEqual] {
@@ -346,8 +391,11 @@ impl Targets {
         }
     }
 
-    /// Whether `text` is one of the string keys.
+    /// Whether `text` is one of the string keys, or starts with the prefix.
     fn is_a_key(&self, text: &[u8]) -> bool {
+        if let Some(prefix) = &self.prefix {
+            return text.starts_with(prefix.as_bytes());
+        }
         match self.strings() {
             [] => false,
             // Keys that share their start, as ids do, differ at their end.
@@ -371,6 +419,24 @@ impl Targets {
         }
     }
 
+    /// Whether the value encoded at `pos` of `data` is found, as [`finds`](Self::finds) says: a
+    /// string by its bytes, with nothing built. Clears `exact` for one found other than exactly.
+    fn finds_encoded(&self, data: &[u8], pos: usize, exact: &mut bool) -> bool {
+        if let Some(text) = encoded_str(data, pos) {
+            return self.is_a_key(text);
+        }
+        if self.prefix.is_some() {
+            return false;
+        }
+        #[cfg(test)]
+        VALUES_BUILT.with(|built| built.set(built.get() + 1));
+        decode_value(data, &mut pos.clone()).is_ok_and(|value| {
+            let found = self.finds(&value);
+            *exact &= !found || self.is_exact(&value);
+            found
+        })
+    }
+
     /// Whether a dictionary's entry, a string by its bytes, is found.
     fn entry_is_found(&self, entry: &[u8]) -> bool {
         self.is_a_key(entry)
@@ -391,7 +457,10 @@ impl Targets {
                 .floats
                 .iter()
                 .any(|target| hot.might_equal(&Value::Float64(f64::from_bits(*target)))),
-            HotValues::String(_) => hot.might_hold_a_string_of(self.strings()),
+            HotValues::String(_) => match &self.prefix {
+                Some(prefix) => hot.might_hold_a_string_starting_with(prefix),
+                None => hot.might_hold_a_string_of(self.strings()),
+            },
             HotValues::Other => true,
         }
     }
@@ -411,7 +480,10 @@ impl Targets {
                     target.is_nan() || (*min..=*max).contains(&target)
                 })
             }
-            ZoneMap::Strings(zone) => !self.strings().iter().any(|string| zone.may_hold(string)),
+            ZoneMap::Strings(zone) => match &self.prefix {
+                Some(prefix) => !strings_might_start_with(zone, prefix.as_bytes()),
+                None => !self.strings().iter().any(|string| zone.may_hold(string)),
+            },
             ZoneMap::Values(..) => false,
         }
     }
@@ -486,7 +558,7 @@ impl Targets {
         mut scoped: Vec<u64>,
         answer: &mut KeyColumnGroup,
         decoded: &mut Option<DecodedChunk>,
-    ) -> Result<Option<Vec<u64>>> {
+    ) -> std::result::Result<Option<Vec<u64>>, ChunkRead> {
         let mut found = vec![0_u64; GROUP_WORDS];
         let mut any = false;
         for chunk in chunks {
@@ -518,10 +590,8 @@ impl Targets {
                     continue;
                 }
                 let scope = |word: usize| chunk_scope(&scoped, first, word);
-                let point = chunk.point();
-                if let Some(point) = point
-                    && in_scope * point.rows_per_point_read() < rows.len()
-                {
+                let point = chunk.point()?;
+                if in_scope * point.rows_per_point_read() < rows.len() {
                     for (word, at) in (0..rows.len().div_ceil(64)).zip((0_u32..).step_by(64)) {
                         let mut bits = scope(word);
                         while bits != 0 {
@@ -540,12 +610,10 @@ impl Targets {
                     continue;
                 }
                 let mut numbers_found = false;
-                let read = point.and_then(|point| {
-                    let forms = self.forms();
-                    point.find_numbers(&forms.integers, &forms.floats, scope, |offset| {
-                        hit(offset);
-                        numbers_found = true;
-                    })
+                let forms = self.forms();
+                let read = point.find_numbers(&forms.integers, &forms.floats, scope, |offset| {
+                    hit(offset);
+                    numbers_found = true;
                 });
                 if let Some(read) = read {
                     answer.compared += read;
@@ -555,6 +623,8 @@ impl Targets {
                 let dict = chunk.dict(|entry| self.entry_is_found(entry))?;
                 let values = match dict {
                     Some(view) => KeptValues::Dict(view),
+                    // Only a body of encoded values knows its kinds.
+                    None if point.value_kinds().is_some() => KeptValues::Encoded(chunk.clone()),
                     None => KeptValues::Decoded(chunk.decode()?.values),
                 };
                 *decoded = Some(DecodedChunk {
@@ -582,6 +652,20 @@ impl Targets {
                     // An entry found is a string key, which is exactly `=`.
                     answer.compared +=
                         view.find_codes(|word| chunk_scope(&scoped, first, word), hit);
+                }
+                KeptValues::Encoded(kept_rows) => {
+                    let rows = |row: usize| u32::try_from(row - first).unwrap_or(u32::MAX);
+                    let mut exact = true;
+                    answer.compared += kept_rows
+                        .point()?
+                        .find_in_values(
+                            rows(start)..rows(span.end),
+                            |word| chunk_scope(&scoped, first, word),
+                            |data, pos| self.finds_encoded(data, pos, &mut exact),
+                            hit,
+                        )
+                        .unwrap_or(0);
+                    answer.exact &= exact;
                 }
                 KeptValues::Decoded(values) => {
                     let from =
@@ -654,20 +738,18 @@ fn words_to_read(within: Option<&[&Bitset]>, words: Range<usize>, mut read: impl
 }
 
 /// The bits of word `word` of `values` whose key is among `targets`, sorted. A column's values
-/// start at a vector and end at its highest row with a value, so a word below the start holds
-/// none and the last word may be short.
+/// are a page per vector, each up to its highest row with a value, so a word in a vector
+/// without a page holds none and the last word of a page may be short.
 fn among<T: Copy, K: Copy + Ord>(
     values: &GroupRows<T>,
     word: usize,
     targets: &[K],
     key: impl Fn(T) -> K,
 ) -> u64 {
-    let Some(rest) = (word * 64)
-        .checked_sub(values.first_row())
-        .and_then(|from| values.as_slice().get(from..))
-    else {
+    let rest = values.run_from(word * 64);
+    if rest.is_empty() {
         return 0;
-    };
+    }
     bits_among(&rest[..rest.len().min(64)], targets, key)
 }
 
@@ -712,7 +794,7 @@ impl Inner {
         query: &mut KeyColumnQuery,
         from: u64,
         read: Read,
-    ) -> Result<KeyColumnGroup> {
+    ) -> std::result::Result<KeyColumnGroup, ReadError> {
         let mut answer = KeyColumnGroup::default();
         let KeyColumnQuery {
             required,
@@ -740,18 +822,22 @@ impl Inner {
             return Ok(answer);
         };
         let base = number * ROWS_PER_GROUP;
+        let versions = group.versions()?;
+        // The first value of a chunk only the file holds that a closure below meets.
+        let mut on_file: Option<Missing> = None;
         answer.end = Some(base + ROWS_PER_GROUP);
         answer.exact = targets.number_keys || targets.string_keys;
         // Built only past the tests below, and outliving what borrows them.
         let (value_chains, label_chains);
-        let bits = |labels: &[u32]| -> SmallVec<[&Bitset; 4]> {
-            labels
-                .iter()
-                .filter_map(|id| group.labels.get(id))
-                .collect()
+        let bits = |labels: &[u32]| -> std::result::Result<SmallVec<[&Bitset; 4]>, Missing> {
+            let mut bits = SmallVec::new();
+            for id in labels {
+                bits.extend(group.label(*id)?);
+            }
+            Ok(bits)
         };
         let (required_bits, one_of_bits, except_bits) =
-            (bits(required), bits(one_of), bits(except));
+            (bits(required)?, bits(one_of)?, bits(except)?);
         // As slices, and the one test as a flag: `in_scope` runs for each word of a group.
         let (required_bits, one_of_bits, except_bits) = (
             required_bits.as_slice(),
@@ -861,14 +947,14 @@ impl Inner {
                         to_compare[word] = scoped & !chained(word, scoped);
                     },
                 );
-                cold_found = targets.compare_chunks(
-                    chunks,
-                    *number,
-                    &mut span,
-                    to_compare,
-                    &mut answer,
-                    decoded,
-                )?;
+                cold_found = targets
+                    .compare_chunks(chunks, *number, &mut span, to_compare, &mut answer, decoded)
+                    .map_err(|read| match read {
+                        ChunkRead::OnFile(chunk) => {
+                            ReadError::from(group.columns.missing(key, chunk))
+                        }
+                        ChunkRead::Invalid(error) => ReadError::from(error),
+                    })?;
                 cold_found.is_some()
             }
         };
@@ -886,12 +972,18 @@ impl Inner {
         } else {
             Some(label_chains.iter().collect())
         };
-        // The labels of the scope, as the view sees a chained row's.
+        // The labels of the scope, as the view sees a chained row's: every label part is in
+        // memory (checked here), so a row's labels read without a miss.
+        if !required.is_empty() || any_of_labels {
+            let _resident = group.label_bitmaps()?;
+        }
         let labels_in_scope = |row: usize| {
             if required.is_empty() && !any_of_labels {
                 return true;
             }
-            let labels = group.labels_at(row, read);
+            let labels = group
+                .labels_at(row, read)
+                .expect("the label parts are in memory: checked above");
             required.iter().all(|label| labels.contains(label))
                 && (!any_of_labels || one_of.iter().any(|label| labels.contains(label)))
         };
@@ -910,17 +1002,22 @@ impl Inner {
                     ColumnRead::Cold(_) => cold_found.as_ref().map_or(0, |found| found[word]),
                 };
                 answer.compared += always.count_ones() as usize;
-                let mut rows = group.versions.visible_word(word, found, read) | always;
+                let mut rows = versions.visible_word(word, found, read) | always;
                 while rows != 0 {
                     let bit = rows.trailing_zeros() as usize;
                     rows &= rows - 1;
                     let row = word * 64 + bit;
                     if always & (1 << bit) != 0 {
-                        if !group.versions.visible(row, read) || !labels_in_scope(row) {
+                        if !versions.visible(row, read) || !labels_in_scope(row) {
                             continue;
                         }
-                        let Some(value) = group.columns.get_at(key, row, read) else {
-                            continue;
+                        let value = match group.columns.get_at(key, row, read) {
+                            Ok(Some(value)) => value,
+                            Ok(None) => continue,
+                            Err(missing) => {
+                                on_file.get_or_insert(missing);
+                                continue;
+                            }
                         };
                         if !targets.finds(&value) {
                             continue;
@@ -931,6 +1028,10 @@ impl Inner {
                 }
             },
         );
+        // A chained row's value in a chunk on file: the read loads it and runs again.
+        if let Some(missing) = on_file.take() {
+            return Err(missing.into());
+        }
         // Where `=` raises across kinds, a row of the scope the view sees whose value is of another
         // kind than the keys' fails the read, as the scan's `=` would meet it. A column of the
         // keys' one kind has such a value only in a chain.
@@ -955,12 +1056,19 @@ impl Inner {
                         let bit = rows.trailing_zeros() as usize;
                         rows &= rows - 1;
                         let row = word * 64 + bit;
-                        if !group.versions.visible(row, read)
+                        if !versions.visible(row, read)
                             || (labels_chained & (1 << bit) != 0 && !labels_in_scope(row))
                         {
                             continue;
                         }
-                        if let Some(value) = group.columns.get_at(key, row, read)
+                        let value = match group.columns.get_at(key, row, read) {
+                            Ok(value) => value,
+                            Err(missing) => {
+                                on_file.get_or_insert(missing);
+                                return;
+                            }
+                        };
+                        if let Some(value) = value
                             && !value.is_null()
                             && ValueKinds::of(&value) != keys
                         {
@@ -970,8 +1078,11 @@ impl Inner {
                     }
                 },
             );
+            if let Some(missing) = on_file {
+                return Err(missing.into());
+            }
             if let Some(found) = met {
-                return Err(targets.not_comparable(&found));
+                return Err(targets.not_comparable(&found).into());
             }
         }
         Ok(answer)
@@ -1289,7 +1400,7 @@ mod tests {
     fn hot(pool: &[Value], layout: &[Chunk]) -> Columns {
         let mut columns = Columns::default();
         for (row, value) in rows_of(pool, layout) {
-            columns.set(KEY, row, &value);
+            columns.set(KEY, row, &value).unwrap();
         }
         columns
     }
@@ -1564,6 +1675,133 @@ mod tests {
                     rows.len()
                 );
             }
+        }
+    }
+
+    /// A `STARTS WITH` read finds exactly the strings in scope that start with the prefix, by their
+    /// bytes, cold (dictionaries, encoded values, numbers, zone maps cut or whole) and hot, and calls
+    /// its answer exact.
+    #[test]
+    fn a_prefix_read_finds_the_strings_that_start_with_it() {
+        let long = "a".repeat(20);
+        let mut pools = pools();
+        pools.push((
+            "multibyte",
+            ["Zürich", "Zug", "東京", "東", "Z", "", "Zürichsee"]
+                .map(string)
+                .to_vec(),
+        ));
+        pools.push((
+            "past the zone's cut",
+            (0..40).map(|i| string(&format!("{long}{i:02}"))).collect(),
+        ));
+        pools.push((
+            "mixed text",
+            vec![
+                string("Hooli 300"),
+                Value::Int64(300),
+                string("Hooli"),
+                Value::Float64(3.0),
+                string("Pied Piper"),
+            ],
+        ));
+        let prefixes = [
+            String::new(),
+            "name-".to_string(),
+            "name-1".to_string(),
+            "name-299".to_string(),
+            "Am".to_string(),
+            "Amsterdam".to_string(),
+            "Amsterdamx".to_string(),
+            "42".to_string(),
+            "Zü".to_string(),
+            "東".to_string(),
+            "Zürichsee!".to_string(),
+            format!("{long}1"),
+            format!("{long}39"),
+            format!("{long}4"),
+            "a".repeat(17),
+            "b".to_string(),
+            "Hooli".to_string(),
+            "\u{10FFFF}".to_string(),
+        ];
+        for (pool_name, pool) in &pools {
+            for (layout_name, layout) in layouts() {
+                for (scope_name, scope) in scopes() {
+                    let rows = rows_of(pool, &layout);
+                    for prefix in &prefixes {
+                        let name = format!("{pool_name}, {layout_name}, {scope_name}, {prefix:?}");
+                        let wanted: Vec<usize> = rows
+                            .iter()
+                            .filter(|(row, value)| {
+                                scope[row / 64] & (1 << (row % 64)) != 0
+                                    && value
+                                        .as_str()
+                                        .is_some_and(|text| text.starts_with(prefix.as_str()))
+                            })
+                            .map(|(row, _)| *row)
+                            .collect();
+                        let targets = Targets::starting_with(super::ArcStr::from(prefix.as_str()));
+
+                        let (found, _, exact) = read_cold(&targets, &cold(pool, &layout), &scope);
+                        assert_eq!(found, wanted, "cold: {name}");
+                        assert!(exact, "cold, exact: {name}");
+
+                        let columns = hot(pool, &layout);
+                        let Some(ColumnRead::Hot(hot)) = columns.read(KEY) else {
+                            panic!("{name}: a hot column");
+                        };
+                        let mut words = vec![0_u64; GROUP_WORDS];
+                        let mut exact = true;
+                        if targets.may_be_in(&hot) {
+                            for word in 0..GROUP_WORDS {
+                                let to_compare = scope[word] & hot.present().word(word);
+                                words[word] =
+                                    targets.found_in_word(&hot, word, to_compare, &mut exact);
+                            }
+                        }
+                        assert_eq!(set_rows(&words), wanted, "hot: {name}");
+                        assert!(exact, "hot, exact: {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A chunk of strings and integers holds encoded values, not a dictionary: a string key reads
+    /// each string in place, and only the integers are built.
+    #[test]
+    fn a_mixed_chunk_compares_its_strings_in_place() {
+        let pool = [
+            string("Hooli 300"),
+            Value::Int64(300),
+            string("Pied Piper"),
+            string("Hooli 30"),
+        ];
+        let targets = Targets::new(vec![string("Hooli 300")]).unwrap();
+        for (layout, held, built) in [
+            (chunk(0, 300, 1), 300, 75),
+            (chunk(0, 300, 3), 100, 25),
+            (chunk(61, 239, 5), 48, 12),
+        ] {
+            let rows = rows_of(&pool, &[layout]);
+            assert_eq!(rows.len(), held);
+            super::VALUES_BUILT.with(|count| count.set(0));
+            let (found, compared, exact) =
+                read_cold(&targets, &cold(&pool, &[layout]), &[u64::MAX; GROUP_WORDS]);
+            let wanted: Vec<usize> = rows
+                .iter()
+                .filter(|(_, value)| *value == string("Hooli 300"))
+                .map(|(row, _)| *row)
+                .collect();
+            assert_eq!(found, wanted, "first row {}", layout.first);
+            assert_eq!(compared, held);
+            assert!(exact);
+            assert_eq!(
+                super::VALUES_BUILT.with(std::cell::Cell::get),
+                built,
+                "only the integers"
+            );
         }
     }
 

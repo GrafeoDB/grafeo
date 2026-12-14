@@ -220,7 +220,7 @@ impl PushOperator for SortPushOperator {
             for col_idx in 0..num_cols {
                 let val = chunk
                     .column(col_idx)
-                    .and_then(|c| c.get_value(i))
+                    .and_then(|c| c.kept_value(i))
                     .unwrap_or(Value::Null);
                 if counts {
                     bytes = bytes.saturating_add(val.estimated_size_bytes());
@@ -376,6 +376,8 @@ pub struct SpillableSortPushOperator {
     spill_manager: Option<Arc<SpillManager>>,
     /// The sorted runs, in input order (from the first spill).
     runs: Option<SortedRuns<GqlRowOrder>>,
+    /// What it spilled, for `PROFILE`.
+    spilled: super::spill_state::Spilled,
     /// Threshold to trigger spill (row count, used by fallback mode).
     spill_threshold: usize,
     /// Memory context for pressure-aware spilling.
@@ -407,6 +409,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: None,
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: DEFAULT_SPILL_THRESHOLD,
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -427,6 +430,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: Some(manager),
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: threshold,
             memory_ctx: None,
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -463,6 +467,7 @@ impl SpillableSortPushOperator {
             temporal: TemporalComparison::TypesApart,
             spill_manager: None,
             runs: None,
+            spilled: super::spill_state::Spilled::default(),
             spill_threshold: DEFAULT_SPILL_THRESHOLD,
             memory_ctx: Some(ctx),
             grant: crate::execution::memory::OperatorGrant::default(),
@@ -537,6 +542,10 @@ impl SpillableSortPushOperator {
     ///
     /// Without one it does nothing (the caller's limit check then refuses).
     fn spill_buffer(&mut self) -> Result<(), OperatorError> {
+        // Nothing to write: no run, and nothing for the profile to count.
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
         // Get SpillManager: prefer memory_ctx, fall back to self.spill_manager
         let manager = self
             .memory_ctx
@@ -548,6 +557,7 @@ impl SpillableSortPushOperator {
             return Ok(()); // No spilling configured
         };
 
+        self.spilled.add(self.estimated_bytes);
         // A stable sort: ties keep input order within the run.
         let keys = &self.keys;
         let temporal = self.temporal;
@@ -602,7 +612,7 @@ impl PushOperator for SpillableSortPushOperator {
             for col_idx in 0..num_cols {
                 let val = chunk
                     .column(col_idx)
-                    .and_then(|c| c.get_value(i))
+                    .and_then(|c| c.kept_value(i))
                     .unwrap_or(Value::Null);
                 self.estimated_bytes += val.estimated_size_bytes();
                 row.push(val);
@@ -704,6 +714,10 @@ impl PushOperator for SpillableSortPushOperator {
     fn name(&self) -> &'static str {
         "SpillableSortPush"
     }
+
+    fn profile_note(&self) -> Option<String> {
+        self.spilled.note("run")
+    }
 }
 
 #[cfg(test)]
@@ -755,7 +769,11 @@ mod tests {
 
     /// Two chunks of mixed values with nulls.
     fn mixed_chunks() -> Vec<DataChunk> {
+        use grafeo_common::types::{EdgeId, NodeId};
+
         let first = [
+            Value::EdgeRef(EdgeId::new(0)),
+            Value::NodeRef(NodeId::new(9)),
             Value::Int64(3),
             Value::String("a".into()),
             Value::Null,
@@ -766,6 +784,8 @@ mod tests {
             Value::Null,
             Value::Int64(1),
             Value::List(vec![Value::Int64(1)].into()),
+            Value::NodeRef(NodeId::new(4)),
+            Value::EdgeRef(EdgeId::new(5)),
         ];
         vec![
             DataChunk::new(vec![ValueVector::from_values(&first)]),
@@ -774,8 +794,10 @@ mod tests {
     }
 
     /// `ORDER BY x DESC NULLS LAST` over [`mixed_chunks`].
-    const MIXED_DESC_NULLS_LAST: [&str; 8] =
-        ["3", "2.5", "1", "true", "\"a\"", "[1]", "NULL", "NULL"];
+    const MIXED_DESC_NULLS_LAST: [&str; 12] = [
+        "3", "2.5", "1", "true", "\"a\"", "[1]", "edge 5", "edge 0", "node 9", "node 4", "NULL",
+        "NULL",
+    ];
 
     fn first_column_texts(sink: CollectorSink) -> Vec<String> {
         sink.into_chunks()
@@ -891,6 +913,55 @@ mod tests {
         assert_eq!(node_ids(sink), [8, 9, 7]);
     }
 
+    /// Pushes nodes 4 and 1 by their IDs, then 3 and 2 by their references in a
+    /// column of any value, and gives the nodes that come out.
+    fn nodes_sorted_by(sort: &mut dyn PushOperator) -> Vec<Option<u64>> {
+        use grafeo_common::types::{LogicalType, NodeId};
+
+        let mut sink = CollectorSink::new();
+        for (kind, ids) in [(LogicalType::Node, [4, 1]), (LogicalType::Any, [3, 2])] {
+            let mut column = ValueVector::with_type(kind);
+            for id in ids {
+                column.push_node_id(NodeId::new(id));
+            }
+            sort.push(DataChunk::new(vec![column]), &mut sink).unwrap();
+        }
+        sort.finalize(&mut sink).unwrap();
+        let chunk = sink.into_chunks().remove(0);
+        let nodes = chunk.column(0).unwrap();
+        (0..chunk.row_count())
+            .map(|row| nodes.get_node_id(row).map(|id| id.as_u64()))
+            .collect()
+    }
+
+    /// Nodes that come by their IDs in one chunk and by their references in
+    /// the next stay nodes, in one order.
+    #[test]
+    fn node_ids_and_references_sort_as_nodes() {
+        assert_eq!(
+            nodes_sorted_by(&mut SortPushOperator::ascending(0)),
+            [1, 2, 3, 4].map(Some)
+        );
+    }
+
+    /// The same for the spillable sort, in memory and after its spilled runs
+    /// are merged.
+    #[test]
+    #[cfg(feature = "spill")]
+    fn spillable_sort_keeps_node_ids_and_references_as_nodes() {
+        let keys = || vec![SortKey::ascending(0)];
+        assert_eq!(
+            nodes_sorted_by(&mut SpillableSortPushOperator::new(keys())),
+            [1, 2, 3, 4].map(Some)
+        );
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(SpillManager::new(temp_dir.path()).unwrap());
+        // A threshold of one row spills every chunk.
+        let mut spilled = SpillableSortPushOperator::with_spilling(keys(), manager, 1);
+        assert_eq!(nodes_sorted_by(&mut spilled), [1, 2, 3, 4].map(Some));
+    }
+
     /// Spilled runs merge in the same order as an in-memory sort.
     #[test]
     #[cfg(feature = "spill")]
@@ -983,6 +1054,24 @@ mod tests {
         for i in 0..10 {
             assert_eq!(col.get_value(i), Some(Value::Int64((i + 1) as i64)));
         }
+    }
+
+    /// Each push spills its five rows and leaves the buffer empty, so the finish writes no
+    /// third run, and PROFILE names the two the pushes wrote.
+    #[test]
+    #[cfg(feature = "spill")]
+    fn a_spill_that_empties_the_buffer_is_the_last_run() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(SpillManager::new(temp_dir.path()).unwrap());
+        let mut sort = SpillableSortPushOperator::ascending_with_spilling(0, manager, 5);
+        let mut sink = CollectorSink::new();
+        sort.push(create_test_chunk(&[10, 8, 6, 4, 2]), &mut sink)
+            .unwrap();
+        sort.push(create_test_chunk(&[9, 7, 5, 3, 1]), &mut sink)
+            .unwrap();
+        sort.finalize(&mut sink).unwrap();
+        let note = sort.profile_note().unwrap();
+        assert!(note.starts_with("spilled 2 runs "), "{note}");
     }
 
     #[test]

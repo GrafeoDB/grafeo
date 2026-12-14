@@ -140,3 +140,10 @@ tests:
     expect:
       rows:
         - [null, null]
+
+  # GQL's deprecated `+` of lists (since 0.6.2; `||` replaces it) reads a null operand as `||` does.
+  - name: the_deprecated_gql_plus_with_a_null_operand_gives_null
+    query: "RETURN [1, 2] + null AS a, null + [1, 2] AS b"
+    expect:
+      rows:
+        - [null, null]

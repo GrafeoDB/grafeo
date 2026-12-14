@@ -179,25 +179,21 @@ impl ValueVector {
 
     /// Pushes a node ID (see the type for a value that does not fit).
     pub fn push_node_id(&mut self, value: NodeId) {
-        // A generic vector keeps an ID as its bits in an i64, which
-        // `get_node_id` casts back to the same u64.
-        let id = Value::Int64(value.as_u64().cast_signed());
+        // Outside a node column the ID says that it is a node's.
         match &mut self.data {
             VectorData::NodeId(vec) => vec.push(value),
-            VectorData::Generic(vec) => vec.push(id),
-            _ => self.push_unfit(id),
+            VectorData::Generic(vec) => vec.push(Value::NodeRef(value)),
+            _ => self.push_unfit(Value::NodeRef(value)),
         }
         self.len += 1;
     }
 
     /// Pushes an edge ID (see the type for a value that does not fit).
     pub fn push_edge_id(&mut self, value: EdgeId) {
-        // As in `push_node_id`: the ID's bits, which `get_edge_id` reads back.
-        let id = Value::Int64(value.as_u64().cast_signed());
         match &mut self.data {
             VectorData::EdgeId(vec) => vec.push(value),
-            VectorData::Generic(vec) => vec.push(id),
-            _ => self.push_unfit(id),
+            VectorData::Generic(vec) => vec.push(Value::EdgeRef(value)),
+            _ => self.push_unfit(Value::EdgeRef(value)),
         }
         self.len += 1;
     }
@@ -257,6 +253,8 @@ impl ValueVector {
             // reason: ID encoding: i64 <-> u64 round-trip
             #[allow(clippy::cast_sign_loss)]
             (VectorData::EdgeId(vec), Value::Int64(i)) => vec.push(EdgeId::new(i as u64)),
+            (VectorData::NodeId(vec), Value::NodeRef(id)) => vec.push(id),
+            (VectorData::EdgeId(vec), Value::EdgeRef(id)) => vec.push(id),
             (VectorData::Generic(vec), value) => vec.push(value),
             (_, value) => self.push_unfit(value),
         }
@@ -323,11 +321,16 @@ impl ValueVector {
         }
         match &self.data {
             VectorData::NodeId(vec) => vec.get(index).copied(),
-            // Handle Generic vectors that contain node IDs stored as Int64
+            // A node reference (never an edge reference with the same id), or
+            // a node id stored as Int64 in a column the plan typed as nodes:
+            // an integer anywhere else is a value, never read as an id.
             VectorData::Generic(vec) => match vec.get(index) {
                 // reason: ID encoding: i64 <-> u64 round-trip
                 #[allow(clippy::cast_sign_loss)]
-                Some(Value::Int64(i)) => Some(NodeId::new(*i as u64)),
+                Some(Value::Int64(i)) if self.data_type == LogicalType::Node => {
+                    Some(NodeId::new(*i as u64))
+                }
+                Some(Value::NodeRef(id)) => Some(*id),
                 _ => None,
             },
             _ => None,
@@ -342,11 +345,16 @@ impl ValueVector {
         }
         match &self.data {
             VectorData::EdgeId(vec) => vec.get(index).copied(),
-            // Handle Generic vectors that contain edge IDs stored as Int64
+            // An edge reference (never a node reference with the same id), or
+            // an edge id stored as Int64 in a column the plan typed as edges,
+            // as for nodes in `get_node_id`.
             VectorData::Generic(vec) => match vec.get(index) {
                 // reason: ID encoding: i64 <-> u64 round-trip
                 #[allow(clippy::cast_sign_loss)]
-                Some(Value::Int64(i)) => Some(EdgeId::new(*i as u64)),
+                Some(Value::Int64(i)) if self.data_type == LogicalType::Edge => {
+                    Some(EdgeId::new(*i as u64))
+                }
+                Some(Value::EdgeRef(id)) => Some(*id),
                 _ => None,
             },
             _ => None,
@@ -389,6 +397,19 @@ impl ValueVector {
                 }
                 value.clone()
             }),
+        }
+    }
+
+    /// The value at `index` to keep outside this column (a row of a sort, a
+    /// group's key): a node or edge of an ID column as its reference, so the
+    /// column it goes to next holds that node or edge whatever its type is,
+    /// where [`get_value`](Self::get_value) gives the ID as an integer.
+    #[must_use]
+    pub fn kept_value(&self, index: usize) -> Option<Value> {
+        match &self.data {
+            VectorData::NodeId(_) => self.get_node_id(index).map(Value::NodeRef),
+            VectorData::EdgeId(_) => self.get_edge_id(index).map(Value::EdgeRef),
+            _ => self.get_value(index),
         }
     }
 

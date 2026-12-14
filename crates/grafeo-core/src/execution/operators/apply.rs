@@ -239,7 +239,7 @@ impl ApplyOperator {
         for col_idx in 0..chunk.num_columns() {
             let val = chunk
                 .column(col_idx)
-                .and_then(|col| col.get_value(row))
+                .and_then(|col| col.kept_value(row))
                 .unwrap_or(Value::Null);
             values.push(val);
         }
@@ -417,20 +417,6 @@ impl Operator for ApplyOperator {
                                 RowMode::Join | RowMode::Optional { .. } => {
                                     let pre_len = output.len();
                                     while let Some(inner_chunk) = self.inner.next()? {
-                                        // Node and edge IDs in one column would
-                                        // lose which is which (a UNION of the
-                                        // two): the rows so far go out first.
-                                        if !output.is_empty() && inner_types.mixes_ids(&inner_chunk)
-                                        {
-                                            let types = Self::output_types(
-                                                self.mode,
-                                                outer_chunk,
-                                                inner_types,
-                                            );
-                                            self.ready.push_back(Self::build_chunk(output, &types));
-                                            output.clear();
-                                            *inner_types = ColumnTypes::default();
-                                        }
                                         inner_types.add(&inner_chunk);
                                         for inner_row in inner_chunk.selected_indices() {
                                             let inner_values =
@@ -522,7 +508,7 @@ impl Operator for ApplyOperator {
 
 #[cfg(test)]
 mod tests {
-    use grafeo_common::types::NodeId;
+    use grafeo_common::types::{EdgeId, NodeId};
 
     use super::super::ParameterScanOperator;
     use super::*;
@@ -588,6 +574,38 @@ mod tests {
         assert_eq!(rows, [(101, 101), (102, 102)]);
         assert!(chunk.column(1).unwrap().get_edge_id(0).is_none());
         assert!(apply.next().unwrap().is_none());
+    }
+
+    /// Inner chunks of nodes, of edges and of integers in one column: each
+    /// row keeps its kind, with one id in all three.
+    #[test]
+    fn inner_chunks_of_three_kinds_keep_their_kinds() {
+        let chunks = [LogicalType::Node, LogicalType::Edge, LogicalType::Any].map(|kind| {
+            let mut column = ValueVector::with_capacity(kind, 1);
+            column.push_value(Value::Int64(5));
+            DataChunk::new(vec![column])
+        });
+        let inner = Box::new(MockOperator {
+            chunks: chunks.to_vec(),
+            position: 0,
+        });
+        let mut apply = ApplyOperator::new(outer_nodes(), inner);
+
+        let mut kept = Vec::new();
+        while let Some(chunk) = apply.next().unwrap() {
+            let column = chunk.column(1).unwrap();
+            kept.extend(
+                chunk
+                    .selected_indices()
+                    .map(|row| column.kept_value(row).unwrap_or(Value::Null)),
+            );
+        }
+        let of_one_row = [
+            Value::NodeRef(NodeId::new(5)),
+            Value::EdgeRef(EdgeId::new(5)),
+            Value::Int64(5),
+        ];
+        assert_eq!(kept, [of_one_row.clone(), of_one_row].concat());
     }
 
     /// The EXISTS flag is a boolean column after the outer row's own types.

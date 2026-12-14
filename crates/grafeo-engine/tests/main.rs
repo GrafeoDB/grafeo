@@ -376,6 +376,7 @@ mod rdf_statistics_drift;
 mod rdf_term_encoding;
 mod rdf_term_ids_on_disk;
 mod rdf_term_properties;
+mod rdf_typed_triple_writes;
 mod reached_degrees;
 mod read_errors;
 mod read_only_writes;

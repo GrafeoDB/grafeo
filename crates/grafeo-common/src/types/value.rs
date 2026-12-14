@@ -8,6 +8,7 @@ use arcstr::ArcStr;
 use serde::{Deserialize, Serialize};
 
 use super::Decimal;
+use super::{EdgeId, NodeId};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -187,7 +188,20 @@ pub enum Value {
     /// language tag), as SPARQL results carry it. Equal and hashed by term
     /// identity (SPARQL `sameTerm`). After `Decimal`, for the same reason.
     RdfTerm(Arc<Term>),
+    /// A node, by id only, as a list or record value holds it (ISO/IEC 39075
+    /// 4.4): the item of a list whose items differ in kind. A query result
+    /// never holds one (RETURN gives the node itself), and no property can
+    /// hold one. After `RdfTerm`, for the same reason as `Decimal`.
+    NodeRef(NodeId),
+    /// An edge, by id only, as [`NodeRef`](Self::NodeRef) is a node.
+    EdgeRef(EdgeId),
 }
+
+// Every column, list and row holds values: a new variant may not grow one.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Value>() == 40);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<Value>() == 32);
 
 /// Serializes a counter's per-replica map in replica order, so the same counter
 /// always serializes to the same bytes (a `HashMap` iterates in its random
@@ -514,6 +528,21 @@ impl Value {
         }
     }
 
+    /// Whether this value is or holds (in a list, a map or a path) a
+    /// [`NodeRef`](Self::NodeRef) or an [`EdgeRef`](Self::EdgeRef).
+    #[must_use]
+    pub fn holds_reference(&self) -> bool {
+        match self {
+            Value::NodeRef(_) | Value::EdgeRef(_) => true,
+            Value::List(items) => items.iter().any(Value::holds_reference),
+            Value::Map(map) => map.values().any(Value::holds_reference),
+            Value::Path { nodes, edges } => {
+                nodes.iter().any(Value::holds_reference) || edges.iter().any(Value::holds_reference)
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the type name of this value.
     #[must_use]
     pub const fn type_name(&self) -> &'static str {
@@ -537,6 +566,8 @@ impl Value {
             Value::OnCounter { .. } => "PNCOUNTER",
             Value::Decimal(_) => "DECIMAL",
             Value::RdfTerm(_) => "RDF_TERM",
+            Value::NodeRef(_) => "NODE",
+            Value::EdgeRef(_) => "EDGE",
         }
     }
 
@@ -555,7 +586,7 @@ impl Value {
     ///
     /// Returns an error if the bytes do not represent a valid Value.
     pub fn deserialize(bytes: &[u8]) -> Result<Self, bincode::error::DecodeError> {
-        let (value, _) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())?;
+        let (value, _) = crate::storage::decode_in_place(bytes, bincode::config::standard())?;
         Ok(value)
     }
 
@@ -580,7 +611,9 @@ impl Value {
             | Value::Time(_)
             | Value::Duration(_)
             | Value::ZonedDatetime(_)
-            | Value::Decimal(_) => 0,
+            | Value::Decimal(_)
+            | Value::NodeRef(_)
+            | Value::EdgeRef(_) => 0,
             Value::String(s) => s.len(),
             _ => self.nested_size_bytes(),
         }
@@ -600,7 +633,9 @@ impl Value {
             | Value::Time(_)
             | Value::Duration(_)
             | Value::ZonedDatetime(_)
-            | Value::Decimal(_) => 0,
+            | Value::Decimal(_)
+            | Value::NodeRef(_)
+            | Value::EdgeRef(_) => 0,
             Value::String(s) => s.len(),
             Value::Bytes(b) => b.len(),
             Value::Vector(v) => v.len() * size_of::<f32>(),
@@ -650,6 +685,8 @@ impl fmt::Debug for Value {
             Value::Float64(fl) => write!(f, "Float64({fl})"),
             Value::Decimal(d) => write!(f, "Decimal({d})"),
             Value::RdfTerm(term) => write!(f, "RdfTerm({})", term.to_ntriples()),
+            Value::NodeRef(id) => write!(f, "NodeRef({})", id.0),
+            Value::EdgeRef(id) => write!(f, "EdgeRef({})", id.0),
             Value::String(s) => write!(f, "String({s:?})"),
             Value::Bytes(b) => write!(f, "Bytes([{}; {} bytes])", b.first().unwrap_or(&0), b.len()),
             Value::Timestamp(t) => write!(f, "Timestamp({t:?})"),
@@ -669,7 +706,8 @@ impl fmt::Debug for Value {
                 write!(f, "Path({} nodes, {} edges)", nodes.len(), edges.len())
             }
             Value::GCounter(counts) => {
-                let total: u64 = counts.values().sum();
+                // In u128, as `OnCounter`'s: the counts of several replicas can pass u64.
+                let total: u128 = counts.values().copied().map(u128::from).sum();
                 write!(f, "GCounter(total={total}, replicas={})", counts.len())
             }
             Value::OnCounter { pos, neg } => {
@@ -694,6 +732,8 @@ impl fmt::Display for Value {
             Value::Float64(fl) => write!(f, "{fl}"),
             Value::Decimal(d) => write!(f, "{d}"),
             Value::RdfTerm(term) => f.write_str(&term.to_ntriples()),
+            Value::NodeRef(id) => write!(f, "node {}", id.0),
+            Value::EdgeRef(id) => write!(f, "edge {}", id.0),
             Value::String(s) => write!(f, "{s:?}"),
             Value::Bytes(b) => write!(f, "<bytes: {} bytes>", b.len()),
             Value::Timestamp(t) => write!(f, "{t}"),
@@ -749,7 +789,8 @@ impl fmt::Display for Value {
                 write!(f, ">")
             }
             Value::GCounter(counts) => {
-                let total: u64 = counts.values().sum();
+                // In u128: the counts of several replicas can pass u64.
+                let total: u128 = counts.values().copied().map(u128::from).sum();
                 write!(f, "GCounter({total})")
             }
             Value::OnCounter { pos, neg } => {
@@ -1065,7 +1106,9 @@ impl TryFrom<&Value> for OrderableValue {
             | Value::GCounter(_)
             | Value::OnCounter { .. }
             | Value::Decimal(_)
-            | Value::RdfTerm(_) => Err(()),
+            | Value::RdfTerm(_)
+            | Value::NodeRef(_)
+            | Value::EdgeRef(_) => Err(()),
         }
     }
 }
@@ -1226,6 +1269,8 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
         Value::Float64(f) => f.to_bits().hash(state),
         Value::Decimal(d) => d.hash(state),
         Value::RdfTerm(term) => term.hash(state),
+        Value::NodeRef(id) => id.hash(state),
+        Value::EdgeRef(id) => id.hash(state),
         Value::String(s) => s.hash(state),
         Value::Bytes(b) => b.hash(state),
         Value::Timestamp(t) => t.hash(state),
@@ -1609,6 +1654,26 @@ mod tests {
         assert_eq!(back.to_string(), "-0.050");
         // Int64 is variant 2 whatever variants come after it.
         assert_eq!(Value::Int64(7).serialize().unwrap(), vec![2, 14]);
+    }
+
+    /// A node and an edge with the same id are two values, and neither is the
+    /// integer of that id: grouping and DISTINCT keep all three apart.
+    #[test]
+    fn a_node_and_an_edge_reference_differ_by_kind() {
+        use std::collections::HashSet;
+
+        let node = Value::NodeRef(NodeId::new(0));
+        let edge = Value::EdgeRef(EdgeId::new(0));
+        assert_ne!(node, edge);
+        assert_ne!(node, Value::Int64(0));
+        assert_eq!(node, Value::NodeRef(NodeId::new(0)));
+        let set: HashSet<HashableValue> = [node.clone(), edge.clone(), Value::Int64(0), node]
+            .into_iter()
+            .map(HashableValue::new)
+            .collect();
+        assert_eq!(set.len(), 3);
+        assert_eq!(edge.type_name(), "EDGE");
+        assert!(OrderableValue::try_from(&edge).is_err());
     }
 
     #[test]
@@ -2097,6 +2162,19 @@ mod tests {
         assert_eq!(format!("{v}"), "GCounter(15)");
     }
 
+    /// The total of a counter whose replicas' counts pass u64 together prints whole, in both
+    /// forms, where a u64 sum overflowed (a panic in a debug build).
+    #[test]
+    fn a_gcounter_past_u64_prints_its_whole_total() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("node-a".to_string(), u64::MAX);
+        counts.insert("node-b".to_string(), 2);
+        let v = Value::GCounter(Arc::new(counts));
+        let whole = u128::from(u64::MAX) + 2;
+        assert_eq!(format!("{v}"), format!("GCounter({whole})"));
+        assert!(format!("{v:?}").contains(&format!("total={whole}")));
+    }
+
     #[test]
     fn test_gcounter_debug() {
         let mut counts = std::collections::HashMap::new();
@@ -2470,6 +2548,39 @@ mod tests {
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(decoded, Value::GCounter(forward));
     }
+
+    /// A value's lengths are read in place: a damaged one is refused without
+    /// its allocation, wherever it is, and so is a value cut short.
+    #[test]
+    fn a_damaged_length_is_refused_without_its_allocation() {
+        use crate::testing::lengths::{check_cuts, check_damaged_lengths};
+        let counts = Arc::new(std::collections::HashMap::from([(
+            "Richard".to_string(),
+            3,
+        )]));
+        let value = Value::List(Arc::from(vec![
+            Value::GCounter(Arc::clone(&counts)),
+            Value::OnCounter {
+                pos: Arc::clone(&counts),
+                neg: Arc::new(std::collections::HashMap::from([(
+                    "Gilfoyle".to_string(),
+                    1,
+                )])),
+            },
+            Value::RdfTerm(Arc::new(Term::typed_literal("Hooli", "http://ex/Company"))),
+            Value::from("Pied Piper"),
+            Value::Bytes(Arc::from(&b"middle out"[..])),
+        ]));
+        let bytes = value.serialize().unwrap();
+        let (plain, _): (Value, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(Value::deserialize(&bytes).unwrap(), plain);
+        assert_eq!(plain, value);
+
+        let strings = check_damaged_lengths(&bytes, Value::deserialize);
+        check_cuts(&bytes, &[], Value::deserialize);
+        assert!(strings >= 6, "{strings} strings");
+    }
 }
 
 #[cfg(test)]
@@ -2503,7 +2614,7 @@ mod catalogue {
     catalogue!(
         value_name,
         VALUE_NAMES,
-        Value: Null, Bool, Int64, Float64, String, Bytes, Timestamp, Date, Time, Duration, ZonedDatetime, List, Map, Vector, Path, GCounter, OnCounter, Decimal, RdfTerm
+        Value: Null, Bool, Int64, Float64, String, Bytes, Timestamp, Date, Time, Duration, ZonedDatetime, List, Map, Vector, Path, GCounter, OnCounter, Decimal, RdfTerm, NodeRef, EdgeRef
     );
 
     #[test]

@@ -117,24 +117,67 @@ fn chains_keep_a_column_hot_until_they_are_collected() {
     assert_eq!(age_of(&seen, 7), Some(Value::Int64(41)));
 }
 
-/// Strings have no point view: their column stays hot.
+/// A string column and a column of mixed kinds are encoded like any other,
+/// and read back exact.
 #[test]
-fn a_string_column_stays_hot() {
+fn string_and_mixed_columns_are_encoded_and_read_back() {
     let store = RowGroupStore::new();
-    let id = store.reserve_node_ids(1).unwrap().start;
-    immediately(
-        &store,
-        &DataOp::CreateNode {
-            id: NodeId::new(id),
-            labels: labels(&["City"]),
-            properties: properties(&[("name", Value::from("Prague"))]),
-        },
-    );
+    let cities = ["Prague", "Amsterdam", "", "Utrecht"];
+    for id in store.reserve_node_ids(2_000).unwrap() {
+        let index = usize::try_from(id).unwrap();
+        let note = match index % 4 {
+            0 => Value::from(format!("capital {index}")),
+            1 => Value::Int64(1_275),
+            2 => Value::List(vec![Value::from("Gus"), Value::Null].into()),
+            _ => Value::Null,
+        };
+        immediately(
+            &store,
+            &DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: labels(&["City"]),
+                properties: properties(&[("name", Value::from(cities[index % 4])), ("note", note)]),
+            },
+        );
+    }
     store.collect(store.current_epoch());
+    let before = committed(&store);
     let report = store.compress().unwrap();
+    assert_eq!(report.columns, 2, "{report:?}");
+    let encoded = store.memory().node_columns_bytes;
+    assert_eq!(committed(&store).nodes, before.nodes);
     assert_eq!(
-        (report.columns, report.kept_unsupported),
-        (0, 1),
-        "{report:?}"
+        store.memory().node_columns_bytes,
+        encoded,
+        "a read keeps them cold"
     );
+}
+
+/// A column of one row of any kind holds less hot than its chunk and the
+/// chunk's metadata would: compression leaves it hot, and the store as it was.
+#[test]
+fn a_column_that_encoding_would_grow_stays_hot() {
+    for value in [
+        Value::Int64(42),
+        Value::Float64(2.5),
+        Value::Bool(true),
+        Value::from("Erlich"),
+        Value::List(vec![Value::Int64(1), Value::from("Jian-Yang")].into()),
+    ] {
+        let store = RowGroupStore::new();
+        let id = store.reserve_node_ids(1).unwrap().start;
+        immediately(
+            &store,
+            &DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: labels(&["Founder"]),
+                properties: properties(&[("p", value.clone())]),
+            },
+        );
+        store.collect(store.current_epoch());
+        let before = store.memory();
+        let report = store.compress().unwrap();
+        assert_eq!(report.columns, 0, "{value:?}: {report:?}");
+        assert_eq!(store.memory(), before, "{value:?}");
+    }
 }

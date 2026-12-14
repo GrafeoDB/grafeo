@@ -1314,6 +1314,7 @@ mod tests {
                     for city in CITIES {
                         let held = store
                             .property_index_entries("city", &Value::from(city))
+                            .unwrap()
                             .expect("the index")
                             .contains(id);
                         assert_eq!(

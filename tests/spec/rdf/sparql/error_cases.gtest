@@ -97,7 +97,6 @@ tests:
   # (SPARQL 1.1 section 11.4, "Aggregate Projection Restrictions"): `?s` is
   # not, so the query is an error.
   - name: ungrouped_variable_beside_an_aggregate
-    skip: "the ungrouped ?s beside COUNT is accepted instead of rejected"
     setup:
       - |
         INSERT DATA {
@@ -106,7 +105,7 @@ tests:
         }
     query: "SELECT ?s (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }"
     expect:
-      error: ""
+      error: "add ?s to GROUP BY or project SAMPLE(?s)"
 
   # ---------------------------------------------------------------------------
   # Type errors

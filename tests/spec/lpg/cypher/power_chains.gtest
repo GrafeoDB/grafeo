@@ -1,0 +1,25 @@
+# Cypher's `^` is left associative
+#
+# openCypher reads a chain of `^` from the left: `2 ^ 3 ^ 2` is (2 ^ 3) ^ 2.
+
+meta:
+  language: cypher
+  model: lpg
+  section: expressions
+  title: Power chains
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: a_chain_of_powers_reads_from_the_left
+    query: "RETURN 2 ^ 3 ^ 2 AS r"
+    expect:
+      rows:
+        - [64]
+
+  - name: parentheses_read_from_the_right
+    query: "RETURN 2 ^ (3 ^ 2) AS r"
+    expect:
+      rows:
+        - [512]

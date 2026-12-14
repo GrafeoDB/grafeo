@@ -87,3 +87,96 @@ fn values_written_earlier_in_the_query_are_not_pruned() {
         .unwrap();
     assert_eq!(rows.rows(), [[Value::from("a")]]);
 }
+
+/// A count from a query that returns one.
+#[cfg(feature = "grafeo-file")]
+fn count(
+    result: grafeo_common::utils::error::Result<grafeo_engine::database::QueryResult>,
+) -> Value {
+    result.unwrap().rows()[0][0].clone()
+}
+
+/// A reopened database file reads its columns encoded, and its chunks' bounds prune as the
+/// decoded column's did: a range past every value of a mixed-number column, or of a text
+/// column, is pruned, one inside it is not, and a column holding a nested value keeps no
+/// bound, so nothing on it is pruned.
+#[cfg(feature = "grafeo-file")]
+#[test]
+fn a_reopened_column_prunes_by_its_chunks_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounds.grafeo");
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        db.execute(
+            "INSERT (:L {k: 1, s: 'Dinesh', m: 3}), (:L {k: 2.5, s: 'Richard', m: [1, 2]}), \
+             (:L {k: 5, s: 'Gilfoyle', m: 9})",
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    let db = GrafeoDB::open(&path).unwrap();
+    for (query, prunes) in [
+        ("MATCH (n:L) WHERE n.k > 100 RETURN n", true),
+        ("MATCH (n:L) WHERE n.k < -1 RETURN n", true),
+        ("MATCH (n:L) WHERE n.k > 2 RETURN n", false),
+        ("MATCH (n:L) WHERE n.s > 'Z' RETURN n", true),
+        ("MATCH (n:L) WHERE n.s < 'Gus' RETURN n", false),
+        ("MATCH (n:L) WHERE n.m > 100 RETURN n", false),
+    ] {
+        let plan = profile(&db, query);
+        assert_eq!(pruned(&plan), prunes, "{query}\n{plan}");
+    }
+    assert_eq!(
+        count(db.execute("MATCH (n:L) WHERE n.k > 2 RETURN count(n)")),
+        Value::Int64(2)
+    );
+    db.close().unwrap();
+}
+
+/// What a cold column's bounds prune is never what a time-travel read or an open
+/// transaction still reads: a value written over before a reopen and a compact is found at
+/// its epoch, and one written over while a transaction is open is found in that transaction,
+/// though the current values lie elsewhere.
+#[cfg(feature = "grafeo-file")]
+#[test]
+fn earlier_values_outside_the_current_bounds_are_still_read() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.grafeo");
+    let open = || {
+        GrafeoDB::with_config(
+            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap()
+    };
+    let before = {
+        let db = open();
+        db.execute("INSERT (:L {k: 1}), (:L {k: 2.5})").unwrap();
+        let before = db.current_epoch();
+        db.execute("MATCH (n:L) WHERE n.k = 1 SET n.k = 500")
+            .unwrap();
+        db.close().unwrap();
+        before
+    };
+    let mut db = open();
+    db.compact().unwrap();
+    let below_two = "MATCH (n:L) WHERE n.k < 2 RETURN count(n)";
+    assert_eq!(count(db.execute(below_two)), Value::Int64(0));
+    assert_eq!(
+        count(db.execute_at_epoch(below_two, before)),
+        Value::Int64(1)
+    );
+
+    let mut reader = db.session();
+    reader.begin_transaction().unwrap();
+    let equal = "MATCH (n:L) WHERE n.k = 2.5 RETURN count(n)";
+    assert_eq!(count(reader.execute(equal)), Value::Int64(1));
+    db.execute("MATCH (n:L) WHERE n.k = 2.5 SET n.k = -50")
+        .unwrap();
+    db.compact().unwrap();
+    assert_eq!(count(db.execute(equal)), Value::Int64(0));
+    assert_eq!(count(reader.execute(equal)), Value::Int64(1));
+    reader.commit().unwrap();
+    db.close().unwrap();
+}

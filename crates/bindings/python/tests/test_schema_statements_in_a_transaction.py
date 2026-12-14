@@ -20,7 +20,6 @@ SCHEMAS = "SHOW SCHEMAS"
 PROCEDURE = "CALL p1()"
 
 HASH_INDEX = "CREATE INDEX i1 FOR (n:Person) ON (n.age)"
-BTREE_INDEX = "CREATE INDEX i1 FOR (n:Person) ON (n.age) USING BTREE"
 TEXT_INDEX = "CREATE INDEX i1 FOR (n:Person) ON (n.name) USING TEXT"
 VECTOR_INDEX = "CREATE VECTOR INDEX i1 ON :Person(embedding) DIMENSION 2 METRIC 'cosine'"
 NODE_TYPE = "CREATE NODE TYPE City (name STRING)"
@@ -36,11 +35,9 @@ KINDS = {
     "create_schema": ("execute", None, "CREATE SCHEMA s2", SCHEMAS),
     "drop_schema": ("execute", "CREATE SCHEMA s2", "DROP SCHEMA s2", SCHEMAS),
     "create_hash_index": ("execute", None, HASH_INDEX, INDEXES),
-    "create_btree_index": ("execute", None, BTREE_INDEX, INDEXES),
     "create_text_index": ("execute", None, TEXT_INDEX, INDEXES),
     "create_vector_index": ("execute", None, VECTOR_INDEX, INDEXES),
     "drop_hash_index": ("execute", HASH_INDEX, "DROP INDEX i1", INDEXES),
-    "drop_btree_index": ("execute", BTREE_INDEX, "DROP INDEX i1", INDEXES),
     "drop_text_index": ("execute", TEXT_INDEX, "DROP INDEX i1", INDEXES),
     "drop_vector_index": ("execute", VECTOR_INDEX, "DROP INDEX i1", INDEXES),
     "create_node_type": (

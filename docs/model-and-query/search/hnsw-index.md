@@ -69,6 +69,22 @@ db.create_vector_index(
 | `ef_construction` | 128 | Build-time beam width (higher = better index quality, slower build) |
 | `ef_search` | 50 | Search-time beam width (higher = better recall, slower search) |
 
+## What the Index Takes
+
+A vector index is an index, not a type constraint on its property. For each node with the index's label:
+
+- A vector, or a list of numbers (taken as the vector of their nearest 32-bit floats), is indexed. It must have the index's dimensions and finite values; otherwise the write, or the index build, fails with `GRAFEO-V001`.
+- A list with an element that is not a number is refused the same way, at a write and at the build.
+- Any other value (a string such as `'pending'`, a number, a map, a boolean, null, or no value) is written as the property allows and left out of the index. A search never returns that node.
+
+A node whose vector is replaced by such a value leaves the index, and it is indexed again once it holds a vector. So a placeholder can stand in for an embedding that is computed later:
+
+```sql
+INSERT (:Paper {title: 'Graph Search', embedding: 'pending'})
+-- later, once the embedding is ready
+MATCH (p:Paper {title: 'Graph Search'}) SET p.embedding = vector([0.12, 0.83, 0.41])
+```
+
 ## Tuning Parameters
 
 ### M (Connections per Node)

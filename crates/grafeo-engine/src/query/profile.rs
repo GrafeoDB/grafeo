@@ -79,13 +79,22 @@ impl OperatorProfile {
         let stats = node.stats.lock().clone();
         Self {
             operator: node.name.clone(),
-            detail: node.label.clone(),
+            detail: detail(&node.label, stats.note.as_deref()),
             rows: stats.rows_out,
             calls: stats.calls,
             self_time_ms: nanos_to_ms(self_time_ns(node)),
             time_ms: nanos_to_ms(stats.time_ns),
             children: node.children.iter().map(Self::of).collect(),
         }
+    }
+}
+
+/// An operator's label, with the note on a choice it made while it ran.
+fn detail(label: &str, note: Option<&str>) -> String {
+    match note {
+        Some(note) if label.is_empty() => note.to_string(),
+        Some(note) => format!("{label}; {note}"),
+        None => label.to_string(),
     }
 }
 
@@ -235,6 +244,18 @@ fn tree_of(
         }
     }
 
+    // A push operator recorded its own time; its line holds its inputs' too, as a pull one's,
+    // also those of a child it absorbed
+    {
+        let mut stats = entry.stats.lock();
+        if stats.pushed {
+            stats.time_ns += children
+                .iter()
+                .map(|child| child.stats.lock().time_ns)
+                .sum::<u64>();
+        }
+    }
+
     Ok(ProfileNode {
         name: entry.name,
         label,
@@ -291,9 +312,13 @@ fn format_node(out: &mut String, node: &ProfileNode, depth: usize) {
     // Compute self-time before locking stats (self_time_ns also locks).
     let self_time_ms = nanos_to_ms(self_time_ns(node));
 
-    let (rows_out, work) = {
+    let (rows_out, work, label) = {
         let stats = node.stats.lock();
-        (stats.rows_out, stats.work.describe())
+        (
+            stats.rows_out,
+            stats.work.describe(),
+            detail(&node.label, stats.note.as_deref()),
+        )
     };
     let work = if work.is_empty() {
         work
@@ -305,7 +330,6 @@ fn format_node(out: &mut String, node: &ProfileNode, depth: usize) {
         out,
         "{indent}{name} ({label})  rows={rows}  time={time:.2}ms{work}",
         name = node.name,
-        label = node.label,
         rows = rows_out,
         time = self_time_ms,
     );
@@ -385,6 +409,38 @@ mod tests {
         assert_eq!(self_time_ns(filter), 150);
         // Leaf has no children, so self = own time.
         assert_eq!(self_time_ns(scan), 100);
+    }
+
+    /// A push operator's line holds its input's time, also when its child was
+    /// absorbed: the absorbed entry has no time, and its children, which
+    /// become the operator's, bring theirs.
+    #[test]
+    fn a_pushed_operator_adds_the_time_of_the_inputs_of_an_absorbed_child() {
+        let plan = three_level_plan();
+        let (scan_entry, scan_stats) = ProfileEntry::new("NodeScan", "n:Person".to_string());
+        let (return_entry, return_stats) = ProfileEntry::new("Return", "n".to_string());
+        scan_stats.lock().time_ns = 100;
+        return_stats.lock().time_ns = 150;
+        return_stats.lock().pushed = true;
+
+        let root = build_profile_tree(
+            &plan,
+            vec![
+                scan_entry,
+                ProfileEntry::absorbed("Filter", "true".to_string()),
+                return_entry,
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].name, "NodeScan");
+        assert_eq!(
+            root.stats.lock().time_ns,
+            250,
+            "its own 150 and the scan's 100"
+        );
+        assert_eq!(self_time_ns(&root), 150);
     }
 
     /// An operator planned as its input has no node: its input takes its

@@ -1887,7 +1887,6 @@ pub(crate) fn push_set_property(
     variable: &str,
     property: String,
     value: LogicalExpression,
-    is_edge: bool,
 ) -> LogicalOperator {
     let constant = |value: &LogicalExpression| {
         matches!(
@@ -1899,7 +1898,6 @@ pub(crate) fn push_set_property(
         LogicalOperator::SetProperty(mut set)
             if constant(&value)
                 && set.variable == variable
-                && set.is_edge == is_edge
                 && !set.replace
                 && set
                     .properties
@@ -1913,7 +1911,6 @@ pub(crate) fn push_set_property(
             variable: variable.to_string(),
             properties: vec![(property, value)],
             replace: false,
-            is_edge,
             input: Box::new(plan),
         }),
     }

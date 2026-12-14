@@ -107,12 +107,34 @@ pub struct AggregateExpr {
     pub temporal: TemporalComparison,
 }
 
+/// The value of `row` in `column`, a node or an edge as its reference when
+/// `kept` (see [`ValueVector::kept_value`](crate::execution::ValueVector::kept_value)).
+pub(crate) fn operand(chunk: &DataChunk, column: usize, row: usize, kept: bool) -> Option<Value> {
+    let values = chunk.column(column)?;
+    if kept {
+        values.kept_value(row)
+    } else {
+        values.get_value(row)
+    }
+}
+
 impl AggregateExpr {
     /// The expression with `temporal` as its reading of temporal values.
     #[must_use]
     pub fn with_temporal(mut self, temporal: TemporalComparison) -> Self {
         self.temporal = temporal;
         self
+    }
+
+    /// Whether it tells its operands apart: a DISTINCT aggregate, MIN and MAX
+    /// read a node or an edge as its reference, so one that comes by its ID in
+    /// one chunk and by its reference in another is one value, and no integer.
+    pub(crate) fn compares_operands(&self) -> bool {
+        self.distinct
+            || matches!(
+                self.function,
+                AggregateFunction::Min | AggregateFunction::Max
+            )
     }
 
     /// Creates a COUNT(*) expression.
@@ -433,14 +455,15 @@ impl RowKey {
         )
     }
 
-    /// The values of `row` in `columns`, a missing one as null.
+    /// The values of `row` in `columns`, a missing one as null (see
+    /// [`ValueVector::kept_value`](crate::execution::ValueVector::kept_value)).
     pub(crate) fn values_of(chunk: &DataChunk, row: usize, columns: &[usize]) -> Vec<Value> {
         columns
             .iter()
             .map(|&column| {
                 chunk
                     .column(column)
-                    .and_then(|values| values.get_value(row))
+                    .and_then(|values| values.kept_value(row))
                     .unwrap_or(Value::Null)
             })
             .collect()
@@ -477,7 +500,8 @@ impl RowKey {
     }
 
     /// The identity of the value of `row` in `column`, a missing one as
-    /// null.
+    /// null: a node is the same one by its ID in a node column and by its
+    /// reference in a column of any value, and never the integer of its ID.
     fn identity(
         chunk: &DataChunk,
         row: usize,
@@ -486,7 +510,7 @@ impl RowKey {
     ) -> HashableValue {
         let value = chunk
             .column(column)
-            .and_then(|values| values.get_value(row))
+            .and_then(|values| values.kept_value(row))
             .unwrap_or(Value::Null);
         HashableValue::under(&value, temporal)
     }

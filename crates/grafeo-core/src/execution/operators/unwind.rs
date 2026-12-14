@@ -2,7 +2,7 @@
 
 use super::{Operator, OperatorResult};
 use crate::execution::chunk::{DataChunk, DataChunkBuilder, copied_column_types};
-use grafeo_common::types::{LogicalType, PropertyKey, Value};
+use grafeo_common::types::{EdgeId, LogicalType, NodeId, PropertyKey, Value};
 
 /// Unwind operator that expands a list column into individual rows.
 ///
@@ -30,6 +30,9 @@ pub struct UnwindOperator {
     rows_per_chunk: RowsPerChunk,
     /// What the list column holds.
     list_column: ListColumn,
+    /// The kind of each item of a list whose items differ in kind (see
+    /// [`with_item_kinds`](Self::with_item_kinds)).
+    item_kinds: Option<Vec<LogicalType>>,
     /// The input chunk being unwound.
     current: Option<InputChunk>,
     /// Position in `current`'s rows.
@@ -169,6 +172,7 @@ impl UnwindOperator {
             passes_on_the_list: true,
             rows_per_chunk: RowsPerChunk::Full,
             list_column: ListColumn::List,
+            item_kinds: None,
             current: None,
             current_row: 0,
             current_list_idx: 0,
@@ -211,6 +215,29 @@ impl UnwindOperator {
     pub fn range_bounds(mut self) -> Self {
         self.list_column = ListColumn::RangeBounds;
         self
+    }
+
+    /// Reads the list as items of these kinds, one per position: a list
+    /// literal whose items differ in kind (`[a, r, 1]`, a Gremlin path),
+    /// whose node and edge items are IDs. Each node or edge item goes out as
+    /// a [`Value::NodeRef`] or [`Value::EdgeRef`], so every operator after it
+    /// tells a node from an edge with the same ID and an integer from both.
+    #[must_use]
+    pub fn with_item_kinds(mut self, item_kinds: Vec<LogicalType>) -> Self {
+        self.item_kinds = Some(item_kinds);
+        self
+    }
+
+    /// The kind of the current item, with
+    /// [`with_item_kinds`](Self::with_item_kinds).
+    fn item_kind(&self) -> Option<&LogicalType> {
+        let kinds = self.item_kinds.as_ref()?;
+        Some(
+            usize::try_from(self.current_list_idx)
+                .ok()
+                .and_then(|index| kinds.get(index))
+                .unwrap_or(&LogicalType::Any),
+        )
     }
 
     /// Returns the variable name for the unwound elements.
@@ -373,10 +400,11 @@ impl Operator for UnwindOperator {
             // edge, a map with `_id`, stands for its ID) or null; any other
             // item goes into a column of any value, so it is never read as a
             // node or an edge.
-            let element = entity_item(
-                items.item(self.current_list_idx),
-                &self.output_schema[element_col_idx],
-            );
+            let item = items.item(self.current_list_idx);
+            let element = match self.item_kind() {
+                Some(kind) => as_reference(entity_item(item, kind), kind),
+                None => entity_item(item, &self.output_schema[element_col_idx]),
+            };
             let any = entity_items && !matches!(element, Value::Int64(_) | Value::Null);
             if out.as_ref().is_some_and(|(_, out_any)| *out_any != any) {
                 let (builder, _) = out.take().expect("checked above");
@@ -430,6 +458,19 @@ fn entity_item(item: Value, item_type: &LogicalType) -> Value {
             }
         }
         _ => item,
+    }
+}
+
+/// `element`, an item of kind `kind`, as a node or edge reference when it is
+/// the ID of one.
+fn as_reference(element: Value, kind: &LogicalType) -> Value {
+    let Value::Int64(id) = element else {
+        return element;
+    };
+    match (kind, u64::try_from(id)) {
+        (LogicalType::Node, Ok(id)) => Value::NodeRef(NodeId::new(id)),
+        (LogicalType::Edge, Ok(id)) => Value::EdgeRef(EdgeId::new(id)),
+        _ => element,
     }
 }
 
@@ -1194,5 +1235,71 @@ mod tests {
             unwind.next(),
             Err(super::super::OperatorError::Timeout)
         ));
+    }
+
+    /// The items of a list whose items differ in kind go out as references
+    /// by their kind, so a node and an edge with the same ID stay apart and a
+    /// number is no ID; a returned entity (a map with `_id`) as the reference
+    /// to its ID. All of them share one chunk.
+    #[test]
+    fn a_list_of_items_of_different_kinds_gives_references() {
+        use grafeo_common::types::PropertyKey;
+        use std::collections::BTreeMap;
+
+        let returned_node = Value::Map(Arc::new(BTreeMap::from([(
+            PropertyKey::new("_id"),
+            Value::Int64(1),
+        )])));
+        let list = Value::List(
+            vec![
+                Value::Int64(0),
+                Value::Int64(0),
+                returned_node,
+                Value::Int64(1),
+                Value::String("x".into()),
+            ]
+            .into(),
+        );
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Any]);
+        builder.column_mut(0).unwrap().push_value(list);
+        builder.advance_row();
+        let child = MockOperator {
+            chunks: vec![builder.finish()],
+            position: 0,
+        };
+        let mut unwind = UnwindOperator::new(
+            Box::new(child),
+            0,
+            "x".to_string(),
+            vec![LogicalType::Any],
+            false,
+            false,
+        )
+        .with_item_kinds(vec![
+            LogicalType::Node,
+            LogicalType::Edge,
+            LogicalType::Node,
+            LogicalType::Any,
+            LogicalType::String,
+        ]);
+
+        let chunk = unwind.next().unwrap().expect("one chunk");
+        let column = chunk.column(0).unwrap();
+        let items: Vec<Value> = (0..chunk.row_count())
+            .map(|row| column.get_value(row).unwrap())
+            .collect();
+        assert_eq!(
+            items,
+            [
+                Value::NodeRef(NodeId::new(0)),
+                Value::EdgeRef(EdgeId::new(0)),
+                Value::NodeRef(NodeId::new(1)),
+                Value::Int64(1),
+                Value::String("x".into()),
+            ]
+        );
+        assert_eq!(column.get_node_id(1), None);
+        assert_eq!(column.get_edge_id(0), None);
+        assert!(unwind.next().unwrap().is_none());
     }
 }

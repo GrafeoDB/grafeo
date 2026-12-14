@@ -6,25 +6,32 @@
 #[derive(Debug, Clone)]
 pub struct SelectionVector {
     /// Indices of selected rows.
-    indices: Vec<u16>,
+    indices: Vec<u32>,
+}
+
+/// Row `index` as a stored index.
+///
+/// # Panics
+///
+/// Panics if `index` exceeds `SelectionVector::MAX_CAPACITY` (`u32::MAX`).
+fn stored(index: usize) -> u32 {
+    u32::try_from(index).expect("a selected row index is at most u32::MAX")
 }
 
 impl SelectionVector {
-    /// Maximum capacity (limited to u16 for space efficiency).
-    pub const MAX_CAPACITY: usize = u16::MAX as usize;
+    /// The most rows a selection indexes (`u32::MAX`): a breaker hands on its
+    /// whole output as one chunk, of any number of rows.
+    pub const MAX_CAPACITY: usize = u32::MAX as usize;
 
     /// Creates a new selection vector selecting all rows up to count.
     ///
     /// # Panics
     ///
-    /// Panics if `count` exceeds `SelectionVector::MAX_CAPACITY` (65535).
+    /// Panics if `count` exceeds `SelectionVector::MAX_CAPACITY` (`u32::MAX`).
     #[must_use]
     pub fn new_all(count: usize) -> Self {
-        assert!(count <= Self::MAX_CAPACITY);
         Self {
-            // reason: count <= MAX_CAPACITY (65535) asserted above, fits u16
-            #[allow(clippy::cast_possible_truncation)]
-            indices: (0..count as u16).collect(),
+            indices: (0..stored(count)).collect(),
         }
     }
 
@@ -40,28 +47,23 @@ impl SelectionVector {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            indices: Vec::with_capacity(capacity.min(Self::MAX_CAPACITY)),
+            indices: Vec::with_capacity(capacity),
         }
     }
 
     /// Creates a selection vector from a predicate.
     ///
     /// Selects all indices where the predicate returns true.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a selected index exceeds `SelectionVector::MAX_CAPACITY` (`u32::MAX`).
     #[must_use]
     pub fn from_predicate<F>(count: usize, predicate: F) -> Self
     where
         F: Fn(usize) -> bool,
     {
-        let indices: Vec<u16> = (0..count)
-            .filter(|&i| predicate(i))
-            // reason: i < count which is bounded by MAX_CAPACITY (65535), fits u16
-            .map(|i| {
-                // reason: i < count, bounded by MAX_CAPACITY (65535), fits u16
-                #[allow(clippy::cast_possible_truncation)]
-                let idx = i as u16;
-                idx
-            })
-            .collect();
+        let indices: Vec<u32> = (0..count).filter(|&i| predicate(i)).map(stored).collect();
         Self { indices }
     }
 
@@ -74,7 +76,7 @@ impl SelectionVector {
     ///
     /// # Panics
     ///
-    /// Panics if a selected index exceeds `SelectionVector::MAX_CAPACITY` (65535).
+    /// Panics if a selected index exceeds `SelectionVector::MAX_CAPACITY` (`u32::MAX`).
     pub fn try_from_predicate<F, E>(count: usize, mut predicate: F) -> Result<Self, E>
     where
         F: FnMut(usize) -> Result<bool, E>,
@@ -110,17 +112,14 @@ impl SelectionVector {
     ///
     /// # Panics
     ///
-    /// Panics if `index` exceeds `SelectionVector::MAX_CAPACITY` (65535).
+    /// Panics if `index` exceeds `SelectionVector::MAX_CAPACITY` (`u32::MAX`).
     pub fn push(&mut self, index: usize) {
-        assert!(index <= Self::MAX_CAPACITY);
-        // reason: index <= MAX_CAPACITY (65535) asserted above, fits u16
-        #[allow(clippy::cast_possible_truncation)]
-        self.indices.push(index as u16);
+        self.indices.push(stored(index));
     }
 
     /// Returns the indices as a slice.
     #[must_use]
-    pub fn as_slice(&self) -> &[u16] {
+    pub fn as_slice(&self) -> &[u32] {
         &self.indices
     }
 
@@ -137,7 +136,7 @@ impl SelectionVector {
     where
         F: Fn(usize) -> bool,
     {
-        let indices: Vec<u16> = self
+        let indices: Vec<u32> = self
             .indices
             .iter()
             .copied()
@@ -208,13 +207,8 @@ impl SelectionVector {
     /// Checks if a given index is in the selection.
     #[must_use]
     pub fn contains(&self, index: usize) -> bool {
-        if index > u16::MAX as usize {
-            return false;
-        }
         // Since indices are typically sorted, use binary search
-        // reason: index <= u16::MAX checked above
-        #[allow(clippy::cast_possible_truncation)]
-        self.indices.binary_search(&(index as u16)).is_ok()
+        u32::try_from(index).is_ok_and(|index| self.indices.binary_search(&index).is_ok())
     }
 }
 
@@ -226,7 +220,7 @@ impl Default for SelectionVector {
 
 impl IntoIterator for SelectionVector {
     type Item = usize;
-    type IntoIter = std::iter::Map<std::vec::IntoIter<u16>, fn(u16) -> usize>;
+    type IntoIter = std::iter::Map<std::vec::IntoIter<u32>, fn(u32) -> usize>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.indices.into_iter().map(|i| i as usize)
@@ -236,6 +230,26 @@ impl IntoIterator for SelectionVector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selection indexes rows past 65,535: each constructor at 65,535,
+    /// 65,536 and 65,537 rows keeps every index.
+    #[test]
+    fn a_selection_indexes_rows_past_a_u16() {
+        for count in [65_535, 65_536, 65_537] {
+            let last = count - 1;
+            let all = SelectionVector::new_all(count);
+            assert_eq!((all.len(), all.get(last)), (count, Some(last)), "{count}");
+            assert!(all.contains(last) && !all.contains(count), "{count}");
+            let tail = SelectionVector::from_predicate(count, |row| row + 2 >= count);
+            assert_eq!(tail.iter().collect::<Vec<_>>(), [last - 1, last], "{count}");
+            let mut pushed = SelectionVector::new_empty();
+            pushed.push(last);
+            assert_eq!(pushed.into_iter().collect::<Vec<_>>(), [last], "{count}");
+            let tried =
+                SelectionVector::try_from_predicate(count, |row| Ok::<_, ()>(row == last)).unwrap();
+            assert_eq!(tried.as_slice(), [u32::try_from(last).unwrap()], "{count}");
+        }
+    }
 
     #[test]
     fn test_selection_all() {

@@ -120,6 +120,12 @@ pub trait PushOperator: Send + Sync {
 
     /// Name of this operator for debugging.
     fn name(&self) -> &'static str;
+
+    /// What PROFILE shows of a choice the operator made while it ran (that it spilled, and how
+    /// much); `None` for an operator that makes none.
+    fn profile_note(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Execution pipeline connecting source, operators, and sink.

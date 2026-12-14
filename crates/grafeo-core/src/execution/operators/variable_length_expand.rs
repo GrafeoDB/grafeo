@@ -574,9 +574,9 @@ impl VariableLengthExpandOperator {
             && matches!(self.path_mode, PathMode::Walk | PathMode::Trail)
     }
 
-    /// Sets the chunk capacity.
+    /// Sets the chunk capacity, at least 1 row.
     pub fn with_chunk_capacity(mut self, capacity: usize) -> Self {
-        self.chunk_capacity = capacity;
+        self.chunk_capacity = capacity.max(1);
         self
     }
 
@@ -670,7 +670,7 @@ impl VariableLengthExpandOperator {
                 if col.is_null(row_idx) {
                     continue;
                 }
-                let source_node = col.get_node_id(row_idx).ok_or_else(|| {
+                let source_node = super::node_at(col, row_idx)?.ok_or_else(|| {
                     OperatorError::Internal("Expected node ID in source column".into())
                 })?;
 

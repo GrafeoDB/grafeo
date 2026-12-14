@@ -1519,6 +1519,8 @@ fn store_refused(error: ApplyError) -> OperatorError {
         ApplyError::Limit(refusal) => {
             OperatorError::Wrapped(Box::new(grafeo_common::utils::error::Error::from(*refusal)))
         }
+        // A part the write needs could not be read from the file: its error.
+        ApplyError::Load(failure) => OperatorError::Wrapped(Box::new(failure.into_error())),
         other => OperatorError::Execution(other.to_string()),
     }
 }

@@ -48,16 +48,16 @@ tests:
     expect:
       empty: true
 
-  - name: a_hash_and_a_btree_index_on_one_property_list_once_each
+  - name: two_indexes_on_one_property_list_once_each
     setup:
       - "INSERT (:Person {age: 30}), (:City {age: 800})"
       - "CREATE INDEX person_age FOR (p:Person) ON (p.age)"
-      - "CREATE INDEX city_age FOR (c:City) ON (c.age) USING BTREE"
+      - "CREATE INDEX city_age FOR (c:City) ON (c.age)"
     query: "SHOW INDEXES"
     expect:
       ordered: true
       rows:
-        - [city_age, BTree, City, age]
+        - [city_age, Hash, City, age]
         - [person_age, Hash, Person, age]
 
   - name: a_text_index_lists_once

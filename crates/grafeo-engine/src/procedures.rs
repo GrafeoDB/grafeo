@@ -707,10 +707,13 @@ impl Procedure for SearchMmrProcedure {
         }
 
         // The candidates' vectors at the view.
-        let candidates: Vec<(grafeo_common::types::NodeId, f32, std::sync::Arc<[f32]>)> = initial
-            .into_iter()
-            .filter_map(|(id, dist)| lpg.vector_at(id, property, view).map(|v| (id, dist, v)))
-            .collect();
+        let mut candidates: Vec<(grafeo_common::types::NodeId, f32, std::sync::Arc<[f32]>)> =
+            Vec::with_capacity(initial.len());
+        for (id, dist) in initial {
+            if let Some(vector) = lpg.vector_at(id, property, view)? {
+                candidates.push((id, dist, vector));
+            }
+        }
         let candidate_refs: Vec<(grafeo_common::types::NodeId, f32, &[f32])> = candidates
             .iter()
             .map(|(id, dist, vec)| (*id, *dist, vec.as_ref()))

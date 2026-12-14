@@ -688,8 +688,8 @@ impl RdfWriter {
     }
 
     /// The writer of the transaction whose changes are `changes`, reading
-    /// `store` at the transaction's snapshot. Only an RDF query writes
-    /// through one.
+    /// `store` at the transaction's snapshot. An RDF query or a typed triple
+    /// write of the session writes through one.
     ///
     /// # Errors
     ///

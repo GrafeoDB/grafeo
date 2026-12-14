@@ -361,6 +361,15 @@ impl ValueVector {
         }
     }
 
+    /// Whether a value of the column is a node or edge reference or holds one
+    /// (see [`Value::holds_reference`]), read in place.
+    pub(crate) fn holds_reference(&self) -> bool {
+        match &self.data {
+            VectorData::Generic(values) => values.iter().any(Value::holds_reference),
+            _ => false,
+        }
+    }
+
     /// Gets a value at index as a generic Value.
     #[must_use]
     pub fn get_value(&self, index: usize) -> Option<Value> {

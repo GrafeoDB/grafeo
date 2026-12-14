@@ -259,9 +259,9 @@ pub struct Planner {
     #[cfg(any(lpg_language, rdf_language))]
     planned_for: super::PlannedFor,
     /// Whether a value of the query can hold a node or edge reference (an
-    /// UNWIND of a list whose items differ in kind, a literal that holds
-    /// one): a RETURN planned after that resolves them (see
-    /// `ProjectOperator::resolving_references`), and only then.
+    /// expression that reads a node or an edge as a value, a set operation
+    /// whose branches differ in kind): a RETURN planned after that resolves
+    /// them (see `ProjectOperator::resolving_references`), and only then.
     pub(super) references: std::cell::Cell<bool>,
     /// Variables that hold scalar values (from UNWIND/FOR), not node/edge IDs.
     /// Used by plan_return to assign `LogicalType::Any` instead of `Node`.
@@ -1448,6 +1448,11 @@ impl Planner {
                 ))
             })?;
         let operator = Box::new(MapCollectOperator::new(child_op, key_idx, value_idx));
+        // The map's lists hold the nodes or edges of their group (Gremlin's
+        // `group()`), and its column says nothing of that: RETURN has to look.
+        if self.column_entity(&mc.value_var).is_some() {
+            self.references.set(true);
+        }
         self.set_column_entity(&mc.alias, None);
         Ok((operator, vec![mc.alias.clone()]))
     }

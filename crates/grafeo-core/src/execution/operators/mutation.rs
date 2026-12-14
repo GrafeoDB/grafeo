@@ -405,7 +405,7 @@ impl PropertySource {
         Ok(match self {
             PropertySource::Column(col_idx) => chunk
                 .column(*col_idx)
-                .and_then(|c| c.get_value(row))
+                .and_then(|c| c.kept_value(row))
                 .unwrap_or(Value::Null),
             PropertySource::Constant(v) => v.clone(),
             PropertySource::PropertyAccess { column, property } => {
@@ -597,7 +597,7 @@ fn id_at(
         }),
         Err(_) => Err(super::not_an_element(
             &format!("a node for {column_name}"),
-            vector.get_value(row).as_ref(),
+            vector.kept_value(row).as_ref(),
         )),
     }
 }

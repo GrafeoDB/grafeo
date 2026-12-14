@@ -373,6 +373,63 @@ fn a_variable_keeps_its_kind_past_a_subquery() {
     }
 }
 
+/// A subquery that imports nothing of its row gives what it bound itself,
+/// also under a name of the row's: alone, in a list, in a map and as the
+/// result of an aggregate.
+#[test]
+fn a_subquery_gives_its_own_variable_of_a_name_its_row_has() {
+    let city = people().execute("MATCH (x:City) RETURN x AS n").unwrap();
+    for bound in [
+        "MATCH (p:Person)-[{old}:KNOWS]->(q)",
+        "MATCH {old} = (p:Person)-[:KNOWS]->()",
+    ] {
+        for value in ["x", "[x]", "{k: x}", "max(x)"] {
+            // GQL's `CALL { }` sees the variables of its row, Cypher's none.
+            for (language, call) in [
+                ("gql", "CALL ()"),
+                ("cypher", "CALL ()"),
+                ("cypher", "CALL"),
+            ] {
+                let statement =
+                    format!("{bound} {call} {{ MATCH (x:City) RETURN {value} AS n }} RETURN n");
+                let rows = assert_as_with_a_fresh_name(language, &statement);
+                if value == "x" {
+                    let alone = format!("{:?}", city.rows()[0][0]);
+                    assert_eq!(rows, Ok(vec![vec![alone]]), "{language}: {statement}");
+                }
+            }
+        }
+    }
+}
+
+/// A subquery gives a variable it imports as the row has it, also after a
+/// `WITH` that leaves it out.
+#[test]
+fn a_subquery_gives_the_variable_it_imports_after_a_with_without_it() {
+    let db = people();
+    for bound in [
+        "MATCH (:Person {name: 'Alix'})-[x:KNOWS]->()",
+        "MATCH x = (:Person {name: 'Alix'})-[:KNOWS]->()",
+        "MATCH (x:City)",
+    ] {
+        for language in ["gql", "cypher"] {
+            let statement = format!(
+                "{bound} CALL (x) {{ MATCH (c:City) WITH count(c) AS n RETURN x AS m }} RETURN m"
+            );
+            assert_eq!(
+                outcome(&db, language, &statement).map(|rows| rows.len()),
+                Ok(1),
+                "{language}: {statement}"
+            );
+            assert_eq!(
+                outcome(&db, language, &statement),
+                outcome(&db, language, &format!("{bound} RETURN x AS m")),
+                "{language}: {statement}"
+            );
+        }
+    }
+}
+
 /// A `SET` after a `MATCH` or a `MERGE` writes the node or edge its variable
 /// names, never the edge or node with the same id.
 #[test]

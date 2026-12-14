@@ -1857,14 +1857,6 @@ impl PathSearch<'_> {
     }
 }
 
-/// A node or edge id as the `Value::Int64` item of a path's node or edge
-/// list, as a variable-length expand writes them.
-fn entity_id(id: u64) -> Result<Value, OperatorError> {
-    i64::try_from(id)
-        .map(Value::Int64)
-        .map_err(|_| OperatorError::Internal(format!("id {id} exceeds the i64 range")))
-}
-
 /// What the selection kept of the paths to one end of a search over the
 /// paths of a restrictive path mode.
 #[derive(Default)]
@@ -2270,19 +2262,15 @@ impl ShortestPathOperator {
                 }
                 column += 1;
 
-                let edge_values = |edges: &[EdgeId]| -> Result<Vec<Value>, OperatorError> {
-                    edges.iter().map(|&edge| entity_id(edge.0)).collect()
-                };
                 // The edges of one edge pattern, in the column of its variable
                 let write_edges = |builder: &mut DataChunkBuilder,
                                    column: usize,
                                    output: EdgeOutput,
-                                   edges: &[EdgeId]|
-                 -> Result<(), OperatorError> {
+                                   edges: &[EdgeId]| {
                     if let Some(out_col) = builder.column_mut(column) {
                         match (output, edges) {
                             (EdgeOutput::List, _) => {
-                                out_col.push_value(Value::List(edge_values(edges)?.into()));
+                                out_col.push_value(Value::List(super::edge_list(edges)));
                             }
                             (EdgeOutput::Single, [edge]) => out_col.push_edge_id(*edge),
                             // An edge pattern without a quantifier is one
@@ -2290,10 +2278,9 @@ impl ShortestPathOperator {
                             (EdgeOutput::Single, _) => out_col.push_value(Value::Null),
                         }
                     }
-                    Ok(())
                 };
                 if let Some(output) = self.outputs.edge {
-                    write_edges(&mut builder, column, output, path.step_edges(0))?;
+                    write_edges(&mut builder, column, output, path.step_edges(0));
                     column += 1;
                 }
                 for (index, step) in self.steps.iter().enumerate() {
@@ -2307,29 +2294,22 @@ impl ShortestPathOperator {
                         column += 1;
                     }
                     if let Some(output) = step.edge_output {
-                        write_edges(&mut builder, column, output, path.step_edges(index + 1))?;
+                        write_edges(&mut builder, column, output, path.step_edges(index + 1));
                         column += 1;
                     }
                 }
 
                 if self.outputs.path {
-                    let node_ids: Vec<Value> = path
-                        .nodes
-                        .iter()
-                        .map(|&node| entity_id(node.0))
-                        .collect::<Result<_, _>>()?;
-                    let edge_ids = edge_values(&path.edges)?;
+                    let nodes = super::node_list(&path.nodes);
+                    let edges = super::edge_list(&path.edges);
                     if let Some(out_col) = builder.column_mut(column) {
-                        out_col.push_value(Value::List(node_ids.clone().into()));
+                        out_col.push_value(Value::List(Arc::clone(&nodes)));
                     }
                     if let Some(out_col) = builder.column_mut(column + 1) {
-                        out_col.push_value(Value::List(edge_ids.clone().into()));
+                        out_col.push_value(Value::List(Arc::clone(&edges)));
                     }
                     if let Some(out_col) = builder.column_mut(column + 2) {
-                        out_col.push_value(Value::Path {
-                            nodes: node_ids.into(),
-                            edges: edge_ids.into(),
-                        });
+                        out_col.push_value(Value::Path { nodes, edges });
                     }
                 }
 
@@ -3229,12 +3209,11 @@ mod tests {
         }
     }
 
-    /// A path as the operator writes it: node ids and edge ids.
+    /// A path as the operator writes it: its nodes and its edges.
     fn ids(nodes: &[NodeId], edges: &[EdgeId]) -> (Vec<Value>, Vec<Value>) {
-        let id = |raw: u64| Value::Int64(i64::try_from(raw).unwrap());
         (
-            nodes.iter().map(|node| id(node.0)).collect(),
-            edges.iter().map(|edge| id(edge.0)).collect(),
+            nodes.iter().map(|&node| Value::NodeRef(node)).collect(),
+            edges.iter().map(|&edge| Value::EdgeRef(edge)).collect(),
         )
     }
 
@@ -3595,7 +3574,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     nodes.last(),
-                    Some(&Value::Int64(i64::try_from(target.0).unwrap())),
+                    Some(&Value::NodeRef(target)),
                     "the path ends at the target"
                 );
                 assert_eq!(

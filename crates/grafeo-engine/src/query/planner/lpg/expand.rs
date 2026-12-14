@@ -315,7 +315,7 @@ impl super::Planner {
                 let predicate =
                     LogicalExpression::conjunction(predicates).expect("at least one condition");
                 let predicate = grafeo_core::execution::operators::ExpressionPredicate::new(
-                    self.convert_expression(&predicate)?,
+                    self.convert_predicate(&predicate)?,
                     variable_columns,
                     Arc::clone(&self.store),
                     self.read_view(),

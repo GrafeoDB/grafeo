@@ -379,7 +379,7 @@ impl super::Planner {
             .collect();
         Ok(Some(
             ExpressionPredicate::new(
-                self.convert_expression(guard)?,
+                self.convert_predicate(guard)?,
                 variable_columns,
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
                 self.read_view(),

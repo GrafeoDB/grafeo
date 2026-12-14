@@ -30,18 +30,14 @@ fn update_accumulator(
 ) {
     // Bivariate set functions (COVAR, CORR, REGR_*) need two column values
     if expr.column2.is_some() {
-        let y_val = expr
-            .column
-            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row)));
-        let x_val = expr
-            .column2
-            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row)));
+        let y_val = expr.column.and_then(|col| operand(chunk, col, row));
+        let x_val = expr.column2.and_then(|col| operand(chunk, col, row));
         acc.update_bivariate(y_val, x_val);
         return;
     }
 
     if let Some(col) = expr.column {
-        acc.update_operand(expr, |kept| operand(chunk, col, row, kept));
+        acc.update_operand(expr, operand(chunk, col, row));
     } else {
         // COUNT(*)
         acc.update_under(None, expr.temporal);

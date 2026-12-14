@@ -464,8 +464,7 @@ impl ProjectOperator {
                 || per_row
                     .iter()
                     .any(|(per_row_index, ..)| *per_row_index == index)
-                || !(0..column.len())
-                    .any(|row| column.get_value(row).is_some_and(|v| v.holds_reference()))
+                || !column.holds_reference()
             {
                 continue;
             }
@@ -1113,7 +1112,7 @@ fn edge_to_map(edge: &Edge) -> Value {
 /// map, or null.
 fn entity_id(value: Value) -> Value {
     match value {
-        Value::Int64(_) | Value::Null => value,
+        Value::Int64(_) | Value::NodeRef(_) | Value::EdgeRef(_) | Value::Null => value,
         Value::Map(map) => match map.get(&PropertyKey::new("_id")) {
             Some(id @ Value::Int64(_)) => id.clone(),
             _ => Value::Null,

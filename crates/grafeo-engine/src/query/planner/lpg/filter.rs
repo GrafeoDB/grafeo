@@ -590,7 +590,7 @@ impl super::Planner {
             .collect();
 
         // Convert logical expression to filter expression
-        let filter_expr = self.convert_expression(predicate)?;
+        let filter_expr = self.convert_predicate(predicate)?;
 
         // Create the predicate
         let predicate = ExpressionPredicate::new(
@@ -741,7 +741,7 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
         let predicate = ExpressionPredicate::new(
-            self.convert_expression(&predicate)?,
+            self.convert_predicate(&predicate)?,
             variable_columns,
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),
@@ -1418,7 +1418,7 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
         let predicate = ExpressionPredicate::new(
-            self.convert_expression(&filter.predicate)?,
+            self.convert_predicate(&filter.predicate)?,
             variable_columns,
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),
@@ -1456,7 +1456,7 @@ impl super::Planner {
             .enumerate()
             .map(|(i, name)| (name.clone(), i))
             .collect();
-        let filter_expr = self.convert_expression(predicate)?;
+        let filter_expr = self.convert_predicate(predicate)?;
         Ok(Box::new(
             ExpressionPredicate::new(
                 filter_expr,
@@ -2603,7 +2603,7 @@ impl super::Planner {
                 .enumerate()
                 .map(|(i, name)| (name.clone(), i))
                 .collect();
-            let filter_expr = self.convert_expression(remaining)?;
+            let filter_expr = self.convert_predicate(remaining)?;
             let predicate = ExpressionPredicate::new(
                 filter_expr,
                 variable_columns,

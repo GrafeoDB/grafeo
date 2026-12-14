@@ -1631,3 +1631,273 @@ fn size_of_a_string_counts_characters() {
         ["1", "9", "7", "1", "4", "'b'"]
     );
 }
+
+/// What has the property `p` in the graph, by kind: nodes, then edges.
+fn with_p(db: &GrafeoDB) -> [i64; 2] {
+    [
+        "MATCH (x) WHERE x.p IS NOT NULL RETURN count(x) AS n",
+        "MATCH ()-[x]->() WHERE x.p IS NOT NULL RETURN count(x) AS n",
+    ]
+    .map(|query| {
+        db.execute_cypher(query).unwrap().rows()[0][0]
+            .as_int64()
+            .unwrap()
+    })
+}
+
+/// A property holds no node and no edge, in whatever form the value comes:
+/// the variable, a list, a map, an expression, a path. The write is refused
+/// (22G12) with the way to store the id, and nothing is written.
+#[test]
+fn no_form_of_a_write_stores_a_node_or_an_edge() {
+    let path = "MATCH p = (a:Person {name: 'Alix'})-[r:KNOWS]->(b:Person {name: 'Gus'}) ";
+    let values = [
+        "a",
+        "r",
+        "[a]",
+        "[r, a]",
+        "[[a]]",
+        "{k: a}",
+        "[a] + [b]",
+        "coalesce(null, a)",
+        "CASE WHEN a.age > 0 THEN r END",
+        "startNode(r)",
+        "endNode(r)",
+        "nodes(p)",
+        "relationships(p)",
+        "p",
+        "[p]",
+        "head([a])",
+        "reduce(l = [], x IN [a, b] | l + [x])",
+    ];
+    let writes = [
+        ("cypher", "SET b.p = @"),
+        ("gql", "SET b.p = @"),
+        ("cypher", "SET r.p = @"),
+        ("gql", "SET r.p = @"),
+        ("cypher", "SET b += {p: @}"),
+        ("cypher", "WITH b, @ AS v SET b.p = v"),
+        ("gql", "WITH b, @ AS v SET b.p = v"),
+        ("cypher", "CREATE (:Copy {p: @})"),
+        ("gql", "INSERT (:Copy {p: @})"),
+        ("cypher", "CREATE (b)-[:COPY {p: @}]->(b)"),
+        ("gql", "INSERT (b)-[:COPY {p: @}]->(b)"),
+        ("cypher", "MERGE (:Copy {p: @})"),
+        ("gql", "MERGE (:Copy {p: @})"),
+        ("cypher", "MERGE (c:Copy {k: 1}) ON CREATE SET c.p = @"),
+        (
+            "cypher",
+            "MERGE (c:Person {name: 'Gus'}) ON MATCH SET c.p = @",
+        ),
+        (
+            "cypher",
+            "MERGE (b)-[c:COPY {k: 1}]->(b) ON CREATE SET c.p = @",
+        ),
+    ];
+    let db = people();
+    let elements = |db: &GrafeoDB| [db.node_count().unwrap(), db.edge_count().unwrap()];
+    let before = elements(&db);
+    let mut wrong = Vec::new();
+    for (language, write) in writes {
+        for value in values {
+            let query = format!("{path}{}", write.replace('@', value));
+            match db.execute_language(&query, language, None) {
+                Ok(_) => wrong.push(format!("{language}: {query}: not refused")),
+                Err(error) => {
+                    let status = grafeo_common::utils::gqlstatus::GqlStatus::from(&error);
+                    let text = error.to_string();
+                    if status.as_str() != "22G12"
+                        || !text.contains("id(x)")
+                        || !text.contains("nodes(p)")
+                    {
+                        wrong.push(format!("{language}: {query}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    assert_eq!((elements(&db), with_p(&db)), (before, [0, 0]));
+
+    // The ids and the properties are stored when asked for, and a null still
+    // takes the property away.
+    for value in [
+        "id(a)",
+        "[x IN [a, b] | id(x)]",
+        "[x IN nodes(p) | properties(x)]",
+    ] {
+        db.execute_cypher(&format!("{path}SET b.p = {value}"))
+            .unwrap();
+        assert_eq!(with_p(&db), [1, 0], "{value}");
+    }
+    db.execute_cypher(&format!(
+        "{path}OPTIONAL MATCH (b)-[:NONE]->(z) SET b.p = z"
+    ))
+    .unwrap();
+    assert_eq!(with_p(&db), [0, 0]);
+}
+
+/// What a property takes in place of `nodes(p)`: the nodes' properties as
+/// maps, without `_id` and `_labels`, the same after a reopen.
+#[cfg(feature = "grafeo-file")]
+#[test]
+fn the_properties_of_a_paths_nodes_are_stored_and_read_back() {
+    let map = |name: &str, age: i64| {
+        Value::Map(std::sync::Arc::new(
+            [
+                (PropertyKey::new("name"), Value::from(name)),
+                (PropertyKey::new("age"), Value::Int64(age)),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    };
+    let stored = Value::List(vec![map("Alix", 19), map("Gus", 88)].into());
+    for language in ["gql", "cypher"] {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("path.grafeo");
+        let read = |db: &GrafeoDB| {
+            let result = db
+                .execute_language("MATCH (c:Copy) RETURN c.p AS p", language, None)
+                .unwrap();
+            result.rows()[0][0].clone()
+        };
+        let db = GrafeoDB::open(&file).unwrap();
+        db.execute_language(
+            "CREATE (:Person {name: 'Alix', age: 19})-[:KNOWS]->\
+             (:Person {name: 'Gus', age: 88}), (:Copy)",
+            "cypher",
+            None,
+        )
+        .unwrap();
+        db.execute_language(
+            "MATCH p = (:Person)-[:KNOWS]->(:Person), (c:Copy) \
+             SET c.p = [x IN nodes(p) | properties(x)]",
+            language,
+            None,
+        )
+        .unwrap();
+        assert_eq!(read(&db), stored, "{language}");
+        db.close().unwrap();
+        drop(db);
+        assert_eq!(
+            read(&GrafeoDB::open(&file).unwrap()),
+            stored,
+            "{language}: reopened"
+        );
+    }
+}
+
+/// A node or an edge is no number and no text: where a text is refused it is
+/// refused with the same status, and where a text gives null it gives null.
+/// `toString` takes a text, and refuses an element.
+#[test]
+fn computing_with_a_node_or_an_edge_is_computing_with_a_text() {
+    let db = people();
+    let status = |query: &str, language: &str| {
+        db.execute_language(query, language, None)
+            .map(|result| result.rows().to_vec())
+            .map_err(|error| {
+                grafeo_common::utils::gqlstatus::GqlStatus::from(&error)
+                    .as_str()
+                    .to_string()
+            })
+    };
+    let path = "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b:Person {name: 'Gus'}) RETURN ";
+    for language in ["gql", "cypher"] {
+        for form in [
+            "@ * 2",
+            "2 - @",
+            "@ / 2",
+            "-@",
+            "[1, 2, 3][@]",
+            "sum(@)",
+            "avg(@)",
+            "toInteger(@)",
+            "toFloat(@)",
+            "abs(@)",
+            "sqrt(@)",
+            "range(0, @)",
+            "percentileCont(@, 0.5)",
+        ] {
+            let text = status(
+                &format!("{path}{} AS v", form.replace('@', "'x'")),
+                language,
+            );
+            for element in ["a", "r", "head([a])", "coalesce(null, r)"] {
+                let query = format!("{path}{} AS v", form.replace('@', element));
+                assert_eq!(status(&query, language), text, "{language}: {query}");
+            }
+        }
+        for element in ["a + 1", "1 + r", "toString(a)", "toString(head([r]))"] {
+            assert_eq!(
+                status(&format!("{path}{element} AS v"), language),
+                Err("22G12".to_string()),
+                "{language}: {element}"
+            );
+        }
+    }
+}
+
+/// An aggregate of two columns skips a node or an edge, on either side, as it
+/// skips a text: over all rows and per group.
+#[test]
+fn an_aggregate_of_two_columns_skips_a_node_or_an_edge() {
+    let db = people();
+    for language in ["gql", "cypher"] {
+        for (pattern, number) in [("MATCH (x)", "x.age"), ("MATCH ()-[x]->()", "x.w")] {
+            for function in [
+                "covar_samp",
+                "covar_pop",
+                "corr",
+                "regr_slope",
+                "regr_count",
+            ] {
+                for key in [String::new(), format!("{number} > 2 AS g, ")] {
+                    let of = |operands: String| {
+                        let query = format!("{pattern} RETURN {key}{function}({operands}) AS v");
+                        let mut rows = outcome(&db, language, &query).expect(&query);
+                        rows.sort();
+                        rows
+                    };
+                    let computes = of(format!("{number}, {number}"));
+                    for side in [format!("@, {number}"), format!("{number}, @")] {
+                        let text = of(side.replace('@', "'x'"));
+                        assert_ne!(text, computes, "{language}: {function}({side})");
+                        assert_eq!(
+                            of(side.replace('@', "x")),
+                            text,
+                            "{language}: {pattern} {key}{function}({side})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An item of `nodes(p)` and `relationships(p)` is the node or the edge: each
+/// function gives what it gives for the variable.
+#[test]
+fn a_function_of_an_item_of_a_path_reads_the_node_or_the_edge() {
+    let db = people();
+    for language in ["gql", "cypher"] {
+        for (element, item) in [("a", "nodes(p)[0]"), ("r", "relationships(p)[0]")] {
+            for function in ["labels", "type", "id", "elementId", "keys", "properties"] {
+                let of = |argument: &str| {
+                    outcome(
+                        &db,
+                        language,
+                        &format!(
+                            "MATCH p = (a:Person {{name: 'Alix'}})-[r:KNOWS]->(b) \
+                             RETURN {function}({argument}) AS v"
+                        ),
+                    )
+                };
+                let expected = of(element);
+                assert!(expected.is_ok(), "{language}: {function}({element})");
+                assert_eq!(of(item), expected, "{language}: {function}({item})");
+            }
+        }
+    }
+}

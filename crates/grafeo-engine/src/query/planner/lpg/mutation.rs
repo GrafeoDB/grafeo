@@ -291,7 +291,10 @@ impl super::Planner {
                 // A left variable can hold a reference (an item of a list
                 // that mixes nodes and edges): the pattern starts from it,
                 // which refuses an edge where a node belongs.
-                || (self.references.get() && right_vars.iter().any(|v| left_vars.contains(v)))
+                || (self.references.get()
+                    && right_vars
+                        .iter()
+                        .any(|v| left_vars.contains(v) && self.scalar_columns.borrow().contains(v)))
             {
                 return self.plan_optional_per_row(left_join, left_op, left_columns, left_writes);
             }
@@ -584,16 +587,13 @@ impl super::Planner {
         // `relationships(p)`, a list literal of nodes, ...) are nodes or
         // edges, so a property read takes the right entity, and the items of
         // a list of maps or paths with nodes in them keep them; the items of
-        // any other list are values. A list literal whose items differ
-        // (`[n, 1]`, `[a, r, b]`) gives values: one column holds one kind, so
-        // its nodes and edges go out as references, which keep their kind
-        // (see `UnwindOperator::with_item_kinds`).
-        let list = self.entity_value(&unwind.expression);
-        let item = list.as_ref().and_then(EntityValue::item);
-        let item_kinds = match list.map(|list| list.logical_type()) {
-            Some(LogicalType::Tuple(kinds)) if item.is_none() => Some(kinds),
-            _ => None,
-        };
+        // any other list are values. A list whose items differ (`[n, 1]`,
+        // `[a, r, b]`) gives values: one column holds one kind, so its nodes
+        // and edges go out as references, which keep their kind.
+        let item = self
+            .entity_value(&unwind.expression)
+            .as_ref()
+            .and_then(EntityValue::item);
 
         // Build output schema
         let mut output_schema = self.derive_schema_from_columns(&final_input_columns);
@@ -640,13 +640,6 @@ impl super::Planner {
             unwind_op.range_bounds()
         } else {
             unwind_op
-        };
-        let unwind_op = match item_kinds {
-            Some(kinds) => {
-                self.references.set(true);
-                unwind_op.with_item_kinds(kinds)
-            }
-            None => unwind_op,
         };
         // Under a write that sees what its own earlier rows wrote (a MERGE,
         // a CALL or FOREACH that writes), a row is read after the rows before
@@ -937,7 +930,7 @@ impl super::Planner {
                 .collect();
             variable_columns.insert(condition.variable.clone(), column);
             let predicate = ExpressionPredicate::new(
-                self.convert_expression(&condition.predicate)?,
+                self.convert_predicate(&condition.predicate)?,
                 variable_columns,
                 Arc::clone(&self.store),
                 self.read_view(),

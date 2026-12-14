@@ -780,30 +780,12 @@ impl AggregateState {
         }
     }
 
-    /// Adds the operand of a row to the state of `agg`: `read` gives it, a node
-    /// or an edge as its reference for `true` and as its column holds it for
-    /// `false`. A null or missing one is skipped, but a `collect` that keeps
-    /// nulls reads them too.
-    pub(crate) fn update_operand(
-        &mut self,
-        agg: &AggregateExpr,
-        read: impl Fn(bool) -> Option<Value>,
-    ) {
-        let value = read(agg.compares_operands());
-        if !agg.keep_nulls && matches!(value, None | Some(Value::Null)) {
-            return;
+    /// Adds `value`, the operand of a row, to the state of `agg`. A null or
+    /// missing one is skipped, but a `collect` that keeps nulls reads them too.
+    pub(crate) fn update_operand(&mut self, agg: &AggregateExpr, value: Option<Value>) {
+        if agg.keep_nulls || !matches!(value, None | Some(Value::Null)) {
+            self.update_under(value, agg.temporal);
         }
-        // The references tell the values apart; the list holds what a `collect`
-        // without DISTINCT does.
-        if let (Self::CollectDistinct(list, seen), Some(Value::NodeRef(_) | Value::EdgeRef(_))) =
-            (&mut *self, &value)
-        {
-            if value.is_some_and(|value| seen.insert(HashableValue::under(&value, agg.temporal))) {
-                list.extend(read(false));
-            }
-            return;
-        }
-        self.update_under(value, agg.temporal);
     }
 
     /// The state a SUM or AVG moves to on an operand that is not a number:
@@ -861,7 +843,7 @@ impl AggregateState {
                 )))
             }
             other => Some(AggregateState::InvalidOperand(format!(
-                "{function} takes numbers or durations, got a {} value: {other}",
+                "{function} takes numbers or durations, not a value of type {}: {other}",
                 other.type_name()
             ))),
         }
@@ -1394,12 +1376,8 @@ impl HashAggregateOperator {
                 for (i, agg) in self.aggregates.iter().enumerate() {
                     // Binary set functions: read two column values
                     if agg.column2.is_some() {
-                        let y_val = agg
-                            .column
-                            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row)));
-                        let x_val = agg
-                            .column2
-                            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row)));
+                        let y_val = agg.column.and_then(|col| operand(&chunk, col, row));
+                        let x_val = agg.column2.and_then(|col| operand(&chunk, col, row));
                         states[i].update_bivariate(y_val, x_val);
                         continue;
                     }
@@ -1409,10 +1387,8 @@ impl HashAggregateOperator {
                         states[i].update_under(None, agg.temporal);
                         continue;
                     }
-                    states[i].update_operand(agg, |kept| {
-                        agg.column
-                            .and_then(|column| operand(&chunk, column, row, kept))
-                    });
+                    let value = agg.column.and_then(|column| operand(&chunk, column, row));
+                    states[i].update_operand(agg, value);
                 }
             }
             // The groups' table and their growing states, against the
@@ -1548,13 +1524,13 @@ pub struct SimpleAggregateOperator {
 pub(crate) fn update_row(
     aggregates: &[AggregateExpr],
     states: &mut [AggregateState],
-    value_at: impl Fn(usize, bool) -> Option<Value>,
+    value_at: impl Fn(usize) -> Option<Value>,
 ) {
     for (state, agg) in states.iter_mut().zip(aggregates) {
         // Binary set functions: read two column values
         if agg.column2.is_some() {
-            let y_val = agg.column.and_then(|column| value_at(column, false));
-            let x_val = agg.column2.and_then(|column| value_at(column, false));
+            let y_val = agg.column.and_then(&value_at);
+            let x_val = agg.column2.and_then(&value_at);
             state.update_bivariate(y_val, x_val);
             continue;
         }
@@ -1565,9 +1541,7 @@ pub(crate) fn update_row(
             state.update_under(None, agg.temporal);
             continue;
         }
-        state.update_operand(agg, |kept| {
-            agg.column.and_then(|column| value_at(column, kept))
-        });
+        state.update_operand(agg, agg.column.and_then(&value_at));
     }
 }
 
@@ -1613,8 +1587,8 @@ impl Operator for SimpleAggregateOperator {
         while let Some(chunk) = self.child.next()? {
             crate::execution::deadline::check()?;
             for row in chunk.selected_indices() {
-                update_row(&self.aggregates, &mut self.states, |column, kept| {
-                    operand(&chunk, column, row, kept)
+                update_row(&self.aggregates, &mut self.states, |column| {
+                    operand(&chunk, column, row)
                 });
             }
             // Its growing states, against the statement's memory: a chunk at

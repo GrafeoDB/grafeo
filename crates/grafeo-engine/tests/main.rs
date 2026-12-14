@@ -154,6 +154,7 @@ mod edge_type_lists;
 mod edge_type_names;
 mod element_and_temporal_functions;
 mod elements_beside_nulls;
+mod elements_from_expressions;
 mod encryption_integration;
 mod entity_lists;
 mod entity_values;

@@ -439,7 +439,7 @@ impl super::Planner {
         columns: &[String],
     ) -> Result<ExpressionPredicate> {
         Ok(ExpressionPredicate::new(
-            self.convert_expression(&predicate)?,
+            self.convert_predicate(&predicate)?,
             variable_columns(columns),
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),

@@ -3,8 +3,7 @@
 //! `+` of nodes and plain values) gives each row the type of the part it
 //! took: a node where the row took the node, the plain value where it took
 //! that. It gave every row plain values, so a node came back as its id.
-//! A mixed column that a WITH passes on still gives ids, until 0.7.0's entity
-//! values.
+//! An ORDER BY still gives such a node as an untyped map.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main mixed_kind_columns::
@@ -234,20 +233,6 @@ fn edge(w: i64) -> String {
     format!("w={:?}", Value::Int64(w))
 }
 
-/// The id of the `A` node with `n`.
-fn id_of(db: &GrafeoDB, n: i64) -> i64 {
-    match run(
-        db,
-        "cypher",
-        &format!("MATCH (a:A {{n: {n}}}) RETURN id(a) AS i"),
-    )
-    .rows()[0][0]
-    {
-        Value::Int64(id) => id,
-        ref other => panic!("{other:?}"),
-    }
-}
-
 /// 200 rows that alternate between the node with n 1 and the row number.
 const ALTERNATING: &str = "MATCH (a:A {n: 1}) UNWIND range(1, 200) AS i \
                            RETURN i AS k, CASE WHEN i % 2 = 0 THEN a ELSE i END AS v";
@@ -464,50 +449,56 @@ fn typed_cells(result: &QueryResult) -> Vec<String> {
     rows.into_iter().map(|(_, cell)| cell).collect()
 }
 
-/// The limits of 0.6.4, until 0.7.0's entity values: a mixed column that a
-/// WITH (also a WITH DISTINCT) passes on gives ids, so do a mixed grouping
-/// key and a mixed CASE inside another, and an ORDER BY gives the nodes as maps of no node type
-/// (the sort keeps one type per column).
+/// A value taken from a mixed form keeps its kind wherever the query passes it
+/// on: through WITH (openCypher's Comparison2 [3]) and WITH DISTINCT, as a
+/// grouping key, and from a mixed form inside another.
 #[test]
-fn the_forms_left_for_entity_values_keep_their_known_outcome() {
+fn a_mixed_value_keeps_its_kind_wherever_it_is_passed_on() {
     let db = three_edges();
-    let (three, five) = (id_of(&db, 3), id_of(&db, 5));
-    let ids = vec![
-        format!("Any {}", int(1)),
-        format!("Any {}", int(three)),
-        format!("Any {}", int(five)),
-    ];
-    let typed = vec![
-        format!("Any {}", int(1)),
-        format!("Node map n={:?}", Value::Int64(3)),
-        format!("Node map n={:?}", Value::Int64(5)),
-    ];
+    let node = |n: i64| format!("Node map n={:?}", Value::Int64(n));
+    let one = format!("Any {}", int(1));
     for language in ["gql", "cypher"] {
-        xfail(
-            "openCypher: a value taken from a mixed form keeps its kind through WITH \
-             (Comparison2 [3])",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
+        for (query, second) in [
+            (
                 "MATCH (a:A) WITH a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
                  RETURN k, v",
-            )),
-            typed.clone(),
-            ids.clone(),
-        );
-        xfail(
-            "a value of a mixed column keeps its kind through WITH DISTINCT",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
+                node(3),
+            ),
+            (
                 "MATCH (a:A) WITH DISTINCT a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
                  RETURN k, v",
-            )),
-            typed.clone(),
-            ids.clone(),
-        );
+                node(3),
+            ),
+            (
+                "MATCH (a:A) RETURN min(a.n) AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v",
+                node(3),
+            ),
+            (
+                "MATCH (a:A) RETURN a.n AS k, \
+                 CASE WHEN a.n > 2 THEN CASE WHEN a.n > 4 THEN a ELSE 0 END ELSE a.n END AS v",
+                format!("Any {}", int(0)),
+            ),
+        ] {
+            assert_eq!(
+                typed_cells(&run(&db, language, query)),
+                [one.clone(), second, node(5)],
+                "{language}: {query}"
+            );
+        }
+    }
+}
+
+/// What is still wrong: an ORDER BY gives the nodes of a mixed column as maps
+/// of no node type (the sort keeps one type per column).
+#[test]
+fn an_order_by_of_a_mixed_column_keeps_its_known_outcome() {
+    let db = three_edges();
+    let cells = |of: &str| {
+        let mut cells = vec![format!("Any {}", int(1))];
+        cells.extend([3, 5].map(|n| format!("{of} map n={:?}", Value::Int64(n))));
+        cells
+    };
+    for language in ["gql", "cypher"] {
         xfail(
             "a value of a mixed RETURN column keeps its type through ORDER BY",
             "fix in 0.7.0",
@@ -517,43 +508,8 @@ fn the_forms_left_for_entity_values_keep_their_known_outcome() {
                 "MATCH (a:A) RETURN a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
                  ORDER BY k DESC",
             )),
-            typed.clone(),
-            vec![
-                format!("Any {}", int(1)),
-                format!("Any map n={:?}", Value::Int64(3)),
-                format!("Any map n={:?}", Value::Int64(5)),
-            ],
-        );
-        xfail(
-            "a mixed form inside another gives each row its part",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
-                "MATCH (a:A) RETURN a.n AS k, \
-                 CASE WHEN a.n > 2 THEN CASE WHEN a.n > 4 THEN a ELSE 0 END ELSE a.n END AS v",
-            )),
-            vec![
-                format!("Any {}", int(1)),
-                format!("Any {}", int(0)),
-                format!("Node map n={:?}", Value::Int64(5)),
-            ],
-            vec![
-                format!("Any {}", int(1)),
-                format!("Any {}", int(0)),
-                format!("Any {}", int(five)),
-            ],
-        );
-        xfail(
-            "a mixed RETURN column that is a grouping key gives each group its part",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
-                "MATCH (a:A) RETURN min(a.n) AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v",
-            )),
-            typed.clone(),
-            ids.clone(),
+            cells("Node"),
+            cells("Any"),
         );
     }
 }

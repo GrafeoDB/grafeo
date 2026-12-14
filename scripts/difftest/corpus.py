@@ -4047,4 +4047,51 @@ case("FP5", "MATCH (:Person {name: 'Alix'})-[r:KNOWS]->() UNWIND [r, 0] AS e MAT
 case("FP6", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [b, null] AS n MATCH (m)-[:KNOWS]->(n) "
      "RETURN m.name AS m")
 
+# FS: a node or an edge that an expression gives is read as one (`w` is 100 and up for a node, below for
+#     an edge): items of a `+` or `||`, a comprehension and a CASE (FS1 to FS3), the node `reduce` picks,
+#     also as the start of a pattern (FS4, FS5), an item beside an integer equal to an id (FS6); in a
+#     list of a node and an edge each keeps its kind (FS7, FS8; 0.6.4). Its id is no value: a property
+#     refuses a node, an edge, a list of them and a path (FS9 to FS12), a null still removes it (FS13),
+#     an operator, a sign, an index and toString refuse it (FS14 to FS17), so do sum and avg (FS18, FS19),
+#     and toInteger and range give null (FS20, FS21); an item of `nodes(p)` is the node (FS22 to FS24);
+#     a list or a map of a node is none of an edge with the same id (FS25, FS26; 0.6.4)
+case("FS1", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b) RETURN [x IN [a] + [b] | x.name] AS names")
+case("FS2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, c] | q] AS x "
+     "RETURN labels(x) AS l, x.w AS w")
+case("FS3", "MATCH (a:Person {name: 'Alix'})-[:LIVES_IN]->(c) UNWIND CASE WHEN a.age > 0 THEN [a, c] ELSE [] END AS x "
+     "RETURN x.name AS name")
+case("FS4", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) "
+     "WITH reduce(m = b, q IN [a] | CASE WHEN q.age > m.age THEN q ELSE m END) AS x RETURN x.name AS name")
+case("FS5", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) "
+     "WITH reduce(m = b, q IN [a] | CASE WHEN q.age > m.age THEN q ELSE m END) AS x "
+     "MATCH (x)-[:LIVES_IN]->(c) RETURN c.name AS city")
+case("FS6", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) RETURN [x IN [a] + [id(b)] | x.name] AS names")
+case("FS7", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [x IN [a] + [r] + [c] | x.w] AS ws")
+case("FS8", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, r, c] | q] AS x RETURN x")
+FS_PATH = "MATCH p = (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) "
+case("FS9", FS_PATH + "SET c.p = a RETURN c.p AS v")
+case("FS10", FS_PATH + "WITH c, collect(a) AS xs SET c.p = xs RETURN c.p AS v")
+case("FS11", FS_PATH + "SET c += {p: r} RETURN c.p AS v")
+case("FS12", FS_PATH + "SET r.p = p RETURN r.p AS v")
+case("FS13", FS_PATH + "OPTIONAL MATCH (c)-[:KNOWS]->(z) SET c.p = z RETURN c.p AS v")
+case("FS14", FS_PATH + "RETURN a * 2 AS v")
+case("FS15", FS_PATH + "RETURN -r AS v")
+case("FS16", FS_PATH + "RETURN [1, 2, 3][a] AS v")
+case("FS17", FS_PATH + "RETURN toString(a) AS v")
+case("FS18", FS_PATH + "RETURN sum(a) AS v")
+case("FS19", FS_PATH + "RETURN avg(r) AS v")
+case("FS20", FS_PATH + "RETURN toInteger(a) AS v")
+case("FS21", FS_PATH + "RETURN range(0, r) AS v")
+case("FS22", FS_PATH + "RETURN nodes(p)[0] = a AS v")
+case("FS23", FS_PATH + "RETURN r IN relationships(p) AS v")
+case("FS24", FS_PATH + "RETURN labels(nodes(p)[1]) AS v")
+case("FS25", "MATCH (x), ()-[y]->() WHERE id(x) = id(y) RETURN DISTINCT [x] = [y] AS v")
+case("FS26", "MATCH (x), ()-[y]->() WHERE id(x) = id(y) RETURN DISTINCT {k: x} = {k: y} AS v")
+# FS27 to FS30: a grouped aggregate of two values skips a node, as the ungrouped one does, and the
+# groups of Gremlin's group() hold the vertices (0.6.4; both read the ids)
+case("FS27", "MATCH (a:Person) RETURN a.w > 0 AS g, covar_samp(a, a.w) AS c, corr(a, a.w) AS r")
+case("FS28", "MATCH (a:Person) RETURN covar_samp(a, a.w) AS c, corr(a, a.w) AS r")
+case("FS29", "g.V().hasLabel('Person').group().by('name')", GREMLIN)
+case("FS30", "g.V().hasLabel('Person').group().by(label)", GREMLIN)
+
 # fmt: on

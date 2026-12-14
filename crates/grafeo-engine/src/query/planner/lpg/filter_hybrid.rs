@@ -223,7 +223,7 @@ impl super::Planner {
             .enumerate()
             .map(|(i, name)| (name.clone(), i))
             .collect();
-        let filter_expr = self.convert_expression(remaining)?;
+        let filter_expr = self.convert_predicate(remaining)?;
         let predicate = ExpressionPredicate::new(
             filter_expr,
             variable_columns,

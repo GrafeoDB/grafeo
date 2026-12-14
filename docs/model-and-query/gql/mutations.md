@@ -52,6 +52,19 @@ MATCH (p:Person)
 SET p.displayName = p.firstName + ' ' + p.lastName
 ```
 
+A property holds a value, never a node, an edge or a path, nor a list or a map with one in it. Writing one (`SET p.friend = q`, `INSERT (:Team {members: collect(q)})`) raises an invalid value type error (`22G12`), and the statement writes nothing. Create an edge to point at a node, or store ids:
+
+```sql
+-- Store the id of a node
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q:Person {name: 'Gus'})
+SET p.friendId = id(q)
+
+-- Store the ids of a list of nodes
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q)
+WITH p, collect(q) AS friends
+SET p.friendIds = [x IN friends | id(x)]
+```
+
 ## Removing Properties
 
 ```sql

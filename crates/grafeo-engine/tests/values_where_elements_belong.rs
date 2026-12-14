@@ -367,27 +367,60 @@ fn a_write_to_a_value_is_refused_and_writes_nothing() {
     }
 }
 
-/// Two collected lists joined, `collect(r) + collect(b)`, hold an edge and a
-/// node by their ids, with nothing that says which is which: the edge `r` has
-/// the id of the node `a`. A write to an item is refused and leaves the graph
-/// as it was, instead of writing to `a`.
+/// The refusal names what it found: an edge where a node belongs, or a node
+/// where an edge belongs, not the integer its id is.
 #[test]
-fn a_write_to_an_item_of_two_joined_collects_changes_nothing() {
+fn the_refusal_names_the_kind_of_what_it_found() {
+    let db = people();
+    for (query, found) in [
+        (
+            "MATCH ()-[x:KNOWS]->() WHERE EXISTS { MATCH (c:Person)-[]->(x) } RETURN x",
+            "EDGE",
+        ),
+        (
+            "MATCH ()-[r:KNOWS]->() WITH {k: r} AS m WITH m.k AS x MATCH (x)-->(y) RETURN y",
+            "EDGE",
+        ),
+        (
+            "MATCH (n:City) WITH {k: n} AS m WITH m.k AS x MATCH ()-[x]->(y) RETURN y",
+            "NODE",
+        ),
+        (
+            "MATCH (n:City) WITH {k: 1} AS m WITH m.k AS x MATCH (x)-->(y) RETURN y",
+            "INT64",
+        ),
+    ] {
+        for language in ["gql", "cypher"] {
+            let error = db
+                .execute_language(query, language, None)
+                .expect_err(&format!("{language}: {query}"))
+                .to_string();
+            assert!(
+                error.contains(&format!("not a value of type {found}")),
+                "{language}: {query}: {error}"
+            );
+        }
+    }
+}
+
+/// Two collected lists joined, `collect(r) + collect(b)`, hold an edge and a
+/// node, where the edge `r` has the id of the node `a`: a write to an item
+/// writes to `r` and `b`, as a write to the variables does, and not to `a`.
+#[test]
+fn a_write_to_an_item_of_two_joined_collects_writes_to_the_elements() {
+    let path = "MATCH (a:Person)-[r:KNOWS]->(b)-[s:LIVES_IN]->(c)";
     for language in ["gql", "cypher"] {
-        for collect in ["collect(r) + collect(b)", "collect(b) + collect(r)"] {
-            for write in ["SET x.seen = 1", "DETACH DELETE x"] {
+        for (write, plain) in [
+            ("SET x.seen = 1", "SET r.seen = 1, b.seen = 1"),
+            ("DETACH DELETE x", "DETACH DELETE r, b"),
+        ] {
+            let expected = people();
+            outcome(&expected, language, &format!("{path} {plain}"), None).unwrap();
+            for collect in ["collect(r) + collect(b)", "collect(b) + collect(r)"] {
                 let db = people();
-                let before = graph(&db);
-                let query = format!(
-                    "MATCH (a:Person)-[r:KNOWS]->(b)-[s:LIVES_IN]->(c) \
-                     WITH {collect} AS xs UNWIND xs AS x {write}"
-                );
-                assert_eq!(
-                    outcome(&db, language, &query, None),
-                    Err("22G12".to_string()),
-                    "{language}: {query}"
-                );
-                assert_eq!(graph(&db), before, "{language}: {query}");
+                let query = format!("{path} WITH {collect} AS xs UNWIND xs AS x {write}");
+                outcome(&db, language, &query, None).unwrap();
+                assert_eq!(graph(&db), graph(&expected), "{language}: {query}");
             }
         }
     }

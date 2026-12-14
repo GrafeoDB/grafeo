@@ -169,6 +169,7 @@ pub use vector_join::VectorJoinOperator;
 pub use writer::{GraphWriter, MAP_ASSIGNMENT, NewEdge, Recording, WriteCounter, WriteCounters};
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use grafeo_common::change::{Before, ChangeMark, DataOp, PendingVersion, Table};
 use grafeo_common::types::{EdgeId, LogicalType, NodeId, Value};
@@ -395,7 +396,7 @@ pub(crate) fn node_at(
     column
         .get_node_id(row)
         .map(Some)
-        .ok_or_else(|| not_an_element("a node", column.get_value(row).as_ref()))
+        .ok_or_else(|| not_an_element("a node", column.kept_value(row).as_ref()))
 }
 
 /// The edge `column` holds at `row` where a pattern needs one, as [`node_at`]
@@ -410,7 +411,17 @@ pub(crate) fn edge_at(
     column
         .get_edge_id(row)
         .map(Some)
-        .ok_or_else(|| not_an_element("an edge", column.get_value(row).as_ref()))
+        .ok_or_else(|| not_an_element("an edge", column.kept_value(row).as_ref()))
+}
+
+/// The nodes of a path as the items of a list value.
+fn node_list(nodes: &[NodeId]) -> Arc<[Value]> {
+    nodes.iter().map(|&id| Value::NodeRef(id)).collect()
+}
+
+/// The edges of a path as the items of a list value.
+fn edge_list(edges: &[EdgeId]) -> Arc<[Value]> {
+    edges.iter().map(|&id| Value::EdgeRef(id)).collect()
 }
 
 // ============================================================================

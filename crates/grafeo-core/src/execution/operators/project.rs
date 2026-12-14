@@ -619,10 +619,9 @@ impl Operator for ProjectOperator {
                                 Some(Value::Map(map)) => {
                                     map.get(&prop_key).cloned().unwrap_or(Value::Null)
                                 }
-                                // A component of a temporal value (`d.month`)
-                                Some(value) => {
-                                    value.temporal_component(property).unwrap_or(Value::Null)
-                                }
+                                // A component of a temporal value or a point
+                                // (`d.month`, `p.x`)
+                                Some(value) => value.component(property).unwrap_or(Value::Null),
                                 None => Value::Null,
                             }
                         };

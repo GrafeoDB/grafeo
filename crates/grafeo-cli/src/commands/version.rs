@@ -30,6 +30,7 @@ pub fn run(quiet: bool) {
         ("hybrid-search", cfg!(feature = "hybrid-search")),
         ("cdc", cfg!(feature = "cdc")),
         ("algos", cfg!(feature = "algos")),
+        ("spatial", cfg!(feature = "spatial")),
         ("jsonl-import", cfg!(feature = "jsonl-import")),
         ("arrow-export", cfg!(feature = "arrow-export")),
     ]

@@ -33,6 +33,7 @@ macro_rules! reported_features {
             ("text-index", cfg!(feature = "text-index")),
             ("hybrid-search", cfg!(feature = "hybrid-search")),
             ("cdc", cfg!(feature = "cdc")),
+            ("spatial", cfg!(feature = "spatial")),
             ("triple-store", cfg!(feature = "triple-store")),
             ("shacl", cfg!(feature = "shacl")),
             ("embed", cfg!(feature = "embed")),

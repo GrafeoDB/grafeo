@@ -15,7 +15,7 @@ Since 0.5.35, profiles are named after *what you are building*, not *where it ru
 
 | Profile | Persona | What it enables |
 | --- | --- | --- |
-| `lpg` | Graph App Developer | Labeled property graph model, GQL, Cypher, Gremlin, SQL/PGQ, storage, regex |
+| `lpg` | Graph App Developer | Labeled property graph model, GQL, Cypher, Gremlin, SQL/PGQ, point functions, storage, regex |
 | `rdf` | Knowledge Engineer | RDF triple store, GQL, SPARQL, GraphQL, SHACL validation, storage (with the LPG store it needs), regex |
 | `analytics` | Data Scientist | Graph algorithms, vector, text and hybrid search, JSON Lines and Parquet import |
 | `ai` | AI Memory / Agent Developer | Vector, text and hybrid search, change data capture |
@@ -54,10 +54,10 @@ As defined in the `grafeo` facade crate:
 ### LPG
 
 ```toml
-lpg = ["gql", "cypher", "gremlin", "sql-pgq", "storage", "regex"]
+lpg = ["gql", "cypher", "gremlin", "sql-pgq", "spatial", "storage", "regex"]
 ```
 
-All labeled property graph query languages plus persistence. The default choice for application developers working with nodes, edges, labels and properties.
+All labeled property graph query languages, the point functions and persistence. The default choice for application developers working with nodes, edges, labels and properties.
 
 ### RDF
 
@@ -200,6 +200,7 @@ The individual feature flags (Layer 2) that profiles are composed from. "(standa
 | `gremlin` | LPG | Apache TinkerPop | Implemented |
 | `graphql` | RDF | GraphQL over RDF | Implemented |
 | `sql-pgq` | LPG | SQL:2023 GRAPH_TABLE | Implemented |
+| `spatial` | LPG; in `embedded` | The point functions `point`, `distance` and `withinBBox` (Experimental); points themselves are in every build | Implemented |
 
 ### Storage
 

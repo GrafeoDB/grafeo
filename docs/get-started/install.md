@@ -193,7 +193,7 @@ grafeo = { version = "0.6", features = ["embed"] }
 
 | Profile | Contents | Use case |
 |---------|----------|----------|
-| `lpg` | GQL, Cypher, Gremlin, SQL/PGQ, storage (write-ahead log, database file, spill, mmap) | Graph applications |
+| `lpg` | GQL, Cypher, Gremlin, SQL/PGQ, point functions, storage (write-ahead log, database file, spill, mmap) | Graph applications |
 | `rdf` | RDF triple store, GQL, SPARQL, GraphQL, SHACL, storage | Knowledge graphs, linked data |
 | `analytics` | Graph algorithms, vector, text and hybrid search, JSON Lines and Parquet import | Graph analytics pipelines |
 | `ai` | Vector, text and hybrid search, change data capture | RAG, semantic search, agent memory |
@@ -234,6 +234,12 @@ grafeo = { version = "0.6", features = ["embed"] }
 | `text-index` | BM25 inverted index for full-text search |
 | `hybrid-search` | Combined text + vector search with score fusion |
 | `cdc` | Change data capture (before/after property snapshots) |
+
+#### Other Query Flags
+
+| Feature | Description |
+|---------|-------------|
+| `spatial` | The [point functions](../model-and-query/gql/functions-spatial.md) `point`, `distance` and `withinBBox` |
 
 ### Verify Installation
 

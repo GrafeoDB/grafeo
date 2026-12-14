@@ -66,4 +66,10 @@ Moving queries to GQL? [Coming from Cypher](../comparisons/coming-from-cypher.md
 
     CREATE, SET, DELETE operations.
 
+-   **[Point Functions](../gql/functions-spatial.md)**
+
+    ---
+
+    point(), point.distance() and point.withinBBox() (Experimental).
+
 </div>

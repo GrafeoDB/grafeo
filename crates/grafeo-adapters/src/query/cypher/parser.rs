@@ -1717,6 +1717,19 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let property = self.expect_identifier()?;
                     self.link_chain()?;
+                    // `name.name(` is a call in a namespace of functions
+                    // (`point.distance(a, b)`): Cypher has no methods. Its
+                    // arguments nest one level deeper, as any call's.
+                    if self.current.kind == TokenKind::LParen
+                        && let Expression::Variable(namespace) = &expr
+                    {
+                        let name = format!("{namespace}.{property}");
+                        self.enter_nesting()?;
+                        let call = self.parse_function_call(name);
+                        self.exit_nesting();
+                        expr = call?;
+                        continue;
+                    }
                     expr = Expression::PropertyAccess {
                         base: Box::new(expr),
                         property,
@@ -4081,6 +4094,63 @@ mod tests {
         {
             assert!(*distinct);
         }
+    }
+
+    /// The expression of `RETURN`'s one item.
+    fn returned(query: &str) -> Expression {
+        let Statement::Query(Query { mut clauses, .. }) = parse_ok(query) else {
+            panic!("{query} is no query");
+        };
+        let Some(Clause::Return(ReturnClause {
+            items: ReturnItems::Explicit(mut items),
+            ..
+        })) = clauses.pop()
+        else {
+            panic!("{query} returns no items");
+        };
+        items.pop().expect(query).expression
+    }
+
+    #[test]
+    fn a_dotted_name_before_parentheses_is_a_call() {
+        for (query, expected, count) in [
+            ("RETURN point.distance(a, b)", "point.distance", 2),
+            ("RETURN point . withinBBox (p, a, b)", "point.withinBBox", 3),
+            ("RETURN `point`.`distance`()", "point.distance", 0),
+        ] {
+            let call = returned(query);
+            let Expression::FunctionCall { name, args, .. } = &call else {
+                panic!("{query}: {call:?}");
+            };
+            assert_eq!((name.as_str(), args.len()), (expected, count), "{query}");
+        }
+        // What follows reads the call's value; without parentheses a dotted
+        // name is a property.
+        assert!(matches!(
+            returned("RETURN point.of(a).x"),
+            Expression::PropertyAccess { base, property }
+                if property == "x" && matches!(*base, Expression::FunctionCall { .. })
+        ));
+        assert!(matches!(
+            returned("RETURN point.distance"),
+            Expression::PropertyAccess { base, .. } if matches!(*base, Expression::Variable(_))
+        ));
+        // One namespace, and only of a name.
+        for query in [
+            "RETURN n.loc.distance(a)",
+            "RETURN f(a).distance(b)",
+            "RETURN [a].distance(b)",
+        ] {
+            assert!(Parser::new(query).parse().is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn nested_dotted_calls_hit_the_nesting_limit() {
+        let nested =
+            |depth: usize| format!("RETURN {}1{}", "point.of(".repeat(depth), ")".repeat(depth));
+        assert!(Parser::new(&nested(20)).parse().is_ok());
+        assert!(Parser::new(&nested(20_000)).parse().is_err());
     }
 
     #[test]

@@ -27,6 +27,9 @@ use regex_lite as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[cfg(feature = "spatial")]
+mod spatial;
+
 /// Extracts a required integer field from a temporal constructor map.
 ///
 /// Returns `Some(value)` when the key is present and holds a valid integer
@@ -1789,8 +1792,8 @@ impl ExpressionPredicate {
                 match col.get_value(row)? {
                     // A key of a map value (e.g. from UNWIND with map elements)
                     Value::Map(map) => map.get(&PropertyKey::new(property)).cloned(),
-                    // A component of a temporal value (`d.month`)
-                    value => value.temporal_component(property),
+                    // A component of a temporal value or a point (`d.month`, `p.x`)
+                    value => value.component(property),
                 }
             }
             FilterExpression::InConstantList {
@@ -2956,6 +2959,11 @@ impl ExpressionPredicate {
             FunctionGroup::Path => self.eval_path_fn(function, args, chunk, row),
             FunctionGroup::Vector => self.eval_vector_fn(function, args, chunk, row),
             FunctionGroup::Text => self.eval_text_fn(function, args, chunk, row),
+            #[cfg(feature = "spatial")]
+            FunctionGroup::Spatial => self.eval_spatial_fn(function, args, chunk, row),
+            // The planner refuses the call: `function_support` names the feature.
+            #[cfg(not(feature = "spatial"))]
+            FunctionGroup::Spatial => None,
             FunctionGroup::Session => self.eval_session_fn(function, args, chunk, row),
         }
     }
@@ -4929,15 +4937,17 @@ impl ExpressionPredicate {
                 let prop_key = PropertyKey::new(key.as_str());
                 m.get(&prop_key).cloned()
             }
-            // A component of a temporal property (`n.born.month`).
+            // A component of a temporal property or a point (`n.born.month`,
+            // `n.loc.x`).
             (
                 Value::Date(_)
                 | Value::Time(_)
                 | Value::Timestamp(_)
                 | Value::ZonedDatetime(_)
-                | Value::Duration(_),
+                | Value::Duration(_)
+                | Value::Point(_),
                 Value::String(key),
-            ) => base_val.temporal_component(key),
+            ) => base_val.component(key),
             // A node or edge reference (an item of a list whose items differ
             // in kind) says its kind itself.
             (Value::NodeRef(id), Value::String(key)) => self

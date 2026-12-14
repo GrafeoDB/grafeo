@@ -53,6 +53,8 @@ pub enum FunctionGroup {
     Vector,
     /// Full-text search: `text_score`, `text_match`.
     Text,
+    /// Points: `point`, `distance`, `withinBBox`.
+    Spatial,
     /// The session and the database: `session_user`, `current_graph`, ...
     Session,
 }
@@ -253,6 +255,9 @@ builtin_functions! {
     ManhattanDistance => ["manhattan_distance"], "2", Vector, immutable;
     TextScore => ["text_score"], "2", Text, immutable, feature = "text-index", cfg!(feature = "text-index");
     TextMatch => ["text_match"], "2", Text, immutable, feature = "text-index", cfg!(feature = "text-index");
+    Point => ["point"], "1", Spatial, immutable, feature = "spatial", cfg!(feature = "spatial");
+    Distance => ["distance", "point.distance"], "2", Spatial, immutable, feature = "spatial", cfg!(feature = "spatial");
+    WithinBbox => ["withinBBox", "point.withinBBox"], "3", Spatial, immutable, feature = "spatial", cfg!(feature = "spatial");
     SessionUser => ["session_user"], "0", Session, stable;
     CurrentSchema => ["current_schema"], "0", Session, stable;
     CurrentGraph => ["current_graph"], "0", Session, stable;
@@ -408,11 +413,11 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The variants in the `match function` arms of each `eval_*_fn` method
-    /// of `filter.rs`, by the method's group (`eval_graph_element_fn` is
-    /// `GraphElement`).
+    /// of `filter.rs` and its modules, by the method's group
+    /// (`eval_graph_element_fn` is `GraphElement`).
     fn evaluator_arms() -> BTreeMap<String, BTreeSet<String>> {
-        let source = include_str!("filter.rs");
-        let lines: Vec<&str> = source.lines().collect();
+        let sources = [include_str!("filter.rs"), include_str!("filter/spatial.rs")];
+        let lines: Vec<&str> = sources.into_iter().flat_map(str::lines).collect();
         let mut arms: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut index = 0;
         while index < lines.len() {
@@ -420,6 +425,7 @@ mod tests {
             index += 1;
             let Some(method) = line
                 .strip_prefix("    fn eval_")
+                .or_else(|| line.strip_prefix("    pub(super) fn eval_"))
                 .and_then(|rest| rest.split_once("_fn("))
                 .map(|(method, _)| method)
             else {
@@ -467,7 +473,7 @@ mod tests {
         let found: usize = arms.values().map(BTreeSet::len).sum();
         assert!(
             found >= BuiltinFunction::ALL.len(),
-            "the scan of filter.rs found {found} arms: has the layout of its \
+            "the scan of filter.rs and its modules found {found} arms: has the layout of their \
              `eval_*_fn` methods changed?"
         );
         for &function in BuiltinFunction::ALL {
@@ -522,7 +528,7 @@ mod tests {
                 assert!(previous.is_none_or(|p| p == function), "{alias}");
             }
         }
-        assert_eq!(BuiltinFunction::ALL.len(), 111);
+        assert_eq!(BuiltinFunction::ALL.len(), 114);
     }
 
     #[test]
@@ -583,6 +589,24 @@ mod tests {
         };
         assert_eq!(function_support("text_score"), expected);
         assert_eq!(function_support("TEXT_MATCH"), expected);
+    }
+
+    #[test]
+    fn a_point_function_needs_spatial() {
+        for (name, arity) in [
+            ("point", "1"),
+            ("distance", "2"),
+            ("point.distance", "2"),
+            ("withinBBox", "3"),
+            ("POINT.WITHINBBOX", "3"),
+        ] {
+            let expected = if cfg!(feature = "spatial") {
+                FunctionSupport::Available(Arity(arity))
+            } else {
+                FunctionSupport::NeedsFeature("spatial")
+            };
+            assert_eq!(function_support(name), expected, "{name}");
+        }
     }
 
     /// The numbers of arguments a call of `name` may pass, out of 0 to 4.

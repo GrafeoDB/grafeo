@@ -282,7 +282,7 @@ Build:
   rustc:    1.100.0
   target:   x86_64
   os:       linux
-  features: gql, vector-index, text-index, hybrid-search, cdc, algos, jsonl-import
+  features: gql, vector-index, text-index, hybrid-search, cdc, algos, spatial, jsonl-import
 
 Paths:
   config:   /home/user/.config/grafeo

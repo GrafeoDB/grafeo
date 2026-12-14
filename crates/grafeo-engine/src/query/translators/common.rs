@@ -1254,10 +1254,10 @@ pub(crate) fn map_access(base: LogicalExpression, key: &str) -> Result<LogicalEx
     })
 }
 
-/// Whether an expression can evaluate to a map, a node or an edge: a
+/// Whether an expression can evaluate to a map, a node, an edge or a point: a
 /// variable, a parameter, a property, a map literal or projection,
 /// `properties(...)`, `startNode(r)` and `endNode(r)`, the first or last item
-/// of a list (`head`, `last`), or a key or element of one of those (or of a
+/// of a list (`head`, `last`), `point(...)`, or a key or element of one of those (or of a
 /// list literal, or of a list of nodes or edges such as `nodes(p)`).
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 fn can_be_map(expr: &LogicalExpression) -> bool {
@@ -1279,6 +1279,7 @@ fn can_be_map(expr: &LogicalExpression) -> bool {
                     | BuiltinFunction::EndNode
                     | BuiltinFunction::Head
                     | BuiltinFunction::Last
+                    | BuiltinFunction::Point
             )
         ),
         _ => false,

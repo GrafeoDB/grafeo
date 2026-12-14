@@ -109,6 +109,12 @@ GQL uses pattern matching to query and manipulate graph data. The syntax is very
 
     Identity, labels, properties, path decomposition and list utilities.
 
+-   **[Point Functions](functions-spatial.md)**
+
+    ---
+
+    Points, distances and bounding boxes (Experimental).
+
 -   **[Type System](types.md)**
 
     ---

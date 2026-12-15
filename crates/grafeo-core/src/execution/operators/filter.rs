@@ -5640,38 +5640,24 @@ impl ItemScope {
     /// which holds what `shape` says (a node, an edge, a map with nodes in
     /// it, ...; `Any` for a plain value).
     fn bind(&mut self, index: usize, value: &Value, shape: &LogicalType) {
-        let entity = match value {
-            Value::Int64(id) => u64::try_from(*id).ok(),
-            Value::Map(map) => match map.get(&PropertyKey::new("_id")) {
-                Some(Value::Int64(id)) => u64::try_from(*id).ok(),
-                _ => None,
-            },
-            _ => None,
+        let id = match value {
+            Value::Map(map) => map.get(&PropertyKey::new("_id")),
+            value => Some(value),
         };
-        let column = match (shape, entity) {
-            (LogicalType::Edge, Some(id)) => {
-                let mut column = ValueVector::with_capacity(LogicalType::Edge, 1);
-                column.push_edge_id(EdgeId::new(id));
-                column
-            }
-            (LogicalType::Node, Some(id)) => {
-                let mut column = ValueVector::with_capacity(LogicalType::Node, 1);
-                column.push_node_id(NodeId::new(id));
-                column
+        let (kind, value) = match (value, shape, id) {
+            // A reference says itself what it is.
+            (Value::NodeRef(_), ..) => (LogicalType::Node, value),
+            (Value::EdgeRef(_), ..) => (LogicalType::Edge, value),
+            (_, LogicalType::Node | LogicalType::Edge, Some(id @ Value::Int64(0..))) => {
+                (shape.clone(), id)
             }
             // A value with nodes or edges inside keeps its type, so a key or
             // item read from it is one (`[x IN xs | x.msg.name]`).
-            (shape, _) if holds_entities(shape) && !shape.is_graph_element() => {
-                let mut column = ValueVector::with_capacity(shape.clone(), 1);
-                column.push_value(value.clone());
-                column
-            }
-            _ => {
-                let mut column = ValueVector::with_capacity(LogicalType::Any, 1);
-                column.push_value(value.clone());
-                column
-            }
+            _ if holds_entities(shape) && !shape.is_graph_element() => (shape.clone(), value),
+            _ => (LogicalType::Any, value),
         };
+        let mut column = ValueVector::with_capacity(kind, 1);
+        column.push_value(value.clone());
         if let Some(slot) = self.chunk.column_mut(self.first + index) {
             *slot = column;
         }
@@ -8881,6 +8867,48 @@ mod text_fn_tests {
                 vec![Value::Int64(30), Value::from("Alix")].into()
             ))
         );
+    }
+
+    /// The variable of a comprehension, list predicate or `reduce` is a node or
+    /// edge column for a node or an edge, whatever the list's type says, and a
+    /// general column for every other item, an integer that is an id included.
+    #[test]
+    fn an_item_is_bound_by_its_own_kind() {
+        let evaluator = ExpressionPredicate::new(
+            FilterExpression::Literal(Value::Null),
+            HashMap::new(),
+            Arc::new(RowGroupStore::new()) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let variable = "x".to_string();
+        let mut scope = ItemScope::new(&evaluator, &[&variable], &DataChunk::empty(), 0);
+        let node = Value::NodeRef(NodeId::new(7));
+        let edge = Value::EdgeRef(EdgeId::new(7));
+        let mut check = |item: &Value, list_item: &LogicalType, column: &LogicalType| {
+            scope.bind(0, item, list_item);
+            let bound = scope.chunk.column(scope.first).unwrap();
+            assert_eq!(bound.data_type(), column, "{item:?} of a {list_item:?}");
+            assert_eq!(
+                scope.eval(&FilterExpression::Variable(variable.clone())),
+                Some(item.clone()),
+                "{item:?} of a {list_item:?}"
+            );
+        };
+        check(&node, &LogicalType::Node, &LogicalType::Node);
+        check(&Value::Null, &LogicalType::Node, &LogicalType::Any);
+        check(&edge, &LogicalType::Edge, &LogicalType::Edge);
+        // A mixed list, whose type says nothing of its items, in both orders:
+        // a node and an edge of one id, and that id as an integer.
+        let mixed = [
+            (&node, LogicalType::Node),
+            (&edge, LogicalType::Edge),
+            (&Value::Int64(7), LogicalType::Any),
+            (&Value::Null, LogicalType::Any),
+            (&Value::from("Alix"), LogicalType::Any),
+        ];
+        for (item, column) in mixed.iter().chain(mixed.iter().rev()) {
+            check(item, &LogicalType::Any, column);
+        }
     }
 
     #[test]

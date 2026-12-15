@@ -55,18 +55,18 @@ fn write_nquad_line<W: Write>(
     triple: &Arc<Triple>,
     graph_name: Option<&str>,
 ) -> io::Result<()> {
-    // N-Triples representation of s p o.
+    // Each term as a document writes it, so a reader gives it back.
     write!(
         writer,
         "{} {} {}",
-        triple.subject(),
-        triple.predicate(),
-        triple.object()
+        triple.subject().document_form(),
+        triple.predicate().document_form(),
+        triple.object().document_form()
     )?;
 
     // Optional graph name.
     if let Some(name) = graph_name {
-        write!(writer, " <{name}>")?;
+        write!(writer, " <{}>", grafeo_common::types::rdf::escape_iri(name))?;
     }
 
     writeln!(writer, " .")
@@ -124,6 +124,26 @@ mod tests {
             .any(|l| l.contains("\"default\"") && !l.contains("<http://example.org/g1>"));
         assert!(has_graph, "should have named graph quad");
         assert!(has_default, "should have default graph triple");
+    }
+
+    /// A graph name with a character an IRI in a document cannot hold is written with its
+    /// escape, which a reader decodes.
+    #[test]
+    fn a_graph_name_is_written_with_its_escapes() {
+        let store = RdfStore::new();
+        let name = "http://example.org/paris>berlin city";
+        store.graph_or_create(name).insert(Triple::new(
+            Term::iri("http://example.org/s"),
+            Term::iri("http://example.org/p"),
+            Term::literal("named"),
+        ));
+        let output = to_nquads_string(&store).unwrap();
+        let written = "http://example.org/paris\\u003Eberlin\\u0020city";
+        assert!(output.ends_with(&format!(" <{written}> .\n")), "{output}");
+        assert_eq!(
+            grafeo_common::types::rdf::unescape_iri(written).unwrap(),
+            name
+        );
     }
 
     #[test]

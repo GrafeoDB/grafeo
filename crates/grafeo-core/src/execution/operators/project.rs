@@ -452,15 +452,16 @@ impl ProjectOperator {
         self
     }
 
-    /// The columns of `output` of any value that hold a reference, resolved
-    /// and typed per row, added to `per_row`.
+    /// The columns of `output` that still hold nodes or edges, as ids or
+    /// references at any depth, resolved and typed per row, added to
+    /// `per_row`: all but those whose projection made the records.
     fn resolve_references(
         &self,
         output: &DataChunk,
         per_row: &mut Vec<(usize, Vec<Value>, Vec<LogicalType>)>,
     ) -> Result<(), OperatorError> {
         for (index, column) in output.columns().iter().enumerate() {
-            if *column.data_type() != LogicalType::Any
+            if matches!(column.data_type(), LogicalType::Records(_))
                 || per_row
                     .iter()
                     .any(|(per_row_index, ..)| *per_row_index == index)
@@ -472,7 +473,7 @@ impl ProjectOperator {
             let mut values = Vec::with_capacity(column.len());
             let mut types = Vec::with_capacity(column.len());
             for row in 0..column.len() {
-                let value = column.get_value(row).unwrap_or(Value::Null);
+                let value = column.kept_value(row).unwrap_or(Value::Null);
                 let shape = reference_shape(&value);
                 values.push(resolve_entities(store.as_ref(), view, &value, &shape)?);
                 types.push(shape);
@@ -955,7 +956,7 @@ fn split_per_row(
 /// Replaces the entity ids in `value` with node or edge maps, where its
 /// type `shape` (an [`EntityValue`]'s type) says they are: the value
 /// itself, the items of a list, the keys of a map, the nodes and edges of a
-/// path. Ids of entities `view` cannot see become null; values that are
+/// path. A reference says it itself, wherever it is. Ids of entities `view` cannot see become null; values that are
 /// already maps (or null) are kept.
 fn resolve_entities(
     store: &dyn GraphStore,
@@ -969,7 +970,7 @@ fn resolve_entities(
             .enumerate()
             .map(|(i, value)| match item(i) {
                 Some(item) => resolve_entities(store, view, value, &item),
-                None => Ok(value.clone()),
+                None => resolve_entities(store, view, value, &LogicalType::Any),
             })
             .collect::<Result<Vec<_>, OperatorError>>()
     };
@@ -1011,6 +1012,10 @@ fn resolve_entities(
             nodes: each(nodes, &|_| Some(LogicalType::Node))?.into(),
             edges: each(edges, &|_| Some(LogicalType::Edge))?.into(),
         },
+        // The type says nothing of what this list, map or path holds: its references do.
+        _ if value.holds_reference() => {
+            resolve_entities(store, view, value, &reference_shape(value))?
+        }
         _ => value.clone(),
     })
 }

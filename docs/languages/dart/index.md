@@ -14,14 +14,14 @@ Add the package from [pub.dev](https://pub.dev/packages/grafeo):
 ```yaml
 # pubspec.yaml
 dependencies:
-  grafeo: ^0.6.2
+  grafeo: ^0.6.4
 ```
 
 ```bash
 dart pub get
 ```
 
-The package requires the `grafeo_c` shared library at runtime. Place `libgrafeo_c.so` (Linux), `libgrafeo_c.dylib` (macOS) or `grafeo_c.dll` (Windows) in a location visible to your application. You can also pass a custom path via the `libraryPath` parameter on factory constructors. Every GitHub release has the library for each desktop platform, in a `default` and an `all` features variant (see [prebuilt libraries](../c/index.md#prebuilt-libraries)).
+The package requires the `grafeo_c` shared library at runtime. Place `libgrafeo_c.so` (Linux), `libgrafeo_c.dylib` (macOS) or `grafeo_c.dll` (Windows) in a location visible to your application. You can also pass a custom path via the `libraryPath` parameter on factory constructors. Every GitHub release has the library for each desktop platform, in a `default` and an `all` features variant (see [prebuilt libraries](../c/index.md#prebuilt-libraries)). A deeply nested statement needs a thread stack of at least 640 KiB (see [thread stack size](../c/index.md#thread-stack-size)).
 
 ## Quick Start
 
@@ -130,7 +130,7 @@ static String version({String? libraryPath})
 ```
 
 ```dart
-print(GrafeoDB.version()); // "0.6.2"
+print(GrafeoDB.version()); // "0.6.4"
 ```
 
 ### Query Execution

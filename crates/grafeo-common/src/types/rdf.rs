@@ -300,12 +300,149 @@ impl Term {
         ))
     }
 
+    /// The term as an N-Triples, N-Quads or Turtle document writes it, so that a reader gives
+    /// it back: an IRI or a datatype with [`escape_iri`], a blank node label with
+    /// [`ntriples_label`]. A language tag has no escape: one that is no tag ([`is_language_tag`])
+    /// is written as it is.
+    #[must_use]
+    pub fn document_form(&self) -> DocumentForm<'_> {
+        DocumentForm(self)
+    }
+
     /// Converts this term to its N-Triples string representation.
     ///
     /// Round-trips with [`from_ntriples`](Self::from_ntriples).
     pub fn to_ntriples(&self) -> String {
         self.to_string()
     }
+}
+
+/// A term as a document writes it (see [`Term::document_form`]).
+pub struct DocumentForm<'a>(&'a Term);
+
+impl fmt::Display for DocumentForm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Term::Iri(iri) => write!(f, "<{}>", escape_iri(iri.as_str())),
+            Term::BlankNode(node) => write!(f, "_:{}", ntriples_label(node.id())),
+            Term::Literal(literal) => {
+                write_lexical_form(f, literal.value())?;
+                if let Some(language) = literal.language() {
+                    write!(f, "@{language}")
+                } else if literal.datatype() == Literal::XSD_STRING {
+                    Ok(())
+                } else {
+                    write!(f, "^^<{}>", escape_iri(literal.datatype()))
+                }
+            }
+        }
+    }
+}
+
+/// `iri` as a document writes it between `<` and `>`: each character that an IRI in N-Triples,
+/// N-Quads and Turtle may not hold as it is (a space or a control character, `<`, `>`, `"`,
+/// `{`, `}`, `|`, `^`, a backtick, a backslash) as a `\u` escape, which their readers decode,
+/// so every IRI is read back as it is.
+#[must_use]
+pub fn escape_iri(iri: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    let escaped =
+        |c: char| c <= ' ' || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\');
+    if !iri.contains(escaped) {
+        return std::borrow::Cow::Borrowed(iri);
+    }
+    let mut written = String::with_capacity(iri.len() + 10);
+    for c in iri.chars() {
+        if escaped(c) {
+            let _ = write!(written, "\\u{:04X}", u32::from(c));
+        } else {
+            written.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(written)
+}
+
+/// Whether `tag` is a language tag as N-Triples and Turtle write one (`LANGTAG`): letters,
+/// then parts of letters and digits after a `-` (`en`, `en-GB`, `sgn-BE-fr`).
+#[must_use]
+pub fn is_language_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    parts
+        .next()
+        .is_some_and(|first| !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphabetic()))
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The label an N-Triples or N-Quads document writes for the blank node labelled `label`: the
+/// label as it is when N-Triples allows it, otherwise a substitute (see [`turtle_label`]).
+#[must_use]
+pub fn ntriples_label(label: &str) -> std::borrow::Cow<'_, str> {
+    document_label(label, true)
+}
+
+/// The label a Turtle document writes for the blank node labelled `label`: the label as it is
+/// when Turtle allows it (as N-Triples, without `:`), otherwise a substitute: `_\u{b7}`, then the
+/// label with each character a label may not hold, and each `.`, `:` and `\u{b7}`, written as
+/// `\u{b7}`, its code point in hex and `\u{b7}`. A label that starts with `_\u{b7}` is
+/// substituted too, so two labels are never written as one. Labels belong to their document,
+/// so the graph a reader gets is the same.
+#[must_use]
+pub fn turtle_label(label: &str) -> std::borrow::Cow<'_, str> {
+    document_label(label, false)
+}
+
+/// Whether `name` is the local part of a Turtle prefixed name as it is, without escapes or `%`
+/// codes: the grammar of an N-Triples blank node label, which takes `:` anywhere.
+#[must_use]
+pub fn is_turtle_local_name(name: &str) -> bool {
+    has_label_grammar(name, true)
+}
+
+/// Whether `label` follows the blank node label grammar of N-Triples (`colon`) or Turtle.
+fn has_label_grammar(label: &str, colon: bool) -> bool {
+    label
+        .chars()
+        .next()
+        .is_some_and(|c| is_label_start(c, colon) || c.is_ascii_digit())
+        && !label.ends_with('.')
+        && label.chars().all(|c| is_label_char(c, colon) || c == '.')
+}
+
+fn document_label(label: &str, colon: bool) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    const MARK: char = '\u{b7}';
+    if has_label_grammar(label, colon) && !label.starts_with("_\u{b7}") {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    let mut written = String::from("_\u{b7}");
+    for c in label.chars() {
+        if c != MARK && c != ':' && is_label_char(c, false) {
+            written.push(c);
+        } else {
+            let _ = write!(written, "{MARK}{:x}{MARK}", u32::from(c));
+        }
+    }
+    std::borrow::Cow::Owned(written)
+}
+
+/// A character that may start a blank node label, besides a digit, in N-Triples (`colon`),
+/// which takes `:`, or in Turtle, which does not.
+fn is_label_start(c: char, colon: bool) -> bool {
+    c == '_'
+        || (colon && c == ':')
+        || c.is_ascii_alphabetic()
+        || matches!(u32::from(c),
+            0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x2FF | 0x370..=0x37D | 0x37F..=0x1FFF
+            | 0x200C..=0x200D | 0x2070..=0x218F | 0x2C00..=0x2FEF | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF | 0xFDF0..=0xFFFD | 0x10000..=0xEFFFF)
+}
+
+/// A character that may follow the first of a blank node label in N-Triples (`colon`) or Turtle.
+fn is_label_char(c: char, colon: bool) -> bool {
+    is_label_start(c, colon)
+        || c == '-'
+        || c.is_ascii_digit()
+        || matches!(u32::from(c), 0xB7 | 0x300..=0x36F | 0x203F..=0x2040)
 }
 
 /// Reads the value of the literal that starts `s` (with its opening quote):
@@ -874,21 +1011,25 @@ fn datetime_value(text: &str) -> Option<crate::types::Value> {
     Some(Value::Timestamp(Timestamp::from_date_time(date, time)))
 }
 
+/// `value` as a literal's quoted lexical form, with its escapes.
+fn write_lexical_form(f: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
+    write!(f, "\"")?;
+    for ch in value.chars() {
+        match ch {
+            '"' => write!(f, "\\\"")?,
+            '\\' => write!(f, "\\\\")?,
+            '\n' => write!(f, "\\n")?,
+            '\r' => write!(f, "\\r")?,
+            '\t' => write!(f, "\\t")?,
+            _ => write!(f, "{ch}")?,
+        }
+    }
+    write!(f, "\"")
+}
+
 impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Escape special characters in the value
-        write!(f, "\"")?;
-        for ch in self.value.chars() {
-            match ch {
-                '"' => write!(f, "\\\"")?,
-                '\\' => write!(f, "\\\\")?,
-                '\n' => write!(f, "\\n")?,
-                '\r' => write!(f, "\\r")?,
-                '\t' => write!(f, "\\t")?,
-                _ => write!(f, "{}", ch)?,
-            }
-        }
-        write!(f, "\"")?;
+        write_lexical_form(f, &self.value)?;
 
         if let Some(ref lang) = self.language {
             write!(f, "@{}", lang)
@@ -987,6 +1128,92 @@ pub mod testing {
 mod tests {
     use super::testing::{escaped, unusual_terms};
     use super::*;
+
+    #[test]
+    fn a_document_writes_every_iri_with_its_escapes() {
+        for (iri, written) in [
+            ("http://ex.org/a", "http://ex.org/a"),
+            ("Krak\u{f3}w", "Krak\u{f3}w"),
+            ("a>b", "a\\u003Eb"),
+            ("a b", "a\\u0020b"),
+            ("a\\b", "a\\u005Cb"),
+            ("a\nb\u{7f}", "a\\u000Ab\u{7f}"),
+            (
+                "<\"{}|^`",
+                "\\u003C\\u0022\\u007B\\u007D\\u007C\\u005E\\u0060",
+            ),
+        ] {
+            assert_eq!(escape_iri(iri), written, "{iri:?}");
+            assert_eq!(
+                Term::iri(iri).document_form().to_string(),
+                format!("<{written}>")
+            );
+            assert_eq!(
+                Term::typed_literal("1", iri).document_form().to_string(),
+                format!("\"1\"^^<{written}>")
+            );
+            assert_eq!(unescape_iri(written).unwrap(), iri, "read back");
+        }
+        assert_eq!(
+            Term::lang_literal("a\"b", "en").document_form().to_string(),
+            "\"a\\\"b\"@en"
+        );
+    }
+
+    #[test]
+    fn a_document_writes_a_label_it_cannot_hold_under_one_of_its_own() {
+        for label in [
+            "b0",
+            "0",
+            "_a",
+            "a-b",
+            "a.b",
+            "\u{e9}\u{e9}n",
+            "a\u{b7}b",
+            "a\u{300}",
+        ] {
+            assert_eq!(ntriples_label(label), label);
+            assert_eq!(turtle_label(label), label);
+        }
+        assert_eq!(ntriples_label("a:b"), "a:b");
+        assert_eq!(turtle_label("a:b"), "_\u{b7}a\u{b7}3a\u{b7}b");
+        let odd = [
+            "", "-a", ".a", "a.", "a b", "a\u{a0}b", "a<b", "a>b", "a\"b", "a\\b", "\u{d7}", ":a",
+            "\u{b7}a", "_\u{b7}a", "_\u{b7}",
+        ];
+        let mut written = std::collections::HashSet::new();
+        for label in odd.iter().chain(&["a:b", "b0", "_a", "a\u{b7}3a\u{b7}b"]) {
+            for form in [ntriples_label(label), turtle_label(label)] {
+                assert!(
+                    form.chars().all(|c| is_label_char(c, true) || c == '.')
+                        && !form.ends_with('.')
+                        && form.chars().next().is_some_and(|c| is_label_start(c, true)),
+                    "{label:?} is written {form:?}"
+                );
+            }
+            assert!(
+                written.insert(turtle_label(label)),
+                "{label:?}: two labels as one"
+            );
+        }
+        for label in odd {
+            assert!(turtle_label(label).starts_with("_\u{b7}"), "{label:?}");
+            // N-Triples labels may hold a colon anywhere, Turtle labels nowhere.
+            let kept = label.starts_with(':');
+            assert_eq!(ntriples_label(label) == *label, kept, "{label:?}");
+        }
+        assert_eq!(ntriples_label("a:b"), "a:b");
+    }
+
+    #[test]
+    fn a_language_tag_has_letters_then_parts_of_letters_and_digits() {
+        for tag in ["en", "en-GB", "sgn-BE-fr", "x-1"] {
+            assert!(is_language_tag(tag), "{tag:?}");
+        }
+        for tag in ["", "1en", "en-", "-en", "en--GB", "en GB", "e.n", "\u{e9}"] {
+            assert!(!is_language_tag(tag), "{tag:?}");
+        }
+    }
 
     #[test]
     fn an_unsupported_term_kind_is_an_error_that_names_the_term() {

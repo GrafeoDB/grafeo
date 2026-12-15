@@ -413,7 +413,7 @@ fn chunks_to_rows(chunks: Vec<DataChunk>) -> Vec<Vec<Value>> {
 
     for chunk in chunks {
         let num_columns = chunk.num_columns();
-        for i in 0..chunk.len() {
+        for i in chunk.selected_indices() {
             let mut row = Vec::with_capacity(num_columns);
             for col_idx in 0..num_columns {
                 let val = chunk
@@ -602,6 +602,22 @@ mod tests {
             .map(|row| merged[0].column(0).unwrap().get_node_id(row))
             .collect();
         assert_eq!(nodes, [1, 2, 3, 4].map(|id| Some(NodeId::new(id))));
+    }
+
+    /// A run whose chunk selects some of its rows gives those rows, wherever
+    /// they are in the chunk.
+    #[test]
+    fn merged_runs_hold_the_selected_rows() {
+        use crate::execution::SelectionVector;
+
+        let values: Vec<Value> = (0..6).map(Value::Int64).collect();
+        let mut chunk = DataChunk::new(vec![ValueVector::from_values(&values)]);
+        chunk.set_selection(SelectionVector::from_predicate(6, |row| row % 2 == 1));
+        let merged = merge_sorted_chunks(vec![vec![chunk]], &[SortKey::ascending(0)], 1024);
+        assert_eq!(
+            chunks_to_rows(merged),
+            [1, 3, 5].map(|value| vec![Value::Int64(value)])
+        );
     }
 
     #[test]

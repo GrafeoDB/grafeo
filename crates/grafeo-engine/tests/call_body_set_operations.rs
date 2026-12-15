@@ -279,3 +279,154 @@ fn an_otherwise_body_binds_the_node_for_match_and_merge() {
         "the rollback left a TAGGED edge"
     );
 }
+
+/// What a branch returns as `x`: nodes, edges, lists, maps and paths of them,
+/// and plain values.
+#[cfg(feature = "cypher")]
+const HOLDERS: [(&str, &str); 18] = [
+    ("node", "MATCH (a:Person) RETURN a AS x"),
+    ("edge", "MATCH ()-[r:LIKES]->() RETURN r AS x"),
+    ("nodes", "MATCH (a:Person) RETURN collect(a) AS x"),
+    ("edges", "MATCH ()-[r:LIKES]->() RETURN collect(r) AS x"),
+    ("two nodes", "MATCH (a)-[r:KNOWS]->(b) RETURN [a, b] AS x"),
+    ("two edges", "MATCH (a)-[r:KNOWS]->(b) RETURN [r, r] AS x"),
+    (
+        "node and edge",
+        "MATCH (a)-[r:KNOWS]->(b) RETURN [a, r] AS x",
+    ),
+    ("nested nodes", "MATCH (a:City) RETURN [[a]] AS x"),
+    ("nested edges", "MATCH ()-[r:LIKES]->() RETURN [[r]] AS x"),
+    ("path", "MATCH p = (a)-[:KNOWS]->(b) RETURN p AS x"),
+    (
+        "path nodes",
+        "MATCH p = (a)-[:KNOWS]->(b) RETURN nodes(p) AS x",
+    ),
+    (
+        "path edges",
+        "MATCH p = (a)-[:KNOWS]->(b) RETURN relationships(p) AS x",
+    ),
+    ("map of a node", "MATCH (a:City) RETURN {n: a} AS x"),
+    (
+        "map of an edge",
+        "MATCH ()-[r:LIKES]->() RETURN {n: r} AS x",
+    ),
+    ("plain map", "UNWIND [1] AS i RETURN {n: i} AS x"),
+    // Integers that are ids of nodes and of edges
+    ("integers", "UNWIND [1] AS i RETURN [i, 2] AS x"),
+    ("integer", "UNWIND [2] AS i RETURN i AS x"),
+    ("null", "UNWIND [null] AS i RETURN i AS x"),
+];
+
+/// What reads `x` after the CALL, each row on its own.
+#[cfg(feature = "cypher")]
+const READERS: [&str; 9] = [
+    "RETURN x AS v",
+    "RETURN x[0] AS v",
+    "RETURN x[0].name AS v",
+    "RETURN x.n AS v",
+    "UNWIND x AS y RETURN y AS v",
+    "UNWIND x AS y RETURN y.name AS v",
+    "RETURN [i IN x | i.name] AS v",
+    "WITH x AS y RETURN y AS v",
+    "WITH x ORDER BY size(x) RETURN x AS v",
+];
+
+/// The rows of `query`, sorted, or its error.
+#[cfg(feature = "cypher")]
+fn rows_or_error(db: &GrafeoDB, language: &str, query: &str) -> Result<Vec<String>, String> {
+    let result = db
+        .execute_language(query, language, None)
+        .map_err(|error| error.to_string())?;
+    let mut rows: Vec<String> = result.rows().iter().map(|row| format!("{row:?}")).collect();
+    rows.sort();
+    Ok(rows)
+}
+
+/// Each row of a set operation reads as the branch it comes from reads on its own, whatever the
+/// other branch returns and in both orders of the branches. The kind of the last branch's column
+/// stood for every branch: a list of edges was read as nodes with the same ids.
+#[cfg(feature = "cypher")]
+#[test]
+fn a_row_reads_as_in_its_own_branch_whatever_the_other_branch_returns() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:Pad {i: 0})-[:PAD]->(:Pad {i: 9}), \
+         (a:Person {name: 'Alix'})-[:KNOWS {name: 'knows'}]->(b:Person {name: 'Gus'}), \
+         (b)-[:LIKES {name: 'likes'}]->(c:City {name: 'Amsterdam'}), \
+         (c)-[:PART_OF {name: 'part'}]->(:Country {name: 'Netherlands'})",
+    )
+    .unwrap();
+    let mut wrong = Vec::new();
+    for reader in READERS {
+        for language in ["gql", "cypher"] {
+            let alone: Vec<_> = HOLDERS
+                .iter()
+                .map(|(_, branch)| {
+                    rows_or_error(&db, language, &format!("CALL {{ {branch} }} {reader}"))
+                })
+                .collect();
+            for (first, (left_name, left)) in HOLDERS.iter().enumerate() {
+                for (second, (right_name, right)) in HOLDERS.iter().enumerate() {
+                    if first == second {
+                        continue;
+                    }
+                    for op in [
+                        "UNION ALL",
+                        "UNION",
+                        "EXCEPT ALL",
+                        "EXCEPT",
+                        "INTERSECT",
+                        "OTHERWISE",
+                    ] {
+                        if language == "cypher" && !op.starts_with("UNION") {
+                            continue;
+                        }
+                        let equal = [*left_name, *right_name]
+                            .iter()
+                            .all(|name| ["nodes", "two nodes", "path nodes"].contains(name));
+                        // Two lists of the same two nodes are one value.
+                        let (left_rows, right_rows) = match op {
+                            "UNION ALL" => (true, true),
+                            "UNION" => (true, !equal),
+                            "EXCEPT ALL" | "EXCEPT" => (!equal, false),
+                            "INTERSECT" => (equal, false),
+                            _ => (true, false),
+                        };
+                        let mut expected = Ok(Vec::new());
+                        for (side, counted) in [(first, left_rows), (second, right_rows)] {
+                            if counted {
+                                expected = match (expected, &alone[side]) {
+                                    (Ok(mut rows), Ok(more)) => {
+                                        rows.extend(more.iter().cloned());
+                                        rows.sort();
+                                        Ok(rows)
+                                    }
+                                    (Err(error), _) => Err(error),
+                                    (_, Err(error)) => Err(error.clone()),
+                                };
+                            }
+                        }
+                        let query = format!("CALL {{ {left} {op} {right} }} {reader}");
+                        let found = rows_or_error(&db, language, &query);
+                        if found != expected {
+                            wrong.push(format!(
+                                "{language}: {query}\n     found {found:?}\n  expected {expected:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong, the first:\n{}",
+        wrong.len(),
+        wrong
+            .iter()
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}

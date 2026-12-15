@@ -1001,8 +1001,9 @@ impl Planner {
     /// node `x` in the other, or a returned record and a bound ID). After the
     /// last branch the planner knows what any branch added, as the operators
     /// above the set operation read the columns of every branch. A column that
-    /// holds nodes in one branch and edges or values in another is a value of
-    /// any kind to them, as the item of a list such as `[a, r, 1]` is.
+    /// holds one kind in one branch and another in the next (nodes, edges, a
+    /// list, map or path of them, plain values) is a value of any kind to
+    /// them, as the item of a list such as `[a, r, 1]` is.
     pub(super) fn plan_branches<'a>(
         &self,
         branches: impl IntoIterator<Item = &'a LogicalOperator>,
@@ -1033,11 +1034,7 @@ impl Planner {
                 .iter()
                 .filter_map(|branch| branch.get(column))
                 .collect();
-            if kinds.iter().any(|&kind| kind != kinds[0])
-                && kinds
-                    .iter()
-                    .any(|kind| matches!(kind, Some(EntityValue::Node | EntityValue::Edge)))
-            {
+            if kinds.iter().any(|&kind| kind != kinds[0]) {
                 self.references.set(true);
                 for (_, columns) in &planned {
                     if let Some(name) = columns.get(column) {

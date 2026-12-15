@@ -44,8 +44,14 @@ RETURN point({x: 3, y: 4, z: 12})
 RETURN point({x: 4.9041, y: 52.3676, srid: 4326})  -- WGS84 by its number
 ```
 
-`crs` (the name) and `srid` (the number) are optional and must agree with the coordinates. With a WGS84 `crs` or
-`srid`, `x` is the longitude, `y` the latitude and `z` the height.
+`crs` (the name) and `srid` (the number) are optional and name the system. With a WGS84 one, `x` is the longitude,
+`y` the latitude and `z` the height, so the text a point is shown as makes the same point again.
+
+Some combinations do not fit and are errors:
+
+- `longitude`, `latitude` or `height` with a Cartesian `crs` or `srid`
+- two coordinates for a 3D system, or three for a 2D one: `point({x: 1, y: 2, srid: 4979})` has no `z`
+- a `crs` and an `srid` that name two systems
 
 A null coordinate gives null. An unknown key, a missing coordinate, keys of both families, a longitude outside -180
 to 180, a latitude outside -90 to 90 and a number that is infinite or NaN are errors that name the key or the value.

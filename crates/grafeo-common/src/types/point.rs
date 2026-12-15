@@ -145,7 +145,23 @@ pub enum PointError {
     /// An `srid` that names no system.
     #[error("point has unknown srid {0}: the SRIDs are 4326, 4979, 7203 and 9157")]
     UnknownSrid(String),
-    /// A `crs` or `srid` that disagrees with the coordinates given.
+    /// A third coordinate that the system does not have.
+    #[error("point has a `{key}` coordinate, which {crs} does not")]
+    ExtraCoordinate {
+        /// The coordinate's key.
+        key: &'static str,
+        /// The point's system.
+        crs: Crs,
+    },
+    /// A `crs` and an `srid` that name two systems.
+    #[error("point's crs gives {crs}, but its srid gives {srid}")]
+    TwoSystems {
+        /// The system `crs` names.
+        crs: Crs,
+        /// The system `srid` names.
+        srid: Crs,
+    },
+    /// A Cartesian `crs` or `srid` next to a longitude and a latitude.
     #[error("point's {key} gives {given}, but its coordinates give {keys}")]
     CrsMismatch {
         /// `crs` or `srid`.
@@ -239,7 +255,7 @@ impl Point {
     /// [`PointError::LongitudeOutOfRange`] and
     /// [`PointError::LatitudeOutOfRange`] for WGS84 degrees out of range,
     /// [`PointError::MissingCoordinate`] for a 3D system without `z`, and
-    /// [`PointError::UnknownKey`] for a 2D system with one.
+    /// [`PointError::ExtraCoordinate`] for a 2D system with one.
     pub fn new(crs: Crs, x: f64, y: f64, z: Option<f64>) -> Result<Self, PointError> {
         let (x_key, y_key, z_key) = if crs.is_geographic() {
             ("longitude", "latitude", "height")
@@ -251,7 +267,7 @@ impl Point {
         let z = match (crs.is_3d(), z) {
             (true, Some(z)) => finite(z_key, z)?,
             (true, None) => return Err(PointError::MissingCoordinate(z_key)),
-            (false, Some(_)) => return Err(PointError::UnknownKey(z_key.to_string())),
+            (false, Some(_)) => return Err(PointError::ExtraCoordinate { key: z_key, crs }),
             (false, None) => 0.0,
         };
         if crs.is_geographic() {
@@ -285,18 +301,20 @@ impl Point {
 
     /// The point a map describes, as `point({...})` takes it: `longitude`
     /// and `latitude` (and `height`) give WGS84, `x` and `y` (and `z`)
-    /// Cartesian. An optional `crs` (a name) or `srid` (an integer) must
-    /// agree with the coordinates. Integers and exact decimals (GQL reads
-    /// `4.9041` as one) are taken as floats.
+    /// Cartesian. An optional `crs` (a name) or `srid` (an integer) names the
+    /// system: `x`, `y` and `z` are then its coordinates, the longitude, the
+    /// latitude and the height for WGS84. Integers and exact decimals (GQL
+    /// reads `4.9041` as one) are taken as floats.
     ///
     /// Returns `Ok(None)` when a value is null, once the keys are valid.
     ///
     /// # Errors
     ///
     /// A [`PointError`] naming the key or value: an unknown key, a missing
-    /// coordinate, keys of both families, a `crs` or `srid` that is unknown
-    /// or disagrees, a coordinate that is no finite number, or WGS84
-    /// degrees out of range.
+    /// coordinate or one the system does not have, keys of both families, a
+    /// `crs` or `srid` that is unknown, names another system than the other
+    /// or a Cartesian one for a longitude and a latitude, a coordinate that
+    /// is no finite number, or WGS84 degrees out of range.
     pub fn from_map(map: &BTreeMap<PropertyKey, Value>) -> Result<Option<Self>, PointError> {
         let mut x = None;
         let mut y = None;
@@ -402,16 +420,23 @@ impl Point {
             }
             None => None,
         };
-        for (key, given) in [("crs", named), ("srid", numbered)] {
-            if let Some(given) = given
-                && given != keys_crs
-            {
-                return Err(PointError::CrsMismatch {
-                    key,
-                    given,
-                    keys: keys_crs,
-                });
-            }
+        if let (Some(crs), Some(srid)) = (named, numbered)
+            && crs != srid
+        {
+            return Err(PointError::TwoSystems { crs, srid });
+        }
+        let crs = named.or(numbered).unwrap_or(keys_crs);
+        if keys_crs.is_geographic() && !crs.is_geographic() {
+            return Err(PointError::CrsMismatch {
+                key: if named.is_some() { "crs" } else { "srid" },
+                given: crs,
+                keys: keys_crs,
+            });
+        }
+        match (crs.is_3d(), z) {
+            (true, None) => return Err(PointError::MissingCoordinate(z_key)),
+            (false, Some(_)) => return Err(PointError::ExtraCoordinate { key: z_key, crs }),
+            _ => {}
         }
 
         let mut number = |key: &'static str, value: &Value| match value {
@@ -441,7 +466,9 @@ impl Point {
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
         };
-        Self::new(keys_crs, x, y, z).map(Some)
+        // Under the names given: `new` has only those of the system.
+        let z = z.map(|z| finite(z_key, z)).transpose()?;
+        Self::new(crs, finite(x_key, x)?, finite(y_key, y)?, z).map(Some)
     }
 
     /// The coordinate reference system.
@@ -1171,42 +1198,120 @@ mod tests {
         }
     }
 
+    /// `x`, `y` and `z` are the longitude, the latitude and the height of the
+    /// WGS84 system that `crs` or `srid` names, and Cartesian without one.
     #[test]
-    fn crs_or_srid_that_disagree_are_refused() {
+    fn x_y_z_are_the_coordinates_of_the_system_named() {
         let f = Value::Float64;
+        for crs in Crs::ALL {
+            let mut entries = vec![("x", f(4.9041)), ("y", f(52.3676))];
+            if crs.is_3d() {
+                entries.push(("z", f(-2.0)));
+            }
+            let expected = Point::new(crs, 4.9041, 52.3676, crs.is_3d().then_some(-2.0)).unwrap();
+            let name = ("crs", Value::from(crs.name()));
+            let number = ("srid", Value::Int64(crs.srid().into()));
+            for system in [
+                vec![name.clone()],
+                vec![number.clone()],
+                vec![name.clone(), number.clone()],
+            ] {
+                let given = [entries.clone(), system.clone()].concat();
+                assert_eq!(from(&given), Ok(Some(expected)), "{system:?}");
+            }
+        }
+        // The range and the number checks are those of the system.
+        let wgs84 = |x, y| from(&[("x", x), ("y", y), ("srid", Value::Int64(4326))]);
         assert_eq!(
-            from(&[("x", f(1.0)), ("y", f(2.0)), ("crs", Value::from("wgs-84"))]),
-            Err(PointError::CrsMismatch {
-                key: "crs",
-                given: Crs::Wgs84,
-                keys: Crs::Cartesian
-            })
+            wgs84(f(180.5), f(0.0)),
+            Err(PointError::LongitudeOutOfRange(180.5))
         );
         assert_eq!(
-            from(&[
-                ("longitude", f(1.0)),
-                ("latitude", f(2.0)),
-                ("srid", Value::Int64(4979))
-            ]),
-            Err(PointError::CrsMismatch {
-                key: "srid",
-                given: Crs::Wgs84_3d,
-                keys: Crs::Wgs84
-            })
+            wgs84(f(52.3676), f(-90.5)),
+            Err(PointError::LatitudeOutOfRange(-90.5))
         );
-        assert_eq!(
-            from(&[
-                ("x", f(1.0)),
-                ("y", f(2.0)),
-                ("z", f(3.0)),
-                ("srid", Value::Int64(7203))
-            ]),
-            Err(PointError::CrsMismatch {
-                key: "srid",
-                given: Crs::Cartesian,
-                keys: Crs::Cartesian3d
-            })
-        );
+        assert!(matches!(
+            wgs84(f(0.0), f(f64::INFINITY)),
+            Err(PointError::NotFinite { key: "y", .. })
+        ));
+        assert_eq!(wgs84(f(0.0), Value::Null), Ok(None));
+    }
+
+    /// `longitude`, `latitude` and `height` are WGS84 only.
+    #[test]
+    fn degrees_in_a_cartesian_system_are_refused() {
+        let f = Value::Float64;
+        for (given, height, keys) in [
+            (Crs::Cartesian, None, Crs::Wgs84),
+            (Crs::Cartesian3d, None, Crs::Wgs84),
+            (Crs::Cartesian, Some(3.0), Crs::Wgs84_3d),
+            (Crs::Cartesian3d, Some(3.0), Crs::Wgs84_3d),
+        ] {
+            let mut entries = vec![("longitude", f(1.0)), ("latitude", f(2.0))];
+            entries.extend(height.map(|height| ("height", f(height))));
+            for (key, system) in [
+                ("crs", Value::from(given.name())),
+                ("srid", Value::Int64(given.srid().into())),
+            ] {
+                assert_eq!(
+                    from(&[entries.clone(), vec![(key, system)]].concat()),
+                    Err(PointError::CrsMismatch { key, given, keys })
+                );
+            }
+        }
+    }
+
+    /// The number of coordinates fits the system named, and the error names
+    /// the third one as it is, or would be, written.
+    #[test]
+    fn a_third_coordinate_that_does_not_fit_the_system_is_refused() {
+        let f = Value::Float64;
+        for crs in Crs::ALL {
+            let families: &[[&'static str; 3]] = if crs.is_geographic() {
+                &[["x", "y", "z"], ["longitude", "latitude", "height"]]
+            } else {
+                &[["x", "y", "z"]]
+            };
+            for &[x, y, z] in families {
+                let mut entries = vec![
+                    (x, f(1.0)),
+                    (y, f(2.0)),
+                    ("srid", Value::Int64(crs.srid().into())),
+                ];
+                let expected = if crs.is_3d() {
+                    PointError::MissingCoordinate(z)
+                } else {
+                    entries.push((z, f(3.0)));
+                    PointError::ExtraCoordinate { key: z, crs }
+                };
+                let error = from(&entries).unwrap_err();
+                assert_eq!(error, expected, "{crs}");
+                assert!(error.to_string().contains(&format!("`{z}`")), "{error}");
+                // A null does not hide it.
+                entries[0].1 = Value::Null;
+                assert_eq!(from(&entries), Err(expected), "{crs}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_crs_and_an_srid_of_two_systems_are_refused() {
+        let f = Value::Float64;
+        for crs in Crs::ALL {
+            for srid in Crs::ALL.into_iter().filter(|srid| *srid != crs) {
+                for [x, y] in [["x", "y"], ["longitude", "latitude"]] {
+                    assert_eq!(
+                        from(&[
+                            (x, f(1.0)),
+                            (y, f(2.0)),
+                            ("crs", Value::from(crs.name())),
+                            ("srid", Value::Int64(srid.srid().into())),
+                        ]),
+                        Err(PointError::TwoSystems { crs, srid })
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1375,10 +1480,9 @@ mod tests {
         assert!(message(&[("longitude", f(1.0)), ("lat", f(2.0))]).contains("lat"));
         assert!(message(&[("x", f(1.0))]).contains("`y`"));
         assert!(message(&[("longitude", f(0.0)), ("latitude", f(91.0))]).contains("91"));
-        assert!(
-            message(&[("x", f(1.0)), ("y", f(2.0)), ("crs", Value::from("wgs-84"))])
-                .contains("wgs-84")
-        );
+        let degrees = [("longitude", f(1.0)), ("latitude", f(2.0))];
+        let flat = message(&[&degrees[..], &[("crs", Value::from("cartesian"))]].concat());
+        assert!(flat.contains("crs") && flat.contains("cartesian"), "{flat}");
     }
 
     // ── the value ──────────────────────────────────────────────────
@@ -1527,7 +1631,13 @@ mod tests {
             Point::new(Crs::Wgs84_3d, 1.0, 2.0, None),
             Err(PointError::MissingCoordinate("height"))
         );
-        assert!(Point::new(Crs::Cartesian, 1.0, 2.0, Some(3.0)).is_err());
+        assert_eq!(
+            Point::new(Crs::Cartesian, 1.0, 2.0, Some(3.0)),
+            Err(PointError::ExtraCoordinate {
+                key: "z",
+                crs: Crs::Cartesian
+            })
+        );
     }
 
     #[test]

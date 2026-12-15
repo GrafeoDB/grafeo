@@ -186,7 +186,6 @@ impl Open {
         triples: &[grafeo_core::graph::rdf::Triple],
     ) -> Result<Option<grafeo_common::memory::buffer::MemoryGrant>> {
         use grafeo_common::memory::buffer::MemoryRegion;
-        use grafeo_common::utils::error::LimitBound;
 
         let Some(manager) = self.rdf_store.memory_manager() else {
             return Ok(None);
@@ -195,12 +194,7 @@ impl Open {
             .iter()
             .map(grafeo_core::graph::rdf::RdfStore::insert_bytes_estimate)
             .sum();
-        let mut grant = manager.empty_grant(MemoryRegion::GraphStorage);
-        if grant.try_grow(bytes) || (manager.make_room(bytes) && grant.try_grow(bytes)) {
-            Ok(Some(grant))
-        } else {
-            Err(manager.refusal(LimitBound::MemoryLimit, bytes).into())
-        }
+        Ok(Some(manager.reserve(bytes, MemoryRegion::GraphStorage)?))
     }
 
     pub(crate) fn load_rdf(
@@ -355,8 +349,36 @@ fn parse_rdf(
             .parse(text)
             .map_err(|error| Error::InvalidValue(format!("{source} is no Turtle: {error}"))),
         RdfFormat::NTriples => grafeo_core::graph::rdf::parse_ntriples_text(text)
+            .map(own_blank_nodes)
             .map_err(|error| Error::InvalidValue(format!("{source} is no N-Triples: {error}"))),
     }
+}
+
+/// `triples` with each blank node label given a prefix no other load has: a document scopes its
+/// labels (RDF 1.1 Concepts, 3.4), so its blank nodes are new ones on each load, as the Turtle
+/// parser makes them.
+fn own_blank_nodes(
+    triples: Vec<grafeo_core::graph::rdf::Triple>,
+) -> Vec<grafeo_core::graph::rdf::Triple> {
+    use grafeo_core::graph::rdf::{BlankNode, Term, Triple};
+
+    let blank =
+        |triple: &Triple| triple.subject().is_blank_node() || triple.object().is_blank_node();
+    if !triples.iter().any(blank) {
+        return triples;
+    }
+    let prefix = BlankNode::fresh_label();
+    let own = |term: Term| match term {
+        Term::BlankNode(node) => Term::blank(format!("{prefix}_{}", node.id())),
+        term => term,
+    };
+    triples
+        .into_iter()
+        .map(|triple| {
+            let (subject, predicate, object) = triple.into_parts();
+            Triple::new_unchecked(own(subject), predicate, own(object))
+        })
+        .collect()
 }
 
 /// Fails for an empty named graph: a graph IRI has text.
@@ -763,6 +785,9 @@ impl GrafeoDB {
     /// inserted when a line does not parse. `format` names the syntax, or
     /// `None` for the one the file's extension names (`.ttl`, `.nt`). Returns
     /// how many triples were new.
+    ///
+    /// The document's blank nodes are new nodes on every load, stored under
+    /// labels of their own: `_:alix` in two loads names two nodes.
     ///
     /// [`load_rdf_into`](Self::load_rdf_into) loads into a named graph, and
     /// [`load_rdf_text`](Self::load_rdf_text) loads text.

@@ -221,29 +221,31 @@ fn update_nodes(
     let total = rows.len();
     let key_property = PropertyKey::new(key);
     let labels: Vec<String> = labels.iter().map(|label| (*label).to_string()).collect();
-    session.write(|writer| {
-        let store = writer.store();
-        let view = writer.view();
-        let mut finder = KeyFinder::new(&**store, &labels, key, total);
-        let mut written = BTreeSet::new();
-        for (index, row) in rows.into_iter().enumerate() {
-            let Some(value) = row.get(&key_property).filter(|value| !value.is_null()) else {
-                continue;
-            };
-            let matched = finder.find(&**store, view, &labels, key, value)?;
-            if matched.is_empty() {
-                continue;
+    super::index::with_logged_warnings(|| {
+        session.write(|writer| {
+            let store = writer.store();
+            let view = writer.view();
+            let mut finder = KeyFinder::new(&**store, &labels, key, total);
+            let mut written = BTreeSet::new();
+            for (index, row) in rows.into_iter().enumerate() {
+                let Some(value) = row.get(&key_property).filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                let matched = finder.find(&**store, view, &labels, key, value)?;
+                if matched.is_empty() {
+                    continue;
+                }
+                let assignments: Vec<(String, Value)> = row
+                    .into_iter()
+                    .map(|(name, value)| (name.as_str().to_string(), value))
+                    .collect();
+                for node in matched {
+                    writer.set_node_properties(node, &assignments, false)?;
+                }
+                written.insert(index);
             }
-            let assignments: Vec<(String, Value)> = row
-                .into_iter()
-                .map(|(name, value)| (name.as_str().to_string(), value))
-                .collect();
-            for node in matched {
-                writer.set_node_properties(node, &assignments, false)?;
-            }
-            written.insert(index);
-        }
-        Ok(summary(total, &written, 0))
+            Ok(summary(total, &written, 0))
+        })
     })
 }
 

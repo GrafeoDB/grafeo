@@ -151,6 +151,16 @@ impl QuantizedHnswIndex {
         }
     }
 
+    /// A new index of its settings and seed, without a vector.
+    pub(crate) fn emptied(&self) -> Self {
+        Self {
+            rescore: self.rescore,
+            rescore_factor: self.rescore_factor,
+            training_threshold: self.training_threshold,
+            ..Self::over(self.hnsw.emptied(), self.quantization_type)
+        }
+    }
+
     /// Disables rescoring (pure quantized search).
     ///
     /// Faster but less accurate. Useful when you need maximum speed.
@@ -1803,6 +1813,37 @@ mod tests {
         for k in 0..11 {
             assert!(index.code_of(node(0, k)).is_some(), "member {k} coded");
         }
+    }
+
+    /// An index emptied keeps its settings and its seed, and holds nothing of what it held: the
+    /// quantizer is fitted again.
+    #[test]
+    fn an_emptied_index_keeps_its_settings_only() {
+        let config = HnswConfig::new(4, DistanceMetric::Manhattan).with_m(5);
+        let index = QuantizedHnswIndex::with_seed(config, QuantizationType::Scalar, 5)
+            .with_training_threshold(10)
+            .with_rescore_factor(4)
+            .without_rescore();
+        let store = Store::default();
+        for k in 0..12 {
+            store.insert(&index, node(0, k), &seeded(k));
+        }
+        assert!(index.code_length().is_some(), "fitted");
+        let empty = index.emptied();
+        assert!(empty.is_empty() && empty.code_length().is_none());
+        assert_eq!(empty.quantization_type(), QuantizationType::Scalar);
+        assert_eq!(empty.hnsw().seed(), 5);
+        assert_eq!(empty.config().metric, DistanceMetric::Manhattan);
+        assert_eq!(empty.config().m, 5);
+        let settings = |index: &QuantizedHnswIndex| {
+            (
+                index.rescore,
+                index.rescore_factor,
+                index.training_threshold,
+            )
+        };
+        assert_eq!(settings(&empty), (false, 4, 10));
+        assert_eq!(settings(&empty), settings(&index));
     }
 
     /// A member is read with the code the write that gave it its form left,

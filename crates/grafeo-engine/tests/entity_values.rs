@@ -519,36 +519,18 @@ fn a_column_of_one_kind_sorts_by_id() {
     }
 }
 
-/// RETURN orders nodes and edges as WITH does. It orders their records instead, which sort by
-/// size first, so by how many properties they have.
+/// RETURN orders nodes and edges by kind and id, as WITH does, however many properties they have.
 #[test]
-fn return_order_by_sorts_by_properties_until_fixed() {
+fn return_order_by_sorts_nodes_and_edges_by_id() {
     let db = uneven();
-    for (items, right, wrong) in [
-        (
-            "r, b, s, a, m",
-            ["n0", "n1", "n2", "e0", "e1"].as_slice(),
-            ["n1", "n2", "e1", "n0", "e0"].as_slice(),
-        ),
-        ("m, b, a", &["n0", "n1", "n2"], &["n1", "n2", "n0"]),
-        ("r, s", &["e0", "e1"], &["e1", "e0"]),
+    for (items, sorted) in [
+        ("r, b, s, a, m", ["n0", "n1", "n2", "e0", "e1"].as_slice()),
+        ("m, b, a", &["n0", "n1", "n2"]),
+        ("r, s", &["e0", "e1"]),
     ] {
         for language in ["gql", "cypher"] {
-            let got = tags(
-                &db,
-                language,
-                &format!("{UNEVEN} UNWIND [{items}] AS x RETURN x ORDER BY x"),
-            );
-            assert_ne!(
-                got, right,
-                "XPASS: openCypher orders RETURN as WITH (fix in 0.6.4) holds now; \
-                 remove the xfail"
-            );
-            assert_eq!(
-                got, wrong,
-                "openCypher orders RETURN as WITH (fix in 0.6.4): \
-                 neither the known outcome nor the right one"
-            );
+            let query = format!("{UNEVEN} UNWIND [{items}] AS x RETURN x ORDER BY x");
+            assert_eq!(tags(&db, language, &query), sorted, "{language}: {query}");
         }
     }
 }

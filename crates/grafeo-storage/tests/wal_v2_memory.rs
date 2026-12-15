@@ -266,6 +266,7 @@ fn a_frame_length_over_the_limit_is_refused_before_allocation() {
         let header = SegmentHeader {
             encrypted: false,
             points: false,
+            over_older_image: false,
             database_id: DATABASE,
             first_lsn: 0,
             creation_time_ms: 88,

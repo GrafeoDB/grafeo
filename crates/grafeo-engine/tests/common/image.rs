@@ -1,5 +1,6 @@
 //! What the checkpoint image of a database file holds, for tests of what a
-//! checkpoint wrote. Include it with `#[path = "common/image.rs"] mod image;`.
+//! checkpoint wrote. Take it with `use crate::common::image;`, or in a separate
+//! test binary with `#[path = "common/image.rs"] mod image;`.
 
 use grafeo_common::storage::{ImageSource, SectionType};
 use grafeo_common::utils::error::Result;

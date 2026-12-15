@@ -260,6 +260,27 @@ fn unwind_chain(size: usize) -> String {
     format!("{clauses} RETURN count(*) AS c")
 }
 
+/// Each clause reads what the one before it writes, so each reads its rows
+/// whole first.
+fn touching_set_chain(size: usize) -> String {
+    let clauses = joined(size, " ", |i| match i % 2 {
+        0 => "SET n.b = n.a + 1".to_string(),
+        _ => "SET n.a = n.b + 1".to_string(),
+    });
+    format!("MATCH (n:Person) {clauses} RETURN n.a")
+}
+
+/// No clause reads what another writes, and each sets its property through the one variable, so it is
+/// always the last to: they need no step between them. (Through two variables that may be the same node,
+/// one property set twice needs the step.)
+fn apart_set_chain(size: usize) -> String {
+    let clauses = joined(size, " ", |i| match i % 2 {
+        0 => format!("SET n.x = {i}"),
+        _ => format!("SET n.y = {i}"),
+    });
+    format!("MATCH (n:Person) {clauses} RETURN n.x")
+}
+
 fn union_chain(size: usize) -> String {
     joined(size, " UNION ALL ", |i| format!("RETURN {i} AS v"))
 }
@@ -388,6 +409,13 @@ fn shared_clause_shapes() -> Vec<Shape> {
             MAX_PLAN_DEPTH,
             MAX_PLAN_DEPTH - 8,
         ),
+        // The step between two clauses that read each other counts as a level.
+        (
+            "SET chain",
+            touching_set_chain,
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 2 - 8,
+        ),
     ]
 }
 
@@ -440,6 +468,77 @@ fn cypher_clauses_nest_up_to_the_plan_depth_limit_and_no_deeper() {
     assert_bounded(Language::Cypher, &shared_clause_shapes());
     // A Cypher UNION is flat: its branches are inputs of one operator.
     assert_eq!(run(Language::Cypher, union_chain(HUGE)), Ok(HUGE));
+}
+
+/// The longest chain of write clauses that each read the one before: each step between two of
+/// them counts as a level, so one clause more than about half the plan depth limit is refused
+/// with the depth error, and the longest accepted statement, its EXPLAIN and its PROFILE run on
+/// the small stack with a row to write.
+#[test]
+fn a_chain_of_touching_write_clauses_runs_on_a_small_stack_up_to_the_depth_limit() {
+    let mut languages = vec![Language::Gql];
+    #[cfg(feature = "cypher")]
+    languages.push(Language::Cypher);
+    for language in languages {
+        let longest = largest_accepted(language, touching_set_chain, MAX_PLAN_DEPTH);
+        assert!(
+            (MAX_PLAN_DEPTH / 2 - 8..=MAX_PLAN_DEPTH / 2).contains(&longest),
+            "{language:?}: {longest} clauses"
+        );
+        let (values, refused) = on_small_stack(move || {
+            let db = GrafeoDB::new_in_memory();
+            db.execute("INSERT (:Person {a: 0, b: 0})").unwrap();
+            let chain = touching_set_chain(longest);
+            let plan = execute(&db, language, &format!("EXPLAIN {chain}")).unwrap();
+            let steps = format!("{plan:?}").matches("Eager").count();
+            assert!(steps >= longest - 1, "{language:?}: {steps} steps");
+            execute(&db, language, &format!("PROFILE {chain}")).unwrap();
+            let values = execute(&db, language, &chain).unwrap();
+            let refused = execute(&db, language, &touching_set_chain(longest + 1))
+                .unwrap_err()
+                .to_string();
+            (values, refused)
+        });
+        // PROFILE runs the statement too, so the chain ran twice.
+        let (mut a, mut b) = (0_i64, 0_i64);
+        for _ in 0..2 {
+            for clause in 0..longest {
+                if clause % 2 == 0 {
+                    b = a + 1;
+                } else {
+                    a = b + 1;
+                }
+            }
+        }
+        assert_eq!(values, [[Value::Int64(a)]], "{language:?}");
+        assert!(
+            names_limit(&refused, MAX_PLAN_DEPTH),
+            "{language:?}, {} clauses: {refused}",
+            longest + 1
+        );
+    }
+}
+
+/// A chain of write clauses without steps between them adds no plan level: 10,000 of them run
+/// on the small stack, write their row, and their plan has no step.
+#[test]
+fn a_chain_of_write_clauses_without_steps_has_no_depth_limit() {
+    let mut languages = vec![Language::Gql];
+    #[cfg(feature = "cypher")]
+    languages.push(Language::Cypher);
+    for language in languages {
+        let (steps, values) = on_small_stack(move || {
+            let db = GrafeoDB::new_in_memory();
+            db.execute("INSERT (:Person {x: 0, y: 0})").unwrap();
+            let chain = apart_set_chain(HUGE);
+            let plan = execute(&db, language, &format!("EXPLAIN {chain}")).unwrap();
+            let steps = format!("{plan:?}").matches("Eager").count();
+            (steps, execute(&db, language, &chain).unwrap())
+        });
+        assert_eq!(steps, 0, "{language:?}");
+        let last_even = i64::try_from((HUGE - 1) / 2 * 2).unwrap();
+        assert_eq!(values, [[Value::Int64(last_even)]], "{language:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

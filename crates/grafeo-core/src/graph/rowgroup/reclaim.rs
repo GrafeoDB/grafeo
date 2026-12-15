@@ -23,11 +23,14 @@
 //!
 //! How much waiting rows may hold is the store's limit
 //! ([`set_reclaim_limit`](RowGroupStore::set_reclaim_limit)): past it, the
-//! collect reclaims at once. A store no database holds has limit 0, so it
-//! reclaims at every collect, as the collect did before. What the waiting
-//! rows hold is an estimate, the average a row of its table holds at the
-//! collect (cold chunks left out: a reclamation frees none). A root store and
-//! its named graphs share one ledger of what waits.
+//! collect reclaims at once. Past half of it the checkpoint thread reclaims
+//! them all; without one (no waker is set), each collect after a write takes
+//! one slice ([`gc_versions_after_write`](RowGroupStore::gc_versions_after_write)).
+//! A store no database holds has limit 0, so it reclaims at every collect, as
+//! the collect did before. What the waiting rows hold is an estimate, the
+//! average a row of its table holds at the collect (cold chunks left out: a
+//! reclamation frees none). A root store and its named graphs share one ledger
+//! of what waits.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -51,6 +54,9 @@ pub enum ReclaimBudget {
     /// Waiting rows until the store's account fell by at least this many
     /// bytes, or none wait: the eviction cycle's request.
     Bytes(usize),
+    /// At most this many waiting rows, over the graphs, in at most one slice
+    /// of each: what a commit takes past half the limit.
+    Rows(usize),
 }
 
 /// Why a reclamation ran.
@@ -60,7 +66,8 @@ pub enum ReclaimCause {
     /// A collect left the waiting rows past the limit, or holding back an
     /// adjacency merge.
     Bound,
-    /// The background task.
+    /// Past half the limit: the checkpoint thread, or without one a slice at
+    /// a commit.
     Task,
     /// The buffer manager needed room.
     Pressure,
@@ -130,7 +137,7 @@ impl Reclaimed {
 
 /// The rows of one slice of a reclamation: it bounds one hold of the write
 /// lock. An internal step, not a setting.
-const RECLAIM_SLICE_ROWS: usize = 4_096;
+pub(super) const RECLAIM_SLICE_ROWS: usize = 4_096;
 
 /// What waits in a root store and its named graphs, shared as their buffer
 /// manager is: the rows, the estimate of their bytes, and the limit.
@@ -150,6 +157,10 @@ pub(super) struct ReclaimLedger {
     waker: WakerSlot,
     /// The waker was called and no reclamation of every row ran since.
     woken: AtomicBool,
+    /// A check met a column bound with a stale side since the last look
+    /// ([`RowGroupStore::collect_stale_bounds`]), shared with the engine's
+    /// reader-end work, which holds no store.
+    pub(super) stale_bound: Arc<AtomicBool>,
     /// The collects that left rows waiting, counted: a reclamation of every
     /// row wakes again for one that came while it ran.
     additions: AtomicU64,
@@ -238,6 +249,11 @@ impl ReclaimLedger {
         }
     }
 
+    /// Whether nothing reclaims in the background: no waker is set.
+    fn has_no_waker(&self) -> bool {
+        self.waker.0.lock().is_none()
+    }
+
     fn note(&self, cause: ReclaimCause) {
         self.counts[cause.index()].fetch_add(1, Ordering::Relaxed);
     }
@@ -274,10 +290,10 @@ impl Waiting {
     }
 }
 
-/// The vectors of `rows`, a bit each.
-fn vectors_of(rows: &Bitset) -> u32 {
-    rows.rows()
-        .fold(0, |mask, row| mask | 1 << (row / VECTOR_ROWS))
+/// Whether `rows` holds a row of vector `vector`, read a word at a time.
+fn holds_in(rows: &Bitset, vector: usize) -> bool {
+    const WORDS: usize = VECTOR_ROWS / 64;
+    (vector * WORDS..(vector + 1) * WORDS).any(|word| rows.word(word) != 0)
 }
 
 /// What a waiting row of each table holds, on average, by the account:
@@ -319,9 +335,9 @@ impl NodeGroup {
         !self.dead.is_empty() || !self.parked.is_empty()
     }
 
-    /// The vectors that hold a waiting row, a bit each: their pages stay.
-    pub(super) fn waiting_vectors(&self) -> u32 {
-        vectors_of(&self.dead) | vectors_of(&self.parked)
+    /// Whether vector `vector` holds a waiting row: its pages stay.
+    pub(super) fn waits_in(&self, vector: usize) -> bool {
+        holds_in(&self.dead, vector) || holds_in(&self.parked, vector)
     }
 
     /// The heap bytes of its sets of waiting rows.
@@ -394,9 +410,9 @@ impl EdgeGroup {
         !self.dead.is_empty() || !self.parked.is_empty()
     }
 
-    /// The vectors that hold a waiting row, a bit each.
-    pub(super) fn waiting_vectors(&self) -> u32 {
-        vectors_of(&self.dead) | vectors_of(&self.parked)
+    /// Whether vector `vector` holds a waiting row.
+    pub(super) fn waits_in(&self, vector: usize) -> bool {
+        holds_in(&self.dead, vector) || holds_in(&self.parked, vector)
     }
 
     /// As [`NodeGroup::waiting_bytes`].
@@ -442,16 +458,49 @@ fn take_rows(dead: &Bitset, left: &mut usize) -> Vec<usize> {
 }
 
 impl Inner {
-    /// What a collect took out of the versions: `rows` of the group at
-    /// `index` of `table`, dead from now on, listed as waiting. Returns the
-    /// estimate it adds for them, `per_row` each.
+    /// What a collect took out of the versions: the rows of `dead`, by table
+    /// and row group, dead from now on. Returns how many, and the estimate of
+    /// what they hold: the average a row of their table held (see
+    /// [`row_estimates`]) by `lines`, the account before the collect.
     pub(super) fn note_dead(
         &mut self,
-        table: Table,
-        index: u64,
-        rows: &[usize],
-        per_row: usize,
-    ) -> usize {
+        dead: Vec<(Table, u64, Vec<usize>)>,
+        lines: &Lines,
+    ) -> (usize, usize) {
+        let [mut nodes, mut edges] = [0, 0];
+        for (table, _, rows) in &dead {
+            match table {
+                Table::Nodes => nodes += rows.len(),
+                Table::Edges => edges += rows.len(),
+            }
+        }
+        // The live count left them out at their commit, and they held what
+        // `lines` counts until now.
+        let held = |live: i64, waiting: usize, dead: usize| {
+            usize::try_from(live).unwrap_or(0) + waiting + dead
+        };
+        let [per_node, per_edge] = row_estimates(
+            lines,
+            [
+                held(self.counts.nodes, self.waiting.node_rows, nodes),
+                held(self.counts.edges, self.waiting.edge_rows, edges),
+            ],
+        );
+        let mut bytes = 0;
+        for (table, index, rows) in dead {
+            let per_row = match table {
+                Table::Nodes => per_node,
+                Table::Edges => per_edge,
+            };
+            bytes += self.note_dead_in(table, index, &rows, per_row);
+        }
+        (nodes + edges, bytes)
+    }
+
+    /// [`note_dead`](Self::note_dead) for `rows` of the group at `index` of
+    /// `table`, listed as waiting. Returns the estimate it adds for them,
+    /// `per_row` each.
+    fn note_dead_in(&mut self, table: Table, index: u64, rows: &[usize], per_row: usize) -> usize {
         if rows.is_empty() {
             return 0;
         }
@@ -475,11 +524,11 @@ impl Inner {
                 let Some(group) = self.edges.get_mut(&index) else {
                     return 0;
                 };
-                ends.extend(
-                    rows.iter()
-                        .filter_map(|&row| group.ends(row).ok())
-                        .map(|(src, dst, _)| (src, dst)),
-                );
+                let base = index * ROWS_PER_GROUP;
+                ends.extend(rows.iter().filter_map(|&row| {
+                    let (src, dst, _) = group.ends(row).ok()?;
+                    Some((base + row as u64, src, dst))
+                }));
                 let (was, held) = (group.has_waiting(), group.lines());
                 for &row in rows {
                     group.dead.set(row);
@@ -498,11 +547,41 @@ impl Inner {
         bytes
     }
 
-    /// Counts the dead edges `ends` toward the adjacency of each end they
-    /// leave at their reclamation, and notes a merge due when one of them
-    /// would then merge (`Waiting::merge_due`).
-    fn note_leaving(&mut self, ends: &[(u64, u64)]) {
-        for &(src, dst) in ends {
+    /// Counts the dead edges `ends`, each with its two nodes, toward the
+    /// adjacency of each end they leave at their reclamation, and notes a
+    /// merge due when one of them would then merge (`Waiting::merge_due`).
+    fn note_leaving(&mut self, ends: &[(u64, u64, u64)]) {
+        // Those with an entry in a delta first, a row's at once: a hub may
+        // lose many edges together.
+        let mut in_delta: Vec<(u64, bool, usize, u64)> = Vec::new();
+        for &(edge, src, dst) in ends {
+            for (node, _, outgoing) in self.kept_ends(src, dst) {
+                let (index, row) = super::locate(node);
+                // An adjacency on file has no delta.
+                if self
+                    .nodes
+                    .get(&index)
+                    .and_then(|group| group.adjacency(outgoing).ok())
+                    .is_some_and(|adjacency| adjacency.has_delta(row))
+                {
+                    in_delta.push((index, outgoing, row, edge));
+                }
+            }
+        }
+        in_delta.sort_unstable();
+        for edges in in_delta.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
+            let (index, outgoing, row, _) = edges[0];
+            if let Some(Ok(adjacency)) = self
+                .nodes
+                .get_mut(&index)
+                .map(|group| group.adjacency_mut(outgoing))
+            {
+                adjacency.note_dead(row, |edge| {
+                    edges.binary_search_by_key(&edge, |entry| entry.3).is_ok()
+                });
+            }
+        }
+        for &(_, src, dst) in ends {
             for (node, _, outgoing) in self.kept_ends(src, dst) {
                 let Some(group) = self.nodes.get_mut(&(node / ROWS_PER_GROUP)) else {
                     continue;
@@ -521,30 +600,16 @@ impl Inner {
         }
     }
 
-    /// The estimate of what a waiting node row and edge row hold now (see
-    /// [`row_estimates`]).
-    pub(super) fn waiting_row_estimates(&self) -> [usize; 2] {
-        let lines = self.account.counted_lines();
-        let rows = |live: i64, dead: usize| usize::try_from(live).unwrap_or(0) + dead;
-        row_estimates(
-            &lines,
-            [
-                rows(self.counts.nodes, self.waiting.node_rows),
-                rows(self.counts.edges, self.waiting.edge_rows),
-            ],
-        )
-    }
-
-    /// One slice of a reclamation, under the write lock: at most
-    /// [`RECLAIM_SLICE_ROWS`] dead rows, groups in list order (edges first,
+    /// One slice of a reclamation, under the write lock: at most `most` dead
+    /// rows, never over [`RECLAIM_SLICE_ROWS`], groups in list order (edges first,
     /// whose entries leave their ends' lists), and the parked rows of the
     /// groups it visits, all of them when `thaw_parked` (the parked rows'
     /// cold columns then thaw, see the module docs). A group with a part on
     /// file waits for a later reclamation: a reclamation never loads a part.
-    fn reclaim_slice(&mut self, thaw_parked: bool) -> Slice {
+    fn reclaim_slice(&mut self, most: usize, thaw_parked: bool) -> Slice {
         grafeo_common::testing::crash::maybe_crash("reclaim:before_slice");
         let mut slice = Slice::default();
-        let mut left = RECLAIM_SLICE_ROWS;
+        let mut left = most.min(RECLAIM_SLICE_ROWS);
         let mut node_lists = std::mem::take(&mut self.waiting.nodes);
         let mut edge_lists = std::mem::take(&mut self.waiting.edges);
         for list in [&mut node_lists, &mut edge_lists] {
@@ -872,14 +937,15 @@ impl RowGroupStore {
         self.ledger.note(cause);
         let mut reclaimed = self.reclaim_own(budget, thaw_parked);
         for graph in graphs {
-            if let ReclaimBudget::Bytes(bytes) = budget
-                && reclaimed.bytes >= bytes
-            {
-                break;
-            }
             let budget = match budget {
                 ReclaimBudget::All => ReclaimBudget::All,
-                ReclaimBudget::Bytes(bytes) => ReclaimBudget::Bytes(bytes - reclaimed.bytes),
+                ReclaimBudget::Bytes(bytes) if reclaimed.bytes < bytes => {
+                    ReclaimBudget::Bytes(bytes - reclaimed.bytes)
+                }
+                ReclaimBudget::Rows(rows) if reclaimed.rows < rows => {
+                    ReclaimBudget::Rows(rows - reclaimed.rows)
+                }
+                ReclaimBudget::Bytes(_) | ReclaimBudget::Rows(_) => break,
             };
             reclaimed.add(graph.reclaim_own(budget, thaw_parked));
         }
@@ -909,11 +975,17 @@ impl RowGroupStore {
             // Every dead edge leaves its ends: the merges they held back run.
             self.ledger.merge_due.store(false, Ordering::Release);
         }
+        let most = match budget {
+            ReclaimBudget::Rows(rows) => rows,
+            ReclaimBudget::All | ReclaimBudget::Bytes(_) => RECLAIM_SLICE_ROWS,
+        };
         let mut reclaimed = Reclaimed::default();
         while self.has_waiting() {
             let mut inner = self.inner.write();
             let before = counted_total(&inner.account.counted_lines());
-            let slice = inner.counting(Touched::none(), |inner| inner.reclaim_slice(thaw_parked));
+            let slice = inner.counting(Touched::none(), |inner| {
+                inner.reclaim_slice(most, thaw_parked)
+            });
             // What a dropped graph waited for left the ledger with the drop.
             if !self.is_dropped() {
                 self.ledger.sub(slice.rows, slice.estimate);
@@ -928,7 +1000,11 @@ impl RowGroupStore {
                 rows: slice.rows,
                 bytes: before.saturating_sub(after),
             });
-            let enough = matches!(budget, ReclaimBudget::Bytes(bytes) if reclaimed.bytes >= bytes);
+            let enough = match budget {
+                ReclaimBudget::All => false,
+                ReclaimBudget::Bytes(bytes) => reclaimed.bytes >= bytes,
+                ReclaimBudget::Rows(_) => true,
+            };
             // A slice that took no row out would take the same rows again.
             if !slice.more || enough || slice.rows == 0 {
                 break;
@@ -962,8 +1038,7 @@ impl RowGroupStore {
 
     /// After a collect, with no lock held: reclaims every waiting row of
     /// this store when the ledger is past its limit, and wakes the background
-    /// reclamation once it is past half (on wasm32, which has no threads,
-    /// reclaims one slice).
+    /// reclamation, if there is one, once it is past half.
     pub(super) fn reclaim_past_limit(&self) {
         if !self.has_waiting() {
             return;
@@ -974,18 +1049,13 @@ impl RowGroupStore {
             self.reclaim_own(ReclaimBudget::All, false);
             self.open_wake_gate(additions);
         } else if self.ledger.past_half() {
-            // Without threads, each collect past half takes one slice here.
-            if cfg!(target_arch = "wasm32") {
-                self.ledger.note(ReclaimCause::Task);
-                self.reclaim_own(ReclaimBudget::Bytes(1), false);
-            } else {
-                self.ledger.wake();
-            }
+            self.ledger.wake();
         }
     }
 
     /// Sets what wakes the background reclamation once the waiting rows
-    /// pass half the limit (`None`: nothing). Named graphs share the root's.
+    /// pass half the limit (`None`: nothing, and the collects after a write
+    /// take a slice each). Named graphs share the root's.
     /// The waker runs on the thread whose collect passed it, with no store
     /// lock held.
     pub fn set_reclaim_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -1021,6 +1091,12 @@ impl RowGroupStore {
     /// Whether the shared ledger is past its limit.
     pub(super) fn over_reclaim_limit(&self) -> bool {
         self.ledger.over_limit()
+    }
+
+    /// Whether the shared ledger is past half its limit and nothing reclaims
+    /// in the background.
+    pub(super) fn past_half_without_waker(&self) -> bool {
+        self.ledger.past_half() && self.ledger.has_no_waker()
     }
 
     /// Takes what this graph waited for off the shared ledger, at its drop,

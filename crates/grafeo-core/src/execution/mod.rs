@@ -46,6 +46,7 @@ pub mod source;
 // operators' spill files need the `spill` feature.
 pub mod spill;
 pub mod vector;
+pub mod warnings;
 
 pub use chunk::{ChunkZoneHints, DataChunk};
 pub use collector::{

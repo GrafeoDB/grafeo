@@ -506,6 +506,14 @@ impl VectorIndexKind {
         }
     }
 
+    /// A new index of its definition and seed, without a vector.
+    pub(crate) fn emptied(&self) -> Self {
+        match self {
+            Self::Hnsw(idx) => Self::Hnsw(idx.emptied()),
+            Self::Quantized(idx) => Self::Quantized(idx.emptied()),
+        }
+    }
+
     /// The HNSW index under either kind: the topology and its members.
     #[must_use]
     pub fn hnsw(&self) -> &HnswIndex {

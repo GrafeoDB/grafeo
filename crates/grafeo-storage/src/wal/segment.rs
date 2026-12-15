@@ -11,7 +11,7 @@
 //! | 0 | magic `GRAFWAL\0` |
 //! | 8 | version u16 = 2 |
 //! | 10 | header length u16 = 128 |
-//! | 12 | flags u32: bit 0 encrypted; bits 0 to 15 incompatible, 16 to 31 compatible |
+//! | 12 | flags u32: bit 0 encrypted, bit 16 over an older image; bits 0 to 15 incompatible, 16 to 31 compatible |
 //! | 16 | database id u128 |
 //! | 32 | first LSN u64 (equals the file name) |
 //! | 40 | creation time in milliseconds since the Unix epoch, u64 |
@@ -57,6 +57,8 @@ const FLAG_ENCRYPTED: u32 = 1;
 /// codec tag 19), which 0.6.0 to 0.6.3 cannot read; they refuse the segment
 /// as one that needs a newer version.
 const FLAG_POINTS: u32 = 1 << 1;
+/// Compatible feature bit 16: see [`SegmentHeader::over_older_image`].
+const FLAG_OVER_OLDER_IMAGE: u32 = 1 << 16;
 /// Bits 0 to 15 of the flags word: incompatible features.
 const INCOMPATIBLE_FLAGS: u32 = 0x0000_FFFF;
 /// The incompatible features this build can read.
@@ -72,6 +74,11 @@ pub struct SegmentHeader {
     /// Whether the frames of the segment may hold point values: set on every
     /// segment from the first point of the database on.
     pub points: bool,
+    /// Whether a writer created the segment while the database file still
+    /// held an image of an older format (or none): the log an older release
+    /// wrote ends before the first such segment after the image
+    /// ([`older_release_segments`]). Releases before 0.6.4 ignore it.
+    pub over_older_image: bool,
     /// The database the segment belongs to (from the file header).
     pub database_id: u128,
     /// The log position of the segment's first frame; equals its file name.
@@ -105,8 +112,16 @@ impl SegmentHeader {
         bytes[0..8].copy_from_slice(&SEGMENT_MAGIC);
         bytes[8..10].copy_from_slice(&SEGMENT_VERSION.to_le_bytes());
         bytes[10..12].copy_from_slice(&SEGMENT_HEADER_LENGTH.to_le_bytes());
-        let flags = if self.encrypted { FLAG_ENCRYPTED } else { 0 }
-            | if self.points { FLAG_POINTS } else { 0 };
+        let mut flags = 0;
+        if self.encrypted {
+            flags |= FLAG_ENCRYPTED;
+        }
+        if self.points {
+            flags |= FLAG_POINTS;
+        }
+        if self.over_older_image {
+            flags |= FLAG_OVER_OLDER_IMAGE;
+        }
         bytes[12..16].copy_from_slice(&flags.to_le_bytes());
         bytes[16..32].copy_from_slice(&self.database_id.to_le_bytes());
         bytes[32..40].copy_from_slice(&self.first_lsn.to_le_bytes());
@@ -199,6 +214,7 @@ impl SegmentHeader {
         Ok(Self {
             encrypted: flags & FLAG_ENCRYPTED != 0,
             points: flags & FLAG_POINTS != 0,
+            over_older_image: flags & FLAG_OVER_OLDER_IMAGE != 0,
             database_id: u128::from_le_bytes(database_id),
             first_lsn: read_u64(bytes, 32),
             creation_time_ms: read_u64(bytes, 40),
@@ -424,21 +440,66 @@ pub fn first_segment_header(dir: &Path) -> Result<Option<SegmentHeader>, WalErro
         return Ok(None);
     }
     for (_, path) in list_wal_directory(dir)?.segments {
-        let mut head = Vec::with_capacity(SEGMENT_HEADER_BYTES);
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(
-                std::fs::File::open(&path).map_err(|source| WalError::io(&path, source))?,
-                SEGMENT_HEADER_BYTES as u64,
-            ),
-            &mut head,
-        )
-        .map_err(|source| WalError::io(&path, source))?;
-        if header_is_blank(&head) {
-            continue;
+        if let Some(header) = read_header(&path)? {
+            return Ok(Some(header));
         }
-        return SegmentHeader::decode(&head, &path).map(Some);
     }
     Ok(None)
+}
+
+/// The header of the segment at `path`, `None` when it was never written.
+fn read_header(path: &Path) -> Result<Option<SegmentHeader>, WalError> {
+    let io = |source| WalError::io(path, source);
+    let mut head = Vec::with_capacity(SEGMENT_HEADER_BYTES);
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(
+            std::fs::File::open(path).map_err(io)?,
+            SEGMENT_HEADER_BYTES as u64,
+        ),
+        &mut head,
+    )
+    .map_err(io)?;
+    if header_is_blank(&head) {
+        return Ok(None);
+    }
+    SegmentHeader::decode(&head, path).map(Some)
+}
+
+/// The segments of the WAL directory `dir` that an older release wrote after
+/// the image at log position `from_lsn`, in LSN order: those with frames past
+/// it, up to the first one a writer of this release created
+/// ([`SegmentHeader::over_older_image`]). None for a missing directory.
+///
+/// A writer may be adding groups meanwhile. It never writes into these
+/// segments ([`WalOptions::over_older_image`](super::WalOptions)), so their
+/// bytes do not change; only a checkpoint removes them.
+///
+/// # Errors
+///
+/// [`WalError::Io`] when the directory or a segment cannot be read, and the
+/// errors of [`SegmentHeader::decode`] for a header that does not decode.
+pub fn older_release_segments(dir: &Path, from_lsn: u64) -> Result<Vec<PathBuf>, WalError> {
+    let mut older = Vec::new();
+    if !dir.exists() {
+        return Ok(older);
+    }
+    for (first_lsn, path) in list_wal_directory(dir)?.segments {
+        let length = std::fs::metadata(&path)
+            .map_err(|source| WalError::io(&path, source))?
+            .len();
+        let frames = length.saturating_sub(SEGMENT_HEADER_BYTES as u64);
+        // Frames before the header: the writer may put a marked segment in
+        // the place of one without frames at any time, never of one with.
+        if first_lsn.saturating_add(frames) <= from_lsn || !segment_may_hold_frames(&path)? {
+            continue;
+        }
+        match read_header(&path)? {
+            Some(header) if header.over_older_image => break,
+            Some(_) => older.push(path),
+            None => {}
+        }
+    }
+    Ok(older)
 }
 
 /// The exclusive hold of one process on a WAL directory that no database
@@ -517,6 +578,7 @@ mod tests {
         SegmentHeader {
             encrypted: true,
             points: false,
+            over_older_image: false,
             database_id: 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10,
             first_lsn: 1988,
             creation_time_ms: 319,
@@ -574,6 +636,27 @@ mod tests {
             SegmentHeader::decode(&plain.encode(), &path()).unwrap(),
             plain
         );
+    }
+
+    /// The mark of a segment written over an older image is bit 16, which
+    /// older releases ignore, with or without encryption.
+    #[test]
+    fn a_segment_over_an_older_image_sets_compatible_bit_16() {
+        for encrypted in [false, true] {
+            let header = SegmentHeader {
+                encrypted,
+                over_older_image: true,
+                ..known_header()
+            };
+            let bytes = header.encode();
+            assert_eq!(read_u32(&bytes, 12), 1 << 16 | u32::from(encrypted));
+            assert_eq!(SegmentHeader::decode(&bytes, &path()).unwrap(), header);
+            assert_eq!(
+                stored_key_check_aad(&bytes),
+                header.key_check_aad(),
+                "the key check covers the mark"
+            );
+        }
     }
 
     /// Sets `flags` in an encoded header and recomputes its checksum.
@@ -733,7 +816,7 @@ mod tests {
     #[test]
     fn the_key_check_data_is_taken_as_stored() {
         let mut bytes = known_header().encode();
-        bytes[14] = 0x01; // compatible flag bit 16
+        bytes[14] = 0x02; // compatible flag bit 17
         let aad = stored_key_check_aad(&bytes);
         assert_eq!(aad[..], bytes[..KEY_CHECK_AAD_BYTES]);
         assert_ne!(

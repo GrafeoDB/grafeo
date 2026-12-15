@@ -20,7 +20,7 @@ The memory limit bounds what the database's own structures hold: the store's tab
 
 The versions that commits replace stay while an open transaction can still read them. The [snapshot retention limit](../../operate/transactions.md#the-snapshot-retention-limit) bounds how many bytes one transaction's snapshot keeps: a quarter of the memory limit by default, after which the transaction fails with `GRAFEO-T012` and is rolled back.
 
-At the limit, a statement that needs more memory than the database can free (by evicting or spilling what it can) fails with `GRAFEO-S001` and changes nothing; reads keep working. A database that already holds at or above the limit when it opens (a file written under a higher limit, or a limit lowered since) still opens: `open_warnings()` reports `MEMORY_LIMIT_PASSED`, and writes that need memory fail until the limit is raised.
+At the limit, a statement that needs more memory than the database can free (by evicting or spilling what it can) fails with `GRAFEO-S001` and changes nothing; reads keep working. A database that holds the limit or more when it opens (a write-ahead log to replay, or a file it had to read whole, such as one last written before 0.6.4) still opens: `open_warnings()` reports `MEMORY_LIMIT_PASSED`, and writes that need memory fail until the limit is raised.
 
 Memory is tracked across four regions that share the unified budget:
 

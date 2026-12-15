@@ -709,9 +709,10 @@ pub enum StorageError {
 
     /// The durable change feed cannot go on from its cursor: the log there is
     /// gone, cut by a checkpoint because it passed the retention limit, or
-    /// removed while the database was closed. Acknowledging the position the
-    /// feed resumes from (`first_available:epoch`: the first commit still
-    /// there, or the file's checkpoint when none is) goes on from it.
+    /// removed while the database was closed, or an open salvaged it.
+    /// Acknowledging the position the feed resumes from
+    /// (`first_available:epoch`: the first commit still there, or the file's
+    /// checkpoint when none is) goes on from it.
     CdcFeedTruncated {
         /// The log position the feed resumes from.
         first_available: u64,
@@ -766,8 +767,10 @@ impl fmt::Display for StorageError {
             } => write!(
                 f,
                 "The change feed cannot go on from its cursor: the log there is gone, cut by \
-                 a checkpoint past the retention limit (Config::with_wal_retention_limit) or \
-                 removed while the database was closed; acknowledging the resume position \
+                 a checkpoint past the retention limit (Config::with_wal_retention_limit), \
+                 removed while the database was closed, or damaged and salvaged at an open \
+                 (Config::with_wal_salvage), which drops commits the feed may have given: \
+                 read the state from the database again; acknowledging the resume position \
                  {first_available}:{epoch} goes on from it"
             ),
             StorageError::CdcCursorPending(msg) => write!(

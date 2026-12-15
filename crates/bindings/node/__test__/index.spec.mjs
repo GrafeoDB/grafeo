@@ -1559,6 +1559,40 @@ describe('text search', () => {
 // ── Hybrid search ────────────────────────────────────────────────────
 
 describe('hybrid search', () => {
+  it('takes ef as the beam of the vector half', async () => {
+    // A seeded generator: the same vectors on every run.
+    let state = 19
+    const next = () => {
+      state = (state * 48271) % 2147483647
+      return state / 2147483647 - 0.5
+    }
+    const vector = () => Array.from({ length: 24 }, next)
+    const db = GrafeoDB.create()
+    for (let number = 0; number < 1500; number += 1) {
+      db.createNode(['Doc'], { text: `page ${number}`, emb: new Float32Array(vector()) })
+    }
+    await db.createTextIndex('Doc', 'text')
+    await db.createVectorIndex('Doc', 'emb', 24, 'cosine', 4, 16)
+
+    const k = 5
+    const nodes = (results) => results.map(([node]) => node)
+    const found = { narrow: [], wide: [] }
+    for (let search = 0; search < 20; search += 1) {
+      const query = vector()
+      for (const [beam, ef] of [['narrow', 2 * k], ['wide', 1500]]) {
+        // No text matches, so the result is the vector half's: the first k of the 2k it takes.
+        const hybrid = nodes(
+          await db.hybridSearch('Doc', 'text', 'emb', 'Reykjavik', k, query, null, null, null, ef)
+        )
+        const nearest = nodes(await db.vectorSearch('Doc', 'emb', query, 2 * k, ef))
+        expect(hybrid).toEqual(nearest.slice(0, k))
+        found[beam].push(hybrid)
+      }
+    }
+    expect(found.narrow).not.toEqual(found.wide)
+    db.close()
+  })
+
   it('should combine text and vector search', async () => {
     const db = GrafeoDB.create()
     db.createNode(['Doc'], {

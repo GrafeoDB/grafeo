@@ -6,6 +6,7 @@ or read-only, in this process or another, fails with a "locked" error and
 changes nothing; the writer's commits are all there after it closes.
 """
 
+import os
 import subprocess
 import sys
 
@@ -89,3 +90,26 @@ def test_read_only_opens_share_the_file(tmp_path):
         GrafeoDB(path)
     first.close()
     second.close()
+
+
+@pytest.mark.parametrize("queried", [False, True])
+@pytest.mark.parametrize("opener", [GrafeoDB, GrafeoDB.open_read_only])
+def test_a_closed_file_is_replaced_while_its_database_is_held(tmp_path, opener, queried):
+    """`os.replace` over the file fails on Windows while anything has it open."""
+    path, rebuilt = str(tmp_path / "live.grafeo"), str(tmp_path / "rebuilt.grafeo")
+    for file, name in ((path, "A"), (rebuilt, "B")):
+        written = GrafeoDB(file)
+        written.execute(f"INSERT (:Person {{name: '{name}'}})")
+        written.close()
+    db = opener(path)
+    result = db.execute("MATCH (p:Person) RETURN p") if queried else None
+    rows = list(result) if queried else []
+    db.close()
+
+    os.replace(rebuilt, path)
+
+    assert len(rows) == int(queried), "the result read before is still held"
+    replaced = GrafeoDB(path)
+    assert names(replaced) == ["B"]
+    replaced.close()
+    del db, result, written

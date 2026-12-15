@@ -175,6 +175,85 @@ fn a_create_above_a_join_sees_the_start() {
     }
 }
 
+/// A write above each kind of clause, over more than one chunk, reads the
+/// graph as it was at the start: the rows go on as they are read only where
+/// no later one can meet what the write made.
+#[test]
+fn a_create_above_each_clause_sees_the_start() {
+    const NODES: i64 = 5000;
+    const HOP: &str = "MATCH (a:T)-[:R]->(b)";
+    let hops = NODES - 1;
+    let node = "CREATE (:T {k: 1})";
+    let edge = "CREATE (b)-[:R]->(:T {k: 1})";
+    let cases = [
+        ("MATCH (b:T)", node, NODES),
+        ("MATCH (b:T)", edge, NODES),
+        ("MATCH (b:T) WHERE b.k >= 1", node, NODES),
+        ("MATCH (b:T) WITH b.k AS k", node, NODES),
+        ("MATCH (b:T) UNWIND [1, 2] AS i", node, 2 * NODES),
+        ("MATCH (b:T) WITH b SKIP 10", node, NODES - 10),
+        ("MATCH (b:T) WITH b LIMIT 4000", node, 4000),
+        ("MATCH (b:T) WITH DISTINCT b", node, NODES),
+        ("MATCH (b:T) WITH b, count(*) AS c", node, NODES),
+        ("MATCH (b:T) WITH b ORDER BY b.k", node, NODES),
+        ("MATCH (b:T) SET b.seen = true", node, NODES),
+        ("MATCH ()-[r:R]->(b)", edge, hops),
+        (HOP, edge, hops),
+        ("MATCH (a:T)-[:R]->(b) WHERE b.k >= 1", edge, hops),
+        ("MATCH (a:T)-[:R]->(b) WITH b", edge, hops),
+        ("MATCH (a:T)-[:R]->(b) UNWIND [1, 2] AS i", edge, 2 * hops),
+        ("MATCH (a:T)-[:R]->(b) WITH b SKIP 10", edge, hops - 10),
+        ("MATCH (a:T)-[:R]->(b) WITH b LIMIT 4000", edge, 4000),
+        ("MATCH (a:T)-[:R]->(b) WITH DISTINCT b", edge, hops),
+        (
+            "MATCH (a:T)-[:R]->(b) WITH DISTINCT b LIMIT 100000",
+            edge,
+            hops,
+        ),
+        ("MATCH (a:T)-[:R]->(b) WITH b, count(*) AS c", edge, hops),
+        ("MATCH (a:T)-[:R]->(b) WITH b ORDER BY b.k", edge, hops),
+        ("MATCH (a:T)-[:R]->(b) SET b.seen = true", edge, hops),
+    ];
+    let mut failed = Vec::new();
+    for indexed in [false, true] {
+        for language in LANGUAGES {
+            let mut check = |query: String, expected: i64| {
+                let db = GrafeoDB::new_in_memory();
+                db.execute(&format!(
+                    "UNWIND range(1, {NODES}) AS k INSERT (:T {{k: k}})"
+                ))
+                .unwrap();
+                db.execute("MATCH (a:T), (b:T) WHERE b.k = a.k + 1 INSERT (a)-[:R]->(b)")
+                    .unwrap();
+                if indexed {
+                    db.create_property_index("k").unwrap();
+                }
+                run(&db, language, &query);
+                let made = count(&db, language, "MATCH (n:T) RETURN count(*) AS n") - NODES;
+                if made != expected {
+                    failed.push(format!(
+                        "{language:?} indexed={indexed} `{query}`: {made} made, not {expected}"
+                    ));
+                }
+            };
+            for (read, write, expected) in cases {
+                let write = match language {
+                    Language::Gql => write.replace("CREATE", "INSERT"),
+                    Language::Cypher => write.to_string(),
+                };
+                check(format!("{read} {write}"), expected);
+            }
+            if matches!(language, Language::Gql) {
+                check(
+                    format!("{HOP} RETURN b NEXT INSERT (b)-[:R]->(:T {{k: 1}})"),
+                    hops,
+                );
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// The control: a write with no join below it reads its rows as before, and
 /// its plan gets no step that reads them first.
 #[test]

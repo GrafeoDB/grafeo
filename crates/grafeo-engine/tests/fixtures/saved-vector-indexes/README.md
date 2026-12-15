@@ -1,8 +1,8 @@
 # A database with saved vector indexes
 
-`tests/saved_vector_index_fixture.rs` opens this database: the open must restore every vector index from the
-`VectorStore` section (version 4) and replay the WAL's writes on top, so each index equals the one the same steps
-build in memory, and not the one a build from the same rows makes. Each directory holds one database,
+`tests/saved_vector_index_fixture.rs` opens this database: the first use after the open must restore every vector
+index from the `VectorStore` section (version 4) and enter the WAL's writes on top, so each index equals the one the
+same changes make in memory, and not the one a build from the same rows makes. Each directory holds one database,
 `vectors.grafeo`, with its WAL `vectors.grafeo.wal/`:
 
 - `0.6.4/`: written by a 0.6.4 development build (2026-12-03), the first release that saves vector indexes.

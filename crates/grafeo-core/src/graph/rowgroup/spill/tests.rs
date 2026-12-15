@@ -686,14 +686,16 @@ mod search {
     fn vector_search_reads_a_spilled_column_without_thawing_it() {
         let store = RowGroupStore::new();
         items(&store);
-        store.add_vector_index(
-            "Item",
-            "embedding",
-            Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
-                2,
-                DistanceMetric::Euclidean,
-            )))),
-        );
+        store
+            .add_vector_index(
+                "Item",
+                "embedding",
+                Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
+                    2,
+                    DistanceMetric::Euclidean,
+                )))),
+            )
+            .unwrap();
         let query = [2_050.25, 0.0];
         let searches = |store: &RowGroupStore| {
             let view = ReadView::committed(store.current_epoch());

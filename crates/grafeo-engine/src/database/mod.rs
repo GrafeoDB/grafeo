@@ -34,7 +34,6 @@ mod cdc_feed;
 mod checkpoint_timer;
 #[cfg(all(feature = "grafeo-file", feature = "testing-crash-injection"))]
 pub(crate) use checkpoint_timer::RearmGate;
-mod reclaim_task;
 // What runs after each immediate call and commit: the version collect.
 pub(crate) mod collect;
 mod crud;
@@ -215,9 +214,6 @@ pub(crate) struct Open {
     /// because `close()` takes `&self` but needs to stop it.
     #[cfg(feature = "grafeo-file")]
     checkpoint_timer: parking_lot::Mutex<Option<checkpoint_timer::CheckpointTimer>>,
-    /// The background reclamation of deleted rows without a checkpoint thread
-    /// (#660), started the first time it is woken; `close()` joins it.
-    reclaim_task: reclaim_task::ReclaimTask,
     /// The automatic checkpoint triggers in force (see
     /// [`set_checkpoint_triggers`](Self::set_checkpoint_triggers)).
     #[cfg(feature = "grafeo-file")]
@@ -585,7 +581,13 @@ impl Open {
         // What it keeps for readers at an older snapshot goes when the last
         // of them ends.
         #[cfg(feature = "triple-store")]
-        Self::watch_rdf_snapshots(&rdf_store, &transaction_manager);
+        let rdf_snapshots = Self::release_rdf_snapshots(&rdf_store, &transaction_manager);
+        let stale_bounds = Self::rebuild_stale_bounds(&store, &transaction_manager);
+        transaction_manager.on_reader_end(move || {
+            #[cfg(feature = "triple-store")]
+            rdf_snapshots();
+            stale_bounds();
+        });
         transaction_manager.attach_memory(Arc::clone(&buffer_manager));
 
         // Create catalog early so WAL replay can restore schema definitions
@@ -606,11 +608,9 @@ impl Open {
             ));
         }
 
-        // What loading a v2 section file leaves for the built database: the
-        // indexes to build.
+        // What the load repaired (see `sections::LoadedSections`).
         #[cfg(feature = "grafeo-file")]
-        let mut loaded_sections = sections::LoadedSections::default();
-
+        let mut repairs = Vec::new();
         // Where the WAL continues: the end of the replayed log, or the
         // checkpoint's log position when the log ends below it.
         #[cfg(feature = "wal")]
@@ -619,11 +619,19 @@ impl Open {
         // first log format (0.5.x and 0.6.0-beta.1 wrote it), whose files the
         // segments of this release cannot share a directory with, or any
         // when a read-write open has `wal_enabled` off (nothing of this
-        // handle would trim it). The open writes the replayed commits to the
-        // file and removes it before it returns (`Some(true)` when it held
-        // commits).
+        // handle would trim it), or one a salvage cut. The open writes the
+        // replayed commits to the file and removes it before it returns
+        // (`Some(true)` when the file must be written: it held commits, or
+        // the log goes on at a later position).
         #[cfg(feature = "wal")]
         let mut retire_sidecar_wal: Option<bool> = None;
+        // Whether a salvage cut that WAL, at this open or an earlier one that
+        // did not finish: its cursors go with it.
+        #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+        let mut salvaged_sidecar_wal = false;
+        // The cursors of that WAL a salvage could not read.
+        #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+        let mut unreadable_cursors: Vec<std::path::PathBuf> = Vec::new();
         // The last timestamp the replayed groups reserved for change events.
         #[cfg(all(feature = "wal", feature = "grafeo-file", feature = "cdc"))]
         let mut replayed_clock = None;
@@ -640,6 +648,10 @@ impl Open {
         // current version once it is open.
         #[cfg(all(feature = "grafeo-file", feature = "triple-store"))]
         let mut upgrades_rdf_sections = false;
+        // Whether the file holds its graphs in an older version, or no image:
+        // the WAL then marks its segments (`WalOptions::over_older_image`).
+        #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+        let mut over_older_image = true;
 
         // The migration lock while a read-write open creates a database at a
         // missing path, released once the database exists (see
@@ -695,7 +707,6 @@ impl Open {
                                 &catalog,
                                 #[cfg(feature = "triple-store")]
                                 &rdf_store,
-                                loaded_sections.unbuilt_mut(),
                                 config.wal_salvage(),
                             )?;
                         } else {
@@ -705,7 +716,6 @@ impl Open {
                                 &catalog,
                                 #[cfg(feature = "triple-store")]
                                 &rdf_store,
-                                &mut loaded_sections,
                                 config.wal_salvage(),
                             )?;
                         }
@@ -728,7 +738,7 @@ impl Open {
                         store.attach_files(Arc::new(fm.chunk_reader()));
                         // Refused when it holds data this build cannot
                         // read: it would show the database without it.
-                        loaded_sections = fm.read_image(|image| {
+                        let loaded = fm.read_image(|image| {
                             sections::load_sections(
                                 image,
                                 Some(db_path),
@@ -742,8 +752,9 @@ impl Open {
                         row_group_sections::restore_row_group_history(
                             &store,
                             &transaction_manager,
-                            loaded_sections.take_history(),
+                            loaded.history,
                         );
+                        repairs = loaded.repairs;
                     }
                     // A writer that exited without `close()` left its commits
                     // since the last checkpoint in the sidecar WAL. They are
@@ -768,18 +779,16 @@ impl Open {
                                 #[cfg(feature = "triple-store")]
                                 &rdf_store,
                                 &recovered.records,
-                                loaded_sections.unbuilt_mut(),
                             )?;
                         } else {
                             let replayed = replay::replay(
                                 &fm.sidecar_wal_path(),
                                 Self::scan_options(&fm, &keys, config.wal_salvage()),
-                                &mut replay::Targets {
+                                &replay::Targets {
                                     store: &store,
                                     #[cfg(feature = "triple-store")]
                                     rdf: &rdf_store,
                                     catalog: &catalog,
-                                    unbuilt: loaded_sections.unbuilt_mut(),
                                     history: Some(&transaction_manager),
                                 },
                             )?;
@@ -879,7 +888,7 @@ impl Open {
                 upgrades_rdf_sections =
                     fm.read_image(|image| Ok(sections::holds_beta_rdf_sections(image)))?;
                 if upgrades_rdf_sections {
-                    migration::keep_copy_before_upgrade(&fm)?;
+                    migration::keep_copy(&fm, migration::KEPT_BETA_SUFFIX)?;
                 }
             }
 
@@ -888,7 +897,12 @@ impl Open {
                 store.attach_files(Arc::new(fm.chunk_reader()));
                 // Refused when it holds data this build cannot read: the
                 // next checkpoint would write the file without it.
-                loaded_sections = fm.read_image(|image| {
+                let loaded = fm.read_image(|image| {
+                    #[cfg(feature = "wal")]
+                    {
+                        over_older_image = migration::graph_section_version(image)
+                            != Some(grafeo_core::graph::rowgroup::section::LPG_SECTION_VERSION);
+                    }
                     sections::load_sections(
                         image,
                         Some(db_path),
@@ -902,20 +916,13 @@ impl Open {
                 // checkpoint writes only what changes from here on (the
                 // replay below included).
                 row_group_sections::follow_image(&store, fm.active_image());
-                // An image of the points revision may hold points: its next
-                // checkpoint and the WAL keep marking the database for older
-                // versions.
-                if fm.active_header().format_revision
-                    >= grafeo_storage::file::v3::header::POINTS_FORMAT_REVISION
-                {
-                    store.mark_points();
-                }
                 Self::continue_from_checkpoint(&fm, &store);
                 row_group_sections::restore_row_group_history(
                     &store,
                     &transaction_manager,
-                    loaded_sections.take_history(),
+                    loaded.history,
                 );
+                repairs = loaded.repairs;
             }
 
             // A stored feed is durable only through the WAL: a writable open
@@ -949,19 +956,17 @@ impl Open {
                         #[cfg(feature = "triple-store")]
                         &rdf_store,
                         &recovered.records,
-                        loaded_sections.unbuilt_mut(),
                     )?;
                     retire_sidecar_wal = Some(!recovered.records.is_empty());
                 } else {
                     let replayed = replay::replay(
                         &fm.sidecar_wal_path(),
                         Self::scan_options(&fm, &keys, config.wal_salvage()),
-                        &mut replay::Targets {
+                        &replay::Targets {
                             store: &store,
                             #[cfg(feature = "triple-store")]
                             rdf: &rdf_store,
                             catalog: &catalog,
-                            unbuilt: loaded_sections.unbuilt_mut(),
                             history: Some(&transaction_manager),
                         },
                     )?;
@@ -975,6 +980,41 @@ impl Open {
                     wal_start_lsn = replayed.end.end_lsn.max(fm.active_header().checkpoint_lsn);
                     if !config.wal_enabled() {
                         retire_sidecar_wal = Some(replayed.groups > 0);
+                    }
+                    // The positions after a salvage's cut are used: a backup
+                    // chain or a cursor may end there, over commits that are
+                    // gone. So the log goes on past all of them.
+                    let wal_dir = fm.sidecar_wal_path();
+                    if let Some(set_aside) = grafeo_storage::wal::set_aside_end(&wal_dir)? {
+                        // A cursor that cannot be read may name a position
+                        // past what is left of the log: the log goes on far
+                        // past the highest one known instead, 256 TiB of log.
+                        const PAST_AN_UNREADABLE_CURSOR: u64 = 1 << 48;
+                        let backup = match backup::read_backup_cursor(&wal_dir) {
+                            Ok(cursor) => cursor.and_then(|cursor| cursor.wal_lsn),
+                            Err(_) => {
+                                unreadable_cursors
+                                    .push(wal_dir.join(grafeo_storage::wal::BACKUP_CURSOR_FILE));
+                                None
+                            }
+                        };
+                        wal_start_lsn = wal_start_lsn.max(set_aside).max(backup.unwrap_or(0));
+                        #[cfg(feature = "cdc")]
+                        if cdc_cursor::default_exists(&wal_dir) {
+                            match cdc_cursor::read_default(&wal_dir) {
+                                Ok(cursor) => wal_start_lsn = wal_start_lsn.max(cursor.lsn),
+                                Err(_) => {
+                                    unreadable_cursors.push(cdc_cursor::default_path(&wal_dir));
+                                }
+                            }
+                        }
+                        if !unreadable_cursors.is_empty() {
+                            wal_start_lsn = wal_start_lsn
+                                .checked_add(PAST_AN_UNREADABLE_CURSOR)
+                                .ok_or(grafeo_storage::wal::WalError::LsnOverflow)?;
+                        }
+                        retire_sidecar_wal = Some(true);
+                        salvaged_sidecar_wal = true;
                     }
                 }
             }
@@ -1093,7 +1133,6 @@ impl Open {
             file_manager,
             #[cfg(feature = "grafeo-file")]
             checkpoint_timer: parking_lot::Mutex::new(None),
-            reclaim_task: reclaim_task::ReclaimTask::default(),
             #[cfg(feature = "grafeo-file")]
             checkpoint_triggers: parking_lot::Mutex::new(crate::admin::CheckpointTriggers::none()),
             #[cfg(feature = "grafeo-file")]
@@ -1130,14 +1169,6 @@ impl Open {
         // Register storage sections as memory consumers for pressure tracking
         db.register_section_consumers();
 
-        // The indexes the sections did not hold are built from all the data,
-        // now that WAL recovery is done. Their reads of cold columns read
-        // the encoded chunks in place, so an open takes no grant for them.
-        #[cfg(feature = "grafeo-file")]
-        let built_unsaved = loaded_sections.built_unsaved();
-        #[cfg(feature = "grafeo-file")]
-        db.finish_load(loaded_sections);
-
         // With `wal_enabled` off, no WAL of this handle marks or trims the
         // sidecar WAL it replayed: left in place, a crash after a later
         // checkpoint would replay it over the newer image and revert what
@@ -1151,8 +1182,19 @@ impl Open {
         if let (Some(held_records), Some(fm)) = (retire_sidecar_wal, db.file_manager.clone()) {
             if held_records {
                 flush::flush_covering(&fm, &db.checkpoint_sources()?, Some(wal_start_lsn))?;
+                over_older_image = false;
             }
             grafeo_common::testing::crash::maybe_crash("open:before_remove_replayed_wal");
+            // Before the set-aside directories move out of the sidecar: they
+            // tell the next open that a salvage did not finish.
+            if salvaged_sidecar_wal {
+                let wal_dir = fm.sidecar_wal_path();
+                backup::remove_backup_cursor(&wal_dir)?;
+                grafeo_common::testing::crash::maybe_crash("open:after_salvaged_backup_cursor");
+                #[cfg(feature = "cdc")]
+                cdc_cursor::remove_default(&wal_dir)?;
+                grafeo_common::testing::crash::maybe_crash("open:after_salvaged_cdc_cursor");
+            }
             if set_aside_sidecar_wal {
                 let kept = fm.set_aside_sidecar_wal()?;
                 grafeo_common::grafeo_warn!(
@@ -1164,6 +1206,9 @@ impl Open {
             } else {
                 fm.remove_sidecar_wal()?;
             }
+            // Durable before this handle commits past the log: a power loss
+            // must not bring the sidecar back with its backup cursor.
+            flush::sync_parent_dir(&fm.sidecar_wal_path())?;
         }
 
         // The WAL continues after the replayed log, or, once the open removed
@@ -1182,12 +1227,13 @@ impl Open {
                 &fm,
                 &keys,
                 wal_start_lsn.max(fm.active_header().checkpoint_lsn),
+                over_older_image,
             )?;
         }
 
         // Embeddings an older build spilled come back into their columns
         // (#594), before the checkpoint timer could write the store. A 0.5.x
-        // database read in place gets every vector index rebuilt: one that
+        // database read in place gets every vector index built again: one that
         // reloaded its spilled embeddings before it closed left no old file,
         // and an index that missed the embeddings set while spilled.
         #[cfg(all(feature = "grafeo-file", feature = "vector-index"))]
@@ -1225,6 +1271,50 @@ impl Open {
         // the consumers we're about to spill.
         db.apply_force_disk_overrides();
 
+        // A vector index a first use builds is a change the next read-write
+        // close or checkpoint saves. Weak, so a store handle that outlives
+        // the database does not keep the manager.
+        #[cfg(all(feature = "grafeo-file", feature = "vector-index"))]
+        if let Some(store) = db.root_store() {
+            use grafeo_core::graph::rowgroup::IndexNotice;
+
+            let saves = !db.read_only && db.file_manager.is_some();
+            let manager = Arc::downgrade(&db.transaction_manager);
+            // With the vector store kept on disk, a first use's build goes back
+            // there before its search returns, as the open's spill did.
+            let force_disk = db
+                .config
+                .section_configs()
+                .get(&grafeo_common::storage::SectionType::VectorStore)
+                .is_some_and(|config| {
+                    config.tier == grafeo_common::storage::TierOverride::ForceDisk
+                });
+            let buffers = Arc::downgrade(&db.buffer_manager);
+            store.attach_index_notice(Arc::new(move |notice: IndexNotice<'_>| match notice {
+                IndexNotice::Built => {
+                    if saves && let Some(manager) = manager.upgrade() {
+                        manager.count_own_change();
+                    }
+                    if force_disk && let Some(buffers) = buffers.upgrade() {
+                        buffers.spill_consumer_by_name("section:VectorStore");
+                    }
+                }
+                IndexNotice::Unusable { index, error } => {
+                    grafeo_common::grafeo_warn!(
+                        "the saved vector index {index} in the VectorStore section cannot be \
+                         used ({error}): its next use builds it from the data"
+                    );
+                }
+                IndexNotice::LeftOut { index, error } => {
+                    grafeo_common::grafeo_warn!(
+                        "the saved vector index {index} cannot be copied ({error}): the copy or \
+                         checkpoint is written without it, and builds it from the data at its \
+                         first use"
+                    );
+                }
+            }));
+        }
+
         // The RDF sections of a 0.6.0-beta.1 file, written in the current
         // version now (its copy is kept).
         #[cfg(all(feature = "grafeo-file", feature = "triple-store"))]
@@ -1245,29 +1335,31 @@ impl Open {
         }
 
         db.open_warnings = db.open_warnings_after_open(undetected_memory(budget, detected_memory));
+        #[cfg(feature = "grafeo-file")]
+        let repaired = !repairs.is_empty();
+        #[cfg(feature = "grafeo-file")]
+        db.open_warnings.extend(repairs);
+        #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+        db.open_warnings.extend(
+            unreadable_cursors
+                .into_iter()
+                .map(|file| crate::admin::OpenWarning::UnreadableCursor { file }),
+        );
         for warning in &db.open_warnings {
             grafeo_common::grafeo_warn!("{warning}");
         }
-        // A vector index the open built in place of a saved one is a change
-        // the next read-write close or checkpoint saves, counted once the
-        // open has completed: an open that fails writes nothing.
+        // What the load repaired is a change the next read-write close or
+        // checkpoint saves too, counted once the open has completed: an open
+        // that fails writes nothing.
         #[cfg(feature = "grafeo-file")]
-        if built_unsaved {
-            db.transaction_manager.count_open_change();
+        if repaired {
+            db.transaction_manager.count_own_change();
         }
-        // Start the automatic checkpointer if a trigger is configured, after
-        // the count: the interval saves the open's own change as it saves a
-        // commit's.
+        // Start the automatic checkpointer if a trigger is configured.
         #[cfg(feature = "grafeo-file")]
         {
             *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
             db.start_checkpoint_timer();
-        }
-        // Without a checkpoint thread, the reclaim thread takes the waiting
-        // rows past half their bound.
-        #[cfg(not(feature = "grafeo-file"))]
-        if let Some(store) = db.root_store() {
-            store.set_reclaim_waker(Some(db.reclaim_task.waker(&store)));
         }
         Ok(db)
     }
@@ -1297,7 +1389,10 @@ impl Open {
         // What it keeps for readers at an older snapshot goes when the last
         // of them ends.
         #[cfg(feature = "triple-store")]
-        Self::watch_rdf_snapshots(&rdf_store, &transaction_manager);
+        transaction_manager.on_reader_end(Self::release_rdf_snapshots(
+            &rdf_store,
+            &transaction_manager,
+        ));
         #[cfg(feature = "cdc")]
         let cdc_log = Arc::new(crate::cdc::CdcLog::with_retention(
             config.cdc_retention_under(buffer_manager.hard_limit()),
@@ -1344,7 +1439,6 @@ impl Open {
             file_manager: None,
             #[cfg(feature = "grafeo-file")]
             checkpoint_timer: parking_lot::Mutex::new(None),
-            reclaim_task: reclaim_task::ReclaimTask::default(),
             #[cfg(feature = "grafeo-file")]
             checkpoint_triggers: parking_lot::Mutex::new(crate::admin::CheckpointTriggers::none()),
             #[cfg(feature = "grafeo-file")]
@@ -1411,7 +1505,10 @@ impl Open {
         // What it keeps for readers at an older snapshot goes when the last
         // of them ends.
         #[cfg(feature = "triple-store")]
-        Self::watch_rdf_snapshots(&rdf_store, &transaction_manager);
+        transaction_manager.on_reader_end(Self::release_rdf_snapshots(
+            &rdf_store,
+            &transaction_manager,
+        ));
         #[cfg(feature = "cdc")]
         let cdc_log = Arc::new(crate::cdc::CdcLog::with_retention(
             config.cdc_retention_under(buffer_manager.hard_limit()),
@@ -1458,7 +1555,6 @@ impl Open {
             file_manager: None,
             #[cfg(feature = "grafeo-file")]
             checkpoint_timer: parking_lot::Mutex::new(None),
-            reclaim_task: reclaim_task::ReclaimTask::default(),
             #[cfg(feature = "grafeo-file")]
             checkpoint_triggers: parking_lot::Mutex::new(crate::admin::CheckpointTriggers::none()),
             #[cfg(feature = "grafeo-file")]
@@ -1506,7 +1602,12 @@ impl Open {
         }
         // Collect first, so the checkpoint's saved indexes hold no node the collect took out.
         let versions_collected = u64::try_from(self.collect_garbage()).unwrap_or(u64::MAX);
-        let checkpointed = self.checkpoint_now()?;
+        // A saved vector index not used yet may hold them still: one loaded is written anew.
+        #[cfg(feature = "vector-index")]
+        if let Some(store) = self.root_store() {
+            store.load_changed_vector_indexes()?;
+        }
+        let checkpointed = self.checkpoint_now(true)?;
         // The pages of earlier images still hold what this checkpoint left out.
         #[cfg(feature = "grafeo-file")]
         if checkpointed && let Some(fm) = &self.file_manager {
@@ -1527,17 +1628,40 @@ impl Open {
         })
     }
 
-    /// Lets what `rdf_store` keeps for readers at an older snapshot go once
-    /// the last reader that needs it ends, without waiting for a commit:
-    /// at a reader's end (a read pin drops, a transaction aborts or
-    /// publishes), the RDF writes kept for older commits' conflict checks
-    /// and the overlay entries below the read horizon are released. Both are
-    /// one atomic load when nothing is kept.
+    /// The reader-end work of `store` (see
+    /// `TransactionManager::on_reader_end`): a check that met a column bound
+    /// with a stale side asks for the collect that rebuilds it, so the next
+    /// one prunes though no write follows. One atomic load when none asked.
+    fn rebuild_stale_bounds(
+        store: &Arc<RowGroupStore>,
+        transaction_manager: &Arc<TransactionManager>,
+    ) -> impl Fn() + Send + Sync + use<> {
+        // Weakly, as the RDF store's work below.
+        let asked = store.stale_bound_asked();
+        let store = Arc::downgrade(store);
+        let manager = Arc::downgrade(transaction_manager);
+        move || {
+            if !asked.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let (Some(store), Some(manager)) = (store.upgrade(), manager.upgrade()) else {
+                return;
+            };
+            store.collect_stale_bounds(manager.collect_horizon());
+        }
+    }
+
+    /// The reader-end work of `rdf_store`: lets what it keeps for readers at
+    /// an older snapshot go once the last one that needs it ends, without
+    /// waiting for a commit: at a reader's end (a read pin drops, a
+    /// transaction aborts or publishes), the RDF writes kept for older
+    /// commits' conflict checks and the overlay entries below the read
+    /// horizon are released. Both are one atomic load when nothing is kept.
     #[cfg(feature = "triple-store")]
-    fn watch_rdf_snapshots(
+    fn release_rdf_snapshots(
         rdf_store: &Arc<RdfStore>,
         transaction_manager: &Arc<TransactionManager>,
-    ) {
+    ) -> impl Fn() + Send + Sync + use<> {
         // The manager holds this work, so it holds nothing that holds data:
         // the store and the manager weakly, and two counts. A strong store
         // would close a cycle (the store's buffer manager holds consumers
@@ -1547,7 +1671,7 @@ impl Open {
         let entries = rdf_store.overlay().len_counter();
         let kept = transaction_manager.kept_rdf_writes_counter();
         let manager = Arc::downgrade(transaction_manager);
-        transaction_manager.on_reader_end(move || {
+        move || {
             // Every read outside a transaction ends here: two atomic loads
             // when nothing is kept, no upgrade.
             if kept.load(std::sync::atomic::Ordering::Relaxed) == 0
@@ -1560,7 +1684,7 @@ impl Open {
             };
             manager.release_kept_rdf_writes();
             crate::transaction::prune_rdf_overlay(&store, &manager);
-        });
+        }
     }
 
     /// Moves the root store, every named graph and the transaction manager
@@ -1588,6 +1712,13 @@ impl Open {
     #[cfg(feature = "grafeo-file")]
     fn continue_from_checkpoint(fm: &GrafeoFileManager, store: &RowGroupStore) {
         store.sync_epoch(grafeo_common::types::EpochId::new(fm.active_header().epoch));
+        // An image of the points revision may hold points: its next checkpoint,
+        // its copies and the WAL keep marking the database for older versions.
+        if fm.active_header().format_revision
+            >= grafeo_storage::file::v3::header::POINTS_FORMAT_REVISION
+        {
+            store.mark_points();
+        }
     }
 
     /// Opens the WAL in the sidecar directory of `fm`, continuing at
@@ -1603,18 +1734,21 @@ impl Open {
         fm: &GrafeoFileManager,
         keys: &encryption::DatabaseKeys,
         start_lsn: u64,
+        over_older_image: bool,
     ) -> Result<()> {
         let path = fm.sidecar_wal_path();
         std::fs::create_dir_all(&path)?;
         // A checkpoint starts a new WAL segment, and the log grows on in it:
         // a checkpoint leaves room for one of the configured size (#726).
         fm.set_checkpoint_headroom(self.config.wal_segment_size());
-        self.open_wal_at(&path, fm.database_id(), keys, start_lsn)
+        self.open_wal_at(&path, fm.database_id(), keys, start_lsn, over_older_image)
     }
 
     /// Opens the WAL in `path` of the database `database_id`, continuing at
     /// `start_lsn`, with the configured durability and, for an encrypted
     /// database, a key per segment; `Adaptive` starts its flusher.
+    /// `over_older_image` marks its segments (see
+    /// [`WalOptions::over_older_image`](grafeo_storage::wal::WalOptions)).
     ///
     /// # Errors
     ///
@@ -1626,6 +1760,7 @@ impl Open {
         database_id: u128,
         keys: &encryption::DatabaseKeys,
         start_lsn: u64,
+        over_older_image: bool,
     ) -> Result<()> {
         use grafeo_storage::wal::{Wal, WalOptions};
 
@@ -1654,6 +1789,7 @@ impl Open {
                         .store
                         .as_ref()
                         .is_some_and(|store| store.holds_points()),
+                    over_older_image,
                     ..WalOptions::new(database_id, start_lsn)
                 },
             )
@@ -1672,17 +1808,18 @@ impl Open {
         Ok(())
     }
 
-    /// Whether the file lacks a committed change: one no checkpoint covers,
-    /// except the open's own (a vector index it built) once a read met
-    /// damage in the file, so that a damaged file is left as it was. A user's
-    /// change is saved as always.
+    /// Whether the file lacks a change: one no checkpoint covers, except the
+    /// database's own (an index a first use built, what the open repaired)
+    /// once a read met damage in the file, so that a damaged file is left as
+    /// it was. Damage in a saved vector index is none of that: the built one
+    /// replaces it. A user's change is saved as always.
     #[cfg(feature = "grafeo-file")]
     fn has_unsaved_changes(
         transaction_manager: &TransactionManager,
         fm: &GrafeoFileManager,
     ) -> bool {
         transaction_manager.changed_since_checkpoint()
-            && !(fm.corruption_met() && transaction_manager.only_the_open_changed())
+            && !(fm.corruption_met() && transaction_manager.only_own_changes())
     }
 
     /// Whether a cursor needs the sidecar WAL of `fm` after `close()`: it
@@ -1786,9 +1923,7 @@ impl Open {
     ///
     /// Graph commands and catalog changes (standalone changes) are applied
     /// as the statements that logged them applied them (see
-    /// [`standalone::apply`]); the vector and text indexes they put are left
-    /// in `unbuilt`, which also loses those they drop, built from the data
-    /// once the database is built.
+    /// [`standalone::apply`]); the indexes they put wait for their first use.
     ///
     /// # Errors
     ///
@@ -1803,7 +1938,6 @@ impl Open {
         catalog: &Catalog,
         #[cfg(feature = "triple-store")] rdf_store: &Arc<RdfStore>,
         records: &[WalRecord],
-        unbuilt: &mut Vec<catalog_section::GraphIndexes>,
     ) -> Result<()> {
         use grafeo_common::change::{Entity, StandaloneOp};
         use standalone::Applying;
@@ -1820,23 +1954,11 @@ impl Open {
                 // --- Standalone changes: as the statement applied them ---
                 WalRecord::CreateNamedGraph { name } => {
                     let op = StandaloneOp::CreateGraph { name: name.clone() };
-                    standalone::apply(
-                        &op,
-                        None,
-                        Some(store),
-                        catalog,
-                        &mut Applying::Replay { unbuilt },
-                    )?;
+                    standalone::apply(&op, None, Some(store), catalog, Applying::Replay)?;
                 }
                 WalRecord::DropNamedGraph { name } => {
                     let op = StandaloneOp::DropGraph { name: name.clone() };
-                    standalone::apply(
-                        &op,
-                        None,
-                        Some(store),
-                        catalog,
-                        &mut Applying::Replay { unbuilt },
-                    )?;
+                    standalone::apply(&op, None, Some(store), catalog, Applying::Replay)?;
                     // Reset cursor if the dropped graph was active
                     if current_graph.as_deref() == Some(name.as_str()) {
                         current_graph = None;
@@ -1974,12 +2096,11 @@ impl Open {
                         #[cfg(feature = "triple-store")]
                         rdf_store,
                         catalog,
-                        unbuilt,
                     )?;
                 }
             }
         }
-        indexes.apply(wal, store, catalog, unbuilt)
+        indexes.apply(wal, store, catalog)
     }
 
     // =========================================================================
@@ -2113,9 +2234,7 @@ impl Open {
     /// every file is replayed even when an older version left checkpoint
     /// metadata, which would otherwise skip the files below its sequence
     /// (#419). A corrupt or torn record ends the replay of its file, and the
-    /// replay goes on with the next file (the recovery is best effort). The
-    /// vector and text indexes its index records define are left in
-    /// `unbuilt`, built from the data once the database is built (#401).
+    /// replay goes on with the next file (the recovery is best effort).
     ///
     /// No lock is taken: the directory's `LOCK` has no shared mode, so a
     /// read-only open reads the WAL while a 0.5.44 writer may still append to
@@ -2138,12 +2257,11 @@ impl Open {
         store: &Arc<S>,
         catalog: &Arc<Catalog>,
         #[cfg(feature = "triple-store")] rdf_store: &Arc<RdfStore>,
-        unbuilt: &mut Vec<catalog_section::GraphIndexes>,
         salvage: bool,
     ) -> Result<()> {
         #[cfg(not(feature = "wal"))]
         {
-            let _ = (store, catalog, unbuilt, salvage);
+            let _ = (store, catalog, salvage);
             #[cfg(feature = "triple-store")]
             let _ = rdf_store;
             Err(Error::from(
@@ -2169,7 +2287,6 @@ impl Open {
                 #[cfg(feature = "triple-store")]
                 rdf_store,
                 &recovered?.records,
-                unbuilt,
             )
         }
     }
@@ -2215,7 +2332,6 @@ impl Open {
         store: &Arc<S>,
         catalog: &Arc<Catalog>,
         #[cfg(feature = "triple-store")] rdf_store: &Arc<RdfStore>,
-        loaded: &mut sections::LoadedSections,
         salvage: bool,
     ) -> Result<()> {
         use grafeo_common::storage::{MemoryImage, ServedOnce};
@@ -2229,27 +2345,22 @@ impl Open {
         let file = LegacyFile::open(path, None)?;
         match file.contents()? {
             LegacyContents::Empty => {}
-            // Its indexes are built with those its WAL puts (see
-            // `LoadedSections::unbuilt_mut`).
-            LegacyContents::Snapshot(data) => {
-                let indexes = Self::apply_snapshot_data(
-                    path,
-                    store,
-                    catalog,
-                    #[cfg(feature = "triple-store")]
-                    rdf_store,
-                    &data,
-                )?;
-                loaded.unbuilt_mut().push(indexes);
-            }
+            LegacyContents::Snapshot(data) => Self::apply_snapshot_data(
+                path,
+                store,
+                catalog,
+                #[cfg(feature = "triple-store")]
+                rdf_store,
+                &data,
+            )?,
             // Each section is served once and freed as soon as it is
             // loaded: a migration of a large 0.5.x file does not hold the
             // whole file's sections until the load returns.
             LegacyContents::Sections(stored) => {
                 // A file with data this build cannot read (a compacted
                 // base, triples, vector or text indexes) is neither read
-                // nor migrated.
-                *loaded = S::load_image(
+                // nor migrated. It holds no history.
+                S::load_image(
                     store,
                     &ServedOnce::new(MemoryImage::from_raw(stored)?),
                     Some(path),
@@ -2287,7 +2398,6 @@ impl Open {
                     #[cfg(feature = "triple-store")]
                     rdf_store,
                     &recovered.records,
-                    loaded.unbuilt_mut(),
                 )?;
             }
         }
@@ -2295,8 +2405,7 @@ impl Open {
     }
 
     /// Applies the snapshot blob of the 0.5.x container v1 file `path` to
-    /// restore the store and catalog, and returns the indexes it defines,
-    /// for the load to build once the data is in.
+    /// restore the store and catalog.
     #[cfg(feature = "grafeo-file")]
     fn apply_snapshot_data<S: root_store::RootStore>(
         path: &std::path::Path,
@@ -2304,7 +2413,7 @@ impl Open {
         catalog: &Arc<crate::catalog::Catalog>,
         #[cfg(feature = "triple-store")] rdf_store: &Arc<RdfStore>,
         data: &[u8],
-    ) -> Result<catalog_section::GraphIndexes> {
+    ) -> Result<()> {
         // v1 blob format: pass through to legacy loader
         persistence::load_snapshot_into_store(
             path,
@@ -2778,9 +2887,6 @@ impl Open {
             self.transaction_manager.close_for_writes();
         }
 
-        // The reclaim thread stops too, after the reclamation it runs.
-        self.reclaim_task.stop();
-
         // Stop the periodic checkpoint timer first, before any early return,
         // so it does not race with the closed file manager.
         #[cfg(feature = "grafeo-file")]
@@ -2788,7 +2894,7 @@ impl Open {
             if let Some(mut timer) = self.checkpoint_timer.lock().take() {
                 timer.stop();
             }
-            self.transaction_manager.clear_first_commit_hook();
+            self.transaction_manager.clear_interval_hooks();
         }
 
         // Stop the WAL flusher before the WAL is synced and closed below; its
@@ -3221,6 +3327,27 @@ impl Open {
                         "applying tier override at db open"
                     );
                     self.buffer_manager.spill_consumer_by_name(&consumer_name);
+                    // A reload does not bring it back either.
+                    self.buffer_manager.mark_force_disk(&consumer_name);
+                    // What the open left on the file stays on disk once read.
+                    #[cfg(all(feature = "wal", feature = "vector-index"))]
+                    if *section_type == grafeo_common::storage::SectionType::VectorStore
+                        && let Some(store) = self.store.as_ref()
+                    {
+                        match self.vector_cache.clone() {
+                            Some(directory) => store.keep_vector_columns_on_disk(Arc::new(
+                                row_group_spill::ColumnSpillFiles::new(
+                                    directory,
+                                    self.spill_account.clone(),
+                                ),
+                            )),
+                            None => grafeo_common::grafeo_warn!(
+                                "ForceDisk on the vector store keeps no embeddings on disk: \
+                                 this database has no spill directory, so the embeddings it \
+                                 reads stay in memory"
+                            ),
+                        }
+                    }
                 }
                 TierOverride::ForceRam => {
                     #[cfg(feature = "tracing")]
@@ -3292,6 +3419,8 @@ impl Open {
             wal_records_at_checkpoint: Arc::clone(&self.wal_records_at_checkpoint),
             #[cfg(all(feature = "wal", feature = "grafeo-file"))]
             wal_retention: Arc::clone(&self.wal_retention),
+            #[cfg(feature = "grafeo-file")]
+            compacts: false,
         })
     }
 
@@ -3317,7 +3446,7 @@ impl Open {
         if let Some(mut timer) = running.take() {
             timer.stop();
         }
-        self.transaction_manager.clear_first_commit_hook();
+        self.transaction_manager.clear_interval_hooks();
         let triggers = *self.checkpoint_triggers.lock();
         // The WAL the size trigger watches: without one it never fires.
         #[cfg(feature = "wal")]
@@ -3371,6 +3500,9 @@ impl Open {
                 changed,
                 reclaim: Some(Box::new(move || {
                     if let Some(root) = reclaim_root.upgrade() {
+                        grafeo_common::testing::pause::maybe_pause(
+                            "checkpoint_timer:before_reclaim",
+                        );
                         root.reclaim(
                             grafeo_core::graph::rowgroup::ReclaimBudget::All,
                             grafeo_core::graph::rowgroup::ReclaimCause::Task,
@@ -3388,6 +3520,15 @@ impl Open {
             // (see `CheckpointTimer`).
             let without_log = job.log.is_none();
             let timer = checkpoint_timer::CheckpointTimer::arm(triggers, job, shared);
+            // A vector index a first use builds crosses no WAL group either.
+            // One built between the arming and the hook starts it here.
+            if triggers.interval.is_some() {
+                self.transaction_manager
+                    .set_own_change_hook(timer.starter());
+                if Self::has_unsaved_changes(&self.transaction_manager, fm) {
+                    timer.start();
+                }
+            }
             // No WAL group to cross: the first commit with changes starts the
             // interval, or the arming does when one came after the file's
             // last checkpoint (one read at arming, never on the commit path).
@@ -3406,17 +3547,11 @@ impl Open {
             *running = Some(timer);
         }
         // The store's waiting rows past half their bound are reclaimed on the
-        // checkpoint thread, or on the reclaim thread without one (#660): one
-        // of them at a time. A wake the old one was to take (or that reached
-        // it as it stopped) is lost, so the ledger is asked again.
+        // checkpoint thread, or without one a slice at a commit (#660). A wake
+        // the old thread was to take (or that reached it as it stopped) is
+        // lost, so the ledger is asked again.
         if let Some(store) = self.root_store() {
-            match running.as_ref() {
-                Some(timer) => {
-                    store.set_reclaim_waker(Some(timer.reclaimer()));
-                    self.reclaim_task.stop();
-                }
-                None => store.set_reclaim_waker(Some(self.reclaim_task.waker(&store))),
-            }
+            store.set_reclaim_waker(running.as_ref().map(|timer| timer.reclaimer()));
             store.wake_reclaim_if_past_half();
         }
     }
@@ -3466,6 +3601,7 @@ impl Open {
             .unwrap_or_else(|| stored_config::record_of(&self.config, &path));
         let changed = stored_config::changed(stored, changes, &path)?;
         let retention = stored_config::history_retention(changed.history_retention);
+        flush::keep_older_database(fm, &sources)?;
         let commits = self.transaction_manager.hold_commits()?;
         let previous = self.catalog.set_stored_config(Some(changed));
         // The history retention takes effect from now on, and before the
@@ -3514,6 +3650,7 @@ impl Open {
 
         // A refused backup leaves the destination as it was.
         self.transaction_manager.check_no_incomplete_commit()?;
+        self.transaction_manager.check_no_failed_restore()?;
         let _destination = backup::lock_backup_directory(backup_dir, true)?;
         let sources = self.checkpoint_sources()?;
 
@@ -4311,7 +4448,7 @@ impl QueryResult {
     #[must_use]
     pub(crate) fn with_warnings(
         mut self,
-        warnings: grafeo_common::utils::warning::WarningSet,
+        warnings: &grafeo_common::utils::warning::WarningSink,
     ) -> Self {
         self.warnings = warnings.to_query_warnings();
         self
@@ -4702,6 +4839,13 @@ impl GrafeoDB {
     /// alike, and reports what it did. An in-memory or read-only database
     /// writes no checkpoint.
     ///
+    /// The checkpoint removes the WAL it covers, except the segments a
+    /// backup cursor still needs (until the next backup or
+    /// `release_backup_cursor()`) or the change feed does (until it is
+    /// acknowledged or turned off), up to
+    /// [`Config::with_wal_retention_limit`](crate::Config::with_wal_retention_limit):
+    /// a deleted value in those segments stays on disk until then.
+    ///
     /// Compression encodes each row group's property columns the way a
     /// database file holds them, kept in memory and read without decoding;
     /// a column goes back to its decoded form when it is written, until the
@@ -4985,25 +5129,6 @@ impl GrafeoDB {
         self.live_if()
             .and_then(|open| open.root_store())
             .map_or_else(Default::default, |store| store.reclaim_counts())
-    }
-
-    /// Whether the reclaim thread of a database without a checkpoint thread was started
-    /// (#660, for tests): past half the reclamation bound; `false` after `close()`.
-    #[cfg(feature = "testing-reclaim")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn reclaim_thread_started(&self) -> bool {
-        self.live_if()
-            .is_some_and(|open| open.reclaim_task.is_started())
-    }
-
-    /// Holds the reclaim thread before its next reclamation until the returned guard drops
-    /// (#660, for tests); `None` after `close()`.
-    #[cfg(feature = "testing-reclaim")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn hold_reclaim_task(&self) -> Option<impl Drop + use<>> {
-        self.live_if().map(|open| open.reclaim_task.hold())
     }
 
     /// Sets the test hook run when the default graph's store wakes its background
@@ -5332,9 +5457,7 @@ impl GrafeoDB {
     ///
     /// `close()` waits for the statements and calls already in flight, which complete and are
     /// in the final checkpoint. A transaction still open is rolled back and left out of the
-    /// file (the checkpoint writes the committed state; when it changed the default graph, the
-    /// vector and text indexes are left out and the next open builds them from the data), and
-    /// its commit then fails.
+    /// file (the checkpoint writes the committed state), and its commit then fails.
     ///
     /// Dropping the database without `close()` persists it the same way and, on a persistent
     /// database, refuses writes; a session, stream or view still held reads on until it is
@@ -5437,9 +5560,9 @@ impl GrafeoDB {
     ///
     /// The map keys are the [`SectionType`]s parsed from each consumer's name
     /// (consumers whose names don't follow the `"section:<TypeName>"` convention
-    /// are skipped). Tier classification is best-effort: a consumer reporting
-    /// zero `memory_usage()` and `can_spill() == true` is reported as `OnDisk`,
-    /// otherwise `InMemory` (or `Uninitialized` if both are zero).
+    /// are skipped). A consumer with data only a file holds is `OnDisk`, whether
+    /// a spill moved it there or the open has not loaded it yet; one with data
+    /// only in RAM is `InMemory`, and one with no data anywhere `Uninitialized`.
     ///
     /// Useful for tests, observability, and binding-side introspection.
     ///
@@ -5548,6 +5671,11 @@ impl GrafeoDB {
     ///
     /// # Errors
     ///
+    /// After a [`restore_snapshot`](Self::restore_snapshot) whose checkpoint
+    /// failed, the error a commit gives until the reopen: the next open may
+    /// find the state from before the restore, which no backup of the
+    /// restored one can go on from.
+    ///
     /// Returns an error if the database has no file manager or I/O fails,
     /// and the database-closed error after `close()`; the unsupported error
     /// on a database on a backend of its own
@@ -5572,8 +5700,10 @@ impl GrafeoDB {
     /// ([`ErrorCode::BackupChainBroken`](grafeo_common::utils::error::ErrorCode::BackupChainBroken))
     /// when the chain cannot continue, which a new full backup fixes, its
     /// message naming the cause: the database has no backup cursor (none was
-    /// written, or [`release_backup_cursor`](Self::release_backup_cursor)
-    /// released it), the cursor is of the WAL format before 0.6.0, the chain
+    /// written, [`release_backup_cursor`](Self::release_backup_cursor)
+    /// released it, [`restore_snapshot`](Self::restore_snapshot) replaced
+    /// the data, or an open salvaged a damaged WAL), the cursor is of the WAL
+    /// format before 0.6.0, the chain
     /// ends before the cursor, the WAL from the cursor on passed the
     /// [retention limit](crate::Config::with_wal_retention_limit) and was
     /// removed, the segment where the last backup ended was removed from
@@ -5704,16 +5834,15 @@ impl GrafeoDB {
 mod tests {
     use super::*;
 
-    /// The 0.5.x loader passes the vector and text sections of a 0.5.44 file
-    /// on: their indexes come back from them, before anything is built from
-    /// the data.
+    /// The 0.5.x loader gives the store the vector and text indexes of a
+    /// 0.5.44 file: their first use builds them.
     #[cfg(all(
         feature = "grafeo-file",
         feature = "vector-index",
         feature = "text-index"
     ))]
     #[test]
-    fn a_0_5_file_restores_its_search_indexes_from_their_sections() {
+    fn a_0_5_file_gives_the_store_its_search_indexes() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/released/0.5.44/closed.grafeo");
         let dir = tempfile::tempdir().unwrap();
@@ -5723,24 +5852,22 @@ mod tests {
         let catalog = Arc::new(Catalog::new());
         #[cfg(feature = "triple-store")]
         let rdf_store = Arc::new(RdfStore::new());
-        let mut loaded = sections::LoadedSections::default();
         Open::load_legacy_file(
             &path,
             &store,
             &catalog,
             #[cfg(feature = "triple-store")]
             &rdf_store,
-            &mut loaded,
             false,
         )
         .unwrap();
         assert!(
             store.get_vector_index("Document", "embedding").is_some(),
-            "the vector index comes from its section"
+            "the vector index"
         );
         assert!(
             store.get_text_index("Document", "content").is_some(),
-            "the text index comes from its section"
+            "the text index"
         );
     }
 

@@ -250,9 +250,9 @@ its serialized bytes, which the section's 0.5.x reader reads.
 | 0 | `Raw` | A section's bytes, whole | Every section of a 0.5.x file |
 | 1 | `Meta` | The section's metadata: a layout byte, the caps it was written with, and its graphs, columns or streams | Every section but `TIME_INDEX`, once |
 | 2 | `Column` | The values of one column over a range of rows | `LPG_STORE` and `RDF_STORE`; in `VECTOR_STORE`, a piece of a vector index |
-| 3 | `History` | The older versions of one property column's values over a range of rows | `LPG_STORE`: a database that keeps history; in version 3, a 0.6.0-beta.1 build with the `temporal` feature |
-| 4 | `Stream` | A piece of a byte stream | The [stream sections](#stream-sections), `CATALOG` included, the streams of `VECTOR_STORE`, and `TIME_INDEX` |
-| 5 | `Adjacency` | The adjacency lists of a range of a node row group's rows in one direction (namespace 48 outgoing, 49 incoming): each node's edges sorted by edge type and other node | `LPG_STORE` version 4 |
+| 3 | `History` | The older versions of one column's values over a range of rows: a property's values, and in versions 4 and 5 also the rows' creates, deletes and label sets | `LPG_STORE`: a database that keeps history; in version 3, a 0.6.0-beta.1 build with the `temporal` feature |
+| 4 | `Stream` | A piece of a byte stream | The [stream sections](#stream-sections), `CATALOG` included, the streams of `VECTOR_STORE` and of `LPG_STORE` version 5, and `TIME_INDEX` |
+| 5 | `Adjacency` | The adjacency lists of a range of a node row group's rows in one direction (namespace 48 outgoing, 49 incoming): each node's edges sorted by edge type and other node | `LPG_STORE` versions 4 and 5 |
 
 A raw or metadata chunk has every other field of its directory entry set to 0.
 All chunks of a section carry the same `section_version`, and no two of them
@@ -267,15 +267,19 @@ The namespace bytes come in groups with room to grow:
 
 | Byte | Namespace | Columns |
 |------|-----------|---------|
-| 0 | Section | The section's own numbering: metadata, raw and stream chunks, and every section without node and edge tables |
+| 0 | Section | The section's own numbering: metadata, raw and stream chunks (in `LPG_STORE` version 5, a graph's streams), and every section without node and edge tables |
 | 16 | Node structure | The node table's fixed columns |
 | 17 | Node properties | The node table's property columns |
+| 18 | Node deletes | `LPG_STORE` versions 4 and 5: column 0, the rows deleted since their row group was written |
+| 19 | Node labels | `LPG_STORE` versions 4 and 5: one column per label, the column id the label's id |
 | 32 | Edge structure | The edge table's fixed columns |
 | 33 | Edge properties | The edge table's property columns |
+| 34 | Edge deletes | `LPG_STORE` versions 4 and 5: as node deletes |
+| 48 | Outgoing adjacency | `LPG_STORE` versions 4 and 5: column 0, or a piece number for a list in chunks of its own |
+| 49 | Incoming adjacency | `LPG_STORE` versions 4 and 5: as outgoing adjacency |
 
-Reserved and not written yet: 18 node deletes, 19 node label bitmaps, 20 node
-versions, 34 edge deletes, 36 edge versions, 48 outgoing adjacency and 49
-incoming adjacency; the other bytes are unassigned. Every namespace a file of a
+Reserved and not written yet: 20 node versions and 36 edge versions; the
+other bytes are unassigned. Every namespace a file of a
 known revision can hold is known to its reader, so an entry with a namespace
 byte the reader does not know is refused as damage, whatever its flags.
 
@@ -420,10 +424,174 @@ a row are written, and the chunks of one group come together. Every order is
 defined (ids, names, keys and terms sorted), so the same data gives the same
 bytes.
 
+#### `LPG_STORE` (version 5)
+
+Version 5 is the layout 0.6.4 and later write. Version 4, the layout 0.6.0
+to 0.6.3 wrote, is the same without the three streams (below); this
+release reads it too, and the next checkpoint writes every chunk of such a
+file as version 5. Per graph in id order, the section holds its node table
+and then its edge table, each cut into row groups of `max_rows` rows with
+the chunks of a group together; then, per graph in id order, its three
+streams; and it ends with its metadata chunk. Graphs, rows and the permanent ids of graphs,
+labels, edge types and property keys are as in version 3 (below).
+
+A node row group holds, in this order:
+
+| Namespace | Column | Values |
+|-----------|--------|--------|
+| Node structure | 0 | Which rows are nodes: `true` per node |
+| Node labels | The label's id | `true` per node of the group that has the label; only labels a node of the group has |
+| Node properties | The property key's id | A property column |
+| Outgoing adjacency, then incoming | 0, or a piece number | `Adjacency` chunks: each node's edges in that direction |
+
+A store that keeps no incoming edges (`backward_edges` off) writes the
+outgoing adjacency only.
+
+An edge row group holds the edge structure's source (1), target (2) and type
+(3) columns as three chunks of one range in a row, then its property columns.
+A delete chunk (node or edge deletes, column 0) names rows deleted since
+their group was written: no writer of this release writes one, as a
+checkpoint writes a row group with deleted rows anew, and every reader
+applies them.
+
+**Adjacency chunks.** An `Adjacency` chunk holds the lists of a range of a
+node row group's rows, each sorted by edge type, other node and edge.
+Little-endian: `flags` (`u8`, zero), three reserved bytes, `row_count`
+(`u32`), `first_entry` (`u32`), `entry_count` (`u32`, from 1 to the row cap),
+then five `BitPacked` bodies: the entries per row; the edge type id of each
+entry; each row's first other node (a `u64` base, then the differences to
+it, one per row with entries); the later other nodes (each the zigzag
+difference to the entry before it in its row); and the edge ids (a `u64`
+base, then the differences to it). A list too long for one chunk goes in
+pieces of its own, numbered by the column id, with `first_entry` the index
+of the piece's first entry in the list.
+
+**What a checkpoint writes.** The committed state at its epoch E: the rows,
+labels and values a reader at E sees, and nothing a transaction still open
+wrote. A database that keeps history writes from an epoch H before E as
+well: every row a reader at H or later sees, deleted ones included, and per
+row group, after its other chunks, `History` chunks of the versions a reader
+in the window tells apart:
+
+- node structure column 0 and edge structure column 0: per row whose create
+  or delete a reader in the window sees differently, `[created, deleted]`
+  (`created` 0 for a row every reader there sees created, `deleted` null for
+  a row not deleted by E);
+- node structure column 1: per row whose labels a commit in the window
+  changed, the `[epoch, label ids]` of each such commit, oldest first: the
+  labels the row had before it;
+- a property column: per row, the `[epoch, value]` of each commit in the
+  window that wrote the key, oldest first: the value the row held before it,
+  null for none.
+
+A reader rebuilds the versions from them, so a reader at any epoch from H to
+E reads what it read before the checkpoint. A checkpoint writes only what
+changed since the image it follows: a row group without changes keeps that
+image's chunks, and one whose rows did not change gets new chunks for its
+changed columns only, within that image's chunk ranges.
+
+**Streams (version 5).** Each graph has three
+streams, which an open reads in place of its data chunks: counts (stream 1),
+zones (2) and list lengths (3), in that order. A piece (`chunk_kind` 4) is in
+namespace 0 with the graph's `graph_id`; its `column_id` is the stream, its
+`row_start` the piece's byte offset in the stream, and its `row_count` and
+`codec` are 0. Every piece but the last of a stream holds exactly
+`max_bytes`. Each stream starts with a layout byte, `1`, and a reader refuses
+another layout.
+
+The counts stream, what a reader at E counts:
+
+| Field | Encoding |
+|-------|----------|
+| layout | `u8`, `1` |
+| nodes, edges | `u64` each |
+| labels | A count `u32`, then per label with nodes, ids ascending, its id `u32` and its nodes `u64` |
+| edge types | A count `u32`, then per edge type with edges, ids ascending, its id `u32` and its edges `u64` |
+| property indexes | A count `u32`, then per index on every label, key ids ascending, its key id `u32` and its distinct values `u64` (an estimate) |
+| label indexes | A count `u32`, then per index on one label, (label, key) ascending, its label id `u32`, key id `u32` and distinct values `u64` (an estimate) |
+
+A reader refuses more nodes or edges than the graph's row groups hold rows,
+an id at or above its dictionary's next id or not ascending, a label with 0
+nodes or more than the graph has, an edge type with 0 edges, edge types that
+do not add up to the edges, and bytes after the last index.
+
+The zone stream, what a read asks of a property chunk before it loads it:
+a layout byte, then a count `u32` of columns (the node property columns, then
+the edge property columns, key ids ascending), and per column its namespace
+(`u8`, 17 or 33), its key id (`u32`) and a count `u32` of its chunks, then
+per chunk, rows ascending:
+
+| Field | Encoding |
+|-------|----------|
+| first row | `u64`: the chunk's `row_start` |
+| decoded size | `u64`: what its values took in memory in the build that wrote it, an estimate; 0 when not known |
+| bounds | `u8`: 0 none; 255 the kinds of its values, a `u32` of kind bits follows; otherwise the length of the zone map that follows, in the bytes a `Column` chunk's header holds it in |
+
+A chunk of values of any kind has no zone map in its header; here it has the
+zone map of its least and greatest value when they order against each other
+and fit, and its kinds otherwise. A reader refuses a stream in which each
+property chunk of the graph does not have one entry, in directory order, or
+an entry names another chunk.
+
+The list lengths stream, how each type's edges spread over the nodes: a
+layout byte, then a count `u32` of entries, one per file row group and
+direction with `Adjacency` chunks (row groups ascending, outgoing before
+incoming), each:
+
+| Field | Encoding |
+|-------|----------|
+| row group | `u64`: the file row group of the nodes |
+| direction | `u8`: the namespace of its adjacency chunks, 48 or 49 |
+| edge types | A count `u32`, then per edge type with an edge, ids ascending, its id `u32`, the nodes with one (`u32`) and the sum of the squares of how many each has (`u64`, staying at its largest value past it) |
+
+They count what the adjacency chunks hold, with a history the edges its
+readers see too. A reader refuses an entry of a row group and direction
+without adjacency chunks, a row group and direction with them but no entry,
+and entries out of order.
+
+A stream that does not read, or does not agree with the metadata and the
+directory, is damage of the streams alone: the graph is read from its chunks
+whole, with a warning, as a version 4 one is, and the next checkpoint writes
+the streams again.
+
+**Upgrade.** Before the first checkpoint that writes version 5 over an image
+an older release wrote (or over a WAL it left without an image), a read-write
+open keeps the database as that release left it: the file as
+`<file>.pre-0.6.4` and the WAL segments it wrote after its image as
+`<file>.pre-0.6.4.wal`. A copy of exactly this state (the same database id,
+active header, and WAL files with their lengths), as a retry after a failed
+checkpoint finds it, stays as it is. A copy of another state is never
+replaced: this one goes to the first free `<file>.pre-0.6.4.1`, `.2`, and so
+on, where a name is free without its file and a kept WAL there alone is a copy
+a crash cut off, made again. A WAL segment that a writer of this release
+starts over an image of an older version, or over none, has compatible flag
+bit 16 set in its header (the `flags` `u32` at byte 12), and that writer
+never adds to a segment without it: the older release's log is the segments
+after its image up to the first with the bit, which releases before 0.6.4
+ignore.
+
+The metadata chunk, little-endian:
+
+| Field | Encoding |
+|-------|----------|
+| layout | `u8`, `2` |
+| `max_rows`, `max_bytes` | `u32` each: the caps |
+| epoch | `u64`: E |
+| next graph id | `u32`: above every graph id given out |
+| graphs | A count `u32`, then per graph (the default graph first, then the named graphs by id, ascending) its id `u32`, its name (a length `u32` and UTF-8, empty for the default graph), next node id `u64`, next edge id `u64`, its labels, edge types and property keys (dictionaries as in version 3), the adjacency written (`u8`: 0 none, 1 both directions, 2 outgoing only), then its node row groups and its edge row groups |
+| row groups | A count `u32`, then per file row group that has rows, ascending, its number `u64` and its row count `u32` (1 to `max_rows`) |
+
+A reader checks each row group's chunks against the counts the metadata
+gives. It builds the adjacency its store keeps: from the edge table what the
+file lacks, and a store that keeps no incoming edges drops the incoming
+lists of a file written with them, after checking them. A reader refuses
+everything a writer does not write, and a section of another version, as
+damage.
+
 #### `LPG_STORE` (version 3)
 
 Version 3 is the layout 0.6.0-beta.1 wrote. This release reads it to migrate
-such a file into the layout it writes, version 4, and no longer writes it.
+such a file into the layout it writes, version 5, and no longer writes it.
 
 Per graph in id order, the section holds its node table and then its edge
 table, and it ends with its metadata chunk. Graph 0 is the default graph; a

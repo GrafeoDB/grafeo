@@ -14,6 +14,7 @@ use grafeo_common::change::RdfGraphOp;
 use grafeo_common::storage::log_record::RdfGraphTarget;
 use grafeo_common::types::{LogicalType, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
+use grafeo_common::utils::hash::FxHashSet;
 use grafeo_core::execution::DataChunk;
 use grafeo_core::execution::operators::{
     FilterExpression, FilterOperator, HashAggregateOperator, Operator, OperatorError,
@@ -1596,7 +1597,11 @@ impl RdfPlanner {
         }
         let (input_op, mut columns, mut types) = planned;
         let variable_columns = column_map(&columns);
-        let context = self.expression_context_over(&sort.input);
+        // The projection below carries the keys' variables: they are the solutions' it reads.
+        let context = self.expression_context_over(match sort.input.as_ref() {
+            LogicalOperator::Project(project) => &project.input,
+            input => input,
+        });
 
         let mut projections: Vec<RdfProjectExpr> =
             (0..columns.len()).map(RdfProjectExpr::Column).collect();
@@ -1877,7 +1882,7 @@ impl RdfPlanner {
                 filter_expr,
                 variable_columns,
                 Arc::clone(&self.terms),
-                self.expression_context(),
+                self.expression_context_over(&bind.input),
             ),
             terms: Arc::clone(&self.terms),
         });
@@ -1971,6 +1976,11 @@ impl RdfPlanner {
         use grafeo_core::execution::operators::AggregateExpr as PhysicalAggregateExpr;
 
         let mut planned = self.plan_operator(&agg.input)?;
+        // The solution's own variables, which `COUNT(DISTINCT *)` tells solutions apart by: a
+        // name the translation adds (`_:`) is none.
+        let solution: Vec<usize> = (0..planned.1.len())
+            .filter(|&column| !planned.1[column].starts_with("_:"))
+            .collect();
         let mut group_by = Vec::with_capacity(agg.group_by.len());
         for expr in &agg.group_by {
             let (expression, next) = self.marked(expr, planned)?;
@@ -2014,6 +2024,18 @@ impl RdfPlanner {
             group_columns.push(column);
         }
 
+        // `COUNT(DISTINCT *)` counts the distinct lists of a solution's term ids.
+        let counts_solutions = |aggregate: &crate::query::plan::AggregateExpr| {
+            aggregate.function == LogicalAggregateFunction::Count
+                && aggregate.distinct
+                && aggregate.expression.is_none()
+        };
+        let solution = agg.aggregates.iter().any(counts_solutions).then(|| {
+            projections.push(RdfProjectExpr::Solution(solution));
+            projected_types.push(LogicalType::Any);
+            projections.len() - 1
+        });
+
         let mut argument = |expr: &LogicalExpression, output: Option<EvaluatedOutput>| {
             if output.is_none()
                 && let LogicalExpression::Variable(_) = expr
@@ -2050,10 +2072,11 @@ impl RdfPlanner {
                 LogicalAggregateFunction::GroupConcat => Some(EvaluatedOutput::Lexical),
                 _ => Some(EvaluatedOutput::Term),
             };
-            let column = first
-                .as_ref()
-                .map(|expr| argument(expr, output))
-                .transpose()?;
+            let column = match first {
+                Some(expr) => Some(argument(expr, output)?),
+                None if counts_solutions(agg_expr) => solution,
+                None => None,
+            };
             let column2 = second
                 .as_ref()
                 .map(|expr| argument(expr, Some(EvaluatedOutput::Term)))
@@ -2655,28 +2678,48 @@ impl RdfPlanner {
 
     /// Plans an ANTI JOIN operator (for SPARQL MINUS).
     ///
-    /// A shared variable a side may leave unbound still hashes here (see
-    /// [`loosely_shared`] for the joins that check it per pair). The inputs
-    /// are planned in this small frame and the join built in another: a
-    /// chain of `MINUS`es plans each input below the next (see
-    /// `crate::query::limits`).
+    /// A shared variable a side may leave unbound is checked per pair (see
+    /// [`loosely_shared`]). The inputs are planned in this small frame and the
+    /// join built in another: a chain of `MINUS`es plans each input below the
+    /// next (see `crate::query::limits`).
     fn plan_anti_join(&self, join: &AntiJoinOp) -> Result<PlannedOperator> {
         let left = self.plan_operator(&join.left)?;
         let right = self.plan_operator(&join.right)?;
-        Ok(self.build_anti_join(left, right))
+        Ok(self.build_anti_join(join, left, right))
     }
 
-    /// Builds the anti join over its planned inputs, `left` and `right`.
+    /// Builds the anti join of `join` over its planned inputs, `left` and `right`.
     #[inline(never)]
     fn build_anti_join(
         &self,
+        join: &AntiJoinOp,
         (left_op, left_columns, left_types): PlannedOperator,
         (right_op, right_columns, _right_types): PlannedOperator,
     ) -> PlannedOperator {
         use crate::query::planner::common;
-        // Both sides start from a row that binds something, so their domains are never disjoint:
-        // any right row compatible with a left row removes it.
-        if self.row.as_deref().is_some_and(RowBinding::binds_anything) {
+        // Inside EXISTS both sides start from a row that binds something. A right row removes a
+        // left row when both bind a shared variable and agree, as outside (the row's variables
+        // are constants there, 18.6); with no shared variable, any right row removes it.
+        let never_disjoint = self.row.as_deref().is_some_and(RowBinding::binds_anything);
+        let loose = loosely_shared(
+            crate::query::plan::always_bound(&join.left),
+            crate::query::plan::always_bound(&join.right),
+            &left_columns,
+            &right_columns,
+        );
+        if !loose.is_empty() {
+            let op = common::build_compatible_anti_join(
+                left_op,
+                right_op,
+                &left_columns,
+                &right_columns,
+                left_types.clone(),
+                &loose,
+                Some(join.shared.as_slice()),
+            );
+            return (op, left_columns, left_types);
+        }
+        if never_disjoint {
             let (op, cols) = common::build_not_exists_join(
                 left_op,
                 right_op,
@@ -3832,6 +3875,8 @@ enum RdfProjectExpr {
     Column(usize),
     /// A constant: a term id, or NULL.
     Constant(Value),
+    /// These input columns as one list, whatever is unbound in it.
+    Solution(Vec<usize>),
     /// An expression's value, interned: a term id, NULL when it errs.
     Expression {
         expr: FilterExpression,
@@ -3916,6 +3961,19 @@ impl Operator for RdfProjectOperator {
                     let column = output.column_mut(i).expect("column exists");
                     for _ in &rows {
                         column.push_value(value.clone());
+                    }
+                }
+                RdfProjectExpr::Solution(columns) => {
+                    let target = output.column_mut(i).expect("column exists");
+                    for &row in &rows {
+                        let ids: Arc<[Value]> = columns
+                            .iter()
+                            .map(|&column| {
+                                let value = input.column(column).and_then(|c| c.get_value(row));
+                                value.unwrap_or(Value::Null)
+                            })
+                            .collect();
+                        target.push_value(Value::List(ids));
                     }
                 }
                 RdfProjectExpr::Expression { .. } => {
@@ -4647,9 +4705,9 @@ impl RdfTripleScanOperator {
     /// Lazily load matching triples on first access.
     ///
     /// Respects SPARQL dataset clauses (FROM / FROM NAMED):
-    /// - FROM: basic patterns (no graph context) scan the union of specified named graphs.
+    /// - FROM: basic patterns (no graph context) scan the merge of specified named graphs.
     /// - FROM NAMED: GRAPH patterns only iterate listed named graphs.
-    fn ensure_triples(&mut self) {
+    fn ensure_triples(&mut self) -> std::result::Result<(), OperatorError> {
         if self.triples.is_none() {
             let ctx = &self.graph_context;
             let listed = ctx
@@ -4676,22 +4734,26 @@ impl RdfTripleScanOperator {
                 }
             } else {
                 // No graph context (basic triple pattern).
-                // FROM clauses redefine the default graph as the union of specified graphs.
+                // FROM clauses redefine the default graph as the merge of specified graphs.
                 if let Some(ref ds) = ctx.dataset {
                     if !ds.default_graphs.is_empty() {
-                        // FROM: default graph = union of specified named graphs.
-                        // Deduplicate graph IRIs first so listing the same IRI
-                        // twice does not produce duplicate triples.
+                        // FROM: the default graph is a set of triples (sec 13.2), so one in
+                        // two of the graphs, or in a graph listed twice, is there once.
                         let mut unique_graphs: Vec<&str> =
                             ds.default_graphs.iter().map(String::as_str).collect();
                         unique_graphs.sort_unstable();
                         unique_graphs.dedup();
-                        let mut results = self.find_in(Some(&unique_graphs));
-                        // Clear graph names so results appear as default-graph triples
-                        for item in &mut results {
-                            item.0 = None;
+                        let found = self.find_in(Some(&unique_graphs));
+                        let mut merged = Vec::with_capacity(found.len());
+                        let mut seen = FxHashSet::default();
+                        for (_, triple) in found {
+                            if unique_graphs.len() == 1
+                                || seen.insert(triple_ids(&self.terms, &triple)?)
+                            {
+                                merged.push((None, triple));
+                            }
                         }
-                        results
+                        merged
                     } else {
                         // Dataset has FROM NAMED only, no FROM: default graph is empty
                         // per SPARQL spec sec 13.2
@@ -4731,12 +4793,26 @@ impl RdfTripleScanOperator {
                 reads.add(triples.len());
             }
         }
+        Ok(())
     }
+}
+
+/// The term ids of `triple`: a stored one carries its ids; a triple no store took yet (a pending
+/// write, the ring's) gets them here.
+fn triple_ids(
+    terms: &QueryTermIds,
+    triple: &Triple,
+) -> std::result::Result<[TermId; 3], OperatorError> {
+    if let Some(ids) = triple.ids() {
+        return Ok(ids);
+    }
+    let ids = terms.intern_all([triple.subject(), triple.predicate(), triple.object()])?;
+    Ok([ids[0], ids[1], ids[2]])
 }
 
 impl Operator for RdfTripleScanOperator {
     fn next(&mut self) -> std::result::Result<Option<DataChunk>, OperatorError> {
-        self.ensure_triples();
+        self.ensure_triples()?;
 
         let triples = self
             .triples
@@ -4753,26 +4829,14 @@ impl Operator for RdfTripleScanOperator {
         let schema = vec![LogicalType::RdfTermId; col_count];
         let mut chunk = DataChunk::with_capacity(&schema, batch_size);
 
-        // A stored triple carries its ids; a triple no store took yet (a
-        // pending write, the ring's) gets them here. A graph name is an IRI
-        // (the same for runs of rows), and a default-graph triple's graph is
-        // unbound.
+        // A graph name is an IRI (the same for runs of rows), and a
+        // default-graph triple's graph is unbound.
         let mut last_graph: Option<(&str, TermId)> = None;
         let constrained = self.same_as.iter().any(Option::is_some);
         let graph_read = self.output_mask[3] || self.same_as[3].is_some();
         let mut kept = 0;
         for (graph, triple) in &triples[self.position..end] {
-            let ids = match triple.ids() {
-                Some(ids) => ids,
-                None => {
-                    let ids = self.terms.intern_all([
-                        triple.subject(),
-                        triple.predicate(),
-                        triple.object(),
-                    ])?;
-                    [ids[0], ids[1], ids[2]]
-                }
-            };
+            let ids = triple_ids(&self.terms, triple)?;
             // A graph name's id, the same for runs of rows; a default-graph triple's graph is
             // unbound, and equals no term.
             let graph_id = match (graph_read, graph.as_deref()) {
@@ -4929,22 +4993,9 @@ impl FreshBlankNodes {
     }
 }
 
-/// A blank node no other has: a label of this process's run and a counter.
+/// A blank node no other has, also in another process.
 fn fresh_blank_node() -> Term {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static RUN: OnceLock<u64> = OnceLock::new();
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let run = RUN.get_or_init(|| {
-        use std::hash::{BuildHasher, Hasher};
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(0x6772_6166_656f);
-        hasher.finish()
-    });
-    Term::blank(format!(
-        "g{run:016x}{:x}",
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
+    Term::blank(grafeo_common::types::rdf::BlankNode::fresh_label())
 }
 
 /// The term of a template component in a solution: a variable's bound term
@@ -6135,6 +6186,7 @@ mod tests {
         let anti = LogicalOperator::AntiJoin(AntiJoinOp {
             left: Box::new(left),
             right: Box::new(right),
+            shared: Vec::new(),
         });
         let physical = planner.plan(&LogicalPlan::new(anti)).unwrap();
         let mut op = physical.operator;

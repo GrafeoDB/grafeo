@@ -163,6 +163,9 @@ impl Inner {
     /// changed it since the checkpoint's snapshot (its marks are the writes
     /// since); clears `diverged`.
     pub(super) fn remap(&mut self, mut placed: Placed) {
+        // What the columns hold of their chunks changes behind an open
+        // bracket's reading.
+        self.close_bracket();
         let keeps_incoming = self.keeps_incoming();
         self.marks_published = self.marks_taken;
         // Counted apart: the groups borrow `self` mutably below.
@@ -175,6 +178,7 @@ impl Inner {
         };
         for (&index, group) in &mut self.nodes {
             group.diverged = false;
+            group.rows_on_file = None;
             if placed.history.contains(&(true, index)) {
                 // A group with marks since the snapshot, a settle included,
                 // gets no `whole`: its parts name no chunks, so it stays in
@@ -218,6 +222,7 @@ impl Inner {
             // A later change to a column's values goes through `hot_mut`, which
             // forgets its files: only the writes since the snapshot count here.
             let settled = !rows;
+            let held = group.lines();
             let marks = &group.marks;
             let (was, is) = group.columns.remap(
                 |key| {
@@ -228,10 +233,12 @@ impl Inner {
                 },
                 |key| settled && !marks.keys.contains(key),
             );
+            self.account.moved(&held, &group.lines());
             on_file = on_file - was + is;
         }
         for (&index, group) in &mut self.edges {
             group.diverged = false;
+            group.rows_on_file = None;
             if placed.history.contains(&(false, index)) {
                 group.whole = group
                     .marks
@@ -260,6 +267,7 @@ impl Inner {
             // A later change to a column's values goes through `hot_mut`, which
             // forgets its files: only the writes since the snapshot count here.
             let settled = !rows;
+            let held = group.lines();
             let marks = &group.marks;
             let (was, is) = group.columns.remap(
                 |key| {
@@ -270,8 +278,10 @@ impl Inner {
                 },
                 |key| settled && !marks.keys.contains(key),
             );
+            self.account.moved(&held, &group.lines());
             on_file = on_file - was + is;
         }
         self.on_file = on_file;
+        self.settle();
     }
 }

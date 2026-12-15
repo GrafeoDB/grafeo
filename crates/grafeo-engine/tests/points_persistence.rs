@@ -216,6 +216,44 @@ fn points_survive_a_checkpoint_a_reopen_and_a_read_only_open() {
     assert_places(&db);
 }
 
+/// A copy saved from a database that only loaded its points, through a
+/// read-only open, `to_memory` or `open_in_memory`, is marked as the file is.
+#[test]
+fn a_copy_of_loaded_points_has_revision_2_however_it_was_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("places.grafeo");
+    let db = open(&path);
+    write_places(&db);
+    db.close().unwrap();
+    drop(db);
+
+    let read_only = GrafeoDB::with_config(Config::read_only(&path)).unwrap();
+    let in_memory = GrafeoDB::open_in_memory(&path).unwrap();
+    let reopened = saved_revision(read_only, dir.path().join("read_only.grafeo"));
+    let loaded = saved_revision(in_memory, dir.path().join("in_memory.grafeo"));
+    let written = GrafeoDB::new_in_memory();
+    write_places(&written);
+    let copied = saved_revision(
+        written.to_memory().unwrap(),
+        dir.path().join("to_memory.grafeo"),
+    );
+    assert_eq!(
+        [
+            ("read-only", reopened),
+            ("in memory", loaded),
+            ("to_memory", copied)
+        ],
+        [("read-only", 2), ("in memory", 2), ("to_memory", 2)]
+    );
+}
+
+/// The format revision of the copy `db` saves at `copy`.
+fn saved_revision(db: GrafeoDB, copy: PathBuf) -> u32 {
+    db.save(&copy).unwrap();
+    drop(db);
+    format_revision(&copy)
+}
+
 /// A database that never held a point keeps the formats 0.6.0 to 0.6.3
 /// read: revision 1, unflagged segments, version 5 snapshots.
 #[test]

@@ -4,14 +4,15 @@
 # HAVING compares a GROUP_CONCAT, reads an aggregate inside a function call
 # (CONTAINS(GROUP_CONCAT(...)), ABS(SUM(...)), STRLEN(...)) and an aggregate the
 # SELECT does not compute; one with other arguments (another separator) is
-# its own aggregate. ORDER BY reads a variable the SELECT leaves out, since
-# SPARQL orders the solutions before it projects them.
+# its own aggregate. ORDER BY reads a variable or an aggregate the SELECT
+# leaves out, since SPARQL orders the solutions before it projects them, and a
+# query that groups returns the columns its SELECT lists, in that order.
 
 meta:
   language: sparql
   model: rdf
   section: "11.5"
-  title: HAVING and ORDER BY
+  title: HAVING, ORDER BY and the columns of a grouped SELECT
   dataset: empty
   requires: [sparql, rdf]
 
@@ -104,6 +105,55 @@ tests:
       rows:
         - [Amsterdam, 55]
         - [Berlin, 28]
+
+  - name: having_takes_several_constraints_which_all_hold
+    # HavingClause ::= 'HAVING' HavingCondition+ (grammar [21]): a bracketed
+    # expression, a built-in call or a function call each.
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT ?city (COUNT(?p) AS ?n) WHERE {
+        VALUES (?city ?p) {
+          ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") ("Paris" "Vincent") ("Paris" "Jules")
+          ("Prague" "Butch") ("Prague" "Django") ("Prague" "Hans")
+        }
+      }
+      GROUP BY ?city
+      HAVING (COUNT(?p) > 1) CONTAINS(?city, "a") xsd:boolean(COUNT(?p) != 3)
+      ORDER BY ?city
+      LIMIT 5
+    expect:
+      ordered: true
+      rows:
+        - [Amsterdam, 2]
+        - [Paris, 2]
+
+  - name: having_drops_a_group_whose_second_constraint_errs
+    query: |
+      SELECT ?city WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+      HAVING (COUNT(?p) = 1) (1 / (STRLEN(?city) - 6) > 0)
+    expect:
+      rows:
+        - [Amsterdam]
+
+  - name: a_filter_takes_a_function_call_without_brackets
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT ?n WHERE { VALUES ?n { 0 1 2 } FILTER xsd:boolean(?n) }
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: an_iri_is_no_having_constraint
+    query: |
+      SELECT ?city WHERE { VALUES ?city { "Amsterdam" } }
+      GROUP BY ?city
+      HAVING (COUNT(*) = 1) <http://ex.org/no_call>
+    expect:
+      error: "not an IRI"
 
   - name: a_group_concat_with_another_separator_is_its_own_aggregate
     setup:
@@ -207,3 +257,205 @@ tests:
         - [Amsterdam, 2]
         - [Berlin, 1]
         - [Paris, 1]
+
+  # ---------------------------------------------------------------------------
+  # A query that groups returns what its SELECT lists (18.2.4.4, 18.2.5)
+  # ---------------------------------------------------------------------------
+
+  - name: a_group_key_the_select_leaves_out_is_no_column
+    query: |
+      SELECT (COUNT(?p) AS ?n) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+      ORDER BY ?city
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [2]
+        - [1]
+
+  - name: an_expression_group_key_is_no_column
+    query: |
+      SELECT (COUNT(?p) AS ?n) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY (LCASE(?city))
+      ORDER BY ?n
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [1]
+        - [2]
+
+  - name: a_group_key_is_a_call_without_brackets
+    # GroupCondition ::= BuiltInCall | FunctionCall | ... (grammar [20]), two
+    # keys here.
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT (COUNT(?p) AS ?n) WHERE {
+        VALUES (?city ?floor ?p) { ("Amsterdam" "1" "Alix") ("AMSTERDAM" "01" "Gus") ("Berlin" "1" "Mia") }
+      }
+      GROUP BY LCASE(?city) xsd:integer(?floor)
+      HAVING (COUNT(?p) > 0)
+      ORDER BY ?n
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [1]
+        - [2]
+
+  - name: grouped_columns_come_in_the_order_of_the_select
+    query: |
+      SELECT (COUNT(?p) AS ?n) ?city WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+    expect:
+      columns: [n, city]
+      rows:
+        - [2, Amsterdam]
+        - [1, Berlin]
+
+  - name: a_group_key_under_another_name
+    query: |
+      SELECT (?city AS ?place) (COUNT(?p) + 1 AS ?next) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+    expect:
+      columns: [place, next]
+      rows:
+        - [Amsterdam, 3]
+        - [Berlin, 2]
+
+  - name: an_expression_over_a_group_key_without_an_aggregate
+    query: |
+      SELECT (LCASE(?city) AS ?name) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+    expect:
+      columns: [name]
+      rows:
+        - [amsterdam]
+        - [berlin]
+
+  - name: a_sub_select_does_not_give_the_group_key_it_leaves_out
+    # ?city of the sub-SELECT is its own: both counts pair with Berlin.
+    query: |
+      SELECT ?city ?n WHERE {
+        VALUES ?city { "Berlin" }
+        { SELECT (COUNT(?p) AS ?n) WHERE {
+            VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+          } GROUP BY ?city }
+      }
+    expect:
+      rows:
+        - [Berlin, 1]
+        - [Berlin, 2]
+
+  - name: distinct_does_not_see_the_group_key_the_select_leaves_out
+    query: |
+      SELECT DISTINCT (COUNT(?p) AS ?n) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Prague" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+    expect:
+      columns: [n]
+      rows:
+        - [1]
+
+  - name: order_by_an_aggregate_the_select_does_not_compute
+    query: |
+      SELECT ?city WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Berlin" "Mia") ("Berlin" "Gus") ("Prague" "Hans") ("Prague" "Jules") ("Prague" "Butch") }
+      }
+      GROUP BY ?city
+      ORDER BY DESC(COUNT(?p))
+    expect:
+      ordered: true
+      columns: [city]
+      rows:
+        - [Prague]
+        - [Berlin]
+        - [Amsterdam]
+
+  - name: order_by_an_expression_over_an_aggregate
+    # 3 - 1, 3 - 2 and 3 - 3: the largest group first.
+    query: |
+      SELECT ?city (COUNT(?p) AS ?n) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Berlin" "Mia") ("Berlin" "Gus") ("Prague" "Hans") ("Prague" "Jules") ("Prague" "Butch") }
+      }
+      GROUP BY ?city
+      ORDER BY (3 - COUNT(?p))
+      LIMIT 2
+    expect:
+      ordered: true
+      columns: [city, n]
+      rows:
+        - [Prague, 3]
+        - [Berlin, 2]
+
+  - name: an_aggregate_in_the_order_by_alone_groups
+    # 18.2.4.1: an aggregate in the SELECT, the HAVING or the ORDER BY makes
+    # the solutions one group.
+    query: |
+      SELECT (1 AS ?one) WHERE { VALUES ?x { 1 2 3 } } ORDER BY COUNT(?x)
+    expect:
+      columns: [one]
+      rows:
+        - [1]
+
+  - name: a_variable_beside_an_aggregate_in_the_order_by_is_not_grouped
+    query: |
+      SELECT ?x WHERE { VALUES ?x { 1 2 3 } } ORDER BY COUNT(?x)
+    expect:
+      error: "not grouped"
+
+  # ---------------------------------------------------------------------------
+  # A trailing VALUES beside a grouped SELECT (18.2.4.3)
+  # ---------------------------------------------------------------------------
+
+  - name: order_by_an_expression_over_a_trailing_values
+    query: |
+      SELECT ?city (COUNT(?p) AS ?n) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+      ORDER BY LCASE(?code)
+      VALUES (?city ?code) { ("Amsterdam" "nl") ("Berlin" "DE") }
+    expect:
+      ordered: true
+      columns: [city, n]
+      rows:
+        - [Berlin, 1]
+        - [Amsterdam, 2]
+
+  - name: a_select_expression_reads_a_trailing_values
+    query: |
+      SELECT (CONCAT(?code, STR(COUNT(?p))) AS ?label) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+      VALUES (?city ?code) { ("Amsterdam" "nl") ("Berlin" "de") }
+    expect:
+      columns: [label]
+      rows:
+        - [nl2]
+        - [de1]
+
+  - name: a_trailing_values_joins_a_computed_alias
+    query: |
+      SELECT ?city (COUNT(?p) + 1 AS ?next) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+      VALUES ?next { 3 }
+    expect:
+      columns: [city, next]
+      rows:
+        - [Amsterdam, 3]

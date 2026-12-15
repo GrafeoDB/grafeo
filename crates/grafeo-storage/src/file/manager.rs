@@ -270,6 +270,10 @@ impl ChunkFetch for ChunkReader {
     fn in_file(&self, error: Error) -> Error {
         self.file.failed_read(error)
     }
+
+    fn in_file_remade(&self, error: Error) -> Error {
+        error.in_file(&self.file.path)
+    }
 }
 
 impl GrafeoFileManager {
@@ -559,7 +563,7 @@ impl GrafeoFileManager {
         sections: &[&dyn Section],
         header: &CheckpointHeader,
     ) -> Result<CheckpointStats> {
-        self.write_checkpoint_releasing(sections, sections.len(), || {}, |_| Ok(()), header)
+        self.write_checkpoint_releasing(sections, sections.len(), || {}, |_| Ok(()), header, false)
     }
 
     /// Writes `sections` as [`write_checkpoint`](Self::write_checkpoint)
@@ -567,7 +571,9 @@ impl GrafeoFileManager {
     /// before the others: a caller that holds writers off while it writes
     /// the sections that have no versions lets them go on there, and writes
     /// the rest as of the snapshot it took. `release` is not called when a
-    /// section before it fails (it is dropped).
+    /// section before it fails (it is dropped). With `leaving_tails` a chunk
+    /// the image reuses leaves a page with something else behind it (see
+    /// [`CheckpointWriter::leaving_tails`]).
     ///
     /// # Errors
     ///
@@ -581,6 +587,7 @@ impl GrafeoFileManager {
             &grafeo_common::storage::PublishedImage<'_>,
         ) -> std::result::Result<(), String>,
         header: &CheckpointHeader,
+        leaving_tails: bool,
     ) -> Result<CheckpointStats> {
         if self.read_only {
             return Err(Error::Internal(
@@ -607,7 +614,7 @@ impl GrafeoFileManager {
             ))
         })?;
         let length_before = file.metadata()?.len();
-        self.check_free_space(length_before)?;
+        self.check_free_space(length_before, 0)?;
 
         // Until the header is written, a failure cuts the file back to its
         // length before the call: the new image's pages lie past it or in
@@ -629,6 +636,9 @@ impl GrafeoFileManager {
                     },
                     active,
                 );
+            }
+            if leaving_tails {
+                writer = writer.leaving_tails();
             }
             let mut release = Some(release);
             for (number, section) in sections.iter().enumerate() {
@@ -954,23 +964,35 @@ impl GrafeoFileManager {
     /// [`StorageFull`](std::io::ErrorKind::StorageFull), and the error of
     /// reading the file's length.
     pub fn check_checkpoint_space(&self) -> Result<()> {
+        self.check_checkpoint_space_with(0)
+    }
+
+    /// [`check_checkpoint_space`](Self::check_checkpoint_space) for a
+    /// checkpoint before which the caller writes `copy` bytes beside the
+    /// file: a copy of the database it keeps.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_checkpoint_space`](Self::check_checkpoint_space).
+    pub fn check_checkpoint_space_with(&self, copy: u64) -> Result<()> {
         let length = self.file.file.metadata()?.len();
-        self.check_free_space(length)
+        self.check_free_space(length, copy)
     }
 
     /// Fails with [`InsufficientSpace`] when the disk holding the file has
     /// less free space than a checkpoint may need: `file_length` (a
     /// copy-on-write checkpoint may write every page again) plus the
-    /// headroom. A probe that fails skips the check, with one warning per
+    /// headroom and `copy`. A probe that fails skips the check, with one warning per
     /// manager: the check is a guard, and a full disk still fails the write.
-    fn check_free_space(&self, file_length: u64) -> Result<()> {
+    fn check_free_space(&self, file_length: u64, copy: u64) -> Result<()> {
         let headroom = self.checkpoint_headroom.load(Ordering::Relaxed);
-        let needed = file_length.saturating_add(headroom);
+        let needed = file_length.saturating_add(headroom).saturating_add(copy);
         match free_space(&self.path) {
             Ok(available) if available < needed => Err(Error::from(InsufficientSpace {
                 path: self.path.clone(),
                 needed,
                 headroom,
+                copy,
                 available,
             })),
             Ok(_) => Ok(()),
@@ -1080,6 +1102,28 @@ impl GrafeoFileManager {
         self.file.corruption_met.load(Ordering::Acquire)
     }
 
+    /// The database id and the active header of the database file at
+    /// `path`, read from its first pages without opening it (no lock, no
+    /// key): what tells copies of a database's states apart.
+    ///
+    /// # Errors
+    ///
+    /// An error when the file cannot be read, is not a database of this
+    /// format, or has no valid header.
+    pub fn read_identity(path: &Path) -> Result<(u128, DbHeaderV3)> {
+        let prefix = read_prefix(&mut File::open(path)?, DATA_START_PAGE * PAGE_SIZE)?;
+        let file_header = FileHeaderV3::decode(page_of(&prefix, 0))?;
+        let slots = [
+            DbHeaderV3::decode(page_of(&prefix, 1)),
+            DbHeaderV3::decode(page_of(&prefix, 2)),
+        ];
+        let (_, header) = active_header(slots)?.ok_or_else(|| {
+            Error::corruption_at("both database header slots are empty", slot_offset(0))
+                .in_file(path)
+        })?;
+        Ok((file_header.database_id, header))
+    }
+
     /// Returns the path for the sidecar WAL directory.
     ///
     /// For a database at `mydb.grafeo`, the sidecar is `mydb.grafeo.wal/`.
@@ -1101,7 +1145,10 @@ impl GrafeoFileManager {
     ///
     /// What a salvaging open set aside in it (its `damaged-<lsn>/`
     /// directories) is not removed: it moves into a new
-    /// [`set-aside directory`](Self::new_set_aside_wal_path) first.
+    /// [`set-aside directory`](Self::new_set_aside_wal_path) first. Before
+    /// that the log's own files go: a crash on the way leaves what was set
+    /// aside in place, the mark that the next open retires the log, and never
+    /// a log that a writer continues past a gap.
     ///
     /// # Errors
     ///
@@ -1110,25 +1157,31 @@ impl GrafeoFileManager {
     pub fn remove_sidecar_wal(&self) -> Result<()> {
         let wal_path = self.sidecar_wal_path();
         if wal_path.exists() {
-            let set_aside: Vec<PathBuf> = fs::read_dir(&wal_path)?
+            let (set_aside, log): (Vec<PathBuf>, Vec<PathBuf>) = fs::read_dir(&wal_path)?
                 .filter_map(std::result::Result::ok)
                 .map(|entry| entry.path())
-                .filter(|path| {
+                .partition(|path| {
                     path.file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| name.starts_with("damaged-"))
-                })
-                .collect();
+                });
             if !set_aside.is_empty() {
+                for path in log.iter().filter(|path| path.is_file()) {
+                    fs::remove_file(path)?;
+                    maybe_crash("remove_sidecar_wal:after_log_file_removed");
+                }
+                sync_parent_dir(&wal_path.join("."))?;
                 let target = self.new_set_aside_wal_path();
                 fs::create_dir(&target)?;
                 for path in &set_aside {
                     if let Some(name) = path.file_name() {
                         fs::rename(path, target.join(name))?;
+                        maybe_crash("remove_sidecar_wal:after_set_aside_move");
                     }
                 }
                 sync_parent_dir(&target.join("."))?;
                 sync_parent_dir(&target)?;
+                maybe_crash("remove_sidecar_wal:after_set_aside_moved");
                 grafeo_warn!(
                     "kept what a salvaging open set aside from the WAL of {} in {}",
                     self.path.display(),
@@ -4066,6 +4119,99 @@ mod tests {
         assert_eq!(chunks[0].1, vec![7u8; 3 * 4096]);
     }
 
+    /// A damaged chunk does not stop a checkpoint that moves chunks: it stays where it is, and every
+    /// read of it fails its checksum as before, while the others move and read back. The next
+    /// checkpoint leaves it there too.
+    #[test]
+    fn a_damaged_chunk_stays_where_it_is_when_others_move_down() {
+        let dir = test_dir();
+        let path = dir.path().join("shrink.grafeo");
+        let size = 3 * 4096;
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        let checkpoint = |manager: &GrafeoFileManager, chunks: &[(u32, u8)]| {
+            let chunks = chunks.to_vec();
+            let section = Sized { size, chunks };
+            manager
+                .write_checkpoint(&[&section as &dyn Section], &header(3))
+                .unwrap()
+        };
+        // Ten chunks, then two others past them.
+        let many: Vec<(u32, u8)> = (0..10).map(|column| (column, 1)).collect();
+        checkpoint(&manager, &many);
+        let kept = [(42, 7), (43, 8)];
+        checkpoint(&manager, &kept);
+        drop(manager);
+        let place = |fill: u8| {
+            let bytes = std::fs::read(&path).unwrap();
+            let chunk = vec![fill; size];
+            bytes.windows(size).rposition(|window| window == chunk)
+        };
+        let damaged = place(7).expect("the first of the two");
+        let sound = place(8).expect("the second of the two");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[damaged + 5] ^= 0xFF;
+        std::fs::write(&path, bytes).unwrap();
+
+        let manager = GrafeoFileManager::open(&path, None).unwrap();
+        for moved in [1, 0] {
+            let stats = checkpoint(&manager, &kept);
+            assert_eq!(
+                (stats.chunks_reused, stats.chunks_moved),
+                (2, moved),
+                "the sound one moves once"
+            );
+        }
+        drop(manager);
+        assert!(place(8).expect("the sound one") < sound, "it moved");
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        reopened
+            .read_image(|image| {
+                let source = image.section_source(SectionType::LpgStore).unwrap();
+                let error = source.fetch(0).unwrap_err();
+                let Error::Corruption(corruption) = &error else {
+                    panic!("a corruption, not {error:?}")
+                };
+                let offset = u64::try_from(damaged).unwrap();
+                assert_eq!(corruption.offset, Some(offset), "where it was: {error}");
+                assert_eq!(source.fetch(1).unwrap(), vec![8u8; size]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A chunk that cannot be read for its move is not a damaged one: the checkpoint fails with the
+    /// I/O error and keeps the image it followed, and the next one moves the chunk.
+    #[cfg(feature = "testing-crash-injection")]
+    #[test]
+    fn a_failed_read_of_a_chunk_to_move_fails_the_checkpoint() {
+        use grafeo_common::testing::crash::{fired_failure, with_failure_at_point};
+
+        let dir = test_dir();
+        let manager = GrafeoFileManager::create(dir.path().join("shrink.grafeo"), None).unwrap();
+        let checkpoint = |chunks: &[(u32, u8)]| {
+            let section = Sized {
+                size: 3 * 4096,
+                chunks: chunks.to_vec(),
+            };
+            manager.write_checkpoint(&[&section as &dyn Section], &header(3))
+        };
+        let many: Vec<(u32, u8)> = (0..10).map(|column| (column, 1)).collect();
+        checkpoint(&many).unwrap();
+        checkpoint(&[(42, 7)]).unwrap();
+        let before = manager.active_header();
+
+        let point = "checkpoint:move_chunk";
+        let error = with_failure_at_point(point, || checkpoint(&[(42, 7)]))
+            .expect_err("the chunk cannot be read");
+        assert_eq!(fired_failure().as_deref(), Some(point));
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        assert_eq!(manager.active_header(), before, "the image it followed");
+
+        let stats = checkpoint(&[(42, 7)]).unwrap();
+        assert_eq!((stats.chunks_reused, stats.chunks_moved), (1, 1));
+        assert_eq!(stored_chunks(&manager)[0].1, vec![7u8; 3 * 4096]);
+    }
+
     /// A fetch reads at its chunk's place and moves no shared cursor, so it needs no lock of the
     /// manager (#713): while threads fetch every chunk of the active image without pause through
     /// the manager's chunk reader,
@@ -4312,6 +4458,12 @@ mod tests {
         let reopened = GrafeoFileManager::open(&path, None).unwrap();
         assert!(!reopened.corruption_met(), "the open read no chunk");
         let reader = reopened.chunk_reader();
+        let error = reader
+            .fetch(SectionType::Catalog, &meta, place)
+            .map_err(|error| reader.in_file_remade(error))
+            .unwrap_err();
+        assert!(error.to_string().contains("nantes.grafeo"), "{error}");
+        assert!(!reopened.corruption_met(), "a chunk that is made again");
         let error = load(&reader).unwrap_err();
         assert!(matches!(error, Error::Corruption(_)), "{error}");
         assert!(reopened.corruption_met(), "the reader's load latches");

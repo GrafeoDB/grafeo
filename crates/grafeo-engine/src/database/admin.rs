@@ -545,6 +545,21 @@ impl super::Open {
 
     pub(crate) fn validate(&self) -> Result<crate::admin::ValidationResult> {
         let mut result = crate::admin::ValidationResult::default();
+        #[cfg(feature = "grafeo-file")]
+        if let Some(manager) = &self.file_manager {
+            // All of the file: an open reads a part of it only.
+            let memory = &self.buffer_manager;
+            let damaged = manager
+                .read_image(|image| super::row_group_sections::check_image(image, memory))?;
+            let warnings = damaged
+                .iter()
+                .map(|warning| crate::admin::ValidationWarning {
+                    code: warning.code().to_string(),
+                    message: warning.to_string(),
+                    context: None,
+                });
+            result.warnings.extend(warnings);
+        }
         // The graph as queries see it at the current epoch, one pinned state
         // for every check.
         let snapshot = self.default_snapshot();
@@ -702,18 +717,26 @@ impl super::Open {
     }
 
     pub(crate) fn wal_checkpoint(&self) -> Result<()> {
-        self.checkpoint_now().map(|_| ())
+        self.checkpoint_now(false).map(|_| ())
     }
 
     /// Writes a checkpoint of the database file, as
     /// [`wal_checkpoint()`](Self::wal_checkpoint) does, and returns whether
     /// it wrote one: not for a read-only database, nor for one without a
-    /// file.
+    /// file. With `compacts` its image also holds nothing that is deleted and
+    /// past the history, as [`compact()`](Self::compact) promises.
     ///
     /// # Errors
     ///
     /// The errors of [`wal_checkpoint()`](Self::wal_checkpoint).
-    pub(super) fn checkpoint_now(&self) -> Result<bool> {
+    pub(super) fn checkpoint_now(
+        &self,
+        #[cfg_attr(
+            not(feature = "grafeo-file"),
+            expect(unused_variables, reason = "only a file keeps what is deleted")
+        )]
+        compacts: bool,
+    ) -> Result<bool> {
         // `close()` waits for the checkpoint, and none runs after it.
         let _open = self.hold_open()?;
         // Read-only databases have no WAL and the on-disk file is already a
@@ -739,7 +762,9 @@ impl super::Open {
         // the WAL only once the file is durable (#417).
         #[cfg(feature = "grafeo-file")]
         if let Some(ref fm) = self.file_manager {
-            self.checkpoint_to_file(fm)?;
+            let mut sources = self.checkpoint_sources()?;
+            sources.compacts = compacts;
+            super::flush::flush(fm, &sources)?;
             return Ok(true);
         }
 
@@ -827,6 +852,7 @@ impl super::Open {
             // After a checkpoint whose outcome is unknown nothing more is
             // stored: refused before anything changes.
             fm.check_checkpoint_allowed()?;
+            super::flush::keep_older_database(fm, &sources)?;
             let commits = self.transaction_manager.hold_commits()?;
             // Turning it on writes the cursor first, at L: the WAL's end while
             // commits are held, where the checkpoint starts its new segment.
@@ -1097,16 +1123,20 @@ impl super::GrafeoDB {
     /// Validates database integrity.
     ///
     /// Checks for:
+    /// - Damage in the graph data of the database file: all of it is read and
+    ///   checked, also what no query has read since the open. A checkpoint
+    ///   waits until that is done. Saved vector indexes are not part of it:
+    ///   a damaged one is built again from the data.
     /// - Dangling edge references (edges pointing to non-existent nodes)
-    /// - Internal index consistency
     ///
     /// Returns a list of errors and warnings. Empty errors = valid. Reads
     /// the database as of the current epoch.
     ///
     /// # Errors
     ///
-    /// As [`node_count`](Self::node_count): a read that fails is an error,
-    /// not a finding.
+    /// Damage in the file is an error that names the file (`GRAFEO-S002`), not
+    /// a finding. Otherwise as [`node_count`](Self::node_count): a read that
+    /// fails is an error too.
     pub fn validate(&self) -> Result<crate::admin::ValidationResult> {
         self.live()?.validate()
     }

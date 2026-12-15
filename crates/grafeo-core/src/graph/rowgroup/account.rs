@@ -23,6 +23,11 @@
 //! The walks of the parts (`diagnostics`) stay as the account's oracle: with
 //! no reader running, the account of each line equals its walk.
 //!
+//! Neither counts the lists of the file chunks a part is read from
+//! ([`ChunkRefs`](super::residency::ChunkRefs)): one chunk lies inline, more
+//! take 48 bytes each, at most twice that with spare room, too little for a
+//! count on the write path.
+//!
 //! Admission ([`StoreAccount::admit`]) keeps headroom in the grants before
 //! an op that may be refused: when the memory limit does not fit it, the op
 //! is refused before it changes anything, and the store frees what it can
@@ -1054,8 +1059,8 @@ mod tests {
             })
             .collect();
         tx.commit().unwrap();
-        store.create_property_index("id");
-        store.create_label_index("Person", "id");
+        store.create_property_index("id").unwrap();
+        store.create_label_index("Person", "id").unwrap();
         assert_counted(&store, "the index build");
         let mut tx = Tx::begin(&store, 11);
         for node in &nodes {

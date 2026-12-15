@@ -381,6 +381,11 @@ struct Counts {
     files_closed: usize,
     dropped: usize,
     reopened: usize,
+    /// Of an [`Open::History`] case: the deleted values a read of the epoch before the delete
+    /// returns after the reopen.
+    read_after_reopen: usize,
+    /// The marker's count once that read is done and its result dropped.
+    reopened_and_read: usize,
 }
 
 fn params(pairs: Vec<(&str, Value)>) -> HashMap<String, Value> {
@@ -433,6 +438,45 @@ fn delete_items(db: &GrafeoDB, _: &Marker) {
         "MATCH (n:Item) WHERE n.id IN ['M0', 'M1', 'M2'] DETACH DELETE n",
         vec![],
     );
+}
+
+/// How many of the texts [`write_texts`] wrote a read of `epoch` returns, with the result and
+/// the expected values dropped before it returns.
+fn deleted_texts_at(db: &GrafeoDB, epoch: grafeo_common::types::EpochId, marker: &Marker) -> usize {
+    let result = db
+        .execute_at_epoch(
+            "MATCH (n:Item) WHERE n.id IN ['M0', 'M1', 'M2'] RETURN n.text AS text",
+            epoch,
+        )
+        .expect("the read of the epoch before the delete");
+    let expected: Vec<Value> = (0..3).map(|item| text_value(item, marker)).collect();
+    result
+        .rows()
+        .iter()
+        .filter(|row| row.len() == 1 && expected.contains(&row[0]))
+        .count()
+}
+
+/// The files under `dir` that hold `needle`, with how many times.
+fn in_each_file(dir: &Path, needle: &[u8]) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("the folder lists").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(in_each_file(&path, needle));
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            let count = bytes.windows(needle.len()).filter(|w| *w == needle).count();
+            if count > 0 {
+                let name = path
+                    .strip_prefix(dir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                found.push((name, count));
+            }
+        }
+    }
+    found
 }
 
 /// Occurrences of `needle` and of its first 12 bytes in the files under `dir`.
@@ -543,6 +587,7 @@ fn counts(case: &Case) -> Counts {
         db.wal_checkpoint()
             .expect("the checkpoint between the write and the delete");
     }
+    let before_delete = db.current_epoch();
     (case.delete)(&db, &marker);
     counts.deleted = heap::copies(needle);
     db.compact().expect("compact()");
@@ -557,6 +602,10 @@ fn counts(case: &Case) -> Counts {
     if case.open != Open::InMemory {
         let db = open();
         counts.reopened = heap::copies(needle);
+        if case.open == Open::History {
+            counts.read_after_reopen = deleted_texts_at(&db, before_delete, &marker);
+            counts.reopened_and_read = heap::copies(needle);
+        }
         drop(db);
     }
     counts
@@ -1069,14 +1118,96 @@ fn the_change_feed_keeps_deleted_values_while_open() {
     );
 }
 
-/// History kept forever keeps every deleted value, in memory and in the file, and a reopen
-/// loads it again.
+/// History kept forever keeps every deleted value, in memory and in the file. A reopen leaves
+/// them on file, and a read of an epoch before the delete returns them all and loads them.
 #[test]
 fn history_kept_forever_keeps_deleted_values() {
     let counts = counts(&Case::text(Open::History, 100));
     assert_eq!(counts.compacted, counts.written, "{counts:?}");
     assert_eq!(counts.files_closed, counts.written, "{counts:?}");
-    assert_eq!(counts.reopened, counts.written, "{counts:?}");
+    assert_eq!(counts.reopened, 0, "left on file by the reopen: {counts:?}");
+    assert_eq!(
+        counts.read_after_reopen, 3,
+        "returned by the read: {counts:?}"
+    );
+    assert_eq!(
+        counts.reopened_and_read, counts.written,
+        "loaded by the read: {counts:?}"
+    );
+}
+
+/// History no read touched survives a checkpoint and a `compact()` after a reopen: a read of the
+/// epoch before the delete returns every deleted value after one more reopen, and the file
+/// `compact()` writes holds each once. A write after the reopen gives the checkpoint something to
+/// write: in the row group of the deleted values, which the checkpoint then rewrites, or, past
+/// a group of filler rows, in the next one, so the group with the history is written as it was.
+#[test]
+fn untouched_history_survives_a_checkpoint_and_compact_after_a_reopen() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut marker = Marker::BLANK;
+    marker.fill();
+    let needle = &marker.bytes[..marker.len];
+    for (step, next_group) in [
+        ("checkpoint", false),
+        ("compact", false),
+        ("checkpoint", true),
+        ("compact", true),
+    ] {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = dir.path().join("history.grafeo");
+        let open =
+            || GrafeoDB::with_config(config(Open::History, &path)).expect("the database opens");
+        let db = open();
+        write_texts(&db, &marker);
+        if next_group {
+            run(
+                &db,
+                "UNWIND range(1, 65536) AS i INSERT (:Filler {i: i})",
+                vec![],
+            );
+        }
+        let before_delete = db.current_epoch();
+        delete_items(&db, &marker);
+        db.close().expect("close()");
+        drop(db);
+        let mut db = open();
+        run(&db, "INSERT (:City {name: 'Utrecht'})", vec![]);
+        let city = db
+            .execute("MATCH (c:City) RETURN id(c) AS id")
+            .expect("the id");
+        let Value::Int64(id) = city.rows()[0][0] else {
+            panic!("an id: {:?}", city.rows());
+        };
+        assert_eq!(
+            id >= 65_536,
+            next_group,
+            "{step}: the row group of the write, id {id}"
+        );
+        if step == "checkpoint" {
+            db.wal_checkpoint().expect("the checkpoint");
+        } else {
+            db.compact().expect("compact()");
+        }
+        db.close().expect("close()");
+        drop(db);
+        // A checkpoint leaves the blocks it replaced until `compact()` zeroes them, so only
+        // after `compact()` does the file hold each value once.
+        if step == "compact" {
+            assert_eq!(
+                in_files(dir.path(), needle).0,
+                3,
+                "{step}, next group {next_group}: in the file, {:?}",
+                in_each_file(dir.path(), needle)
+            );
+        }
+        let db = open();
+        assert_eq!(
+            deleted_texts_at(&db, before_delete, &marker),
+            3,
+            "{step}, next group {next_group}: returned by the read"
+        );
+        drop(db);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

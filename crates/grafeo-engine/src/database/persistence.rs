@@ -201,8 +201,8 @@ fn decode_snapshot_up_to(data: &[u8], action: &str, newest: u8) -> Result<Decode
 /// is replaced or kept). As in the load of a catalog section, a constraint
 /// record restores only the name: the node type records hold the type
 /// constraints that enforce it. A stored configuration in the records is
-/// left out: it belongs to the database file. Returns the vector and text
-/// indexes they define, for the caller to build from the data.
+/// left out: it belongs to the database file. The indexes they define wait
+/// for their first use.
 ///
 /// # Errors
 ///
@@ -211,13 +211,12 @@ pub(super) fn apply_catalog_records<S: super::root_store::RootStore>(
     store: &std::sync::Arc<S>,
     catalog: &crate::catalog::Catalog,
     records: Vec<grafeo_common::storage::CatalogRecord>,
-) -> Result<Vec<super::catalog_section::GraphIndexes>> {
+) -> Result<()> {
     use super::catalog_records::constraint_definition;
     use super::standalone::{Applying, apply};
     use grafeo_common::change::StandaloneOp;
     use grafeo_common::storage::CatalogRecord;
 
-    let mut unbuilt = Vec::new();
     let mut constraints = Vec::new();
     for record in records {
         let record = match record {
@@ -233,13 +232,11 @@ pub(super) fn apply_catalog_records<S: super::root_store::RootStore>(
             None,
             Some(store),
             catalog,
-            &mut Applying::Snapshot {
-                unbuilt: &mut unbuilt,
-            },
+            Applying::Snapshot,
         )?;
     }
     catalog.restore_constraint_names(constraints);
-    Ok(unbuilt)
+    Ok(())
 }
 
 /// Binary snapshot format v4 (graph data, named graphs, RDF, schema, index
@@ -668,7 +665,7 @@ pub(super) fn load_snapshot_into_store<S: super::root_store::RootStore>(
     catalog: &std::sync::Arc<crate::catalog::Catalog>,
     #[cfg(feature = "triple-store")] rdf_store: &std::sync::Arc<grafeo_core::graph::rdf::RdfStore>,
     data: &[u8],
-) -> grafeo_common::utils::error::Result<super::catalog_section::GraphIndexes> {
+) -> grafeo_common::utils::error::Result<()> {
     use grafeo_common::utils::error::Error;
 
     let (snapshot, _): (Snapshot, _) =
@@ -687,9 +684,8 @@ pub(super) fn load_snapshot_into_store<S: super::root_store::RootStore>(
             )],
         ));
     }
-    // Its indexes are built once its data is in, as a 0.6 file's are: a
-    // build that cannot build them does not open it, as with other data of
-    // a feature it lacks.
+    // A build that cannot build its indexes does not open it, as with other
+    // data of a feature it lacks.
     let missing: Vec<_> = [
         (
             cfg!(not(feature = "vector-index")) && !snapshot.indexes.vector_indexes.is_empty(),
@@ -729,12 +725,8 @@ pub(super) fn load_snapshot_into_store<S: super::root_store::RootStore>(
         populate_rdf_store(rdf_store, rdf_graphs);
     }
 
-    // A property index is built at once, as replay builds one; the vector
-    // and text indexes once the data is in (see `LoadedSections::unbuilt_mut`).
-    for key in &snapshot.indexes.property_indexes {
-        store.create_property_index(key);
-    }
-    Ok(row_groups::indexes_of_v4(snapshot.indexes))
+    super::index::declare_indexes(&**store, &row_groups::indexes_of_v4(snapshot.indexes));
+    Ok(())
 }
 
 /// Restores schema definitions from a snapshot into the catalog.
@@ -886,7 +878,7 @@ impl super::Open {
         // Each section is served once and freed as soon as it is loaded.
         let image = grafeo_common::storage::ServedOnce::new(self.copy_into(&target)?);
         let target_root = target.lpg_store()?;
-        let mut loaded = super::sections::load_sections(
+        let loaded = super::sections::load_sections(
             &image,
             None,
             &target_root,
@@ -898,13 +890,15 @@ impl super::Open {
         // `copy_into` gave its transaction manager, as a reopen of a
         // checkpoint continues at the checkpoint's epoch.
         target_root.sync_epoch(target.transaction_manager.current_epoch());
+        if self.root_store().is_some_and(|store| store.holds_points()) {
+            target_root.mark_points();
+        }
         super::row_group_sections::restore_row_group_history(
             &target_root,
             &target.transaction_manager,
-            loaded.take_history(),
+            loaded.history,
         );
         Self::continue_epochs(&target_root, &target.transaction_manager)?;
-        target.finish_load(loaded);
         Ok(target)
     }
 
@@ -998,7 +992,23 @@ impl super::Open {
             // it closes, and migrate a 0.5.x database.
             _ => {
                 let source = Self::with_config(Config::read_only(path))?;
-                let target = source.to_memory()?;
+                let mut target = source.to_memory()?;
+                // The copy is of what the open kept, so only the source can
+                // tell what it left out or found damaged.
+                target.open_warnings.extend(
+                    source
+                        .open_warnings
+                        .iter()
+                        .filter(|warning| {
+                            matches!(
+                                warning,
+                                crate::admin::OpenWarning::DeletedEdgesLeftOut { .. }
+                                    | crate::admin::OpenWarning::DamagedStatistics { .. }
+                                    | crate::admin::OpenWarning::UnreadableCursor { .. }
+                            )
+                        })
+                        .cloned(),
+                );
                 source.close()?;
                 return Ok(target);
             }
@@ -1115,6 +1125,10 @@ impl super::Open {
                 grafeo_common::utils::error::TransactionError::ReadOnly,
             ));
         }
+        // A backup in progress writes its cursor at its end: after the restore
+        // removed the cursor it would name a chain without the restore.
+        #[cfg(feature = "wal")]
+        let _backup = self.hold_backup();
         // A checkpoint reads the stores while it writes its image, with
         // commits going on: a restore replaces them whole, so it waits for
         // one in progress, and the next one waits for it. Commits wait for
@@ -1137,6 +1151,10 @@ impl super::Open {
         // writes it, which would see a mix of the two graphs or commit into
         // the new one; work that starts now waits for the end of the restore.
         let idle = self.transaction_manager.hold_idle("restore a snapshot")?;
+        #[cfg(feature = "grafeo-file")]
+        if let Some(fm) = &self.file_manager {
+            super::flush::keep_older_database(fm, &self.checkpoint_sources()?)?;
+        }
         #[cfg(feature = "testing-statement-injection")]
         grafeo_common::testing::commit_hook::run_during_restore_window();
         let commits = self.transaction_manager.hold_commits()?;
@@ -1154,6 +1172,15 @@ impl super::Open {
         // database that stopped halfway would be checkpointed so (#677).
         row_groups::trial_restore(data)?;
         let root = self.lpg_store()?;
+        // The log holds nothing of a restore, so no incremental backup may
+        // continue a chain past one: without a cursor the next one is refused
+        // (`GRAFEO-S005`) until a full backup. Before anything is replaced: a
+        // restore that fails from here on costs a full backup, and never
+        // leaves a chain that restores to another graph.
+        #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+        if let Some(wal) = &self.wal {
+            super::backup::remove_backup_cursor(wal.dir())?;
+        }
         row_groups::restore(&self.snapshot_parts(&root), data, "restore")?;
         // The database continues at the snapshot's epoch, or above it when
         // it had committed further (epochs never go back). Its history
@@ -1473,8 +1500,8 @@ pub(super) mod row_groups {
     /// and refuses data this build cannot read before anything changes, then
     /// drops every named graph and clears the root, loads every graph's rows
     /// and the RDF triples, continues at the snapshot's epoch, and applies
-    /// its schema, index definitions and catalog records, building the
-    /// indexes from the rows.
+    /// its schema, index definitions and catalog records. The indexes wait
+    /// for their first use.
     ///
     /// # Errors
     ///
@@ -1557,14 +1584,8 @@ pub(super) mod row_groups {
         // into them: a restore gives the database the snapshot was taken of.
         parts.catalog.clear_definitions();
         restore_schema_from_snapshot(root, parts.catalog, &snapshot.schema)?;
-        let mut indexes = vec![indexes_of_v4(snapshot.indexes)];
-        indexes.extend(apply_catalog_records(root, parts.catalog, records)?);
-        super::super::row_group_sections::restore_row_group_indexes(
-            root,
-            indexes,
-            &super::super::row_group_sections::SavedIndexes::none(),
-        );
-        Ok(())
+        super::super::index::declare_indexes(&**root, &indexes_of_v4(snapshot.indexes));
+        apply_catalog_records(root, parts.catalog, records)
     }
 }
 
@@ -1773,7 +1794,7 @@ impl super::GrafeoDB {
     /// After a checkpoint whose outcome is unknown (`GRAFEO-S008`) it is
     /// refused before anything changes, until a reopen. A restore whose own
     /// checkpoint fails keeps the restored state in memory and refuses
-    /// commits until a reopen (`GRAFEO-T008`, or `GRAFEO-S008` when the
+    /// commits and full backups until a reopen (`GRAFEO-T008`, or `GRAFEO-S008` when the
     /// outcome is unknown), which finds the previous state or the restored
     /// one, whole: a commit on top would replay onto the previous image.
     ///
@@ -1785,6 +1806,12 @@ impl super::GrafeoDB {
     /// nothing changes, and the open work reads the graph it started on.
     /// Work that starts during the restore waits for it, then sees the
     /// restored graph.
+    ///
+    /// # Backups and the change feed
+    ///
+    /// A restore ends the database's backup chain: the next incremental
+    /// backup fails with `GRAFEO-S005` until a new full backup. It waits for a
+    /// backup in progress, and change data capture reports no events for it.
     pub fn restore_snapshot(&self, data: &[u8]) -> Result<()> {
         self.live()?.restore_snapshot(data)
     }

@@ -11,6 +11,25 @@ impl GqlTranslator {
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
+        // A lone node bound before: MERGE would only find it again.
+        let lone = match &merge_clause.pattern {
+            ast::Pattern::Node(node) => Some(node),
+            ast::Pattern::Path(path) if path.edges.is_empty() => Some(&path.source),
+            _ => None,
+        };
+        if let Some(name) = lone.and_then(|node| node.variable.as_ref())
+            && input
+                .bound_variables(self.call_scope.borrow().as_ref())
+                .is_some_and(|bound| bound.contains(name))
+        {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "Variable '{name}' is already bound, so MERGE ({name}) would make nothing: \
+                     MERGE a pattern that ends at it, or a node of another name"
+                ),
+            )));
+        }
         let (variable, labels, match_properties) = match &merge_clause.pattern {
             ast::Pattern::Node(node) => {
                 let var = node
@@ -553,8 +572,9 @@ impl GqlTranslator {
         // checks it for its own edge pattern only.
         let whole_path_alias = path_alias.filter(|_| edge_count > 1);
         // One edge without a quantifier is a single expand, which checks no
-        // mode: only ACYCLIC can fail there, on a self-loop.
-        let single_hop = matches!(path.edges.as_slice(), [edge] if edge.min_hops.is_none() && edge.max_hops.is_none());
+        // mode: only ACYCLIC can fail there, on a self-loop. (A questioned
+        // edge is expanded as a path, which checks it.)
+        let single_hop = matches!(path.edges.as_slice(), [edge] if edge.min_hops.is_none() && edge.max_hops.is_none() && !edge.questioned);
         let whole_path_check = match path_mode {
             PathMode::Walk => None,
             PathMode::Trail => Some(BuiltinFunction::IsTrail),
@@ -575,17 +595,21 @@ impl GqlTranslator {
             // A quantifier (`{1,1}` too) makes the edge variable a group
             // variable: the list of the path's edges. An edge without one is a
             // single hop, so the quantified edges are the variable-length ones.
+            // A questioned edge (`->?`) has zero or one edge, as `{0,1}`, but
+            // its variable is that edge, or null for the path without one
+            // (ISO/IEC 39075:2024 16.7 and 22.3 GR 3 d) iii)).
             let quantified = edge.min_hops.is_some() || edge.max_hops.is_some();
             let is_variable_length = quantified;
 
             // An edge with a property map needs a variable to filter on, even
             // when the pattern leaves it anonymous: `-[:T {w: 1}]->`. So does
             // every edge of a path put together from its hops, and a
-            // quantified edge with a WHERE, which holds for each of its edges.
+            // quantified edge with a WHERE, which holds for each of its edges,
+            // or a questioned one, for the edge when there is one.
             let edge_var = edge.variable.clone().or_else(|| {
                 (!edge.properties.is_empty()
                     || tracks_hops
-                    || (quantified && edge.where_clause.is_some()))
+                    || ((quantified || edge.questioned) && edge.where_clause.is_some()))
                 .then(|| self.anonymous_name())
             });
             let edge_types = edge.types.clone();
@@ -610,8 +634,10 @@ impl GqlTranslator {
             // For variable-length edges with a named edge variable, auto-generate
             // a path alias if none exists, so the path's edges are available
             // to the edge's property map and WHERE, which hold for each edge.
-            let expand_path_alias = if is_variable_length
-                && edge_var_for_filter.is_some()
+            // A questioned edge gives its hop of the whole path that way: no
+            // edge and no node when it has none.
+            let expand_path_alias = if ((is_variable_length && edge_var_for_filter.is_some())
+                || (edge.questioned && tracks_hops))
                 && expand_path_alias.is_none()
             {
                 Some(self.names.next("_auto_path_"))
@@ -627,14 +653,6 @@ impl GqlTranslator {
                     .borrow_mut()
                     .insert(ev.clone(), Some(pa.clone()));
             }
-
-            // For questioned edges (->?), save the plan BEFORE the expand so the
-            // left side of the LeftJoin contains only the required patterns.
-            let pre_expand_plan = if edge.questioned {
-                Some(plan.clone())
-            } else {
-                None
-            };
 
             // Detect cycle pattern: (s)-[*]->(s) where source == target variable.
             // The expand must use a temporary target, then filter for equality.
@@ -672,6 +690,20 @@ impl GqlTranslator {
                 );
             }
 
+            // What the pattern says of its edge holds for the edge of a
+            // questioned pattern when there is one
+            let or_no_edge = |predicate: LogicalExpression| match &edge_var_for_filter {
+                Some(variable) if edge.questioned => LogicalExpression::Binary {
+                    left: Box::new(LogicalExpression::Unary {
+                        op: UnaryOp::IsNull,
+                        operand: Box::new(LogicalExpression::Variable(variable.clone())),
+                    }),
+                    op: BinaryOp::Or,
+                    right: Box::new(predicate),
+                },
+                _ => predicate,
+            };
+
             // Add filter for edge properties
             if !edge.properties.is_empty()
                 && let Some(ref ev) = edge_var_for_filter
@@ -687,7 +719,7 @@ impl GqlTranslator {
                             self.build_property_predicate(&hop, &edge.properties)?,
                         )
                     }
-                    None => self.build_property_predicate(ev, &edge.properties)?,
+                    None => or_no_edge(self.build_property_predicate(ev, &edge.properties)?),
                 };
                 plan = wrap_filter(plan, predicate);
             }
@@ -710,7 +742,7 @@ impl GqlTranslator {
                             predicate,
                         )
                     }
-                    _ => predicate,
+                    _ => or_no_edge(predicate),
                 };
                 plan = wrap_filter(plan, predicate);
             }
@@ -748,26 +780,11 @@ impl GqlTranslator {
                 plan = wrap_filter(plan, predicate);
             }
 
-            // Questioned edge: wrap expand + all filters in a LeftJoin so the
-            // edge is optional (rows without a matching edge are preserved with nulls).
-            if let Some(left) = pre_expand_plan {
-                // Extract only the expand + filter portion (the right side):
-                // plan currently includes the expand on top of the left plan.
-                // We need to rebuild: LeftJoin(left, expand_on_left).
-                // Since expand already includes left as input, we use it as-is
-                // and the LeftJoin semantics handle preserving unmatched rows.
-                plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                    left: Box::new(left),
-                    right: Box::new(plan),
-                    condition: None,
-                });
-            }
-
             if let Some(edge_name) = &edge_var_for_filter {
                 hops.push(crate::query::translators::common::PathHop {
                     edge: edge_name.clone(),
                     target: target_var.clone(),
-                    segment: property_path.filter(|_| is_variable_length),
+                    segment: property_path.filter(|_| is_variable_length || edge.questioned),
                 });
             }
             current_source = target_var;
@@ -1124,9 +1141,12 @@ pub(super) fn check_bounded_patterns(match_clause: &ast::MatchClause) -> Result<
 }
 
 /// The minimum and maximum number of hops (`None` = unbounded) an edge pattern
-/// matches: an edge without a quantifier is exactly one hop.
+/// matches: an edge without a quantifier is exactly one hop, a questioned one
+/// (`->?`) none or one.
 pub(super) fn edge_hop_bounds(edge: &ast::EdgePattern) -> (u32, Option<u32>) {
-    if edge.min_hops.is_none() && edge.max_hops.is_none() {
+    if edge.questioned {
+        (0, Some(1))
+    } else if edge.min_hops.is_none() && edge.max_hops.is_none() {
         (1, Some(1))
     } else {
         (edge.min_hops.unwrap_or(1), edge.max_hops)

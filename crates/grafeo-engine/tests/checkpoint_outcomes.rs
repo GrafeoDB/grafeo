@@ -889,6 +889,13 @@ mod sweep {
                 let kept = state == (run.persons, 0);
                 match outcome {
                     Outcome::Ok => assert!(run.batch_ok && restored, "{what}: {state:?}"),
+                    // It failed before it replaced anything, so commits go on, on the old graph:
+                    // the child read the old rows with the batch, and so does the reopen.
+                    Outcome::Failed if run.batch_ok => assert_eq!(
+                        (run.after, state),
+                        (run.persons + 100, (run.persons + 100, 0)),
+                        "{what}: commits only where nothing was replaced"
+                    ),
                     Outcome::Failed | Outcome::Unknown => {
                         assert!(!run.batch_ok, "{what}: a failed restore refuses commits");
                         assert!(restored || kept, "{what}: one state, whole: {state:?}");

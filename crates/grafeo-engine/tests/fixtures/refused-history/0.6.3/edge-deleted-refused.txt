@@ -1,0 +1,42 @@
+# counts
+65544|2
+# hubs
+1|Amsterdam
+2|Haarlem
+3|Utrecht
+4|Gouda
+5|Berlin
+6|Potsdam
+7|Paris
+8|Versailles
+# ports
+1
+2
+3
+4
+5
+6
+7
+8
+# capitals
+# roads
+1|1|2
+7|7|8
+# roads backwards
+1|1|2
+7|7|8
+# cities
+65536
+# epoch 13
+1|Amsterdam
+2|Haarlem
+3|Utrecht
+4|Gouda
+5|Berlin
+6|Potsdam
+7|Paris
+8|Versailles
+1|1|2
+3|3|4
+5|5|6
+7|7|8

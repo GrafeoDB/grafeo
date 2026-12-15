@@ -89,14 +89,12 @@ impl super::Planner {
                 // the query gives must be one.
                 check_pattern_match(*op, right)?;
                 let left_expr = self.convert_expression(left)?;
-                let right_expr = self.convert_expression(right)?;
                 let filter_op = convert_binary_op(*op)?;
                 if *op == BinaryOp::In
                     && let Some((items, set)) = constant_in_list(right)
                 {
                     return Ok(FilterExpression::InConstantList {
                         needle: Box::new(left_expr),
-                        list: Box::new(right_expr),
                         items,
                         set: set.map(Arc::new),
                     });
@@ -104,7 +102,7 @@ impl super::Planner {
                 Ok(FilterExpression::Binary {
                     left: Box::new(left_expr),
                     op: filter_op,
-                    right: Box::new(right_expr),
+                    right: Box::new(self.convert_expression(right)?),
                 })
             }
             LogicalExpression::Unary { op, operand } => {

@@ -554,6 +554,7 @@ mod text {
 mod hybrid {
     use grafeo_common::types::Value;
     use grafeo_engine::GrafeoDB;
+    use grafeo_engine::database::HybridSearchOptions;
 
     fn vec3(x: f32, y: f32, z: f32) -> Value {
         Value::Vector(vec![x, y, z].into())
@@ -616,15 +617,13 @@ mod hybrid {
         let db = setup_hybrid_db();
 
         let results = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "content",
                 "emb",
                 "Rust graph",
-                Some(&[1.0, 0.0, 0.0]),
                 4,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[1.0, 0.0, 0.0]),
             )
             .expect("hybrid search");
 
@@ -652,7 +651,14 @@ mod hybrid {
 
         // No vector query: only text search contributes
         let results = db
-            .hybrid_search("Doc", "content", "emb", "Rust", None, 4, None, None)
+            .hybrid_search_with(
+                "Doc",
+                "content",
+                "emb",
+                "Rust",
+                4,
+                &HybridSearchOptions::new(),
+            )
             .expect("text-only hybrid");
 
         assert!(
@@ -666,15 +672,13 @@ mod hybrid {
         let db = setup_hybrid_db();
 
         let results = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "content",
                 "emb",
                 "nonexistentxyzquery",
-                Some(&[0.0, 0.0, 0.0]),
                 4,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[0.0, 0.0, 0.0]),
             )
             .expect("hybrid no matches");
 
@@ -688,15 +692,13 @@ mod hybrid {
         let db = setup_hybrid_db();
 
         let results = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "content",
                 "emb",
                 "Rust graph",
-                Some(&[1.0, 0.0, 0.0]),
                 4,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[1.0, 0.0, 0.0]),
             )
             .expect("hybrid search");
 
@@ -746,15 +748,13 @@ mod hybrid {
 
         // hybrid_search should work, using only vector source
         let results = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "content",
                 "emb",
                 "Rust",
-                Some(&[1.0, 0.0, 0.0]),
                 4,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[1.0, 0.0, 0.0]),
             )
             .expect("hybrid without text index should not error");
 
@@ -780,15 +780,13 @@ mod hybrid {
 
         // hybrid_search with a vector query should still work, using only text source
         let results = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "content",
                 "emb",
                 "Rust",
-                Some(&[1.0, 0.0, 0.0]),
                 4,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[1.0, 0.0, 0.0]),
             )
             .expect("hybrid without vector index should not error");
 
@@ -811,15 +809,13 @@ mod hybrid {
         // No indexes at all: an error naming both, as vector and text
         // searches fail without their index, not an empty result
         let error = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "content",
                 "emb",
                 "Rust",
-                Some(&[1.0, 0.0, 0.0]),
                 4,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[1.0, 0.0, 0.0]),
             )
             .expect_err("hybrid without any index fails");
         assert_eq!(
@@ -840,15 +836,15 @@ mod hybrid {
             weights: vec![0.3, 0.7], // heavily weight vector similarity
         };
         let results = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "content",
                 "emb",
                 "Rust",
-                Some(&[1.0, 0.0, 0.0]),
                 4,
-                Some(fusion),
-                None,
+                &HybridSearchOptions::new()
+                    .with_query_vector(&[1.0, 0.0, 0.0])
+                    .with_fusion(fusion),
             )
             .expect("weighted hybrid search");
 
@@ -912,15 +908,13 @@ mod hybrid {
 
         for _ in 0..10 {
             let results = db
-                .hybrid_search(
+                .hybrid_search_with(
                     "Doc",
                     "content",
                     "emb",
                     "canals",
-                    Some(&[1.0, 0.0, 0.0]),
                     7,
-                    None,
-                    None,
+                    &HybridSearchOptions::new().with_query_vector(&[1.0, 0.0, 0.0]),
                 )
                 .expect("hybrid search");
             let found: Vec<_> = results.iter().map(|(id, _)| *id).collect();
@@ -1159,6 +1153,7 @@ mod hybrid_options {
     /// and without filters and a query vector, a text that matches nothing,
     /// and a query vector the index cannot measure.
     #[test]
+    #[expect(deprecated, reason = "the positional call is what this tests")]
     fn hybrid_search_is_hybrid_search_with_the_same_values() {
         let Fixture { db, lisbon, .. } = fixture();
         let query = query_vector(1);

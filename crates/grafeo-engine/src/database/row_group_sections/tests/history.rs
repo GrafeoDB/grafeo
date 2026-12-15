@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use grafeo_common::storage::SectionType;
+use grafeo_common::storage::{ImageSource, MemoryImage, Section, SectionSource, SectionType};
 use grafeo_common::types::{EpochId, NodeId, ReadView, Timestamp, Value};
 use grafeo_core::graph::rowgroup::RowGroupStore;
 use grafeo_core::graph::{Direction, GraphStore};
@@ -21,7 +21,11 @@ use super::{
     Database, EdgeView, NodeView, continue_row_group_epochs, load_row_group_sections, names,
     restore_row_group_history, travels, values,
 };
+use crate::admin::OpenWarning;
 use crate::config::HistoryRetention;
+use crate::database::time_index_section::{
+    TIME_INDEX_SECTION_VERSION, TimeIndexSection, read_history,
+};
 
 /// What a committed reader at `epoch` sees of a graph: every node and edge
 /// the store holds in any version, as the reader sees it.
@@ -142,7 +146,7 @@ fn reopen(path: &Path, retention: HistoryRetention) -> FileDatabase {
                 #[cfg(feature = "triple-store")]
                 &database.rdf_store,
             )
-            .map(|mut loaded| loaded.take_history())
+            .map(|loaded| loaded.history)
         })
         .unwrap();
     database
@@ -153,12 +157,11 @@ fn reopen(path: &Path, retention: HistoryRetention) -> FileDatabase {
         super::super::super::replay::replay(
             &fm.sidecar_wal_path(),
             ScanOptions::new(fm.database_id(), fm.active_header().checkpoint_lsn),
-            &mut super::super::super::replay::Targets {
+            &super::super::super::replay::Targets {
                 store: &database.root,
                 #[cfg(feature = "triple-store")]
                 rdf: &database.rdf_store,
                 catalog: &database.catalog,
-                unbuilt: &mut Vec::new(),
                 history: Some(&database.transaction_manager),
             },
         )
@@ -676,4 +679,75 @@ fn a_closed_timeline_survives_persistence() {
         named,
         "trips, second reopen",
     );
+}
+
+/// An image with the history of another one.
+struct WithHistory<'a> {
+    image: &'a dyn ImageSource,
+    history: &'a MemoryImage,
+}
+
+impl ImageSource for WithHistory<'_> {
+    fn section_source(&self, section_type: SectionType) -> Option<Box<dyn SectionSource + '_>> {
+        match section_type {
+            SectionType::TimeIndex => self.history.section_source(section_type),
+            _ => self.image.section_source(section_type),
+        }
+    }
+}
+
+/// The load leaves an edge out by the start of the history the file holds. This file has an edge
+/// in part that was deleted before it, and loads without it; the same file whose history starts
+/// before the delete has to answer a read of that edge, so the load puts it back instead.
+#[test]
+fn an_edge_deleted_inside_the_history_is_not_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edge-left-over.grafeo");
+    let fixture = "tests/fixtures/refused-history/0.6.3/edge-left-over.grafeo";
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &path).unwrap();
+    let fm = GrafeoFileManager::open_read_only(&path, None).unwrap();
+    fm.read_image(|image| {
+        let written = read_history(image)?.expect("the file keeps history");
+        assert!(written.floor > 0);
+        for floor in [written.floor, 0] {
+            let mut moved = written.clone();
+            moved.floor = floor;
+            let mut history = MemoryImage::new();
+            history.begin_section(SectionType::TimeIndex, TIME_INDEX_SECTION_VERSION)?;
+            TimeIndexSection::new(moved).write_to(&mut history)?;
+            let image = WithHistory {
+                image,
+                history: &history,
+            };
+            let database = Database::with_config(&crate::config::Config::in_memory());
+            let loaded = load_row_group_sections(
+                &image,
+                Some(&path),
+                &database.root,
+                &database.catalog,
+                #[cfg(feature = "triple-store")]
+                &database.rdf_store,
+            )?;
+            let repaired = match loaded.repairs.as_slice() {
+                [
+                    OpenWarning::DeletedEdgesLeftOut {
+                        edges,
+                        entries,
+                        restored,
+                    },
+                ] => (*edges, *entries, *restored),
+                other => panic!("a history from {floor}: {other:?}"),
+            };
+            if floor == 0 {
+                assert!(
+                    repaired.0 == 0 && repaired.1 == 0 && repaired.2 > 0,
+                    "a history from 0 puts the edge back: {repaired:?}"
+                );
+            } else {
+                assert_eq!(repaired, (1, 0, 0), "a history from {floor}");
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
 }

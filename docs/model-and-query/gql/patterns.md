@@ -78,6 +78,20 @@ MATCH ((a)-[:KNOWS]->(b) |+| (a)-[:KNOWS]->(b))
 RETURN a.name, b.name
 ```
 
+The alternatives are combined by name: a variable that an alternative does not bind is null in its rows.
+
+```sql
+-- Friends in x, cities in y: one of the two is null in every row
+MATCH (a:Person {name: 'Alix'})
+MATCH (a)-[:KNOWS]->(x) | (a)-[:LIVES_IN]->(y)
+RETURN x.name, y.name
+```
+
+- `|` keeps one of the matches that are the same path (every node and edge in order) with the same variables. Two parallel edges are two matches. Duplicates are removed for each row that comes before the pattern, not over all rows.
+- A variable that is a list in one alternative (`-[e:KNOWS]->{1,2}`) is a list in every alternative that binds it.
+- A variable is a node or an edge in all alternatives; one name for both is an error.
+- `|` and `|+|` are not mixed in one alternation; parentheses nest one in the other.
+
 ## Multiple Relationship Types
 
 ```sql
@@ -210,11 +224,19 @@ RETURN a.name, b.name
 
 ## Questioned Edge
 
-The questioned edge `->?` matches 0 or 1 hops, making the relationship optional. If the edge exists, it is matched; if not, the target node is `null`.
+The questioned edge `->?` matches zero or one edge, both: each edge is a match, and so is the path without one, where the two ends are the same node. It gives the rows of `->{0,1}`; only the edge variable differs, which is the edge itself, or `null` for the path without one, and not a list.
 
 ```sql
--- Optional relationship (0 or 1 hops)
-MATCH (p:Person)-[:MANAGES]->?(team:Team)
+-- Alix and everyone Alix knows
+MATCH (a:Person {name: 'Alix'})-[e:KNOWS]->?(b:Person)
+RETURN b.name, e.since
+```
+
+The labels, properties and `WHERE` of both nodes hold in either case, and those of the edge for the edge. To keep a person who has no such edge, with `null` for what is missing, use [`OPTIONAL MATCH`](basic-queries.md#optional-match):
+
+```sql
+MATCH (p:Person)
+OPTIONAL MATCH (p)-[:MANAGES]->(team:Team)
 RETURN p.name, team.name
 ```
 

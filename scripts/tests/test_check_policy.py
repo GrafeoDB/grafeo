@@ -1491,6 +1491,24 @@ fn written_over_lines() {
 }
 
 #[test]
+fn a_spec_with_a_line_continuation() {
+    xfail(
+        "ISO/IEC 39075 \\
+         20.2",
+        "#748",
+        1,
+        2,
+    );
+}
+
+#[test]
+fn an_xfail_after_a_string_continued_over_a_line() {
+    assert!(true, "a message \\
+        over two lines");
+    xfail("ISO/IEC 39075 20.2", "none yet", 1, 2);
+}
+
+#[test]
 fn an_empty_spec() {
     xfail("", "#748", 1, 2);
 }
@@ -1588,6 +1606,14 @@ def test_t9_a_rust_xfail_names_its_spec_and_a_valid_issue_as_literals(
         [
             (rust, t9_line(T9_RUST, "fn an_empty_spec", 'xfail("", ')),
             (rust, t9_line(T9_RUST, "fn no_issue_yet", "xfail(")),
+            (
+                rust,
+                t9_line(
+                    T9_RUST,
+                    "fn an_xfail_after_a_string_continued_over_a_line",
+                    "xfail(",
+                ),
+            ),
             (
                 rust,
                 t9_line(
@@ -1897,7 +1923,9 @@ def test_t11_every_binding_and_every_profile_it_defines_is_checked() -> None:
     # The class: each binding crate that depends on the engine, with its default
     # build and every persona or deployment profile its manifest defines.
     root = Path(__file__).resolve().parents[2]
-    names = ["lpg", "rdf", "ai", "analytics", "edge", "enterprise", "embedded", "full"]
+    # T12's profile names, less a group (languages), a deprecated alias (browser) and the
+    # server profile, which no binding builds.
+    names = check_policy.PROFILE_FEATURES - {"languages", "browser", "server"}
     expected = set()
     for manifest in sorted(root.glob("crates/bindings/*/Cargo.toml")):
         text = manifest.read_text(encoding="utf-8")

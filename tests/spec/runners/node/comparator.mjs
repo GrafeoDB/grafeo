@@ -74,6 +74,14 @@ export function valueToString(val) {
     for (const tag of ['$date', '$time', '$duration', '$zoned_datetime']) {
       if (keys.length === 1 && typeof val[tag] === 'string') return val[tag]
     }
+    // A timestamp with microseconds, which a Date cannot hold: written as a Date is, six digits
+    if (keys.length === 1 && val.$timestamp_us !== undefined) {
+      const micros = BigInt(val.$timestamp_us)
+      let millis = micros / 1000n
+      if (micros % 1000n < 0n) millis -= 1n
+      const rest = String(micros - millis * 1000n).padStart(3, '0')
+      return new Date(Number(millis)).toISOString().replace('Z', `${rest}Z`)
+    }
     // RDF/JS term: its lexical form, a blank node as `_:` and its label
     if (typeof val.termType === 'string' && typeof val.value === 'string') {
       return val.termType === 'BlankNode' ? `_:${val.value}` : val.value

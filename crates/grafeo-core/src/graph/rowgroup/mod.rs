@@ -79,6 +79,7 @@ mod residency;
 pub mod section;
 mod slots;
 mod spill;
+mod stale_bounds;
 mod updates;
 mod versions;
 mod write;
@@ -98,14 +99,18 @@ use self::adjacency::{Adjacency, Adjacent};
 use self::bitset::Bitset;
 pub use self::checkpoint::CheckpointSnapshot;
 use self::checkpoint::Marks;
-pub(crate) use self::column::Bound;
+use self::collect::vectors_where;
 use self::column::Columns;
+pub(crate) use self::column::{Bound, RangeWalk};
 pub use self::compress::CompressReport;
 pub use self::diagnostics::RowGroupMemory;
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 pub use self::index::IndexSearch;
+pub use self::index::PROPERTY_INDEX_BYTES_PER_NODE;
+#[cfg(feature = "text-index")]
+pub use self::index::TEXT_INDEX_BYTES_PER_NODE;
 #[cfg(feature = "vector-index")]
-pub use self::index::saved;
+pub use self::index::{IndexNotice, OnIndexNotice, saved, vector_index_bytes_per_node};
 pub use self::key_column::KeyColumnQuery;
 #[cfg(feature = "testing-residency")]
 pub use self::part_load::PartRefs;
@@ -253,6 +258,9 @@ struct NodeGroup {
     incoming: Part<Adjacency>,
     /// The vectors the store lists, a bit each (`collect`).
     listed: u32,
+    /// The vectors a collect left without a row in any version, a bit each, until
+    /// [`trim_emptied`](Self::trim_emptied) has looked at them: a part on file keeps them here.
+    emptied: u32,
     /// What changed since the store's baseline image (`checkpoint`).
     marks: Marks,
     /// The heap bytes of the label bitmaps' words in memory, kept as the
@@ -261,6 +269,10 @@ struct NodeGroup {
     /// For a group the file holds `History` chunks of: every chunk of it, as
     /// one part (`PartKind::Whole`); its other parts list none of their own.
     whole: Option<ChunkRefs>,
+    /// The rows the file's metadata counts in the group, while its chunks are
+    /// the ones an open knew without reading them: the load of its versions
+    /// checks it. `None` once a checkpoint gave it other chunks.
+    rows_on_file: Option<u32>,
     /// A checkpoint took its marks and has not published its image yet: its
     /// parts are not their chunks, so none is evicted (`checkpoint`).
     diverged: bool,
@@ -341,9 +353,11 @@ impl NodeGroup {
             outgoing: Part::in_memory(Adjacency::default()),
             incoming: Part::in_memory(Adjacency::default()),
             listed: 0,
+            emptied: 0,
             marks: Marks::default(),
             label_bytes: 0,
             whole: None,
+            rows_on_file: None,
             diverged: false,
             dead: Bitset::default(),
             parked: Bitset::default(),
@@ -351,6 +365,12 @@ impl NodeGroup {
             leaving: [0; 2],
             parked_at: 0,
         }
+    }
+
+    /// Its columns; `None` while the group is on file and read as one, which
+    /// says nothing of them.
+    fn known_columns(&self) -> Option<&Columns> {
+        (self.whole.is_none() || self.versions.is_resident()).then_some(&self.columns)
     }
 
     /// The [`Missing`] of its part `kind`.
@@ -543,21 +563,35 @@ impl NodeGroup {
         Ok(self.versions()?.get(row))
     }
 
-    /// Gives back what the group's vectors without a row in any version
+    /// [`trim_emptied`](Self::trim_emptied) over every vector of the group.
+    fn trim_head(&mut self) -> Result<(), Missing> {
+        self.emptied = u32::MAX;
+        self.trim_emptied()
+    }
+
+    /// Gives back what the vectors noted as [`emptied`](Self::emptied)
     /// hold, wherever they are: each hot column's pages of them and both
     /// adjacencies' offsets of them. No reader sees a row there. Called by
-    /// the collect, after the rows it collected are taken out.
-    fn trim_head(&mut self) -> Result<(), Missing> {
+    /// the collect, after the rows it collected are taken out: it costs what
+    /// the collect emptied, not the rows that wait.
+    fn trim_emptied(&mut self) -> Result<(), Missing> {
         // The lists of the rows the collect took out leave once they are
         // most of the lists, and the merge gives offsets only to the
         // vectors left with a list.
         self.adjacency_mut(true)?.merge_if_removed_dominate();
         self.adjacency_mut(false)?.merge_if_removed_dominate();
-        // A waiting row keeps its vector's pages until its reclamation.
-        let empty = !(self.versions()?.held_vectors() | self.waiting_vectors());
-        self.columns.free_pages(empty);
-        self.adjacency_mut(true)?.free_pages(empty);
-        self.adjacency_mut(false)?.free_pages(empty);
+        // A waiting row keeps its vector's pages until its reclamation, which
+        // trims the group.
+        let versions = self.versions()?;
+        let empty = vectors_where(self.emptied, |vector| {
+            !versions.holds_rows(vector) && !self.waits_in(vector)
+        });
+        if empty != 0 {
+            self.columns.free_pages(empty);
+            self.adjacency_mut(true)?.free_pages(empty);
+            self.adjacency_mut(false)?.free_pages(empty);
+        }
+        self.emptied = 0;
         Ok(())
     }
 
@@ -666,22 +700,23 @@ impl NodeGroup {
         part.get_mut().ok_or(missing)
     }
 
-    /// Takes the row out whole: its version, labels, values and adjacency.
+    /// Takes a row whose create was never committed out whole: its version,
+    /// labels, values and adjacency, and what the chains kept of them. No
+    /// checkpoint wrote it, so its values and adjacency are in memory: a
+    /// chunk on file holds nothing of it and stays there. A rollback must not
+    /// wait for the file, nor fail with it.
     fn remove(&mut self, row: usize) -> Result<(), Missing> {
         self.versions_mut()?.remove(row);
-        self.clear(row)
-    }
-
-    /// Takes out what a row that is gone held: labels, values, adjacency,
-    /// and what the chains kept of them.
-    fn clear(&mut self, row: usize) -> Result<(), Missing> {
         self.set_labels(row, &[])?;
         if !self.label_updates.is_empty() {
             self.label_updates.remove_row(row);
         }
-        self.columns.clear_row(row)?;
-        self.adjacency_mut(true)?.clear(row);
-        self.adjacency_mut(false)?.clear(row);
+        self.columns.clear_pending_row(row)?;
+        for adjacency in [&mut self.outgoing, &mut self.incoming] {
+            if let Some(adjacency) = adjacency.get_mut() {
+                adjacency.clear(row);
+            }
+        }
         Ok(())
     }
 }
@@ -735,10 +770,15 @@ struct EdgeGroup {
     columns: Columns,
     /// The vectors the store lists, a bit each (`collect`).
     listed: u32,
+    /// The vectors a collect left without a row in any version, a bit each, until
+    /// [`trim_emptied`](Self::trim_emptied) has looked at them: a part on file keeps them here.
+    emptied: u32,
     /// What changed since the store's baseline image (`checkpoint`).
     marks: Marks,
     /// As [`NodeGroup`]'s: every chunk of a group with `History` chunks.
     whole: Option<ChunkRefs>,
+    /// As [`NodeGroup`]'s.
+    rows_on_file: Option<u32>,
     /// As [`NodeGroup`]'s.
     diverged: bool,
     /// As [`NodeGroup`]'s (`reclaim`).
@@ -758,14 +798,22 @@ impl EdgeGroup {
             ends: Part::in_memory(EdgeEnds::default()),
             columns: Columns::new(Table::Edges, index),
             listed: 0,
+            emptied: 0,
             marks: Marks::default(),
             whole: None,
+            rows_on_file: None,
             diverged: false,
             dead: Bitset::default(),
             parked: Bitset::default(),
             dead_bytes: 0,
             parked_at: 0,
         }
+    }
+
+    /// Its columns; `None` while the group is on file and read as one, which
+    /// says nothing of them.
+    fn known_columns(&self) -> Option<&Columns> {
+        (self.whole.is_none() || self.versions.is_resident()).then_some(&self.columns)
     }
 
     /// The [`Missing`] of its part `kind`.
@@ -883,27 +931,38 @@ impl EdgeGroup {
         Ok(())
     }
 
-    /// Gives back the pages of the group's vectors without a row in any
-    /// version, in its ends and its hot columns, wherever they are in the
-    /// group: no reader sees a row there. Called by the collect, after the
-    /// rows it collected are taken out and unlinked.
+    /// [`trim_emptied`](Self::trim_emptied) over every vector of the group.
     fn trim_head(&mut self) -> Result<(), Missing> {
-        // A waiting edge keeps its ends until its reclamation unlinks it.
-        let empty = !(self.versions()?.held_vectors() | self.waiting_vectors());
-        self.ends_mut()?.free_pages(empty);
-        self.columns.free_pages(empty);
+        self.emptied = u32::MAX;
+        self.trim_emptied()
+    }
+
+    /// As [`NodeGroup::trim_emptied`], for its ends and its hot columns.
+    fn trim_emptied(&mut self) -> Result<(), Missing> {
+        // A waiting edge keeps its ends until its reclamation unlinks it and
+        // trims the group.
+        let versions = self.versions()?;
+        let empty = vectors_where(self.emptied, |vector| {
+            !versions.holds_rows(vector) && !self.waits_in(vector)
+        });
+        if empty != 0 {
+            self.ends_mut()?.free_pages(empty);
+            self.columns.free_pages(empty);
+        }
+        self.emptied = 0;
         Ok(())
     }
 
+    /// As [`NodeGroup::remove`]; its adjacency is the ends' groups'.
     fn remove(&mut self, row: usize) -> Result<(), Missing> {
         self.versions_mut()?.remove(row);
-        self.columns.clear_row(row)
+        self.columns.clear_pending_row(row)
     }
 }
 
 /// The committed counts: nodes, edges, nodes per label id, edges per type
 /// id. They move when a write is stamped, never at a transaction's write.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Counts {
     nodes: i64,
     edges: i64,
@@ -982,7 +1041,7 @@ fn anchor_moved(anchor: &mut i64, count: i64) -> bool {
 /// The value of each count the planner reads (total nodes and edges, each
 /// label's nodes, each edge type's edges) at its last move: set when the
 /// store opens or loads, reset where a count moves.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct PlanCounts {
     nodes: i64,
     edges: i64,
@@ -994,7 +1053,7 @@ struct PlanCounts {
 /// since the last compare, each listed once: a mark per id keeps a bulk
 /// write's per-row moves O(1). The anchors and marks grow with the counts,
 /// so each has the counts' length.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct PlanCountsById {
     anchors: Vec<i64>,
     marks: Vec<bool>,
@@ -1077,6 +1136,17 @@ struct Inner {
     /// or read from, which the marks of its row groups are relative to;
     /// `None`: the next checkpoint writes every chunk (`checkpoint`).
     baseline: Option<grafeo_common::storage::ImageId>,
+    /// That image holds edges deleted after this epoch, as history; `None`:
+    /// it holds none. A later epoch once the edges deleted up to it are marked
+    /// ([`mark_left_history`](Self::mark_left_history)).
+    image_history: Option<u64>,
+    /// The epoch that image answers reads from: its history's start, or its
+    /// own epoch when it holds none. 0 for one a load read: no reader is
+    /// older.
+    image_start: u64,
+    /// How the edges of each type spread over the nodes in that image, for the
+    /// planner while the adjacency is on file.
+    saved_lists: section::SavedLists,
     /// What it holds, counted as it grows, and the grants that cover it
     /// (`account`).
     account: StoreAccount,
@@ -1204,14 +1274,15 @@ impl Inner {
             + self.counts.plan.labels.heap_bytes();
         lines[Line::EdgeTypes.index()] = self.edge_types.counted_bytes()
             + self.counts.edge_types.capacity() * std::mem::size_of::<i64>()
-            + self.counts.plan.edge_types.heap_bytes();
+            + self.counts.plan.edge_types.heap_bytes()
+            + self.saved_lists.heap_bytes();
         lines[Line::Keys.index()] = self.keys.counted_bytes();
-        if !self.indexes.is_empty() {
-            let [property, text, vector] = self.indexes.counted_bytes();
-            lines[Line::PropertyIndexes.index()] = property;
-            lines[Line::TextIndexes.index()] = text;
-            lines[Line::VectorIndexes.index()] = vector;
-        }
+        // Read even when no write does index work (`is_empty`): an index that waits for its first
+        // use may have a save in progress, which holds bytes.
+        let [property, text, vector] = self.indexes.counted_bytes();
+        lines[Line::PropertyIndexes.index()] = property;
+        lines[Line::TextIndexes.index()] = text;
+        lines[Line::VectorIndexes.index()] = vector;
         lines
     }
 
@@ -1227,7 +1298,8 @@ impl Inner {
             + self.counts.plan.labels.heap_bytes();
         lines[Line::EdgeTypes.index()] = self.edge_types.heap_bytes()
             + self.counts.edge_types.capacity() * std::mem::size_of::<i64>()
-            + self.counts.plan.edge_types.heap_bytes();
+            + self.counts.plan.edge_types.heap_bytes()
+            + self.saved_lists.heap_bytes();
         lines[Line::Keys.index()] = self.keys.heap_bytes();
         let [property, text, vector] = self.indexes.walk_bytes();
         lines[Line::PropertyIndexes.index()] = property;
@@ -1917,8 +1989,20 @@ pub struct RowGroupStore {
     /// versions some reader at that horizon may still need, 0 when it left
     /// none (`collect`).
     held_at: AtomicU64,
+    /// The newest horizon a collect ran at (`collect`).
+    collected_at: AtomicU64,
     /// Its named graphs, its graph id, and whether it was dropped (`graphs`).
     graphs: graphs::Graphs,
+    /// Whether a property index waits for its first use (`index::slots`): a lookup while none
+    /// does takes no lock to learn it. Relaxed, as a lookup that misses one answers without it.
+    has_declared: AtomicBool,
+    /// Whether a text or vector index does. Relaxed: the last build clears it under the lock the
+    /// search takes next.
+    #[cfg(any(feature = "text-index", feature = "vector-index"))]
+    has_declared_search: AtomicBool,
+    /// What it tells of its vector indexes (`index::slots`).
+    #[cfg(feature = "vector-index")]
+    index_notice: index::AttachedNotice,
     /// Whether a row group of the store holds a waiting row (`reclaim`): a
     /// reclamation of a store without one returns at once, without the lock.
     has_waiting: AtomicBool,
@@ -1931,6 +2015,8 @@ pub struct RowGroupStore {
     /// The oldest epoch the store answers reads at: the newest horizon it
     /// was collected at, or the one its history was loaded from (`history`).
     floor: AtomicU64,
+    /// What its checks met of stale column bounds (`stale_bounds`).
+    stale_bounds: stale_bounds::StaleBounds,
     /// The degrees it has sampled for the planner (`degree_samples`).
     degree_samples: degree_samples::DegreeSamples,
     /// The buffer manager its grants come from, once a database attaches
@@ -1945,6 +2031,9 @@ pub struct RowGroupStore {
     /// attaches it (`part_load`); a store without one never has a part on
     /// file.
     files: residency::Files,
+    /// Where its loads write the chunks of vector-indexed columns, once a
+    /// database keeps them on disk (`spill`).
+    kept_on_disk: spill::KeptOnDisk,
     /// What its loads did (`residency_counts`).
     residency: residency::ResidencyCounters,
     /// Whether a write put a point into it, or it was marked as a store that

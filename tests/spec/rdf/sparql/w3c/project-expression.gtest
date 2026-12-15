@@ -60,9 +60,6 @@ tests:
 
   # Reuse a project expression variable in select
   - name: projexp03
-    xfail:
-      spec: "W3C SPARQL 1.1 project-expression/projexp03"
-      issue: fix in 0.6.4
     setup:
       - |
         INSERT DATA {

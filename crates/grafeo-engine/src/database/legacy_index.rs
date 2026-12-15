@@ -66,10 +66,9 @@ impl LegacyIndexes {
     }
 
     /// Defines each index, once the WAL of `wal` is replayed into `store`
-    /// and `catalog`, as `CREATE INDEX` does: the index itself (a vector or
-    /// text index left in `unbuilt`, built from the data once the database
-    /// is built) and its name, for `SHOW INDEXES` and `DROP INDEX`. An index
-    /// of a graph a later record dropped went with it.
+    /// and `catalog`, as `CREATE INDEX` does: the index itself, which waits
+    /// for its first use to build it, and its name, for `SHOW INDEXES` and
+    /// `DROP INDEX`. An index of a graph a later record dropped went with it.
     ///
     /// # Errors
     ///
@@ -81,7 +80,6 @@ impl LegacyIndexes {
         wal: &std::path::Path,
         store: &Arc<S>,
         catalog: &Catalog,
-        unbuilt: &mut Vec<super::catalog_section::GraphIndexes>,
     ) -> Result<()> {
         for index in self.0 {
             let graph = match &index.graph {
@@ -104,13 +102,7 @@ impl LegacyIndexes {
             });
             let put = super::index::put_index(index.graph.as_deref(), kind);
             for op in std::iter::once(put).chain(named) {
-                standalone::apply(
-                    &op,
-                    None,
-                    Some(store),
-                    catalog,
-                    &mut Applying::Replay { unbuilt },
-                )?;
+                standalone::apply(&op, None, Some(store), catalog, Applying::Replay)?;
             }
         }
         Ok(())

@@ -19,7 +19,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use grafeo_common::types::EpochId;
+use grafeo_common::types::{EpochId, TransactionId};
 use grafeo_common::utils::error::{Error, Result, StorageError};
 use serde::{Deserialize, Serialize};
 
@@ -280,8 +280,12 @@ pub fn read_backup_cursor(wal_dir: &Path) -> Result<Option<BackupCursor>> {
     if !path.exists() {
         return Ok(None);
     }
-    let data = std::fs::read(&path)
-        .map_err(|e| Error::Internal(format!("failed to read backup cursor: {e}")))?;
+    let data = std::fs::read(&path).map_err(|e| {
+        Error::Internal(format!(
+            "failed to read the backup cursor {}: {e}",
+            path.display()
+        ))
+    })?;
     let cursor = decode_cursor(&data).map_err(|reason| {
         Error::corruption(format!("the backup cursor does not parse: {reason}")).in_file(&path)
     })?;
@@ -717,7 +721,8 @@ impl super::Open {
 /// so a restore is the image and those segments. Without, `log_end` gives
 /// the log position the image covers (a read-only database: the end of the
 /// sidecar WAL it replayed, whose commits the image holds). The database's
-/// own file is not touched.
+/// own file is not touched. A backup that finds no backup cursor ends every
+/// earlier chain, in any directory.
 ///
 /// The image is written under a temporary name and renamed once complete, so
 /// the backup directory never holds a full backup that opens as less than E;
@@ -760,6 +765,17 @@ pub(super) fn do_backup_full(
     // No checkpoint may remove the WAL segments from the image's log
     // position on before the cursor below names them.
     let _checkpoint = fm.checkpoint_guard();
+
+    // Without a cursor, commits may have reached the file past the log (a
+    // restored snapshot, a session with the WAL off), and a chain in another
+    // directory may end at the log's end. An empty group, which every scan
+    // passes over, moves the log on: each earlier chain then ends before the
+    // new cursor, and no incremental backup continues it.
+    if let Some(wal) = wal
+        && !matches!(read_backup_cursor(wal.dir()), Ok(Some(cursor)) if cursor.wal_lsn.is_some())
+    {
+        wal.begin_group(TransactionId::SYSTEM)?.finish()?;
+    }
 
     let written =
         super::flush::write_copy(sources, &dest_path, fm.database_id(), keys, || match wal {
@@ -912,12 +928,14 @@ fn copied_header(file_data: &[u8], path: &Path) -> Result<DbHeaderV3> {
 /// `backup_dir`, or no full backup in it. Once a full backup exists, every
 /// refusal that only a new full backup fixes is
 /// [`StorageError::BackupChainBroken`] (`GRAFEO-S005`), its message naming
-/// the cause: the database has no backup cursor (none was written, or
+/// the cause: the database has no backup cursor (none was written,
 /// [`release_backup_cursor`](super::GrafeoDB::release_backup_cursor)
-/// released it), the cursor is of the WAL format before 0.6.0, the chain
-/// ends before the cursor, the WAL from the cursor on passed the retention
-/// limit and was removed, the segment where the last backup ended was
-/// removed from outside, or the WAL has a gap. Other errors: reading or
+/// released it, [`restore_snapshot`](super::GrafeoDB::restore_snapshot)
+/// replaced the data, or an open salvaged a damaged WAL), the cursor is of
+/// the WAL format before 0.6.0, the chain ends before the cursor, the WAL
+/// from the cursor on passed the retention limit and was removed, the segment
+/// where the last backup ended was removed from outside, or the WAL has a
+/// gap. Other errors: reading or
 /// writing a file fails.
 ///
 /// The segments are copied into the backup file as they are read, a piece
@@ -951,8 +969,9 @@ pub(super) fn do_backup_incremental(
     };
     let cursor = read_backup_cursor(wal.dir())?.ok_or_else(|| {
         chain_broken(
-            "the database has no backup cursor (none was written, or release_backup_cursor \
-             released it)"
+            "the database has no backup cursor (none was written, release_backup_cursor \
+             released it, restore_snapshot replaced the data, or an open salvaged a damaged \
+             WAL)"
                 .to_string(),
         )
     })?;
@@ -1598,6 +1617,10 @@ fn rewrite_until(
             durability: DurabilityMode::NoSync,
             cipher_for_salt,
             points: scan.holds_points(),
+            // Not a log an older release wrote, even over its image: the copy
+            // kept of that database leaves it out, as this release may have
+            // written records the older one refuses.
+            over_older_image: true,
             ..WalOptions::new(database_id, start_lsn)
         },
     )
@@ -1838,6 +1861,7 @@ fn restore_ciphers(path: &Path, keys: &DatabaseKeys, has_segments: bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grafeo_storage::wal::SegmentHeader;
     use tempfile::TempDir;
 
     #[test]
@@ -2275,6 +2299,30 @@ mod tests {
             sidecar.exists(),
             "refused restore must leave the sidecar in place"
         );
+    }
+
+    /// The log a restore writes counts as this release's, so the copy kept of
+    /// an older release's full backup never holds an increment of this one.
+    #[test]
+    fn a_restored_log_is_no_older_release_s() {
+        let dir = TempDir::new().unwrap();
+        let backups = dir.path().join("backups");
+        let db = crate::GrafeoDB::open(dir.path().join("live.grafeo")).unwrap();
+        db.execute("INSERT (:City {name: 'Amsterdam'})").unwrap();
+        db.backup_full(&backups).unwrap();
+        db.execute("INSERT (:City {name: 'Berlin'})").unwrap();
+        let epoch = db.backup_incremental(&backups).unwrap().end_epoch;
+        db.close().unwrap();
+
+        let restored = dir.path().join("restored.grafeo");
+        do_restore_to_epoch(&backups, epoch, &restored, &DatabaseKeys::none()).unwrap();
+        let log = dir.path().join("restored.grafeo.wal");
+        let segments = list_wal_directory(&log).unwrap().segments;
+        assert!(!segments.is_empty(), "the increment is in the log");
+        for (_, path) in segments {
+            let header = SegmentHeader::decode(&std::fs::read(&path).unwrap(), &path).unwrap();
+            assert!(header.over_older_image, "{}", path.display());
+        }
     }
 }
 

@@ -29,7 +29,9 @@ use super::plan::{
 ///
 /// A statement whose plan nests deeper fails with an error that names this
 /// limit before anything runs: a chain of more than about 120 clauses (`MATCH`,
-/// `WITH`, `UNWIND`, `MERGE`, ...) or path hops. Split it, or run one clause
+/// `WITH`, `UNWIND`, `MERGE`, ...) or path hops. The step that lets a write
+/// clause read all of what the one before it wrote counts as a level too, so a
+/// chain of such write clauses stops at about 64. Split it, or run one clause
 /// for the rows of a list parameter with `UNWIND`.
 pub const MAX_PLAN_DEPTH: usize = 128;
 
@@ -52,7 +54,12 @@ pub fn check_plan_depth(plan: LogicalPlan) -> Result<LogicalPlan> {
 /// [`MAX_PLAN_DEPTH`] already, and then takes it apart (leaving
 /// [`LogicalOperator::Empty`]). A translator checks its plan before each
 /// clause, as translating a clause may walk the plan below it recursively.
-#[cfg(any(feature = "gql", feature = "sparql", feature = "gremlin"))]
+#[cfg(any(
+    feature = "gql",
+    feature = "cypher",
+    feature = "sparql",
+    feature = "gremlin"
+))]
 pub(crate) fn check_partial_plan_depth(plan: &mut LogicalOperator) -> Result<()> {
     if plan_depth(plan, MAX_PLAN_DEPTH + 1) <= MAX_PLAN_DEPTH {
         return Ok(());
@@ -210,8 +217,8 @@ fn operator_expressions<'a>(
         | LogicalOperator::InNamedGraph(_)
         | LogicalOperator::Skip(_)
         | LogicalOperator::Distinct(_)
-        | LogicalOperator::DeleteNode(_)
-        | LogicalOperator::DeleteEdge(_)
+        | LogicalOperator::Eager(_)
+        | LogicalOperator::Delete(_)
         | LogicalOperator::AddLabel(_)
         | LogicalOperator::RemoveLabel(_)
         | LogicalOperator::Empty
@@ -409,8 +416,8 @@ fn take_operator_expressions(op: &mut LogicalOperator, out: &mut Vec<LogicalExpr
         | LogicalOperator::InNamedGraph(_)
         | LogicalOperator::Skip(_)
         | LogicalOperator::Distinct(_)
-        | LogicalOperator::DeleteNode(_)
-        | LogicalOperator::DeleteEdge(_)
+        | LogicalOperator::Eager(_)
+        | LogicalOperator::Delete(_)
         | LogicalOperator::AddLabel(_)
         | LogicalOperator::RemoveLabel(_)
         | LogicalOperator::Empty

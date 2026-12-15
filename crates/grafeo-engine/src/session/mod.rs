@@ -136,6 +136,29 @@ enum AfterSchemaChange {
     Nothing,
     /// Leaves the schema of this name, dropped, if it is the session's.
     LeaveSchema(String),
+    /// Converts the lists that the builds of the new vector indexes on `label`
+    /// met, on these properties: they were written after the conversion before.
+    #[cfg(feature = "vector-index")]
+    ConvertLists {
+        /// The indexes' label.
+        label: String,
+        /// Their properties.
+        properties: Vec<String>,
+    },
+}
+
+#[cfg(feature = "gql")]
+impl AfterSchemaChange {
+    /// The conversion of the lists on `label` and `properties`: nothing when
+    /// no build met a list.
+    fn convert_lists(label: String, properties: Vec<String>) -> Self {
+        #[cfg(feature = "vector-index")]
+        if !properties.is_empty() {
+            return Self::ConvertLists { label, properties };
+        }
+        let _ = (label, properties);
+        Self::Nothing
+    }
 }
 
 /// What `DROP INDEX` did with one definition of the name in the active graph.
@@ -2451,6 +2474,15 @@ impl SessionInner {
                     *current = None;
                 }
             }
+            #[cfg(feature = "vector-index")]
+            AfterSchemaChange::ConvertLists { label, properties } => {
+                for property in &properties {
+                    self.convert_vector_lists_on(&label, property, None)
+                        .map_err(|error| {
+                            crate::database::index::lists_left_to_a_rebuild(error, &label, property)
+                        })?;
+                }
+            }
         }
         // The cached plans are made again where the change commits: at once
         // outside a transaction (`commit_standalone`), at the transaction's
@@ -2828,7 +2860,7 @@ impl SessionInner {
                     }
                     return Err(semantic(format!("Index '{}' already exists", stmt.name)));
                 }
-                self.vector_index_change(
+                let lists = self.vector_index_change(
                     change,
                     &stmt.node_label,
                     &stmt.property,
@@ -2844,10 +2876,14 @@ impl SessionInner {
                         kind: IndexNameKindRecord::Vector,
                     },
                 )));
-                done(QueryResult::status(format!(
-                    "Created vector index '{}'",
-                    stmt.name
-                )))
+                let result = QueryResult::status(format!("Created vector index '{}'", stmt.name));
+                Ok((
+                    result,
+                    AfterSchemaChange::convert_lists(
+                        stmt.node_label,
+                        lists.then_some(stmt.property).into_iter().collect(),
+                    ),
+                ))
             }
             SchemaStatement::DropNodeType { name, if_exists } => {
                 let effective_name = self.effective_type_key(&name);
@@ -2920,6 +2956,7 @@ impl SessionInner {
                     IndexKind::Text => ("text", IndexNameKindRecord::FullText),
                     IndexKind::Vector => ("vector", IndexNameKindRecord::Vector),
                 };
+                let mut lists = Vec::new();
                 for prop in &stmt.properties {
                     match stmt.index_kind {
                         IndexKind::Property | IndexKind::BTree => {
@@ -2940,13 +2977,17 @@ impl SessionInner {
                         IndexKind::Text => {
                             self.text_index_change(change, &stmt.label, prop, &stmt.options)?;
                         }
-                        IndexKind::Vector => self.vector_index_change(
-                            change,
-                            &stmt.label,
-                            prop,
-                            stmt.options.dimensions,
-                            stmt.options.metric.as_deref(),
-                        )?,
+                        IndexKind::Vector => {
+                            if self.vector_index_change(
+                                change,
+                                &stmt.label,
+                                prop,
+                                stmt.options.dimensions,
+                                stmt.options.metric.as_deref(),
+                            )? {
+                                lists.push(prop.clone());
+                            }
+                        }
                     }
                 }
                 // Each property's index by its name, for SHOW INDEXES and
@@ -2961,10 +3002,11 @@ impl SessionInner {
                         },
                     )));
                 }
-                done(QueryResult::status(format!(
+                let result = QueryResult::status(format!(
                     "Created {} index '{}'",
                     index_type_str, stmt.name
-                )))
+                ));
+                Ok((result, AfterSchemaChange::convert_lists(stmt.label, lists)))
             }
             SchemaStatement::DropIndex { name, if_exists } => {
                 // The definitions of the name, one per property: the active graph's index of
@@ -3783,7 +3825,6 @@ impl SessionInner {
     ) -> Result<()> {
         #[cfg(feature = "vector-index")]
         {
-            use crate::database::index::{convert_vector_lists, vector_index_lists};
             use grafeo_adapters::query::gql::ast::{IndexKind, SchemaStatement};
 
             let targets: Vec<(&str, &str, Option<usize>)> = match cmd {
@@ -3816,38 +3857,55 @@ impl SessionInner {
                     .collect(),
                 _ => return Ok(()),
             };
-            let Some(store) = self.active_lpg_store() else {
-                return Ok(());
-            };
             for (label, property, dimensions) in targets {
-                let lists = vector_index_lists(&*store, label, property, dimensions)?;
-                if lists.is_empty() {
-                    continue;
-                }
-                if self.in_transaction() {
-                    return Err(grafeo_common::utils::error::Error::Transaction(
-                        grafeo_common::utils::error::TransactionError::InvalidState(format!(
-                            "a vector index on :{label}({property}) converts {} lists to vectors, \
-                             which cannot run inside a transaction: create it outside one",
-                            lists.len()
-                        )),
-                    ));
-                }
-                self.write(|writer| convert_vector_lists(writer, property, lists))?;
+                self.convert_vector_lists_on(label, property, dimensions)?;
             }
         }
         let _ = cmd;
         Ok(())
     }
 
-    /// Adds to `change` the put of a vector index of `property` on the nodes
-    /// with `label` in the active graph, built from their vectors (see
-    /// `database::index::vector_index_from_data`).
+    /// Converts the lists of numbers `property` holds on the nodes with
+    /// `label` in the active graph to vectors, for a vector index of
+    /// `dimensions`, as one implicit transaction.
     ///
     /// # Errors
     ///
-    /// The errors of the build, and an error in a build without the
-    /// `vector-index` feature.
+    /// As [`convert_vector_index_lists`](Self::convert_vector_index_lists).
+    #[cfg(all(feature = "gql", feature = "vector-index"))]
+    fn convert_vector_lists_on(
+        &self,
+        label: &str,
+        property: &str,
+        dimensions: Option<usize>,
+    ) -> Result<()> {
+        use crate::database::index::{
+            convert_vector_lists, lists_in_a_transaction, vector_index_lists,
+        };
+
+        let Some(store) = self.active_lpg_store() else {
+            return Ok(());
+        };
+        let lists = vector_index_lists(&*store, label, property, dimensions)?;
+        if lists.is_empty() {
+            return Ok(());
+        }
+        if self.in_transaction() {
+            return Err(lists_in_a_transaction(label, property, lists.len()));
+        }
+        self.write(|writer| convert_vector_lists(writer, property, lists))
+    }
+
+    /// Adds to `change` the put of a vector index of `property` on the nodes
+    /// with `label` in the active graph, built from their vectors (see
+    /// `database::index::vector_index_at`). Whether the build met a list,
+    /// written after the conversion before the statement's hold: it is
+    /// converted once the index is in.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the build, the refusal of a list inside a transaction,
+    /// and an error in a build without the `vector-index` feature.
     #[cfg(feature = "gql")]
     fn vector_index_change(
         &self,
@@ -3856,7 +3914,7 @@ impl SessionInner {
         property: &str,
         dimensions: Option<usize>,
         metric: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         #[cfg(feature = "vector-index")]
         {
             let graph = self.active_lpg_graph_key();
@@ -3867,14 +3925,15 @@ impl SessionInner {
             if let Some(grant) = crate::database::index::reserve_index_build(
                 &store,
                 label,
-                crate::database::index::vector_index_bytes_per_node(
+                grafeo_core::graph::rowgroup::vector_index_bytes_per_node(
                     dimensions,
                     grafeo_core::index::vector::QuantizationType::None,
                 ),
             )? {
                 change.hold(grant);
             }
-            let index = crate::database::index::vector_index_from_data(
+            let mut lists = 0;
+            let index = crate::database::index::vector_index_at(
                 &*store,
                 label,
                 property,
@@ -3883,7 +3942,14 @@ impl SessionInner {
                 None,
                 None,
                 grafeo_core::index::vector::QuantizationType::None,
+                ReadView::latest(),
+                Some(&mut lists),
             )?;
+            if lists > 0 && self.in_transaction() {
+                return Err(crate::database::index::lists_in_a_transaction(
+                    label, property, lists,
+                ));
+            }
             let record = crate::database::index::vector_index_record(
                 graph.as_deref(),
                 label,
@@ -3896,7 +3962,7 @@ impl SessionInner {
                 ),
                 crate::transaction::BuiltIndex::Vector(index),
             );
-            Ok(())
+            Ok(lists > 0)
         }
         #[cfg(not(feature = "vector-index"))]
         {
@@ -4066,7 +4132,7 @@ impl SessionInner {
             if let Some(grant) = crate::database::index::reserve_index_build(
                 &store,
                 label,
-                crate::database::index::TEXT_INDEX_BYTES_PER_NODE,
+                grafeo_core::graph::rowgroup::TEXT_INDEX_BYTES_PER_NODE,
             )? {
                 change.hold(grant);
             }
@@ -5721,6 +5787,7 @@ impl SessionInner {
             .as_ref()
             .map_or_else(Vec::new, |changes| changes.take_schema());
         *self.pending_schema.lock() = None;
+        self.build_indexes_for_new_rules(transaction_id, changes.as_deref());
         // Until `commit.complete()`, the commit holds its writes, readers do
         // not see its epoch, and no other commit or transaction start can
         // run: the versions, events and WAL records below are complete
@@ -7180,7 +7247,7 @@ impl SessionInner {
                 total_time_ms,
                 &grafeo_common::work::take(),
             )
-            .with_warnings(planner.warnings().raised()))
+            .with_warnings(&planner.warnings()))
         }))
     }
 
@@ -7685,8 +7752,10 @@ impl SessionInner {
         value: &Value,
     ) -> Result<Vec<NodeId>> {
         let (view, _pin) = self.read_view()?;
-        self.active_store()
-            .find_nodes_by_property(property, value, view)
+        let store = self.active_store();
+        crate::database::index::with_logged_warnings(|| {
+            store.find_nodes_by_property(property, value, view)
+        })
     }
 
     pub(crate) fn create_property_index(&self, property: &str) -> Result<()> {

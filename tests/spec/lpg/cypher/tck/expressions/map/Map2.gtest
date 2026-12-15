@@ -148,9 +148,6 @@ tests:
 
   # [5] Dynamically access a field is case-sensitive #6
   - name: s5_dynamically_access_a_field_is_case_sensitive_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Map2: [5] Dynamically access a field is case-sensitive #6"
-      issue: "#800"
     query: |
       WITH {null: 'Mats', NULL: 'Pontus'} AS map
       RETURN map['null'] AS result
@@ -162,9 +159,6 @@ tests:
 
   # [5] Dynamically access a field is case-sensitive #7
   - name: s5_dynamically_access_a_field_is_case_sensitive_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Map2: [5] Dynamically access a field is case-sensitive #7"
-      issue: "#800"
     query: |
       WITH {null: 'Mats', NULL: 'Pontus'} AS map
       RETURN map['NULL'] AS result

@@ -1019,8 +1019,9 @@ pub struct TransactionManager {
     #[cfg(feature = "grafeo-file")]
     first_commit_armed: AtomicBool,
     /// The committed changes since the open: one per commit with changes
-    /// (a read-only commit, or one that matched nothing, counts none) and
-    /// one per standalone change. Bumped in the publish turn.
+    /// (a read-only commit, or one that matched nothing, counts none), one
+    /// per standalone change, and one per vector index a first use built.
+    /// Bumped in the publish turn.
     #[cfg(feature = "grafeo-file")]
     change_count: AtomicU64,
     /// The `change_count` the last successful checkpoint covered: with
@@ -1028,10 +1029,15 @@ pub struct TransactionManager {
     /// file lacks.
     #[cfg(feature = "grafeo-file")]
     checkpointed_count: AtomicU64,
-    /// The `change_count` the open's own change made it (see
-    /// [`count_open_change`](Self::count_open_change)), 0 when it made none.
+    /// The `change_count` the database's last own change made it, when only
+    /// such changes came after the last checkpoint (see
+    /// [`count_own_change`](Self::count_own_change)); 0 before the first.
     #[cfg(feature = "grafeo-file")]
-    open_change: AtomicU64,
+    own_changes: AtomicU64,
+    /// Called after each such change: what starts a database's interval
+    /// checkpoints, as no commit does it.
+    #[cfg(feature = "grafeo-file")]
+    own_change_hook: parking_lot::Mutex<Option<FirstCommitHook>>,
     /// Number of currently active transactions (for fast-path conflict skip).
     active_count: AtomicU64,
     /// The open transactions and the claim indexes (see [`Registry`]).
@@ -2124,10 +2130,17 @@ impl TransactionManager {
         false
     }
 
-    /// Clears the first-commit hook.
-    pub(crate) fn clear_first_commit_hook(&self) {
+    /// Sets what [`count_own_change`](Self::count_own_change) calls each
+    /// time, under the rules of a first-commit hook.
+    pub(crate) fn set_own_change_hook(&self, hook: FirstCommitHook) {
+        *self.own_change_hook.lock() = Some(hook);
+    }
+
+    /// Clears the first-commit hook and the own-change hook.
+    pub(crate) fn clear_interval_hooks(&self) {
         *self.first_commit_hook.lock() = None;
         self.first_commit_armed.store(false, Ordering::Release);
+        *self.own_change_hook.lock() = None;
     }
 
     /// Whether a change was committed after the last successful checkpoint
@@ -2137,26 +2150,37 @@ impl TransactionManager {
         self.change_count.load(Ordering::Acquire) > self.checkpointed_count.load(Ordering::Acquire)
     }
 
-    /// Counts a change a completed open made itself: a vector index it
-    /// built from the rows because its file did not give it, which the next
-    /// checkpoint saves (#711). Taken in the publish turn, as a commit counts
-    /// its change.
-    pub(crate) fn count_open_change(&self) {
-        let _turn = self.publish_turn.lock();
-        let count = self.change_count.fetch_add(1, Ordering::AcqRel) + 1;
-        self.open_change.store(count, Ordering::Release);
+    /// Counts a change the database made itself, which the next checkpoint
+    /// saves, and calls the own-change hook: a vector index a first use built
+    /// from the rows because the file did not give it (#711), once it is in
+    /// its store, or what a completed open repaired in what it loaded. Taken
+    /// in the publish turn, as a commit counts its change.
+    pub(crate) fn count_own_change(&self) {
+        {
+            let _turn = self.publish_turn.lock();
+            let only_own = !self.changed_since_checkpoint() || self.only_own_changes();
+            let count = self.change_count.fetch_add(1, Ordering::AcqRel) + 1;
+            if only_own {
+                self.own_changes.store(count, Ordering::Release);
+            }
+        }
+        let hook = self.own_change_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
-    /// Whether the open's own change is the only one no checkpoint covers:
-    /// no commit with changes came after it, and no checkpoint since.
-    pub(crate) fn only_the_open_changed(&self) -> bool {
+    /// Whether every change no checkpoint covers is the database's own: there
+    /// is one, and no commit with changes is among them.
+    pub(crate) fn only_own_changes(&self) -> bool {
         let count = self.change_count.load(Ordering::Acquire);
-        count == self.open_change.load(Ordering::Acquire)
+        count == self.own_changes.load(Ordering::Acquire)
             && count > self.checkpointed_count.load(Ordering::Acquire)
     }
 
-    /// The committed changes counted so far: what a checkpoint taken now
-    /// covers, read while it holds commits off.
+    /// The changes counted so far: what a checkpoint taken now covers, read
+    /// while it holds commits off and before it takes its snapshot (an index
+    /// build counts itself without waiting for the hold).
     pub(crate) fn change_count(&self) -> u64 {
         self.change_count.load(Ordering::Acquire)
     }
@@ -2224,7 +2248,9 @@ impl TransactionManager {
             #[cfg(feature = "grafeo-file")]
             checkpointed_count: AtomicU64::new(0),
             #[cfg(feature = "grafeo-file")]
-            open_change: AtomicU64::new(0),
+            own_changes: AtomicU64::new(0),
+            #[cfg(feature = "grafeo-file")]
+            own_change_hook: parking_lot::Mutex::new(None),
             active_count: AtomicU64::new(0),
             transactions: RwLock::new(registry),
             idle_gate: Mutex::new(()),
@@ -2250,8 +2276,7 @@ impl TransactionManager {
     /// Sets the work that runs once a reader ends (a read pin drops, a
     /// transaction aborts or publishes), with no lock of the manager held:
     /// what was kept for older readers may go then. Set once; later calls
-    /// keep the first.
-    #[cfg(feature = "triple-store")]
+    /// keep the first, so one call takes every store's work.
     pub(crate) fn on_reader_end(&self, work: impl Fn() + Send + Sync + 'static) {
         let _ = self.reads.reader_end.set(ReaderEnd(Box::new(work)));
     }
@@ -3439,6 +3464,21 @@ impl TransactionManager {
         self.commit_refusal.lock().get_or_insert(refusal);
     }
 
+    /// Fails, as a commit does, after a restore whose checkpoint failed: the
+    /// stores hold a state the next open may not find, so no backup chain
+    /// starts from it.
+    #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+    pub(crate) fn check_no_failed_restore(&self) -> Result<()> {
+        let failed = matches!(
+            &*self.commit_refusal.lock(),
+            Some(CommitRefusal::FailedRestore(_))
+        );
+        if failed {
+            return self.check_commits_allowed();
+        }
+        Ok(())
+    }
+
     /// Fails when commits are refused (see
     /// [`refuse_commits`](Self::refuse_commits)).
     fn check_commits_allowed(&self) -> Result<()> {
@@ -3455,8 +3495,8 @@ impl TransactionManager {
             }
             Some(CommitRefusal::FailedRestore(Some(cause))) => Err(Error::from(
                 grafeo_common::utils::error::StorageError::CheckpointOutcomeUnknown(format!(
-                    "a restore whose checkpoint outcome is unknown takes no commits ({cause}): \
-                     reopen the database"
+                    "after a restore whose checkpoint outcome is unknown ({cause}) the database \
+                     takes no commits and no full backups: reopen the database"
                 )),
             )),
         }
@@ -4342,6 +4382,56 @@ mod tests {
         }
     }
 
+    /// The database's own changes are told from commits: alone they are the only
+    /// change, a commit before or after them ends that, and a checkpoint that covers them all
+    /// starts over. One that missed the last leaves it to the next.
+    #[cfg(feature = "grafeo-file")]
+    #[test]
+    fn own_changes_are_told_from_commits() {
+        let mgr = TransactionManager::new();
+        let state = || (mgr.changed_since_checkpoint(), mgr.only_own_changes());
+        assert_eq!(state(), (false, false), "no change");
+        mgr.count_own_change();
+        mgr.count_own_change();
+        assert_eq!(state(), (true, true), "two own changes");
+        let covered = mgr.change_count();
+        mgr.count_own_change();
+        mgr.checkpointed(covered);
+        assert_eq!(state(), (true, true), "the one the checkpoint missed");
+
+        commit_replacing(&mgr, 1);
+        assert_eq!(state(), (true, false), "a commit after them");
+        mgr.count_own_change();
+        assert_eq!(state(), (true, false), "one after a commit");
+        mgr.checkpointed(mgr.change_count());
+        assert_eq!(state(), (false, false), "all covered");
+        mgr.count_own_change();
+        assert_eq!(state(), (true, true), "one after the checkpoint");
+    }
+
+    /// Every own change runs its hook, outside the publish turn (it takes the turn
+    /// itself here), until the interval's hooks are cleared; a commit does not run it.
+    #[cfg(feature = "grafeo-file")]
+    #[test]
+    fn every_own_change_runs_the_hook_until_it_is_cleared() {
+        let mgr = Arc::new(TransactionManager::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        let (manager, counted) = (Arc::downgrade(&mgr), Arc::clone(&runs));
+        mgr.set_own_change_hook(Arc::new(move || {
+            let manager = manager.upgrade().unwrap();
+            drop(manager.publish_turn.try_lock().expect("the turn is over"));
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        mgr.count_own_change();
+        mgr.count_own_change();
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "one each");
+        commit_replacing(&mgr, 1);
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "none for a commit");
+        mgr.clear_interval_hooks();
+        mgr.count_own_change();
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "none once cleared");
+    }
+
     /// An open transaction's snapshot expires once the commits since it began replaced more
     /// than the limit: its next read and its commit fail with `GRAFEO-T012` naming both
     /// numbers, and its snapshot no longer holds the read horizon. Under the limit it reads on.
@@ -4374,8 +4464,6 @@ mod tests {
     #[test]
     fn an_expiry_waits_for_the_read_in_progress() {
         let mgr = TransactionManager::new();
-        // The reader-end work (pruning the RDF overlay) exists with the triple store.
-        #[cfg(feature = "triple-store")]
         let ended = {
             let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counted = Arc::clone(&ended);
@@ -4391,11 +4479,9 @@ mod tests {
         commit_replacing(&mgr, 2000);
         assert_eq!(mgr.read_horizon(), at, "the read in progress holds it");
         expired(mgr.read_in(reader));
-        #[cfg(feature = "triple-store")]
         let before = ended.load(Ordering::Relaxed);
         drop(read);
         assert_eq!(mgr.read_horizon(), mgr.current_epoch());
-        #[cfg(feature = "triple-store")]
         assert_eq!(
             ended.load(Ordering::Relaxed),
             before + 1,

@@ -41,16 +41,20 @@ fn page_holding(path: &Path, needle: &[u8]) -> u64 {
     at - at % 4096
 }
 
-/// Opens `path` read-only and read-write, and asserts that each open fails
-/// with a corruption of that file, at `offset` when one is given, whose
-/// description holds `what`, and that neither open changes the file.
+/// Opens `path` read-only and read-write, and asserts that each open, or
+/// `validate()` after it, fails with a corruption of that file, at `offset`
+/// when one is given, whose description holds `what`, and that neither
+/// changes the file.
 fn assert_both_opens_report(path: &Path, offset: Option<u64>, what: &str) {
     let before = std::fs::read(path).unwrap();
     for (open, result) in [
-        ("read-only", GrafeoDB::open_read_only(path).map(|_| ())),
+        (
+            "read-only",
+            GrafeoDB::open_read_only(path).and_then(|db| db.validate()),
+        ),
         (
             "read-write",
-            GrafeoDB::with_config(Config::persistent(path)).map(|_| ()),
+            GrafeoDB::with_config(Config::persistent(path)).and_then(|db| db.validate()),
         ),
     ] {
         let error = result.expect_err(open);

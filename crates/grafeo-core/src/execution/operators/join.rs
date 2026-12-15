@@ -13,9 +13,7 @@ use std::sync::Arc;
 
 use arcstr::ArcStr;
 use grafeo_common::types::rdf::Term;
-use grafeo_common::types::{
-    Decimal, EdgeId, HashableValue, LogicalType, NodeId, TemporalComparison, Value,
-};
+use grafeo_common::types::{Decimal, HashableValue, LogicalType, TemporalComparison, Value};
 
 use super::{IdKind, Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::{
@@ -250,11 +248,9 @@ impl HashKey {
             // this `f64`.
             Value::Int64(i) => Self::number_key(*i as f64),
             Value::Float64(f) => Self::number_key(*f),
-            // `=` meets a node or an edge with its id (an id column holds
-            // integers), and `=` itself keeps node n and edge n apart.
-            Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id)) => {
-                return key(&Value::Int64(id.cast_signed()));
-            }
+            // A node or an edge equals only itself, never the integer its id is.
+            Value::NodeRef(id) => HashKey::Node(id.as_u64()),
+            Value::EdgeRef(id) => HashKey::Edge(id.as_u64()),
             // A decimal equals the integer and the float of its value.
             Value::Decimal(d) => Self::number_key(d.to_f64()),
             // A string equals only itself, never the number it spells.
@@ -624,7 +620,7 @@ impl HashJoinOperator {
                 let value = chunk
                     .column(column)
                     .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))?
-                    .get_value(row);
+                    .kept_value(row);
                 match value
                     .as_ref()
                     .and_then(|value| HashKey::for_equality_in(value, comparison))
@@ -907,6 +903,10 @@ impl Operator for HashJoinOperator {
 
                 // If we don't have current matches, look them up
                 if self.current_matches.is_empty() && self.current_match_position == 0 {
+                    // A condition may read every build row for one probe row.
+                    if self.residual.is_some() {
+                        crate::execution::deadline::check()?;
+                    }
                     let key = self.extract_key(probe_chunk, probe_row, &self.probe_keys)?;
                     // A NULL value-equality key meets nothing, not even the
                     // NULL keys an outer join keeps on the build side.
@@ -1263,10 +1263,10 @@ impl JoinCondition for EqualityCondition {
     ) -> Result<bool, OperatorError> {
         let left_val = left_chunk
             .column(self.left_column)
-            .and_then(|c| c.get_value(left_row));
+            .and_then(|c| c.kept_value(left_row));
         let right_val = right_chunk
             .column(self.right_column)
-            .and_then(|c| c.get_value(right_row));
+            .and_then(|c| c.kept_value(right_row));
 
         Ok(match (left_val, right_val) {
             (Some(l), Some(r)) => l == r,
@@ -1320,6 +1320,42 @@ impl JoinCondition for CompatibleCondition {
             Some(then) => then.evaluate(left_chunk, left_row, right_chunk, right_row),
             None => Ok(true),
         }
+    }
+}
+
+/// A condition that holds when both rows bind one of the pairs of columns:
+/// SPARQL's MINUS removes a solution only for one that shares a variable with
+/// it (SPARQL 1.1 sec 18.5).
+pub struct BothBindCondition {
+    /// The (left column, right column) pairs of the shared variables.
+    pairs: Vec<(usize, usize)>,
+}
+
+impl BothBindCondition {
+    /// Creates the condition over the column pairs.
+    #[must_use]
+    pub fn new(pairs: Vec<(usize, usize)>) -> Self {
+        Self { pairs }
+    }
+}
+
+impl JoinCondition for BothBindCondition {
+    fn evaluate(
+        &self,
+        left_chunk: &DataChunk,
+        left_row: usize,
+        right_chunk: &DataChunk,
+        right_row: usize,
+    ) -> Result<bool, OperatorError> {
+        let binds = |chunk: &DataChunk, column: usize, row: usize| {
+            chunk
+                .column(column)
+                .and_then(|c| c.get_value(row))
+                .is_some_and(|value| !value.is_null())
+        };
+        Ok(self.pairs.iter().any(|&(left_column, right_column)| {
+            binds(left_chunk, left_column, left_row) && binds(right_chunk, right_column, right_row)
+        }))
     }
 }
 
@@ -1639,6 +1675,7 @@ impl Operator for NestedLoopJoinOperator {
 mod tests {
     use super::*;
     use crate::execution::chunk::DataChunkBuilder;
+    use grafeo_common::types::{EdgeId, NodeId};
 
     /// Mock operator for testing.
     struct MockOperator {
@@ -2271,10 +2308,14 @@ mod tests {
         edges.push_edge_id(EdgeId::new(3));
         assert_eq!(HashKey::from_column(&nodes, 0), Some(node(3)));
         assert_eq!(HashKey::from_column(&edges, 0), Some(edge(3)));
-        // `=` meets a reference and its id, as an id column holds it.
-        assert_eq!(
-            HashKey::for_equality(&Value::NodeRef(NodeId::new(3))),
-            HashKey::for_equality(&Value::Int64(3))
+        let equality = |value: Value| HashKey::for_equality(&value).unwrap();
+        assert_ne!(
+            equality(Value::NodeRef(NodeId::new(3))),
+            equality(Value::Int64(3))
+        );
+        assert_ne!(
+            equality(Value::NodeRef(NodeId::new(3))),
+            equality(Value::EdgeRef(EdgeId::new(3)))
         );
     }
 

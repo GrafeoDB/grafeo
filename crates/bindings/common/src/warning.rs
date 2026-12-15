@@ -56,7 +56,7 @@ pub fn of_result(result: &QueryResult) -> Vec<Warning> {
 /// `OwnedResultStream::warning_sink`).
 #[must_use]
 pub fn of_sink(sink: &WarningSink) -> Vec<Warning> {
-    of_warnings(&sink.raised().to_query_warnings())
+    of_warnings(&sink.to_query_warnings())
 }
 
 /// `warnings` as a binding shows them, in their order.

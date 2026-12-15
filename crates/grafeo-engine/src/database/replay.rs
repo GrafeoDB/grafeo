@@ -36,7 +36,6 @@ use grafeo_core::graph::rdf::RdfStore;
 use grafeo_core::graph::rowgroup::RowGroupStore;
 use grafeo_storage::wal::{ScanEnd, ScanOptions, WalScan};
 
-use super::catalog_section::GraphIndexes;
 use super::root_store::RootStore;
 use super::standalone::{self, Applying};
 use crate::catalog::Catalog;
@@ -75,9 +74,6 @@ pub(crate) struct Targets<'a, S: RootStore = RowGroupStore> {
     pub(crate) rdf: &'a RdfStore,
     /// The catalog.
     pub(crate) catalog: &'a Catalog,
-    /// The vector and text indexes the replayed index records put, built
-    /// once the data is loaded.
-    pub(crate) unbuilt: &'a mut Vec<GraphIndexes>,
     /// The transaction manager whose history records each group's time;
     /// `None` records nothing.
     pub(crate) history: Option<&'a crate::transaction::TransactionManager>,
@@ -97,7 +93,7 @@ pub(crate) struct Targets<'a, S: RootStore = RowGroupStore> {
 pub(crate) fn replay<S: RootStore>(
     dir: &Path,
     options: ScanOptions,
-    targets: &mut Targets<'_, S>,
+    targets: &Targets<'_, S>,
 ) -> Result<Replayed> {
     let mut scan = WalScan::open(dir, options).map_err(Error::from)?;
     let mut groups = 0;
@@ -231,7 +227,7 @@ fn apply_creates<S: RootStore>(
 fn apply_record<S: RootStore>(
     record: LogRecord,
     epoch: EpochId,
-    targets: &mut Targets<'_, S>,
+    targets: &Targets<'_, S>,
     rdf: &mut RdfGroup,
 ) -> Result<()> {
     match record {
@@ -352,15 +348,13 @@ impl RdfGroup {
 
 /// Applies a logged standalone op, other than an RDF graph operation, as the
 /// statement that logged it did.
-fn apply_standalone<S: RootStore>(op: &StandaloneOp, targets: &mut Targets<'_, S>) -> Result<()> {
+fn apply_standalone<S: RootStore>(op: &StandaloneOp, targets: &Targets<'_, S>) -> Result<()> {
     standalone::apply(
         op,
         None,
         Some(targets.store),
         targets.catalog,
-        &mut Applying::Replay {
-            unbuilt: targets.unbuilt,
-        },
+        Applying::Replay,
     )
 }
 
@@ -404,7 +398,6 @@ pub(crate) fn replay_into_backend(
     let mut scan = WalScan::open(dir, options).map_err(Error::from)?;
     let mut last_epoch = EpochId::INITIAL;
     let mut clock = None;
-    let mut unbuilt = Vec::new();
     while let Some(mut group) = scan.next_group().map_err(Error::from)? {
         let start = group.start_lsn();
         let failed = |reason: String| {
@@ -465,16 +458,10 @@ pub(crate) fn replay_into_backend(
                             .map_err(|error| failed(error.to_string()))?;
                     }
                 }
-                LogRecord::Standalone(op) => standalone::apply::<RowGroupStore>(
-                    &op,
-                    None,
-                    None,
-                    catalog,
-                    &mut Applying::Replay {
-                        unbuilt: &mut unbuilt,
-                    },
-                )
-                .map_err(|error| failed(error.to_string()))?,
+                LogRecord::Standalone(op) => {
+                    standalone::apply::<RowGroupStore>(&op, None, None, catalog, Applying::Replay)
+                        .map_err(|error| failed(error.to_string()))?;
+                }
                 other => {
                     return Err(failed(format!(
                         "a database on a backend of its own logs no {}",
@@ -600,16 +587,14 @@ mod tests {
     ) -> grafeo_common::utils::error::Result<Replayed> {
         #[cfg(feature = "triple-store")]
         let rdf = grafeo_core::graph::rdf::RdfStore::new();
-        let mut unbuilt = Vec::new();
         replay(
             dir,
             ScanOptions::new(DATABASE, from_lsn),
-            &mut Targets {
+            &Targets {
                 store,
                 #[cfg(feature = "triple-store")]
                 rdf: &rdf,
                 catalog,
-                unbuilt: &mut unbuilt,
                 history: None,
             },
         )
@@ -822,15 +807,13 @@ mod tests {
         }
         let store = Arc::new(RowGroupStore::new());
         let rdf = RdfStore::new();
-        let mut unbuilt = Vec::new();
         replay(
             dir.path(),
             ScanOptions::new(DATABASE, 0),
-            &mut Targets {
+            &Targets {
                 store: &store,
                 rdf: &rdf,
                 catalog: &Catalog::new(),
-                unbuilt: &mut unbuilt,
                 history: None,
             },
         )
@@ -976,15 +959,13 @@ mod tests {
             }
             let store = Arc::new(RowGroupStore::new());
             let rdf = RdfStore::new();
-            let mut unbuilt = Vec::new();
             let replayed = replay(
                 dir.path(),
                 ScanOptions::new(DATABASE, 0),
-                &mut Targets {
+                &Targets {
                     store: &store,
                     rdf: &rdf,
                     catalog: &Catalog::new(),
-                    unbuilt: &mut unbuilt,
                     history: None,
                 },
             )

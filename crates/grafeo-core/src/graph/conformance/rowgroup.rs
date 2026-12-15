@@ -85,7 +85,7 @@ mod indexed {
     fn indexed_store() -> RowGroupStore {
         let store = RowGroupStore::new();
         for key in ["name", "age", "city"] {
-            store.create_property_index(key);
+            store.create_property_index(key).unwrap();
         }
         store
     }
@@ -253,14 +253,17 @@ mod cases {
             )?;
         }
         same(
+            &store.vectors_with_versions(),
+            &Vec::new(),
+            "no vector holds a version after the replayed value and label writes",
+        )?;
+        // The store lists the vectors where a replayed write left a column's
+        // bound stale, and a collect takes them off the list.
+        store.collect(store.current_epoch());
+        same(
             &store.version_bytes(),
             &bytes,
-            "the version bytes after the replayed writes",
-        )?;
-        same(
-            &store.stamped_vectors(),
-            &0,
-            "no vector holds stamps after the replayed value and label writes",
+            "the version bytes after the replayed writes and a collect",
         )
     }
 }

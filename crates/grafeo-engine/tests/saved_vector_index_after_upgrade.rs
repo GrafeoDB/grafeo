@@ -1,12 +1,13 @@
-//! An open that builds a vector index its file did not give (#711) counts the build as a
-//! change, so the next read-write close saves the index and the open after it loads it. The
-//! file may come from 0.6.3 or earlier, or hold a saved index that is damaged, of another epoch
-//! or of another definition. An open whose indexes all loaded writes nothing at its close, a
-//! read-only open never writes, and neither does an open that fails. Once a read meets damage in
-//! the file, the close leaves the built index unsaved; a write the user makes is saved as always.
+//! A vector index its file did not give (#711) is built at its first use after the open (#713),
+//! which counts as a change, so the next read-write close saves the index and the open after it
+//! loads it. The file may come from 0.6.3 or earlier, or hold a saved index that is damaged, of
+//! another epoch or of another definition. A close after no use of such an index, or after an
+//! open whose indexes all loaded, writes nothing; a read-only open never writes, and neither
+//! does an open that fails. Once a read meets damage in the rows, the close leaves the built
+//! index unsaved; a write the user makes is saved as always.
 //!
 //! "Loaded" is observed through that rule: after the close that saved the index, a read-write
-//! open, a search and a close leave the file byte for byte as it was, which an open that built
+//! open, a search and a close leave the file byte for byte as it was, which a search that built
 //! the index would not.
 //!
 //! `tests/fixtures/released/0.6.3/vectors.grafeo` was written by the 0.6.3 wheel from PyPI:
@@ -35,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use grafeo_common::storage::SectionType;
 use grafeo_common::storage::catalog_record::IndexKindRecord;
+use grafeo_common::types::NodeId;
 use grafeo_core::graph::rowgroup::saved::{
     SavedDefinition, SavedMeta, encode_meta, read_meta, read_vector_index,
 };
@@ -45,6 +47,8 @@ use grafeo_engine::{Config, GrafeoDB};
 use grafeo_storage::file::GrafeoFileManager;
 use grafeo_storage::file::v3::ImageReader;
 
+#[cfg(feature = "testing-residency")]
+use crate::common::chunks::{self, column_chunk};
 use crate::common::rewrite::rewrite_section;
 
 /// The file 0.6.3 wrote: 50 docs, and a vector index on `:Doc(emb)` of 3 dimensions.
@@ -104,11 +108,10 @@ fn read_write_round(path: &Path) -> Vec<Vec<u64>> {
     found
 }
 
-/// The version of the `VectorStore` section of the file at `path` and the indexes its
+/// The version of the `VectorStore` section of `manager`'s active image and the indexes its
 /// metadata names, if it holds one this build reads.
-fn saved_section(path: &Path) -> Option<(u8, usize)> {
-    let manager = GrafeoFileManager::open_read_only(path, None).unwrap();
-    let section = manager
+fn section_of(manager: &GrafeoFileManager) -> Option<(u8, usize)> {
+    manager
         .read_image(|image| {
             Ok(match image.section_source(SectionType::VectorStore) {
                 Some(source) if source.section_version() == 4 => {
@@ -118,9 +121,23 @@ fn saved_section(path: &Path) -> Option<(u8, usize)> {
                 None => None,
             })
         })
-        .unwrap();
+        .unwrap()
+}
+
+/// [`section_of`] the closed file at `path`.
+fn saved_section(path: &Path) -> Option<(u8, usize)> {
+    let manager = GrafeoFileManager::open_read_only(path, None).unwrap();
+    let section = section_of(&manager);
     manager.close().unwrap();
     section
+}
+
+/// [`section_of`] the file of the open `db`.
+#[cfg(feature = "testing-statement-injection")]
+fn saved_in(db: &GrafeoDB) -> Option<(u8, usize)> {
+    #[expect(deprecated, reason = "the image is the manager's alone")]
+    let manager = db.file_manager().expect("a database with a file");
+    section_of(&manager)
 }
 
 /// Asserts the file at `path` loads its vector indexes: a read-write open finds `found` and
@@ -130,7 +147,7 @@ fn assert_loads(path: &Path, found: &[Vec<u64>], case: &str) {
     assert_eq!(read_write_round(path), found, "{case}: the searches");
     assert!(
         std::fs::read(path).unwrap() == before,
-        "{case}: the close wrote, so the open built an index the file should have given"
+        "{case}: the close wrote, so the search built an index the file should have given"
     );
 }
 
@@ -189,8 +206,8 @@ fn write_docs(path: &Path, alt: bool) {
     db.close().unwrap();
 }
 
-/// The forms of `:Doc(emb)` built from the rows [`write_docs`] leaves, as an open builds an
-/// index it cannot restore.
+/// The forms of `:Doc(emb)` built from the rows [`write_docs`] leaves, as the first use builds
+/// an index the open could not restore.
 fn built_from_the_rows() -> BTreeMap<u64, SavedNode> {
     let built = GrafeoDB::new_in_memory();
     insert_docs(&built);
@@ -229,12 +246,18 @@ fn position_of(path: &Path, property: &str) -> usize {
 /// The forms the saved index at `position` of the file at `path` holds, and its links per
 /// node, read with every check of the format.
 fn saved_forms(path: &Path, position: usize) -> BTreeMap<u64, SavedNode> {
+    read_saved(path, position).0
+}
+
+/// [`saved_forms`], of an index of 3 dimensions by euclidean distance, and the nodes the index
+/// lists as no longer what their rows say.
+pub(crate) fn read_saved(path: &Path, position: usize) -> (BTreeMap<u64, SavedNode>, Vec<NodeId>) {
     let manager = GrafeoFileManager::open_read_only(path, None).unwrap();
     let index = VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
         3,
         DistanceMetric::Euclidean,
     )));
-    manager
+    let listed = manager
         .read_image(|image| {
             let source = image
                 .section_source(SectionType::VectorStore)
@@ -245,10 +268,12 @@ fn saved_forms(path: &Path, position: usize) -> BTreeMap<u64, SavedNode> {
         .unwrap();
     manager.close().unwrap();
     let hnsw = index.hnsw();
-    hnsw.member_ids()
+    let forms = hnsw
+        .member_ids()
         .into_iter()
         .map(|id| (id.as_u64(), hnsw.saved_form(id).expect("a member")))
-        .collect()
+        .collect();
+    (forms, listed)
 }
 
 /// The `m` the saved definition at `position` of the file at `path` names.
@@ -320,8 +345,51 @@ fn rewrite_vector_meta(path: &Path, change: impl FnOnce(&mut SavedMeta)) {
     });
 }
 
-/// A file 0.6.3 wrote holds no saved index this build reads: the first read-write open builds
-/// it, and its close saves it with nothing else written; the open after that loads it.
+/// A read-write open and close of a file 0.6.3 wrote, with no use of its vector index, builds
+/// nothing and writes nothing, also when its nodes are read.
+#[test]
+fn an_open_without_a_search_builds_and_writes_nothing() {
+    let (_dir, path) = released();
+    let before = std::fs::read(&path).unwrap();
+    let db = open(&path);
+    assert_eq!(
+        db.execute("MATCH (d:Doc) RETURN count(d)").unwrap().rows()[0][0],
+        grafeo_common::types::Value::Int64(50)
+    );
+    db.close().unwrap();
+    assert!(std::fs::read(&path).unwrap() == before, "the close wrote");
+}
+
+/// A first use that builds the index while a checkpoint writes an image taken before it: the
+/// checkpoint's file lacks the index, and the close after it saves it, as the only change left.
+#[cfg(feature = "testing-statement-injection")]
+#[test]
+fn an_index_built_while_a_checkpoint_runs_is_saved_by_the_close() {
+    let (_dir, path) = released();
+    let db = open(&path);
+    db.execute("INSERT (:City {name: 'Prague'})").unwrap();
+    let store = db.store().unwrap();
+    let built = std::rc::Rc::new(std::cell::Cell::new(0));
+    let members = std::rc::Rc::clone(&built);
+    grafeo_common::testing::commit_hook::during_next_checkpoint(move || {
+        let index = store.get_vector_index("Doc", "emb").expect("the index");
+        members.set(index.len());
+    });
+    db.wal_checkpoint().unwrap();
+    assert_eq!(built.get(), 50, "built inside the checkpoint");
+    assert!(
+        !matches!(saved_in(&db), Some((4, 1..))),
+        "the image was taken before the build: {:?}",
+        saved_in(&db)
+    );
+    let found = searches(&db, "emb");
+    db.close().unwrap();
+    assert_eq!(saved_section(&path), Some((4, 1)), "the close saved it");
+    assert_loads(&path, &found, "after the close");
+}
+
+/// The first use in a file 0.6.3 wrote, which holds no saved index this build reads, builds the
+/// index, and the close saves it with nothing else written; the open after that loads it.
 #[test]
 fn a_released_file_saves_its_vector_index_at_the_first_read_write_close() {
     let (_dir, path) = released();
@@ -339,7 +407,7 @@ fn a_released_file_saves_its_vector_index_at_the_first_read_write_close() {
     assert_loads(&path, &found, "after the first close");
 }
 
-/// A read-only open of a file 0.6.3 wrote builds its index and writes nothing.
+/// A search in a read-only open of a file 0.6.3 wrote builds its index, and nothing is written.
 #[test]
 fn a_read_only_open_of_a_released_file_writes_nothing() {
     let (dir, path) = released();
@@ -467,7 +535,7 @@ fn last_entry(path: &Path) -> grafeo_storage::file::v3::directory::DirectoryEntr
 }
 
 /// A released file whose last chunk is damaged on disk is refused, read-only and read-write,
-/// and neither open writes it: the read-write open built the index before it met the damage.
+/// and neither open writes it.
 #[test]
 fn a_released_file_with_a_damaged_later_chunk_is_refused_and_left_as_it_was() {
     let (_dir, path) = released();
@@ -499,57 +567,49 @@ fn a_released_file_with_a_damaged_later_chunk_is_refused_and_left_as_it_was() {
     );
 }
 
-/// The two ways a read after the open meets damage in the saved index. Both are refused as an
-/// `Error::Corruption` naming the file, which keeps the close from saving what the open built.
+/// The two ways a read after the open meets damage in the rows. Both are refused as an
+/// `Error::Corruption` naming the file, which keeps the close from saving the index a search
+/// built.
+#[cfg(feature = "testing-residency")]
 #[derive(Clone, Copy, Debug)]
 enum Damage {
-    /// A piece damaged on disk, which its checksum sees.
+    /// A column's chunk damaged on disk, which its checksum sees.
     OnDisk,
-    /// A piece cut to half and written again behind a recomputed checksum: it fetches, and the
-    /// format's reader refuses its bytes.
+    /// A column's chunk cut to half and written again behind a recomputed checksum: it fetches, and
+    /// the format's reader refuses its bytes.
     Undecodable,
 }
 
+#[cfg(feature = "testing-residency")]
 const DAMAGES: [Damage; 2] = [Damage::OnDisk, Damage::Undecodable];
 
 /// A file whose saved index is of another epoch, so the open reads only its metadata chunk and
-/// builds the index from the rows, holding `damage` in a piece of the saved index.
+/// the first use builds the index from the rows, holding `damage` in the values of `alt`, which
+/// neither reads.
+#[cfg(feature = "testing-residency")]
 fn file_with(damage: Damage) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("docs.grafeo");
     write_docs(&path, false);
     rewrite_vector_meta(&path, |meta| meta.epoch += 1);
+    let db = GrafeoDB::open_read_only(&path).unwrap();
+    let (alt, place) = column_chunk(&db, NodeId::new(0), "alt");
+    db.close().unwrap();
     match damage {
-        Damage::OnDisk => damage_a_piece_on_disk(&path),
-        Damage::Undecodable => rewrite_section(&path, SectionType::VectorStore, |section| {
-            let piece = &mut section.chunks.first_mut().expect("a piece, first").1;
-            piece.truncate(piece.len() / 2);
+        Damage::OnDisk => chunks::damage(&path, place),
+        Damage::Undecodable => rewrite_section(&path, SectionType::LpgStore, |section| {
+            let mut chunks = section.chunks.iter_mut();
+            let (_, values) = chunks.find(|(meta, _)| *meta == alt).expect("its chunk");
+            values.truncate(values.len() / 2);
         }),
     }
     (dir, path)
 }
 
-/// Reads the saved index through the file's own read path after the open, with the format's
-/// reader, and meets `damage`: a corruption that names the file.
+/// Runs a query that meets `damage`: a corruption that names the file.
+#[cfg(feature = "testing-residency")]
 fn meet(db: &GrafeoDB, path: &Path, damage: Damage) {
-    #[expect(
-        deprecated,
-        reason = "the read path of the file is the manager's alone"
-    )]
-    let manager = db.file_manager().expect("a database with a file");
-    let index = VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
-        3,
-        DistanceMetric::Euclidean,
-    )));
-    let error = manager
-        .read_image(|image| {
-            let source = image
-                .section_source(SectionType::VectorStore)
-                .expect("a VectorStore section");
-            let meta = read_meta(source.as_ref())?;
-            read_vector_index(source.as_ref(), &meta.indexes[0], &index, None)
-        })
-        .unwrap_err();
+    let error = db.execute("MATCH (d:Doc) RETURN d.alt").unwrap_err();
     let grafeo_common::utils::error::Error::Corruption(corruption) = &error else {
         panic!("{damage:?}: a corruption, not {error:?}")
     };
@@ -560,8 +620,9 @@ fn meet(db: &GrafeoDB, path: &Path, damage: Damage) {
     );
 }
 
-/// An open that builds the index; damage met at a read after the open, either way, keeps the
-/// close from saving it, so the file stays byte for byte as it was.
+/// Damage met at a read after a search built the index, either way, keeps the close from saving
+/// it, so the file stays byte for byte as it was.
+#[cfg(feature = "testing-residency")]
 #[test]
 fn damage_met_at_a_read_keeps_the_close_from_saving_the_built_index() {
     let saved: Vec<Damage> = DAMAGES
@@ -584,15 +645,15 @@ fn damage_met_at_a_read_keeps_the_close_from_saving_the_built_index() {
 }
 
 /// After a read meets damage, either way, a write the user makes still reaches the file at
-/// the close, as any write does.
+/// the close, as any write does that leaves the damaged values alone.
+#[cfg(feature = "testing-residency")]
 #[test]
 fn after_damage_a_write_still_reaches_the_file() {
     for damage in DAMAGES {
         let (_dir, path) = file_with(damage);
         let db = open(&path);
         meet(&db, &path, damage);
-        db.execute("INSERT (:Doc {n: 1000, emb: vector([1.0, 2.0, 3.0])})")
-            .unwrap();
+        db.execute("MATCH (d:Doc {n: 1}) SET d.n = 1000").unwrap();
         db.close().unwrap();
         drop(db);
         let reopened = GrafeoDB::open_read_only(&path).unwrap();
@@ -607,8 +668,41 @@ fn after_damage_a_write_still_reaches_the_file() {
     }
 }
 
-/// An open that fails, at any point failure injection reaches, leaves the file as it was,
-/// although it may have built the index before it failed.
+/// A new row beside damaged ones makes the close write their whole row group again, which it cannot
+/// read: the close fails with the damage and keeps the image it found, never one without the
+/// damaged values. The row stays in the WAL, and every open after it has it.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_new_row_beside_damaged_ones_stays_in_the_wal() {
+    for damage in DAMAGES {
+        let (_dir, path) = file_with(damage);
+        let db = open(&path);
+        let opened = iteration(&db);
+        db.execute("INSERT (:Doc {n: 1000, emb: vector([1.0, 2.0, 3.0])})")
+            .unwrap();
+        let error = db
+            .close()
+            .expect_err("the damaged values cannot be written");
+        assert_eq!(
+            error.error_code(),
+            grafeo_common::utils::error::ErrorCode::StorageCorrupted,
+            "{damage:?}: {error}"
+        );
+        drop(db);
+        for _ in 0..2 {
+            let db = GrafeoDB::open_read_only(&path).unwrap();
+            assert_eq!(iteration(&db), opened, "{damage:?}: the image");
+            let found = db
+                .execute("MATCH (d:Doc {n: 1000}) RETURN count(d)")
+                .unwrap();
+            assert_eq!(format!("{:?}", found.rows()), "[[Int64(1)]]", "{damage:?}");
+            meet(&db, &path, damage);
+            db.close().unwrap();
+        }
+    }
+}
+
+/// An open that fails, at any point failure injection reaches, leaves the file as it was.
 #[cfg(feature = "testing-crash-injection")]
 #[test]
 fn an_open_that_fails_anywhere_leaves_the_file_as_it_was() {
@@ -654,8 +748,8 @@ fn copy_database(from: &Path, to: &Path) {
 }
 
 /// A database 0.5.44 wrote, a single file or a WAL directory, is migrated by its first
-/// read-write open, which builds its vector index from the rows; the close saves the index, and
-/// the open after that loads it. The file keeps the index's Euclidean distance; a WAL record of
+/// read-write open, and the first search builds its vector index from the rows; the close saves
+/// the index, and the open after that loads it. The file keeps the index's Euclidean distance; a WAL record of
 /// 0.5.x holds none, so the directory's index has the default, cosine.
 #[test]
 fn a_migrated_0_5_database_saves_its_vector_index_at_the_close() {
@@ -757,7 +851,8 @@ fn wait_until(what: &str, condition: impl Fn() -> bool) {
 }
 
 /// Opens the file at the path it is given with a short interval, with or without a WAL as it
-/// is told, makes no change, waits for a checkpoint and ends with no close, as a crash does.
+/// is told, searches, makes no change, waits for a checkpoint and ends with no close, as a
+/// crash does.
 #[test]
 fn interval_child() {
     let (Some(path), Some(wal)) = (
@@ -768,6 +863,7 @@ fn interval_child() {
     };
     let db = open_with_interval(Path::new(&path), wal == "wal");
     let opened = iteration(&db);
+    searches(&db, "emb");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while iteration(&db) == opened {
         if std::time::Instant::now() > deadline {
@@ -778,11 +874,11 @@ fn interval_child() {
     std::process::exit(0);
 }
 
-/// With an interval, the index an open built from the rows is a change the next tick saves, as
+/// With an interval, the index a search built from the rows is a change the next tick saves, as
 /// it saves a commit's, with or without a WAL: after a crash with no write and no close, the
 /// reopen loads it.
 #[test]
-fn an_interval_saves_the_index_the_open_built() {
+fn an_interval_saves_the_index_a_search_built() {
     for wal in WITH_A_WAL {
         let (_dir, path) = released();
         let mut child = grafeo_common::child_test!("interval_child");
@@ -793,7 +889,7 @@ fn an_interval_saves_the_index_the_open_built() {
         match status.code() {
             Some(0) => {}
             Some(NO_INTERVAL_CHECKPOINT) => {
-                panic!("WAL {wal}: no interval checkpoint within 20 s of the open")
+                panic!("WAL {wal}: no interval checkpoint within 20 s of the search")
             }
             _ => panic!("WAL {wal}: the child failed: {status}"),
         }
@@ -809,11 +905,36 @@ fn an_interval_saves_the_index_the_open_built() {
     }
 }
 
-/// After a read met damage, an interval whose only change to save is the open's own build
-/// writes nothing, with or without a WAL, and the close saves nothing either.
-#[cfg(feature = "testing-crash-injection")]
+/// An interval set after a search built the index saves it, with or without a WAL.
 #[test]
-fn after_damage_an_interval_saves_nothing_the_open_built() {
+fn an_interval_set_after_the_search_saves_the_index() {
+    use grafeo_engine::admin::CheckpointTriggers;
+
+    for wal in WITH_A_WAL {
+        let (_dir, path) = released();
+        let db = GrafeoDB::with_config(if wal {
+            Config::persistent(&path)
+        } else {
+            Config::persistent(&path).without_wal()
+        })
+        .unwrap();
+        let opened = iteration(&db);
+        searches(&db, "emb");
+        assert_eq!(iteration(&db), opened, "WAL {wal}: no interval yet");
+        db.set_checkpoint_triggers(CheckpointTriggers::none().with_interval(INTERVAL))
+            .unwrap();
+        wait_until(&format!("WAL {wal}: a checkpoint"), || {
+            iteration(&db) > opened
+        });
+        db.close().unwrap();
+    }
+}
+
+/// After a read met damage, an interval whose only change to save is an index a search built
+/// writes nothing, with or without a WAL, and the close saves nothing either.
+#[cfg(all(feature = "testing-crash-injection", feature = "testing-residency"))]
+#[test]
+fn after_damage_an_interval_saves_nothing_a_search_built() {
     use grafeo_engine::admin::CheckpointTriggers;
 
     for wal in WITH_A_WAL {
@@ -825,6 +946,7 @@ fn after_damage_an_interval_saves_nothing_the_open_built() {
             Config::persistent(&path).without_wal()
         })
         .unwrap();
+        searches(&db, "emb");
         meet(&db, &path, Damage::OnDisk);
         let opened = iteration(&db);
         db.set_checkpoint_triggers(CheckpointTriggers::none().with_interval(INTERVAL))
@@ -847,6 +969,7 @@ fn after_damage_an_interval_saves_nothing_the_open_built() {
 }
 
 /// After a read met damage, a write makes the next tick checkpoint, with or without a WAL.
+#[cfg(feature = "testing-residency")]
 #[test]
 fn after_damage_a_write_makes_the_interval_checkpoint() {
     use grafeo_engine::admin::CheckpointTriggers;
@@ -860,8 +983,7 @@ fn after_damage_a_write_makes_the_interval_checkpoint() {
         })
         .unwrap();
         meet(&db, &path, Damage::OnDisk);
-        db.execute("INSERT (:Doc {n: 1000, emb: vector([1.0, 2.0, 3.0])})")
-            .unwrap();
+        db.execute("MATCH (d:Doc {n: 1}) SET d.n = 1000").unwrap();
         let opened = iteration(&db);
         db.set_checkpoint_triggers(CheckpointTriggers::none().with_interval(INTERVAL))
             .unwrap();

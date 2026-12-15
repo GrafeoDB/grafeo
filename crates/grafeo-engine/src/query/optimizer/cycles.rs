@@ -99,7 +99,7 @@ fn close(
         checks.push(same(&expand.to_variable, target));
     }
     // A variable-length hop binds a list of edges, which compares as a list.
-    let edge_list = expand.is_variable_length();
+    let edge_list = !expand.binds_one_edge();
     if let Some(edge) = &mut expand.edge_variable
         && bound.contains(edge.as_str())
     {

@@ -619,8 +619,12 @@ class GrafeoDB implements Finalizable {
 
   /// What the open had to say, each with `code`, `message` and `context`:
   /// `MEMORY_LIMIT_PASSED` when the data passes the memory limit (reads work,
-  /// writes that need memory throw `GRAFEO-S001`), `MEMORY_DETECTION_FALLBACK`
-  /// and `GRAPH_TYPE_NOT_BOUND`. Empty for a clean open.
+  /// writes that need memory throw `GRAFEO-S001`), `MEMORY_DETECTION_FALLBACK`,
+  /// `GRAPH_TYPE_NOT_BOUND`, `DELETED_EDGES_LEFT_OUT` (a file of 0.6.3 or
+  /// earlier held deleted edges in part, and the open repaired them),
+  /// `DAMAGED_STATISTICS` (counts or value ranges in the file are damaged; the
+  /// data is whole) and `UNREADABLE_CURSOR` (a salvaging open could not read a
+  /// cursor of the WAL; the log moved past it). Empty for a clean open.
   List<Map<String, dynamic>> openWarnings() {
     _checkOpen();
     final ptr = _bindings.grafeoOpenWarnings(_handle);

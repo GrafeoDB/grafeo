@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn seeks_the_equal_forms_of_a_property_value() {
         let store = Arc::new(RowGroupStore::new());
-        store.create_property_index("id");
+        store.create_property_index("id").unwrap();
         let as_int = store.create_node(&["Doc"]);
         store.set_node_property(as_int, "id", Value::Int64(42));
         let as_float = store.create_node(&["Doc"]);

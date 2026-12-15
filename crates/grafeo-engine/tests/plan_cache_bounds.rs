@@ -378,38 +378,41 @@ mod generation {
     }
 
     /// Committed DDL, a restore, `clear_plan_cache` and a statistics move: each moves the
-    /// generation, counts one invalidation, and the next run plans again with the same answer.
+    /// generation, counts one invalidation, and the next run plans again with the same answer. A
+    /// restore leaves the index to its first use, that run, which builds it: one more, as the plan
+    /// was made while the index waited.
     #[test]
     fn each_source_moves_the_generation_and_the_next_run_replans() {
         type Source = fn(&GrafeoDB);
-        let sources: [(&str, Source); 4] = [
-            ("a committed index", |db| {
+        let sources: [(&str, u64, Source); 4] = [
+            ("a committed index", 1, |db| {
                 db.create_property_index("name").unwrap();
             }),
-            ("a restore", |db| {
+            ("a restore", 2, |db| {
                 let snapshot = db.export_snapshot().unwrap();
                 db.restore_snapshot(&snapshot).unwrap();
             }),
-            ("clear_plan_cache", GrafeoDB::clear_plan_cache),
-            ("a label from 0 to 5,000", |db| {
+            ("clear_plan_cache", 1, GrafeoDB::clear_plan_cache),
+            ("a label from 0 to 5,000", 1, |db| {
                 db.execute("UNWIND range(1, 5000) AS i INSERT (:Admin {i: i})")
                     .unwrap();
             }),
         ];
         let db = people();
-        for (source, apply) in sources {
+        for (source, moves, apply) in sources {
             db.execute(QUERY).unwrap();
             assert!(cached(&db, QUERY), "{source}: warm");
             let (moved, cleared) = (generation(&db), invalidations(&db));
             apply(&db);
             assert!(generation(&db) > moved, "{source}: the generation moves");
             assert!(!cached(&db, QUERY), "{source}: the next run plans again");
+            assert_eq!(alix(&db), vec![vec![Value::from("Alix")]], "{source}");
             assert_eq!(
                 invalidations(&db),
-                cleared + 1,
-                "{source}: one invalidation"
+                cleared + moves,
+                "{source}: its invalidations"
             );
-            assert_eq!(alix(&db), vec![vec![Value::from("Alix")]], "{source}");
+            assert!(cached(&db, QUERY), "{source}: then the plan stays");
         }
         assert!(explain(&db, QUERY).contains("[index:"), "the index is used");
     }

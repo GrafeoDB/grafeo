@@ -64,6 +64,32 @@ tests:
       rows:
         - [2, true]
 
+  # A blank node in an INSERT template is a new node in each solution and one node within it
+  # (SPARQL 1.1 Update, 3.1.3); triples with one were skipped.
+  - name: a_blank_node_in_an_insert_template_is_new_in_each_solution
+    setup:
+      - |
+        INSERT { ?p <http://ex.org/address> _:a . _:a <http://ex.org/city> ?c . [] <http://ex.org/of> ?p }
+        WHERE { VALUES (?p ?c) { (<http://ex.org/alix> "Amsterdam") (<http://ex.org/gus> "Berlin") } }
+    query: |
+      SELECT ?p ?c (isBlank(?a) AS ?b) WHERE {
+        ?p <http://ex.org/address> ?a . ?a <http://ex.org/city> ?c . ?o <http://ex.org/of> ?p
+        FILTER(isBlank(?o) && ?o != ?a)
+      }
+    expect:
+      columns: [p, c, b]
+      rows:
+        - [http://ex.org/alix, Amsterdam, true]
+        - [http://ex.org/gus, Berlin, true]
+
+  - name: an_insert_template_with_a_blank_node_and_an_empty_where_writes_one_node
+    setup:
+      - "INSERT { _:b <http://ex.org/name> \"Richard\" } WHERE {}"
+    query: "SELECT (COUNT(DISTINCT ?s) AS ?c) (SAMPLE(isBlank(?s)) AS ?b) WHERE { ?s <http://ex.org/name> ?n }"
+    expect:
+      rows:
+        - [1, true]
+
   # ---------------------------------------------------------------------------
   # Quoted triples (SPARQL 1.2) are not supported, and say so
   # ---------------------------------------------------------------------------

@@ -115,8 +115,8 @@ use crate::query::plan::CallProcedureOp;
 use crate::query::plan::TextScanOp;
 use crate::query::plan::{
     AddLabelOp, AggregateFunction as LogicalAggregateFunction, AggregateOp, AntiJoinOp, ApplyOp,
-    BinaryOp, CreateEdgeOp, CreateElement, CreateNodeOp, CreateOp, DeleteEdgeOp, DeleteNodeOp,
-    DistinctOp, EntityKind as LogicalEntityKind, ExceptOp, ExpandDirection, ExpandOp, FilterOp,
+    BinaryOp, CreateEdgeOp, CreateElement, CreateNodeOp, CreateOp, DeleteOp, DistinctOp,
+    EntityKind as LogicalEntityKind, ExceptOp, ExpandDirection, ExpandOp, FilterOp,
     HorizontalAggregateOp, IntersectOp, JoinOp, JoinType, LeftJoinOp, LimitOp, LogicalExpression,
     LogicalOperator, LogicalPlan, MapCollectOp, MergeOp, MergeRelationshipOp, MultiWayJoinOp,
     NodeScanOp, OtherwiseOp, PathMode, RemoveLabelOp, ReturnOp, SetPropertyOp, ShortestPathOp,
@@ -130,17 +130,17 @@ use grafeo_common::types::{LogicalType, Value};
 use grafeo_common::utils::error::{Error, Result};
 use grafeo_core::execution::operators::{
     AddLabelOperator, AggregateExpr as PhysicalAggregateExpr, ApplyOperator, BuiltinFunction,
-    ConstraintValidator, CreateOperator, CreateStep, DeleteEdgeOperator, DeleteNodeOperator,
-    EagerOperator, EmptyOperator, EntityKind, EntityValue, ExecutionPathMode, ExpandOperator,
-    ExpandStep, ExpressionPredicate, FactorizedAggregate, FactorizedAggregateOperator,
-    FilterExpression, FilterOperator, HashAggregateOperator, HashJoinOperator,
-    HorizontalAggregateOperator, JoinType as PhysicalJoinType, LazyFactorizedChainOperator,
-    LeapfrogJoinOperator, LoadDataOperator, MapCollectOperator, MergeConfig, MergeOperator,
-    MergeRelationshipConfig, MergeRelationshipOperator, NestedLoopJoinOperator, NodeListOperator,
-    Operator, ParameterScanOperator, ProjectExpr, ProjectOperator, PropertySource,
-    RangeScanOperator, RemoveLabelOperator, ScanOperator, SetPropertyOperator,
-    ShortestPathOperator, SimpleAggregateOperator, SortDirection, SortKey as PhysicalSortKey,
-    SortOperator, UnwindOperator, VariableLengthExpandOperator,
+    ConstraintValidator, CreateOperator, CreateStep, DeleteOperator, EagerOperator, EmptyOperator,
+    EntityKind, EntityValue, ExecutionPathMode, ExpandOperator, ExpandStep, ExpressionPredicate,
+    FactorizedAggregate, FactorizedAggregateOperator, FilterExpression, FilterOperator,
+    HashAggregateOperator, HashJoinOperator, HorizontalAggregateOperator,
+    JoinType as PhysicalJoinType, LazyFactorizedChainOperator, LeapfrogJoinOperator,
+    LoadDataOperator, MapCollectOperator, MergeConfig, MergeOperator, MergeRelationshipConfig,
+    MergeRelationshipOperator, NestedLoopJoinOperator, NodeListOperator, Operator,
+    ParameterScanOperator, ProjectExpr, ProjectOperator, PropertySource, RangeScanOperator,
+    RemoveLabelOperator, ScanOperator, SetPropertyOperator, ShortestPathOperator,
+    SimpleAggregateOperator, SortDirection, SortKey as PhysicalSortKey, SortOperator,
+    UnwindOperator, VariableLengthExpandOperator,
 };
 use grafeo_core::graph::GraphBackend;
 use grafeo_core::graph::{Direction, GraphStore};
@@ -164,6 +164,9 @@ enum Delivery {
     Collected,
     /// As a stream, chunk by chunk, with bounded memory.
     Streamed,
+    /// Not at all: the plan is only built, never run (`EXPLAIN`), so it
+    /// builds no index that waits for its first use.
+    Never,
 }
 
 /// What the planner knows about named columns: which hold scalar values or
@@ -252,7 +255,7 @@ pub struct Planner {
     /// Whether a plan without `ORDER BY` returns its rows in random order.
     shuffle_unordered: bool,
     /// Whether the rows are collected or streamed (a stream is shuffled per
-    /// chunk).
+    /// chunk), or the plan is not run at all.
     delivery: Delivery,
     /// Who it plans for: a session's plans run
     /// inside the statement's memory scope (see [`Self::in_session`]).
@@ -435,6 +438,16 @@ impl Planner {
         recording: Option<grafeo_core::execution::operators::Recording>,
     ) -> Self {
         self.recording = recording;
+        self
+    }
+
+    /// Whether the plan is only built, never run, as an `EXPLAIN`'s is.
+    #[cfg(lpg_language)]
+    #[must_use]
+    pub(crate) fn with_plan_only(mut self, plan_only: bool) -> Self {
+        if plan_only {
+            self.delivery = Delivery::Never;
+        }
         self
     }
 
@@ -789,7 +802,7 @@ impl Planner {
         }
         Box::new(match self.delivery {
             Delivery::Streamed => ShuffleOperator::per_chunk(operator),
-            Delivery::Collected => ShuffleOperator::new(operator),
+            Delivery::Collected | Delivery::Never => ShuffleOperator::new(operator),
         })
     }
 
@@ -1140,6 +1153,7 @@ impl Planner {
         let _span = grafeo_debug_span!("grafeo::query::plan");
         grafeo_common::work::count(grafeo_common::work::Work::PlanBuilt, 1);
         self.check_statement_scope();
+        let _warnings = grafeo_core::execution::warnings::enter(self.warnings());
         self.take_plan_names(logical_plan);
         self.find_reachability_expands(&logical_plan.root);
         self.session_context
@@ -1168,6 +1182,7 @@ impl Planner {
         self.profiling.set(true);
         self.profile_entries.borrow_mut().clear();
         self.check_statement_scope();
+        let _warnings = grafeo_core::execution::warnings::enter(self.warnings());
         self.take_plan_names(logical_plan);
         self.find_reachability_expands(&logical_plan.root);
         self.session_context
@@ -1236,7 +1251,8 @@ impl Planner {
                 label.push(' ');
                 label.push_str(mode.marker());
             }
-            let (entry, stats) = crate::query::profile::ProfileEntry::new(physical.name(), label);
+            let (entry, stats) =
+                crate::query::profile::ProfileEntry::new(physical.profile_name(), label);
             let profiled = grafeo_core::execution::ProfiledOperator::new(physical, stats);
             self.profile_entries.borrow_mut().push(entry);
             Ok((Box::new(profiled), columns))
@@ -1295,11 +1311,11 @@ impl Planner {
             LogicalOperator::Otherwise(otherwise) => self.plan_otherwise(otherwise),
             LogicalOperator::Apply(apply) => self.plan_apply(apply),
             LogicalOperator::Distinct(distinct) => self.plan_distinct(distinct),
+            LogicalOperator::Eager(eager) => self.plan_eager(eager),
             LogicalOperator::CreateNode(create) => self.plan_create_node(create),
             LogicalOperator::CreateEdge(create) => self.plan_create_edge(create),
             LogicalOperator::Create(create) => self.plan_create(create),
-            LogicalOperator::DeleteNode(delete) => self.plan_delete_node(delete),
-            LogicalOperator::DeleteEdge(delete) => self.plan_delete_edge(delete),
+            LogicalOperator::Delete(delete) => self.plan_delete(delete),
             LogicalOperator::LeftJoin(left_join) => self.plan_left_join(left_join),
             LogicalOperator::AntiJoin(anti_join) => self.plan_anti_join(anti_join),
             LogicalOperator::MarkJoin(mark) => self.plan_mark_join(mark),
@@ -1723,7 +1739,7 @@ impl Operator for StaticResultOperator {
 mod tests {
     use super::*;
     use crate::query::plan::{
-        AggregateExpr as LogicalAggregateExpr, CreateEdgeOp, CreateNodeOp, DeleteNodeOp,
+        AggregateExpr as LogicalAggregateExpr, CreateEdgeOp, CreateNodeOp, DeleteOp,
         DistinctOp as LogicalDistinctOp, ExpandOp, FilterOp, JoinCondition, JoinOp,
         LimitOp as LogicalLimitOp, NodeScanOp, PathMode, ReturnItem, ReturnOp,
         SkipOp as LogicalSkipOp, SortKey, SortOp,
@@ -2855,13 +2871,13 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_delete_node() {
+    fn test_plan_delete() {
         let store = create_test_store();
         let planner = create_writable_planner(&store);
 
         // MATCH (n) DELETE n
-        let logical = LogicalPlan::new(LogicalOperator::DeleteNode(DeleteNodeOp {
-            variable: "n".to_string(),
+        let logical = LogicalPlan::new(LogicalOperator::Delete(DeleteOp {
+            variables: vec!["n".to_string()],
             detach: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "n".to_string(),
@@ -3332,9 +3348,9 @@ mod tests {
 
     use crate::catalog::Catalog;
     use crate::query::plan::{
-        AddLabelOp, AntiJoinOp, ApplyOp, BindOp, DeleteEdgeOp, EdgeScanOp, ExceptOp,
-        HorizontalAggregateOp, IntersectOp, LeftJoinOp, LoadDataFormat, LoadDataOp, MapCollectOp,
-        MergeOp, MergeRelationshipOp, MultiWayJoinOp, OtherwiseOp, ParameterScanOp, PathSelection,
+        AddLabelOp, AntiJoinOp, ApplyOp, BindOp, EdgeScanOp, ExceptOp, HorizontalAggregateOp,
+        IntersectOp, LeftJoinOp, LoadDataFormat, LoadDataOp, MapCollectOp, MergeOp,
+        MergeRelationshipOp, MultiWayJoinOp, OtherwiseOp, ParameterScanOp, PathSelection,
         RemoveLabelOp, SetPropertyOp, ShortestPathOp, TripleComponent, TripleScanOp, UnionOp,
         UnwindOp,
     };
@@ -3636,6 +3652,7 @@ mod tests {
         let logical = LogicalPlan::new(LogicalOperator::AntiJoin(AntiJoinOp {
             left: Box::new(scan_any("a")),
             right: Box::new(scan_any("b")),
+            shared: Vec::new(),
         }));
         let physical = planner.plan(&logical).unwrap();
         assert!(physical.columns().contains(&"a".to_string()));
@@ -3787,8 +3804,9 @@ mod tests {
             path_alias: None,
             path_mode: PathMode::Walk,
         });
-        let logical = LogicalPlan::new(LogicalOperator::DeleteEdge(DeleteEdgeOp {
-            variable: "r".to_string(),
+        let logical = LogicalPlan::new(LogicalOperator::Delete(DeleteOp {
+            variables: vec!["r".to_string()],
+            detach: false,
             input: Box::new(expand_op),
         }));
         let physical = planner.plan(&logical).unwrap();

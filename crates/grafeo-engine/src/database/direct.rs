@@ -347,10 +347,25 @@ impl Open {
         })
     }
 
+    /// Whether a uniqueness rule may look up an index of `store`, the graph with storage key
+    /// `graph`, that waits for its first use: a write that checks the rule builds it, which takes
+    /// as long as the nodes are many.
+    fn rule_may_build_index(&self, store: &RowGroupStore, graph: Option<&str>) -> bool {
+        let waiting = store.waiting_indexes();
+        if waiting.is_empty() {
+            return false;
+        }
+        let rules = CatalogConstraintValidator::of_graph(&self.catalog, graph);
+        waiting
+            .iter()
+            .any(|(label, key)| rules.looks_up(label.as_deref(), key.as_str()))
+    }
+
     /// Runs one direct call (a batch is one too) on `target`: a single call
     /// while no transaction is open commits at once; otherwise the call is a
-    /// private transaction; on a read-only or external store, an implicit
-    /// transaction of a session.
+    /// private transaction, and so is one that may build an index, which
+    /// must not hold commits off meanwhile; on a read-only or external
+    /// store, an implicit transaction of a session.
     fn write_direct<T: 'static>(
         &self,
         target: DirectTarget<'_>,
@@ -360,7 +375,10 @@ impl Open {
         if let Some((store, graph)) = self.direct_store(target)?
             && self.writes_privately()
         {
-            if !batch && let Some(_gate) = self.transaction_manager.idle_gate() {
+            if !batch
+                && !self.rule_may_build_index(&store, graph.as_deref())
+                && let Some(_gate) = self.transaction_manager.idle_gate()
+            {
                 return self.write_immediate(&store, graph.as_deref(), write);
             }
             return self.write_private(&store, graph.as_deref(), write);
@@ -680,7 +698,9 @@ impl Open {
         graph: Option<&str>,
         write: impl FnOnce(&GraphWriter) -> std::result::Result<T, OperatorError>,
     ) -> Result<T> {
-        // Only this shell is generic: one copy per kind of call.
+        // Only this shell is generic: one copy per kind of call. Read before it begins: a
+        // rule that came between counts as changed.
+        let rules = self.catalog.rules_generation();
         let (transaction, changes, writer) = self.start_private(store, graph)?;
         // A panic in the call is handled like an error, then raised again:
         // its writes are rolled back first.
@@ -688,7 +708,7 @@ impl Open {
         drop(writer);
         match outcome {
             Ok(Ok(value)) => {
-                self.commit_private(transaction, &changes, store)?;
+                self.commit_private(transaction, &changes, store, rules)?;
                 // Committed: the set, emptied, is the next call's, with its
                 // buffers (as a session's, see `TransactionManager::recycle`).
                 self.transaction_manager.recycle(changes);
@@ -755,12 +775,14 @@ impl Open {
     /// Commits the private transaction `transaction`, which wrote
     /// `changes` in `store`: stamps them with the commit epoch, logs them
     /// as one WAL group, reports them to change data capture, publishes the
-    /// epoch.
+    /// epoch. A rule that came since `rules`, the generation it began at, did
+    /// not check its writes, so they are checked first.
     fn commit_private(
         &self,
         transaction: TransactionId,
         changes: &TransactionChanges,
         store: &Arc<RowGroupStore>,
+        rules: u64,
     ) -> Result<()> {
         let commit = match self.transaction_manager.start_commit(transaction) {
             Ok(commit) => commit,
@@ -770,6 +792,18 @@ impl Open {
             }
         };
         let epoch = commit.epoch();
+        if self.catalog.rules_generation() != rules
+            && let Err(error) = crate::catalog::check_writes_against_rules(
+                &self.catalog,
+                transaction,
+                changes,
+                |_| Arc::clone(store) as Arc<dyn GraphStore>,
+            )
+        {
+            commit.abort();
+            let _ = self.rollback_private(transaction, changes);
+            return Err(error);
+        }
         // A call that changed nothing (a removal of what is not there) is no
         // committed change for the checkpointer, as the WAL records none.
         #[cfg(feature = "grafeo-file")]

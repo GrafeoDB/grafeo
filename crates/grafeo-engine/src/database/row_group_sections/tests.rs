@@ -76,6 +76,8 @@ impl Database {
             wal_records_at_checkpoint: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(all(feature = "wal", feature = "grafeo-file"))]
             wal_retention: Arc::default(),
+            #[cfg(feature = "grafeo-file")]
+            compacts: false,
         }
     }
 
@@ -201,7 +203,7 @@ impl Database {
             #[cfg(feature = "triple-store")]
             &database.rdf_store,
         )?
-        .take_history();
+        .history;
         restore_row_group_history(&database.root, &database.transaction_manager, history);
         continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
         Ok(database)
@@ -346,25 +348,28 @@ fn travels(database: &Database) -> Travellers {
         trip = (guide, paris);
     });
 
-    database.root.create_property_index("name");
+    database.root.create_property_index("name").unwrap();
     #[cfg(feature = "text-index")]
-    database.root.add_text_index(
-        "Person",
-        "bio",
-        Arc::new(parking_lot::RwLock::new(
-            super::super::index::text_index_from_data(
-                &*database.root,
-                "Person",
-                "bio",
-                &grafeo_core::index::text::TextIndexOptions::new(),
-            )
-            .unwrap(),
-        )),
-    );
+    database
+        .root
+        .add_text_index(
+            "Person",
+            "bio",
+            Arc::new(parking_lot::RwLock::new(
+                super::super::index::text_index_from_data(
+                    &*database.root,
+                    "Person",
+                    "bio",
+                    &grafeo_core::index::text::TextIndexOptions::new(),
+                )
+                .unwrap(),
+            )),
+        )
+        .unwrap();
     #[cfg(feature = "vector-index")]
     {
         let trips = database.store(Some("trips"));
-        let index = super::super::index::vector_index_from_data(
+        let index = super::super::index::vector_index_at(
             &*trips,
             "Doc",
             "embedding",
@@ -373,9 +378,13 @@ fn travels(database: &Database) -> Travellers {
             None,
             None,
             grafeo_core::index::vector::QuantizationType::None,
+            grafeo_common::types::ReadView::latest(),
+            None,
         )
         .unwrap();
-        trips.add_vector_index("Doc", "embedding", Arc::new(index));
+        trips
+            .add_vector_index("Doc", "embedding", Arc::new(index))
+            .unwrap();
     }
     Travellers {
         alix: people.0,

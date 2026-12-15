@@ -133,16 +133,16 @@ fn a_checkpoint_after_no_change_reuses_every_piece() {
 
     db.wal_checkpoint().unwrap();
     let stats = manager.last_checkpoint_stats().unwrap();
-    // The LPG section's metadata, and the section's two list streams and its
-    // metadata.
-    assert_eq!(stats.chunks_written, 4, "{stats:?}");
+    // The LPG section's three streams of both graphs and its metadata, and
+    // this section's two list streams and its metadata.
+    assert_eq!(stats.chunks_written, 10, "{stats:?}");
     assert!(stats.chunks_reused >= pieces, "{stats:?}");
 
     db.execute("MATCH (d:Doc {title: 'Berlin'}) SET d.emb = vector([80.0, 20.0, 5.0])")
         .unwrap();
     db.wal_checkpoint().unwrap();
     let stats = manager.last_checkpoint_stats().unwrap();
-    assert!(stats.chunks_written > 4, "{stats:?}");
+    assert!(stats.chunks_written > 10, "{stats:?}");
     assert!(stats.chunks_reused > 0, "{stats:?}");
     db.close().unwrap();
 }

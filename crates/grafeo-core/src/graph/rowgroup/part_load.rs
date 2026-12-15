@@ -14,29 +14,36 @@
 //! buffer manager freed what it can, and then refused or taken past the
 //! limit, as its caller's [`Room`] says.
 //!
-//! The chunks were checked when the section was read, and a fetch checks
-//! each one's CRC: the load decodes, it does not check again what only the
-//! open checks across parts.
+//! A fetch checks each chunk's CRC, and a load that the bytes are what the
+//! directory, the metadata and the zones say of them, which is all an open
+//! reads: rows of the group, as many as the metadata counts, values in their
+//! bounds, ids of the graph. What is wrong is a corruption that names the
+//! file, the part and the chunk; the part stays on file, so every read of it
+//! says the same.
+
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use grafeo_common::change::Table;
 use grafeo_common::memory::buffer::{MemoryGrant, MemoryRegion};
-use grafeo_common::storage::{ChunkFetch, SectionType};
+use grafeo_common::storage::{ChunkFetch, ChunkMeta, SectionType};
 use grafeo_common::utils::error::{Error, LimitBound, Result};
 
 use super::account::{bytes_by_region, holding};
 use super::adjacency::Adjacency;
 use super::adjacency_chunk;
 use super::bitset::Bitset;
-use super::residency::{ChunkRefs, Installed, Missing, PartKind, ResidencyCounters};
-use super::section::{id_rows, true_rows};
+use super::column::FileChunk;
+use super::residency::{ChunkRef, ChunkRefs, Installed, Missing, PartKind, ResidencyCounters};
+use super::section::{Bounds, id_rows, true_rows};
 use super::versions::Versions;
 use super::{EdgeEnds, Inner, RowGroupStore, locate};
 
 /// How many times one load reads chunks that a checkpoint moved before it
 /// gives up: each checkpoint that overtakes it costs one more read, and a
 /// load that keeps losing the race reports it instead of running on.
-const MAX_MOVES: usize = 64;
+pub(super) const MAX_MOVES: usize = 64;
 
 /// What a load does when the memory limit has no room for it, after the
 /// buffer manager freed what it can.
@@ -120,13 +127,42 @@ struct Reading {
     /// For an edge group's ends, the source chunks its versions are read
     /// from (they hold each edge's source); empty otherwise.
     sources: ChunkRefs,
+    /// For a column chunk no load has read yet, what the zone stream says
+    /// bounds its values: this load checks it.
+    bounds: Option<Bounds>,
+    /// For the versions, the rows the metadata counts in the chunks, while
+    /// they are the ones the open knew (see [`super::NodeGroup::rows_on_file`]).
+    rows: Option<u32>,
+}
+
+impl Reading {
+    /// A read of the chunks `own` alone.
+    fn of(own: ChunkRefs) -> Self {
+        Self {
+            own,
+            sources: ChunkRefs::new(),
+            bounds: None,
+            rows: None,
+        }
+    }
+
+    /// A read of a column's chunk.
+    fn of_column(chunk: FileChunk) -> Self {
+        Self {
+            bounds: (!chunk.checked).then_some(chunk.bounds),
+            ..Self::of(std::iter::once(chunk.file).collect())
+        }
+    }
 }
 
 /// A part read from its chunks, to install.
 enum Loaded {
     Versions(Versions),
     Label(Bitset),
-    Chunk(Bytes),
+    /// With what it takes decoded, from the chunk's first load, and whether
+    /// its bytes are in a spill file (a column kept on disk) and not on the
+    /// heap.
+    Chunk(Bytes, Option<usize>, bool),
     Adjacency(Adjacency),
     Ends(EdgeEnds),
 }
@@ -137,7 +173,8 @@ impl Loaded {
         match self {
             Self::Versions(versions) => (versions.heap_bytes(), MemoryRegion::GraphStorage),
             Self::Label(bits) => (bits.heap_bytes(), MemoryRegion::GraphStorage),
-            Self::Chunk(bytes) => (bytes.len(), MemoryRegion::GraphStorage),
+            Self::Chunk(_, _, true) => (0, MemoryRegion::GraphStorage),
+            Self::Chunk(bytes, _, false) => (bytes.len(), MemoryRegion::GraphStorage),
             Self::Adjacency(adjacency) => (adjacency.heap_bytes(), MemoryRegion::IndexBuffers),
             Self::Ends(ends) => (ends.heap_bytes(), MemoryRegion::GraphStorage),
         }
@@ -170,19 +207,15 @@ impl Inner {
     /// What a load of `missing` reads, under the read lock: `None` when the
     /// part is in memory now (or its group is gone).
     fn reading(&self, missing: Missing) -> Option<Reading> {
-        let own = |refs: &ChunkRefs| {
-            Some(Reading {
-                own: refs.clone(),
-                sources: ChunkRefs::new(),
-            })
-        };
+        let own = |refs: &ChunkRefs| Some(Reading::of(refs.clone()));
         match missing.table() {
             Table::Nodes => {
                 let group = self.nodes.get(&missing.group())?;
                 match missing.kind() {
-                    PartKind::Versions => {
-                        (!group.versions.is_resident()).then(|| own(group.versions.refs()))?
-                    }
+                    PartKind::Versions => (!group.versions.is_resident()).then(|| Reading {
+                        rows: group.rows_on_file,
+                        ..Reading::of(group.versions.refs().clone())
+                    }),
                     PartKind::Label(label) => {
                         let part = group.labels.get(&label)?;
                         (!part.is_resident()).then(|| own(part.refs()))?
@@ -195,35 +228,30 @@ impl Inner {
                         };
                         (!part.is_resident()).then(|| own(part.refs()))?
                     }
-                    PartKind::ColumnChunk { key, chunk } => {
-                        let file = group.columns.chunk_on_file(key, chunk)?;
-                        Some(Reading {
-                            own: std::iter::once(file).collect(),
-                            sources: ChunkRefs::new(),
-                        })
-                    }
+                    PartKind::ColumnChunk { key, chunk } => group
+                        .columns
+                        .chunk_on_file(key, chunk)
+                        .map(Reading::of_column),
                     PartKind::Ends | PartKind::Whole => None,
                 }
             }
             Table::Edges => {
                 let group = self.edges.get(&missing.group())?;
                 match missing.kind() {
-                    PartKind::Versions => {
-                        (!group.versions.is_resident()).then(|| own(group.versions.refs()))?
-                    }
+                    PartKind::Versions => (!group.versions.is_resident()).then(|| Reading {
+                        rows: group.rows_on_file,
+                        ..Reading::of(group.versions.refs().clone())
+                    }),
                     // One read of the group gives both: a checkpoint cannot
                     // pair an old target chunk with a new source chunk.
                     PartKind::Ends => (!group.ends.is_resident()).then(|| Reading {
-                        own: group.ends.refs().clone(),
                         sources: group.versions.refs().clone(),
+                        ..Reading::of(group.ends.refs().clone())
                     }),
-                    PartKind::ColumnChunk { key, chunk } => {
-                        let file = group.columns.chunk_on_file(key, chunk)?;
-                        Some(Reading {
-                            own: std::iter::once(file).collect(),
-                            sources: ChunkRefs::new(),
-                        })
-                    }
+                    PartKind::ColumnChunk { key, chunk } => group
+                        .columns
+                        .chunk_on_file(key, chunk)
+                        .map(Reading::of_column),
                     PartKind::Label(_) | PartKind::Adjacency { .. } | PartKind::Whole => None,
                 }
             }
@@ -241,6 +269,7 @@ impl Inner {
     ) -> Result<Installed> {
         // A load changes what a group holds behind an open bracket's reading.
         self.close_bracket();
+        let thaws = self.account.sink(missing.table());
         let installed = match (missing.table(), loaded) {
             (Table::Nodes, loaded) => {
                 let Some(group) = self.nodes.get_mut(&missing.group()) else {
@@ -265,10 +294,14 @@ impl Inner {
                         };
                         part.install(&reading.own, adjacency)
                     }
-                    (PartKind::ColumnChunk { key, chunk }, Loaded::Chunk(bytes)) => {
+                    (
+                        PartKind::ColumnChunk { key, chunk },
+                        Loaded::Chunk(bytes, decoded, spilled),
+                    ) => {
+                        let loaded = (bytes, decoded, spilled);
                         group
                             .columns
-                            .install_chunk(key, chunk, &reading.own[0], bytes)?
+                            .install_chunk(key, chunk, &reading.own[0], loaded, &thaws)?
                     }
                     _ => return Err(Error::Internal(format!("{missing}: read as another part"))),
                 };
@@ -296,10 +329,14 @@ impl Inner {
                             Installed::Moved
                         }
                     }
-                    (PartKind::ColumnChunk { key, chunk }, Loaded::Chunk(bytes)) => {
+                    (
+                        PartKind::ColumnChunk { key, chunk },
+                        Loaded::Chunk(bytes, decoded, spilled),
+                    ) => {
+                        let loaded = (bytes, decoded, spilled);
                         group
                             .columns
-                            .install_chunk(key, chunk, &reading.own[0], bytes)?
+                            .install_chunk(key, chunk, &reading.own[0], loaded, &thaws)?
                     }
                     _ => return Err(Error::Internal(format!("{missing}: read as another part"))),
                 };
@@ -319,9 +356,11 @@ impl Inner {
     }
 }
 
-/// Fetches `refs` from `files`, counting each.
+/// Fetches `refs` from `files`, counting each; an error names the part
+/// `missing` names and the rows of the chunk.
 fn fetch(
     files: &dyn ChunkFetch,
+    missing: Missing,
     refs: &ChunkRefs,
     counters: &ResidencyCounters,
 ) -> Result<Vec<Bytes>> {
@@ -329,19 +368,80 @@ fn fetch(
         .map(|chunk| {
             ResidencyCounters::add(&counters.chunks_fetched, 1);
             grafeo_common::testing::residency::run_instead_of_fetch()?;
-            files.fetch(SectionType::LpgStore, &chunk.meta, chunk.place)
+            files
+                .fetch(SectionType::LpgStore, &chunk.meta, chunk.place)
+                .map_err(|error| error.wrapped(part_of(missing, &chunk.meta)))
         })
         .collect()
 }
 
+/// Where chunk `meta` of the part `missing` names is, for an error.
+fn part_of(missing: Missing, meta: &ChunkMeta) -> String {
+    format!(
+        "LPG section, the {} of {:?} row group {}, rows {} to {}",
+        missing.kind(),
+        missing.table(),
+        missing.group(),
+        meta.row_start,
+        meta.row_start + u64::from(meta.row_count).saturating_sub(1)
+    )
+}
+
+/// What a graph knows that a load checks the ids in a chunk against: an open
+/// reads none of them.
+struct Known<'a> {
+    store: &'a RowGroupStore,
+    next_node: u64,
+    next_edge: u64,
+}
+
+impl<'a> Known<'a> {
+    fn of(store: &'a RowGroupStore) -> Self {
+        Self {
+            store,
+            next_node: store.next_node_id.load(Ordering::Acquire),
+            next_edge: store.next_edge_id.load(Ordering::Acquire),
+        }
+    }
+
+    /// Checks that `node`, an end of edge `edge`, has an id the graph gave.
+    fn check_node(&self, edge: u64, node: u64) -> std::result::Result<(), String> {
+        if node < self.next_node {
+            Ok(())
+        } else {
+            Err(format!(
+                "edge {edge} ends at node {node}, past the last one the graph gave an id"
+            ))
+        }
+    }
+
+    /// Checks that the graph has an edge type for each of `types`.
+    fn check_edge_types(
+        &self,
+        types: impl IntoIterator<Item = u32>,
+    ) -> std::result::Result<(), String> {
+        let types: BTreeSet<u32> = types.into_iter().collect();
+        let inner = self.store.inner.read();
+        match types
+            .iter()
+            .find(|id| inner.edge_types.get_name(**id).is_none())
+        {
+            Some(id) => Err(format!("edge type {id} is not in the graph's dictionary")),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Decodes the part `missing` names from its chunks, `own` and `sources` as
 /// [`Reading`] holds them, keeping the rows of its store group only (a
-/// chunk of a file row group may run into the next store group).
+/// chunk of a file row group may run into the next store group). The error
+/// says where what is wrong is.
 fn decode(
     missing: Missing,
     reading: &Reading,
     own: &[Bytes],
     sources: &[Bytes],
+    known: &Known<'_>,
 ) -> std::result::Result<Loaded, String> {
     let group = missing.group();
     let in_group = |id: u64| {
@@ -349,27 +449,39 @@ fn decode(
         (at == group).then_some(row)
     };
     let chunks = || reading.own.iter().zip(own);
+    let at = |chunk: &ChunkRef, what: String| format!("{}: {what}", part_of(missing, &chunk.meta));
+    let anywhere = |what: String| match reading.own.first() {
+        Some(chunk) => at(chunk, what),
+        None => what,
+    };
     match missing.kind() {
         PartKind::Versions => {
             let mut versions = Versions::default();
+            let mut rows = 0;
             for (chunk, bytes) in chunks() {
                 let ids: Vec<u64> = match missing.table() {
-                    Table::Nodes => true_rows(bytes, &chunk.meta)?,
-                    Table::Edges => id_rows(bytes, &chunk.meta)?
-                        .into_iter()
-                        .map(|(id, _)| id)
-                        .collect(),
-                };
+                    Table::Nodes => true_rows(bytes, &chunk.meta),
+                    Table::Edges => id_rows(bytes, &chunk.meta)
+                        .map(|rows| rows.into_iter().map(|(id, _)| id).collect()),
+                }
+                .map_err(|what| at(chunk, what))?;
                 for row in ids.into_iter().filter_map(in_group) {
                     versions.set_always(row);
+                    rows += 1;
                 }
+            }
+            if let Some(counted) = reading.rows.filter(|counted| *counted != rows) {
+                return Err(anywhere(format!(
+                    "{rows} rows, where the metadata counts {counted}"
+                )));
             }
             Ok(Loaded::Versions(versions))
         }
         PartKind::Label(_) => {
             let mut bits = Bitset::default();
             for (chunk, bytes) in chunks() {
-                for row in true_rows(bytes, &chunk.meta)?
+                for row in true_rows(bytes, &chunk.meta)
+                    .map_err(|what| at(chunk, what))?
                     .into_iter()
                     .filter_map(in_group)
                 {
@@ -378,27 +490,83 @@ fn decode(
             }
             Ok(Loaded::Label(bits))
         }
-        PartKind::ColumnChunk { .. } => own
-            .first()
-            .cloned()
-            .map(Loaded::Chunk)
-            .ok_or_else(|| "a column chunk without its bytes".to_string()),
+        PartKind::ColumnChunk { .. } => {
+            let (chunk, bytes) = chunks()
+                .next()
+                .ok_or_else(|| anywhere("no bytes".to_string()))?;
+            let decoded = reading
+                .bounds
+                .as_ref()
+                .map(|bounds| super::column::checked_size(&chunk.meta, bytes, bounds))
+                .transpose()
+                .map_err(|what| at(chunk, what))?;
+            Ok(Loaded::Chunk(bytes.clone(), decoded, false))
+        }
         PartKind::Adjacency { .. } => {
             let mut adjacency = Adjacency::default();
+            let mut types = BTreeSet::new();
+            // The row of the last list, its chunk's rows, the next piece of it
+            // and the entries so far.
+            let mut list_so_far = None;
             for (chunk, bytes) in chunks() {
                 // The format's cap, not one an image was written with: the
                 // store's image changes with every checkpoint.
                 let cap = grafeo_common::storage::ChunkCaps::DEFAULT.max_rows;
                 let decoded = adjacency_chunk::decode(bytes, chunk.meta.row_count, cap)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| at(chunk, error.to_string()))?;
+                let first_entry = decoded.first_entry as usize;
+                for (offset, list) in decoded.lists.iter().enumerate() {
+                    let node = chunk.meta.row_start + offset as u64;
+                    for entry in list {
+                        if entry.edge >= known.next_edge || entry.other >= known.next_node {
+                            return Err(at(
+                                chunk,
+                                format!(
+                                    "node {node} lists edge {} to node {}, past the last ones the \
+                                     graph gave an id",
+                                    entry.edge, entry.other
+                                ),
+                            ));
+                        }
+                        types.insert(entry.edge_type);
+                    }
+                }
                 if chunk.meta.column_id > 0 {
                     // A piece continues the list of its row, which the chunk
-                    // before it began (the open checked the order).
-                    if let Some(list) = decoded.lists.into_iter().next() {
-                        adjacency.extend_last_sorted(list);
+                    // before it began.
+                    let expected = (chunk.meta.row_start, 1, chunk.meta.column_id, first_entry);
+                    let list = decoded.lists.into_iter().next().unwrap_or_default();
+                    let sorts = adjacency
+                        .last_sorted()
+                        .is_none_or(|last| list.first().is_none_or(|first| last < first));
+                    if list_so_far != Some(expected) || !sorts {
+                        return Err(at(
+                            chunk,
+                            format!(
+                                "piece {} from entry {first_entry} does not continue the list \
+                                 before it",
+                                chunk.meta.column_id
+                            ),
+                        ));
                     }
+                    list_so_far = Some((
+                        chunk.meta.row_start,
+                        1,
+                        chunk.meta.column_id + 1,
+                        first_entry + list.len(),
+                    ));
+                    adjacency.extend_last_sorted(list);
                     continue;
                 }
+                if first_entry != 0 {
+                    return Err(at(chunk, format!("a first chunk from entry {first_entry}")));
+                }
+                list_so_far = Some((
+                    chunk.meta.row_start,
+                    chunk.meta.row_count,
+                    1,
+                    decoded.lists.first().map_or(0, Vec::len),
+                ));
                 for (offset, list) in decoded.lists.into_iter().enumerate() {
                     if list.is_empty() {
                         continue;
@@ -408,6 +576,7 @@ fn decode(
                     }
                 }
             }
+            known.check_edge_types(types).map_err(anywhere)?;
             adjacency.shrink_to_fit();
             Ok(Loaded::Adjacency(adjacency))
         }
@@ -415,43 +584,42 @@ fn decode(
             // The sources come from the versions' chunks, the targets and
             // types from the part's own, chunk for chunk in the same order.
             let mut ends = EdgeEnds::default();
-            let sources: Vec<(u64, u64)> = reading
-                .sources
-                .iter()
-                .zip(sources)
-                .map(|(chunk, bytes)| id_rows(bytes, &chunk.meta))
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-            let mut targets = Vec::with_capacity(sources.len());
-            let mut types = Vec::with_capacity(sources.len());
-            for (chunk, bytes) in chunks() {
-                let rows = id_rows(bytes, &chunk.meta)?;
-                if chunk.meta.column_id == super::section::COLUMN_TARGET {
-                    targets.extend(rows);
-                } else {
-                    types.extend(rows);
+            let rows_of = |refs: &ChunkRefs, bytes: &[Bytes], column: u32| {
+                let mut rows = Vec::new();
+                for (chunk, bytes) in refs.iter().zip(bytes) {
+                    if chunk.meta.column_id == column {
+                        rows.extend(id_rows(bytes, &chunk.meta).map_err(|what| at(chunk, what))?);
+                    }
                 }
-            }
-            if targets.len() != sources.len() || types.len() != sources.len() {
-                return Err(format!(
-                    "{} sources, {} targets and {} types",
+                Ok::<_, String>(rows)
+            };
+            let sources = rows_of(&reading.sources, sources, super::section::COLUMN_SOURCE)?;
+            let targets = rows_of(&reading.own, own, super::section::COLUMN_TARGET)?;
+            let types = rows_of(&reading.own, own, super::section::COLUMN_EDGE_TYPE)?;
+            let ids = |rows: &[(u64, u64)]| rows.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            if ids(&targets) != ids(&sources) || ids(&types) != ids(&sources) {
+                return Err(anywhere(format!(
+                    "{} sources, {} targets and {} types, not of the same rows",
                     sources.len(),
                     targets.len(),
                     types.len()
-                ));
+                )));
             }
+            let mut seen = BTreeSet::new();
             for ((&(id, src), &(_, dst)), &(_, edge_type)) in
                 sources.iter().zip(&targets).zip(&types)
             {
                 let Some(row) = in_group(id) else {
                     continue;
                 };
+                known.check_node(id, src).map_err(anywhere)?;
+                known.check_node(id, dst).map_err(anywhere)?;
                 let edge_type = u32::try_from(edge_type)
-                    .map_err(|_| format!("edge {id} has type {edge_type}"))?;
+                    .map_err(|_| anywhere(format!("edge {id} has type {edge_type}")))?;
+                seen.insert(edge_type);
                 ends.put(row, src, dst, edge_type);
             }
+            known.check_edge_types(seen).map_err(anywhere)?;
             Ok(Loaded::Ends(ends))
         }
         PartKind::Whole => Err("a whole group is read by `load_whole`".to_string()),
@@ -459,6 +627,45 @@ fn decode(
 }
 
 impl RowGroupStore {
+    /// `loaded`, a chunk of a vector-indexed node property column of a store
+    /// that keeps those on disk, written into a spill file and read there; any
+    /// other part as it is. A file that cannot be written leaves the chunk on
+    /// the heap: the read goes on. Under no lock, so the write blocks no
+    /// reader.
+    fn kept_off_the_heap(&self, missing: Missing, loaded: Loaded) -> Loaded {
+        let (Some(spill), Table::Nodes, PartKind::ColumnChunk { key, .. }) =
+            (self.kept_on_disk(), missing.table(), missing.kind())
+        else {
+            return loaded;
+        };
+        let Loaded::Chunk(bytes, decoded, false) = loaded else {
+            return loaded;
+        };
+        // Only a build with vector indexes has a column to keep on disk.
+        #[cfg(feature = "vector-index")]
+        let indexed = {
+            let inner = self.inner.read();
+            inner
+                .keys
+                .get_name(key)
+                .is_some_and(|name| inner.has_vector_index_on(name.as_str()))
+        };
+        #[cfg(not(feature = "vector-index"))]
+        let indexed = {
+            let _ = key;
+            false
+        };
+        if !indexed {
+            return Loaded::Chunk(bytes, decoded, false);
+        }
+        // A spill file that cannot be written (the spill limit, a full disk) leaves the chunk
+        // on the heap, where the vector consumer reports it: its tier then says so.
+        match spill.write(&bytes) {
+            Ok(mapped) => Loaded::Chunk(mapped, decoded, true),
+            Err(_) => Loaded::Chunk(bytes, decoded, false),
+        }
+    }
+
     /// Loads `missing` from the database file and installs it; the caller
     /// runs again. Its size is known once it is decoded, so until its grant
     /// each load holds one part the memory limit does not count.
@@ -497,12 +704,8 @@ impl RowGroupStore {
                     "{missing}, and it names no chunk of the file"
                 )));
             }
-            let fetched = fetch(files.as_ref(), &reading.own, &self.residency).and_then(|own| {
-                Ok((
-                    own,
-                    fetch(files.as_ref(), &reading.sources, &self.residency)?,
-                ))
-            });
+            let fetch = |refs| fetch(files.as_ref(), missing, refs, &self.residency);
+            let fetched = fetch(&reading.own).and_then(|own| Ok((own, fetch(&reading.sources)?)));
             let (own, sources) = match fetched {
                 Ok(fetched) => fetched,
                 Err(error) => {
@@ -515,14 +718,16 @@ impl RowGroupStore {
                     return Err(files.in_file(error));
                 }
             };
-            let loaded = decode(missing, &reading, &own, &sources).map_err(|what| {
-                files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
-            })?;
+            let loaded = decode(missing, &reading, &own, &sources, &Known::of(self))
+                .map_err(|what| files.in_file(Error::corruption(what)))?;
+            let loaded = self.kept_off_the_heap(missing, loaded);
             let mut grants = Grants::new(self, room);
             let (bytes, region) = loaded.held();
             let (loaded, grant) = match (loaded, grants.take(bytes, region)?) {
                 // A chunk in memory holds its grant, as the open's do.
-                (Loaded::Chunk(bytes), Some(grant)) => (Loaded::Chunk(holding(bytes, grant)), None),
+                (Loaded::Chunk(bytes, decoded, false), Some(grant)) => {
+                    (Loaded::Chunk(holding(bytes, grant), decoded, false), None)
+                }
                 taken => taken,
             };
             grafeo_common::testing::residency::run_before_install();
@@ -579,6 +784,7 @@ fn build_whole(
     bytes: &[Bytes],
     keeps_incoming: bool,
     thaws: &super::account::ThawSink,
+    (known, rows): (&Known<'_>, Option<u32>),
 ) -> std::result::Result<WholeGroup, String> {
     use grafeo_common::storage::{ChunkKind, ChunkNamespace};
 
@@ -632,9 +838,17 @@ fn build_whole(
             } else {
                 ChunkRefs::new()
             },
+            rows: rows.filter(|_| kind == PartKind::Versions),
+            ..Reading::of(ChunkRefs::new())
         };
         let source_bytes: &[Bytes] = if ends { &sources.1 } else { &[] };
-        decode(missing.with_kind(kind), &reading, &bytes, source_bytes)
+        decode(
+            missing.with_kind(kind),
+            &reading,
+            &bytes,
+            source_bytes,
+            known,
+        )
     };
     // The history's thaws are in the group's walk, which its install counts:
     // reported to a sink of their own, then the store's from the install on.
@@ -674,8 +888,9 @@ fn build_whole(
         add_properties(&mut group.columns, index, &properties, &build_sink)?;
         scratch.edges.insert(index, group);
     }
-    // The history, as the reader restores it, on the group alone: the
-    // chunks were checked against the dictionaries and the epoch at the open.
+    // The history, as the reader restores it, on the group alone. The store's
+    // epoch is at or after the image's.
+    let epoch = known.store.epoch.load(Ordering::Acquire);
     let mut kept = super::section::LoadedHistory::default();
     for (meta, bytes) in &history {
         super::section::read_history_into(
@@ -683,10 +898,16 @@ fn build_whole(
             &mut kept,
             meta,
             bytes,
-            u64::MAX,
+            epoch,
             false,
             Some(index),
-        )?;
+        )
+        .map_err(|what| format!("{}: {what}", part_of(missing, meta)))?;
+    }
+    if let Some(label) = kept.unknown_label(&known.store.inner.read().labels) {
+        return Err(format!(
+            "its label history names label {label}, which is not in the graph's dictionary"
+        ));
     }
     kept.apply(&mut scratch)?;
     let built = if nodes {
@@ -719,6 +940,12 @@ fn add_properties(
     for (meta, bytes) in properties {
         let decoded = decode_column_chunk_bytes(bytes, meta.codec, meta.row_count)
             .map_err(|error| error.to_string())?;
+        if decoded.epochs.is_some() || decoded.values.iter().any(|(_, value)| value.is_null()) {
+            return Err(format!(
+                "column {} from row {} holds epochs or a null, which are not written",
+                meta.column_id, meta.row_start
+            ));
+        }
         if stays_encoded(meta, index) {
             let first_row = locate(meta.row_start).1;
             let decoded_bytes = super::column::decoded_size(first_row, &decoded.values);
@@ -747,6 +974,15 @@ fn add_properties(
 }
 
 impl Inner {
+    /// The rows the metadata counts in the group `missing` names, while its
+    /// chunks are the ones the open knew.
+    fn rows_on_file(&self, missing: Missing) -> Option<u32> {
+        match missing.table() {
+            Table::Nodes => self.nodes.get(&missing.group())?.rows_on_file,
+            Table::Edges => self.edges.get(&missing.group())?.rows_on_file,
+        }
+    }
+
     /// The `whole` chunks of the group `missing` names while it is on file.
     fn whole_on_file(&self, missing: Missing) -> Option<ChunkRefs> {
         match missing.table() {
@@ -761,6 +997,23 @@ impl Inner {
                 .filter(|group| !group.versions.is_resident())
                 .and_then(|group| group.whole.clone()),
         }
+    }
+
+    /// The bytes the chunks a load of `missing` reads take in the file; 0
+    /// when the part is in memory.
+    pub(super) fn stored_bytes(&self, missing: Missing) -> usize {
+        let whole = self.whole_of(missing);
+        let chunks = if whole.kind() == PartKind::Whole {
+            self.whole_on_file(whole)
+        } else {
+            self.reading(missing).map(|reading| reading.own)
+        };
+        let bytes: u64 = chunks
+            .iter()
+            .flatten()
+            .map(|chunk| chunk.place.length)
+            .sum();
+        usize::try_from(bytes).unwrap_or(usize::MAX)
     }
 
     /// Swaps in a group read back whole, when it is still on file and read
@@ -796,16 +1049,17 @@ impl Inner {
             Some((false, false, _, _)) => return Installed::Moved,
             Some((false, true, held, before)) => (held, before),
         };
-        let after = match built {
+        let (after, keys) = match built {
             WholeGroup::Nodes(mut group) => {
                 let Some(old) = self.nodes.get_mut(&missing.group()) else {
                     return Installed::Raced;
                 };
                 group.marks = std::mem::take(&mut old.marks);
                 group.whole = old.whole.take();
+                group.rows_on_file = old.rows_on_file;
                 group.listed = before;
                 *old = *group;
-                old.walk_lines()
+                (old.walk_lines(), old.columns.keys().collect::<Vec<_>>())
             }
             WholeGroup::Edges(mut group) => {
                 let Some(old) = self.edges.get_mut(&missing.group()) else {
@@ -813,12 +1067,17 @@ impl Inner {
                 };
                 group.marks = std::mem::take(&mut old.marks);
                 group.whole = old.whole.take();
+                group.rows_on_file = old.rows_on_file;
                 group.listed = before;
                 *old = *group;
-                old.walk_lines()
+                (old.walk_lines(), old.columns.keys().collect::<Vec<_>>())
             }
         };
         self.account.moved(&held, &after);
+        // On file it had no column to count.
+        for key in keys {
+            self.account.column_made(missing.table(), key);
+        }
         self.relist_group(missing.table() == Table::Nodes, missing.group(), before);
         self.on_file = self.on_file.saturating_sub(1);
         for grant in grants.into_iter().flatten() {
@@ -834,7 +1093,7 @@ impl RowGroupStore {
     /// Loads a group the file holds `History` chunks of, as one part.
     fn load_whole(&self, files: &dyn ChunkFetch, missing: Missing, room: Room) -> Result<()> {
         for _ in 0..MAX_MOVES {
-            let (refs, keeps_incoming, thaws) = {
+            let (refs, keeps_incoming, thaws, rows) = {
                 let inner = self.inner.read();
                 let Some(refs) = inner.whole_on_file(missing) else {
                     return Ok(());
@@ -843,9 +1102,10 @@ impl RowGroupStore {
                     refs,
                     inner.keeps_incoming(),
                     inner.account.sink(missing.table()),
+                    inner.rows_on_file(missing),
                 )
             };
-            let mut bytes = match fetch(files, &refs, &self.residency) {
+            let mut bytes = match fetch(files, missing, &refs, &self.residency) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     if self.inner.read().whole_on_file(missing).as_ref() != Some(&refs) {
@@ -872,8 +1132,9 @@ impl RowGroupStore {
                     *bytes = holding(std::mem::take(bytes), grant);
                 }
             }
-            let built =
-                build_whole(missing, &refs, &bytes, keeps_incoming, &thaws).map_err(|what| {
+            let known = (&Known::of(self), rows);
+            let built = build_whole(missing, &refs, &bytes, keeps_incoming, &thaws, known)
+                .map_err(|what| {
                     files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
                 })?;
             let [storage, indexes] = bytes_by_region(&built.walk_lines());
@@ -1220,14 +1481,26 @@ impl Inner {
         let thaws = self.account.sink(Table::Nodes);
         for group in self.nodes.values_mut() {
             let held = group.walk_lines();
-            evicted += group.evict_clean(whole, published, dropped, &thaws);
+            let keys: Vec<u32> = group.columns.keys().collect();
+            let dropped = group.evict_clean(whole, published, dropped, &thaws);
             self.account.moved(&held, &group.walk_lines());
+            if dropped > 0 && group.whole.is_some() {
+                // Its columns went with it, where other groups' stay, on file.
+                self.account.columns_gone(Table::Nodes, keys);
+            }
+            evicted += dropped;
         }
         let thaws = self.account.sink(Table::Edges);
         for group in self.edges.values_mut() {
             let held = group.walk_lines();
-            evicted += group.evict_clean(whole, published, dropped, &thaws);
+            let keys: Vec<u32> = group.columns.keys().collect();
+            let dropped = group.evict_clean(whole, published, dropped, &thaws);
             self.account.moved(&held, &group.walk_lines());
+            if dropped > 0 && group.whole.is_some() {
+                // Its columns went with it, where other groups' stay, on file.
+                self.account.columns_gone(Table::Edges, keys);
+            }
+            evicted += dropped;
         }
         self.on_file += evicted;
         // As after a spill: what was dropped leaves the buffer manager's
@@ -1492,7 +1765,7 @@ impl Inner {
     }
 
     /// Every part only the file holds, as the misses that load it.
-    fn every_missing(&self) -> Vec<Missing> {
+    pub(super) fn every_missing(&self) -> Vec<Missing> {
         let mut missing = Vec::new();
         for (&index, group) in &self.nodes {
             let part = |kind| Missing::new(Table::Nodes, index, kind);
@@ -1551,8 +1824,17 @@ impl RowGroupStore {
     /// section is read, drops every part that names file chunks, whole
     /// groups included, loads each back through [`load`](Self::load), and
     /// panics where a group then holds other than it did, naming the group
-    /// and what differs. Every test that opens a file then checks the load.
-    pub(super) fn check_reload_mode(&self) {
+    /// and what differs. Every test that opens a file then checks the load,
+    /// and by a read of the whole section what no load of one part sees:
+    /// `source`, its history from `history_from`, must pass every check
+    /// between its parts and hold what the loads gave.
+    pub(super) fn check_reload_mode(
+        &self,
+        source: &dyn grafeo_common::storage::SectionSource,
+        history_from: Option<grafeo_common::types::EpochId>,
+    ) {
+        use super::section::{Values, check_lpg_section, read_lpg_section_into};
+
         if std::env::var_os("GRAFEO_TEST_RELOAD_PARTS").is_none() || self.files().is_none() {
             return;
         }
@@ -1562,6 +1844,56 @@ impl RowGroupStore {
                 graph.reload_and_compare();
             }
         }
+        let whole = check_lpg_section(source, history_from, None).and_then(|_| {
+            let backward_edges = self.keeps_backward_edges();
+            read_lpg_section_into(source, backward_edges, Values::Kept(None), history_from)
+        });
+        let (_, graphs) =
+            whole.unwrap_or_else(|error| panic!("the reload mode read the file whole: {error}"));
+        for read in graphs {
+            let named = (read.id != 0).then(|| self.graph(&read.name));
+            let graph = match &named {
+                None => self,
+                Some(graph) => graph.as_deref().expect("the graph the section names"),
+            };
+            let (parts, whole) = (
+                graph.inner.read().digest(),
+                read.store.inner.read().digest(),
+            );
+            for ((group, part), (_, whole)) in parts.iter().zip(&whole) {
+                assert_eq!(
+                    part, whole,
+                    "the reload mode read {group} of {:?} otherwise by parts",
+                    read.name
+                );
+            }
+            assert_eq!(parts.len(), whole.len(), "the groups of {:?}", read.name);
+        }
+    }
+
+    /// Loads every part only the file holds, the named graphs' too: the
+    /// opposite of [`drop_every_part`](Self::drop_every_part) (#713, for
+    /// tests).
+    ///
+    /// # Errors
+    ///
+    /// The error of the first part that cannot be read.
+    pub fn load_every_part(&self) -> Result<()> {
+        self.load_here()?;
+        for name in self.graph_names() {
+            if let Some(graph) = self.graph(&name) {
+                graph.load_here()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`load_every_part`](Self::load_every_part) of this store alone.
+    fn load_here(&self) -> Result<()> {
+        let missing = self.inner.read().every_missing();
+        missing
+            .into_iter()
+            .try_for_each(|part| self.load(part, Room::Forced))
     }
 
     /// Drops every part with file chunks, loads them back, and panics on a
@@ -1573,11 +1905,8 @@ impl RowGroupStore {
     /// When a part cannot be loaded, or a group reads back otherwise.
     pub fn reload_and_compare(&self) {
         let load_every_part = || {
-            let missing = self.inner.read().every_missing();
-            for part in missing {
-                if let Err(error) = self.load(part, Room::Forced) {
-                    panic!("the reload mode could not load {part}: {error}");
-                }
+            if let Err(error) = self.load_here() {
+                panic!("the reload mode could not load a part: {error}");
             }
         };
         load_every_part();
@@ -1600,13 +1929,14 @@ impl RowGroupStore {
 mod tests {
     use std::sync::Arc;
 
+    use grafeo_common::change::Table;
     use grafeo_common::storage::{ChunkFetch, ChunkMeta, ChunkPlace, SectionType};
     use grafeo_common::types::ReadView;
     use grafeo_common::utils::error::{Error, Result};
 
     use super::super::residency::{ChunkRef, ChunkRefs, Part};
-    use super::super::versions::Versions;
-    use crate::graph::rowgroup::RowGroupStore;
+    use crate::graph::conformance::Tx;
+    use crate::graph::rowgroup::{Inner, RowGroupStore};
     use crate::graph::traits::GraphStore;
 
     /// A file no chunk is read from.
@@ -1622,6 +1952,81 @@ mod tests {
         }
     }
 
+    /// Puts `part` on file without a chunk to read it from.
+    fn without_chunks<T>(part: &mut Part<T>) {
+        let chunk = ChunkRef {
+            meta: ChunkMeta::meta(),
+            place: ChunkPlace {
+                offset: 4096,
+                length: 8,
+                crc: 1,
+            },
+        };
+        part.set_refs(std::iter::once(chunk).collect());
+        assert!(part.evict().is_some());
+        part.set_refs(ChunkRefs::new());
+    }
+
+    /// A bulk range is recorded before its rows are in: the undo of one whose write could not
+    /// load a part finds no row, and needs that part as little, so it succeeds and the database
+    /// goes on.
+    #[test]
+    fn the_undo_of_a_bulk_range_without_rows_loads_nothing() {
+        type PutOnFile = fn(&mut Inner);
+        let cases: [(&str, PutOnFile); 3] = [
+            ("the nodes' versions", |inner| {
+                without_chunks(&mut inner.nodes.get_mut(&0).unwrap().versions);
+            }),
+            ("the nodes' labels", |inner| {
+                let group = inner.nodes.get_mut(&0).unwrap();
+                group.labels.values_mut().for_each(without_chunks);
+            }),
+            ("the edges' versions", |inner| {
+                without_chunks(&mut inner.edges.get_mut(&0).unwrap().versions);
+            }),
+        ];
+        for (what, put_on_file) in cases {
+            let store = RowGroupStore::new();
+            let alix = store.create_node_with_props(&["Person"], &[]);
+            store.create_edge(alix, alix, "KNOWS");
+            store.attach_files(Arc::new(NoChunks));
+            {
+                let mut inner = store.inner.write();
+                put_on_file(&mut inner);
+                inner.on_file = 1;
+            }
+            for table in [Table::Nodes, Table::Edges] {
+                let mut tx = Tx::begin(&store, 7);
+                tx.push_bulk(table, 1..3).unwrap();
+                tx.roll_back()
+                    .unwrap_or_else(|error| panic!("{what} on file, {table:?}: {error}"));
+            }
+        }
+    }
+
+    /// The undo of a bulk range takes out only the rows its transaction created: a row of the range
+    /// another transaction created stays.
+    #[test]
+    fn the_undo_of_a_bulk_range_takes_out_only_the_rows_it_created() {
+        for table in [Table::Nodes, Table::Edges] {
+            let store = RowGroupStore::new();
+            let alix = store.create_node_with_props(&["Person"], &[]);
+            let knows = store.create_edge(alix, alix, "KNOWS");
+            let mut tx = Tx::begin(&store, 7);
+            tx.push_bulk(table, 0..3).unwrap();
+            tx.roll_back().unwrap();
+            let read = ReadView::latest();
+            assert!(
+                store.node(alix, read).unwrap().is_some(),
+                "{table:?}: the node stays"
+            );
+            assert!(
+                store.edge(knows, read).unwrap().is_some(),
+                "{table:?}: the edge stays"
+            );
+        }
+    }
+
     /// A part on file that names no chunk is an error, never an empty part: an empty one would
     /// take its group's rows out of every read without a word.
     #[test]
@@ -1629,21 +2034,7 @@ mod tests {
         let store = RowGroupStore::new();
         let alix = store.create_node_with_props(&["Person"], &[]);
         store.attach_files(Arc::new(NoChunks));
-        {
-            let mut inner = store.inner.write();
-            let chunk = ChunkRef {
-                meta: ChunkMeta::meta(),
-                place: ChunkPlace {
-                    offset: 4096,
-                    length: 8,
-                    crc: 1,
-                },
-            };
-            let mut versions = Part::loaded(Versions::default(), std::iter::once(chunk).collect());
-            assert!(versions.evict().is_some());
-            versions.set_refs(ChunkRefs::new());
-            inner.nodes.get_mut(&0).unwrap().versions = versions;
-        }
+        without_chunks(&mut store.inner.write().nodes.get_mut(&0).unwrap().versions);
         let error = store.node(alix, ReadView::latest()).unwrap_err();
         assert!(
             error.to_string().contains("names no chunk of the file"),

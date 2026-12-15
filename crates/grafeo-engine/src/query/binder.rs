@@ -9,8 +9,8 @@
 
 use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, NamedGraph};
 use crate::query::plan::{
-    CreateElement, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp,
-    Projection, ReturnItem, ReturnOp, TripleScanOp,
+    BinaryOp, CreateElement, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan,
+    NodeScanOp, Projection, ReturnItem, ReturnOp, TripleScanOp, UnaryOp,
 };
 use grafeo_common::types::LogicalType;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -126,6 +126,40 @@ fn any_map() -> LogicalType {
 /// Whether a variable holds a path.
 fn holds_a_path(info: &VariableInfo) -> bool {
     info.data_type == LogicalType::Path
+}
+
+/// A variable holding a node, an edge or a path that stands as a condition:
+/// the whole of `expression`, or an operand of NOT, AND, OR or XOR in it. Its
+/// name and what it holds.
+fn element_as_condition<'e>(
+    expression: &'e LogicalExpression,
+    context: &BindingContext,
+) -> Option<(&'e str, &'static str)> {
+    match expression {
+        LogicalExpression::Variable(name) => {
+            let info = context.get(name)?;
+            let kind = if info.is_node {
+                "a node"
+            } else if info.is_edge {
+                "an edge"
+            } else if holds_a_path(info) {
+                "a path"
+            } else {
+                return None;
+            };
+            Some((name, kind))
+        }
+        LogicalExpression::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => element_as_condition(operand, context),
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or | BinaryOp::Xor,
+            right,
+        } => element_as_condition(left, context).or_else(|| element_as_condition(right, context)),
+        _ => None,
+    }
 }
 
 /// Whether a variable holds a list, which is no node, edge or path whatever
@@ -458,6 +492,7 @@ impl Binder {
             }
             LogicalOperator::Limit(limit) => self.bind_operator(&limit.input),
             LogicalOperator::Skip(skip) => self.bind_operator(&skip.input),
+            LogicalOperator::Eager(eager) => self.bind_operator(&eager.input),
             LogicalOperator::Sort(sort) => {
                 self.bind_operator(&sort.input)?;
                 for key in &sort.keys {
@@ -516,27 +551,17 @@ impl Binder {
                     &create.properties,
                 )
             }
-            LogicalOperator::DeleteNode(delete) => {
+            LogicalOperator::Delete(delete) => {
                 self.bind_operator(&delete.input)?;
-                // Validate that the variable to delete is defined
-                if !self.context.contains(&delete.variable) {
-                    return Err(undefined_variable_error(
-                        &delete.variable,
-                        &self.context,
-                        " in DELETE",
-                    ));
-                }
-                Ok(())
-            }
-            LogicalOperator::DeleteEdge(delete) => {
-                self.bind_operator(&delete.input)?;
-                // Validate that the variable to delete is defined
-                if !self.context.contains(&delete.variable) {
-                    return Err(undefined_variable_error(
-                        &delete.variable,
-                        &self.context,
-                        " in DELETE",
-                    ));
+                // Validate that the variables to delete are defined
+                for variable in &delete.variables {
+                    if !self.context.contains(variable) {
+                        return Err(undefined_variable_error(
+                            variable,
+                            &self.context,
+                            " in DELETE",
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -1428,25 +1453,12 @@ impl Binder {
         // Validate the predicate expression
         self.validate_expression(&filter.predicate)?;
 
-        // A node, an edge or a path is no truth value (`WHERE (n)`)
-        if let LogicalExpression::Variable(name) = &filter.predicate
-            && let Some(info) = self.context.get(name)
-        {
-            let kind = if info.is_node {
-                Some("a node")
-            } else if info.is_edge {
-                Some("an edge")
-            } else if holds_a_path(info) {
-                Some("a path")
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                return Err(binding_error(format!(
-                    "Variable '{name}' is {kind}, which is not a condition: test a property \
-                     or a pattern of it"
-                )));
-            }
+        // A node, an edge or a path is no truth value (`WHERE (n)`, `WHERE NOT n`)
+        if let Some((name, kind)) = element_as_condition(&filter.predicate, &self.context) {
+            return Err(binding_error(format!(
+                "Variable '{name}' is {kind}, which is not a condition: test a property \
+                 or a pattern of it"
+            )));
         }
 
         Ok(())
@@ -2523,11 +2535,11 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_node_rejects_undefined_variable() {
-        use crate::query::plan::DeleteNodeOp;
+    fn test_delete_rejects_undefined_variable() {
+        use crate::query::plan::DeleteOp;
 
-        let plan = LogicalPlan::new(LogicalOperator::DeleteNode(DeleteNodeOp {
-            variable: "phantom".to_string(),
+        let plan = LogicalPlan::new(LogicalOperator::Delete(DeleteOp {
+            variables: vec!["n".to_string(), "phantom".to_string()],
             detach: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "n".to_string(),
@@ -2539,24 +2551,6 @@ mod tests {
         let mut binder = Binder::new();
         let err = binder.bind(&plan).unwrap_err();
         assert!(err.to_string().contains("Undefined variable 'phantom'"));
-    }
-
-    #[test]
-    fn test_delete_edge_rejects_undefined_variable() {
-        use crate::query::plan::DeleteEdgeOp;
-
-        let plan = LogicalPlan::new(LogicalOperator::DeleteEdge(DeleteEdgeOp {
-            variable: "gone".to_string(),
-            input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
-                variable: "n".to_string(),
-                label: None,
-                input: None,
-            })),
-        }));
-
-        let mut binder = Binder::new();
-        let err = binder.bind(&plan).unwrap_err();
-        assert!(err.to_string().contains("Undefined variable 'gone'"));
     }
 
     // --- WITH/Project clause ---
@@ -4094,6 +4088,7 @@ mod tests {
                 label: None,
                 input: None,
             })),
+            shared: Vec::new(),
         }));
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();

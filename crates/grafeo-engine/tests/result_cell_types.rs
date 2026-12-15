@@ -396,20 +396,6 @@ fn a_join_of_fixed_lists_keeps_its_nodes_and_edges() {
     }
 }
 
-/// A strict expected failure that pins what happens instead: `observed`
-/// must be `wrong`, the outcome until `issue` fixes it. When it is `right`
-/// the test fails so the mark is removed, and so does any other outcome.
-fn xfail<T: PartialEq + std::fmt::Debug>(spec: &str, issue: &str, observed: T, right: T, wrong: T) {
-    assert_ne!(
-        observed, right,
-        "XPASS: {spec} ({issue}) holds now; remove the xfail"
-    );
-    assert_eq!(
-        observed, wrong,
-        "{spec} ({issue}): neither the known outcome nor the right one"
-    );
-}
-
 fn list(items: impl IntoIterator<Item = Value>) -> Value {
     Value::List(items.into_iter().collect::<Vec<_>>().into())
 }
@@ -508,9 +494,7 @@ fn gql_plus_appends_no_value_to_a_list_in_a_chain() {
 }
 
 /// A chain whose first join has a side of a length known only when the query
-/// runs and items of another kind gives the nodes of that side as values, but
-/// not typed as nodes: the per-row type of a join has one boundary, so only
-/// the items after it (the edge) have their kind.
+/// runs and items of another kind gives the nodes of that side, typed as nodes.
 #[test]
 fn a_chain_with_a_side_of_run_time_length_gives_its_nodes() {
     let db = three_edges();
@@ -535,23 +519,7 @@ fn a_chain_with_a_side_of_run_time_length_gives_its_nodes() {
             language,
             &format!("MATCH p = (a)-[r]->(b) RETURN {join} AS m"),
         );
-        let shapes = shaped(&alone);
-        let edges_only = shapes
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .filter(|found| found.starts_with("w="))
-                    .cloned()
-                    .collect()
-            })
-            .collect();
-        xfail(
-            "a node built into a value is the node (typed result values)",
-            "fix in 0.6.4",
-            typed(&alone),
-            shapes,
-            edges_only,
-        );
+        assert_eq!(typed(&alone), shaped(&alone), "{language}: {join}");
     }
 }
 

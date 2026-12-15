@@ -2287,8 +2287,12 @@ pub extern "C" fn grafeo_memory_usage_json(db: *mut GrafeoDatabase) -> *mut c_ch
 /// What the open had to say, as a JSON list of `{"code", "message", "context"}` objects (an
 /// empty list for a clean open): `MEMORY_LIMIT_PASSED` when the data passes the memory limit
 /// (reads work, writes that need memory fail with `GRAFEO-S001`),
-/// `MEMORY_DETECTION_FALLBACK` and `GRAPH_TYPE_NOT_BOUND`. Caller must free with
-/// `grafeo_free_string`; NULL for a null database.
+/// `MEMORY_DETECTION_FALLBACK`, `GRAPH_TYPE_NOT_BOUND`, `DELETED_EDGES_LEFT_OUT` (a file of
+/// 0.6.3 or earlier held deleted edges in part, and the open repaired them),
+/// `DAMAGED_STATISTICS` (counts or value ranges in the file are damaged; the data is whole)
+/// and `UNREADABLE_CURSOR` (a salvaging open could not read a cursor of the WAL; the log
+/// moved past it).
+/// Caller must free with `grafeo_free_string`; NULL for a null database.
 #[unsafe(no_mangle)]
 pub extern "C" fn grafeo_open_warnings(db: *mut GrafeoDatabase) -> *mut c_char {
     if db.is_null() {

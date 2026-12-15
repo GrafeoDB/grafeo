@@ -552,7 +552,8 @@ async hybridSearch(
   queryVector?: number[],
   fusion?: string,         // 'weighted' for weighted fusion
   weights?: number[],      // [textWeight, vectorWeight], default [0.5, 0.5]
-  filters?: Record<string, any> // as vectorSearch(): {city: 'Berlin'}, {rank: {$gt: 19}}
+  filters?: Record<string, any>, // as vectorSearch(): {city: 'Berlin'}, {rank: {$gt: 19}}
+  ef?: number              // beam width of the vector search, as vectorSearch()
 ): Promise<number[][]>
 ```
 

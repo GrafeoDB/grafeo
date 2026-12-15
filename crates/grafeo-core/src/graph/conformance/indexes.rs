@@ -35,7 +35,7 @@ macro_rules! indexed {
     ($store:ty) => {
         impl Indexed for $store {
             fn create_property_index(&self, property: &str) {
-                <$store>::create_property_index(self, property);
+                <$store>::create_property_index(self, property).unwrap();
             }
             fn drop_property_index(&self, property: &str) -> bool {
                 <$store>::drop_property_index(self, property)

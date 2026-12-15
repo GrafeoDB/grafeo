@@ -1365,7 +1365,7 @@ mod tests {
     #[test]
     fn test_merge_uses_property_index() {
         let lpg_store = Arc::new(RowGroupStore::new());
-        lpg_store.create_property_index("name");
+        lpg_store.create_property_index("name").unwrap();
         assert!(lpg_store.has_property_index("name"));
 
         // Use the trait object for node creation so the &[(PropertyKey, Value)] signature applies.
@@ -1422,7 +1422,7 @@ mod tests {
     #[test]
     fn test_merge_creates_via_index_miss() {
         let lpg_store = Arc::new(RowGroupStore::new());
-        lpg_store.create_property_index("name");
+        lpg_store.create_property_index("name").unwrap();
 
         let store: Arc<RowGroupStore> = lpg_store;
 

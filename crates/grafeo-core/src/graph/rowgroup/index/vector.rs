@@ -6,19 +6,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use grafeo_common::storage::SectionSource;
-use grafeo_common::types::{ArcStr, NodeId, PropertyKey, ReadView, Value};
+use grafeo_common::types::{ArcStr, EpochId, NodeId, PropertyKey, ReadView, Value};
 use grafeo_common::utils::hash::FxHashSet;
 
 use super::super::account::Line;
 use super::super::residency::{Missing, ReadError};
-use super::super::{ABSENT, Inner, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
-use super::IndexSearch;
+use super::super::{ABSENT, Inner, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched, locate};
 use super::key::{SearchKey, search_key};
+use super::on_file::{SavedForm, TakenForm};
 use super::saved::{SavedDefinition, SavedIndexMeta, SavedMeta};
+use super::slots::{Kind, Slot};
+use super::{EVERY_GROUP, IndexSearch};
 use crate::index::ranking::by_ascending_distance;
 use crate::index::vector::{
-    DistanceMetric, HnswConfig, VectorAccessor, VectorIndexKind, brute_force_knn, compute_distance,
-    is_indexable,
+    DistanceMetric, HnswConfig, QuantizationType, VectorAccessor, VectorIndexKind, brute_force_knn,
+    compute_distance, is_indexable,
 };
 
 /// The search beam width of a search through an index, as `LpgStore`'s.
@@ -43,6 +45,20 @@ pub(crate) fn built_cheaper(listed: usize, members: u64) -> bool {
         > members.saturating_mul(part)
 }
 
+/// About the heap bytes a vector index of `dimensions` takes per node it holds: its graph's
+/// neighbours and, under `quantization`, the node's code. The vectors stay in the rows, where the
+/// index reads them. What a build reserves before it reads the first row.
+#[must_use]
+pub fn vector_index_bytes_per_node(
+    dimensions: Option<usize>,
+    quantization: QuantizationType,
+) -> usize {
+    // Without dimensions yet, a code of 192 (the guess of the estimate before).
+    quantization
+        .code_bytes(dimensions.unwrap_or(192))
+        .saturating_add(256)
+}
+
 /// A vector index of the store, with the label and key it indexes.
 pub(super) struct VectorEntry {
     label: ArcStr,
@@ -51,19 +67,73 @@ pub(super) struct VectorEntry {
     /// The index's heap bytes as the store's writes last left them (see
     /// [`VectorIndexKind::counted_bytes`]).
     counted: AtomicUsize,
+    /// Whether it waits for its first use (`slots`): it is empty, and the
+    /// writes leave it so. One being built takes them, and has its slot still.
+    pub(super) waits: bool,
+    /// Its saved form in the database file, until its first use restored it
+    /// (`on_file`).
+    pub(super) saved: Option<SavedForm>,
 }
 
 impl VectorEntry {
-    /// The index's heap bytes as the writes keep them, with the lists of
-    /// the saves in progress: two loads.
-    pub(super) fn counted_bytes(&self) -> usize {
-        self.counted.load(Ordering::Relaxed) + self.index.hnsw().saving_bytes()
+    /// `index` on `label` and `property`, which the writes keep.
+    fn new(label: &str, property: &str, index: Arc<VectorIndexKind>) -> Self {
+        Self {
+            label: ArcStr::from(label),
+            property: PropertyKey::new(property),
+            counted: AtomicUsize::new(index.counted_bytes()),
+            index,
+            waits: false,
+            saved: None,
+        }
     }
 
-    /// The index's heap bytes by a walk of its topology and of the saves in
-    /// progress: the oracle.
+    /// The label and key it indexes.
+    pub(super) fn on(&self) -> (&str, &str) {
+        (self.label.as_str(), self.property.as_str())
+    }
+
+    /// An index of its definition, without a vector.
+    pub(super) fn emptied(&self) -> VectorIndexKind {
+        self.index.emptied()
+    }
+
+    /// Puts `index` in place of the one it has, which it returns.
+    pub(super) fn put(&mut self, index: VectorIndexKind) -> Arc<VectorIndexKind> {
+        self.counted = AtomicUsize::new(index.counted_bytes());
+        std::mem::replace(&mut self.index, Arc::new(index))
+    }
+
+    /// Makes it wait for its first use again, empty, with the saved form it
+    /// has. Returns the index it had.
+    pub(super) fn reset(&mut self) -> Arc<VectorIndexKind> {
+        self.waits = true;
+        self.put(self.emptied())
+    }
+
+    /// About the heap bytes it takes per node it holds.
+    pub(super) fn bytes_per_node(&self) -> usize {
+        let quantization = self
+            .index
+            .quantization_type()
+            .unwrap_or(QuantizationType::None);
+        vector_index_bytes_per_node(Some(self.index.config().dimensions), quantization)
+    }
+
+    /// The index's heap bytes as the writes keep them, with the lists of
+    /// the saves in progress and what it keeps of its saved form: a few loads.
+    pub(super) fn counted_bytes(&self) -> usize {
+        self.counted.load(Ordering::Relaxed)
+            + self.index.hnsw().saving_bytes()
+            + self.saved.as_ref().map_or(0, SavedForm::counted_bytes)
+    }
+
+    /// The index's heap bytes by a walk of its topology, of the saves in
+    /// progress and of what it keeps of its saved form: the oracle.
     pub(super) fn walk_bytes(&self) -> usize {
-        self.index.heap_memory_bytes() + self.index.hnsw().saving_walk_bytes()
+        self.index.heap_memory_bytes()
+            + self.index.hnsw().saving_walk_bytes()
+            + self.saved.as_ref().map_or(0, SavedForm::walk_bytes)
     }
 
     /// Notes what the index holds now, after a write to it.
@@ -76,7 +146,8 @@ impl VectorEntry {
 /// A vector index as a checkpoint took it while commits were held off: what
 /// it indexes, the index, and the node row groups whose content in it its
 /// writes changed since it was taken before (`take_touched`); none for a
-/// copy, which writes every group.
+/// copy, which writes every group. Of an index that waits for its first use,
+/// `on_file` is what there is to write.
 pub(in crate::graph::rowgroup) struct TakenVectorIndex {
     pub(in crate::graph::rowgroup) label: String,
     pub(in crate::graph::rowgroup) property: String,
@@ -86,6 +157,8 @@ pub(in crate::graph::rowgroup) struct TakenVectorIndex {
     /// changes after the epoch is listed, until the section finishes it or
     /// the snapshot is dropped.
     pub(in crate::graph::rowgroup) saving: SnapshotSaving,
+    /// The saved form of an index still to be restored from it.
+    pub(super) on_file: Option<TakenForm>,
 }
 
 /// A save of a vector index from a checkpoint's snapshot until its section
@@ -142,21 +215,34 @@ impl std::fmt::Debug for TakenVectorIndex {
 struct NewestVectors<'a> {
     inner: &'a Inner,
     key: Option<u32>,
+    /// Whether a member's part may be on file: one of a node that lost the
+    /// label, in a row group where no node has it, while the listed members
+    /// of a saved form leave. It is about to leave too, so what it measures
+    /// matters to no one.
+    may_miss: bool,
 }
 
 impl VectorAccessor for NewestVectors<'_> {
     fn get_vector(&self, id: NodeId) -> Option<Arc<[f32]>> {
         // Every caller has the index's vector parts in memory: a write through
-        // `missing_for`'s superset, a search and a removal (`unindex`) by
-        // `vector_members_on_file` before they start, a restore at the open,
-        // which holds every part. A miss here is a bug, read as an unknown
+        // `missing_for`'s superset, the index's creation and each hold of its
+        // first-use build through `missing_for_index`'s over every group, a
+        // search and a removal (`unindex`) by `vector_members_on_file` before
+        // they start, a restore through its holds, or at the open, which has
+        // every part in memory. A miss here is a bug, read as an unknown
         // vector, so it lowers recall and never breaks the graph. A dead
         // node's vector is there until its reclamation takes it out.
         let found = self.inner.node_or_waiting(id.as_u64());
-        debug_assert!(found.is_ok(), "a vector index member's part is on file");
+        debug_assert!(
+            found.is_ok() || self.may_miss,
+            "a vector index member's part is on file"
+        );
         let (group, row) = found.ok()??;
         let value = group.columns.get(self.key?, row);
-        debug_assert!(value.is_ok(), "a vector index member's chunk is on file");
+        debug_assert!(
+            value.is_ok() || self.may_miss,
+            "a vector index member's chunk is on file"
+        );
         match value.ok()?? {
             Value::Vector(vector) => Some(vector),
             _ => None,
@@ -167,7 +253,8 @@ impl VectorAccessor for NewestVectors<'_> {
 impl Inner {
     /// The vector indexes by label and property, each with the row groups
     /// its writes touched since it was taken before: taken from it when
-    /// `take`, none otherwise.
+    /// `take`, none otherwise. One that waits for its first use, or is being
+    /// built, has its saved form to write, or nothing yet.
     pub(in crate::graph::rowgroup) fn taken_vector_indexes(
         &mut self,
         take: bool,
@@ -179,21 +266,30 @@ impl Inner {
             .indexes
             .vector
             .iter()
-            .map(|(key, entry)| {
+            .filter_map(|(key, entry)| {
+                let (label, property) = (Some(key.label.as_str()), key.property.as_str());
+                let on_file = if self.indexes.has_slot_on(Kind::Vector, label, property) {
+                    Some(self.taken_form(entry)?)
+                } else {
+                    None
+                };
                 // Begun before the touched groups are taken: a write between
                 // the two is both listed and touched.
                 let saving = SnapshotSaving::begin(&entry.index);
-                TakenVectorIndex {
+                Some(TakenVectorIndex {
                     label: key.label.clone(),
                     property: key.property.clone(),
                     index: Arc::clone(&entry.index),
-                    touched: if take {
+                    // What a restore in progress touched is for the checkpoint
+                    // that writes the index: this one writes the form.
+                    touched: if take && on_file.is_none() {
                         entry.index.hnsw().take_touched()
                     } else {
                         FxHashSet::default()
                     },
                     saving,
-                }
+                    on_file,
+                })
             })
             .collect();
         taken.sort_by(|a, b| (&a.label, &a.property).cmp(&(&b.label, &b.property)));
@@ -263,6 +359,7 @@ impl Inner {
         NewestVectors {
             inner: self,
             key: self.keys.get_id(property),
+            may_miss: false,
         }
     }
 
@@ -270,13 +367,14 @@ impl Inner {
     /// value of the key, when it is a vector the index can measure and the
     /// node has the label now.
     fn newest_vector(&self, raw: u64, entry: &VectorEntry) -> Result<Option<Arc<[f32]>>, Missing> {
-        let Some((group, row)) = self.node(raw)? else {
+        let (index, row) = locate(raw);
+        let (Some(group), Some(label)) = (self.node_group(index), self.label_id(&entry.label))
+        else {
             return Ok(None);
         };
-        let Some(label) = self.label_id(&entry.label) else {
-            return Ok(None);
-        };
-        if !group.label(label)?.is_some_and(|rows| rows.get(row)) {
+        // Before the versions: those of a row group where no node has the
+        // label may be on file.
+        if !group.label(label)?.is_some_and(|rows| rows.get(row)) || self.node(raw)?.is_none() {
             return Ok(None);
         }
         let Some(key) = self.keys.get_id(entry.property.as_str()) else {
@@ -295,7 +393,7 @@ impl Inner {
     /// Brings `entry`'s index in line with node `raw`'s newest state: it
     /// holds the node's vector, taken again when `value_changed` or when it
     /// lacks it, or it does not hold the node.
-    fn sync_vector_entry(
+    pub(super) fn sync_vector_entry(
         &self,
         raw: u64,
         entry: &VectorEntry,
@@ -320,9 +418,10 @@ impl Inner {
         Ok(())
     }
 
-    /// Brings the vector indexes on key `key` (`None`: any) and of label
-    /// `label` (`None`: any) in line with node `raw` (see
-    /// [`sync_vector_entry`](Self::sync_vector_entry)).
+    /// Brings the vector indexes the writes keep on key `key` (`None`: any)
+    /// and of label `label` (`None`: any) in line with node `raw` (see
+    /// [`sync_vector_entry`](Self::sync_vector_entry)), and notes the node for
+    /// those still to be restored from their saved form (`on_file`).
     pub(in crate::graph::rowgroup) fn sync_vectors(
         &self,
         raw: u64,
@@ -336,22 +435,65 @@ impl Inner {
             {
                 continue;
             }
-            self.sync_vector_entry(raw, entry, value_changed)?;
+            // A change of labels is noted whatever the node has now: it may
+            // have lost this one.
+            if let Some(form) = &entry.saved
+                && (label.is_some() || !value_changed || self.form_may_hold(raw, entry))
+            {
+                form.note(raw);
+            }
+            if !entry.waits {
+                self.sync_vector_entry(raw, entry, value_changed)?;
+            }
         }
         Ok(())
     }
 
     /// Takes node `id` out of every vector index, mending the links of the
-    /// nodes around it while their vectors are in place.
+    /// nodes around it while their vectors are in place, and notes it for those
+    /// still to be restored from their saved form.
     pub(in crate::graph::rowgroup) fn unindex_vectors(&self, id: NodeId) {
         for entry in self.indexes.vector.values() {
-            if entry.index.contains(id) {
+            if let Some(form) = &entry.saved
+                && self.form_may_hold(id.as_u64(), entry)
+            {
+                form.note(id.as_u64());
+            }
+            if !entry.waits && entry.index.contains(id) {
                 entry
                     .index
                     .remove(id, &self.newest_vectors(entry.property.as_str()));
                 entry.note();
             }
         }
+    }
+
+    /// Takes the nodes of `listed` that `entry`'s index holds out of it, a part
+    /// of those whose content its saved form does not vouch for.
+    pub(super) fn take_listed_out(&self, entry: &VectorEntry, listed: &[NodeId]) {
+        let vectors = NewestVectors {
+            may_miss: true,
+            ..self.newest_vectors(entry.property.as_str())
+        };
+        for &id in listed {
+            if entry.index.contains(id) {
+                entry.index.remove(id, &vectors);
+            }
+        }
+        entry.note();
+    }
+
+    /// Enters the nodes of `listed` the rows have a vector of in `entry`'s
+    /// index.
+    pub(super) fn enter_listed(
+        &self,
+        entry: &VectorEntry,
+        listed: &[NodeId],
+    ) -> Result<(), Missing> {
+        for id in listed {
+            self.sync_vector_entry(id.as_u64(), entry, false)?;
+        }
+        Ok(())
     }
 
     /// Brings a vector index the store takes in line with the newest state
@@ -591,6 +733,84 @@ impl Inner {
 }
 
 impl RowGroupStore {
+    /// Holds a vector index for a label and a property by its definition,
+    /// without reading a row: its first use builds it in `index`, a new one of
+    /// the definition, without a vector (#713). One on the pair already, built
+    /// or declared, is kept.
+    pub fn declare_vector_index(&self, label: &str, property: &str, index: VectorIndexKind) {
+        self.declare_vector(label, property, index, None);
+    }
+
+    /// [`declare_vector_index`](Self::declare_vector_index) with the index's
+    /// `saved` form, if the database file has one.
+    pub(super) fn declare_vector(
+        &self,
+        label: &str,
+        property: &str,
+        index: VectorIndexKind,
+        saved: Option<SavedForm>,
+    ) {
+        debug_assert!(index.is_empty(), "a declared index holds no vector");
+        let mut inner = self.inner.write();
+        if inner.vector_index_config(label, property).is_some() {
+            return;
+        }
+        let mut entry = VectorEntry::new(label, property, Arc::new(index));
+        entry.waits = true;
+        entry.saved = saved;
+        inner.counting(Touched::none(), |inner| {
+            let indexes = &mut inner.indexes;
+            indexes
+                .vector
+                .insert(SearchKey::new(label, property), entry);
+            let slot = Slot::new(Kind::Vector, Some(label), property);
+            indexes.declared.push(slot);
+        });
+        inner.settle();
+        self.note_declared(&inner.indexes);
+    }
+
+    /// Builds the vector index on `label` and `property`, if it waits for its
+    /// first use, for a search that is about to read it.
+    ///
+    /// # Errors
+    ///
+    /// As [`require_search`](Self::require_search).
+    #[inline]
+    fn require_vector_index(
+        &self,
+        label: &str,
+        property: &str,
+    ) -> grafeo_common::utils::error::Result<()> {
+        self.require_search(Kind::Vector, label, property)
+    }
+
+    /// Builds the vector index a search by `metric` reads
+    /// ([`Inner::vector_search_at`]), if it waits for its first use: a search
+    /// by another metric than the index's reads the rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`require_search`](Self::require_search).
+    pub(in crate::graph::rowgroup) fn require_vector_index_for(
+        &self,
+        label: Option<&str>,
+        property: &str,
+        metric: DistanceMetric,
+    ) -> grafeo_common::utils::error::Result<()> {
+        let Some(label) = label else {
+            return Ok(());
+        };
+        if !self.has_declared_search.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let config = self.inner.read().vector_index_config(label, property);
+        if config.is_some_and(|config| config.metric == metric) {
+            self.require_vector_index(label, property)?;
+        }
+        Ok(())
+    }
+
     /// Stores a vector index for a label and a property, in place of one on
     /// the same pair (see `LpgStore::add_vector_index`). The store keeps it
     /// from then on: the writes give it each node's newest vector. It first
@@ -598,30 +818,33 @@ impl RowGroupStore {
     /// versions readers may tell apart (see
     /// [`add_text_index`](Self::add_text_index)).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// When a part it reads is on file: a build without the `testing-residency`
-    /// feature holds every part in memory, and a test that drops them loads
-    /// them back first.
-    pub fn add_vector_index(&self, label: &str, property: &str, index: Arc<VectorIndexKind>) {
-        let mut inner = self.inner.write();
-        let entry = VectorEntry {
-            label: ArcStr::from(label),
-            property: PropertyKey::new(property),
-            counted: AtomicUsize::new(index.counted_bytes()),
-            index,
-        };
-        inner.counting(Touched::none(), |inner| {
-            // Every part is in memory here (see `# Panics`).
-            inner
-                .reconcile_vectors(&entry)
-                .expect("no part is on file before parts load");
-            inner
-                .indexes
-                .vector
-                .insert(SearchKey::new(label, property), entry);
-        });
-        inner.settle();
+    /// As [`load_index_parts`](Self::load_index_parts): the store takes no index, and keeps
+    /// one on the pair.
+    pub fn add_vector_index(
+        &self,
+        label: &str,
+        property: &str,
+        index: Arc<VectorIndexKind>,
+    ) -> grafeo_common::utils::error::Result<()> {
+        self.with_index_parts(Some(label), property, EVERY_GROUP, |inner| {
+            let entry = VectorEntry::new(label, property, index);
+            inner.reconcile_vectors(&entry)?;
+            self.put_ready(inner, entry);
+            Ok(())
+        })
+    }
+
+    /// Puts `entry`, which holds every row, in `inner`, its own, in place of one on the same
+    /// label and property, built or declared.
+    fn put_ready(&self, inner: &mut Inner, entry: VectorEntry) {
+        let indexes = &mut inner.indexes;
+        let (label, property) = entry.on();
+        indexes.drop_slot(Kind::Vector, Some(label), property);
+        let key = SearchKey::new(label, property);
+        indexes.vector.insert(key, entry);
+        self.note_declared(indexes);
     }
 
     /// The index of this graph with `definition` that `meta`, a `VectorStore` section's
@@ -666,21 +889,12 @@ impl RowGroupStore {
     ) -> grafeo_common::utils::error::Result<bool> {
         let memory = self.memory_manager();
         let listed = super::saved::read_listed(source, meta, memory)?;
-        let members = meta
-            .groups
-            .iter()
-            .fold(0u64, |sum, (_, count)| sum.saturating_add(*count));
-        if built_cheaper(listed.len(), members) {
+        if built_cheaper(listed.len(), meta.members()) {
             return Ok(false);
         }
         super::saved::read_vector_index_listing(source, meta, &index, memory, &listed)?;
         let mut inner = self.inner.write();
-        let entry = VectorEntry {
-            label: ArcStr::from(label),
-            property: PropertyKey::new(property),
-            counted: AtomicUsize::new(index.counted_bytes()),
-            index,
-        };
+        let entry = VectorEntry::new(label, property, index);
         let restored = inner.counting(Touched::none(), |inner| {
             // Every listed node comes from the rows: the members leave at the
             // levels the image gives them, with their lists and the links to
@@ -689,21 +903,10 @@ impl RowGroupStore {
             // hold sits only in a listed node's list (any list that gained it
             // was noted changed), so the removals take it out; the reader
             // refuses one in an unlisted node's list.
-            let vectors = inner.newest_vectors(entry.property.as_str());
-            for &id in &listed {
-                if entry.index.contains(id) {
-                    entry.index.remove(id, &vectors);
-                }
-            }
-            for id in &listed {
-                inner.sync_vector_entry(id.as_u64(), &entry, false)?;
-            }
-            entry.note();
+            inner.take_listed_out(&entry, &listed);
+            inner.enter_listed(&entry, &listed)?;
             inner.reconcile_vectors(&entry)?;
-            inner
-                .indexes
-                .vector
-                .insert(SearchKey::new(label, property), entry);
+            self.put_ready(inner, entry);
             Ok(())
         });
         inner.settle();
@@ -717,14 +920,16 @@ impl RowGroupStore {
     /// `vector_search`. The index holds each node's newest vector; the nodes
     /// whose vector or labels a version some reader may still need holds are
     /// measured at the view instead, so the answer is the view's. `None`
-    /// without the index.
+    /// without the index. The first search after an open builds the index, if
+    /// the file did not hold it (#713).
     ///
     /// The store's lock is held for the search, and no other lock is taken
     /// with it but the index's own, in the order the writes take them.
     ///
     /// # Errors
     ///
-    /// The timeout of a search past the running query's deadline.
+    /// The timeout of a search past the running query's deadline, or the
+    /// error of building the index.
     pub fn vector_index_search_at(
         &self,
         label: &str,
@@ -733,6 +938,7 @@ impl RowGroupStore {
         search: IndexSearch<'_>,
         view: ReadView,
     ) -> grafeo_common::utils::error::Result<Option<Vec<(NodeId, f32)>>> {
+        self.require_vector_index(label, property)?;
         self.read_or_fail(|inner| {
             let Some(entry) = inner.indexes.vector.get(&search_key(label, property)) else {
                 return Ok(None);
@@ -749,7 +955,7 @@ impl RowGroupStore {
     ///
     /// # Errors
     ///
-    /// The timeout of a search past the running query's deadline.
+    /// As [`vector_index_search_at`](Self::vector_index_search_at).
     pub fn vector_index_batch_search_at(
         &self,
         label: &str,
@@ -758,6 +964,7 @@ impl RowGroupStore {
         search: IndexSearch<'_>,
         view: ReadView,
     ) -> grafeo_common::utils::error::Result<Option<Vec<Vec<(NodeId, f32)>>>> {
+        self.require_vector_index(label, property)?;
         let read = Read::view(view);
         self.read_or_fail(|inner| {
             let Some(entry) = inner.indexes.vector.get(&search_key(label, property)) else {
@@ -790,13 +997,27 @@ impl RowGroupStore {
         })
     }
 
-    /// Retrieves the vector index for a label and a property.
+    /// The nodes, ascending, whose vector of `property` or labels may differ
+    /// from their state at `epoch`, deleted and pending ones too: what an
+    /// index built at `epoch` may lack. Complete while a reader pins `epoch`,
+    /// as no version after it is collected then.
+    #[must_use]
+    pub fn nodes_changed_after(&self, property: &str, epoch: EpochId) -> Vec<NodeId> {
+        self.inner
+            .read()
+            .rows_changed_after(property, epoch.as_u64())
+    }
+
+    /// Retrieves the vector index for a label and a property, built now if it
+    /// waits for its first use. `None` without the index, or when that build
+    /// fails (a search gives the error).
     ///
     /// The handle is for reads (searches, lengths, statistics). Write through the store, which
     /// counts what the index holds: an insert or a removal made through the handle leaves the
     /// store's memory account stale.
     #[must_use]
     pub fn get_vector_index(&self, label: &str, property: &str) -> Option<Arc<VectorIndexKind>> {
+        self.require_vector_index(label, property).ok()?;
         self.inner
             .read()
             .indexes
@@ -805,10 +1026,30 @@ impl RowGroupStore {
             .map(|entry| Arc::clone(&entry.index))
     }
 
-    /// Removes the vector index for a label and a property. Returns `true`
-    /// if the index existed and was removed.
+    /// The quantization of the vector index on `label` and `property`, built
+    /// or declared; `None` without the index.
+    #[must_use]
+    pub fn vector_index_quantization(
+        &self,
+        label: &str,
+        property: &str,
+    ) -> Option<QuantizationType> {
+        let inner = self.inner.read();
+        let entry = inner.indexes.vector.get(&search_key(label, property))?;
+        Some(
+            entry
+                .index
+                .quantization_type()
+                .unwrap_or(QuantizationType::None),
+        )
+    }
+
+    /// Removes the vector index for a label and a property, built or declared.
+    /// Returns `true` if the index existed and was removed.
     pub fn remove_vector_index(&self, label: &str, property: &str) -> bool {
         let mut inner = self.inner.write();
+        inner.indexes.drop_slot(Kind::Vector, Some(label), property);
+        self.note_declared(&inner.indexes);
         let removed = inner.counting(Touched::none(), |inner| {
             inner
                 .indexes
@@ -820,10 +1061,12 @@ impl RowGroupStore {
         removed
     }
 
-    /// The vector indexes of this store as the account counts them: label,
-    /// property, heap bytes and vectors, without a walk.
+    /// The vector indexes of this store: label, property, heap bytes and
+    /// vectors. The bytes are as the account counts them (`counted`), without
+    /// a walk, or by one.
     pub(in crate::graph::rowgroup) fn vector_index_figures(
         &self,
+        counted: bool,
     ) -> Vec<(String, String, usize, usize)> {
         self.inner
             .read()
@@ -834,14 +1077,33 @@ impl RowGroupStore {
                 (
                     key.label.clone(),
                     key.property.clone(),
-                    entry.counted_bytes(),
+                    if counted {
+                        entry.counted_bytes()
+                    } else {
+                        entry.walk_bytes()
+                    },
                     entry.index.len(),
                 )
             })
             .collect()
     }
 
-    /// Returns all vector indexes as `(label, property, index)`.
+    /// Whether a part its vector indexes read only the database file holds:
+    /// the versions or the indexed column of a row group with an index's
+    /// label, which an open has not loaded yet, also of an index that waits
+    /// for its first use. Its named graphs' are not asked.
+    #[must_use]
+    pub fn vector_index_parts_on_file(&self) -> bool {
+        let inner = self.inner.read();
+        inner.indexes.vector.keys().any(|key| {
+            inner
+                .label_column_on_file(&key.label, &key.property)
+                .is_some()
+        })
+    }
+
+    /// Returns all vector indexes as `(label, property, index)`: one that
+    /// waits for its first use is empty.
     #[must_use]
     pub fn vector_index_entries(&self) -> Vec<(String, String, Arc<VectorIndexKind>)> {
         self.inner
@@ -866,10 +1128,24 @@ mod tests {
 
     use grafeo_common::types::Value;
 
-    use super::VectorAccessor;
+    use super::{QuantizationType, VectorAccessor, vector_index_bytes_per_node};
     use crate::graph::conformance::{Tx, people};
     use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause, RowGroupStore};
     use crate::index::vector::{DistanceMetric, HnswConfig, HnswIndex, VectorIndexKind};
+
+    /// A vector index build reserves the code its quantization keeps per node and the graph's
+    /// neighbours, not a full-precision vector: the index reads the vectors from the rows.
+    #[test]
+    fn a_vector_index_build_reserves_its_code_not_the_vector() {
+        let per_node = |quantization| vector_index_bytes_per_node(Some(768), quantization);
+        assert_eq!(per_node(QuantizationType::None), 256);
+        assert_eq!(per_node(QuantizationType::Scalar), 768 + 256);
+        assert_eq!(per_node(QuantizationType::Binary), 96 + 256);
+        assert_eq!(
+            per_node(QuantizationType::Product { num_subvectors: 16 }),
+            16 + 256
+        );
+    }
 
     /// A dead node's vector is there for its index until its reclamation
     /// (#660): the index still links through it, so a measure of it must
@@ -882,7 +1158,9 @@ mod tests {
             2,
             DistanceMetric::Euclidean,
         ))));
-        store.add_vector_index("Person", "embedding", Arc::clone(&index));
+        store
+            .add_vector_index("Person", "embedding", Arc::clone(&index))
+            .unwrap();
         let people = people(&store).unwrap();
         let mut tx = Tx::begin(&store, 10);
         tx.set_node(

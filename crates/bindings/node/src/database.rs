@@ -1018,8 +1018,12 @@ impl JsGrafeoDB {
     /// What the open had to say: `{ code, message, context }` for each,
     /// `MEMORY_LIMIT_PASSED` when the data passes the memory limit (reads
     /// work, writes that need memory throw `GRAFEO-S001`),
-    /// `MEMORY_DETECTION_FALLBACK` and `GRAPH_TYPE_NOT_BOUND`. Empty for a
-    /// clean open.
+    /// `MEMORY_DETECTION_FALLBACK`, `GRAPH_TYPE_NOT_BOUND`,
+    /// `DELETED_EDGES_LEFT_OUT` (a file of 0.6.3 or earlier held deleted edges
+    /// in part, and the open repaired them), `DAMAGED_STATISTICS` (counts or
+    /// value ranges in the file are damaged; the data is whole) and
+    /// `UNREADABLE_CURSOR` (a salvaging open could not read a cursor of the WAL;
+    /// the log moved past it). Empty for a clean open.
     #[napi(js_name = "openWarnings", ts_return_type = "Array<OpenWarning>")]
     pub fn open_warnings(&self) -> Result<serde_json::Value> {
         let warnings = self
@@ -1606,6 +1610,10 @@ impl JsGrafeoDB {
     /// operators such as `{rank: {$gt: 19}}`): both the text and the vector
     /// search keep only matching nodes before fusion, so up to k matching
     /// nodes come back.
+    ///
+    /// `ef` is the search beam width of the vector half, as for vectorSearch
+    /// (default: the index's): higher finds more of the true neighbours and
+    /// is slower.
     #[napi(js_name = "hybridSearch")]
     #[allow(clippy::too_many_arguments)]
     // reason: f64->f32 is intentional: HNSW index uses f32 vectors
@@ -1623,6 +1631,7 @@ impl JsGrafeoDB {
         #[napi(ts_arg_type = "Record<string, any> | undefined | null")] filters: Option<
             types::Properties,
         >,
+        ef: Option<u32>,
     ) -> Result<Vec<Vec<f64>>> {
         let filter_map = convert_json_filters(filters)?;
         let db = self.inner.share()?;
@@ -1638,17 +1647,21 @@ impl JsGrafeoDB {
             let query_vec_f32: Option<Vec<f32>> =
                 query_vector.map(|v| v.iter().map(|&x| x as f32).collect());
 
+            let mut options = grafeo_engine::database::HybridSearchOptions::new();
+            options.query_vector = query_vec_f32.as_deref();
+            options.ef = ef.map(|ef| ef as usize);
+            options.fusion = fusion_method;
+            options.filters = filter_map.as_ref();
+
             let db = db.read()?;
             let results = db
-                .hybrid_search(
+                .hybrid_search_with(
                     &label,
                     &text_property,
                     &vector_property,
                     &query_text,
-                    query_vec_f32.as_deref(),
                     k as usize,
-                    fusion_method,
-                    filter_map.as_ref(),
+                    &options,
                 )
                 .map_err(NodeGrafeoError::from)
                 .map_err(napi::Error::from)?;

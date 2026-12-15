@@ -917,7 +917,7 @@ fn a_topology_that_claims_every_level_allocates_only_for_what_it_holds() {
 }
 
 /// A saved vector index whose metadata claims 64 full row groups (4,194,304 members) allocates
-/// only for what the file holds, and the open builds the index from the rows: an open that sized
+/// only for what the file holds, and the index is built from the rows: an open that sized
 /// the index by the claimed count would ask for hundreds of MiB at once, before any piece is
 /// checked and outside the memory account.
 #[cfg(feature = "vector-index")]

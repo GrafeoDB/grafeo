@@ -1174,6 +1174,11 @@ impl HnswIndex {
         self.seed
     }
 
+    /// A new index of its configuration and seed, without a vector.
+    pub(crate) fn emptied(&self) -> Self {
+        Self::with_seed(self.config.clone(), self.seed)
+    }
+
     /// The first neighbor reference, by node id and then level (and in list
     /// order within a list), that breaks the rules [`insert`](Self::insert)
     /// and [`remove`](Self::remove) keep: every node listed at a level is a

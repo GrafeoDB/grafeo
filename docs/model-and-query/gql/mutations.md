@@ -131,7 +131,14 @@ NODETACH DELETE p
 -- DETACH DELETE: delete the node and all its connected edges
 MATCH (p:Person {name: 'Alix'})
 DETACH DELETE p
+
+-- The edges may go in the same DELETE, in any order
+MATCH (p:Person {name: 'Alix'})-[r]-()
+DELETE p, r
 ```
+
+The check comes at the end of the `DELETE` clause (since 0.6.4): a node is refused only for an edge that no row of the
+clause names. `DELETE p DELETE r` is two clauses, so the first one still refuses `p`.
 
 !!! tip
     Use `DELETE` (without DETACH) when you want to ensure no edges are accidentally removed. The query will fail if the node still has connections, giving you a chance to handle them explicitly.

@@ -123,6 +123,7 @@ fn put_segment(dir: &Path, first_lsn: u64, frames: &[(u64, u8, Vec<u8>)]) -> Pat
     let header = SegmentHeader {
         encrypted: false,
         points: false,
+        over_older_image: false,
         database_id: DATABASE,
         first_lsn,
         creation_time_ms: 1988,

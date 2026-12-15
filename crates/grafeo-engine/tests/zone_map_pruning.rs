@@ -133,6 +133,55 @@ fn a_reopened_column_prunes_by_its_chunks_bounds() {
     db.close().unwrap();
 }
 
+/// The bounds of a reopened chunk of mixed values prune nothing it holds: an integer past
+/// 2^53 next to a float keeps its exact value as the bound (a float would round it down), and
+/// numbers next to text keep no range at all. Each query answers as on the same data never
+/// reopened, which has no bounds to prune with.
+#[cfg(feature = "grafeo-file")]
+#[test]
+fn a_reopened_chunk_of_mixed_values_prunes_nothing_it_holds() {
+    const DATA: &str = "INSERT (:L {k: 9007199254740993, j: 1}), (:L {k: 0.5, j: 'Monica'}), \
+                        (:L {k: 3, j: 2.5})";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.grafeo");
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        db.execute(DATA).unwrap();
+        db.close().unwrap();
+    }
+    let unpruned = GrafeoDB::new_in_memory();
+    unpruned.execute(DATA).unwrap();
+    let db = GrafeoDB::open(&path).unwrap();
+    for (query, found) in [
+        (
+            "MATCH (n:L) WHERE n.k = 9007199254740993 RETURN count(n)",
+            Some(1),
+        ),
+        (
+            "MATCH (n:L) WHERE n.k > 9007199254740992 RETURN count(n)",
+            Some(1),
+        ),
+        (
+            "MATCH (n:L) WHERE n.k > 9007199254740993 RETURN count(n)",
+            Some(0),
+        ),
+        ("MATCH (n:L) WHERE n.j > 100 RETURN count(n)", None),
+        ("MATCH (n:L) WHERE n.j = 'Monica' RETURN count(n)", Some(1)),
+        ("MATCH (n:L) WHERE n.j < 2 RETURN count(n)", None),
+    ] {
+        // A count folds into one operator; the pruned filter shows on the rows.
+        let plan = profile(&db, &query.replace("count(n)", "n"));
+        let pruned_away = query.contains("> 9007199254740993");
+        assert_eq!(pruned(&plan), pruned_away, "{query}\n{plan}");
+        let expected = count(unpruned.execute(query));
+        assert_eq!(count(db.execute(query)), expected, "{query}");
+        if let Some(found) = found {
+            assert_eq!(expected, Value::Int64(found), "{query}: the oracle");
+        }
+    }
+    db.close().unwrap();
+}
+
 /// What a cold column's bounds prune is never what a time-travel read or an open
 /// transaction still reads: a value written over before a reopen and a compact is found at
 /// its epoch, and one written over while a transaction is open is found in that transaction,

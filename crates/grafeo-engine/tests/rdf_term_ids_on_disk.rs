@@ -227,11 +227,41 @@ fn copy_of(fixture: &str) -> (tempfile::TempDir, PathBuf) {
 // ---------------------------------------------------------------------------
 
 /// Writes the golden fixture's database at `path`: [`TERMS`], the ring over
-/// the triples, `close()`.
+/// the triples, `close()`. The fixture's blank node is `_:q0_gus`, the label
+/// the release that wrote it gave; a query gives a blank node a new label, so
+/// the triples with the blank node are written as triples, in [`TERMS`]'s order.
 #[cfg(feature = "ring-index")]
 fn write_terms(path: &Path) {
+    use grafeo_core::graph::rdf::{Term, Triple};
+
+    let (literals, _) = TERMS.split_once("<http://example.org/knows>").unwrap();
+    let literals = format!(
+        "{} .\n}}",
+        literals.trim_end().trim_end_matches(';').trim_end()
+    );
+    let gus = Term::blank("q0_gus");
+    let ex = |name: &str| Term::iri(format!("http://example.org/{name}"));
     let db = open(path);
-    run(&db, &[TERMS]);
+    run(&db, &[&literals]);
+    let session = db.session();
+    session
+        .insert_triples(None, [Triple::new(ex("alix"), ex("knows"), gus.clone())])
+        .unwrap();
+    session
+        .insert_triples(
+            Some("http://example.org/trips"),
+            [
+                Triple::new(gus.clone(), ex("visited"), ex("prague")),
+                Triple::new(
+                    gus.clone(),
+                    ex("when"),
+                    Term::typed_literal("2026-03-01", "http://www.w3.org/2001/XMLSchema#date"),
+                ),
+                Triple::new(gus, ex("note"), Term::lang_literal("Kraków \"next\"", "pl")),
+            ],
+        )
+        .unwrap();
+    drop(session);
     db.rdf_store().rebuild_ring();
     db.close().unwrap();
 }
@@ -249,9 +279,7 @@ fn write_the_golden_fixture() {
 /// The golden fixture holds every kind of term, exactly, in version 4 RDF and
 /// ring sections; and the same steps write the same bytes, so a change of
 /// the format shows up here (write the fixture again only with a format
-/// change, which a release names). A blank node's label names the query that
-/// made it by a count of the process's SPARQL queries, so the steps run in a
-/// child process, as they did for the fixture: `_:gus` is `_:q0_gus` in both.
+/// change, which a release names).
 #[cfg(feature = "ring-index")]
 #[test]
 fn the_golden_fixture_pins_the_format() {
@@ -276,7 +304,7 @@ fn the_golden_fixture_pins_the_format() {
 
     let dir = tempfile::tempdir().unwrap();
     let written = dir.path().join("terms.grafeo");
-    assert_eq!(in_child("write_terms", &written), 0);
+    write_terms(&written);
     assert!(
         rdf_chunks(&written) == golden,
         "the same steps write the same RDF and ring chunks"
@@ -342,8 +370,8 @@ fn in_child(scenario: &str, path: &Path) -> i32 {
 }
 
 /// Child-process entry for [`in_child`]; a no-op when run directly. Each
-/// scenario but `write_terms` ends in a crash: an exit without `close()` and
-/// without destructors.
+/// scenario ends in a crash: an exit without `close()` and without
+/// destructors.
 #[test]
 fn crash_child() {
     let Ok(scenario) = std::env::var(SCENARIO_VAR) else {
@@ -351,9 +379,6 @@ fn crash_child() {
     };
     let path = PathBuf::from(std::env::var_os(PATH_VAR).unwrap());
     match scenario.as_str() {
-        // The golden fixture's steps, with a clean close (not a crash).
-        #[cfg(feature = "ring-index")]
-        "write_terms" => write_terms(&path),
         // The file holds the first write, the WAL the rest.
         "checkpoint_then_more" => {
             let db = open(&path);

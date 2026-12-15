@@ -37,7 +37,8 @@ use crate::graph::Direction;
 use crate::graph::lpg::{CompareOp, Edge, Node};
 use crate::graph::traits::GraphStore;
 use crate::graph::traits::{
-    CommonEdge, EdgeTypeFilter, FilteredHop, HopFrom, IdCursor, KeyColumnGroup, ResolvedEdgeTypes,
+    CommonEdge, EdgeTypeFilter, FilteredHop, HopFrom, IdCursor, KeyColumnGroup, ListLengths,
+    ResolvedEdgeTypes,
 };
 #[cfg(feature = "vector-index")]
 use crate::index::vector::{DistanceMetric, HnswConfig};
@@ -384,7 +385,7 @@ impl Inner {
     }
 
     /// Every node `read` sees, ascending, a word of rows at a time.
-    fn visible_node_ids(&self, read: Read) -> std::result::Result<Vec<NodeId>, Missing> {
+    pub(super) fn visible_node_ids(&self, read: Read) -> std::result::Result<Vec<NodeId>, Missing> {
         let mut ids = Vec::new();
         for (index, group) in self.node_groups() {
             let base = index * ROWS_PER_GROUP;
@@ -560,6 +561,15 @@ impl Inner {
                 if group.whole.is_some() {
                     group.versions()?;
                 }
+                // Nor does a column only the file holds have rows to read
+                // before the chunk of the first one loads.
+                let mut on_file = Ok(());
+                for_each_row_with_labels(group, &[label], read, |row| {
+                    if !stopped && on_file.is_ok() && base + row as u64 >= resume.get() {
+                        on_file = group.columns.refuse_row(key, row);
+                    }
+                })?;
+                on_file?;
                 continue;
             };
             let columns: Vec<Option<&super::column::Column>> = keys
@@ -602,7 +612,14 @@ impl Inner {
                                 }
                             }
                         }
-                        _ => None,
+                        (Some(read_key), None) => {
+                            if let Err(missing) = group.columns.refuse_row(*read_key, row) {
+                                on_file = Some(missing);
+                                return;
+                            }
+                            None
+                        }
+                        (None, _) => None,
                     });
                 }
                 resume.set(at + 1);
@@ -736,8 +753,10 @@ impl Inner {
     /// construction: an edge's create needs both ends where its writer reads
     /// them, the engine's claims let no transaction commit an edge to a node
     /// a concurrent one deletes (first writer wins, and at commit), a delete
-    /// of a node with an edge its writer sees is refused, and a load leaves
-    /// out an edge without its ends. So no end is checked here.
+    /// of a node with an edge its writer sees is refused, and no checkpoint
+    /// writes an edge without its ends (a load of one part does not check
+    /// that; [`check_lpg_section`](super::section::check_lpg_section) does).
+    /// So no end is checked here.
     fn each_seen(
         &self,
         node: NodeId,
@@ -904,7 +923,7 @@ impl Inner {
 
     /// The type ids of `types`, the names the store has an edge type of;
     /// `None` for every type (no names). Empty when it has none of them.
-    fn type_ids(&self, types: &[ArcStr]) -> Option<SmallVec<[u32; 4]>> {
+    pub(super) fn type_ids(&self, types: &[ArcStr]) -> Option<SmallVec<[u32; 4]>> {
         (!types.is_empty()).then(|| {
             types
                 .iter()
@@ -1359,7 +1378,7 @@ impl Inner {
     /// `direction` of the edge type ids (all for `None`) whose other end has
     /// every label id of `end_labels` as `read` sees it, counted without the
     /// list.
-    fn count_seen(
+    pub(super) fn count_seen(
         &self,
         node: NodeId,
         direction: Direction,
@@ -1491,13 +1510,16 @@ impl Inner {
     /// Whether some node's or edge's (`nodes` false) column of `property`
     /// may hold a value that meets `op value`: by the zone maps of the hot
     /// columns (every value they held, so every version a reader may see),
-    /// and always for a column still cold or a key no row group has.
+    /// and always for a column still cold or a key no row group has. Sets
+    /// `stale` when the row group that decided it has a bound with a stale
+    /// side, which a collect rebuilds (`stale_bounds`).
     fn might_match(
         &self,
         nodes: bool,
         property: &PropertyKey,
         op: CompareOp,
         value: &Value,
+        stale: &mut bool,
     ) -> bool {
         // A key no row group has a column of might match, as for a store
         // without zone maps (the planner keeps the filter).
@@ -1505,22 +1527,30 @@ impl Inner {
             return true;
         };
         let mut held = false;
-        let mut decide = |found: Option<bool>| match found {
-            Some(true) => Some(true),
-            Some(false) => {
-                held = true;
-                None
+        let mut matches = |columns: Option<&Columns>| {
+            let Some(columns) = columns else {
+                return true;
+            };
+            match columns.might_match(key, op, value) {
+                Some(true) => {
+                    *stale = columns.has_stale_bound(key);
+                    true
+                }
+                Some(false) => {
+                    held = true;
+                    false
+                }
+                None => false,
             }
-            None => None,
         };
         let matched = if nodes {
             self.nodes
                 .values()
-                .any(|group| decide(group.columns.might_match(key, op, value)).is_some())
+                .any(|group| matches(group.known_columns()))
         } else {
             self.edges
                 .values()
-                .any(|group| decide(group.columns.might_match(key, op, value)).is_some())
+                .any(|group| matches(group.known_columns()))
         };
         matched || !held
     }
@@ -1529,34 +1559,42 @@ impl Inner {
     /// `property` holds is of `kind`'s kind or a null, by the zone maps of the
     /// hot columns and of the cold chunks. `None` when a part of the column
     /// keeps no bounds. A key no row group has a column of holds nothing, so
-    /// it holds only `kind` vacuously.
+    /// it holds only `kind` vacuously. Sets `stale` as
+    /// [`might_match`](Self::might_match) does.
     fn column_holds_only_kind(
         &self,
         nodes: bool,
         property: &PropertyKey,
         kind: crate::execution::operators::value_utils::ValueKinds,
+        stale: &mut bool,
     ) -> Option<bool> {
         let Some(key) = self.keys.get_id(property.as_str()) else {
             return Some(true);
         };
-        if nodes {
-            for group in self.nodes.values() {
-                match group.columns.holds_only_kind(key, kind) {
-                    Some(true) => {}
-                    Some(false) => return Some(false),
-                    None => return None,
+        // What the first row group not known to hold `kind` alone says.
+        let mut undecided = |columns: Option<&Columns>| {
+            let Some(columns) = columns else {
+                return Some(None);
+            };
+            match columns.holds_only_kind(key, kind) {
+                Some(true) => None,
+                Some(false) => Some(Some(false)),
+                None => {
+                    *stale = columns.has_stale_bound(key);
+                    Some(None)
                 }
             }
+        };
+        let found = if nodes {
+            self.nodes
+                .values()
+                .find_map(|group| undecided(group.known_columns()))
         } else {
-            for group in self.edges.values() {
-                match group.columns.holds_only_kind(key, kind) {
-                    Some(true) => {}
-                    Some(false) => return Some(false),
-                    None => return None,
-                }
-            }
-        }
-        Some(true)
+            self.edges
+                .values()
+                .find_map(|group| undecided(group.known_columns()))
+        };
+        found.unwrap_or(Some(true))
     }
 
     fn statistics(&self) -> Statistics {
@@ -1779,7 +1817,11 @@ impl GraphStore for RowGroupStore {
                             Some(col) => col
                                 .value_at(row, read)
                                 .map_err(|chunk| group.columns.missing(key, chunk))?,
-                            None => None,
+                            // Only the file holds the column: its chunk loads first.
+                            None => {
+                                group.columns.refuse_row(key, row)?;
+                                None
+                            }
                         }
                     }
                     _ => None,
@@ -1853,7 +1895,11 @@ impl GraphStore for RowGroupStore {
                             Some(col) => col
                                 .value_at(row, read)
                                 .map_err(|chunk| group.columns.missing(key, chunk))?,
-                            None => None,
+                            // Only the file holds the column: its chunk loads first.
+                            None => {
+                                group.columns.refuse_row(key, row)?;
+                                None
+                            }
                         }
                     }
                     _ => None,
@@ -2271,6 +2317,14 @@ impl GraphStore for RowGroupStore {
         RowGroupStore::index_serves(self, labels, property)
     }
 
+    fn index_waits(&self, labels: &[&str], property: &str) -> bool {
+        RowGroupStore::index_waits(self, labels, property)
+    }
+
+    fn require_index(&self, labels: &[&str], property: &str) -> Result<()> {
+        RowGroupStore::require_index(self, labels, property)
+    }
+
     fn has_label_index(&self, label: &str, property: &str) -> bool {
         RowGroupStore::has_label_index(self, label, property)
     }
@@ -2300,6 +2354,14 @@ impl GraphStore for RowGroupStore {
         budget: &mut u64,
     ) -> Option<f64> {
         self.sample_far_walk_back(far_label, types, back, budget)
+    }
+
+    fn saved_list_lengths(&self, edge_type: &str, direction: Direction) -> Option<ListLengths> {
+        let inner = self.inner.read();
+        if inner.on_file == 0 {
+            return None;
+        }
+        inner.list_lengths(edge_type, direction)
     }
 
     fn indexed_distinct_values(&self, labels: &[&str], property: &str) -> Option<u64> {
@@ -2363,6 +2425,7 @@ impl GraphStore for RowGroupStore {
         value: &Value,
         view: ReadView,
     ) -> Result<Vec<NodeId>> {
+        self.use_index(&[], property);
         let read = Read::view(view);
         self.read_with(
             |inner| match inner.indexed_equal_at(property, value, read)? {
@@ -2386,6 +2449,9 @@ impl GraphStore for RowGroupStore {
         conditions: &[(&str, Value)],
         view: ReadView,
     ) -> Result<Vec<NodeId>> {
+        for (key, _) in conditions {
+            self.use_index(labels, key);
+        }
         let read = Read::view(view);
         self.read_with(
             |inner| match inner.indexed_matching_at(labels, conditions, read)? {
@@ -2413,6 +2479,7 @@ impl GraphStore for RowGroupStore {
         limit: usize,
         view: ReadView,
     ) -> Result<Option<Vec<NodeId>>> {
+        self.use_index(labels, property);
         self.read_with(|inner| {
             if !inner.property_candidates_within(labels, property, value, limit) {
                 return Ok(None);
@@ -2437,6 +2504,7 @@ impl GraphStore for RowGroupStore {
         value: &Value,
         view: ReadView,
     ) -> Result<Option<Vec<NodeId>>> {
+        self.use_index(labels, property);
         self.read_with(|inner| inner.maybe_equal_at(labels, property, value, Read::view(view)))
     }
 
@@ -2445,6 +2513,7 @@ impl GraphStore for RowGroupStore {
         labels: &[&str],
         property: &str,
     ) -> Option<crate::execution::operators::value_utils::ValueKinds> {
+        self.use_index(labels, property);
         self.inner.read().index_kinds(labels, property)
     }
 
@@ -2454,9 +2523,17 @@ impl GraphStore for RowGroupStore {
         property: &str,
         kind: crate::execution::operators::value_utils::ValueKinds,
     ) -> Option<bool> {
-        self.inner
-            .read()
-            .column_holds_only_kind(nodes, &PropertyKey::from(property), kind)
+        let mut stale = false;
+        let holds = self.inner.read().column_holds_only_kind(
+            nodes,
+            &PropertyKey::from(property),
+            kind,
+            &mut stale,
+        );
+        if stale {
+            self.ask_for_bounds();
+        }
+        holds
     }
 
     fn find_nodes_in_range(
@@ -2514,7 +2591,7 @@ impl GraphStore for RowGroupStore {
         op: CompareOp,
         value: &Value,
     ) -> bool {
-        self.inner.read().might_match(true, property, op, value)
+        self.might_match(true, property, op, value)
     }
 
     fn edge_property_might_match(
@@ -2523,7 +2600,7 @@ impl GraphStore for RowGroupStore {
         op: CompareOp,
         value: &Value,
     ) -> bool {
-        self.inner.read().might_match(false, property, op, value)
+        self.might_match(false, property, op, value)
     }
 
     fn statistics(&self) -> Arc<Statistics> {
@@ -2577,6 +2654,7 @@ impl GraphStore for RowGroupStore {
         query: &str,
         view: ReadView,
     ) -> Result<Option<f64>> {
+        self.require_text_index(label, property)?;
         self.read_with(|inner| {
             inner.score_text_at(id.as_u64(), label, property, query, Read::view(view))
         })
@@ -2591,6 +2669,7 @@ impl GraphStore for RowGroupStore {
         k: usize,
         view: ReadView,
     ) -> Result<Vec<(NodeId, f64)>> {
+        self.require_text_index(label, property)?;
         self.read_or_fail(|inner| {
             inner.text_search_at(
                 label,
@@ -2612,6 +2691,7 @@ impl GraphStore for RowGroupStore {
         threshold: f64,
         view: ReadView,
     ) -> Result<Vec<(NodeId, f64)>> {
+        self.require_text_index(label, property)?;
         self.read_or_fail(|inner| {
             inner.text_search_at(
                 label,
@@ -2644,6 +2724,7 @@ impl GraphStore for RowGroupStore {
         metric: DistanceMetric,
         view: ReadView,
     ) -> Result<Vec<(NodeId, f64)>> {
+        self.require_vector_index_for(label, property, metric)?;
         self.read_or_fail(|inner| {
             inner.vector_search_at(label, property, query, k, metric, Read::view(view))
         })
@@ -2673,6 +2754,27 @@ impl GraphStore for RowGroupStore {
 }
 
 impl RowGroupStore {
+    /// Whether a node's or an edge's value of `property` may meet `op value`
+    /// (see [`Inner::might_match`]), asking for the bound that kept it from
+    /// ruling that out (`stale_bounds`).
+    fn might_match(
+        &self,
+        nodes: bool,
+        property: &PropertyKey,
+        op: CompareOp,
+        value: &Value,
+    ) -> bool {
+        let mut stale = false;
+        let matches = self
+            .inner
+            .read()
+            .might_match(nodes, property, op, value, &mut stale);
+        if stale {
+            self.ask_for_bounds();
+        }
+        matches
+    }
+
     /// Whether the counts the store keeps answer for `view`: a committed
     /// reader at or after the store's epoch sees every commit they count,
     /// and nothing they do not. Called under the store's lock, under which
@@ -2784,7 +2886,7 @@ mod tests {
         for indexed in [false, true] {
             let store = RowGroupStore::new();
             if indexed {
-                store.create_property_index("price");
+                store.create_property_index("price").unwrap();
             }
             let mia = store
                 .create_node_with_props(&["Item"], &[(PropertyKey::new("price"), decimal("1.50"))]);

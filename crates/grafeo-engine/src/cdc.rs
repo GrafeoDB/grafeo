@@ -1437,11 +1437,7 @@ impl MemoryConsumer for CdcLog {
 
     fn current_tier(&self) -> grafeo_common::memory::StorageTier {
         // CDC log is never spilled to disk.
-        if self.memory_usage() == 0 {
-            grafeo_common::memory::StorageTier::Uninitialized
-        } else {
-            grafeo_common::memory::StorageTier::InMemory
-        }
+        grafeo_common::memory::StorageTier::of(false, self.memory_usage())
     }
 }
 

@@ -630,3 +630,37 @@ tests:
     expect:
       rows:
         - [1, [Tenant], [id]]
+
+  # A reserved word is a label, a relationship type and a property key as it
+  # stands, the same name as in backticks (openCypher's SchemaName).
+  - name: reserved_words_name_labels_types_and_keys
+    statements:
+      - "CREATE (a:Match {order: 1, in: 'x'})-[:THEN {when: 5}]->(b:Set:End {null: 2})"
+      - "MATCH (a:Match)-[r:THEN]->(b) SET a.where = a.order + 1, b:Return REMOVE a.in"
+      - "MATCH (a:`Match`)-[r:`THEN`|WHEN]->(b:End) WHERE b:Return AND r.when = 5 RETURN type(r) AS type, a.where AS where_, a.`order` AS order_, a.in AS in_, b.null AS null_, labels(b) AS labels"
+    expect:
+      rows:
+        - [THEN, 2, 1, null, 2, [End, Return, Set]]
+
+  - name: reserved_words_are_map_keys
+    setup:
+      - "CREATE (:Person {name: 'Alix', then: 3})"
+    query: "MATCH (p:Person) WITH p, {as: 1, not: {with: 2}} AS m RETURN m.as AS a, m.not.with AS b, p {.then, else: p.name}.else AS c"
+    expect:
+      rows:
+        - [1, 2, Alix]
+
+  - name: a_reserved_word_is_an_indexed_property
+    statements:
+      - "CREATE INDEX FOR (n:Case) ON (n.when)"
+      - "CREATE (:Case {when: 7, then: 'late'}), (:Case {when: 8, then: 'early'})"
+      - "MATCH (n:Case {when: 7}) RETURN n.then AS t"
+    expect:
+      rows:
+        - [late]
+
+  - name: a_reserved_word_is_the_element_of_a_reduce
+    query: "RETURN reduce(a = 0, set IN [1, 2] | a + 1) AS bare, reduce(a = 0, where IN [1, 2] | a + `where`) AS quoted"
+    expect:
+      rows:
+        - [2, 3]

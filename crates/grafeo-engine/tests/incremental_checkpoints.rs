@@ -46,9 +46,9 @@ fn single(db: &GrafeoDB, query: &str) -> Value {
 }
 
 /// After one value set in a large database, a checkpoint writes the chunk of
-/// that value's column and row group and the LPG section's metadata, and
-/// reuses every other chunk (the catalog's too, which did not change); the
-/// file grows by about what it wrote, and a reopen reads the change. The
+/// that value's column and row group and the LPG section's three streams and
+/// metadata, and reuses every other chunk (the catalog's too, which did not
+/// change); the file grows by about what it wrote, and a reopen reads the change. The
 /// reopened database follows the image it loaded: its next checkpoint is
 /// incremental too.
 #[test]
@@ -69,12 +69,13 @@ fn one_value_set_writes_its_chunk_alone() {
     db.wal_checkpoint().unwrap();
     let incremental = last_checkpoint(&db);
     assert_eq!(
-        incremental.chunks_written, 2,
-        "the city chunk of the second row group and the metadata: {incremental:?}"
+        incremental.chunks_written, 5,
+        "the city chunk of the second row group, the three streams and the metadata: \
+         {incremental:?}"
     );
     assert_eq!(
         incremental.chunks_reused,
-        full.chunks_written + full.chunks_reused - 2
+        full.chunks_written + full.chunks_reused - 5
     );
     assert!(
         incremental.bytes_written * 10 < full.bytes_written,
@@ -105,7 +106,7 @@ fn one_value_set_writes_its_chunk_alone() {
         .unwrap();
     db.wal_checkpoint().unwrap();
     let after_reopen = last_checkpoint(&db);
-    assert_eq!(after_reopen.chunks_written, 2, "{after_reopen:?}");
+    assert_eq!(after_reopen.chunks_written, 5, "{after_reopen:?}");
     db.close().unwrap();
     let db = GrafeoDB::open(&path).unwrap();
     assert_eq!(
@@ -130,7 +131,10 @@ fn every_kind_of_change_reads_back_after_incremental_checkpoints() {
     db.wal_checkpoint().unwrap();
     db.wal_checkpoint().unwrap();
     let idle = last_checkpoint(&db);
-    assert_eq!(idle.chunks_written, 1, "the metadata alone: {idle:?}");
+    assert_eq!(
+        idle.chunks_written, 4,
+        "the three streams and the metadata alone: {idle:?}"
+    );
 
     for statement in [
         "MATCH (a:Person {i: 3}), (b:Person {i: 69999}) INSERT (a)-[:KNOWS {since: 1994}]->(b)",

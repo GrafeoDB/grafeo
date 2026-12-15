@@ -654,8 +654,12 @@ public sealed class GrafeoDB : IGrafeoDB, IDisposable, IAsyncDisposable
     /// <summary>
     /// What the open had to say, each with <c>code</c>, <c>message</c> and <c>context</c>:
     /// <c>MEMORY_LIMIT_PASSED</c> when the data passes the memory limit (reads work, writes
-    /// that need memory fail with GRAFEO-S001), <c>MEMORY_DETECTION_FALLBACK</c> and
-    /// <c>GRAPH_TYPE_NOT_BOUND</c>. Empty for a clean open.
+    /// that need memory fail with GRAFEO-S001), <c>MEMORY_DETECTION_FALLBACK</c>,
+    /// <c>GRAPH_TYPE_NOT_BOUND</c>, <c>DELETED_EDGES_LEFT_OUT</c> (a file of 0.6.3 or earlier
+    /// held deleted edges in part, and the open repaired them), <c>DAMAGED_STATISTICS</c>
+    /// (counts or value ranges in the file are damaged; the data is whole) and
+    /// <c>UNREADABLE_CURSOR</c> (a salvaging open could not read a cursor of the WAL; the log
+    /// moved past it). Empty for a clean open.
     /// </summary>
     public IReadOnlyList<IReadOnlyDictionary<string, object?>> OpenWarnings()
     {

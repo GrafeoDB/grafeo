@@ -183,7 +183,7 @@ grafeo stats ./mydb
 # Schema: labels, edge types, property keys
 grafeo schema ./mydb
 
-# Integrity check (exit code 2 on failure)
+# Integrity check: reads and checks all graph data (exit code 2 on failure)
 grafeo validate ./mydb
 ```
 

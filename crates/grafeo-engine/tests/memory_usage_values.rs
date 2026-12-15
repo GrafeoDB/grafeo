@@ -120,10 +120,10 @@ fn memory_usage_counts_every_value_kind_in_memory() {
     }
 }
 
-/// After a reopen the values stay as the file's chunks, which a read of
-/// every value keeps: the count is what the chunks hold (equal to the
-/// store's walk), more than nothing and no more than the values and the
-/// slack, and the read does not move it.
+/// After a reopen the first read loads the values as the file's chunks, and
+/// the next keeps them so: the count is what the chunks hold (equal to the
+/// store's walk), more than the open's and no more than the values and the
+/// slack, and the second read does not move it.
 #[cfg(all(feature = "grafeo-file", feature = "wal"))]
 #[test]
 fn memory_usage_counts_every_value_kind_after_a_reopen() {
@@ -137,11 +137,14 @@ fn memory_usage_counts_every_value_kind_after_a_reopen() {
 
         let db = GrafeoDB::open(&path).unwrap();
         let what = format!("{kind} after a reopen");
+        let opened = db.memory_usage().store.node_properties_bytes;
+        db.execute("MATCH (n:K) RETURN n.p").unwrap();
         let cold = db.memory_usage().store.node_properties_bytes;
         let slack = 2 * ROWS * size_of::<Value>() + 64 * 1024;
         assert!(
-            cold > 0 && cold <= payload + slack,
-            "{what}: {cold} property bytes for {payload} bytes of values (slack {slack})"
+            opened < 1_024 && cold > opened && cold <= payload + slack,
+            "{what}: {opened} property bytes, {cold} once read, for {payload} bytes of values \
+             (slack {slack})"
         );
         let read = db.execute("MATCH (n:K) RETURN n.p").unwrap();
         assert_eq!(read.rows().len(), ROWS, "{kind}");

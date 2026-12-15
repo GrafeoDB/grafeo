@@ -539,17 +539,54 @@ pub enum OpenWarning {
         /// The memory limit, in bytes.
         limit: u64,
     },
+    /// The file held deleted edges in part, as a release up to 0.6.3 could
+    /// write them. The open left out those deleted before the file's history
+    /// starts, and those of an end whose row the file lost, and put the
+    /// others deleted inside it back into the nodes' edge lists; no other
+    /// data is touched, and the next checkpoint writes the file whole.
+    DeletedEdgesLeftOut {
+        /// The deleted edges left out: deleted before the history, or with an
+        /// end whose row the file lost.
+        edges: u64,
+        /// The entries of nodes' edge lists left out, of deleted edges the
+        /// file no longer held.
+        entries: u64,
+        /// The entries of nodes' edge lists put back, of edges deleted inside
+        /// the history.
+        restored: u64,
+    },
+    /// The counts or the value ranges the file holds of `graph` are damaged.
+    /// They only speed up the open and the planning of queries: the graph's
+    /// data is whole, and the next checkpoint or close writes them again.
+    DamagedStatistics {
+        /// The graph's name, empty for the default graph.
+        graph: String,
+        /// What is wrong with them.
+        reason: String,
+    },
+    /// A salvaging open could not read a cursor of the WAL it retired (the
+    /// backup cursor or the change feed's): the cursor may name a position
+    /// past what is left of the log, so the log goes on 2^48 positions past
+    /// the highest one known, and the cursor is removed as a readable one is.
+    UnreadableCursor {
+        /// The cursor's file.
+        file: std::path::PathBuf,
+    },
 }
 
 impl OpenWarning {
     /// The warning's code: `GRAPH_TYPE_NOT_BOUND`,
-    /// `MEMORY_DETECTION_FALLBACK` or `MEMORY_LIMIT_PASSED`.
+    /// `MEMORY_DETECTION_FALLBACK`, `MEMORY_LIMIT_PASSED`,
+    /// `DELETED_EDGES_LEFT_OUT`, `DAMAGED_STATISTICS` or `UNREADABLE_CURSOR`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::GraphTypeScope { .. } => "GRAPH_TYPE_NOT_BOUND",
             Self::MemoryDetectionFallback { .. } => "MEMORY_DETECTION_FALLBACK",
             Self::OverMemoryLimit { .. } => "MEMORY_LIMIT_PASSED",
+            Self::DeletedEdgesLeftOut { .. } => "DELETED_EDGES_LEFT_OUT",
+            Self::DamagedStatistics { .. } => "DAMAGED_STATISTICS",
+            Self::UnreadableCursor { .. } => "UNREADABLE_CURSOR",
         }
     }
 }
@@ -569,6 +606,37 @@ impl std::fmt::Display for OpenWarning {
                 "the database holds {used} bytes, past its memory limit of {limit}: reads work, \
                  writes that need memory fail with GRAFEO-S001 until Config::with_memory_limit \
                  is raised"
+            ),
+            Self::DeletedEdgesLeftOut {
+                edges,
+                entries,
+                restored,
+            } => write!(
+                f,
+                "the file held deleted edges in part, which the open repaired: it left out \
+                 {edges} edges and {entries} entries of nodes' edge lists (deleted before the \
+                 file's history starts, or with an end whose row the file lost), and put back \
+                 {restored} entries of edges deleted inside it; the next checkpoint writes the \
+                 file whole"
+            ),
+            Self::DamagedStatistics { graph, reason } => {
+                f.write_str("the counts or value ranges the file holds of ")?;
+                if graph.is_empty() {
+                    f.write_str("the default graph")?;
+                } else {
+                    write!(f, "graph {graph:?}")?;
+                }
+                write!(
+                    f,
+                    " are damaged ({reason}): its data is whole, and the next checkpoint writes \
+                     them again"
+                )
+            }
+            Self::UnreadableCursor { file } => write!(
+                f,
+                "a salvaging open could not read the cursor {}: the log goes on past every \
+                 position it could name, and the cursor was removed",
+                file.display()
             ),
         }
     }

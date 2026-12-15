@@ -12,12 +12,12 @@
 //! read-only open keeps them. Each file is read in batches of at most
 //! [`BATCH_BYTES`], so the fold needs memory for the values it fills and one
 //! batch, not for the whole file. The vector index of every file found, read
-//! or not, is rebuilt from the stored values: its topology was saved while
-//! the values could not be read, so it can miss an embedding set while
-//! spilled or name a node that has none (a read-write open checkpoints the
-//! rebuilt index, also when nothing was filled, a read-only one keeps it in
-//! memory). A 0.5.x database read in place gets every vector index rebuilt,
-//! with or without an old file: one that reloaded its spilled embeddings
+//! or not, is built again from the stored values at its first use: its
+//! topology was saved while the values could not be read, so it can miss an
+//! embedding set while spilled or name a node that has none (a read-write open
+//! checkpoints the file without that topology, also when nothing was filled).
+//! A 0.5.x database read in place gets every vector index built again, with
+//! or without an old file: one that reloaded its spilled embeddings
 //! before it closed deleted the file and kept the stale index. A database
 //! written by a 0.6 development build that did so is not covered.
 //!
@@ -35,8 +35,8 @@
 //! another database may own it; one in `<file>.spill` is logged, as a crash
 //! can have lost the index, #401). One that an I/O error keeps from being
 //! read stays too, warned with its cost: until it can be read or is removed,
-//! every open finds it again, rebuilds its index and (read-write) writes a
-//! checkpoint. A file a later open would find no better is kept instead,
+//! every open finds it again, has its index built again and (read-write)
+//! writes a checkpoint. A file a later open would find no better is kept instead,
 //! warned with why: one that is not an old spill file or whose length is not
 //! what its header says, one whose vectors have another number of dimensions than the
 //! index (a foreign or damaged file), and one read through that held records
@@ -345,9 +345,9 @@ fn stays_after_an_io_error(
         ),
     };
     format!(
-        "{what}. The file stays where it is: until it can be read or is removed, every open \
-         rebuilds the vector index on {index}, and every read-write open also writes a \
-         checkpoint"
+        "{what}. The file stays where it is: until it can be read or is removed, the vector \
+         index on {index} is built again after every open, and every read-write open also \
+         writes a checkpoint"
     )
 }
 
@@ -366,7 +366,7 @@ pub(crate) struct Folded {
     pub(crate) filled: usize,
     /// The vector indexes, as `(label, property)`, that had an old file,
     /// folded or kept: their topology was saved while their values could not
-    /// be read, so they are rebuilt from the stored values.
+    /// be read, so they are built again from the stored values.
     pub(crate) indexes: BTreeSet<(String, String)>,
     /// How many batches it read, every file together.
     pub(crate) batches: usize,
@@ -392,7 +392,7 @@ pub(crate) fn fold_in_batches<S: RootStore>(
 ) -> Folded {
     let mut folded = Folded::default();
     for file in files {
-        let Some(index) = store.get_vector_index(&file.label, file.property.as_str()) else {
+        let Some(config) = store.vector_index_config(&file.label, file.property.as_str()) else {
             if file.derived {
                 grafeo_common::grafeo_info!(
                     "{} stays: this database has no vector index on :{}({}) (a crash may \
@@ -408,7 +408,7 @@ pub(crate) fn fold_in_batches<S: RootStore>(
         folded
             .indexes
             .insert((file.label.clone(), file.property.as_str().to_string()));
-        let dimensions = index.config().dimensions;
+        let dimensions = config.dimensions;
         let mut old = match OldFile::open(&file.path) {
             Ok(old) => old,
             // The same bytes are refused at every open.
@@ -537,54 +537,27 @@ fn fill_from<S: RootStore>(
     }
 }
 
-/// Rebuilds the vector index on `label:property` from the stored values, with
-/// its configuration: a topology saved while the column was spilled was kept
-/// with vectors it could not read, so it can miss a node whose embedding
-/// changed then, or name one that has none.
-///
-/// # Errors
-///
-/// Returns the error of a read the store cannot do.
-fn rebuild_index<S: RootStore>(
-    store: &S,
-    label: &str,
-    property: &str,
-) -> grafeo_common::utils::error::Result<()> {
-    use grafeo_core::index::vector::{
-        PropertyVectorAccessor, QuantizationType, VectorAccessor, VectorIndexBuilder,
+/// Puts the vector index on `label:property` by its configuration again, for
+/// its first use to build from the stored values: a topology saved while the
+/// column was spilled was kept with vectors it could not read, so it can miss
+/// a node whose embedding changed then, or name one that has none.
+fn declare_again<S: RootStore>(store: &S, label: &str, property: &str) {
+    let (Some(config), Some(quantization)) = (
+        store.vector_index_config(label, property),
+        store.vector_index_quantization(label, property),
+    ) else {
+        return;
     };
-
-    let Some(old) = store.get_vector_index(label, property) else {
-        return Ok(());
-    };
-    let config = old.config().clone();
-    let view = store.load_view();
-    let accessor = PropertyVectorAccessor::new(store, property, view);
-    let vectors: Vec<(NodeId, std::sync::Arc<[f32]>)> = store
-        .nodes_by_label(label, view)?
-        .into_iter()
-        .filter_map(|id| {
-            accessor
-                .get_vector(id)
-                .filter(|vector| vector.len() == config.dimensions)
-                .map(|vector| (id, vector))
-        })
-        .collect();
-    accessor.check()?;
-    let mut builder = VectorIndexBuilder::new(super::Open::build_vector_index(
+    let index = super::Open::build_vector_index(
         config.dimensions,
         config.metric,
         Some(config.m),
         Some(config.ef_construction),
-        old.quantization_type().unwrap_or(QuantizationType::None),
-        vectors.len(),
-    ));
-    for (id, vector) in &vectors {
-        builder.insert(*id, vector, &accessor);
-        accessor.check()?;
-    }
-    store.add_vector_index(label, property, std::sync::Arc::new(builder.finish()));
-    Ok(())
+        quantization,
+        0,
+    );
+    store.remove_vector_index(label, property);
+    store.declare_vector_index(label, property, index);
 }
 
 /// Every record of the old spill file at `path`.
@@ -732,13 +705,13 @@ impl super::Open {
             rebuilt.extend(every_vector_index(&*self.lpg_store()?));
         }
         for (label, property) in &rebuilt {
-            // A crash point where the rebuild is to be made durable: a
-            // read-only open (the migration's read included) rebuilds in
-            // memory, where a crash changes nothing.
+            // A crash point where the index put again is to be made durable:
+            // a read-only open (the migration's read included) puts it in
+            // memory only, where a crash changes nothing.
             if !self.read_only {
                 grafeo_common::testing::crash::maybe_crash("legacy_spill:rebuild");
             }
-            rebuild_index(&*self.lpg_store()?, label, property)?;
+            declare_again(&*self.lpg_store()?, label, property);
         }
         let shared: Vec<String> = folded
             .files
@@ -760,14 +733,14 @@ impl super::Open {
             }
             return Ok(());
         }
-        // Every file read or kept belongs to an index rebuilt here: with none,
+        // Every file read or kept belongs to an index put again here: with none,
         // there is nothing to make durable, delete or move.
         if rebuilt.is_empty() {
             return Ok(());
         }
-        // The filled values and the rebuilt indexes are durable before a file
-        // goes, also when nothing was filled: a deleted file no longer
-        // triggers the rebuild.
+        // The filled values are durable, and the stale topologies out of the
+        // file, before an old file goes, also when nothing was filled: a deleted
+        // file no longer has its index built again.
         grafeo_common::testing::crash::maybe_crash("legacy_spill:after_fill");
         self.wal_checkpoint()?;
         grafeo_common::testing::crash::maybe_crash("legacy_spill:before_delete");
@@ -782,7 +755,7 @@ impl super::Open {
             }
         }
         // A kept file goes out of the way, so the next open neither reads it
-        // nor rebuilds and checkpoints for it again.
+        // nor puts its index again and checkpoints for it.
         for kept in &folded.kept {
             if !kept.file.derived {
                 grafeo_common::grafeo_warn!("{}; the file stays", kept.describe());
@@ -797,8 +770,8 @@ impl super::Open {
                 ),
                 Err(error) => grafeo_common::grafeo_warn!(
                     "{}; it could not move to {}: {error}, so it stays where it is: until it \
-                     is removed, every open rebuilds the vector index on :{}({}), and every \
-                     read-write open also writes a checkpoint",
+                     is removed, the vector index on :{}({}) is built again after every open, \
+                     and every read-write open also writes a checkpoint",
                     kept.describe(),
                     kept.file
                         .path
@@ -1143,8 +1116,8 @@ mod tests {
     }
 
     /// The warning about a file that stays after an I/O error says what that
-    /// costs: every open rebuilds its index, and a read-write one writes a
-    /// checkpoint, until the file can be read or is removed.
+    /// costs: its index is built again after every open, and a read-write one
+    /// writes a checkpoint, until the file can be read or is removed.
     #[test]
     fn the_warning_of_a_file_that_cannot_be_read_names_its_cost() {
         let file = LegacyVectorFile {
@@ -1159,8 +1132,8 @@ mod tests {
             for part in [
                 "vectors_Item%3Aembedding.bin",
                 "Gus holds it open",
-                "until it can be read or is removed, every open rebuilds the vector index on \
-                 :Item(embedding), and every read-write open also writes a checkpoint",
+                "until it can be read or is removed, the vector index on :Item(embedding) is \
+                 built again after every open, and every read-write open also writes a checkpoint",
             ] {
                 assert!(warning.contains(part), "{filled:?}: {warning}");
             }

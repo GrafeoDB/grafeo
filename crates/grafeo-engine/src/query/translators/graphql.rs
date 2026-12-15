@@ -15,7 +15,7 @@ use super::common::{
     wrap_skip, wrap_sort,
 };
 use crate::query::plan::{
-    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, CountExpr, CreateNodeOp, DeleteNodeOp,
+    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, CountExpr, CreateNodeOp, DeleteOp,
     ExpandDirection, ExpandOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp,
     PathMode, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnionOp,
 };
@@ -424,8 +424,8 @@ impl GraphQLTranslator {
         plan = wrap_filter(plan, filter_predicate);
 
         // Delete the node (GraphQL mutations are like DETACH DELETE)
-        plan = LogicalOperator::DeleteNode(DeleteNodeOp {
-            variable: var,
+        plan = LogicalOperator::Delete(DeleteOp {
+            variables: vec![var],
             detach: true,
             input: Box::new(plan),
         });
@@ -1409,9 +1409,9 @@ mod tests {
         assert!(result.is_ok());
         let plan = result.unwrap();
 
-        // Should contain DeleteNode
+        // Should contain Delete
         fn find_delete(op: &LogicalOperator) -> bool {
-            matches!(op, LogicalOperator::DeleteNode(_))
+            matches!(op, LogicalOperator::Delete(_))
         }
         assert!(find_delete(&plan.root));
     }

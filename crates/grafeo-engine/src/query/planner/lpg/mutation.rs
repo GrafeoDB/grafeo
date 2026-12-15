@@ -2,13 +2,13 @@
 
 use super::{
     AddLabelOp, AddLabelOperator, AntiJoinOp, Arc, CreateEdgeOp, CreateElement, CreateNodeOp,
-    CreateOp, CreateOperator, CreateStep, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp,
-    DeleteNodeOperator, Direction, EagerOperator, EntityValue, Error, ExpandDirection,
-    ExpressionPredicate, HashMap, LeftJoinOp, LogicalExpression, LogicalOperator, LogicalType,
-    MergeConfig, MergeOp, MergeOperator, MergeRelationshipConfig, MergeRelationshipOp,
-    MergeRelationshipOperator, Operator, ProjectExpr, ProjectOperator, PropertySource,
-    RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp, SetPropertyOperator, ShortestPathOp,
-    ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator, Value,
+    CreateOp, CreateOperator, CreateStep, DeleteOp, DeleteOperator, Direction, EagerOperator,
+    EntityValue, Error, ExpandDirection, ExpressionPredicate, HashMap, LeftJoinOp,
+    LogicalExpression, LogicalOperator, LogicalType, MergeConfig, MergeOp, MergeOperator,
+    MergeRelationshipConfig, MergeRelationshipOp, MergeRelationshipOperator, Operator, ProjectExpr,
+    ProjectOperator, PropertySource, RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp,
+    SetPropertyOperator, ShortestPathOp, ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator,
+    Value,
 };
 use super::{CallProcedureOp, StaticResultOperator};
 use crate::query::plan::PatternClaim;
@@ -191,71 +191,41 @@ impl super::Planner {
         Ok((Box::new(operator), columns))
     }
 
-    /// Plans a DELETE NODE operator.
-    ///
-    /// If the variable is tracked as an edge (via `edge_columns`), this
-    /// automatically delegates to [`DeleteEdgeOperator`] instead.
-    pub(super) fn plan_delete_node(
+    /// Plans a DELETE clause: the operator passes its rows on, so a later
+    /// clause can read the deleted variables (`DETACH DELETE n RETURN
+    /// count(n)`).
+    pub(super) fn plan_delete(
         &self,
-        delete: &DeleteNodeOp,
+        delete: &DeleteOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&delete.input)?;
-
-        let col_idx = columns
-            .iter()
-            .position(|c| c == &delete.variable)
-            .ok_or_else(|| {
-                Error::Internal(format!(
-                    "Variable '{}' not found for delete",
-                    delete.variable
-                ))
-            })?;
-
-        // Preserve input columns so downstream RETURN/aggregate can reference
-        // the deleted variable (e.g., DETACH DELETE n RETURN count(n)).
-        let output_schema = self.derive_schema_from_columns(&columns);
-        let output_columns = columns.clone();
-
-        // Auto-detect edge variables and use the correct operator
-        let is_edge = self.edge_columns.borrow().contains(&delete.variable);
-
-        let writer = self.graph_writer()?;
-        if is_edge {
-            let op = DeleteEdgeOperator::new(writer, input_op, col_idx, output_schema);
-            Ok((Box::new(op), output_columns))
+        // It then reads its whole input itself.
+        let at_the_end = super::after_write::deletes_at_the_end(delete);
+        let (input_op, columns) = if at_the_end {
+            self.plan_operator(&delete.input)?
         } else {
-            let op =
-                DeleteNodeOperator::new(writer, input_op, col_idx, output_schema, delete.detach);
-            Ok((Box::new(op), output_columns))
-        }
-    }
-
-    /// Plans a DELETE EDGE operator.
-    pub(super) fn plan_delete_edge(
-        &self,
-        delete: &DeleteEdgeOp,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&delete.input)?;
-
-        let edge_column = columns
+            self.plan_write_input(&delete.input)?
+        };
+        let deleted = delete
+            .variables
             .iter()
-            .position(|c| c == &delete.variable)
-            .ok_or_else(|| {
-                Error::Internal(format!(
-                    "Variable '{}' not found for delete",
-                    delete.variable
-                ))
-            })?;
-
-        // Preserve input columns so downstream clauses can reference the
-        // deleted variable (same pass-through pattern as delete_node).
+            .map(|variable| {
+                columns.iter().position(|c| c == variable).ok_or_else(|| {
+                    Error::Internal(format!("Variable '{variable}' not found for delete"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let output_schema = self.derive_schema_from_columns(&columns);
-        let output_columns = columns.clone();
-
-        let op =
-            DeleteEdgeOperator::new(self.graph_writer()?, input_op, edge_column, output_schema);
-
-        Ok((Box::new(op), output_columns))
+        let mut operator = DeleteOperator::new(
+            self.graph_writer()?,
+            input_op,
+            deleted,
+            output_schema,
+            delete.detach,
+        );
+        if at_the_end {
+            operator = operator.deleting_at_the_end();
+        }
+        Ok((Box::new(operator), columns))
     }
 
     /// Plans a LEFT JOIN operator (for OPTIONAL MATCH).
@@ -1891,6 +1861,15 @@ pub(super) fn read_first_after_a_write(
 }
 
 impl super::Planner {
+    /// Plans an `Eager`: its input, read whole before the first row comes out.
+    pub(super) fn plan_eager(
+        &self,
+        eager: &crate::query::plan::EagerOp,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (op, columns) = self.plan_operator(&eager.input)?;
+        Ok((Box::new(EagerOperator::new(op)), columns))
+    }
+
     /// Plans `input`, the input of a write (a `CREATE`, `SET`, `REMOVE`,
     /// `DELETE` or label change), read whole before the write's first row
     /// when it is not one pass (see [`read_before_writing`]), then given to
@@ -1920,17 +1899,16 @@ impl super::Planner {
 /// Whether `op` is a write that resolves and writes its rows one at a time
 /// from a whole input: the ones [`Planner::plan_write_input`] plans.
 fn writes_row_by_row(op: &LogicalOperator) -> bool {
-    matches!(
-        op,
+    match op {
         LogicalOperator::CreateNode(_)
-            | LogicalOperator::CreateEdge(_)
-            | LogicalOperator::Create(_)
-            | LogicalOperator::DeleteNode(_)
-            | LogicalOperator::DeleteEdge(_)
-            | LogicalOperator::SetProperty(_)
-            | LogicalOperator::AddLabel(_)
-            | LogicalOperator::RemoveLabel(_)
-    )
+        | LogicalOperator::CreateEdge(_)
+        | LogicalOperator::Create(_)
+        | LogicalOperator::SetProperty(_)
+        | LogicalOperator::AddLabel(_)
+        | LogicalOperator::RemoveLabel(_) => true,
+        LogicalOperator::Delete(delete) => !super::after_write::deletes_at_the_end(delete),
+        _ => false,
+    }
 }
 
 /// The planned input `op` of a write (a `CREATE`, `SET`, `REMOVE` or

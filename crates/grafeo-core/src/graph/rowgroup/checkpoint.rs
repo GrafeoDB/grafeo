@@ -32,11 +32,19 @@
 //! without history whose count changed is written anew whatever the marks
 //! say.
 //!
+//! A database that keeps history has the rows deleted since its history's
+//! start in the image too, a deleted edge in three places: its own row group
+//! and the adjacency of both its ends. Once that start moves past a delete, a
+//! group written anew leaves the row out, so the three places of an edge are
+//! marked together (`Inner::mark_left_history`): a collect marks the edges it
+//! takes out, the snapshot those still there. A node is in one place.
+//!
 //! A full checkpoint is the case where every group is marked, or where the
 //! store's baseline is not the image the checkpoint follows (a new file, a
-//! copy, a store loaded or written elsewhere, or a checkpoint that failed):
-//! the same path, with nothing to reuse. Once the image is active the
-//! engine makes it every written graph's baseline
+//! copy, a store loaded or written elsewhere, or a checkpoint that failed),
+//! or where the history to write starts before that image's: the same path,
+//! with nothing to reuse. Once the image is active the engine makes it every
+//! written graph's baseline
 //! ([`CheckpointSnapshot::written_as`]); after a failure no graph has one
 //! ([`CheckpointSnapshot::failed`]), so the next checkpoint writes every
 //! chunk.
@@ -52,6 +60,8 @@ use grafeo_common::storage::ImageId;
 use grafeo_common::types::EpochId;
 
 use super::account::Line;
+use super::residency::{Missing, PartKind};
+use super::section::SavedCounts;
 use super::versions::VECTOR_ROWS;
 use super::{Inner, ROWS_PER_GROUP, RowGroupStore, locate};
 
@@ -193,10 +203,15 @@ pub(super) struct GraphMarks {
     pub(super) next_edge_id: u64,
     /// The next ids of the label, edge type and property key dictionaries.
     pub(super) next_names: [u32; 3],
+    /// What a reader at the checkpoint's epoch counts.
+    pub(super) counts: SavedCounts,
     /// The graph's vector indexes, each with the row groups its writes
     /// touched since the checkpoint before (none for a copy).
     #[cfg(feature = "vector-index")]
     pub(super) vectors: Vec<super::index::TakenVectorIndex>,
+    /// Every row group the baseline holds history of is written anew (see
+    /// [`CheckpointSnapshot::with_history_anew`]).
+    pub(super) history_anew: bool,
 }
 
 /// A graph of a [`CheckpointSnapshot`].
@@ -269,13 +284,26 @@ impl CheckpointSnapshot {
         Self::take_with(root, epoch, history_from, RowGroupStore::copy_marks, false)
     }
 
+    /// The same snapshot, whose checkpoint writes every row group anew that
+    /// the image it follows holds history of: what has left the history since
+    /// such a group was written is still in it, and no mark says so. An
+    /// ordinary checkpoint reuses the group, `compact()` does not.
+    #[must_use]
+    pub fn with_history_anew(mut self) -> Self {
+        for graph in &mut self.graphs {
+            graph.marks.history_anew = true;
+        }
+        self
+    }
+
     fn take_with(
         root: &Arc<RowGroupStore>,
         epoch: EpochId,
         history_from: Option<EpochId>,
-        marks_of: fn(&RowGroupStore) -> GraphMarks,
+        marks_of: fn(&RowGroupStore, EpochId, Option<EpochId>) -> GraphMarks,
         took_marks: bool,
     ) -> Self {
+        let history_from = history_from.filter(|from| *from < epoch);
         let mut named: Vec<(String, Arc<RowGroupStore>)> = root
             .graphs
             .named
@@ -289,19 +317,19 @@ impl CheckpointSnapshot {
             id: 0,
             name: String::new(),
             store: Arc::clone(root),
-            marks: marks_of(root),
+            marks: marks_of(root, epoch, history_from),
         });
         for (name, store) in named {
             graphs.push(SnapshotGraph {
                 id: store.graph_id(),
                 name,
-                marks: marks_of(&store),
+                marks: marks_of(&store, epoch, history_from),
                 store,
             });
         }
         Self {
             epoch,
-            history_from: history_from.filter(|from| *from < epoch),
+            history_from,
             // Read after the graphs: above every graph id taken.
             next_graph_id: root.next_graph_id(),
             graphs,
@@ -332,7 +360,8 @@ impl CheckpointSnapshot {
     /// its writes set since the snapshot are what changed since.
     ///
     /// Each part nothing changed since the snapshot is read from `image`'s
-    /// chunks from now on, a part changed since from none (#713).
+    /// chunks from now on, a part changed since from none (#713), and so is
+    /// the saved form of each vector index still to be restored from it.
     ///
     /// # Errors
     ///
@@ -351,6 +380,8 @@ impl CheckpointSnapshot {
             return Ok(());
         }
         let chunks = (published.chunks)(grafeo_common::storage::SectionType::LpgStore);
+        #[cfg(feature = "vector-index")]
+        let vector_chunks = (published.chunks)(grafeo_common::storage::SectionType::VectorStore);
         let hidden = grafeo_common::testing::residency::take_hidden_graph();
         for graph in &self.graphs {
             let placed = if hidden == Some(graph.id) {
@@ -365,6 +396,8 @@ impl CheckpointSnapshot {
             }
             inner.baseline = Some(published.image);
             inner.remap(placed);
+            #[cfg(feature = "vector-index")]
+            inner.move_saved_forms(&graph.marks.vectors, &vector_chunks);
         }
         self.written.store(true, Ordering::Release);
         Ok(())
@@ -401,13 +434,23 @@ impl Drop for CheckpointSnapshot {
 impl RowGroupStore {
     /// Takes the marks of every row group, which start over, with the
     /// baseline they are relative to and the next ids and dictionary sizes
-    /// now (see [`CheckpointSnapshot::take`]).
-    fn take_checkpoint_marks(&self) -> GraphMarks {
+    /// now (see [`CheckpointSnapshot::take`]), for an image at `epoch` with
+    /// the history from `history_from`. The marks from here on are relative
+    /// to that image: should it fail, the next one writes every chunk.
+    fn take_checkpoint_marks(&self, epoch: EpochId, history_from: Option<EpochId>) -> GraphMarks {
         let mut inner = self.inner.write();
         // Counted on its own: the writes' bracket closes first.
         inner.close_bracket();
+        let start = history_from.unwrap_or(epoch).as_u64();
+        let all_marked = inner.mark_left_history(start);
+        inner.image_history = history_from.map(|from| from.as_u64());
+        // History turned on while an older reader is open starts at that
+        // reader, with what the image it follows left out.
+        let holds_start = std::mem::replace(&mut inner.image_start, start) <= start;
         let mut marks = GraphMarks {
-            baseline: inner.baseline,
+            // What left the history is not known, or the image lacks the
+            // history's start: every chunk is written.
+            baseline: inner.baseline.filter(|_| all_marked && holds_start),
             next_node_id: self.next_node_id.load(Ordering::Acquire),
             next_edge_id: self.next_edge_id.load(Ordering::Acquire),
             next_names: [
@@ -415,6 +458,7 @@ impl RowGroupStore {
                 inner.edge_types.next_id(),
                 inner.keys.next_id(),
             ],
+            counts: inner.saved_counts(&inner.counts),
             ..GraphMarks::default()
         };
         inner.marks_taken += 1;
@@ -449,7 +493,7 @@ impl RowGroupStore {
     /// The next ids and dictionary sizes now, with no marks and no baseline,
     /// for a copy that writes every chunk (see
     /// [`CheckpointSnapshot::take_copy`]): the row groups keep their marks.
-    fn copy_marks(&self) -> GraphMarks {
+    fn copy_marks(&self, _: EpochId, _: Option<EpochId>) -> GraphMarks {
         #[cfg(feature = "vector-index")]
         let vectors = self.inner.write().taken_vector_indexes(false);
         let inner = self.inner.read();
@@ -462,10 +506,32 @@ impl RowGroupStore {
                 inner.edge_types.next_id(),
                 inner.keys.next_id(),
             ],
+            counts: inner.saved_counts(&inner.counts),
             #[cfg(feature = "vector-index")]
             vectors,
             ..GraphMarks::default()
         }
+    }
+
+    /// Reads back the row groups that may hold an edge deleted at or before
+    /// `to`, of this graph and the named ones: an image whose history starts
+    /// there keeps none of them, and only the edge says which chunks it leaves
+    /// (see `Inner::mark_left_history`). Called before commits are held off.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a group on file cannot be read.
+    pub fn load_left_history(&self, to: EpochId) -> grafeo_common::utils::error::Result<()> {
+        let left = self.inner.read().left_history_on_file(to.as_u64());
+        for group in left {
+            self.load(group, super::part_load::Room::Forced)?;
+        }
+        for name in self.graph_names() {
+            if let Some(graph) = self.graph(&name) {
+                graph.load_left_history(to)?;
+            }
+        }
+        Ok(())
     }
 
     /// Makes `image` the image this store's chunks are in, as a load from
@@ -509,12 +575,70 @@ impl Inner {
     }
 
     /// Marks an edge's row group and its ends' adjacency.
-    fn mark_edge_and_ends(&mut self, id: u64, ends: Option<(u64, u64)>) {
+    pub(super) fn mark_edge_and_ends(&mut self, id: u64, ends: Option<(u64, u64)>) {
         self.mark_edge(id, |marks| marks.rows = true);
         if let Some((src, dst)) = ends {
             self.mark_node(src, |marks| marks.mark_adjacency(true));
             self.mark_node(dst, |marks| marks.mark_adjacency(false));
         }
+    }
+
+    /// The listed edge row groups on file, when the followed image holds
+    /// edges deleted after an epoch before `to`.
+    fn left_history_on_file(&self, to: u64) -> Vec<Missing> {
+        if self.image_history.is_none_or(|from| from >= to) {
+            return Vec::new();
+        }
+        self.listed
+            .edges
+            .iter()
+            .filter(|index| {
+                self.edges
+                    .get(index)
+                    .is_some_and(|group| !group.versions.is_resident())
+            })
+            .map(|index| Missing::new(Table::Edges, *index, PartKind::Versions))
+            .collect()
+    }
+
+    /// Marks every place the followed image holds an edge deleted at or before
+    /// `to`: its row group and the adjacency of its ends. No reader at `to` or
+    /// later sees such an edge, so an image whose history starts there leaves
+    /// it out of each group it writes anew, and no group may keep it. Nothing
+    /// for an image without history, which holds no deleted edge. Returns
+    /// whether it saw every such edge: not when a part that holds one is on
+    /// file.
+    pub(super) fn mark_left_history(&mut self, to: u64) -> bool {
+        let Some(from) = self.image_history.filter(|from| *from < to) else {
+            return true;
+        };
+        let left = |deleted: u64| deleted > from && deleted <= to;
+        let mut all = true;
+        let mut edges = Vec::new();
+        for index in &self.listed.edges {
+            let Some(group) = self.edges.get(index) else {
+                continue;
+            };
+            let Some(versions) = group.versions.get() else {
+                all = false;
+                continue;
+            };
+            for (row, _) in versions.deleted_rows().filter(|(_, at)| left(*at)) {
+                match group.ends(row) {
+                    Ok((src, dst, _)) => {
+                        edges.push((index * ROWS_PER_GROUP + row as u64, (src, dst)));
+                    }
+                    Err(_) => all = false,
+                }
+            }
+        }
+        for (id, ends) in edges {
+            self.mark_edge_and_ends(id, Some(ends));
+        }
+        if all {
+            self.image_history = Some(to);
+        }
+        all
     }
 
     /// Marks what `op` changes, once it takes effect for readers; returns

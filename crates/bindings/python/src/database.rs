@@ -440,7 +440,10 @@ impl PyGrafeoDB {
 
     /// Warns of what the open found, each a `UserWarning` led by its code, which a build
     /// without a log would otherwise not tell (see `GrafeoDB::open_warnings`):
-    /// MEMORY_LIMIT_PASSED for data past the memory limit, MEMORY_DETECTION_FALLBACK, and
+    /// MEMORY_LIMIT_PASSED for data past the memory limit, MEMORY_DETECTION_FALLBACK,
+    /// DELETED_EDGES_LEFT_OUT for deleted edges a file of 0.6.3 or earlier held in part,
+    /// DAMAGED_STATISTICS for damaged counts or value ranges (the data is whole),
+    /// UNREADABLE_CURSOR for a cursor of the WAL a salvaging open could not read, and
     /// GRAPH_TYPE_NOT_BOUND for the types whose rules no longer reach graphs not bound to their
     /// graph type (also for an open the engine does not list them for).
     fn warning_of_open(self, py: Python<'_>) -> PyResult<Self> {
@@ -2739,6 +2742,9 @@ impl PyGrafeoDB {
     ///         ({"city": "Berlin"}) and operators ({"rank": {"$gt": 19}}).
     ///         Both the text and the vector search keep only matching
     ///         nodes before fusion, so up to k matching nodes come back.
+    ///     ef: Search beam width of the vector half, as for vector_search()
+    ///         (default: the index's). Higher = better recall, slower. The
+    ///         text half has none.
     ///
     /// Returns:
     ///     List of (node_id, score) tuples sorted by fused score
@@ -2752,7 +2758,7 @@ impl PyGrafeoDB {
     ///                                query_vector=[1.0, 0.0, 0.0],
     ///                                filters={"city": "Berlin"})
     #[cfg(feature = "hybrid-search")]
-    #[pyo3(signature = (label, text_property, vector_property, query_text, k, query_vector=None, fusion=None, weights=None, rrf_k=None, filters=None))]
+    #[pyo3(signature = (label, text_property, vector_property, query_text, k, query_vector=None, fusion=None, weights=None, rrf_k=None, filters=None, *, ef=None))]
     #[allow(clippy::too_many_arguments)]
     fn hybrid_search(
         &self,
@@ -2766,6 +2772,7 @@ impl PyGrafeoDB {
         weights: Option<Vec<f64>>,
         rrf_k: Option<usize>,
         filters: Option<&Bound<'_, pyo3::types::PyDict>>,
+        ef: Option<usize>,
         py: Python<'_>,
     ) -> PyResult<Vec<(u64, f64)>> {
         let filter_map = Self::convert_filters(filters)?;
@@ -2780,16 +2787,20 @@ impl PyGrafeoDB {
             _ => rrf_k.map(|k_val| grafeo_core::index::text::FusionMethod::Rrf { k: k_val }),
         };
 
+        let mut options = grafeo_engine::database::HybridSearchOptions::new();
+        options.query_vector = query_vector.as_deref();
+        options.ef = ef;
+        options.fusion = fusion_method;
+        options.filters = filter_map.as_ref();
+
         let results = self.released(py, |db| {
-            Ok(db.hybrid_search(
+            Ok(db.hybrid_search_with(
                 label,
                 text_property,
                 vector_property,
                 query_text,
-                query_vector.as_deref(),
                 k,
-                fusion_method,
-                filter_map.as_ref(),
+                &options,
             )?)
         })?;
         Ok(results
@@ -3307,6 +3318,9 @@ impl PyGrafeoDB {
     }
 
     /// Validates database integrity.
+    ///
+    /// Reads and checks all graph data of the database file, also what no query has
+    /// read since the open.
     ///
     /// Returns:
     ///     list of error dicts (empty = valid). Each error has keys:
@@ -4664,28 +4678,38 @@ impl PyTransaction {
         self.committed || self.rolled_back || self.commit_failed
     }
 
-    /// Executes a query in the given language within this transaction.
+    /// Executes a query in the given language within this transaction, for at
+    /// most `timeout` seconds (`None`: the database's query timeout).
     fn execute_language_impl(
         &self,
         py: Python<'_>,
         language: &str,
         query: &str,
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
+        timeout: Option<f64>,
     ) -> PyResult<PyQueryResult> {
-        self.db.check()?;
+        let database_timeout = self.db.read()?.config().query_timeout();
         if self.ended() {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Cannot execute on completed transaction",
             ));
         }
 
+        let timeout = match timeout {
+            Some(seconds) => timeout_seconds(seconds, "timeout").transpose()?,
+            None => database_timeout,
+        };
         let params = crate::direct::params(params)?;
         let session = &self.session;
         let result = without_gil(py, || {
-            let session_guard = session.lock();
+            let mut session_guard = session.lock();
             session_guard
-                .as_ref()
-                .map(|session| crate::direct::run(session, language, query, params))
+                .as_mut()
+                .map(|session| {
+                    // Each query sets its own: the session outlives it.
+                    session.set_query_timeout(timeout);
+                    crate::direct::run(session, language, query, params)
+                })
                 .transpose()
         })?;
         let result = result.ok_or_else(|| {
@@ -4895,14 +4919,19 @@ impl PyTransaction {
     ///
     /// All queries executed through this method see the same snapshot
     /// and their changes are isolated until commit.
-    #[pyo3(signature = (query, params=None))]
+    ///
+    /// timeout is how many seconds this query may run, in place of the
+    /// database's query_timeout; math.inf runs it without a limit, and None
+    /// (the default) keeps the database's.
+    #[pyo3(signature = (query, params=None, *, timeout=None))]
     fn execute(
         &self,
         query: &str,
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
+        timeout: Option<f64>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "gql", query, params)
+        self.execute_language_impl(py, "gql", query, params, timeout)
     }
 
     /// Execute a Cypher query within this transaction.
@@ -4914,7 +4943,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "cypher", query, params)
+        self.execute_language_impl(py, "cypher", query, params, None)
     }
 
     /// Execute a SQL/PGQ query (SQL:2023 GRAPH_TABLE) within this transaction.
@@ -4926,7 +4955,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "sql", query, params)
+        self.execute_language_impl(py, "sql", query, params, None)
     }
 
     /// Execute a Gremlin query within this transaction.
@@ -4941,7 +4970,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "gremlin", query, params)
+        self.execute_language_impl(py, "gremlin", query, params, None)
     }
 
     /// Execute a GraphQL query within this transaction.
@@ -4956,7 +4985,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "graphql", query, params)
+        self.execute_language_impl(py, "graphql", query, params, None)
     }
 
     /// Execute a SPARQL query within this transaction.
@@ -4978,7 +5007,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "sparql", query, params)
+        self.execute_language_impl(py, "sparql", query, params, None)
     }
 
     /// Execute a query in a named language (e.g. `"graphql-rdf"`).
@@ -4990,7 +5019,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, language, query, params)
+        self.execute_language_impl(py, language, query, params, None)
     }
 
     /// Check if transaction is active.

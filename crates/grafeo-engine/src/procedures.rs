@@ -77,9 +77,8 @@ pub enum GraphAccess {
 /// column it does not have fails when the call is planned, and a session
 /// without external access refuses one that reaches outside. It reads the
 /// graph through its [`ProcedureContext`], as the calling query sees it; it
-/// polls a [`Ticker`](grafeo_adapters::plugins::Ticker) in its work
-/// loops to stop at the query timeout, and the rows it returns count against
-/// the query's memory limit.
+/// polls a [`Ticker`] in its work loops to stop at the query timeout, and the
+/// rows it returns count against the query's memory limit.
 ///
 /// # Stability: Experimental
 ///
@@ -2157,11 +2156,13 @@ mod tests {
             store.set_node_property(node, "emb", Value::Vector(vector.to_vec().into()));
         }
         let index = HnswIndex::with_seed(HnswConfig::new(3, DistanceMetric::Cosine), 3);
-        store.add_vector_index(
-            "Doc",
-            "emb",
-            std::sync::Arc::new(VectorIndexKind::Hnsw(index)),
-        );
+        store
+            .add_vector_index(
+                "Doc",
+                "emb",
+                std::sync::Arc::new(VectorIndexKind::Hnsw(index)),
+            )
+            .unwrap();
         // The index takes the vectors the store already holds when they are
         // set again.
         for node in store.nodes_by_label("Doc", ReadView::latest()).unwrap() {

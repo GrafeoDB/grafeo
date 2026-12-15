@@ -259,7 +259,7 @@ for (const filePath of gtestFiles) {
   })
 }
 
-const TEMPORAL_TAGS = ['$date', '$time', '$duration', '$zoned_datetime']
+const TEMPORAL_TAGS = ['$date', '$time', '$duration', '$zoned_datetime', '$timestamp_us']
 
 /** Whether the Node binding gave `v` for a temporal: a tag object, or a Date. */
 function isTemporal(v) {

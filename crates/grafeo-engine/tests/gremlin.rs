@@ -675,6 +675,46 @@ fn test_drop_edge() {
     );
 }
 
+/// `drop()` removes what reaches it and passes nothing on, as in TinkerPop:
+/// a statement that ends with it has no rows and no columns.
+#[test]
+fn drop_returns_nothing() {
+    for dropped in [
+        "g.V().hasLabel('Company')",
+        "g.V().hasLabel('Nobody')",
+        "g.E().hasLabel('WORKS_AT')",
+        "g.V().has('name', 'Alix').outE('WORKS_AT')",
+        "g.V().has('name', 'Alix').out('WORKS_AT').path().unfold().hasLabel('Company')",
+    ] {
+        let db = create_social_network();
+        let result = db.execute_gremlin(&format!("{dropped}.drop()")).unwrap();
+        assert_eq!(result.row_count(), 0, "{dropped}");
+        assert!(result.columns.is_empty(), "{dropped}: {:?}", result.columns);
+        let left = db.execute_gremlin(&format!("{dropped}.count()")).unwrap();
+        assert_eq!(left.rows()[0][0], Value::Int64(0), "{dropped}");
+    }
+}
+
+#[test]
+fn a_step_after_drop_gets_nothing() {
+    let db = create_social_network();
+    let counted = db
+        .execute_gremlin("g.V().hasLabel('Company').drop().count()")
+        .unwrap();
+    assert_eq!(counted.rows()[0][0], Value::Int64(0));
+    let left = db.execute_gremlin("g.V().count()").unwrap();
+    assert_eq!(left.rows()[0][0], Value::Int64(3), "the company is dropped");
+
+    let names = db
+        .execute_gremlin("g.E().hasLabel('WORKS_AT').drop().id()")
+        .unwrap();
+    assert_eq!(names.row_count(), 0);
+    let left = db
+        .execute_gremlin("g.E().hasLabel('WORKS_AT').count()")
+        .unwrap();
+    assert_eq!(left.rows()[0][0], Value::Int64(0));
+}
+
 // ============================================================================
 // As / Select Pattern
 // ============================================================================

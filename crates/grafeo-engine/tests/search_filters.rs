@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use grafeo_common::types::{NodeId, PropertyKey, Value};
 use grafeo_core::index::text::{FusionMethod, fuse_results};
 use grafeo_engine::GrafeoDB;
+use grafeo_engine::database::HybridSearchOptions;
 
 /// The text query of every search here.
 const QUERY_TEXT: &str = "canals";
@@ -114,17 +115,11 @@ fn hybrid(
     k: usize,
     filters: Option<&HashMap<String, Value>>,
 ) -> Vec<(NodeId, f64)> {
-    db.hybrid_search(
-        "Doc",
-        "text",
-        "emb",
-        QUERY_TEXT,
-        with_vector.then_some(&QUERY_VECTOR[..]),
-        k,
-        None,
-        filters,
-    )
-    .unwrap()
+    let mut options = HybridSearchOptions::new();
+    options.query_vector = with_vector.then_some(&QUERY_VECTOR[..]);
+    options.filters = filters;
+    db.hybrid_search_with("Doc", "text", "emb", QUERY_TEXT, k, &options)
+        .unwrap()
 }
 
 #[test]
@@ -157,15 +152,15 @@ fn filters_narrow_the_text_and_the_vector_search() {
     );
 
     let no_text_match = db
-        .hybrid_search(
+        .hybrid_search_with(
             "Doc",
             "text",
             "emb",
             "trams",
-            Some(&QUERY_VECTOR),
             10,
-            None,
-            Some(&berlin),
+            &HybridSearchOptions::new()
+                .with_query_vector(&QUERY_VECTOR)
+                .with_filters(&berlin),
         )
         .unwrap();
     assert_eq!(
@@ -253,15 +248,16 @@ fn filtered_results_are_the_fusion_of_the_filtered_lists() {
             "the documents give distinct fused scores, so one order: {expected:?}"
         );
         let found = db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "text",
                 "emb",
                 QUERY_TEXT,
-                Some(&QUERY_VECTOR),
                 10,
-                Some(method.clone()),
-                Some(&berlin),
+                &HybridSearchOptions::new()
+                    .with_query_vector(&QUERY_VECTOR)
+                    .with_fusion(method.clone())
+                    .with_filters(&berlin),
             )
             .unwrap();
         assert_eq!(

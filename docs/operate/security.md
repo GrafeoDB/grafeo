@@ -370,7 +370,11 @@ What Grafeo removes when data is deleted (`DELETE`, `DETACH DELETE`, `REMOVE`, a
 
 ### On Disk
 
-- After `compact()`, the database file and its WAL hold no deleted value that history retention no longer keeps. With the default (`HistoryRetention::Off`) that is every deleted value. With history retention, the file keeps past states, deleted values included, for as long as the retention keeps them; a reopen loads them. See [History Retention](temporal.md#history-retention).
+- After `compact()`, the database file and its WAL hold no deleted value that history retention no longer keeps. With the default (`HistoryRetention::Off`) that is every deleted value. With history retention, the file keeps past states, deleted values included, for as long as the retention keeps them; a reopen keeps them, and a query reads them from the file. See [History Retention](temporal.md#history-retention). The next two points are the exceptions.
+- A vector index with `scalar` or `product` [quantization](../model-and-query/search/quantization.md) keeps what it learned from the first 1,000 vectors it held: the least and greatest number at each position (`scalar`) or the centers of groups of vectors (`product`). The numbers of a deleted vector unlike the others can therefore stay in the file after `compact()`. To clear them, call `rebuild_vector_index()` for that index, then `compact()`. An index without quantization, or with `binary`, learns nothing from its vectors.
+- The WAL (`<file>.wal/`) keeps what the next incremental backup or the [durable change feed](cdc.md#the-durable-change-feed) has not read yet, deleted values included, also after `compact()` and `close()`. Past `Config::with_wal_retention_limit` a checkpoint removes the oldest of those segments anyway; the next incremental backup then fails with `GRAFEO-S005`, and the change feed with `GRAFEO-S006`. To clear them from the WAL, take away every reason to keep it, then call `compact()`:
+    - after a backup, the WAL from where that backup ended: take a new backup, or call `release_backup_cursor()`, after which the next backup must be a full one. An incremental backup copies that WAL, so the backup then holds the deleted values;
+    - while change data capture is stored on, the WAL from the last acknowledged commit: acknowledge every commit the feed gives (Rust only), or [turn change data capture off](cdc.md#enabling-cdc).
 - Spill files (`<file>.spill/`, or a read-only open's directory in the system temp directory) go when the database closes. After a crash they stay until the next read-write open of the database cleans its spill directory or, for a read-only open's directory, until the next read-only open by the same user removes it (directories made by 0.6.3 and earlier, or on a file system without file locks, stay until you delete them).
 - Backups and exports you made, and the copies a format migration keeps (such as `<file>.pre-0.6`), are yours to manage: deleting data does not change them.
 
@@ -379,14 +383,15 @@ What Grafeo removes when data is deleted (`DELETE`, `DETACH DELETE`, `REMOVE`, a
 - After `close()`, or once the database object is dropped, the memory Grafeo allocated holds no deleted value. This holds in every binding and for in-memory databases too. In Rust, until 0.7.0, a `Snapshot` or a node or edge iterator taken before `close()` keeps the graph in memory until it is dropped (see [After `close()`](persistence/persistent.md#after-close)).
 - While the database is open, some structures keep deleted values by design:
     - history retention, as on disk;
-    - the change feed (CDC), which keeps every change event; it is not written to the file;
+    - a vector index with `scalar` or `product` quantization, as on disk, until `rebuild_vector_index()`;
+    - the change feed (CDC), which keeps change events up to its [memory bound](cdc.md#memory-bound); when it is stored on, the WAL holds them too, as on disk above;
     - the RDF term dictionary, which keeps a deleted literal until `close()`;
     - the shared query plan cache, which keeps the literals of the statements it planned until `compact()` or `close()` empties it, and a transaction's private plan cache, which keeps them until the transaction ends.
 
 ### Outside Grafeo
 
 - The host language's own objects: a Python or JavaScript string you passed as a parameter, or a value a query returned to you, lives until that language frees it.
-- Freed memory: Grafeo frees what it no longer needs, but the memory allocator does not overwrite a freed block until it reuses it, so a scan of the process can still find deleted values there. The same goes for stale copies the runtime keeps in thread stacks and saved register contexts. Grafeo does not claim that the process memory is clean. To keep freed memory free of values, run with an allocator that overwrites what it frees (on Linux with glibc, `MALLOC_PERTURB_`), or end the process.
+- Freed memory: Grafeo frees what it no longer needs, but the memory allocator does not overwrite a freed block until it reuses it, so a scan of the process can still find deleted values there. The same goes for stale copies left in thread stacks and in the saved registers of switched-out threads. Grafeo does not claim that the process memory is clean. To keep freed memory free of values, run with an allocator that overwrites what it frees (on Linux with glibc, `MALLOC_PERTURB_`), or end the process.
 - Storage below the file: a copy-on-write file system, a file system snapshot or an SSD's remapping of blocks can keep old blocks that no write to the file reaches; `compact()` overwrites the file's pages, not the device's blocks.
 
 ## Network Security

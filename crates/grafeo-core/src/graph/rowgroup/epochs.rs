@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 
 use grafeo_common::types::EpochId;
 
+use super::reclaim::RECLAIM_SLICE_ROWS;
 use super::{ReclaimBudget, ReclaimCause, RowGroupStore};
 
 impl RowGroupStore {
@@ -75,15 +76,23 @@ impl RowGroupStore {
     /// [`gc_versions`](Self::gc_versions) does; a call on a named graph
     /// covers that graph alone. Each collect reclaims its own store's
     /// waiting rows when the shared ledger is past its limit; should it
-    /// still be past it after them all, every waiting row goes.
+    /// still be past it after them all, every waiting row goes. Past half the
+    /// limit, with nothing that reclaims in the background, a call that
+    /// collected takes one slice of rows, over all the graphs: a graph no one
+    /// writes to any more keeps none for long, and a row that cannot go yet
+    /// is not tried at every write.
     #[doc(hidden)]
     pub fn gc_versions_after_write(&self, min_epoch: EpochId) -> usize {
+        let mut due = self.collect_due(min_epoch);
         let mut dropped = self.collect_after_write(min_epoch);
         for graph in self.listing_graphs() {
+            due |= graph.collect_due(min_epoch);
             dropped += graph.collect_after_write(min_epoch);
         }
         if self.over_reclaim_limit() {
             self.reclaim(ReclaimBudget::All, ReclaimCause::Bound);
+        } else if due && self.past_half_without_waker() {
+            self.reclaim(ReclaimBudget::Rows(RECLAIM_SLICE_ROWS), ReclaimCause::Task);
         }
         dropped
     }

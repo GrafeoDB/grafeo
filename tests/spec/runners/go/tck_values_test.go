@@ -633,11 +633,32 @@ func temporalsAsText(db *grafeo.Database, value any) (any, error) {
 	if !isTemporal(value) {
 		return value, nil
 	}
-	result, err := db.ExecuteParams("RETURN toString($v) AS s", map[string]any{"v": value})
+	// Cypher, as the gtests' text is openCypher's; GQL writes temporals in its own way.
+	params, err := json.Marshal(map[string]any{"v": cypherParam(value)})
+	if err != nil {
+		return nil, err
+	}
+	result, err := db.ExecuteCypherWithParams("RETURN toString($v) AS s", string(params))
 	if err != nil {
 		return nil, err
 	}
 	return result.Rows[0]["s"], nil
+}
+
+// cypherParam is value as the JSON parameter the engine reads: a time.Time as the binding's
+// tag, which encoding/json would write as a string; grafeo.Date, Time and Duration marshal
+// to their tags themselves.
+func cypherParam(value any) any {
+	t, ok := value.(time.Time)
+	if !ok {
+		return value
+	}
+	if loc := t.Location(); loc == time.UTC || loc == time.Local {
+		return map[string]int64{"$timestamp_us": t.UnixMicro()}
+	}
+	return map[string]string{
+		"$zoned_datetime": t.Truncate(time.Microsecond).Format("2006-01-02T15:04:05.999999Z07:00"),
+	}
 }
 
 // assertValues asserts the result holds the rows of table, a `values:` table whose first row

@@ -113,9 +113,10 @@ fn cache_dir(path: &Path) -> PathBuf {
     spill_dir(path).join("cache")
 }
 
-/// A file database at `path` with three indexed embeddings, spilled.
+/// A file database at `path` with three indexed embeddings, spilled (by hand: under `ForceDisk`
+/// a reload would leave them on disk).
 fn spilled(path: &Path) -> (GrafeoDB, Vec<NodeId>) {
-    let db = GrafeoDB::with_config(force_disk(Config::persistent(path))).unwrap();
+    let db = GrafeoDB::with_config(Config::persistent(path)).unwrap();
     let ids = indexed_items(&db);
     // A small column frees no heap (its encoded chunks take as much), so
     // what counts is that it spilled.
@@ -204,10 +205,7 @@ fn the_file_alone_holds_spilled_embeddings() {
 #[test]
 fn a_spill_takes_the_embeddings_off_the_heap() {
     let dir = tempfile::tempdir().unwrap();
-    let db = GrafeoDB::with_config(force_disk(Config::persistent(
-        dir.path().join("prague.grafeo"),
-    )))
-    .unwrap();
+    let db = GrafeoDB::with_config(Config::persistent(dir.path().join("prague.grafeo"))).unwrap();
     for i in 0..500u16 {
         let embedding: Vec<f32> = (0..16u16).map(|j| f32::from(i * 16 + j)).collect();
         db.create_node_with_props(&["Item"], [("embedding", Value::Vector(embedding.into()))])
@@ -425,11 +423,18 @@ fn a_closed_handle_spills_no_more_and_leaves_the_next_open_alone() {
     first.close().unwrap();
 
     let second = GrafeoDB::with_config(force_disk(Config::persistent(&path))).unwrap();
+    // The open leaves the column on the file; reading it brings it in, to spill.
+    assert_eq!(embeddings(&second), all_three(), "the second open reads");
+    second.buffer_manager().spill_all();
     let second_files: Vec<String> = names_in(&cache_dir(&path))
         .into_iter()
         .filter(|name| !first_files.contains(name))
         .collect();
-    assert_eq!(second_files.len(), 1, "the second open spilled at open");
+    assert_eq!(
+        second_files.len(),
+        1,
+        "the second open spilled what it read"
+    );
 
     assert_read_closed(&first);
     assert_eq!(
@@ -485,7 +490,7 @@ fn a_reload_deletes_its_cache_file() {
 }
 
 /// A read-only open spills to the system temp directory and writes nothing
-/// beside the database; its reload deletes nothing there either.
+/// beside the database; under `ForceDisk` a reload leaves the cache in place.
 #[test]
 fn a_read_only_open_spills_to_the_temp_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -506,7 +511,8 @@ fn a_read_only_open_spills_to_the_temp_directory() {
             .filter(|n| n.starts_with(&prefix))
             .collect()
     };
-    // `ForceDisk` spilled the embeddings at open; this spills nothing more.
+    // The open leaves the column on the file; reading it brings it in, to spill.
+    assert_eq!(embeddings(&db), all_three());
     db.buffer_manager().spill_all();
     let temp = temp_dirs();
     assert_eq!(temp.len(), 1, "the read-only cache");
@@ -520,7 +526,12 @@ fn a_read_only_open_spills_to_the_temp_directory() {
     );
     assert!(cache.contains(&"owner.lock".to_string()), "{cache:?}");
     assert_eq!(embeddings(&db), all_three());
-    assert!(db.reload_eligible(1.0) > 0);
+    db.reload_eligible(1.0);
+    let after = names_in(&std::env::temp_dir().join(&temp[0]));
+    assert!(
+        cache.iter().all(|name| after.contains(name)),
+        "ForceDisk keeps the cache file through a reload: {cache:?}, then {after:?}"
+    );
     assert_eq!(embeddings(&db), all_three());
     assert_eq!(names_in(dir.path()), beside, "nothing beside the database");
     drop(db);

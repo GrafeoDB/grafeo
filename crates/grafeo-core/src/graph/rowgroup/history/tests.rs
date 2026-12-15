@@ -3,7 +3,7 @@
 //! a load (the tier on disk).
 
 use bytes::Bytes;
-use grafeo_common::change::DataOp;
+use grafeo_common::change::{DataOp, Table};
 use grafeo_common::storage::{ChunkCaps, ChunkKind, ChunkMeta, SectionSink, SectionSource};
 use grafeo_common::types::{ArcStr, EpochId, PropertyKey, ReadView, Value};
 use grafeo_common::utils::error::{Error, Result};
@@ -180,7 +180,12 @@ fn replay_keeps_what_it_replaces_only_in_a_store_that_keeps_history() {
                 "without history replay keeps nothing for earlier readers"
             );
             assert_eq!(store.update_nodes(), 0);
-            assert!(store.listed_vectors().is_empty(), "and lists nothing");
+            assert_eq!(
+                store.listed_vectors(),
+                [(Table::Nodes, 0), (Table::Edges, 0)],
+                "and lists what it left a stale bound in: Gus had the least age, his edge the \
+                 least since"
+            );
         }
     }
 }
@@ -743,7 +748,7 @@ fn a_text_search_in_the_window_finds_what_existed_then() {
 
     let index = || Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default())));
     let (store, [alix, gus], [created, rewritten]) =
-        rewritten_docs(|store| store.add_text_index("Doc", "body", index()));
+        rewritten_docs(|store| store.add_text_index("Doc", "body", index()).unwrap());
     let found = |store: &RowGroupStore, at: EpochId| -> Vec<grafeo_common::types::NodeId> {
         let mut found: Vec<_> = store
             .text_search("Doc", "body", "graph", 10, ReadView::committed(at))
@@ -770,7 +775,7 @@ fn a_text_search_in_the_window_finds_what_existed_then() {
             }
         }
     }
-    loaded.add_text_index("Doc", "body", built);
+    loaded.add_text_index("Doc", "body", built).unwrap();
     assert_eq!(found(&loaded, created), [alix], "after the load");
     assert_eq!(found(&loaded, rewritten), [gus]);
 
@@ -795,7 +800,7 @@ fn a_vector_search_in_the_window_finds_the_vectors_of_then() {
         ))))
     };
     let (store, [alix, gus], [created, rewritten]) =
-        rewritten_docs(|store| store.add_vector_index("Doc", "embedding", index()));
+        rewritten_docs(|store| store.add_vector_index("Doc", "embedding", index()).unwrap());
     let nearest = |store: &RowGroupStore, at: EpochId| {
         store
             .vector_search(
@@ -813,7 +818,9 @@ fn a_vector_search_in_the_window_finds_the_vectors_of_then() {
     assert_eq!(nearest(&store, created), Some(alix));
     assert_eq!(nearest(&store, rewritten), Some(gus));
     let loaded = loaded(&written(&store, Some(created), ChunkCaps::current()));
-    loaded.add_vector_index("Doc", "embedding", index());
+    loaded
+        .add_vector_index("Doc", "embedding", index())
+        .unwrap();
     assert_eq!(nearest(&loaded, created), Some(alix), "after the load");
     assert_eq!(nearest(&loaded, rewritten), Some(gus));
 }
@@ -825,7 +832,7 @@ fn a_vector_search_in_the_window_finds_the_vectors_of_then() {
 #[test]
 fn a_property_lookup_in_the_window_finds_the_values_of_then() {
     let (store, people, epochs) = gus_ages();
-    store.create_property_index("age");
+    store.create_property_index("age").unwrap();
     let found = |store: &RowGroupStore, age: i64, at: EpochId| {
         store
             .find_nodes_by_property("age", &Value::Int64(age), ReadView::committed(at))
@@ -835,7 +842,7 @@ fn a_property_lookup_in_the_window_finds_the_values_of_then() {
         &store,
         &loaded(&written(&store, Some(epochs[0]), ChunkCaps::current())),
     ] {
-        store.create_property_index("age");
+        store.create_property_index("age").unwrap();
         assert_eq!(found(store, 3, epochs[0]), [people.gus], "Gus was 3");
         assert_eq!(found(store, 40, epochs[1]), [people.gus]);
         assert_eq!(found(store, 40, epochs[2]), [], "his age removed");

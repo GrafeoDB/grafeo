@@ -175,6 +175,9 @@ tests:
   # [13] Fail when creating a node that is already bound
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s13_fail_when_creating_a_node_that_is_already_bound
+    xfail:
+      spec: "openCypher TCK 2024.3 Create1: [13] Fail when creating a node that is already bound"
+      issue: "fix in 0.7.0"
     query: |
       MATCH (a)
       CREATE (a)

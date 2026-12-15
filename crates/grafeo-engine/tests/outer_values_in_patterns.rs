@@ -404,17 +404,17 @@ fn a_where_after_a_with_filters_the_optional_rows() {
 }
 
 /// GQL: a WHERE after a MATCH whose last edge is questioned (`->?`) is the
-/// MATCH's own and filters its rows: the left join of the questioned edge is
-/// no OPTIONAL MATCH.
+/// MATCH's own and filters its rows, those with the edge and those without
+/// (ISO/IEC 39075:2024 22.3 GR 3 d) iii)): it is no OPTIONAL MATCH.
 #[test]
 fn a_where_after_a_questioned_edge_filters_the_rows() {
     assert_gql(
         "MATCH (a:Person)-[:KNOWS]->?(b) WHERE a.id = 3 RETURN a.name, b.name",
-        &[&["Alix", "Gus"]],
+        &[&["Alix", "Alix"], &["Alix", "Gus"]],
     );
     assert_gql(
         "MATCH (a:Person)-[:KNOWS]->?(b) WHERE b.id = 19 RETURN a.name, b.name",
-        &[&["Alix", "Gus"]],
+        &[&["Alix", "Gus"], &["Gus", "Gus"]],
     );
 }
 

@@ -203,14 +203,10 @@ impl<S: Section + ?Sized> MemoryConsumer for SectionConsumer<S> {
     }
 
     fn current_tier(&self) -> grafeo_common::memory::StorageTier {
-        use grafeo_common::memory::StorageTier;
-        if self.is_spilled.load(std::sync::atomic::Ordering::Acquire) {
-            StorageTier::OnDisk
-        } else if self.section.memory_usage() == 0 {
-            StorageTier::Uninitialized
-        } else {
-            StorageTier::InMemory
-        }
+        grafeo_common::memory::StorageTier::of(
+            self.is_spilled.load(std::sync::atomic::Ordering::Acquire),
+            self.section.memory_usage(),
+        )
     }
 }
 

@@ -124,7 +124,7 @@ pub(super) struct Job {
     pub segment_bytes: u64,
     /// Whether there is something to save: what the close would save (log
     /// records past the last checkpoint, or a change no checkpoint covers,
-    /// the open's own included). An interval tick without it writes nothing,
+    /// a vector index a first use built included). An interval tick without it writes nothing,
     /// so a read-only workload never checkpoints, and the arming starts the
     /// thread at once with it. `None` in tests, where the log's position
     /// tells.
@@ -243,8 +243,9 @@ pub(super) struct Shared {
 /// starts it at once. With an interval, the first committed change starts it:
 /// its WAL group crosses a mark armed just past the log's end, or, without a
 /// WAL, the transaction manager's first-commit hook calls
-/// [`starter`](Self::starter); changes already in the log since the last
-/// checkpoint start it at once.
+/// [`starter`](Self::starter), and so does its index-build hook, with a WAL or
+/// without; changes already in the log since the last checkpoint start it at
+/// once.
 ///
 /// The thread exits when [`stop`](Self::stop) is called (from
 /// `GrafeoDB::close()`, or when the triggers change), or after a failure no
@@ -418,7 +419,8 @@ impl CheckpointTimer {
     }
 
     /// What starts the thread on the first committed change of a database
-    /// without a WAL, for the transaction manager's first-commit hook.
+    /// without a WAL, and on a vector index a first use built, for the
+    /// transaction manager's first-commit and index-build hooks.
     pub(super) fn starter(&self) -> Arc<dyn Fn() + Send + Sync> {
         let lazy = Arc::downgrade(&self.lazy);
         Arc::new(move || {

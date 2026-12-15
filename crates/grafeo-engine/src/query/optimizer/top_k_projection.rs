@@ -188,9 +188,7 @@ fn binds_entity(op: &LogicalOperator, variable: &str) -> bool {
         }
         LogicalOperator::Expand(expand) => {
             expand.to_variable == variable
-                || (expand.edge_variable.as_deref() == Some(variable)
-                    && expand.min_hops == 1
-                    && expand.max_hops == Some(1))
+                || (expand.edge_variable.as_deref() == Some(variable) && expand.binds_one_edge())
                 || binds_entity(&expand.input, variable)
         }
         LogicalOperator::Filter(filter) => binds_entity(&filter.input, variable),

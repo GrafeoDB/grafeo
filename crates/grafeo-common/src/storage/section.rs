@@ -297,7 +297,7 @@ pub enum ChunkKind {
     /// stream, `column_id` the stream.
     Stream = 4,
     /// The adjacency lists of a range of a node row group's rows, in one
-    /// direction (`LPG_STORE` version 4): each node's edges sorted by edge
+    /// direction (`LPG_STORE` since version 4): each node's edges sorted by edge
     /// type and other node.
     Adjacency = 5,
 }
@@ -360,14 +360,14 @@ pub enum ChunkNamespace {
     /// section without node and edge tables.
     Section = 0,
     /// The node table's fixed columns: column 0 holds the labels (`LPG_STORE`
-    /// version 3) or which rows are nodes (version 4).
+    /// version 3) or which rows are nodes (since version 4).
     NodeStructure = 16,
     /// The node table's property columns.
     NodeProperties = 17,
-    /// The node table's delete chunks (`LPG_STORE` version 4): column 0, the
+    /// The node table's delete chunks (`LPG_STORE` since version 4): column 0, the
     /// rows deleted since their row group's other chunks were written.
     NodeDeletes = 18,
-    /// The node table's label chunks (`LPG_STORE` version 4): the column id is
+    /// The node table's label chunks (`LPG_STORE` since version 4): the column id is
     /// the label's id, the rows the nodes that have it.
     NodeLabels = 19,
     /// The edge table's fixed columns: 1 the source node, 2 the target node,
@@ -375,10 +375,10 @@ pub enum ChunkNamespace {
     EdgeStructure = 32,
     /// The edge table's property columns.
     EdgeProperties = 33,
-    /// The edge table's delete chunks (`LPG_STORE` version 4), as
+    /// The edge table's delete chunks (`LPG_STORE` since version 4), as
     /// [`NodeDeletes`](Self::NodeDeletes).
     EdgeDeletes = 34,
-    /// The nodes' outgoing adjacency chunks (`LPG_STORE` version 4): column 0,
+    /// The nodes' outgoing adjacency chunks (`LPG_STORE` since version 4): column 0,
     /// or a piece number for a node whose list takes chunks of its own.
     OutgoingAdjacency = 48,
     /// The nodes' incoming adjacency chunks, as
@@ -664,6 +664,12 @@ pub trait ChunkFetch: Send + Sync {
     /// last step once it failed for good, where the reader may also note
     /// damage.
     fn in_file(&self, error: Error) -> Error;
+
+    /// As [`in_file`](Self::in_file), of chunks the store makes again from others (a saved
+    /// vector index): a reader that notes damage notes none, as the next image replaces them.
+    fn in_file_remade(&self, error: Error) -> Error {
+        self.in_file(error)
+    }
 }
 
 /// What a checkpoint made active: the new image's id and, per section, every

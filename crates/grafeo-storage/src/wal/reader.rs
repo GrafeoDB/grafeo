@@ -61,7 +61,7 @@ use super::frame::{
 };
 use super::segment::{
     SEGMENT_HEADER_BYTES, SegmentHeader, header_is_blank, is_unfinished_segment,
-    list_wal_directory, stored_key_check_aad,
+    list_wal_directory, parse_segment_file_name, stored_key_check_aad,
 };
 use super::writer::{check_identity, sync_directory};
 
@@ -248,6 +248,50 @@ fn set_aside(dir: &Path, tail: &Tail) -> Result<(), WalError> {
     }
     sync_directory(&target)?;
     sync_directory(dir)
+}
+
+/// A log position at or past the end of everything salvages set aside in
+/// `dir` (its `damaged-*` directories), or `None` when there is nothing. A
+/// log that goes on there uses none of those positions again.
+///
+/// # Errors
+///
+/// Returns [`WalError::Io`] when a directory or a file in it cannot be read,
+/// and [`WalError::LsnOverflow`] when an end passes the last position.
+pub fn set_aside_end(dir: &Path) -> Result<Option<u64>, WalError> {
+    let mut end = None;
+    for entry in std::fs::read_dir(dir).map_err(|source| WalError::io(dir, source))? {
+        let aside = entry.map_err(|source| WalError::io(dir, source))?.path();
+        let Some(cut) = aside
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("damaged-"))
+        else {
+            continue;
+        };
+        // `<lsn>` or `<lsn>-<n>`.
+        let cut = cut.split('-').next().and_then(|lsn| lsn.parse().ok());
+        let mut reached: u64 = cut.unwrap_or(0);
+        for file in std::fs::read_dir(&aside).map_err(|source| WalError::io(&aside, source))? {
+            let file = file.map_err(|source| WalError::io(&aside, source))?;
+            let length = file
+                .metadata()
+                .map_err(|source| WalError::io(file.path(), source))?
+                .len();
+            // The end of the cut segment starts at the cut, a later segment
+            // at the position in its name. The length counts a segment's
+            // header too: a bound too high costs nothing.
+            let first = file
+                .file_name()
+                .to_str()
+                .and_then(parse_segment_file_name)
+                .unwrap_or(0)
+                .max(cut.unwrap_or(0));
+            reached = reached.max(first.checked_add(length).ok_or(WalError::LsnOverflow)?);
+        }
+        end = end.max(Some(reached));
+    }
+    Ok(end)
 }
 
 /// Creates the directory a salvage at `lsn` sets its bytes aside in:
@@ -2211,6 +2255,7 @@ mod tests {
         let header = SegmentHeader {
             encrypted: false,
             points: false,
+            over_older_image: false,
             database_id: DATABASE,
             first_lsn,
             creation_time_ms: 1988,
@@ -2314,7 +2359,7 @@ mod tests {
         let first = write_group(&wal, 1, &["Alix"]);
         let second = write_group(&wal, 2, &FIVE);
         let later = wal.rotate().unwrap();
-        write_group(&wal, 3, &["Berlin"]);
+        let third = write_group(&wal, 3, &["Berlin"]);
         drop(wal);
         let sealed = segment_path(dir.path(), 0);
         flip_byte(&sealed, offset(0, first.end_lsn) + 30);
@@ -2344,6 +2389,14 @@ mod tests {
             "the later segment is kept"
         );
         assert!(second.end_lsn > first.end_lsn);
+        // What was cut reached the third group's end, and a log with nothing
+        // set aside has no such end.
+        let reached = set_aside_end(dir.path()).unwrap().unwrap();
+        assert!(reached >= third.end_lsn, "{reached} < {}", third.end_lsn);
+        std::fs::remove_file(aside.join(segment_file_name(later))).unwrap();
+        let reached = set_aside_end(dir.path()).unwrap().unwrap();
+        assert!(reached >= second.end_lsn, "{reached} < {}", second.end_lsn);
+        assert_eq!(set_aside_end(&aside).unwrap(), None);
         // The log now ends at the last intact group and takes writes there.
         let (groups, end) = scan_all(dir.path(), ScanOptions::new(DATABASE, 0)).unwrap();
         assert_eq!(groups, [group(1, &["Alix"])]);

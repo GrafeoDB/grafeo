@@ -518,11 +518,7 @@ fn a_database_over_its_limit_opens_and_reads() {
     let dir = tempfile::tempdir().unwrap();
     let path = file_with_data(dir.path(), true);
     let db = GrafeoDB::with_config(Config::persistent(&path).with_memory_limit(4 * MIB)).unwrap();
-    let (used, limit) = over_the_limit_warning(&db).expect("the open warns");
-    assert!(
-        used >= limit && limit == 4 * MIB as u64,
-        "{used} of {limit}"
-    );
+    assert_eq!(over_the_limit_warning(&db), None, "an open reads no rows");
     assert_eq!(count(&db, "Fill"), 16 * 1_024, "reads work over the limit");
     assert_eq!(
         count_streamed(&db, "Fill"),
@@ -549,7 +545,11 @@ fn replay_never_refuses() {
     let dir = tempfile::tempdir().unwrap();
     let path = file_with_data(dir.path(), false);
     let db = GrafeoDB::with_config(Config::persistent(&path).with_memory_limit(4 * MIB)).unwrap();
-    assert!(over_the_limit_warning(&db).is_some(), "the open warns");
+    let (used, limit) = over_the_limit_warning(&db).expect("the open warns");
+    assert!(
+        used >= limit && limit == 4 * MIB as u64,
+        "{used} of {limit}"
+    );
     assert_eq!(
         count(&db, "Fill"),
         16 * 1_024,

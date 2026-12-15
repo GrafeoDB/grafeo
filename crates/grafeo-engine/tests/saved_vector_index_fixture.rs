@@ -1,9 +1,10 @@
 //! The saved vector index fixture (#711): a database file whose `VectorStore` section (version
 //! 4) holds a vector index of every quantization and one of a named graph, with writes after its
 //! last checkpoint in its WAL (see `fixtures/saved-vector-indexes/README.md`). Its open restores
-//! every index from the section and replays the WAL on top, so each index equals the twin, the
-//! same steps run now in memory, and differs from an index built from the rows. A file a release
-//! before 0.6.4 wrote builds its vector index at the open, and its next close saves it.
+//! every index from the section at its first use, with the rows the WAL's writes changed taken out
+//! and entered again, so each index equals the twin, the same steps run now in memory, and differs
+//! from an index built from the rows. A file a release
+//! before 0.6.4 wrote has its vector index built at its first use, and the next close saves it.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main saved_vector_index_fixture::
@@ -251,10 +252,42 @@ fn the_fixture_holds_five_saved_vector_indexes_and_a_wal() {
     assert_eq!((version, indexes), (4, 5));
 }
 
-/// The fixture's open restores every index from the section and replays the WAL on top: each
-/// equals the twin's, the same steps run now in memory and collected (the replayed delete leaves
-/// no version to collect), and differs from the twin built from the same rows (collected, the
-/// indexes created last), so equal lists mean a restore.
+/// The rows [`wal_steps`] changes, in memory, in the order a first use enters them: all of them
+/// leave the indexes, then they come back by id with their last vectors.
+fn wal_steps_by_id(db: &GrafeoDB) {
+    for n in [10, 11] {
+        let removes: Vec<String> = QUANTIZED
+            .iter()
+            .map(|(property, _)| format!("d.{property}"))
+            .collect();
+        db.execute(&format!(
+            "MATCH (d:Doc {{n: {n}}}) REMOVE {}",
+            removes.join(", ")
+        ))
+        .unwrap();
+    }
+    db.execute("MATCH (d:Doc {n: 12}) DETACH DELETE d").unwrap();
+    // The deleted row leaves the indexes here, before the others come back.
+    db.gc();
+    for n in [10, 11] {
+        db.execute(&set_doc(n, 2)).unwrap();
+    }
+    for n in DOCS..DOCS + 4 {
+        db.execute(&insert_doc(n, 0)).unwrap();
+    }
+    db.graph("trips")
+        .unwrap()
+        .execute(&format!(
+            "INSERT (:Stop {{n: {STOPS}, position: {}}})",
+            vector_text(STOPS, 0, 4)
+        ))
+        .unwrap();
+}
+
+/// The first use in the fixture restores every index from the section and enters the WAL's
+/// writes on top: each equals the twin's, the same rows changed now in memory and collected (the
+/// replayed delete leaves no version to collect), and differs from the twin built from the same
+/// rows (collected, the indexes created last), so equal lists mean a restore.
 #[test]
 fn the_fixture_restores_every_vector_index_and_its_wal_writes() {
     let (_dir, path) = fixture();
@@ -264,7 +297,7 @@ fn the_fixture_restores_every_vector_index_and_its_wal_writes() {
 
     let twin = GrafeoDB::new_in_memory();
     checkpointed_steps(&twin, true);
-    wal_steps(&twin);
+    wal_steps_by_id(&twin);
     twin.gc();
     assert_eq!(opened, all_forms(&twin));
 
@@ -312,9 +345,9 @@ fn saved_forms(path: &Path, position: usize, dimensions: usize) -> BTreeMap<u64,
         .collect()
 }
 
-/// A file 0.6.0 wrote holds a vector index and no saved one: the open builds it from the rows,
-/// the next read-write close saves it, though nothing else changed, and the reopen has the
-/// same index, which the section holds.
+/// A file 0.6.0 wrote holds a vector index and no saved one: its first use builds it from the
+/// rows, the next read-write close saves it, though nothing else changed, and the reopen has
+/// the same index, which the section holds.
 #[test]
 fn a_released_file_saves_its_vector_index_at_the_next_checkpoint() {
     let dir = tempfile::tempdir().unwrap();

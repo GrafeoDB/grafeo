@@ -66,7 +66,7 @@ impl Open {
             }
         };
         self.transaction_manager.sync_epoch(last);
-        self.open_wal_at(&dir, database_id, &keys, start_lsn)?;
+        self.open_wal_at(&dir, database_id, &keys, start_lsn, false)?;
         *self.backend_wal_lock.lock() = Some(lock);
         Ok(())
     }

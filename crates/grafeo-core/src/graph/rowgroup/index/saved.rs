@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use grafeo_common::memory::buffer::BufferManager;
 use grafeo_common::storage::catalog_record::IndexKindRecord;
 use grafeo_common::storage::section::{ChunkKind, ChunkMeta, SectionSink, SectionSource};
-use grafeo_common::storage::{ChunkCaps, ChunkStreamWriter, read_stream};
+use grafeo_common::storage::{ChunkCaps, read_stream};
 use grafeo_common::types::NodeId;
 use grafeo_common::utils::error::{Error, Result};
 
@@ -56,6 +56,8 @@ use crate::index::vector::{
 };
 
 use super::super::ROWS_PER_GROUP;
+use super::super::section::write_stream;
+use super::on_file::{FormSource, TakenForm};
 
 mod section;
 pub use section::{VectorIndexRecord, VectorIndexSection};
@@ -118,6 +120,34 @@ pub struct SavedIndexMeta {
     /// A vector index's entry point and top level when its pieces were
     /// written; `None` when it had no node.
     pub entry: Option<(u64, u32)>,
+}
+
+impl SavedIndexMeta {
+    /// The members its pieces hold, as the file counts them: checked only
+    /// once the pieces decode.
+    #[must_use]
+    pub fn members(&self) -> u64 {
+        self.groups
+            .iter()
+            .fold(0, |sum, (_, count)| sum.saturating_add(*count))
+    }
+
+    /// Whether `chunk` is a piece of it or of its quantizer: what it is restored from, its list
+    /// aside.
+    pub(super) fn owns(&self, chunk: &ChunkMeta) -> bool {
+        self.graph_id == chunk.graph_id
+            && match chunk.kind {
+                ChunkKind::Column => chunk.column_id == self.column,
+                ChunkKind::Stream => self.quantizer_column == Some(chunk.column_id),
+                _ => false,
+            }
+    }
+
+    /// Whether `chunk` is of its list.
+    fn lists(&self, chunk: &ChunkMeta) -> bool {
+        chunk.kind == ChunkKind::Stream
+            && (self.graph_id, self.column) == (chunk.graph_id, chunk.column_id)
+    }
 }
 
 /// What one index's pieces and streams held, for its metadata.
@@ -231,18 +261,8 @@ pub fn read_meta(source: &dyn SectionSource) -> Result<SavedMeta> {
         check_groups(index)?;
     }
     for chunk in rest {
-        let owned = meta.indexes.iter().any(|index| {
-            index.graph_id == chunk.graph_id
-                && match chunk.kind {
-                    ChunkKind::Column => chunk.column_id == index.column,
-                    ChunkKind::Stream => {
-                        chunk.column_id == index.column
-                            || index.quantizer_column == Some(chunk.column_id)
-                    }
-                    _ => false,
-                }
-        });
-        if !owned {
+        let mut indexes = meta.indexes.iter();
+        if !indexes.any(|index| index.owns(chunk) || index.lists(chunk)) {
             return Err(corrupt(format!(
                 "the chunk {chunk:?} belongs to no index the metadata lists"
             )));
@@ -1021,19 +1041,83 @@ pub(super) fn write_index(
     })
 }
 
-/// Writes `bytes` as stream `stream` of graph `graph_id`.
-fn write_stream(
+/// Where `previous`, the section of the image followed, has each chunk of a
+/// saved `form` (`on_file`) written as `target`, when it has them all under
+/// the same columns: [`write_form`] reuses them there. `None` when it copies
+/// them from `source`. Each is then read here first: a chunk written cannot
+/// be taken back when a later one does not read.
+///
+/// # Errors
+///
+/// The error of reading a chunk that is to be copied.
+pub(super) fn reused_chunks(
+    form: &TakenForm,
+    source: &FormSource<'_>,
+    target: IndexColumns,
+    previous: Option<&dyn SectionSource>,
+) -> Result<Option<Vec<usize>>> {
+    let meta = &form.image.meta;
+    let columns = IndexColumns {
+        graph_id: meta.graph_id,
+        column: meta.column,
+        quantizer_column: meta.quantizer_column,
+    };
+    let reused = previous
+        .filter(|_| columns == target)
+        .and_then(|previous| form.image.positions_in(previous));
+    if reused.is_none() {
+        for at in 0..form.image.chunks.len() {
+            source.fetch(at)?;
+        }
+    }
+    Ok(reused)
+}
+
+/// Writes a saved `form` as `target`: its pieces and its quantizer as they
+/// are, from where [`reused_chunks`] says, and its new list.
+///
+/// # Errors
+///
+/// The sink's errors, or the fetch's for a chunk that is copied.
+pub(super) fn write_form(
     sink: &mut dyn SectionSink,
-    graph_id: u32,
-    stream: u32,
-    bytes: &[u8],
+    form: &TakenForm,
+    source: &FormSource<'_>,
+    target: IndexColumns,
+    reused: Option<&[usize]>,
     caps: ChunkCaps,
-) -> Result<()> {
-    use std::io::Write as _;
-    let mut writer = ChunkStreamWriter::new(sink, graph_id, stream, caps);
-    // The writer keeps its first error for `finish`.
-    let _ = writer.write_all(bytes);
-    writer.finish().map(|_| ())
+) -> Result<WrittenIndex> {
+    let chunks = &form.image.chunks;
+    let put = |sink: &mut dyn SectionSink, at: usize, column_id: u32| {
+        if let Some(reused) = reused {
+            return sink.reuse_chunk(reused[at]);
+        }
+        let chunk = ChunkMeta {
+            graph_id: target.graph_id,
+            column_id,
+            ..chunks[at]
+        };
+        sink.write_chunk(chunk, &source.fetch(at)?)
+    };
+    for (at, chunk) in chunks.iter().enumerate() {
+        if chunk.kind == ChunkKind::Column {
+            put(sink, at, target.column)?;
+        }
+    }
+    let listed = encode_list(&form.listed);
+    write_stream(sink, target.graph_id, target.column, &listed, caps)?;
+    if let Some(stream) = target.quantizer_column {
+        for (at, chunk) in chunks.iter().enumerate() {
+            if chunk.kind == ChunkKind::Stream {
+                put(sink, at, stream)?;
+            }
+        }
+    }
+    let meta = &form.image.meta;
+    Ok(WrittenIndex {
+        groups: meta.groups.clone(),
+        entry: meta.entry,
+    })
 }
 
 /// The listed nodes of the index `meta` describes, ascending: the nodes a

@@ -648,6 +648,23 @@ fn it_reads_the_graph_and_the_view_of_the_query() {
     assert!(got.contains(&vec!["Person".to_string()]), "{got:?}");
 }
 
+/// 20, without a timeout: a procedure that polls the ticker answers in full when the query has
+/// no deadline, as the procedure it delegates to.
+#[test]
+fn a_polling_procedure_without_a_timeout_answers_in_full() {
+    let config = Config::in_memory().without_query_timeout().with_procedure(
+        Registered::new("myapp.labels")
+            .with_work(Work::Polls(100_000))
+            .arc(),
+    );
+    let db = GrafeoDB::with_config(config).unwrap();
+    db.execute("INSERT (:Person {name: 'Alix'}), (:City {name: 'Amsterdam'})")
+        .unwrap();
+    let got = rows(db.execute("CALL myapp.labels()")).unwrap();
+    assert_eq!(got, rows(db.execute("CALL grafeo.labels()")).unwrap());
+    assert_eq!(got.len(), 2, "{got:?}");
+}
+
 /// 20: a procedure that polls the ticker stops at the query timeout: no partial answer.
 #[cfg(feature = "testing-deadline-probe")]
 #[test]

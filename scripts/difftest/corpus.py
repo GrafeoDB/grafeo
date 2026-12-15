@@ -100,7 +100,7 @@ def empty(grafeo):
 
 
 def writes(grafeo):
-    """An empty database for the cases that write (sections BR, BS, BU, ES, EU, EV and FA),
+    """An empty database for the cases that write (sections BR, BS, BU, ES, EU, EV, FA and FU),
     which no other case reads."""
     return grafeo.GrafeoDB()
 
@@ -448,7 +448,7 @@ def rdf_complex_paths(grafeo):
 
 WRITE_FIXTURES = {
     "rdf_graphs_writes": {"DZ"},
-    "writes": {"BR", "BS", "BU", "CT", "DB", "ES", "EU", "EV", "FA"},
+    "writes": {"BR", "BS", "BU", "CT", "DB", "ES", "EU", "EV", "FA", "FU", "FV", "FX"},
     "rdf_writes": {"DD"},
     "merges": {"CC"},
     "leads": {"CF"},
@@ -1923,8 +1923,8 @@ ordered("BK9", "CALL grafeo.bfs(0 + 0) YIELD node_id, depth RETURN node_id, dept
 #     property of a null entity or a property the entity does not have was left out, so
 #     the list was shorter (BM1 `[]`, BM2 `[35]`, BM5 read the node at the wrong position),
 #     `[p.w] = []` matched (BM3), the map lost the key (BM4 `{age: 35}`) and IN was false
-#     instead of unknown (BM6). A questioned edge without a match is still left out of
-#     its path (BM7, unchanged)
+#     instead of unknown (BM6). The path without its questioned edge is the path of the
+#     rest (BM7, beside the one with it since 0.6.4, see FV)
 for case_id, query, languages in [
     ("BM1", "MATCH (p:Person {name: 'Vincent'}) OPTIONAL MATCH (p)-[r:LIVES_IN]->(c:City) RETURN [c.name, r.years] AS l, size([c.name, r.years]) AS s", BOTH),
     ("BM2", "MATCH (p:Person {name: 'Jules'}) RETURN [p.w, p.age] AS l, [p.w, p.age][1] AS second", BOTH),
@@ -2211,7 +2211,8 @@ for case_id, query in [
 #     node the pattern does not connect is not reused (CC5, CC6: a second Gus), and a node
 #     MERGE's SET n = {...} replaces the properties (CC7). Cypher reads arrows both ways as
 #     either direction (CC8), refuses CREATE without a type (CC9), and binds IN tighter than
-#     = (CC10). The cases write, in order, on a database of their own (fixture `merges`).
+#     = (CC10). A MERGE of a lone node bound before is refused (CC11; it matched every node).
+#     The cases write, in order, on a database of their own (fixture `merges`).
 for case_id, query, languages in [
     ("CC1", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) MERGE (a)-[:S]->(b)-[:T]->(n:N {id: 3}) RETURN n.id AS id", CYPHER),
     ("CC2", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) MERGE (a)-[:S]->(b)-[:T]->(n:N {id: 3}) RETURN n.id AS id", CYPHER),
@@ -2223,6 +2224,7 @@ for case_id, query, languages in [
     ("CC8", "MATCH (g:Person {name: 'Gus'})<-[:KNOWS]->(b) RETURN b.name AS b", CYPHER),
     ("CC9", "CREATE (a)-[]->(b)", CYPHER),
     ("CC10", "RETURN 1 = 2 IN [false] AS v", CYPHER),
+    ("CC11", "MERGE (m) MERGE (m) RETURN count(*) AS c", BOTH),
 ]:
     case(case_id, query, languages, "merges")
 
@@ -4050,6 +4052,12 @@ case("FP5", "MATCH (:Person {name: 'Alix'})-[r:KNOWS]->() UNWIND [r, 0] AS e MAT
 case("FP6", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [b, null] AS n MATCH (m)-[:KNOWS]->(n) "
      "RETURN m.name AS m")
 
+# FQ: a reserved word is a label, a relationship type, a property key and a map key as it stands
+#     (0.6.4; a syntax error before, as it needed backticks)
+case("FQ1", "MATCH (p:Person) WHERE NOT p:Match OPTIONAL MATCH (p)-[r:THEN|KNOWS]->(q) "
+     "RETURN p.name AS n, p.when AS w, q.name AS q ORDER BY n, q", CYPHER)
+case("FQ2", "RETURN {then: 1, in: [2]} AS m, {as: 3}.as AS a", CYPHER)
+
 # FS: a node or an edge that an expression gives is read as one (`w` is 100 and up for a node, below for
 #     an edge): items of a `+` or `||`, a comprehension and a CASE (FS1 to FS3), the node `reduce` picks,
 #     also as the start of a pattern (FS4, FS5), an item beside an integer equal to an id (FS6); in a
@@ -4102,6 +4110,11 @@ case("FS31", "CALL { MATCH (a:Person) RETURN collect(a) AS x UNION ALL MATCH (:P
      "RETURN collect(r) AS x } UNWIND x AS y RETURN y.name AS name, y.since AS since")
 case("FS32", "CALL { MATCH (a:Person) RETURN {k: a} AS x EXCEPT MATCH (:Person)-[r:KNOWS]->() "
      "RETURN {k: r} AS x } RETURN x.k.name AS name", GQL)
+# FS33 to FS35: RETURN sorts nodes and edges by id, as WITH does (0.6.4; it sorted their records,
+# the one with fewer properties first)
+ordered("FS33", "MATCH (a:Person) RETURN a ORDER BY a DESC LIMIT 2")
+ordered("FS34", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [r, c, a] AS x RETURN x ORDER BY x")
+ordered("FS35", "MATCH (a:Person) RETURN a AS m ORDER BY id(m) DESC")
 # FR: points (0.6.4; these functions were unknown). The undotted names run in both languages (FR1 to
 #     FR6), Cypher's dotted ones name the same functions (FR7 and FR8), and a dotted name no function
 #     has is an unknown function (FR9; it was a syntax error)
@@ -4123,5 +4136,63 @@ case("FR9", "RETURN point.length(point({x: 1, y: 2})) AS d", CYPHER)
 # FR10: `x`, `y` and `z` are degrees and a height with a WGS84 number or name (0.6.4)
 case("FR10", "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 1, y: 2, z: 3, crs: 'wgs-84-3d'})] AS p "
      "RETURN p.longitude AS lon, p.latitude AS lat, p.height AS h, p = point({longitude: 4.9041, latitude: 52.3676}) AS same")
+
+# FU: the sides of a pattern union are combined by name, null where a side does not bind one
+#     (0.6.4; by position before, FU1 to FU3), `|` removes duplicates for each row before it
+#     (FU4 to FU7), what comes before a union or a repetition runs once (FU8 to FU11), and a
+#     lone node is a path of length 0 (FU12)
+case("FU1", "MATCH (x:Person) | (y:City) RETURN x.name AS x, y.name AS y", GQL)
+case("FU2", "MATCH (a:Person)-[:KNOWS]->(b) |+| (b:Person)-[:LIVES_IN]->(c) "
+     "RETURN a.name AS a, b.name AS b, c.name AS c", GQL)
+case("FU3", "MATCH (a:Person {name: 'Alix'}) MATCH (a)-[:KNOWS]->(x) | (a)-[:LIVES_IN]->(y) "
+     "RETURN x.name AS x, y.name AS y", GQL)
+case("FU4", "MATCH (x:Person) | (x:Person) RETURN x.name AS x", GQL)
+case("FU5", "MATCH (x:Person) |+| (x:Person) RETURN x.name AS x", GQL)
+case("FU6", "UNWIND [1, 1] AS i MATCH (x:City) | (x:City) RETURN i, x.name AS x", GQL)
+case("FU7", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->{1,2}(b) | "
+     "(a:Person {name: 'Alix'})-[:KNOWS]->{2,3}(b) RETURN count(*) AS n", GQL)
+case("FU8", "UNWIND [1, 2] AS i INSERT (:FuSide {i: i})", GQL, "writes")
+case("FU9", "INSERT (:FuLog) NEXT MATCH (x:FuSide) | (x:FuSide) RETURN x.i AS i", GQL, "writes")
+case("FU10", "INSERT (:FuLog) NEXT MATCH ((x:FuSide)-[:K]->(m)-[:L]->(y)){1,3} RETURN count(*) AS n",
+     GQL, "writes")
+case("FU11", "MATCH (l:FuLog) RETURN count(l) AS n", GQL, "writes")
+case("FU12", "MATCH p = ((a:City) | (a:City)<-[:LIVES_IN]-(b)) RETURN length(p) AS len", GQL)
+
+# FV: a questioned edge (`->?`) is zero or one edge, both (ISO 22.3 GR 3 d iii): the match
+#     without it binds both ends to one node and the edge to null (FV1 to FV5; 0.6.3 gave a
+#     row with a null target only where no edge matched). FV6 is FV1 with `{0,1}`, the same
+#     rows, and a write before the pattern runs once (FV7, FV8; twice before)
+case("FV1", "MATCH (a:Person)-[:KNOWS]->?(b:Person) RETURN a.name AS a, b.name AS b", GQL)
+case("FV2", "MATCH (a:Person)-[e:KNOWS]->?(b) "
+     "RETURN a.name AS a, b.name AS b, e.since AS since, e IS NULL AS none", GQL)
+case("FV3", "MATCH (a:Person)-[:LIVES_IN]->?(c:City) RETURN a.name AS a, c.name AS c", GQL)
+case("FV4", "MATCH p = (a:Person {name: 'Alix'})-[:KNOWS]->?(b)-[:KNOWS]->?(c) "
+     "RETURN length(p) AS len, b.name AS b, c.name AS c", GQL)
+case("FV5", "MATCH (a:Person)-[e:KNOWS]->?(b) RETURN count(*) AS n, count(e) AS edges", GQL)
+case("FV6", "MATCH (a:Person)-[:KNOWS]->{0,1}(b:Person) RETURN a.name AS a, b.name AS b", GQL)
+case("FV7", "INSERT (:FvLog) NEXT MATCH (a:FvLog)-[:K]->?(b) RETURN count(*) AS n", GQL, "writes")
+case("FV8", "MATCH (l:FvLog) RETURN count(l) AS n", GQL, "writes")
+
+# FW: GQL's `<` between a node or an edge and another kind follows ORDER BY's order (0.6.4;
+#     22G04 before): a node below an edge, both below every list, string and number, and only
+#     a map below them. Cypher's is null, as before
+case("FW1", "MATCH (a:Person {name: 'Alix'}) RETURN a < 1 AS i, a < 'x' AS s, a >= [1] AS l, "
+     "a > {k: 1} AS m, a < null AS n")
+case("FW2", "MATCH (a:Person {name: 'Alix'})-[e:KNOWS]->() RETURN a < e AS ae, e < 0 AS i, 'x' > e AS s")
+case("FW3", "MATCH (a:Person {name: 'Alix'}), (n:Person) WHERE n.age > a RETURN n.name AS n")
+
+# FX: a DELETE checks its nodes at the end of the clause (0.6.4): a node goes with the edges any
+#     row or item of the clause deletes (FX2, refused before), and not with one it leaves (FX5)
+#     or that only a second DELETE names (FX6)
+for case_id, query in [
+    ("FX1", "CREATE (h:FxHub {i: 1}), (h)-[:FX]->(:FxLeaf), (h)-[:FX]->(:FxLeaf)"),
+    ("FX2", "MATCH (h:FxHub {i: 1})-[r:FX]->(l) DELETE h, r, l"),
+    ("FX3", "MATCH (n:FxHub|FxLeaf) RETURN count(n) AS n"),
+    ("FX4", "CREATE (h:FxHub {i: 2}), (h)-[:FX {k: 1}]->(:FxLeaf), (h)-[:FX {k: 2}]->(:FxLeaf)"),
+    ("FX5", "MATCH (h:FxHub {i: 2})-[r:FX {k: 1}]->(l) DELETE h, r, l"),
+    ("FX6", "MATCH (h:FxHub {i: 2})-[r:FX]->(l) DELETE h DELETE r"),
+    ("FX7", "MATCH (n:FxHub|FxLeaf) RETURN count(n) AS n"),
+]:
+    case(case_id, query, CYPHER, "writes")
 
 # fmt: on

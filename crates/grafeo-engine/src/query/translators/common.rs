@@ -16,7 +16,7 @@ use crate::query::plan::AggregateFunction;
 use crate::query::plan::DistinctOp;
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::plan::{
-    BinaryOp, JoinOp, JoinType, LeftJoinOp, ParameterScanOp, Projection, SetPropertyOp,
+    BinaryOp, EagerOp, JoinOp, JoinType, LeftJoinOp, ParameterScanOp, Projection, SetPropertyOp,
 };
 use crate::query::plan::{
     CountExpr, FilterOp, LimitOp, LogicalExpression, LogicalOperator, SkipOp, SortKey, SortOp,
@@ -782,10 +782,9 @@ pub(crate) struct PathHop {
     pub segment: Option<String>,
 }
 
-/// `[variable]`, or `[]` when `variable` is null: the hop of a
-/// questioned edge (`->?`) that matched nothing has a null edge and node, and
-/// the path leaves the hop out. (A list literal keeps a null item, so the
-/// null is tested here.)
+/// `[variable]`, or `[]` when `variable` is null: a questioned edge (`->?`)
+/// binds null for the path without it. (A list literal keeps a null item, so
+/// the null is tested here.)
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) fn element_list(variable: &str) -> LogicalExpression {
     let element = LogicalExpression::Variable(variable.to_string());
@@ -803,11 +802,11 @@ pub(crate) fn element_list(variable: &str) -> LogicalExpression {
 }
 
 /// The nodes of the path that starts at `source` and takes `hops`,
-/// as one list. A hop that is missing (a questioned edge, `->?`, that
-/// matched nothing) is left out (see [`element_list`]).
+/// as one list.
 #[cfg(any(feature = "gql", feature = "cypher"))]
 fn path_nodes(source: &str, hops: &[PathHop]) -> LogicalExpression {
-    let mut parts = vec![element_list(source)];
+    let node = |name: &str| LogicalExpression::List(vec![LogicalExpression::Variable(name.into())]);
+    let mut parts = vec![node(source)];
     for hop in hops {
         parts.push(match &hop.segment {
             // The first node of a segment is the last node of the hop before
@@ -817,21 +816,22 @@ fn path_nodes(source: &str, hops: &[PathHop]) -> LogicalExpression {
                     "_path_nodes_{segment}"
                 ))],
             ),
-            None => element_list(&hop.target),
+            None => node(&hop.target),
         });
     }
     concatenation(parts)
 }
 
-/// The edges of the path that takes `hops`, as one list (a
-/// missing hop left out, see [`path_nodes`]).
+/// The edges of the path that takes `hops`, as one list.
 #[cfg(any(feature = "gql", feature = "cypher"))]
 pub(crate) fn path_edges(hops: &[PathHop]) -> LogicalExpression {
     concatenation(
         hops.iter()
             .map(|hop| match &hop.segment {
                 Some(segment) => LogicalExpression::Variable(format!("_path_edges_{segment}")),
-                None => element_list(&hop.edge),
+                None => {
+                    LogicalExpression::List(vec![LogicalExpression::Variable(hop.edge.clone())])
+                }
             })
             .collect(),
     )
@@ -918,6 +918,11 @@ impl GeneratedNames {
             next: std::cell::Cell::new(0),
             written: written_names(query),
         }
+    }
+
+    /// Whether the statement spells `name`, so no translator made it up.
+    pub(crate) fn spelled(&self, name: &str) -> bool {
+        !name.starts_with('_') || self.written.contains(name)
     }
 
     /// The next name that starts with `prefix`: `_anon_` gives `_anon_0`,
@@ -1244,7 +1249,7 @@ pub(crate) fn map_access(base: LogicalExpression, key: &str) -> Result<LogicalEx
             QueryErrorKind::Semantic,
             format!(
                 "{base} is not a map value, a node or an edge, so .{key} cannot read from it: \
-                 read .{key} of a node, an edge or a map value"
+                 read .{key} of a node, an edge or a map value, or of a date, time or duration"
             ),
         )));
     }
@@ -1255,10 +1260,10 @@ pub(crate) fn map_access(base: LogicalExpression, key: &str) -> Result<LogicalEx
 }
 
 /// Whether an expression can evaluate to a map, a node, an edge or a point: a
-/// variable, a parameter, a property, a map literal or projection,
-/// `properties(...)`, `startNode(r)` and `endNode(r)`, the first or last item
-/// of a list (`head`, `last`), `point(...)`, or a key or element of one of those (or of a
-/// list literal, or of a list of nodes or edges such as `nodes(p)`).
+/// variable, a parameter, a property, a map literal or projection, a `VALUE`
+/// subquery, `reduce`, `properties(...)`, `startNode(r)` and `endNode(r)`,
+/// `point(...)`, a temporal value ([`is_temporal`]), an item of a list that
+/// can hold one, or a form that passes one of those on (see [`passed_on`]).
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 fn can_be_map(expr: &LogicalExpression) -> bool {
     match expr {
@@ -1267,46 +1272,148 @@ fn can_be_map(expr: &LogicalExpression) -> bool {
         | LogicalExpression::Property { .. }
         | LogicalExpression::Map(_)
         | LogicalExpression::MapProjection { .. }
-        | LogicalExpression::MapAccess { .. } => true,
-        LogicalExpression::IndexAccess { base, .. } => {
-            matches!(**base, LogicalExpression::List(_)) || can_be_list(base) || can_be_map(base)
-        }
-        LogicalExpression::FunctionCall { callee, .. } => matches!(
-            callee,
-            Callee::Builtin(
-                BuiltinFunction::Properties
+        | LogicalExpression::MapAccess { .. }
+        | LogicalExpression::ValueSubquery(_)
+        | LogicalExpression::Reduce { .. }
+        | LogicalExpression::FunctionCall {
+            callee:
+                Callee::Builtin(
+                    BuiltinFunction::Properties
                     | BuiltinFunction::StartNode
                     | BuiltinFunction::EndNode
                     | BuiltinFunction::Head
                     | BuiltinFunction::Last
-                    | BuiltinFunction::Point
-            )
+                    | BuiltinFunction::Point,
+                ),
+            ..
+        } => true,
+        LogicalExpression::IndexAccess { base, .. } => can_hold_map(base),
+        _ => is_temporal(expr) || passed_on(expr).into_iter().any(can_be_map),
+    }
+}
+
+/// Whether an expression makes a date, a time, a datetime or a duration: a
+/// call that gives one, or a sum or difference with such a call.
+#[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
+fn is_temporal(expr: &LogicalExpression) -> bool {
+    match expr {
+        LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(function),
+            ..
+        } => matches!(
+            function,
+            BuiltinFunction::Date
+                | BuiltinFunction::Time
+                | BuiltinFunction::Datetime
+                | BuiltinFunction::Duration
+                | BuiltinFunction::ZonedDatetime
+                | BuiltinFunction::ZonedTime
+                | BuiltinFunction::CurrentDate
+                | BuiltinFunction::CurrentTime
+                | BuiltinFunction::Now
+                | BuiltinFunction::DateTrunc
+                | BuiltinFunction::TruncateDate
+                | BuiltinFunction::TruncateTime
+                | BuiltinFunction::TruncateLocalTime
+                | BuiltinFunction::TruncateDatetime
+                | BuiltinFunction::TruncateLocalDatetime
+                | BuiltinFunction::DurationBetween
+                | BuiltinFunction::DurationInMonths
+                | BuiltinFunction::DurationInDays
+                | BuiltinFunction::DurationInSeconds
+                | BuiltinFunction::DatetimeFromEpoch
+                | BuiltinFunction::DatetimeFromEpochMillis
+                | BuiltinFunction::DateTransaction
+                | BuiltinFunction::DateStatement
+                | BuiltinFunction::DateRealtime
+                | BuiltinFunction::TimeTransaction
+                | BuiltinFunction::TimeStatement
+                | BuiltinFunction::TimeRealtime
+                | BuiltinFunction::LocalTimeTransaction
+                | BuiltinFunction::LocalTimeStatement
+                | BuiltinFunction::LocalTimeRealtime
+                | BuiltinFunction::DatetimeTransaction
+                | BuiltinFunction::DatetimeStatement
+                | BuiltinFunction::DatetimeRealtime
+                | BuiltinFunction::LocalDatetimeTransaction
+                | BuiltinFunction::LocalDatetimeStatement
+                | BuiltinFunction::LocalDatetimeRealtime
         ),
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Add | BinaryOp::Sub,
+            right,
+        } => is_temporal(left) || is_temporal(right),
         _ => false,
     }
 }
 
-/// Whether an expression is a function that returns a list whose items can
-/// be maps, nodes or edges (`nodes(p)`, `relationships(p)`, and `tail` or
-/// `reverse` of a list).
+/// Whether indexing an expression can give a map, a node or an edge: a list
+/// literal, slice or comprehension, a function that returns such a list
+/// (`nodes(p)`, `relationships(p)`, `tail` and `reverse`), a `+` or `||` with
+/// one on either side, a form that passes one on, or a value that can be a
+/// map or a list alike (a variable, a property).
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
-fn can_be_list(expr: &LogicalExpression) -> bool {
-    matches!(
-        expr,
-        LogicalExpression::FunctionCall {
-            callee: Callee::Builtin(
-                BuiltinFunction::Nodes
+fn can_hold_map(expr: &LogicalExpression) -> bool {
+    match expr {
+        LogicalExpression::List(_)
+        | LogicalExpression::SliceAccess { .. }
+        | LogicalExpression::ListComprehension { .. }
+        | LogicalExpression::PatternComprehension { .. }
+        | LogicalExpression::FunctionCall {
+            callee:
+                Callee::Builtin(
+                    BuiltinFunction::Nodes
                     | BuiltinFunction::Edges
                     | BuiltinFunction::Tail
-                    | BuiltinFunction::Reverse
-            ),
+                    | BuiltinFunction::Reverse,
+                ),
             ..
-        }
-    )
+        } => true,
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Add | BinaryOp::Concat,
+            right,
+        } => can_hold_map(left) || can_hold_map(right),
+        // One walk per part: what can be a map can also hold one here.
+        _ => match passed_on(expr) {
+            parts if parts.is_empty() => can_be_map(expr),
+            parts => parts.into_iter().any(can_hold_map),
+        },
+    }
 }
 
-/// Whether an expression calls an aggregate function in a function argument,
-/// an index or a key read (`head(collect(n))`, `collect(n)[0]`).
+/// The expressions one of which is the value of `expr` as it is: the branches
+/// of a `CASE`, the arguments of `coalesce` and the first one of `nullif`.
+/// Empty for every other expression.
+#[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
+fn passed_on(expr: &LogicalExpression) -> Vec<&LogicalExpression> {
+    match expr {
+        LogicalExpression::Case {
+            when_clauses,
+            else_clause,
+            ..
+        } => when_clauses
+            .iter()
+            .map(|(_, then)| then)
+            .chain(else_clause.as_deref())
+            .collect(),
+        LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(BuiltinFunction::Coalesce),
+            args,
+            ..
+        } => args.iter().collect(),
+        LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(BuiltinFunction::Nullif),
+            args,
+            ..
+        } => args.iter().take(1).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether an expression that [`map_access`] can read from calls an aggregate
+/// function (`head(collect(n))`, `collect(n)[0]`, `(collect(n) || [m])[0]`).
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 fn calls_an_aggregate(expr: &LogicalExpression) -> bool {
     match expr {
@@ -1316,7 +1423,14 @@ fn calls_an_aggregate(expr: &LogicalExpression) -> bool {
         LogicalExpression::IndexAccess { base, index } => {
             calls_an_aggregate(base) || calls_an_aggregate(index)
         }
-        LogicalExpression::MapAccess { base, .. } => calls_an_aggregate(base),
+        LogicalExpression::MapAccess { base, .. } | LogicalExpression::SliceAccess { base, .. } => {
+            calls_an_aggregate(base)
+        }
+        LogicalExpression::Binary { left, right, .. } => {
+            calls_an_aggregate(left) || calls_an_aggregate(right)
+        }
+        LogicalExpression::List(items) => items.iter().any(calls_an_aggregate),
+        LogicalExpression::Case { .. } => passed_on(expr).into_iter().any(calls_an_aggregate),
         _ => false,
     }
 }
@@ -1532,11 +1646,11 @@ pub(crate) fn collect_operator_variables(op: &LogicalOperator, vars: &mut HashSe
             vars.insert(merge.variable.clone());
             collect_operator_variables(&merge.input, vars);
         }
+        LogicalOperator::Eager(eager) => collect_operator_variables(&eager.input, vars),
         LogicalOperator::SetProperty(set) => collect_operator_variables(&set.input, vars),
         LogicalOperator::AddLabel(add) => collect_operator_variables(&add.input, vars),
         LogicalOperator::RemoveLabel(remove) => collect_operator_variables(&remove.input, vars),
-        LogicalOperator::DeleteNode(delete) => collect_operator_variables(&delete.input, vars),
-        LogicalOperator::DeleteEdge(delete) => collect_operator_variables(&delete.input, vars),
+        LogicalOperator::Delete(delete) => collect_operator_variables(&delete.input, vars),
         LogicalOperator::Join(join) => {
             collect_operator_variables(&join.left, vars);
             collect_operator_variables(&join.right, vars);
@@ -1917,6 +2031,107 @@ pub(crate) fn push_set_property(
     }
 }
 
+/// Adds one `CREATE`, `INSERT`, `SET`, `REMOVE` or `DELETE` clause to `input`:
+/// `translate` puts its operators on the plan it is given.
+///
+/// A clause starts when the write clauses before it are done for every row
+/// (#808; ISO/IEC 39075:2024 13.1 and openCypher). The rows go through both
+/// one at a time where neither clause can tell; otherwise an
+/// [`Eager`](LogicalOperator::Eager) between them reads the rows whole. Only
+/// the translator can place it: between two operators of one clause it would
+/// change what `SET a.x = 1, a.y = a.x` gives.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+pub(crate) fn add_write_clause(
+    input: LogicalOperator,
+    translate: impl FnOnce(LogicalOperator) -> Result<LogicalOperator>,
+) -> Result<LogicalOperator> {
+    use crate::query::planner::lpg::after_write::{Touched, writes_pending};
+
+    if !writes_pending(&input) {
+        return translate(input);
+    }
+    let mut plan = translate(LogicalOperator::Eager(EagerOp {
+        input: Box::new(input),
+    }))?;
+    // The clause's own operators, top first, down to the step.
+    let mut clause = Vec::new();
+    let mut op = &plan;
+    let before = loop {
+        if let LogicalOperator::Eager(eager) = op {
+            break &*eager.input;
+        }
+        clause.push(op);
+        match op.children().as_slice() {
+            &[input] => op = input,
+            _ => return Ok(plan),
+        }
+    };
+    let own = clause.len();
+    if own > 0 && Touched::of_clause(clause).meets_pending(before) {
+        return Ok(plan);
+    }
+    // Neither can tell: the step goes.
+    let mut last = &mut plan;
+    for _ in 1..own {
+        let Some(input) = write_input_mut(last) else {
+            return Err(Error::Internal(
+                "a write clause with an operator that has no input".to_string(),
+            ));
+        };
+        last = input;
+    }
+    let step = if own == 0 {
+        Some(&mut *last)
+    } else {
+        write_input_mut(last)
+    };
+    let Some(LogicalOperator::Eager(eager)) = step else {
+        return Err(Error::Internal(
+            "a write clause that does not end at its input".to_string(),
+        ));
+    };
+    let input = std::mem::replace(&mut *eager.input, LogicalOperator::Empty);
+    if own == 0 {
+        return Ok(input);
+    }
+    join_input(last, input);
+    Ok(plan)
+}
+
+/// The input of an operator of a write clause.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+fn write_input_mut(op: &mut LogicalOperator) -> Option<&mut LogicalOperator> {
+    match op {
+        LogicalOperator::Create(op) => op.input.as_deref_mut(),
+        LogicalOperator::SetProperty(op) => Some(&mut op.input),
+        LogicalOperator::AddLabel(op) => Some(&mut op.input),
+        LogicalOperator::RemoveLabel(op) => Some(&mut op.input),
+        LogicalOperator::Delete(op) => Some(&mut op.input),
+        LogicalOperator::Project(op) => Some(&mut op.input),
+        _ => None,
+    }
+}
+
+/// Gives `op`, the first operator of a write clause, its `input`. Constants
+/// it sets join the ones the clause before set last, as within one clause
+/// ([`push_set_property`]).
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+fn join_input(op: &mut LogicalOperator, input: LogicalOperator) {
+    if let LogicalOperator::SetProperty(set) = op
+        && !set.replace
+        && set.properties.iter().all(|(name, _)| name != "*")
+    {
+        let variable = std::mem::take(&mut set.variable);
+        *op = std::mem::take(&mut set.properties)
+            .into_iter()
+            .fold(input, |plan, (property, value)| {
+                push_set_property(plan, &variable, property, value)
+            });
+    } else if let Some(place) = write_input_mut(op) {
+        *place = input;
+    }
+}
+
 /// Wraps an operator with a filter predicate.
 pub(crate) fn wrap_filter(input: LogicalOperator, predicate: LogicalExpression) -> LogicalOperator {
     LogicalOperator::Filter(FilterOp {
@@ -2225,10 +2440,10 @@ pub(crate) fn wrap_return(
 }
 
 /// Ends a statement that has no result: one without a `RETURN` (openCypher,
-/// ISO GQL), or with GQL's `FINISH`. A `RETURN` of no items, which the
-/// planner runs to the end of its input for the writes and which returns no
-/// rows and no columns.
-#[cfg(any(feature = "gql", feature = "cypher", test))]
+/// ISO GQL), with GQL's `FINISH`, or that ends with Gremlin's `drop()`. A
+/// `RETURN` of no items, which the planner runs to the end of its input for
+/// the writes and which returns no rows and no columns.
+#[cfg(any(feature = "gql", feature = "cypher", feature = "gremlin", test))]
 pub(crate) fn no_result(input: LogicalOperator) -> LogicalOperator {
     wrap_return(input, Vec::new(), false)
 }

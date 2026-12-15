@@ -400,20 +400,16 @@ impl MemoryConsumer for RowGroupVectorConsumer {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// On disk while a graph holds a column spilled, or a part its vector
+    /// indexes read only on the database file (an open has not loaded it).
     fn current_tier(&self) -> grafeo_common::memory::StorageTier {
-        use grafeo_common::memory::StorageTier;
-        if self.root.upgrade().is_some_and(|root| {
-            graphs(&root)
-                .iter()
-                .any(|graph| !graph.spilled_node_property_columns().is_empty())
-        }) {
-            return StorageTier::OnDisk;
-        }
-        if self.memory_usage() == 0 {
-            StorageTier::Uninitialized
-        } else {
-            StorageTier::InMemory
-        }
+        let on_file = self.root.upgrade().is_some_and(|root| {
+            graphs(&root).iter().any(|graph| {
+                !graph.spilled_node_property_columns().is_empty()
+                    || graph.vector_index_parts_on_file()
+            })
+        });
+        grafeo_common::memory::StorageTier::of(on_file, self.memory_usage())
     }
 }
 
@@ -467,11 +463,7 @@ impl MemoryConsumer for RowGroupTextConsumer {
     }
 
     fn current_tier(&self) -> grafeo_common::memory::StorageTier {
-        if self.memory_usage() == 0 {
-            grafeo_common::memory::StorageTier::Uninitialized
-        } else {
-            grafeo_common::memory::StorageTier::InMemory
-        }
+        grafeo_common::memory::StorageTier::of(false, self.memory_usage())
     }
 }
 
@@ -513,11 +505,11 @@ impl MemoryConsumer for RowGroupStoreConsumer {
     }
 
     fn current_tier(&self) -> grafeo_common::memory::StorageTier {
-        if self.memory_usage() == 0 {
-            grafeo_common::memory::StorageTier::Uninitialized
-        } else {
-            grafeo_common::memory::StorageTier::InMemory
-        }
+        let on_file = self
+            .root
+            .upgrade()
+            .is_some_and(|root| root.has_parts_on_file());
+        grafeo_common::memory::StorageTier::of(on_file, self.memory_usage())
     }
 }
 
@@ -570,11 +562,7 @@ impl MemoryConsumer for DeadRowsConsumer {
     }
 
     fn current_tier(&self) -> grafeo_common::memory::StorageTier {
-        if self.memory_usage() == 0 {
-            grafeo_common::memory::StorageTier::Uninitialized
-        } else {
-            grafeo_common::memory::StorageTier::InMemory
-        }
+        grafeo_common::memory::StorageTier::of(false, self.memory_usage())
     }
 }
 

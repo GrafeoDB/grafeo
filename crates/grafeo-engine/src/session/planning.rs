@@ -414,6 +414,7 @@ impl StatementPlanning {
         .with_session_context(session_context)
         .with_read_only(session.read_only)
         .with_recording(recording)
+        .with_plan_only(session.plan_only)
         .with_projections(Arc::clone(&session.projections))
         .with_procedures(session.procedures.clone())
         .with_validator(Arc::new(validator));

@@ -252,7 +252,7 @@ impl SessionInner {
                     total_time_ms,
                     &grafeo_common::work::take(),
                 )
-                .with_warnings(planner.warnings().raised()));
+                .with_warnings(&planner.warnings()));
             }
             let mut physical_plan = planner.plan(optimized_plan)?;
             let executor = self

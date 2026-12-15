@@ -263,10 +263,11 @@ pub enum SpillLimit {
 /// [`Config::with_reclaim_limit`]).
 ///
 /// A delete takes a row out of every reader's view at its commit; the row's
-/// values, labels, edges and index entries wait for a reclamation: in the
-/// background once they hold more than half of this, at a commit once they
-/// hold more than this, at every checkpoint, and on
-/// [`GrafeoDB::gc`](crate::GrafeoDB::gc) and
+/// values, labels, edges and index entries wait for a reclamation. Once they
+/// hold more than half of this, a file database with automatic checkpoints
+/// reclaims them in the background, and any other a few thousand rows at a time
+/// at a commit. A commit reclaims them all once they hold more than this, and
+/// so do every checkpoint, [`GrafeoDB::gc`](crate::GrafeoDB::gc) and
 /// [`GrafeoDB::compact`](crate::GrafeoDB::compact). Results never depend on
 /// when that happens. Per open, never stored in the database file.
 ///
@@ -1508,6 +1509,11 @@ impl Config {
     /// deleted: what it did not replay moves to `<file>.wal.damaged` (or
     /// `<file>.wal.damaged-<n>`). A torn tail, the end of a write a crash
     /// cut off, is never damage: every open cuts it.
+    ///
+    /// The next backup must be a full one (an incremental one fails with
+    /// `GRAFEO-S005`), and a durable change feed starts again (its next read
+    /// fails with `GRAFEO-S006`): both may have given commits the salvage
+    /// left out.
     ///
     /// For this open only: the database file does not store it.
     #[must_use]

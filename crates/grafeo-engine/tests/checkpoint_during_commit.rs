@@ -41,11 +41,9 @@ use grafeo_common::testing::commit_hook::{
 use grafeo_common::types::Value;
 use grafeo_engine::{GrafeoDB, Session};
 
-#[path = "common/image.rs"]
-mod image;
+use crate::common::image::image_holds;
 use crate::common::started;
 
-use image::image_holds;
 use started::Started;
 
 /// The names of the people in `db`, sorted.

@@ -518,6 +518,15 @@ class TestTemporalFunctions:
         result = list(db.execute_cypher("MATCH (n:N) RETURN day(date('2024-03-15')) AS r"))
         assert result[0]["r"] == 15
 
+
+# =============================================================================
+# Spatial Functions
+# =============================================================================
+
+
+class TestSpatialFunctions:
+    """point, distance."""
+
     def test_point_2d(self, db):
         """point({x, y}) 2D Cartesian."""
         db.create_node(["N"], {"v": 1})

@@ -25,7 +25,8 @@ use parking_lot::RwLock;
 
 use super::RowGroupStore;
 use super::section::{
-    GraphToWrite, LoadedGraph, read_lpg_section_into, write_lpg_section_with_history,
+    DamagedStreams, GraphToWrite, LeftOut, LoadedGraph, Values, read_lpg_section_into,
+    read_lpg_section_lazily, write_lpg_section_with_history,
 };
 use crate::graph::apply::ApplyError;
 
@@ -91,8 +92,15 @@ impl Graphs {
         if let Some(generation) = root.planning_generation() {
             store.attach_planning_generation(Arc::clone(generation));
         }
+        #[cfg(feature = "vector-index")]
+        if let Some(notice) = root.index_notice() {
+            store.attach_index_notice(Arc::clone(notice));
+        }
         if let Some(files) = root.files() {
             store.attach_files(Arc::clone(files));
+        }
+        if let Some(spill) = root.kept_on_disk() {
+            store.keep_vector_columns_on_disk(Arc::clone(spill));
         }
         Ok(Arc::new(store))
     }
@@ -338,8 +346,15 @@ impl RowGroupStore {
                 if let Some(generation) = self.planning_generation() {
                     graph.attach_planning_generation(Arc::clone(generation));
                 }
+                #[cfg(feature = "vector-index")]
+                if let Some(notice) = self.index_notice() {
+                    graph.attach_index_notice(Arc::clone(notice));
+                }
                 if let Some(files) = self.files() {
                     graph.attach_files(Arc::clone(files));
+                }
+                if let Some(spill) = self.kept_on_disk() {
+                    graph.keep_vector_columns_on_disk(Arc::clone(spill));
                 }
                 Arc::new(graph)
             }));
@@ -362,7 +377,7 @@ impl RowGroupStore {
         Ok(())
     }
 
-    /// Writes the `LPG_STORE` section (version 4) of this store and its
+    /// Writes the `LPG_STORE` section (version 5) of this store and its
     /// named graphs at the latest epoch any of them was stamped or moved at
     /// (see [`write_section_at`](Self::write_section_at)).
     ///
@@ -379,7 +394,7 @@ impl RowGroupStore {
         self.write_section_at(epoch, caps, sink)
     }
 
-    /// Writes the `LPG_STORE` section (version 4) of this store and its
+    /// Writes the `LPG_STORE` section (version 5) of this store and its
     /// named graphs: the default graph (id 0) first, then the named graphs
     /// by id, each graph's committed state at `epoch` (the rows, values and
     /// labels a reader at `epoch` sees: nothing of a transaction still
@@ -450,7 +465,7 @@ impl RowGroupStore {
         )
     }
 
-    /// Reads an `LPG_STORE` section of version 4 into this store, a root:
+    /// Reads an `LPG_STORE` section of version 4 or 5 into this store, a root:
     /// the default graph's data into the store itself, each named graph's
     /// into the store of its name (one created before the load is kept,
     /// see `restore_graphs`), with the file's ids
@@ -465,12 +480,46 @@ impl RowGroupStore {
     /// [`Error::Corruption`] for a default graph with a name or a name two
     /// graphs share. Nothing changed then.
     pub fn read_section(&self, source: &dyn SectionSource) -> Result<()> {
-        let (next_graph_id, loaded) =
-            read_lpg_section_into(source, self.keeps_backward_edges(), self.memory_manager())?;
+        self.read_section_from(source, None).map(|_| ())
+    }
+
+    /// Reads a section as [`read_section`](Self::read_section) does, one
+    /// whose history starts at `history_from`, and returns what it left out
+    /// of the graphs, and the graphs whose counts or bounds of values are
+    /// damaged, read whole all the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_section`](Self::read_section).
+    pub(super) fn read_section_from(
+        &self,
+        source: &dyn SectionSource,
+        history_from: Option<EpochId>,
+    ) -> Result<(LeftOut, Vec<DamagedStreams>)> {
+        let backward_edges = self.keeps_backward_edges();
+        // Only a store with a file reads a part back from it.
+        let lazily = match self.files() {
+            Some(_) => read_lpg_section_lazily(source, backward_edges, history_from)?,
+            None => None,
+        };
+        let (next_graph_id, loaded) = match lazily {
+            Some(read) => read,
+            None => {
+                let values = Values::Kept(self.memory_manager());
+                read_lpg_section_into(source, backward_edges, values, history_from)?
+            }
+        };
+        let mut left_out = LeftOut::default();
+        let mut damaged = Vec::new();
         let mut default: Option<RowGroupStore> = None;
         let mut named: Vec<LoadedGraph> = Vec::with_capacity(loaded.len());
         let mut names: FxHashSet<String> = FxHashSet::default();
-        for graph in loaded {
+        for mut graph in loaded {
+            left_out += graph.left_out;
+            if let Some(error) = graph.damaged_streams.take() {
+                let graph = graph.name.clone();
+                damaged.push(DamagedStreams { graph, error });
+            }
             if graph.id == 0 {
                 if !graph.name.is_empty() {
                     return Err(Error::corruption(format!(
@@ -502,8 +551,8 @@ impl RowGroupStore {
             target.install(graph.store);
         }
         #[cfg(feature = "testing-residency")]
-        self.check_reload_mode();
-        Ok(())
+        self.check_reload_mode(source, history_from);
+        Ok((left_out, damaged))
     }
 
     /// Replaces this store's data with `loaded`'s: its rows, dictionaries
@@ -527,6 +576,7 @@ impl RowGroupStore {
         }
         self.has_waiting.store(false, Ordering::Release);
         *current = inner;
+        self.note_declared(&current.indexes);
         drop(current);
         if listed {
             // The history it loaded: the next collect has work.

@@ -7,11 +7,13 @@
 //! column, so it names every chunk of it; a write that keeps a vector index
 //! names the versions and the indexed key's chunks of every row group that
 //! holds the index's label, since the index walks other members' vectors.
+//! `missing_for_index` does the same for the creation of an index.
 
 use grafeo_common::change::{Change, DataOp, Table};
+use grafeo_common::storage::{ChunkKind, ChunkNamespace};
 use grafeo_common::types::{EdgeId, NodeId};
 
-use super::residency::{Missing, PartKind};
+use super::residency::{ChunkRef, Missing, PartKind};
 use super::{EdgeGroup, Inner, NodeGroup, locate};
 
 impl NodeGroup {
@@ -193,6 +195,43 @@ impl Inner {
         }
     }
 
+    /// The first part only the file holds, among the node groups `groups`, that the build of an
+    /// index on key `property` of the nodes with `label` (`None`: of every node) reads: the
+    /// versions, the label's rows and the key's chunks of every group that has or had the
+    /// label, or is read as one, since its history may name it. `None` when every one is in
+    /// memory, so the build of any kind of index meets none. Without a part on file it is
+    /// one compare.
+    pub(super) fn missing_for_index(
+        &self,
+        label: Option<&str>,
+        property: &str,
+        groups: std::ops::RangeInclusive<u64>,
+    ) -> Option<Missing> {
+        if self.on_file == 0 {
+            return None;
+        }
+        let key = self.keys.get_id(property);
+        let label_id = label.and_then(|label| self.labels.get_id(label));
+        self.nodes
+            .range(groups)
+            .map(|(_, group)| group)
+            .filter(|group| {
+                // A group read as one has its history in the file: what it keeps shows once it
+                // is loaded. In any other, a label a kept version names is in `labels`, without
+                // rows when no node has it now.
+                group.whole.is_some()
+                    || key.is_some()
+                        && (label.is_none()
+                            || label_id.is_some_and(|label| group.labels.contains_key(&label)))
+            })
+            .find_map(|group| {
+                group
+                    .versions_on_file()
+                    .or_else(|| group.label_on_file(label_id?))
+                    .or_else(|| group.columns.column_on_file(key?))
+            })
+    }
+
     /// The row group of node `id`, if the store has one.
     fn node_group_of(&self, id: NodeId) -> Option<&NodeGroup> {
         self.node_group(locate(id.as_u64()).0)
@@ -279,7 +318,16 @@ impl Inner {
     /// there is one: the versions and the key's chunks of every node group
     /// that holds the label (a superset of the groups holding a member).
     pub(super) fn vector_members_on_file(&self, label: &str, key: &str) -> Option<Missing> {
-        if self.on_file == 0 || !self.indexes.has_vector(label, key) {
+        if !self.indexes.has_vector(label, key) {
+            return None;
+        }
+        self.label_column_on_file(label, key)
+    }
+
+    /// The first part only the file holds of the versions or the column of
+    /// key `key` of a node group that holds label `label`.
+    pub(super) fn label_column_on_file(&self, label: &str, key: &str) -> Option<Missing> {
+        if self.on_file == 0 {
             return None;
         }
         let label = self.labels.get_id(label)?;
@@ -298,21 +346,23 @@ impl Inner {
 impl Inner {
     /// The first part only the file holds that the undo of `change` reads:
     /// what its write read ([`missing_for`](Self::missing_for)), and for a
-    /// bulk range of nodes what each node's removal from the vector indexes
-    /// reads. The transaction's own rows are changed, so in memory; the
-    /// vector indexes' other members are not.
-    pub(super) fn missing_for_undo(&self, change: &Change) -> Option<Missing> {
+    /// bulk range of nodes what the removal of each node `pending` created
+    /// from the vector indexes reads. The transaction's own rows are changed,
+    /// so in memory; the vector indexes' other members are not.
+    pub(super) fn missing_for_undo(&self, change: &Change, pending: u64) -> Option<Missing> {
         if self.on_file == 0 {
             return None;
         }
         match change {
             Change::Data { op, .. } => self.missing_for(op),
-            Change::Bulk(range) if range.table == Table::Nodes => {
-                range.ids.clone().find_map(|raw| {
+            Change::Bulk(range) if range.table == Table::Nodes => range
+                .ids
+                .clone()
+                .filter(|raw| self.created_by(Table::Nodes, *raw, pending))
+                .find_map(|raw| {
                     self.node_group_of(NodeId::new(raw))
                         .and_then(|group| self.vector_indexes_on_file(group, raw))
-                })
-            }
+                }),
             Change::Bulk(_) | Change::RdfGraph { .. } => None,
         }
     }
@@ -320,11 +370,24 @@ impl Inner {
     /// The first part only the file holds that a collect at `horizon` needs
     /// to take out the rows deleted by then: every part of a listed group
     /// holding one, and what a deleted node's removal from each vector index
-    /// reads (its neighbours, in any group). `None` when the collect waits on
-    /// nothing; without a part on file it is one compare.
+    /// reads (its neighbours, in any group). A node group the file holds whole
+    /// is not listed: one with versions there may hold a deleted node, so it
+    /// is loaded, which lists it. `None` when the collect waits on nothing;
+    /// without a part on file it is one compare.
     pub(super) fn missing_for_collect(&self, horizon: u64) -> Option<Missing> {
         if self.on_file == 0 {
             return None;
+        }
+        for group in self.nodes.values() {
+            let versions = |file: &ChunkRef| {
+                file.meta.kind == ChunkKind::History
+                    && file.meta.namespace == ChunkNamespace::NodeStructure
+            };
+            if group.whole.iter().flatten().any(versions)
+                && let Some(missing) = group.versions_on_file()
+            {
+                return Some(missing);
+            }
         }
         for &index in &self.listed.nodes {
             let Some(group) = self.nodes.get(&index) else {

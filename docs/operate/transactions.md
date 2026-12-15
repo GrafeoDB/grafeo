@@ -160,7 +160,11 @@ tx.commit()  # Will conflict if another tx touched A or B
 Re-check constraints before commit:
 
 ```python
+import random
+import time
+
 def withdraw(db, account, amount):
+    pause = 0.001
     while True:
         tx = db.begin_transaction()
         try:
@@ -178,7 +182,9 @@ def withdraw(db, account, amount):
             tx.commit()
             return  # Success
         except WriteConflictError:
-            continue  # Retry
+            # Retry after a random pause that grows with each try
+            time.sleep(random.uniform(0, pause))
+            pause = min(pause * 2, 0.1)
 ```
 
 **Option 3: External Locking**
@@ -212,8 +218,9 @@ fails with the retryable `GRAFEO-T001`:
 
 So a cycle of such claims always lets one transaction commit. A MERGE that only matches claims nothing.
 Grafeo does not retry for the application: retry the statement (auto-commit) or the whole transaction (explicit),
-and the retry matches what the other one created. A short backoff between retries saves work, but is not needed for
-progress. This holds for node, relationship and path MERGEs in GQL and Cypher, for `upsert_nodes` and
+and the retry matches what the other one created. Retry after a short random pause that grows with each try:
+statements that claim several patterns or keys in different orders, such as a bulk `UNWIND ... MERGE`, keep failing
+each other when every loser retries at once. This holds for node, relationship and path MERGEs in GQL and Cypher, for `upsert_nodes` and
 `upsert_edges`, and for inserts under key constraints.
 
 Two MERGEs claim one pattern when each would match what the other creates: the same labels in any order, the same
@@ -322,7 +329,7 @@ tx.commit()  # balance = 1000, no bonus property
 
 1. **Keep transactions short**: Long transactions increase conflict probability
 2. **Batch related changes**: Group related writes in a single transaction
-3. **Handle conflicts gracefully**: Implement retry logic for write conflicts
+3. **Handle conflicts gracefully**: Retry a write conflict after a short random pause that grows with each try
 4. **Use auto-commit for single operations**: Simpler and equally safe
 5. **Don't hold transactions open during user interaction**: Risk of blocking GC
 

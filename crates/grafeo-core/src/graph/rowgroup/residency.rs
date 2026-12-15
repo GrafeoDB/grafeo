@@ -258,6 +258,22 @@ impl<T> Part<T> {
         }
     }
 
+    /// A part of a group on file that is read with the rest of it
+    /// (`PartKind::Whole`), which holds its chunks.
+    pub(crate) fn on_file_whole() -> Self {
+        Self {
+            value: None,
+            refs: ChunkRefs::new(),
+        }
+    }
+
+    /// Adds `chunk` to those an open leaves the part in, whatever it held;
+    /// whether it is the first.
+    pub(crate) fn leave_on_file(&mut self, chunk: ChunkRef) -> bool {
+        self.refs.push(chunk);
+        self.value.take().is_some()
+    }
+
     /// The value; `None` when on file.
     #[inline]
     pub(crate) fn get(&self) -> Option<&T> {
@@ -359,6 +375,11 @@ pub struct ResidencyCounts {
     pub loads_forced: u64,
     /// Loads of a write the memory limit refused.
     pub loads_refused: u64,
+    /// Indexes an open declared that a first use began to build, or to restore from the file:
+    /// one per attempt. An index a statement creates or rebuilds is in neither count.
+    pub index_builds: u64,
+    /// Of those, the ones that failed and left the index declared.
+    pub index_builds_failed: u64,
 }
 
 /// The counters behind [`ResidencyCounts`]: relaxed adds, in every build
@@ -376,6 +397,8 @@ pub(crate) struct ResidencyCounters {
     pub(crate) loads_granted: std::sync::atomic::AtomicU64,
     pub(crate) loads_forced: std::sync::atomic::AtomicU64,
     pub(crate) loads_refused: std::sync::atomic::AtomicU64,
+    pub(crate) index_builds: std::sync::atomic::AtomicU64,
+    pub(crate) index_builds_failed: std::sync::atomic::AtomicU64,
 }
 
 impl ResidencyCounters {
@@ -397,6 +420,8 @@ impl ResidencyCounters {
             loads_granted: self.loads_granted.load(Ordering::Relaxed),
             loads_forced: self.loads_forced.load(Ordering::Relaxed),
             loads_refused: self.loads_refused.load(Ordering::Relaxed),
+            index_builds: self.index_builds.load(Ordering::Relaxed),
+            index_builds_failed: self.index_builds_failed.load(Ordering::Relaxed),
         }
     }
 }

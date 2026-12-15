@@ -948,17 +948,18 @@ impl Database {
         let raw_options = options.unwrap_or(JsValue::UNDEFINED);
         let filters = search_filters(&raw_options)?;
 
+        let mut options = grafeo_engine::database::HybridSearchOptions::new();
+        options.filters = filters.as_ref();
+
         let results = self
             .db()?
-            .hybrid_search(
+            .hybrid_search_with(
                 label,
                 text_property,
                 vector_property,
                 query_text,
-                None,
                 k,
-                None,
-                filters.as_ref(),
+                &options,
             )
             .map_err(database_error)?;
 

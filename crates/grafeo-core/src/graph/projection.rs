@@ -586,6 +586,10 @@ impl GraphStore for GraphProjection {
         self.inner.index_serves(labels, property)
     }
 
+    fn index_waits(&self, labels: &[&str], property: &str) -> bool {
+        self.inner.index_waits(labels, property)
+    }
+
     fn has_label_index(&self, label: &str, property: &str) -> bool {
         self.inner.has_label_index(label, property)
     }

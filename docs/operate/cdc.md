@@ -147,7 +147,7 @@ A batch call (`batch_create_nodes`, `batch_create_nodes_with_props`,
 event per node or edge it creates. The bulk loads report none: the imports
 (`import_tsv`, `import_tsv_str`, `import_mmio`, `import_tsv_rdf`) and
 `batch_insert_rdf` write their rows to the store and the WAL as they go,
-without events.
+without events. `restore_snapshot` reports none either.
 
 SPARQL graph operations (`CREATE`, `DROP`, `CLEAR`, `COPY`, `MOVE`, `ADD`)
 report no events on their own: a consumer does not see the triples a `CLEAR` or
@@ -274,6 +274,12 @@ starts again at the file's checkpoint, and the commits not yet acknowledged
 before are not in it. The first read then fails with
 [`GRAFEO-S006`](error-codes.md#storage-s), naming the first commit still in the
 log; acknowledging that position goes on from it.
+
+An open that salvages a damaged WAL
+([`Config::with_wal_salvage`](persistence/wal.md#damage-in-the-wal)) starts the
+feed again in the same way. It drops the commits after the damage, and the feed
+may have given some of those already, so a consumer reads its state from the
+database again before it acknowledges the position the error names.
 
 ## Transaction semantics
 

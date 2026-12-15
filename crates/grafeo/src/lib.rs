@@ -147,6 +147,35 @@ pub use grafeo_common::types::{EdgeId, NodeId, Value};
 // Re-export error types so users don't need to depend on grafeo-common directly
 pub use grafeo_common::utils::error::{Error, Result};
 
+/// RDF triples and their terms, as [`Session::insert_triples`] and
+/// [`Session::delete_triples`] take them.
+///
+/// ```
+/// use grafeo::{Config, GrafeoDB, GraphModel};
+/// use grafeo::rdf::{Term, Triple};
+///
+/// # fn main() -> grafeo::Result<()> {
+/// let db = GrafeoDB::with_config(Config::in_memory().with_graph_model(GraphModel::Rdf))?;
+/// let session = db.session();
+/// let founds = Triple::new(
+///     Term::iri("https://example.org/Richard"),
+///     Term::iri("https://example.org/founded"),
+///     Term::iri("https://example.org/PiedPiper"),
+/// );
+/// assert_eq!(session.insert_triples(None, vec![founds.clone()])?, 1);
+/// assert_eq!(session.delete_triples(None, &[founds])?, 1);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Stability: Experimental
+///
+/// New in 0.6.4. The types may change with the RDF store.
+#[cfg(feature = "triple-store")]
+pub mod rdf {
+    pub use grafeo_core::graph::rdf::{BlankNode, Iri, Literal, Term, Triple};
+}
+
 /// Procedures of one's own: what a procedure implements to be called with
 /// `CALL`, registered on a database's configuration with
 /// [`Config::with_procedure`] before it opens.

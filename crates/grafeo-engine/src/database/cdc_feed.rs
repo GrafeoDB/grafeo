@@ -371,8 +371,9 @@ impl crate::GrafeoDB {
     /// open only and keeps no feed). `GRAFEO-S006`
     /// ([`StorageError::CdcFeedTruncated`]) when a checkpoint removed the log
     /// at the cursor (past [`Config::with_wal_retention_limit`](crate::Config::with_wal_retention_limit)),
-    /// or when the open found the WAL gone and started the feed again at the
-    /// file's checkpoint: it names the position of the first commit still there, which
+    /// or when an open found the WAL gone or salvaged a damaged one, and
+    /// started the feed again at the file's checkpoint: it names the position
+    /// of the first commit still there, which
     /// [`acknowledge_cdc_feed`](Self::acknowledge_cdc_feed) accepts to go on
     /// from it. The errors of reading the WAL.
     pub fn read_cdc_feed(&self, limit: NonZeroUsize) -> Result<Vec<CdcBatch>> {

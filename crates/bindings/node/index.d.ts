@@ -305,8 +305,12 @@ export declare class GrafeoDB {
    * What the open had to say: `{ code, message, context }` for each,
    * `MEMORY_LIMIT_PASSED` when the data passes the memory limit (reads
    * work, writes that need memory throw `GRAFEO-S001`),
-   * `MEMORY_DETECTION_FALLBACK` and `GRAPH_TYPE_NOT_BOUND`. Empty for a
-   * clean open.
+   * `MEMORY_DETECTION_FALLBACK`, `GRAPH_TYPE_NOT_BOUND`,
+   * `DELETED_EDGES_LEFT_OUT` (a file of 0.6.3 or earlier held deleted edges
+   * in part, and the open repaired them), `DAMAGED_STATISTICS` (counts or
+   * value ranges in the file are damaged; the data is whole) and
+   * `UNREADABLE_CURSOR` (a salvaging open could not read a cursor of the WAL;
+   * the log moved past it). Empty for a clean open.
    */
   openWarnings(): Array<OpenWarning>
   /** Returns high-level database information as a JSON object. */
@@ -498,8 +502,12 @@ export declare class GrafeoDB {
    * operators such as `{rank: {$gt: 19}}`): both the text and the vector
    * search keep only matching nodes before fusion, so up to k matching
    * nodes come back.
+   *
+   * `ef` is the search beam width of the vector half, as for vectorSearch
+   * (default: the index's): higher finds more of the true neighbours and
+   * is slower.
    */
-  hybridSearch(label: string, textProperty: string, vectorProperty: string, queryText: string, k: number, queryVector?: Array<number> | undefined | null, fusion?: string | undefined | null, weights?: Array<number> | undefined | null, filters?: Record<string, any> | undefined | null): Promise<Array<Array<number>>>
+  hybridSearch(label: string, textProperty: string, vectorProperty: string, queryText: string, k: number, queryVector?: Array<number> | undefined | null, fusion?: string | undefined | null, weights?: Array<number> | undefined | null, filters?: Record<string, any> | undefined | null, ef?: number | undefined | null): Promise<Array<Array<number>>>
   /**
    * Compacts the database: writes a checkpoint of a persistent database
    * and drops the old versions no open transaction can see any more.

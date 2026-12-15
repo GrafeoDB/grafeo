@@ -103,7 +103,7 @@ const TODAY: &[(Language, &str, &str)] = &[
     (
         Language::Gql,
         "MATCH (c:City {name: 'Utrecht'}) DETACH DELETE c",
-        "Return ()\n  DeleteNode (c)\n    Filter (c.name Eq \"Utrecht\") [index: name]\n      NodeScan (c:City)\n",
+        "Return ()\n  Delete (c)\n    Filter (c.name Eq \"Utrecht\") [index: name]\n      NodeScan (c:City)\n",
     ),
     (
         Language::Gql,

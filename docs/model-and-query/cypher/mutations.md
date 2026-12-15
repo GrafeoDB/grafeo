@@ -103,7 +103,14 @@ DELETE p
 // Delete node and all its relationships
 MATCH (p:Person {name: 'Alix'})
 DETACH DELETE p
+
+// The relationships may go in the same DELETE, in any order
+MATCH (p:Person {name: 'Alix'})-[r]-()
+DELETE p, r
 ```
+
+The check comes at the end of the `DELETE` clause (since 0.6.4): a node is refused only for a relationship that no row
+of the clause names.
 
 ## Deleting Relationships
 
@@ -167,7 +174,8 @@ Two transactions that MERGE the same pattern do not both create it: the second f
 ## FOREACH
 
 Iterate over a list and execute mutations for each element. `FOREACH` passes each row on once, unchanged; its
-variable and what its updates bind are not visible after it:
+variable and what its updates bind are not visible after it. With several clauses inside, all of them run for one
+element before the next, so a clause reads what the elements before its own wrote:
 
 ```cypher
 // Create nodes from a list

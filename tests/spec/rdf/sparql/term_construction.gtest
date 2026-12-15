@@ -163,6 +163,60 @@ tests:
     expect:
       count: 2
 
+  # BNODE(text) gives the same blank node for the same text within one solution (17.4.2.9),
+  # in a FILTER, a HAVING and an ORDER BY as in a BIND.
+  - name: bnode_of_one_text_is_one_node_in_a_filter
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/gus> <http://ex.org/name> "Gus" .
+          <http://ex.org/vincent> <http://ex.org/name> "Vincent" .
+        }
+    query: |
+      SELECT ?name WHERE {
+        ?s <http://ex.org/name> ?name
+        FILTER(BNODE("x") = BNODE("x"))
+      }
+      ORDER BY ?name
+    expect:
+      rows:
+        - [Gus]
+        - [Vincent]
+
+  - name: bnode_of_one_text_is_one_node_in_a_having
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/gus> <http://ex.org/city> "Berlin" .
+          <http://ex.org/vincent> <http://ex.org/city> "Amsterdam" .
+          <http://ex.org/mia> <http://ex.org/city> "Amsterdam" .
+        }
+    query: |
+      SELECT ?city (COUNT(?s) AS ?n) WHERE { ?s <http://ex.org/city> ?city }
+      GROUP BY ?city
+      HAVING(BNODE("x") = BNODE("x") && COUNT(?s) > 1)
+    expect:
+      rows:
+        - [Amsterdam, 2]
+
+  - name: bnode_of_one_text_is_one_node_in_an_order_by
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/gus> <http://ex.org/age> 25 .
+          <http://ex.org/vincent> <http://ex.org/age> 41 .
+          <http://ex.org/mia> <http://ex.org/age> 30 .
+        }
+    query: |
+      SELECT ?age WHERE { ?s <http://ex.org/age> ?age }
+      ORDER BY IF(BNODE("x") = BNODE("x"), ?age, -?age)
+    expect:
+      ordered: true
+      rows:
+        - [25]
+        - [30]
+        - [41]
+
   # ---------------------------------------------------------------------------
   # UUID (17.4.7.5)
   # ---------------------------------------------------------------------------

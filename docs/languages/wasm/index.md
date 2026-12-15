@@ -342,7 +342,7 @@ The WASM build supports query languages based on compile-time features:
 | `graphql` | GraphQL | No |
 | `sql-pgq` | SQL/PGQ | No |
 
-The `full` feature enables all languages. The default npm package includes only GQL to minimize bundle size.
+The `full` feature enables all languages. The npm package `@grafeo-db/wasm` is built with `full` and has every language; `@grafeo-db/wasm-lite` is built with the default features and has GQL only, for a smaller bundle.
 
 ## Bundle Size
 

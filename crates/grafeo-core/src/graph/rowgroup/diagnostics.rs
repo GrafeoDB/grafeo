@@ -364,23 +364,47 @@ impl RowGroupStore {
         bytes
     }
 
+    /// Whether a part of its row groups, or of its named graphs', only the
+    /// database file holds: an open has not loaded it yet.
+    #[must_use]
+    pub fn has_parts_on_file(&self) -> bool {
+        let on_file = {
+            let inner = self.inner.read();
+            inner.nodes.values().any(|group| !group.all_resident())
+                || inner.edges.values().any(|group| !group.all_resident())
+        };
+        on_file
+            || self.graph_names().iter().any(|name| {
+                self.graph(name)
+                    .is_some_and(|graph| graph.has_parts_on_file())
+            })
+    }
+
     /// The lines of the store's account (not its named graphs') that differ
     /// from its walk, each as the line's name with the counted and the
-    /// walked bytes: empty with no reader running. For tests and explicit
+    /// walked bytes (the number of property columns too): empty with no
+    /// reader running. For tests and explicit
     /// checks: it walks every part.
     #[doc(hidden)]
     #[must_use]
     pub fn account_mismatches(&self) -> Vec<(String, usize, usize)> {
-        let mine = {
+        let (mine, columns) = {
             // The writes' open bracket closes first: their changes are counted.
             let mut inner = self.inner.write();
             inner.close_bracket();
-            inner.account_mismatches()
+            let columns = (
+                inner.counted_memory().property_columns,
+                inner.memory().property_columns,
+            );
+            (inner.account_mismatches(), columns)
         };
         let mut mismatches: Vec<(String, usize, usize)> = mine
             .into_iter()
             .map(|(line, counted, walked)| (format!("{line:?}"), counted, walked))
             .collect();
+        if columns.0 != columns.1 {
+            mismatches.push(("PropertyColumns".to_string(), columns.0, columns.1));
+        }
         let samples = (
             self.degree_samples.counted_bytes(),
             self.degree_samples.memory_bytes(),
@@ -532,49 +556,24 @@ impl RowGroupStore {
             }
         };
         #[cfg(feature = "vector-index")]
-        if counted {
-            for (label, property, bytes, item_count) in self.vector_index_figures() {
-                indexes
-                    .vector_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes,
-                        item_count,
-                    });
-            }
-        } else {
-            for (label, property, index) in self.vector_index_entries() {
-                indexes
-                    .vector_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes: index.heap_memory_bytes(),
-                        item_count: index.len(),
-                    });
-            }
+        for (label, property, bytes, item_count) in self.vector_index_figures(counted) {
+            indexes
+                .vector_indexes
+                .push(grafeo_common::memory::NamedMemory {
+                    name: named(label, property),
+                    bytes,
+                    item_count,
+                });
         }
         #[cfg(feature = "text-index")]
-        if counted {
-            for (label, property, bytes, item_count) in self.text_index_figures() {
-                indexes
-                    .text_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes,
-                        item_count,
-                    });
-            }
-        } else {
-            for (label, property, index) in self.text_index_entries() {
-                let index = index.read();
-                indexes
-                    .text_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes: index.heap_memory_bytes(),
-                        item_count: index.len(),
-                    });
-            }
+        for (label, property, bytes, item_count) in self.text_index_figures(counted) {
+            indexes
+                .text_indexes
+                .push(grafeo_common::memory::NamedMemory {
+                    name: named(label, property),
+                    bytes,
+                    item_count,
+                });
         }
     }
 

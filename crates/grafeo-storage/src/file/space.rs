@@ -28,6 +28,7 @@ use grafeo_common::utils::error::Error;
 ///     path: "people.grafeo".into(),
 ///     needed: 1988,
 ///     headroom: 1024,
+///     copy: 0,
 ///     available: 319,
 /// });
 /// let Error::Io(io) = &error else { panic!("an I/O error") };
@@ -40,11 +41,14 @@ pub struct InsufficientSpace {
     /// The database file.
     pub path: PathBuf,
     /// The free space the checkpoint may need, in bytes: the file's size
-    /// plus the headroom.
+    /// plus the headroom and the copy.
     pub needed: u64,
     /// The room, in bytes, a checkpoint leaves for the WAL beyond the file's
     /// size: one WAL segment of the configured size, or 0 without a WAL.
     pub headroom: u64,
+    /// The bytes of the copy it first keeps of a database an older release
+    /// wrote, 0 without one.
+    pub copy: u64,
     /// The free space the disk reported, in bytes.
     pub available: u64,
 }
@@ -63,6 +67,13 @@ impl std::fmt::Display for InsufficientSpace {
                 f,
                 ", plus {} bytes of room for one WAL segment",
                 self.headroom
+            )?;
+        }
+        if self.copy > 0 {
+            write!(
+                f,
+                ", plus {} bytes for the copy it keeps of the old database",
+                self.copy
             )?;
         }
         write!(f, "), and {} bytes are free", self.available)
@@ -198,11 +209,12 @@ mod tests {
     }
 
     #[test]
-    fn the_message_names_both_numbers_and_the_wal_headroom() {
+    fn the_message_names_every_number() {
         let message = InsufficientSpace {
             path: "people.grafeo".into(),
             needed: 1988,
             headroom: 1024,
+            copy: 88,
             available: 319,
         }
         .to_string();
@@ -212,6 +224,7 @@ mod tests {
             message.contains("1024 bytes of room for one WAL segment"),
             "{message}"
         );
+        assert!(message.contains("88 bytes for the copy"), "{message}");
     }
 
     /// Without a WAL there is no headroom, and the message names none.
@@ -221,6 +234,7 @@ mod tests {
             path: "people.grafeo".into(),
             needed: 1988,
             headroom: 0,
+            copy: 0,
             available: 319,
         }
         .to_string();

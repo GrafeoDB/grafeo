@@ -5,7 +5,9 @@
 //! that and a sample of the end's label (see `GraphStore::sampled_degree`). An
 //! unlabelled end has no nodes to sample, so its degree stays blind to direction, and
 //! a sample may miss a label's hubs: a slower plan, never other rows. The second stage
-//! reads the ends a hop reached, which is what a path through them meets.
+//! reads the ends a hop reached, which is what a path through them meets. Where a sample
+//! gives nothing since the lists are on file, the list lengths the file holds stand in
+//! (`GraphStore::saved_list_lengths`): a plan never loads them.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -103,8 +105,9 @@ impl HopDegrees {
     /// The degree at the far end of a hop from a node of `start_label`, over `direction` there and
     /// back, weighted by the edges that reach each end, so that a hub weighs what a walk back from
     /// it reads. When a sample of the source reaches nothing, as a hub among many starts leaves it,
-    /// the far side's lists of `far_label` tell instead. `None` for a store that cannot sample, or
-    /// past this plan's reads for it.
+    /// the far side's lists of `far_label` tell instead, and with lists on file the lengths of every
+    /// list, whatever its label. `None` for a store that cannot sample, or past this plan's reads
+    /// for it.
     pub(super) fn backward_degree(
         &self,
         start_label: Option<&str>,
@@ -130,7 +133,54 @@ impl HopDegrees {
         let degree =
             degree.or_else(|| sampler.far_walk_back_within(far_label?, types, back, &mut left));
         self.turn_reads_left.store(left, Ordering::Relaxed);
-        degree
+        degree.or_else(|| self.saved_walk_back(sampler.as_ref(), types, back))
+    }
+
+    /// [`backward_degree`](Self::backward_degree) by the list lengths the file holds: per type
+    /// the mean over the edges is the sum of the squares over their count, and the types add up.
+    /// `None` when the store gives no lengths.
+    fn saved_walk_back(
+        &self,
+        store: &dyn GraphStore,
+        types: &[&str],
+        back: Direction,
+    ) -> Option<f64> {
+        let (mut squares, mut edges) = (0.0, 0.0);
+        for edge_type in types {
+            // A type without lengths has no edge on file.
+            let lengths = store
+                .saved_list_lengths(edge_type, back)
+                .unwrap_or_default();
+            squares += lengths.squares as f64;
+            edges += self.edges_of(edge_type) as f64;
+        }
+        (squares > 0.0 && edges > 0.0).then(|| squares / edges * types.len() as f64)
+    }
+
+    /// The edges per node with one, of `edge_type` in `direction`, by the list lengths the file
+    /// holds (both ways added up for [`Direction::Both`]). `None` when the store gives none.
+    fn saved_degree(
+        &self,
+        store: &dyn GraphStore,
+        edge_type: &str,
+        direction: Direction,
+    ) -> Option<f64> {
+        let one_way = |direction| {
+            let lengths = store.saved_list_lengths(edge_type, direction)?;
+            Some(self.edges_of(edge_type) as f64 / lengths.lists.max(1) as f64)
+        };
+        match direction {
+            Direction::Both => Some(one_way(Direction::Outgoing)? + one_way(Direction::Incoming)?),
+            direction => one_way(direction),
+        }
+    }
+
+    /// The edges of `edge_type`, as counted.
+    fn edges_of(&self, edge_type: &str) -> u64 {
+        self.statistics
+            .edge_types
+            .get(edge_type)
+            .map_or(0, |edge_type| edge_type.edge_count)
     }
 
     /// Whether the store can read an equality's key from the key's column, and so without a row.
@@ -143,6 +193,7 @@ impl HopDegrees {
     /// The nodes with `labels` the index that serves them on `key` may find equal to `value`, and
     /// the entries their lists of `types` hold in `direction`, read up to `limit` candidates.
     /// Candidates may include values `=` tells apart, and entries removed ones, so it reads high.
+    /// Unknown while the index waits for its first use: a plan alone does not build it.
     pub(super) fn candidates_of(
         &self,
         labels: &[&str],
@@ -155,6 +206,9 @@ impl HopDegrees {
         let Some(store) = self.sampler.get() else {
             return Candidates::Unknown;
         };
+        if store.index_waits(labels, key) {
+            return Candidates::Unknown;
+        }
         let latest = grafeo_common::types::ReadView::latest();
         let nodes = match store.find_few_indexed_maybe_equal(labels, key, value, limit, latest) {
             Ok(Some(nodes)) => nodes,
@@ -296,22 +350,19 @@ impl HopDegrees {
             types
                 .iter()
                 .map(|edge_type| {
-                    let edges = self
-                        .statistics
-                        .edge_types
-                        .get(*edge_type)
-                        .map_or(0, |edge_type| edge_type.edge_count);
-                    let derived = edges as f64 / nodes as f64 * per_direction;
-                    // A 0 from part of a label may only have missed the nodes with
-                    // edges, and would price the hop as free.
-                    let sampled = label
-                        .zip(sampler)
-                        .and_then(|(label, sampler)| {
-                            sampler.sampled_degree(label, edge_type, direction)
-                        })
-                        .filter(|sampled| *sampled > 0.0 || nodes <= DEGREE_SAMPLE_NODES as u64);
+                    let derived = self.edges_of(edge_type) as f64 / nodes as f64 * per_direction;
+                    let Some((label, sampler)) = label.zip(sampler) else {
+                        return derived;
+                    };
+                    let known = match sampler.sampled_degree(label, edge_type, direction) {
+                        // A 0 from part of a label may only have missed the nodes with
+                        // edges, and would price the hop as free.
+                        Some(sampled) => (sampled > 0.0 || nodes <= DEGREE_SAMPLE_NODES as u64)
+                            .then_some(sampled),
+                        None => self.saved_degree(sampler, edge_type, direction),
+                    };
                     // A label's mean cannot exceed its share of the type's edges.
-                    sampled.map_or(derived, |sampled| sampled.min(derived))
+                    known.map_or(derived, |known| known.min(derived))
                 })
                 .sum(),
         )

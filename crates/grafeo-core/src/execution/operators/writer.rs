@@ -1110,7 +1110,7 @@ impl GraphWriter {
             Some(kept) => kept.append(chunk),
             None => chunk.clear(),
         }
-        Ok(())
+        after_data_write()
     }
 
     /// The recording, backend and row handling of a bulk write: `Some` when
@@ -1499,10 +1499,15 @@ fn record_applied(
         }
     };
     if changed {
-        grafeo_common::testing::commit_hook::run_after_data_write()
-            .map_err(|_| OperatorError::Execution("injected data-write failure".to_string()))?;
+        after_data_write()?;
     }
     Ok(changed)
+}
+
+/// Runs the hook a test armed for after a data write.
+fn after_data_write() -> Result<(), OperatorError> {
+    grafeo_common::testing::commit_hook::run_after_data_write()
+        .map_err(|_| OperatorError::Execution("injected data-write failure".to_string()))
 }
 
 /// The statement error of a write the graph's backend refused: a node

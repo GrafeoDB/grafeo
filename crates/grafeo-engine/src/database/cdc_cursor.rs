@@ -34,7 +34,7 @@ pub(crate) struct CdcCursor {
 }
 
 /// The path of the default consumer's cursor in `wal_dir`.
-fn default_path(wal_dir: &Path) -> PathBuf {
+pub(super) fn default_path(wal_dir: &Path) -> PathBuf {
     wal_dir.join(CdcCursorName::default().file_name())
 }
 

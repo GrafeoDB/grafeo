@@ -296,11 +296,13 @@ jobs:
           npx vitest run
 
   # The spec tests on the rdf persona (SPARQL, RDF terms), which the edge build
-  # above leaves out: without this job no WASM SPARQL case runs in CI. The edge
-  # job's size gate guards the browser bundle, so this build has none; its size
-  # is in the log.
+  # above leaves out: without this job no WASM SPARQL case runs in CI. Then the
+  # same tests on the full build, the only one with Cypher: the runner skips its
+  # tck value cases and Cypher round trips without it. The edge job's size gate
+  # guards the browser bundle, so these builds have none; their sizes are in the
+  # log.
   wasm-spec-rdf:
-    name: WASM Spec Tests (rdf)
+    name: WASM Spec Tests (rdf, full)
     needs: [rust-check, rust-spec]
     runs-on: ubuntu-latest
     steps:
@@ -328,6 +330,11 @@ jobs:
         run: |
           npm ci
           npx vitest run
+      - name: Build WASM (full)
+        run: bash scripts/build-wasm.sh --features full --no-size-gate
+      - name: Run spec tests (full)
+        working-directory: tests/spec/runners/wasm
+        run: npx vitest run
 
   # ── Full test matrices (gated by rust-check) ────────────────────
 

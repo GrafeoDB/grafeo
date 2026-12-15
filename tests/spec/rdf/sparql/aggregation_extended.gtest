@@ -366,3 +366,90 @@ tests:
     expect:
       rows:
         - [2, null, null]
+
+  # ---------------------------------------------------------------------------
+  # COUNT(DISTINCT *): the distinct solutions (11.2, 18.5.1.2)
+  # ---------------------------------------------------------------------------
+
+  - name: count_distinct_star_counts_each_solution_once
+    query: |
+      SELECT (COUNT(*) AS ?all) (COUNT(DISTINCT *) AS ?n) WHERE {
+        VALUES (?x ?y) { (1 "Alix") (1 "Alix") (1 "Gus") (2 "Gus") }
+      }
+    expect:
+      rows:
+        - [4, 3]
+
+  - name: count_distinct_star_tells_an_unbound_variable_from_a_bound_one
+    # Four solutions, one of them twice; the last one binds nothing.
+    query: |
+      SELECT (COUNT(DISTINCT *) AS ?n) WHERE {
+        VALUES (?x ?y) { (1 UNDEF) (1 1) (UNDEF 1) (1 UNDEF) (UNDEF UNDEF) }
+      }
+    expect:
+      rows:
+        - [4]
+
+  - name: count_distinct_star_compares_terms
+    # "1"^^xsd:integer, "01"^^xsd:integer and 1.0 are three terms of one value.
+    query: |
+      SELECT (COUNT(DISTINCT *) AS ?n) WHERE { VALUES ?x { 1 01 1.0 1 "1" } }
+    expect:
+      rows:
+        - [4]
+
+  - name: count_distinct_star_per_group_and_in_having_and_order_by
+    query: |
+      SELECT ?city (COUNT(DISTINCT *) AS ?n) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Alix") ("Berlin" "Mia") ("Berlin" "Gus") ("Prague" "Hans") ("Prague" "Jules") ("Prague" "Hans") ("Prague" "Butch") }
+      }
+      GROUP BY ?city
+      HAVING (COUNT(DISTINCT *) > 1)
+      ORDER BY DESC(COUNT(DISTINCT *))
+    expect:
+      ordered: true
+      columns: [city, n]
+      rows:
+        - [Prague, 3]
+        - [Berlin, 2]
+
+  - name: count_distinct_star_of_no_solution_is_zero
+    query: |
+      SELECT (COUNT(DISTINCT *) AS ?n) WHERE { VALUES ?x { } }
+    expect:
+      rows:
+        - [0]
+
+  - name: count_distinct_star_of_the_solution_without_a_variable_is_one
+    query: |
+      SELECT (COUNT(DISTINCT *) AS ?n) WHERE {}
+    expect:
+      rows:
+        - [1]
+
+  - name: count_distinct_star_does_not_count_by_blank_nodes_or_path_steps
+    # Both people live in Amsterdam, over two steps: one solution in ?c.
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          ex:alix ex:lives ex:h1 . ex:h1 ex:in "Amsterdam" .
+          ex:gus ex:lives ex:h2 . ex:h2 ex:in "Amsterdam" .
+        }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT (COUNT(*) AS ?all) (COUNT(DISTINCT *) AS ?n) WHERE { [] ex:lives/ex:in ?c }
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: count_distinct_star_over_a_sub_select_reads_what_it_selects
+    query: |
+      SELECT (COUNT(DISTINCT *) AS ?n) WHERE {
+        { SELECT (COUNT(?p) AS ?c) WHERE {
+            VALUES (?city ?p) { ("Amsterdam" "Alix") ("Prague" "Gus") ("Berlin" "Mia") }
+          } GROUP BY ?city }
+      }
+    expect:
+      rows:
+        - [1]

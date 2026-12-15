@@ -160,11 +160,13 @@ fn on_the_shelf() -> GrafeoDB {
 fn on_a_store_of_its_own(indexed: Option<&str>) -> GrafeoDB {
     let store = Arc::new(RowGroupStore::new());
     if let Some(property) = indexed {
-        store.add_text_index(
-            "Person",
-            property,
-            Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default()))),
-        );
+        store
+            .add_text_index(
+                "Person",
+                property,
+                Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default()))),
+            )
+            .unwrap();
     }
     let db = GrafeoDB::with_store(store as Arc<dyn GraphBackend>, Config::in_memory()).unwrap();
     db.execute(

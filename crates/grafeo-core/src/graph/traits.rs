@@ -39,6 +39,34 @@ pub type Labels = grafeo_common::change::Labels;
 /// is read whole, so its 0 is known, where a larger label's may be a sample that missed.
 pub const DEGREE_SAMPLE_NODES: usize = 256;
 
+/// How the edges of a type spread over the nodes at one end: what a hop over them costs, without
+/// a list read (see [`GraphStore::saved_list_lengths`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListLengths {
+    /// The nodes with such an edge.
+    pub lists: u64,
+    /// The sum of the squares of how many each has: a walk from the end of each edge reads as
+    /// many.
+    pub squares: u64,
+}
+
+impl ListLengths {
+    /// Of one node with `length` edges, at least one.
+    pub(crate) fn of_list(length: usize) -> Self {
+        let length = length as u64;
+        Self {
+            lists: 1,
+            squares: length.saturating_mul(length),
+        }
+    }
+
+    /// Adds `other`, of other nodes.
+    pub(crate) fn add(&mut self, other: Self) {
+        self.lists = self.lists.saturating_add(other.lists);
+        self.squares = self.squares.saturating_add(other.squares);
+    }
+}
+
 /// [`GraphStore::common_edges`] from the two lists: a store that cannot intersect
 /// them where they lie.
 pub(crate) fn common_edges_by_lists(
@@ -953,6 +981,25 @@ pub trait GraphStore: Send + Sync {
         self.has_property_index(property)
     }
 
+    /// Whether the index a lookup of `property` among nodes with each of `labels` reads (see
+    /// [`index_serves`](Self::index_serves)) waits for its first use, which builds it: a caller
+    /// that only plans then asks it nothing. `false` for a store that builds each index when it
+    /// is made.
+    fn index_waits(&self, _labels: &[&str], _property: &str) -> bool {
+        false
+    }
+
+    /// Builds the index a lookup of `property` among nodes with each of `labels` reads, if it
+    /// [waits](Self::index_waits) for its first use: for a caller that cannot do without it, where
+    /// a lookup reads the rows instead.
+    ///
+    /// # Errors
+    ///
+    /// The build's error, after which the index waits again.
+    fn require_index(&self, _labels: &[&str], _property: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether [`key_column_group`](Self::key_column_group) answers.
     fn reads_key_columns(&self) -> bool {
         false
@@ -993,6 +1040,15 @@ pub trait GraphStore: Send + Sync {
         _back: Direction,
         _budget: &mut u64,
     ) -> Option<f64> {
+        None
+    }
+
+    /// How the edges of `edge_type` spread over the nodes they leave (`Outgoing`), they reach
+    /// (`Incoming`), or both added up, as the database file says: for the planner where a sample
+    /// gives nothing since the lists are on file. An estimate: of the last checkpoint, with the
+    /// edges only the history holds. `None` when every list is in memory, for a type without an
+    /// edge there, and for a store without a file.
+    fn saved_list_lengths(&self, _edge_type: &str, _direction: Direction) -> Option<ListLengths> {
         None
     }
 

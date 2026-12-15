@@ -515,7 +515,7 @@ impl<S: CatalogStore> CatalogSection<S> {
     }
 
     /// The index definitions of every graph that the last load read, for the
-    /// loader to build once the data is in (the catalog holds only their
+    /// loader to put in once the data is in (the catalog holds only their
     /// names).
     pub(crate) fn take_loaded_indexes(&mut self) -> Vec<GraphIndexes> {
         std::mem::take(&mut self.loaded_indexes)
@@ -1218,7 +1218,7 @@ impl<S: CatalogStore> Section for CatalogSection<S> {
             rest = &rest[read..];
         }
 
-        // The indexes are built by the loader once the data is in.
+        // The indexes are put in by the loader once the data is in.
         self.loaded_indexes = if rest.is_empty() {
             let root = snapshot.indexes.into_graph();
             if root.is_empty() {
@@ -1593,13 +1593,14 @@ mod tests {
     #[test]
     fn indexes_of_every_graph_round_trip() {
         let section = make_section();
-        section.store.create_property_index("id");
+        section.store.create_property_index("id").unwrap();
         section.store.create_graph("model").unwrap();
         section
             .store
             .graph("model")
             .unwrap()
-            .create_property_index("key");
+            .create_property_index("key")
+            .unwrap();
         let label = section.catalog.get_or_create_label("File");
         let size = section.catalog.get_or_create_property_key("size");
         section
@@ -1654,13 +1655,14 @@ mod tests {
                 kind: ConstraintType::Unique,
             })
             .unwrap();
-        section.store.create_property_index("valuation");
+        section.store.create_property_index("valuation").unwrap();
         section.store.create_graph("Raviga").unwrap();
         section
             .store
             .graph("Raviga")
             .unwrap()
-            .create_property_index("term sheet");
+            .create_property_index("term sheet")
+            .unwrap();
         let bytes = section.serialize().unwrap();
         let load = |data: &[u8]| {
             let mut loaded = make_section();
@@ -1896,7 +1898,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        section.store.create_property_index("name");
+        section.store.create_property_index("name").unwrap();
         let label = catalog.get_or_create_label("City");
         let name = catalog.get_or_create_property_key("name");
         for (index, index_type) in [
@@ -2157,45 +2159,53 @@ mod tests {
 
         section.store.create_graph("model").unwrap();
         let model = section.store.graph("model").unwrap();
-        model.create_property_index("key");
+        model.create_property_index("key").unwrap();
         #[cfg(feature = "vector-index")]
         {
             use grafeo_core::index::vector::{DistanceMetric, QuantizationType};
-            section.store.add_vector_index(
-                "Doc",
-                "emb",
-                Arc::new(crate::database::Open::build_vector_index(
-                    3,
-                    DistanceMetric::Cosine,
-                    Some(19),
-                    Some(88),
-                    QuantizationType::None,
-                    0,
-                )),
-            );
-            model.add_vector_index(
-                "Page",
-                "emb",
-                Arc::new(crate::database::Open::build_vector_index(
-                    16,
-                    DistanceMetric::Euclidean,
-                    None,
-                    None,
-                    QuantizationType::Product { num_subvectors: 8 },
-                    0,
-                )),
-            );
+            section
+                .store
+                .add_vector_index(
+                    "Doc",
+                    "emb",
+                    Arc::new(crate::database::Open::build_vector_index(
+                        3,
+                        DistanceMetric::Cosine,
+                        Some(19),
+                        Some(88),
+                        QuantizationType::None,
+                        0,
+                    )),
+                )
+                .unwrap();
+            model
+                .add_vector_index(
+                    "Page",
+                    "emb",
+                    Arc::new(crate::database::Open::build_vector_index(
+                        16,
+                        DistanceMetric::Euclidean,
+                        None,
+                        None,
+                        QuantizationType::Product { num_subvectors: 8 },
+                        0,
+                    )),
+                )
+                .unwrap();
         }
         #[cfg(feature = "text-index")]
-        section.store.add_text_index(
-            "Doc",
-            "body",
-            Arc::new(parking_lot::RwLock::new(
-                grafeo_core::index::text::InvertedIndex::new(
-                    grafeo_core::index::text::BM25Config::default(),
-                ),
-            )),
-        );
+        section
+            .store
+            .add_text_index(
+                "Doc",
+                "body",
+                Arc::new(parking_lot::RwLock::new(
+                    grafeo_core::index::text::InvertedIndex::new(
+                        grafeo_core::index::text::BM25Config::default(),
+                    ),
+                )),
+            )
+            .unwrap();
     }
 
     /// Loads the catalog section of `image` into a new catalog.
@@ -2379,13 +2389,14 @@ mod tests {
                 let label = catalog.get_or_create_label(name);
                 let key = catalog.get_or_create_property_key("key");
                 catalog.create_index(&format!("{name}_index"), label, key, IndexType::Hash);
-                section.store.create_property_index(name);
+                section.store.create_property_index(name).unwrap();
                 section.store.create_graph(name).unwrap();
                 section
                     .store
                     .graph(name)
                     .unwrap()
-                    .create_property_index(name);
+                    .create_property_index(name)
+                    .unwrap();
             }
             chunks_of(&MemoryImage::from_sections(&[&section]).unwrap())
         };

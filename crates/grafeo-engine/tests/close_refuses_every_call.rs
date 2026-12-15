@@ -453,18 +453,18 @@ fn a_session_held_past_the_drop_reads_on_and_keeps_the_file_until_it_drops() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dropped.grafeo");
     people(Some(&path)).close().unwrap();
-    // Reopened, so its parts are read from the file.
+    // Reopened, so its parts are read from the file, at the read after the drop.
     let db = GrafeoDB::open(&path).unwrap();
     let session = db.session();
     #[cfg(feature = "testing-residency")]
-    let store = db.store().unwrap();
-    drop(db);
-    #[cfg(feature = "testing-residency")]
     {
-        // The database keeps history, so its groups go to the file whole.
-        assert!(store.drop_every_part() > 0, "the parts go to the file");
-        drop(store);
+        let parts = db.store().unwrap().part_refs();
+        assert!(
+            !parts.is_empty() && parts.iter().all(|part| !part.resident),
+            "{parts:?}"
+        );
     }
+    drop(db);
 
     let names = session.execute(READ).unwrap();
     assert_eq!(names.rows().len(), 2, "the held session reads on");
@@ -542,6 +542,67 @@ fn what_close_revokes_holds_nothing_past_it() {
             &format!("{what}: a call while the file is open again"),
         );
         reopened.close().unwrap();
+    }
+}
+
+/// A closed database holds nothing of its file: another file replaces it while the database, a
+/// session, a stream and a result are still held, as a program that swaps in a rebuilt file does.
+/// Windows refuses that while anyone has the file open or mapped. Just created or reopened,
+/// read-only too, queried or not.
+#[test]
+fn a_closed_database_s_file_is_replaced_while_its_handles_are_held() {
+    type Open = fn(&Path) -> Result<GrafeoDB>;
+    let opens: [(&str, Open); 3] = [
+        ("created", |path| {
+            std::fs::remove_file(path).unwrap();
+            Ok(people(Some(path)))
+        }),
+        ("reopened", |path| GrafeoDB::open(path)),
+        ("reopened read-only", |path| GrafeoDB::open_read_only(path)),
+    ];
+    for (what, open) in opens {
+        for queried in [false, true] {
+            let what = format!("{what}, queried {queried}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("live.grafeo");
+            people(Some(&path)).close().unwrap();
+            let rebuilt = dir.path().join("rebuilt.grafeo");
+            let other = GrafeoDB::open(&rebuilt).unwrap();
+            other.execute("INSERT (:Person {name: 'Mia'})").unwrap();
+            other.close().unwrap();
+
+            let db = open(&path).unwrap();
+            let session = db.session();
+            let held = queried.then(|| {
+                (
+                    db.execute("MATCH (p:Person) RETURN p").unwrap(),
+                    session.execute_streaming_owned(STREAMED).unwrap(),
+                )
+            });
+            db.close().unwrap();
+            // Opened for itself alone: a handle left open anywhere refuses it. A rename alone
+            // would pass over one, where `os.replace` in Python does not.
+            #[cfg(windows)]
+            for file in [&path, &rebuilt] {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(file)
+                    .unwrap_or_else(|error| panic!("{what}: {} is held: {error}", file.display()));
+            }
+            std::fs::rename(&rebuilt, &path)
+                .unwrap_or_else(|error| panic!("{what}: replacing the file: {error}"));
+
+            let names = GrafeoDB::open(&path).unwrap().execute(READ).unwrap();
+            assert_eq!(
+                names.rows(),
+                [vec![grafeo_common::types::Value::from("Mia")]],
+                "{what}: the file that took its place"
+            );
+            assert_closed(session.execute(READ), &what);
+            drop((held, other));
+        }
     }
 }
 

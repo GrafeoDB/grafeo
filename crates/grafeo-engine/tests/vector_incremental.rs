@@ -484,7 +484,8 @@ fn every_engine_index_draws_levels_with_the_default_seed() {
 }
 
 /// A value that is not a vector leaves its node out of the index across a reopen, and a vector
-/// written after the reopen brings it back: the index an open builds skips what a write skips.
+/// written after the reopen brings it back: the index built from the rows skips what a write
+/// skips.
 #[test]
 fn a_placeholder_stays_out_of_the_index_across_a_reopen() {
     let dir = tempfile::tempdir().unwrap();

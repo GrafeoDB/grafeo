@@ -1,8 +1,10 @@
 //! Degrees of a label's nodes, read from a sample and cached, for the planner.
 //!
 //! A sample reads the committed state only, so a plan does not depend on who plans
-//! first, and it is a function of the data only: the same ranks on every platform,
-//! whichever chunks are resident. It costs no write and no file format.
+//! first, and what it reads is a function of the data only: the same ranks on every
+//! platform. A sample never loads a part: while one it needs is only on file there is
+//! none, so a plan can depend on which parts are in memory, the rows never do. It costs
+//! no write and no file format.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +16,7 @@ use parking_lot::Mutex;
 
 use super::RowGroupStore;
 use crate::graph::Direction;
-use crate::graph::traits::{DEGREE_SAMPLE_NODES, GraphStore};
+use crate::graph::traits::DEGREE_SAMPLE_NODES;
 
 /// The most nodes a sample reads. A label of at most this many is read whole.
 const SAMPLE_NODES: usize = DEGREE_SAMPLE_NODES;
@@ -457,7 +459,11 @@ impl RowGroupStore {
             Some(label) => self.sample_of_label(label, view)?,
             // No label: every node is a start, sampled from the list of them.
             None => {
-                let nodes = self.node_ids(view).ok()?;
+                let nodes = self
+                    .inner
+                    .read()
+                    .visible_node_ids(super::Read::view(view))
+                    .ok()?;
                 if nodes.len() <= SAMPLE_NODES {
                     (nodes, true)
                 } else {
@@ -538,7 +544,7 @@ impl RowGroupStore {
 
     /// How many edges `node` has of `types`, and the reads that took: a list longer than
     /// `within` is not gone through, and counts as the entries it holds. A store that keeps
-    /// no list to read counts them all, as one read.
+    /// no list to read counts them all, as one read. `None` when a part it reads is on file.
     fn count_within(
         &self,
         node: NodeId,
@@ -547,15 +553,22 @@ impl RowGroupStore {
         within: u64,
         view: ReadView,
     ) -> Option<(u64, u64)> {
-        let entries = self
-            .inner
-            .read()
-            .entries_of_types_at_most(node, direction, types, super::Read::view(view))
+        let inner = self.inner.read();
+        let read = super::Read::view(view);
+        let entries = inner
+            .entries_of_types_at_most(node, direction, types, read)
             .ok()?;
         match entries.map(|entries| entries as u64) {
             Some(entries) if entries > within => Some((entries, 1)),
             entries => {
-                let count = self.count_edges(node, direction, types, &[], view).ok()? as u64;
+                let ids = inner.type_ids(types);
+                let count = if ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+                    0
+                } else {
+                    inner
+                        .count_seen(node, direction, ids.as_deref(), &[], read)
+                        .ok()? as u64
+                };
                 Some((count, entries.unwrap_or(1).max(1)))
             }
         }

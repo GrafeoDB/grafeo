@@ -1847,8 +1847,8 @@ impl super::Planner {
     /// The nodes an index lookup finds that `=` may find equal to `value`
     /// under the query's temporal comparison (see [`equality_probes`]), each
     /// once and ascending, through the indexes on `labels` (see
-    /// [`find_through_label_indexes`]); `None` without an index to read, or when no set of
-    /// lookups covers them.
+    /// [`find_through_label_indexes`]); `None` without an index to read, when no set of
+    /// lookups covers them, or for a plan never run whose index waits for its first use.
     fn find_maybe_equal(
         &self,
         labels: &[String],
@@ -1858,6 +1858,12 @@ impl super::Planner {
         let Some(probes) = equality_probes(value, self.session_context.temporal_comparison) else {
             return Ok(None);
         };
+        let waits = |labels: &[&str]| self.store.index_waits(labels, property);
+        if self.delivery == super::Delivery::Never
+            && (labels.is_empty() && waits(&[]) || labels.iter().any(|label| waits(&[label])))
+        {
+            return Ok(None);
+        }
         let mut found = Vec::new();
         for probe in probes {
             let Some(ids) = find_through_label_indexes(
@@ -2757,7 +2763,7 @@ impl super::Planner {
 
 /// What a variable is bound to, as far as zone-map pruning can prove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BindingKind {
+pub(super) enum BindingKind {
     Node,
     Edge,
 }
@@ -2770,7 +2776,7 @@ enum BindingKind {
 /// anything below a mutation, because values written earlier in the query are
 /// not in the store's zone maps when the plan is built. Callers must treat
 /// `None` as "do not prune".
-fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
+pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
     match op {
         LogicalOperator::NodeScan(scan) => {
             if scan.variable == variable {
@@ -2786,7 +2792,8 @@ fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
                 return Some(BindingKind::Node);
             }
             if expand.edge_variable.as_deref() == Some(variable) {
-                // A variable-length expand binds a list of edges.
+                // A variable-length expand binds a list of edges, and a
+                // questioned edge may be null.
                 let single_hop =
                     !expand.quantified && expand.min_hops == 1 && expand.max_hops == Some(1);
                 return single_hop.then_some(BindingKind::Edge);

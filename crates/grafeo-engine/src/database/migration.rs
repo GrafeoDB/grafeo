@@ -108,10 +108,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use grafeo_common::grafeo_warn;
+use grafeo_common::storage::{ImageSource, SectionType};
 use grafeo_common::testing::child_process;
 use grafeo_common::testing::crash::maybe_crash;
 use grafeo_common::testing::pause::maybe_pause;
 use grafeo_common::utils::error::{Error, Result};
+use grafeo_core::graph::rowgroup::section::LPG_SECTION_VERSION;
 use grafeo_storage::file::detect::{
     OnDisk, detect, migrate_lock_path, migrating_path, pre_06_path, sidecar_wal_path,
 };
@@ -1048,86 +1050,268 @@ fn lock_shared(path: &Path) -> Result<SharedLock> {
 #[cfg(feature = "triple-store")]
 pub(super) const KEPT_BETA_SUFFIX: &str = ".pre-0.6.0";
 
-/// Keeps a copy of a 0.6.0-beta.1 database file, and of its sidecar WAL, as
-/// `<path>.pre-0.6.0` (and `<path>.pre-0.6.0.wal`), before its open rewrites
-/// its RDF sections in the current version (a checkpoint right after it
-/// loads them). Each is copied to `<copy>.partial`, synced and renamed, so a
-/// kept copy is always whole; one that exists is never replaced (an open cut
-/// off before its checkpoint made it, and the file is as it was).
-///
-/// The open holds the database's exclusive lock through `file`: nothing
-/// writes the file or its WAL meanwhile, and the file is read through that
-/// handle (Windows refuses a read through another one while the lock is
-/// held).
+/// The suffix of the copy kept of a file whose graph section an older
+/// release wrote, which the first checkpoint writes in the current version:
+/// `<path>.pre-0.6.4`.
+const KEPT_GRAPH_SUFFIX: &str = ".pre-0.6.4";
+
+/// Keeps a copy of the database in `file` before the first checkpoint that
+/// writes its graph section in the current version, which the releases before
+/// 0.6.4 cannot read: see [`keep_copy`]. Does nothing once the active image
+/// is a current one, nor for a database this release created.
 ///
 /// # Errors
 ///
-/// Returns an error if a file cannot be copied, synced or renamed.
-#[cfg(feature = "triple-store")]
+/// As [`keep_copy`], and an error when the active image cannot be read.
 pub(super) fn keep_copy_before_upgrade(file: &GrafeoFileManager) -> Result<()> {
-    let path = file.path();
-    let kept = with_suffix(path, KEPT_BETA_SUFFIX);
-    // The WAL first: a kept file without its WAL would lack the commits
-    // after its last checkpoint.
-    for (from, to) in [
-        (sidecar_wal_path(path), sidecar_wal_path(&kept)),
-        (path.to_path_buf(), kept.clone()),
-    ] {
-        if !exists(&from)? || exists(&to)? {
-            continue;
-        }
-        let partial = with_suffix(&to, ".partial");
-        let copied = if from == path {
-            file.copy_to(&partial)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        } else {
-            copy_synced(&from, &partial).map_err(|error| error.to_string())
-        };
-        if let Err(error) = copied {
-            let _ = if partial.is_dir() {
-                fs::remove_dir_all(&partial)
-            } else {
-                fs::remove_file(&partial)
-            };
-            return Err(Error::Internal(format!(
-                "cannot keep a copy of {} as {}: {error}",
-                from.display(),
-                to.display()
-            )));
-        }
-        rename(&partial, &to, "upgrade:kept")?;
-        sync_parent_dir(&to)?;
+    let (version, kept_at_open) = file.read_image(|image| {
+        #[cfg(feature = "triple-store")]
+        let kept_at_open = super::sections::holds_beta_rdf_sections(image);
+        #[cfg(not(feature = "triple-store"))]
+        let kept_at_open = false;
+        Ok((graph_section_version(image), kept_at_open))
+    })?;
+    if version == Some(LPG_SECTION_VERSION) || kept_at_open {
+        return Ok(());
     }
+    // Never checkpointed: an older release's only when it left commits.
+    if version.is_none() && older_log(file)?.is_empty() {
+        return Ok(());
+    }
+    keep_copy_of_this_state(file, KEPT_GRAPH_SUFFIX)
+}
+
+/// Keeps the database in `file` as an older release left it, as
+/// [`keep_copy`] does, unless a copy of exactly this state is kept already:
+/// the same database, image and older WAL (its files and their lengths), as a
+/// retry after a failed first checkpoint finds it. A copy is never replaced:
+/// one of another state (another database put at the path, or this one after
+/// the older release went on) stays, and this copy goes to the first free
+/// `<path><suffix>.1`, `.2`, and so on. A suffix is free without its file; a
+/// kept WAL there without its file is a copy a crash cut off, made again.
+///
+/// # Errors
+///
+/// As [`keep_copy`].
+fn keep_copy_of_this_state(file: &GrafeoFileManager, suffix: &str) -> Result<()> {
+    let path = file.path();
+    let log = older_log(file)?;
+    let mut others = Vec::new();
+    let kept = loop {
+        let kept = match others.len() {
+            0 => with_suffix(path, suffix),
+            n => with_suffix(path, &format!("{suffix}.{n}")),
+        };
+        if !exists(&kept)? {
+            break kept;
+        }
+        if holds_this_state(file, &kept, &log) {
+            return Ok(());
+        }
+        others.push(kept);
+    };
+    write_copy(file, &kept, &log)?;
+    let others: Vec<String> = others
+        .iter()
+        .map(|other| other.display().to_string())
+        .collect();
     grafeo_info!(
-        "{} holds RDF sections of 0.6.0-beta.1: the open writes them in the current version, \
-         and keeps the old file as {}",
+        "{} was written by an older release: from its next checkpoint on it is in the current \
+         format, and the old database is kept as {}{}",
+        path.display(),
+        kept.display(),
+        if others.is_empty() {
+            String::new()
+        } else {
+            format!(" (the copies of other states stay: {})", others.join(", "))
+        }
+    );
+    Ok(())
+}
+
+/// Whether `kept` holds the state of `file` that [`keep_copy`] copies: the
+/// same database and image, and a kept WAL of the files of `log` with their
+/// lengths. A copy that cannot be read holds another state.
+fn holds_this_state(file: &GrafeoFileManager, kept: &Path, log: &[PathBuf]) -> bool {
+    let same_image = GrafeoFileManager::read_identity(kept)
+        .is_ok_and(|(id, header)| id == file.database_id() && header == file.active_header());
+    same_image && holds_files(&sidecar_wal_path(kept), log).unwrap_or(false)
+}
+
+/// Whether the directory `dir` holds files of the names and lengths of
+/// `files` and nothing else, or does not exist when `files` is empty.
+fn holds_files(dir: &Path, files: &[PathBuf]) -> std::io::Result<bool> {
+    if files.is_empty() {
+        return Ok(!dir.try_exists()?);
+    }
+    let mut want = files
+        .iter()
+        .map(|file| {
+            Ok((
+                file.file_name().map(ToOwned::to_owned),
+                fs::metadata(file)?.len(),
+            ))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut found = fs::read_dir(dir)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((Some(entry.file_name()), entry.metadata()?.len()))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    want.sort();
+    found.sort();
+    Ok(want == found)
+}
+
+/// The version of the graph section of `image`, `None` without one.
+pub(super) fn graph_section_version(image: &dyn ImageSource) -> Option<u8> {
+    image
+        .section_source(SectionType::LpgStore)
+        .map(|section| section.section_version())
+}
+
+/// The files of the sidecar WAL of `file` that hold what an older release
+/// wrote after the active image: its segments up to the first one of this
+/// release, or a WAL of the first format whole (no release since writes one;
+/// the releases that did, 0.5.x and 0.6.0-beta.1, put only files there, the
+/// log files and `checkpoint.meta`).
+///
+/// A segment of this release ends the list: segments an older release wrote
+/// after it (this release left without a checkpoint, then the older one did
+/// too) stay in the live database only, since a copy without the segment
+/// before them would have a gap in its log.
+///
+/// # Errors
+///
+/// An error when the WAL cannot be listed or a segment cannot be read.
+fn older_log(file: &GrafeoFileManager) -> Result<Vec<PathBuf>> {
+    #[cfg(feature = "wal")]
+    {
+        let dir = file.sidecar_wal_path();
+        if exists(&dir)? && super::Open::holds_first_format_wal(&dir)? {
+            return fs::read_dir(&dir)?.map(|entry| Ok(entry?.path())).collect();
+        }
+        let image_end = file.active_header().checkpoint_lsn;
+        Ok(grafeo_storage::wal::older_release_segments(
+            &dir, image_end,
+        )?)
+    }
+    // A build without the `wal` feature opens no database whose WAL holds
+    // commits.
+    #[cfg(not(feature = "wal"))]
+    {
+        let _ = file;
+        Ok(Vec::new())
+    }
+}
+
+/// Keeps the database in `file` as an older release left it: the file as
+/// `<path><suffix>`, and what that release wrote to the sidecar WAL since its
+/// image ([`older_log`]) as `<path><suffix>.wal`, or no WAL without any. For
+/// a caller about to write the file in a format that release cannot read.
+///
+/// Each is copied to `<copy>.partial`, synced and renamed, the WAL first: the
+/// kept file says that the copy is whole. One that exists is never replaced,
+/// and a kept WAL without its file is a copy a crash cut off, made again.
+///
+/// The file is read through `file` (Windows refuses a read through another
+/// handle while its lock is held). It does not change meanwhile: the caller
+/// holds the checkpoint guard, or the database is still opening. Commits may
+/// go on, into WAL segments this does not copy.
+///
+/// # Errors
+///
+/// `InsufficientSpace` (in `grafeo_storage::file`) without room for the copy
+/// and the checkpoint after it, before anything is written; an error if a
+/// file cannot be copied, synced, renamed or removed.
+#[cfg(feature = "triple-store")]
+pub(super) fn keep_copy(file: &GrafeoFileManager, suffix: &str) -> Result<()> {
+    let path = file.path();
+    let kept = with_suffix(path, suffix);
+    if exists(&kept)? {
+        return Ok(());
+    }
+    write_copy(file, &kept, &older_log(file)?)?;
+    grafeo_info!(
+        "{} was written by an older release: from its next checkpoint on it is in the current \
+         format, and the old database is kept as {}",
         path.display(),
         kept.display()
     );
     Ok(())
 }
 
-/// Copies the file or directory `from` to `to`, each file synced (a sidecar
-/// WAL is a directory of segment files). A `to` left by an earlier cut-off
-/// copy is replaced.
-#[cfg(feature = "triple-store")]
-fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
-    if from.is_dir() {
-        if to.exists() {
-            fs::remove_dir_all(to)?;
-        }
-        fs::create_dir_all(to)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            copy_synced(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        fs::copy(from, to)?;
-        // Windows syncs (FlushFileBuffers) only through a writable handle.
-        OpenOptions::new().write(true).open(to)?.sync_all()
+/// Writes the copy [`keep_copy`] keeps to `kept`: the file and the files of
+/// `log`, the older release's WAL, as `kept`'s WAL.
+///
+/// # Errors
+///
+/// As [`keep_copy`].
+fn write_copy(file: &GrafeoFileManager, kept: &Path, log: &[PathBuf]) -> Result<()> {
+    let path = file.path();
+    let mut length = file.file_size()?;
+    for segment in log {
+        length = length.saturating_add(fs::metadata(segment)?.len());
     }
+    file.check_checkpoint_space_with(length)?;
+    let kept_wal = sidecar_wal_path(kept);
+    if exists(&kept_wal)? {
+        fs::remove_dir_all(&kept_wal).map_err(|error| {
+            Error::Internal(format!("cannot remove {}: {error}", kept_wal.display()))
+        })?;
+    }
+    if !log.is_empty() {
+        copy_in_place(&sidecar_wal_path(path), &kept_wal, |partial| {
+            copy_files(log, partial).map_err(|error| error.to_string())
+        })?;
+    }
+    copy_in_place(path, kept, |partial| {
+        file.copy_to(partial)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Makes `to`, a copy of `from`, whole or not at all: `copy` writes it as
+/// `<to>.partial`, which is then renamed. What a cut-off copy left there is
+/// replaced, and what a failed one wrote is removed.
+fn copy_in_place(
+    from: &Path,
+    to: &Path,
+    copy: impl FnOnce(&Path) -> std::result::Result<(), String>,
+) -> Result<()> {
+    let partial = with_suffix(to, ".partial");
+    if let Err(error) = copy(&partial) {
+        let _ = if partial.is_dir() {
+            fs::remove_dir_all(&partial)
+        } else {
+            fs::remove_file(&partial)
+        };
+        return Err(Error::Internal(format!(
+            "cannot keep a copy of {} as {}: {error}",
+            from.display(),
+            to.display()
+        )));
+    }
+    rename(&partial, to, "upgrade:kept")?;
+    sync_parent_dir(to)
+}
+
+/// Copies `files` into the new directory `to`, each synced, in the place of
+/// one already there.
+fn copy_files(files: &[PathBuf], to: &Path) -> Result<()> {
+    if to.exists() {
+        fs::remove_dir_all(to)?;
+    }
+    fs::create_dir_all(to)?;
+    for file in files {
+        let copy = to.join(file.file_name().unwrap_or_default());
+        fs::copy(file, &copy)?;
+        // Windows syncs (FlushFileBuffers) only through a writable handle.
+        OpenOptions::new().write(true).open(&copy)?.sync_all()?;
+    }
+    sync_parent_dir(&to.join("wal"))
 }
 
 /// Removes the image of a migration that failed. Best effort: the error that

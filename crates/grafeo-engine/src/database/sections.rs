@@ -44,6 +44,10 @@ pub(super) struct CheckpointSources {
     /// How much WAL a checkpoint keeps for the backup cursor at most.
     #[cfg(all(feature = "wal", feature = "grafeo-file"))]
     pub wal_retention: Arc<super::wal_retention::WalRetention>,
+    /// Whether the checkpoint is `compact()`'s, whose image holds nothing
+    /// that is deleted and past the history.
+    #[cfg(feature = "grafeo-file")]
+    pub compacts: bool,
 }
 
 impl CheckpointSources {
@@ -95,7 +99,7 @@ impl CheckpointSources {
     /// The sections hold the committed state, also while transactions are
     /// open (the hold also holds their writes and rollbacks): the catalog
     /// section, which reads the root's named graphs and index definitions,
-    /// and the LPG section of version 4, written at the checkpoint's epoch
+    /// and the LPG section of version 5, written at the checkpoint's epoch
     /// as a reader at it sees each row of every graph, so it needs neither
     /// the open transactions' change sets nor a committed copy. A database
     /// that keeps history writes it from its history floor, the oldest epoch
@@ -105,8 +109,8 @@ impl CheckpointSources {
     /// until the sections are written: a collect waits for no commit hold
     /// (`gc()`), so without the pin it could drop what the LPG section still
     /// has to write. `None` writes the state at `epoch` only. No vector or text index section is built
-    /// here: the indexes take what transactions write as they write it, the
-    /// load builds them from the rows (see
+    /// here: the indexes take what transactions write as they write it, their
+    /// first use after a load builds them from the rows (see
     /// `row_group_sections::load_row_group_sections`), and a checkpoint saves
     /// the vector indexes from its snapshot (`snapshot`).
     ///
@@ -270,7 +274,12 @@ impl CheckpointSources {
         let lpg = Arc::new(if copy {
             CheckpointSnapshot::take_copy(&self.store, epoch, history_from)
         } else {
-            CheckpointSnapshot::take(&self.store, epoch, history_from)
+            let snapshot = CheckpointSnapshot::take(&self.store, epoch, history_from);
+            if self.compacts {
+                snapshot.with_history_anew()
+            } else {
+                snapshot
+            }
         });
         for section in self.sections_at(commits, epoch, history_from.map(|_| &pin))? {
             match section.section_type() {
@@ -315,6 +324,7 @@ impl CheckpointSources {
             held: held_count,
             context: self.context(epoch),
             lpg,
+            compacts: self.compacts,
             _pin: pin,
         })
     }
@@ -334,6 +344,8 @@ pub(super) struct CheckpointImage {
     pub context: super::flush::FlushContext,
     /// The LPG section's snapshot.
     pub lpg: Arc<CheckpointSnapshot>,
+    /// See [`CheckpointSources::compacts`].
+    pub compacts: bool,
     _pin: crate::transaction::ReadPin,
 }
 
@@ -484,62 +496,20 @@ impl grafeo_common::storage::SectionSink for ReusingSink<'_> {
     }
 }
 
-// What loading leaves for [`GrafeoDB::finish_load`](super::GrafeoDB) to do
-/// once the database is built.
+/// What the load of an image's sections leaves for the open.
 #[derive(Default)]
 pub(crate) struct LoadedSections {
-    /// Vector and text indexes the WAL replay put, built from the data once
-    /// the database is built (the sections' own are built at the load).
-    unbuilt: Vec<GraphIndexes>,
     /// The history the image holds (its `TIME_INDEX` section), `None` for a
     /// database that keeps none.
-    history: Option<crate::transaction::HistoryImage>,
-    /// Whether the load built a vector index from the rows that the image
-    /// did not give (#711): the next checkpoint saves it, so an open that
-    /// completes counts it as a change.
+    pub(super) history: Option<crate::transaction::HistoryImage>,
+    /// What the store holds otherwise than the image, each as the open warns
+    /// of it: the next checkpoint writes it, so an open that completes counts
+    /// a change.
     #[cfg_attr(
         not(feature = "grafeo-file"),
-        expect(
-            dead_code,
-            reason = "only a database with a file has a checkpoint to save the index"
-        )
+        expect(dead_code, reason = "only an open of a file repairs it")
     )]
-    built_unsaved: bool,
-}
-
-impl LoadedSections {
-    /// The vector and text indexes left to build once the database is
-    /// built: WAL replay adds those its records put, and removes those its
-    /// records drop (or whose graph they drop).
-    #[cfg(any(feature = "wal", feature = "grafeo-file"))]
-    pub(super) fn unbuilt_mut(&mut self) -> &mut Vec<GraphIndexes> {
-        &mut self.unbuilt
-    }
-
-    /// Whether the load built a vector index the image did not give.
-    #[cfg(feature = "grafeo-file")]
-    pub(super) fn built_unsaved(&self) -> bool {
-        self.built_unsaved
-    }
-
-    /// The history the image held, for the transaction manager.
-    pub(super) fn take_history(&mut self) -> Option<crate::transaction::HistoryImage> {
-        self.history.take()
-    }
-
-    /// What a load that built every index of its sections leaves: the
-    /// history it read, and whether it built a vector index the image did
-    /// not give.
-    pub(super) fn new(
-        history: Option<crate::transaction::HistoryImage>,
-        built_unsaved: bool,
-    ) -> Self {
-        Self {
-            unbuilt: Vec::new(),
-            history,
-            built_unsaved,
-        }
-    }
+    pub(super) repairs: Vec<crate::admin::OpenWarning>,
 }
 
 /// Data a database can hold that a build reads only with a feature. A build
@@ -729,8 +699,9 @@ fn refuse_unreadable(
 }
 
 /// Loads the sections of `image` into the root store and its named graphs,
-/// the catalog and the RDF store, and builds every graph's indexes from the
-/// rows (see [`load_row_group_sections`](super::row_group_sections::load_row_group_sections)).
+/// the catalog and the RDF store, and puts every graph's indexes in it (see
+/// [`load_row_group_sections`](super::row_group_sections::load_row_group_sections)).
+/// Returns the history the image holds, for the transaction manager.
 ///
 /// The image is the active checkpoint of a `.grafeo` file (served by
 /// `GrafeoFileManager::read_image`) or the sections of a 0.5.x file, and
@@ -745,10 +716,9 @@ fn refuse_unreadable(
 /// only by the refusal), so an image that serves each section once
 /// (`ServedOnce`, which frees a section once it is loaded) serves them all.
 /// The vector and text index sections an earlier build wrote are not read:
-/// they only mirror the data, from which the load builds the indexes.
+/// they only mirror the data, from which the first use of an index builds it.
 ///
-/// The indexes exist before WAL recovery, which keeps them current. What is
-/// left (see [`LoadedSections`]) is finished by `GrafeoDB::finish_load`.
+/// The indexes exist before WAL recovery, which keeps them current.
 ///
 /// A build leaves out what it cannot read (the triples without
 /// `triple-store`, the vector and text index definitions without
@@ -783,7 +753,7 @@ pub(super) fn load_sections(
 /// for a copy in memory), into `catalog`, creating the schemas' graphs in
 /// `store`, and refuses the image of a file when it holds data this build
 /// cannot read (see [`FeatureData`]). Returns the index definitions it read,
-/// for the loader to build once the data is in, and the epoch a 0.5.x
+/// for the loader to put in once the data is in, and the epoch a 0.5.x
 /// catalog names (0 for a 0.6 one).
 ///
 /// # Errors
@@ -816,7 +786,7 @@ pub(super) fn read_catalog<S: CatalogStore>(
 /// N-Triples strings: an RDF section or a ring section of version 3. A
 /// read-write open keeps a copy of such a file and writes them in the
 /// current version (see
-/// [`keep_copy_before_upgrade`](super::migration::keep_copy_before_upgrade)).
+/// [`keep_copy`](super::migration::keep_copy)).
 #[cfg(all(feature = "grafeo-file", feature = "triple-store"))]
 pub(super) fn holds_beta_rdf_sections(image: &dyn ImageSource) -> bool {
     [SectionType::RdfStore, SectionType::RdfRing]
@@ -946,73 +916,6 @@ impl SectionSource for FetchWatch<'_> {
     }
 }
 
-impl super::Open {
-    /// Finishes a load once the database is built: builds the indexes the
-    /// sections did not hold from all the data.
-    pub(super) fn finish_load(&self, loaded: LoadedSections) {
-        self.build_unbuilt(loaded.unbuilt);
-    }
-
-    /// Builds the vector and text indexes of `unbuilt` from the data (see
-    /// [`finish_load`](Self::finish_load)).
-    pub(super) fn build_unbuilt(&self, unbuilt: Vec<GraphIndexes>) {
-        for indexes in unbuilt {
-            self.build_indexes(indexes);
-        }
-    }
-
-    /// Builds vector and text indexes from the data. One that cannot be
-    /// built is left out with a warning: the data is intact, and
-    /// `create_vector_index` or `create_text_index` builds it again.
-    #[cfg_attr(
-        not(any(feature = "vector-index", feature = "text-index")),
-        expect(
-            unused_variables,
-            clippy::needless_pass_by_value,
-            reason = "only vector and text indexes are built after a load"
-        )
-    )]
-    fn build_indexes(&self, indexes: GraphIndexes) {
-        #[cfg(feature = "vector-index")]
-        for def in indexes.vector {
-            let quantization = def
-                .quantization
-                .unwrap_or(grafeo_core::index::vector::QuantizationType::None);
-            if let Err(err) = self.create_vector_index_in(
-                indexes.graph.as_deref(),
-                &def.label,
-                &def.property,
-                Some(def.dimensions),
-                Some(def.metric.name()),
-                Some(def.m),
-                Some(def.ef_construction),
-                quantization,
-            ) {
-                grafeo_common::grafeo_warn!(
-                    "vector index :{}({}) not rebuilt: {err}",
-                    def.label,
-                    def.property
-                );
-            }
-        }
-        #[cfg(feature = "text-index")]
-        for def in indexes.text {
-            if let Err(err) = self.create_text_index_in(
-                indexes.graph.as_deref(),
-                &def.label,
-                &def.property,
-                &def.options,
-            ) {
-                grafeo_common::grafeo_warn!(
-                    "text index :{}({}) not rebuilt: {err}",
-                    def.label,
-                    def.property
-                );
-            }
-        }
-    }
-}
-
 #[cfg(all(
     test,
     feature = "gql",
@@ -1030,7 +933,7 @@ mod tests {
 
     /// The sections of a 0.5.x file reach their `deserialize` through raw
     /// chunks. The LPG section of this release is written as chunks only
-    /// (version 4 has no blob form); the 0.5.x LPG blobs load from the
+    /// (version 5 has no blob form); the 0.5.x LPG blobs load from the
     /// fixtures of `row_group_sections`' legacy tests.
     #[test]
     fn a_raw_image_loads_through_the_0_5_readers() {
@@ -1158,7 +1061,7 @@ mod tests {
         image_with(db, |_| None)
     }
 
-    fn load(image: &dyn ImageSource, store: &Arc<RowGroupStore>) -> Result<LoadedSections> {
+    fn load(image: &dyn ImageSource, store: &Arc<RowGroupStore>) -> Result<()> {
         load_sections(
             image,
             None,
@@ -1167,6 +1070,7 @@ mod tests {
             #[cfg(feature = "triple-store")]
             &Arc::new(grafeo_core::graph::rdf::RdfStore::new()),
         )
+        .map(drop)
     }
 
     /// The RDF ring comes back from its own section: nothing else builds it
@@ -1597,7 +1501,6 @@ mod tests {
             },
             &store,
         )
-        .map(|_| ())
         .unwrap_err()
         .to_string();
         assert!(
@@ -1745,8 +1648,7 @@ mod tests {
     #[test]
     fn a_folded_database_checkpoints_as_a_plain_one() {
         let db = GrafeoDB::new_in_memory();
-        let loaded = load(&compacted_image(), &db.live().unwrap().lpg_store().unwrap()).unwrap();
-        db.live().unwrap().finish_load(loaded);
+        load(&compacted_image(), &db.live().unwrap().lpg_store().unwrap()).unwrap();
         let names = |db: &GrafeoDB| {
             db.execute("MATCH (n) WHERE n.name IS NOT NULL RETURN n.name ORDER BY n.name")
                 .unwrap()
@@ -1766,8 +1668,7 @@ mod tests {
             by_byte(vec![SectionType::Catalog, SectionType::LpgStore])
         );
         let reopened = GrafeoDB::new_in_memory();
-        let loaded = load(&checkpoint, &reopened.live().unwrap().lpg_store().unwrap()).unwrap();
-        reopened.live().unwrap().finish_load(loaded);
+        load(&checkpoint, &reopened.live().unwrap().lpg_store().unwrap()).unwrap();
         assert_eq!(names(&reopened), before);
         let edges = reopened
             .execute("MATCH ()-[r]->() RETURN count(r)")

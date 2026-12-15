@@ -34,6 +34,8 @@ use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::session::Session;
 
+use crate::common::rewrite::rewrite_section;
+
 /// Cities in the default graph: two store row groups (65,536 rows each).
 const CITIES: i64 = 66_000;
 
@@ -84,6 +86,13 @@ fn fixture(dir: &Path) -> PathBuf {
     path
 }
 
+/// `db` with every part of its file in memory, as an open reads an older file: the resident side of
+/// a comparison, and a store whose next drop finds every part.
+fn loaded(db: GrafeoDB) -> GrafeoDB {
+    db.store().unwrap().load_every_part().unwrap();
+    db
+}
+
 /// A copy of the closed database `from` at `to`.
 fn copy_of(from: &Path, to: &Path) -> PathBuf {
     std::fs::copy(from, to).unwrap();
@@ -122,6 +131,7 @@ fn dump(session: &Session) -> String {
 
 /// The account against the walk: each component `memory_usage` reports equals the walk.
 fn assert_account_matches_walk(db: &GrafeoDB, what: &str) {
+    assert_eq!(db.store().unwrap().account_mismatches(), [], "{what}");
     let (store, indexes, mvcc, strings) = db.store().unwrap().memory_breakdown();
     let usage = db.memory_usage();
     assert_eq!(usage.store.total_bytes, store.total_bytes, "{what}: store");
@@ -299,7 +309,7 @@ const WRITES: &[(&str, &str)] = &[
 /// transaction that writes, reads its own write and rolls back. With `drop_parts`, every clean
 /// part is dropped before each statement and the account is checked after it.
 fn run_matrix(path: &Path, drop_parts: bool) -> Vec<(String, String)> {
-    let db = GrafeoDB::open(path).unwrap();
+    let db = loaded(GrafeoDB::open(path).unwrap());
     let store = db.store().unwrap();
     let mut session = db.session();
     let mut seen = Vec::new();
@@ -435,7 +445,8 @@ fn key_loaded_by(db: &GrafeoDB, run: impl FnOnce()) -> u32 {
 fn a_column_decoded_at_the_open_drops_back_to_its_chunks_until_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
-    let resident = GrafeoDB::open(copy_of(&path, &dir.path().join("resident.grafeo"))).unwrap();
+    let resident = copy_of(&path, &dir.path().join("resident.grafeo"));
+    let resident = loaded(GrafeoDB::open(resident).unwrap());
     let resident_session = resident.session();
     let db = GrafeoDB::open(&path).unwrap();
     let session = db.session();
@@ -836,6 +847,81 @@ fn history_reads_back_from_parts_on_file() {
     db.close().unwrap();
 }
 
+/// A deleted edge leaves the history while the row groups that hold it are on file, where a
+/// checkpoint cannot see it: whichever group is written next, also after a collect that could not
+/// see it either, the file opens with the same rows.
+#[test]
+fn a_delete_leaves_the_history_with_its_groups_on_file() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+    use std::time::Duration;
+
+    // Long enough to write, close, open and drop the parts of one case, on a busy machine.
+    const WINDOW: Duration = Duration::from_secs(5);
+    let dir = tempfile::tempdir().unwrap();
+    let open = |path: &Path| {
+        GrafeoDB::with_config(
+            Config::persistent(path).with_history_retention(HistoryRetention::Duration(WINDOW)),
+        )
+        .unwrap()
+    };
+    let rows = |db: &GrafeoDB| {
+        [
+            "MATCH (c:City) RETURN c.id AS id, c.pop AS pop ORDER BY id",
+            "MATCH (a:City)-[r:ROAD]->(b:City) RETURN r.km AS km, a.id AS a, b.id AS b ORDER BY a",
+            "MATCH (b:City)<-[r:ROAD]-(a:City) RETURN r.km AS km, a.id AS a, b.id AS b ORDER BY a",
+        ]
+        .map(|query| format!("{:?}", db.execute(query).unwrap().rows()))
+    };
+    let writes = [
+        "MATCH (c:City {id: 3}) SET c.pop = 7",
+        "MATCH (:City {id: 3})-[r:ROAD]->() SET r.km = 7",
+        "INSERT (:City {id: 101, pop: 101})",
+    ];
+    let cases: Vec<(PathBuf, GrafeoDB, &str, bool)> = writes
+        .into_iter()
+        .flat_map(|write| [(write, false), (write, true)])
+        .enumerate()
+        .map(|(case, (write, collected))| {
+            let path = dir.path().join(format!("{case}.grafeo"));
+            let db = open(&path);
+            db.execute(
+                "UNWIND range(1, 50) AS i \
+                 INSERT (:City {id: i, pop: i})-[:ROAD {km: i}]->(:City {id: i + 50, pop: i})",
+            )
+            .unwrap();
+            db.execute("MATCH (:City {id: 11})-[r:ROAD]->() DELETE r")
+                .unwrap();
+            db.close().unwrap();
+            drop(db);
+            // Inside the window: a later open takes the delete out itself.
+            let db = open(&path);
+            let store = db.store().unwrap();
+            store.drop_every_part();
+            assert!(
+                store.part_refs().iter().all(|part| !part.resident),
+                "{write}: every part is on file"
+            );
+            drop(store);
+            (path, db, write, collected)
+        })
+        .collect();
+    std::thread::sleep(WINDOW + Duration::from_millis(500));
+    for (path, db, write, collected) in cases {
+        let what = format!("{write}, collected before {collected}");
+        if collected {
+            db.gc();
+        }
+        db.execute(write).unwrap();
+        db.wal_checkpoint().unwrap();
+        let expected = rows(&db);
+        db.close().unwrap();
+        drop(db);
+        let reopened = GrafeoDB::open(&path).unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert_eq!(rows(&reopened), expected, "{what}");
+        reopened.close().unwrap();
+    }
+}
+
 /// A read whose parts are on file completes while a checkpoint holds its write: the load reads
 /// the file with a positioned read and takes no lock the checkpoint holds.
 #[cfg(feature = "testing-statement-injection")]
@@ -847,7 +933,7 @@ fn a_cold_read_does_not_wait_for_a_checkpoint() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
-    let db = Arc::new(GrafeoDB::open(&path).unwrap());
+    let db = Arc::new(loaded(GrafeoDB::open(&path).unwrap()));
     // A change in the first row group, so the checkpoint has a group to write.
     db.execute("MATCH (c:City {id: 4}) SET c.pop = 7.25")
         .unwrap();
@@ -904,7 +990,7 @@ fn a_load_that_a_checkpoint_overtakes_loads_again() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
-    let db = Arc::new(GrafeoDB::open(&path).unwrap());
+    let db = Arc::new(loaded(GrafeoDB::open(&path).unwrap()));
     let store = db.store().unwrap();
     assert!(store.drop_clean_parts() > 0);
     // The second node group's versions and `id` column in memory, its `name` chunk on file: the
@@ -954,8 +1040,8 @@ fn a_load_that_a_checkpoint_overtakes_loads_again() {
 
 /// With every part on file, `EXPLAIN` of each of `explains` fetches no chunk (Q4): it plans from
 /// the chunk directory's zone maps and kinds, so `chunks_fetched` is unchanged, and it plans as
-/// the warm store does.
-fn assert_explains_fetch_nothing_and_plan_as_warm(explains: &[(&str, &str)]) {
+/// the warm store does. `first` runs before the warm plans: the first use that builds an index.
+fn assert_explains_fetch_nothing_and_plan_as_warm(first: Option<&str>, explains: &[(&str, &str)]) {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
     let db = GrafeoDB::open(&path).unwrap();
@@ -963,6 +1049,9 @@ fn assert_explains_fetch_nothing_and_plan_as_warm(explains: &[(&str, &str)]) {
     let store = db.store().unwrap();
     // Warm: every part loaded by a dump.
     let _all = dump(&session);
+    if let Some(query) = first {
+        session.execute(query).unwrap();
+    }
     let warm: Vec<String> = explains
         .iter()
         .map(|(language, statement)| outcome(&session, language, statement))
@@ -1010,39 +1099,137 @@ fn assert_explains_fetch_nothing_and_plan_as_warm(explains: &[(&str, &str)]) {
     db.close().unwrap();
 }
 
+/// Plans that read the bounds and kinds of a column: a key read, and ranges over a column of one
+/// kind and a mixed one.
+const COLUMN_PLANS: [(&str, &str); 3] = [
+    (
+        "gql",
+        "EXPLAIN MATCH (c:City) WHERE c.id = 65990 RETURN c.name AS name",
+    ),
+    (
+        "sql",
+        "EXPLAIN SELECT id FROM GRAPH_TABLE (MATCH (c:City) WHERE c.pop >= 100.0              AND c.pop < 200.0 COLUMNS (c.id AS id))",
+    ),
+    (
+        "sql",
+        "EXPLAIN SELECT id FROM GRAPH_TABLE (MATCH (c:City) WHERE c.tag > 65000              COLUMNS (c.id AS id))",
+    ),
+];
+
 /// Planning fetches no chunk (Q4): `EXPLAIN` of a key read and of the ranges over a column of one
 /// kind and a mixed one.
 #[test]
 fn explain_with_every_part_on_file_fetches_nothing_and_plans_as_warm() {
-    assert_explains_fetch_nothing_and_plan_as_warm(&[
-        (
-            "gql",
-            "EXPLAIN MATCH (c:City) WHERE c.id = 65990 RETURN c.name AS name",
-        ),
-        (
-            "sql",
-            "EXPLAIN SELECT id FROM GRAPH_TABLE (MATCH (c:City) WHERE c.pop >= 100.0              AND c.pop < 200.0 COLUMNS (c.id AS id))",
-        ),
-        (
-            "sql",
-            "EXPLAIN SELECT id FROM GRAPH_TABLE (MATCH (c:City) WHERE c.tag > 65000              COLUMNS (c.id AS id))",
-        ),
-    ]);
+    assert_explains_fetch_nothing_and_plan_as_warm(None, &COLUMN_PLANS);
 }
 
-/// The same for an indexed equality: the planner runs the index seek while it plans, and the
+/// A file whose graph section is of version 4, as 0.6.0 to 0.6.3 wrote it, answers every form of
+/// the matrix, plans and takes the memory as the same file of version 5 does; its first checkpoint
+/// writes version 5, chunk for chunk what the other file holds.
+#[test]
+fn a_file_of_version_4_is_as_one_of_version_5() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let older = copy_of(&path, &dir.path().join("older.grafeo"));
+    rewrite_section(&older, SectionType::LpgStore, |section| {
+        assert_eq!(section.version, 5);
+        section.version = 4;
+        let chunks = section.chunks.len();
+        section
+            .chunks
+            .retain(|(meta, _)| meta.kind != ChunkKind::Stream);
+        assert_eq!(
+            section.chunks.len() + 6,
+            chunks,
+            "three streams for each graph"
+        );
+    });
+
+    let current_forms = run_matrix(&copy_of(&path, &dir.path().join("a.grafeo")), true);
+    let older_forms = run_matrix(&copy_of(&older, &dir.path().join("b.grafeo")), true);
+    for ((label, expected), (_, got)) in current_forms.iter().zip(&older_forms) {
+        assert_eq!(got, expected, "{label}");
+    }
+
+    let planned = |path: &Path| {
+        let db = GrafeoDB::open(path).unwrap();
+        db.store().unwrap().drop_clean_parts();
+        let session = db.session();
+        let plans = COLUMN_PLANS.map(|(language, query)| outcome(&session, language, query));
+        assert!(
+            !plans.iter().any(|plan| plan.starts_with("error")),
+            "{plans:?}"
+        );
+        let store = db.memory_usage().store.total_bytes;
+        let cold = db.store().unwrap().memory().node_cold_bytes;
+        drop(session);
+        (db, plans, store, cold)
+    };
+    let graph_section = |db: &GrafeoDB| {
+        let version = db
+            .file_manager()
+            .unwrap()
+            .read_image(|image| {
+                Ok(image
+                    .section_source(SectionType::LpgStore)
+                    .unwrap()
+                    .section_version())
+            })
+            .unwrap();
+        let chunks: Vec<_> = db
+            .active_section_chunks(SectionType::LpgStore)
+            .into_iter()
+            .map(|(meta, _)| meta)
+            .collect();
+        (version, chunks)
+    };
+    let (current, current_plans, current_bytes, current_cold) = planned(&path);
+    let (reopened, older_plans, older_bytes, older_cold) = planned(&older);
+    assert_eq!(older_plans, current_plans);
+    // The zone stream of version 5 keeps the range of a chunk of mixed values (the `tag`
+    // column), which a file of version 4 has no place for: with every part on file the two
+    // differ by that range, held with the cold chunks, and by nothing else.
+    let range = current_cold - older_cold;
+    assert!(
+        range > 0 && range <= 64,
+        "the range of the mixed chunk: {range} bytes"
+    );
+    assert_eq!(
+        current_bytes - older_bytes,
+        range,
+        "the memory with every part on file"
+    );
+    assert_eq!(graph_section(&reopened).0, 4, "an open writes nothing");
+    reopened.wal_checkpoint().unwrap();
+    assert_eq!(graph_section(&reopened), graph_section(&current));
+    reopened.close().unwrap();
+    current.close().unwrap();
+}
+
+const INDEXED_EQUALITY: &str = "MATCH (c:City {name: 'city 12345'}) RETURN c.id AS id";
+
+/// The same for an indexed equality whose index waits for its first use after the open: `EXPLAIN`
+/// does not build it.
+#[test]
+fn explain_of_an_equality_on_a_waiting_index_fetches_nothing() {
+    let explain = format!("EXPLAIN {INDEXED_EQUALITY}");
+    assert_explains_fetch_nothing_and_plan_as_warm(None, &[("gql", &explain)]);
+}
+
+/// The same once the index is built: the planner runs the index seek while it plans, and the
 /// seek reads each candidate again, which loads its group's parts. The seek moves into an
 /// operator that looks up when it opens, planning by the index's candidate count.
 #[test]
 fn explain_of_an_indexed_equality_fetches_nothing() {
     xfail(
         "lazy parts: EXPLAIN of an indexed equality fetches nothing",
-        "fix in 0.6.4",
+        "fix in 0.6.5",
         || {
-            assert_explains_fetch_nothing_and_plan_as_warm(&[(
-                "gql",
-                "EXPLAIN MATCH (c:City {name: 'city 12345'}) RETURN c.id AS id",
-            )]);
+            let explain = format!("EXPLAIN {INDEXED_EQUALITY}");
+            assert_explains_fetch_nothing_and_plan_as_warm(
+                Some(INDEXED_EQUALITY),
+                &[("gql", &explain)],
+            );
         },
     );
 }
@@ -1058,7 +1245,7 @@ fn group_places(db: &GrafeoDB, group: u64) -> Vec<String> {
         .collect()
 }
 
-/// Every data chunk of the active image's LPG section (every chunk but the metadata), with how
+/// Every data chunk of the active image's LPG section (no metadata and no stream), with how
 /// many parts name it; panics when a part names a chunk the image does not hold, or is on file
 /// with no chunk to read.
 fn chunk_owners(
@@ -1068,7 +1255,7 @@ fn chunk_owners(
     let mut chunks: HashMap<String, (grafeo_common::storage::ChunkMeta, usize)> = db
         .active_section_chunks(SectionType::LpgStore)
         .into_iter()
-        .filter(|(meta, _)| meta.kind != ChunkKind::Meta)
+        .filter(|(meta, _)| !matches!(meta.kind, ChunkKind::Meta | ChunkKind::Stream))
         .map(|(meta, place)| (format!("{meta:?} at {place:?}"), (meta, 0)))
         .collect();
     assert!(!chunks.is_empty(), "{stage}: the image has data chunks");
@@ -1227,7 +1414,7 @@ fn version_bytes_by_round(
     statements: &[&str],
     rounds: usize,
 ) -> Vec<usize> {
-    let db = GrafeoDB::open(path).unwrap();
+    let db = loaded(GrafeoDB::open(path).unwrap());
     if drop_parts {
         assert!(db.store().unwrap().drop_clean_parts() > 0);
     }
@@ -1321,6 +1508,9 @@ fn a_label_chain_goes_without_the_columns_of_other_label_indexes() {
     let city = id_of("MATCH (c:City {id: 21}) RETURN id(c) AS n");
     let gus = id_of("MATCH (p:Person {name: 'Gus'}) RETURN id(p) AS n");
     let holds = |name: &str| store.label_index_holds("City", "name", &Value::from(name));
+    // The first lookup after the open builds the index.
+    db.execute("MATCH (c:City {name: 'city 21'}) RETURN c.id")
+        .unwrap();
     assert_eq!(holds("city 21"), Some(vec![city]));
 
     assert!(store.drop_clean_parts() > 0);
@@ -1363,13 +1553,13 @@ fn a_deleted_row_goes_as_with_every_part_in_memory() {
     let fixture = fixture(dir.path());
     let delete = "MATCH (c:City {id: 65999}) DETACH DELETE c";
     let oracle_path = copy_of(&fixture, &dir.path().join("oracle.grafeo"));
-    let mut oracle = GrafeoDB::open(&oracle_path).unwrap();
+    let mut oracle = loaded(GrafeoDB::open(&oracle_path).unwrap());
     oracle.execute(delete).unwrap();
     oracle.gc();
     let oracle_session = oracle.session();
 
     let path = copy_of(&fixture, &dir.path().join("dropped.grafeo"));
-    let mut db = GrafeoDB::open(&path).unwrap();
+    let mut db = loaded(GrafeoDB::open(&path).unwrap());
     let store = db.store().unwrap();
     assert!(store.drop_clean_parts() > 0);
     db.execute(delete).unwrap();
@@ -1914,6 +2104,56 @@ fn a_pending_label_write_keeps_its_group_in_memory_for_the_rollback() {
     db.close().unwrap();
 }
 
+/// A rollback takes a new node and a new edge out of row groups whose other parts are on file, and
+/// reads none of them: after a lazy open, and after a checkpoint and a drop beside a commit that
+/// gave the same groups later rows with other properties.
+#[test]
+fn a_rollback_of_new_rows_reads_no_part_of_their_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    for beside in [false, true] {
+        let path = copy_of(&path, &dir.path().join(format!("{beside}.grafeo")));
+        let db = GrafeoDB::open(&path).unwrap();
+        let store = db.store().unwrap();
+        let mut writer = db.session();
+        writer.begin_transaction().unwrap();
+        for statement in [
+            "INSERT (:City {id: 70001})",
+            "UNWIND range(70002, 70300) AS i INSERT (:City {id: i})",
+            "INSERT (:Person {name: 'Hans'})-[:KNOWS {since: 2024}]->(:Person {name: 'Beatrix'})",
+        ] {
+            writer.execute(statement).unwrap();
+        }
+        if beside {
+            db.execute(
+                "INSERT (:City {id: 80001, name: 'Prague', pop: 1.5, tag: 'even', note: 'n'}), \
+                 (:Person {name: 'Harm', age: 50})-[:KNOWS {km: 3}]->(:Person {name: 'Lucas'})",
+            )
+            .unwrap();
+            db.wal_checkpoint().unwrap();
+            store.drop_clean_parts();
+        }
+        let fetched = store.residency_counts().chunks_fetched;
+        writer.rollback().unwrap();
+        assert_eq!(
+            store.residency_counts().chunks_fetched,
+            fetched,
+            "beside a commit: {beside}"
+        );
+        drop(writer);
+        assert_account_matches_walk(&db, &format!("beside a commit: {beside}"));
+        let got = dump(&db.session());
+        for gone in ["Hans", "Beatrix", "70001", "70300"] {
+            assert!(!got.contains(gone), "{gone}, beside a commit: {beside}");
+        }
+        assert_eq!(got.contains("Prague"), beside);
+        drop(store);
+        db.close().unwrap();
+        let reopened = GrafeoDB::open_in_memory(&path).unwrap();
+        assert_eq!(dump(&reopened.session()), got, "beside a commit: {beside}");
+    }
+}
+
 /// A checkpoint after a collect that only settled a vector of a group that keeps history (its
 /// LPG state unchanged) leaves every part naming the active image, and the group reads back from
 /// the file now and at an earlier epoch.
@@ -2255,7 +2495,7 @@ fn every_overtaken_load_reads_the_rows(history: &[&str]) {
     ];
     // What each query gives before and after the writes, with every part in memory.
     let (then, now) = {
-        let db = open(&copy_of(&path, &dir.path().join("oracle.grafeo")));
+        let db = loaded(open(&copy_of(&path, &dir.path().join("oracle.grafeo"))));
         let all = || queries.map(|query| rows_of(&db, query));
         let then = all();
         for write in writes {
@@ -2275,7 +2515,7 @@ fn every_overtaken_load_reads_the_rows(history: &[&str]) {
             let mut overtaken = 0;
             loop {
                 let copy = copy_of(&path, &dir.path().join("overtaken.grafeo"));
-                let db = Arc::new(open(&copy));
+                let db = Arc::new(loaded(open(&copy)));
                 let store = db.store().unwrap();
                 // Also a group with history, which a drop of the clean parts leaves in memory.
                 assert!(store.drop_every_part() > 0);
@@ -2487,5 +2727,488 @@ fn parts_read_back_after_a_checkpoint_with_a_higher_row_cap() {
         .unwrap();
     }
     assert_reads_back_after_a_checkpoint(&db, "a higher cap");
+    db.close().unwrap();
+}
+
+/// The cities of [`index_fixture`] with a note and a vector: four at the start of each row group.
+const NOTED_CITIES: [i64; 8] = [1, 2, 3, 4, 65_537, 65_538, 65_539, 65_540];
+
+/// Opens `path` with `history`.
+fn open_keeping(path: &Path, history: grafeo_engine::config::HistoryRetention) -> GrafeoDB {
+    GrafeoDB::with_config(
+        grafeo_engine::config::Config::persistent(path).with_history_retention(history),
+    )
+    .unwrap()
+}
+
+/// A closed database of two row groups of cities without an index: a number, a tag, and eight
+/// cities with a note and a vector. Past the checkpoint, a city of the first group gets new
+/// values, one is deleted, and one of the second group loses its label: with history, versions
+/// an index of the current values alone lacks.
+fn index_fixture(path: &Path, history: grafeo_engine::config::HistoryRetention) {
+    let db = open_keeping(path, history);
+    let run = |statement: &str| {
+        db.execute(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    };
+    run(&format!(
+        "UNWIND range(1, {CITIES}) AS i \
+         INSERT (:City {{id: i, pop: CAST(i AS FLOAT) / 4.0, tag: i % 100}})"
+    ));
+    for id in NOTED_CITIES {
+        run(&format!(
+            "MATCH (c:City {{id: {id}}}) \
+             SET c.note = 'hooli campus {id}', c.vec = vector([{id}.0, 1.0])"
+        ));
+    }
+    db.wal_checkpoint().unwrap();
+    run(
+        "MATCH (c:City {id: 3}) SET c.pop = -1.0, c.tag = 500, c.note = 'raviga office', \
+         c.vec = vector([900.0, 1.0])",
+    );
+    run("MATCH (c:City {id: 65538}) REMOVE c:City");
+    run("MATCH (c:City {id: 4}) DELETE c");
+    db.close().unwrap();
+}
+
+/// What the indexes the tests below create hold or answer, old versions' values included.
+fn indexes_hold(db: &GrafeoDB) -> Vec<String> {
+    use grafeo_common::types::Value;
+
+    let store = db.store().unwrap();
+    let mut held = Vec::new();
+    // City 3's number now and before, city 65538's, one of the second group's.
+    for pop in [-1.0, 0.75, 16_384.5, 16_384.25] {
+        let pop = Value::Float64(pop);
+        held.push(format!(
+            "pop {pop:?}: {:?}, of cities {:?}",
+            store.property_index_entries("pop", &pop).unwrap(),
+            store.label_index_holds("City", "pop", &pop),
+        ));
+    }
+    for tag in [500, 3, 38] {
+        held.push(format!(
+            "tag {tag}: {:?}",
+            store.label_index_holds("City", "tag", &Value::Int64(tag))
+        ));
+    }
+    held.push(format!(
+        "distinct: {:?} and {:?}",
+        store.indexed_distinct_values(&[], "pop"),
+        store.indexed_distinct_values(&["City"], "tag"),
+    ));
+    held
+}
+
+/// What a search through the text and the vector index on cities finds.
+#[cfg(all(feature = "text-index", feature = "vector-index"))]
+fn searches_find(db: &GrafeoDB) -> Vec<String> {
+    let mut found = Vec::new();
+    for query in ["hooli", "raviga", "aviato"] {
+        let nodes = db.text_search("City", "note", query, 10, None).unwrap();
+        found.push(format!("{query}: {nodes:?}"));
+    }
+    for at in [[3.0, 1.0], [65_538.0, 1.0], [900.0, 1.0]] {
+        let nodes = db.vector_search("City", "vec", &at, 8, None, None).unwrap();
+        found.push(format!("{at:?}: {nodes:?}"));
+    }
+    found
+}
+
+/// An index created while every part it reads is on file holds what the same index holds when
+/// every part was in memory: on a property, on a label's property (at once, and at the commit of
+/// a transaction), of text and of vectors, also in a database that keeps history, whose groups
+/// load whole.
+#[test]
+fn an_index_created_with_its_parts_on_file_holds_what_one_in_memory_does() {
+    use grafeo_engine::config::HistoryRetention;
+
+    // Creates the index, with the parts dropped again before a later commit when set.
+    type Create = fn(&GrafeoDB, bool);
+    let creates: &[(&str, Create)] = &[
+        ("a property index", |db, _| {
+            db.create_property_index("pop").unwrap();
+        }),
+        ("a label's index", |db, _| {
+            db.execute("CREATE INDEX city_tag FOR (c:City) ON (c.tag)")
+                .unwrap();
+        }),
+        ("a label's index in a transaction", |db, drop_parts| {
+            let mut session = db.session();
+            session.begin_transaction().unwrap();
+            session
+                .execute("CREATE INDEX city_pop FOR (c:City) ON (c.pop)")
+                .unwrap();
+            if drop_parts {
+                db.store().unwrap().drop_every_part();
+            }
+            session.commit().unwrap();
+        }),
+        #[cfg(feature = "text-index")]
+        ("a text index", |db, _| {
+            db.create_text_index("City", "note").unwrap();
+        }),
+        #[cfg(feature = "vector-index")]
+        ("a vector index", |db, _| {
+            db.create_vector_index("City", "vec", Some(2), Some("euclidean"), None, None, None)
+                .unwrap();
+        }),
+    ];
+    for history in [HistoryRetention::Off, HistoryRetention::Forever] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.grafeo");
+        index_fixture(&path, history);
+        let resident = loaded(open_keeping(
+            &copy_of(&path, &dir.path().join("resident.grafeo")),
+            history,
+        ));
+        let lazy = copy_of(&path, &dir.path().join("lazy.grafeo"));
+        let lazy = loaded(open_keeping(&lazy, history));
+        for (what, create) in creates {
+            assert!(
+                lazy.store().unwrap().drop_every_part() > 0,
+                "{what}, {history:?}: parts on file"
+            );
+            create(&lazy, true);
+            create(&resident, false);
+            assert_eq!(
+                indexes_hold(&lazy),
+                indexes_hold(&resident),
+                "{what}, {history:?}"
+            );
+            assert_account_matches_walk(&lazy, what);
+        }
+        #[cfg(all(feature = "text-index", feature = "vector-index"))]
+        assert_eq!(
+            searches_find(&lazy),
+            searches_find(&resident),
+            "{history:?}"
+        );
+        resident.close().unwrap();
+        lazy.close().unwrap();
+    }
+}
+
+/// The last node with a label lost it and no collect ran yet, so a reader at an earlier epoch
+/// may still see it there: an index on the label created then loads and holds that node's value.
+#[test]
+fn an_index_on_a_label_its_last_node_just_lost_loads_the_value_it_had() {
+    use grafeo_common::change::DataOp;
+    use grafeo_common::types::{EpochId, NodeId, Value};
+    use grafeo_core::graph::apply::{GraphBackend, Writer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("landmark.grafeo");
+    named_cities(&path);
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        db.execute("MATCH (c:City {id: 7}) SET c:Landmark").unwrap();
+        db.close().unwrap();
+    }
+    let db = GrafeoDB::open(&path).unwrap();
+    let store = db.store().unwrap();
+    let seen = db.execute("MATCH (l:Landmark) RETURN id(l)").unwrap();
+    let [Value::Int64(id)] = seen.rows()[0][..] else {
+        panic!("one landmark: {:?}", seen.rows());
+    };
+    let city = NodeId::new(u64::try_from(id).unwrap());
+    store.drop_clean_parts();
+    // In the store itself: a removal through the engine reads the node first, every column of
+    // its row.
+    let removal = DataOp::RemoveNodeLabel {
+        id: city,
+        label: "Landmark".into(),
+    };
+    let writer = Writer::Immediate {
+        epoch: EpochId::new(db.current_epoch().as_u64() + 1),
+        before_images: false,
+    };
+    store.apply(&removal, writer).unwrap();
+    assert!(columns_on_file(&db, 0), "the group's columns are on file");
+
+    store.create_label_index("Landmark", "name").unwrap();
+    assert_eq!(
+        store.label_index_holds("Landmark", "name", &Value::from("Amsterdam 7")),
+        Some(vec![city])
+    );
+}
+
+/// A label that only the kept history names, in a group whose parts are all on file: an index
+/// on it holds the value of the node that had it, and a read at that epoch finds the node.
+#[test]
+fn an_index_on_a_label_only_the_history_names_loads_the_group() {
+    use grafeo_common::types::Value;
+    use grafeo_engine::config::HistoryRetention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("past-landmark.grafeo");
+    let open = || open_keeping(&path, HistoryRetention::Forever);
+    let epoch = {
+        let db = open();
+        db.execute("UNWIND range(1, 100) AS i INSERT (:City {id: i, name: 'Utrecht ' || CAST(i AS STRING)})")
+            .unwrap();
+        db.execute("MATCH (c:City {id: 7}) SET c:Landmark").unwrap();
+        let epoch = db.current_epoch();
+        db.execute("MATCH (c:City {id: 7}) REMOVE c:Landmark")
+            .unwrap();
+        db.close().unwrap();
+        epoch
+    };
+    // Opened again: the group has no rows of the label.
+    let db = loaded(open());
+    let store = db.store().unwrap();
+    assert!(store.drop_every_part() > 0);
+    assert!(has_part_on_file(&db, 0), "the group is on file, as one");
+    db.execute("CREATE INDEX landmark_name FOR (l:Landmark) ON (l.name)")
+        .unwrap();
+    let held = store.label_index_holds("Landmark", "name", &Value::from("Utrecht 7"));
+    assert_eq!(held.map(|nodes| nodes.len()), Some(1));
+    let landmark = "MATCH (l:Landmark {name: 'Utrecht 7'}) RETURN l.id AS id";
+    let then = db.execute_at_epoch(landmark, epoch).unwrap();
+    assert_eq!(format!("{:?}", then.rows()), "[[Int64(7)]]");
+    assert_eq!(rows_of(&db, landmark), "[]");
+    drop(store);
+    db.close().unwrap();
+}
+
+/// Creating an index loads the column it reads and no other, of the groups that have its label.
+#[test]
+fn an_index_creation_loads_only_the_column_it_reads() {
+    use grafeo_engine::config::HistoryRetention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.grafeo");
+    index_fixture(&path, HistoryRetention::Off);
+    let db = open_keeping(&path, HistoryRetention::Off);
+    let pop = key_loaded_by(&db, || db.create_property_index("pop").unwrap());
+    let tag = key_loaded_by(&db, || {
+        db.execute("CREATE INDEX city_tag FOR (c:City) ON (c.tag)")
+            .unwrap();
+    });
+    assert_ne!(pop, tag);
+
+    // A label of the second group alone: the first group stays on file.
+    db.execute("MATCH (c:City {id: 65540}) SET c:Landmark")
+        .unwrap();
+    db.store().unwrap().drop_clean_parts();
+    assert!(columns_on_file(&db, 0), "the first group is on file");
+    db.execute("CREATE INDEX landmark_tag FOR (l:Landmark) ON (l.tag)")
+        .unwrap();
+    assert!(columns_on_file(&db, 0), "it has no landmark to read");
+    db.close().unwrap();
+}
+
+/// The load ahead of logging an index brings in every part the creation reads, so a part that
+/// cannot be read shows before the log: the creation after it loads nothing.
+#[test]
+fn the_load_ahead_of_an_index_leaves_its_creation_nothing_to_load() {
+    use grafeo_engine::config::HistoryRetention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.grafeo");
+    index_fixture(&path, HistoryRetention::Off);
+    let db = open_keeping(&path, HistoryRetention::Off);
+    let store = db.store().unwrap();
+    let on_file = || -> Vec<String> {
+        let parts = store.part_refs().into_iter();
+        parts
+            .filter(|part| !part.resident)
+            .map(|part| format!("{} {} {}", part.table, part.group, part.part))
+            .collect()
+    };
+    for label in [None, Some("City")] {
+        store.drop_clean_parts();
+        let dropped = on_file();
+        store.load_index_parts(label, "pop").unwrap();
+        let left = on_file();
+        assert!(left.len() < dropped.len(), "{label:?}: parts were loaded");
+        match label {
+            None => store.create_property_index("pop").unwrap(),
+            Some(label) => store.create_label_index(label, "pop").unwrap(),
+        }
+        assert_eq!(on_file(), left, "{label:?}");
+    }
+    drop(store);
+    db.close().unwrap();
+}
+
+/// A text and a vector index built before a transaction wrote is brought in line with what it
+/// wrote when the store takes it, with the other members' parts on file: the writer's change
+/// and its new member are in, and every search answers as with every part in memory, before and
+/// after the commit.
+#[cfg(all(feature = "text-index", feature = "vector-index"))]
+#[test]
+fn a_search_index_taken_with_its_members_on_file_gets_an_open_transactions_writes() {
+    use grafeo_common::types::{NodeId, Value};
+    use grafeo_engine::config::HistoryRetention;
+
+    for history in [HistoryRetention::Off, HistoryRetention::Forever] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.grafeo");
+        index_fixture(&path, history);
+        let [resident, lazy] = [false, true].map(|drop_parts| {
+            let db = open_keeping(
+                &copy_of(&path, &dir.path().join(format!("{drop_parts}.grafeo"))),
+                history,
+            );
+            let store = db.store().unwrap();
+            db.create_text_index("City", "note").unwrap();
+            db.create_vector_index("City", "vec", Some(2), Some("euclidean"), None, None, None)
+                .unwrap();
+            let text = store.get_text_index("City", "note").unwrap();
+            let vectors = store.get_vector_index("City", "vec").unwrap();
+            assert!(store.remove_text_index("City", "note"));
+            assert!(store.remove_vector_index("City", "vec"));
+
+            // Before the writes: the drop takes a group that keeps history whole, an open
+            // transaction's writes with it. Both writes are in the second group and load it;
+            // members 1 to 3 are in the first.
+            if drop_parts {
+                assert!(store.drop_every_part() > 0);
+            }
+            let mut session = db.session();
+            session.begin_transaction().unwrap();
+            let member = NodeId::new(65_538);
+            session
+                .set_node_property(member, "note", Value::from("aviato garage"))
+                .unwrap();
+            session
+                .set_node_property(member, "vec", Value::Vector(vec![2.0, 1.0].into()))
+                .unwrap();
+            session
+                .execute(
+                    "INSERT (:City {id: 70000, note: 'aviato tower', vec: vector([3.0, 1.0])})",
+                )
+                .unwrap();
+            if drop_parts {
+                assert!(has_part_on_file(&db, 0), "the first group is on file");
+            }
+            store.add_text_index("City", "note", text).unwrap();
+            store.add_vector_index("City", "vec", vectors).unwrap();
+            let open = searches_find(&db);
+            session.commit().unwrap();
+            let committed = searches_find(&db);
+            drop(session);
+            assert_account_matches_walk(&db, "the indexes taken");
+            drop(store);
+            db.close().unwrap();
+            (open, committed)
+        });
+        assert_eq!(lazy.0, resident.0, "{history:?}: while it is open");
+        assert_eq!(lazy.1, resident.1, "{history:?}: after its commit");
+        assert_ne!(lazy.0, lazy.1, "{history:?}: the commit shows its writes");
+    }
+}
+
+/// Parts an eviction takes back while the creation still loads others load again: the index is
+/// complete.
+#[test]
+fn an_index_creation_whose_parts_go_back_to_the_file_meanwhile_loads_them_again() {
+    use grafeo_common::testing::residency::before_next_install;
+    use grafeo_common::types::Value;
+    use grafeo_core::graph::rowgroup::RowGroupStore;
+    use grafeo_engine::config::HistoryRetention;
+
+    /// Drops every clean part before the `nth` next install on this thread.
+    fn drop_at_install(store: Arc<RowGroupStore>, nth: usize) {
+        before_next_install(move || match nth {
+            0 => assert!(store.drop_clean_parts() > 0, "parts were loaded"),
+            _ => drop_at_install(store, nth - 1),
+        });
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.grafeo");
+    index_fixture(&path, HistoryRetention::Off);
+    let db = open_keeping(&path, HistoryRetention::Off);
+    let store = db.store().unwrap();
+    store.create_property_index("pop").unwrap();
+    let distinct = store.indexed_distinct_values(&[], "pop");
+    assert!(store.drop_property_index("pop"));
+
+    store.drop_clean_parts();
+    // The first group's versions and first chunk are in by then.
+    drop_at_install(Arc::clone(&store), 2);
+    store.create_property_index("pop").unwrap();
+    assert_eq!(store.indexed_distinct_values(&[], "pop"), distinct);
+    for city in [1_i32, 65_537] {
+        let pop = Value::Float64(f64::from(city) / 4.0);
+        let found = store.property_index_entries("pop", &pop).unwrap().unwrap();
+        assert_eq!(found.len(), 1, "city {city}");
+    }
+    drop(store);
+    db.close().unwrap();
+}
+
+/// An index whose parts cannot be read from the file is refused before it is logged: no index
+/// comes of it, and the database takes writes on. Once the file reads again, so does the
+/// creation. Unix only: Windows locks the open file against the write that damages it.
+#[cfg(unix)]
+#[test]
+fn an_index_whose_parts_cannot_be_read_is_refused_and_changes_nothing() {
+    use grafeo_engine::config::HistoryRetention;
+    use std::os::unix::fs::FileExt;
+
+    type Create = fn(&GrafeoDB) -> grafeo_common::utils::error::Result<()>;
+    let creates: [(&str, Create); 3] = [
+        ("a property index", |db| db.create_property_index("pop")),
+        ("a label's index", |db| {
+            db.execute("CREATE INDEX city_pop FOR (c:City) ON (c.pop)")
+                .map(|_| ())
+        }),
+        ("a label's index in a transaction", |db| {
+            let mut session = db.session();
+            session.begin_transaction()?;
+            session.execute("CREATE INDEX city_pop FOR (c:City) ON (c.pop)")?;
+            session.commit()
+        }),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.grafeo");
+    index_fixture(&path, HistoryRetention::Off);
+    let db = open_keeping(&path, HistoryRetention::Off);
+    let store = db.store().unwrap();
+    let key = key_loaded_by(&db, || {
+        db.execute("MATCH (c:City) RETURN sum(c.pop)").unwrap();
+    });
+    // The second group's numbers, so the first group's load before the error.
+    let place = store
+        .part_refs()
+        .into_iter()
+        .find(|part| {
+            part.graph.is_none()
+                && part.table == "nodes"
+                && part.group == 1
+                && part.part == format!("column {key} chunk 0")
+        })
+        .expect("the second group's numbers are in the file")
+        .refs[0]
+        .1;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let at = place.offset + place.length / 2;
+    let mut byte = [0_u8];
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[!byte[0]], at).unwrap();
+
+    for (what, create) in creates {
+        store.drop_clean_parts();
+        let error = create(&db).expect_err(what);
+        assert!(
+            !store.has_property_index("pop"),
+            "{what} was refused ({error}), yet there is an index"
+        );
+        db.execute("INSERT (:Tick)")
+            .unwrap_or_else(|later| panic!("{what}, then a write: {later} (after {error})"));
+    }
+
+    file.write_all_at(&byte, at).unwrap();
+    store.drop_clean_parts();
+    db.create_property_index("pop").unwrap();
+    assert!(store.has_property_index("pop"));
+    drop(store);
     db.close().unwrap();
 }

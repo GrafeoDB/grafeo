@@ -259,42 +259,77 @@ mod merge_action_self_reference {
         assert_eq!(r.rows()[0][0], Value::Int64(300));
     }
 
+    /// The languages whose MERGE these cases run in.
+    const MERGE_LANGUAGES: &[&str] = &[
+        "gql",
+        #[cfg(feature = "cypher")]
+        "cypher",
+    ];
+
     #[test]
-    fn on_create_property_access_resolves_against_merged_node_when_variable_is_pre_bound() {
-        // Regression for the planner duplicate-column resolution bug:
-        // when MERGE re-uses a variable already bound by an upstream
-        // MATCH, the action-scope columns vector contains that variable
-        // twice (the bound copy AND the appended merge column). A direct
-        // property access like `n.x` lowers via the simple-path
-        // PropertySource::PropertyAccess and used to resolve to the
-        // FIRST occurrence of the variable, i.e. the pre-bound (stale)
-        // column. The fix makes the simple path resolve to the LAST
-        // occurrence (the appended column whose chunk slot the operator
-        // populates with the freshly merged node id), so the expression
-        // sees the merged entity, not the upstream binding.
-        let db = db();
-        let s = db.session();
-        // Pre-existing :Old node carries x=99. MERGE below creates a new
-        // :Tag node (no existing match), so the bound `n` and the merged
-        // `n` reference different nodes.
-        s.execute("INSERT (:Old {x: 99})").unwrap();
-        s.execute(
-            "MATCH (n:Old) \
-             MERGE (n:Tag {val: 1}) \
-             ON CREATE SET n.copy_x = n.x",
-        )
-        .unwrap();
-        // The freshly-created Tag node has no `x`, so reading `n.x`
-        // against it must yield NULL (which the SET would persist as a
-        // null/absent property). Pre-fix planner resolved `n.x` to the
-        // pre-bound :Old column and stamped the new Tag with 99.
-        let r = s.execute("MATCH (t:Tag {val: 1}) RETURN t.copy_x").unwrap();
-        assert_eq!(
-            r.rows()[0][0],
-            Value::Null,
-            "ON CREATE direct property access must read the merged Tag node \
-             (no `x`), not the pre-bound :Old node (`x=99`)"
-        );
+    fn merge_of_a_pre_bound_variable_is_refused() {
+        // A MERGE that names a node bound by an upstream MATCH, with labels
+        // or properties, ignored the binding: it made a new node, rebound
+        // the name to it and read the bound node's columns in its ON CREATE.
+        // It is refused in GQL and Cypher (#795, openCypher's
+        // VariableAlreadyBound), and nothing is written. The planner reads
+        // the merged column, the last of the two (`rposition` in
+        // `expression_to_property_source`); with a bound name refused, no
+        // query that is still allowed puts the name there twice.
+        for &language in MERGE_LANGUAGES {
+            let db = db();
+            db.execute("INSERT (:Old {x: 99})").unwrap();
+            let error = db
+                .execute_language(
+                    "MATCH (n:Old) MERGE (n:Tag {val: 1}) ON CREATE SET n.copy_x = n.x",
+                    language,
+                    None,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Variable 'n' is already bound"),
+                "{language}: {error}"
+            );
+            let r = db.execute("MATCH (t:Tag) RETURN count(t)").unwrap();
+            assert_eq!(r.rows()[0][0], Value::Int64(0), "{language}");
+        }
+    }
+
+    #[test]
+    fn merge_of_a_new_name_reads_the_bound_node() {
+        // What the refused form means, written with a name of its own.
+        for &language in MERGE_LANGUAGES {
+            let db = db();
+            db.execute("INSERT (:Old {x: 99})").unwrap();
+            db.execute_language(
+                "MATCH (n:Old) MERGE (t:Tag {val: 1}) ON CREATE SET t.copy_x = n.x",
+                language,
+                None,
+            )
+            .unwrap();
+            let r = db
+                .execute("MATCH (t:Tag {val: 1}) RETURN t.copy_x")
+                .unwrap();
+            assert_eq!(r.rows().len(), 1, "{language}");
+            assert_eq!(r.rows()[0][0], Value::Int64(99), "{language}");
+        }
+    }
+
+    #[test]
+    fn set_tags_the_bound_node() {
+        // The other meaning: the existing node gets the label and the value.
+        for &language in MERGE_LANGUAGES {
+            let db = db();
+            db.execute("INSERT (:Old {x: 99})").unwrap();
+            db.execute_language("MATCH (n:Old) SET n:Tag, n.val = 1", language, None)
+                .unwrap();
+            let r = db.execute("MATCH (t:Tag:Old {val: 1}) RETURN t.x").unwrap();
+            assert_eq!(r.rows().len(), 1, "{language}");
+            assert_eq!(r.rows()[0][0], Value::Int64(99), "{language}");
+            let r = db.execute("MATCH (n) RETURN count(n)").unwrap();
+            assert_eq!(r.rows()[0][0], Value::Int64(1), "{language}");
+        }
     }
 
     #[test]

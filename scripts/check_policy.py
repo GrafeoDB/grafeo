@@ -203,7 +203,7 @@ PROFILE_BUILDS: list[tuple[str, str | None]] = [
         ("grafeo-c", _BINDING_PROFILES),
         ("grafeo-node", _BINDING_PROFILES),
         ("grafeo-python", _BINDING_PROFILES),
-        ("grafeo-wasm", ("lpg", "rdf", "ai", "analytics", "edge", "full")),
+        ("grafeo-wasm", ("lpg", "rdf", "rdf-lite", "ai", "analytics", "edge", "full")),
     )
     for features in (None, *profiles)
 ]
@@ -947,7 +947,7 @@ T9_RELEASE_HEADING = re.compile(r"^## \[(\d+)\.(\d+)\.(\d+)\]", re.MULTILINE)
 T9_PYTEST_REASON = re.compile(r"spec:(?P<spec>[^;]*);\s*issue:(?P<issue>.*)")
 #: A Rust literal the call scanner steps over whole: a raw string, a string, a char.
 RUST_LITERAL = re.compile(
-    r'r(#*)"(?:.|\n)*?"\1|"(?:[^"\\]|\\.|\n)*"|\'(?:\\.|[^\\\'\n])\''
+    r'r(#*)"(?:.|\n)*?"\1|"(?:[^"\\]|\\(?:.|\n)|\n)*"|\'(?:\\.|[^\\\'\n])\''
 )
 
 Release = tuple[int, int, int]
@@ -1176,7 +1176,7 @@ def rust_xfail_findings(rel: str, text: str, floor: Release | None) -> list[Find
             )
             continue
         for (line, arg), what in zip(args[:2], ("spec", "issue"), strict=True):
-            literal = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', arg)
+            literal = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', arg, re.DOTALL)
             if not literal:
                 detail = f"the xfail's {what} is not a string literal"
             elif what == "spec":
@@ -1578,9 +1578,11 @@ PROFILE_FEATURES = frozenset(
     {
         "lpg",
         "rdf",
+        "rdf-lite",
         "ai",
         "analytics",
         "edge",
+        "enterprise",
         "browser",
         "full",
         "languages",

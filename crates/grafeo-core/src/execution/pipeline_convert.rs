@@ -11,11 +11,11 @@ use super::chunk::DataChunk;
 use super::operators::push::FilterPredicate;
 use super::operators::{
     AggregatePushOperator, DistinctPushOperator, FilterPushOperator, LimitPushOperator,
-    SkipPushOperator, SortPushOperator,
+    SkipPushOperator, SortPushOperator, SortedProjectPushOperator,
 };
 use super::operators::{
-    DistinctOperator, FilterOperator, HashAggregateOperator, LimitOperator, Operator,
-    OperatorError, Predicate, SkipOperator, SortOperator,
+    DistinctOperator, EmptyOperator, FilterOperator, HashAggregateOperator, LimitOperator,
+    Operator, OperatorError, Predicate, ProjectOperator, SkipOperator, SortOperator,
 };
 use super::pipeline::PushOperator;
 
@@ -35,11 +35,6 @@ impl FilterPredicate for PredicateAdapter {
         self.0.evaluate_batch(chunk)
     }
 }
-
-// NOTE: ProjectExprAdapter and is_simple_project are intentionally omitted.
-// ProjectOperator carries store references, transaction context, and session
-// context that cannot be transferred to push operators. Project stays pull-based.
-// When a dedicated PushProjectOperator with store access is added, revisit this.
 
 /// Converts a pull-based sort key to the push-based equivalent.
 ///
@@ -128,6 +123,35 @@ fn decompose_skip(
         push_ops.pop();
         return Box::new(SkipOperator::new(source, count));
     }
+    source
+}
+
+/// A projection that finishes the sort below it
+/// ([`ProjectOperator::finishing_a_sort`]) as one push operator with that sort,
+/// so the sort runs (and spills) in the pipeline. Over a sort that stays a pull
+/// operator (a top-k) it stays one too, and so does every other projection.
+fn decompose_project(
+    op: Box<dyn Operator>,
+    push_ops: &mut Vec<Box<dyn PushOperator>>,
+    decompose: impl FnOnce(Box<dyn Operator>, &mut Vec<Box<dyn PushOperator>>) -> Box<dyn Operator>,
+) -> Box<dyn Operator> {
+    let mut project = op
+        .into_any()
+        .downcast::<ProjectOperator>()
+        .expect("name() returned 'Project' but downcast failed");
+    if !project.finishes_a_sort() {
+        return project;
+    }
+    let sort = project.replace_child(Box::new(EmptyOperator::new(Vec::new())));
+    let at = push_ops.len();
+    let source = decompose(sort, push_ops);
+    if push_ops.len() == at {
+        project.replace_child(source);
+        return project;
+    }
+    // A decomposition pushes itself before its input: the sort is at `at`
+    let sort = push_ops.remove(at);
+    push_ops.insert(at, Box::new(SortedProjectPushOperator::new(sort, *project)));
     source
 }
 
@@ -255,6 +279,9 @@ fn decompose_recursive_memory(
         "Skip" => decompose_skip(op, push_ops, |child, push_ops| {
             decompose_recursive_memory(child, push_ops, ctx)
         }),
+        "Project" => decompose_project(op, push_ops, |child, push_ops| {
+            decompose_recursive_memory(child, push_ops, ctx)
+        }),
         "Distinct" => {
             let any = op.into_any();
             let distinct = any
@@ -298,12 +325,9 @@ fn decompose_recursive(
             ))));
             decompose_recursive(child, push_ops)
         }
-        // Project is NOT decomposed because it often holds store references,
-        // transaction context, and session context that cannot be transferred
-        // to push operators. Treat as a source operator boundary.
-        //
-        // TODO: when a dedicated PushProjectOperator with store access exists,
-        // revisit this decision.
+        // A projection stays a pull operator, the source of what is above it,
+        // unless it finishes a sort.
+        "Project" => decompose_project(op, push_ops, decompose_recursive),
         "Sort" => {
             let any = op.into_any();
             let sort = any

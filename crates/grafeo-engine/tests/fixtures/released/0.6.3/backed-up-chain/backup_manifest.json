@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "segments": [
+    {
+      "kind": "Full",
+      "filename": "backup_full_0000.grafeo",
+      "start_epoch": 0,
+      "end_epoch": 2,
+      "checksum": 3358033945,
+      "size_bytes": 69632,
+      "created_at_ms": 1797153098067,
+      "end_wal_lsn": 280
+    }
+  ]
+}

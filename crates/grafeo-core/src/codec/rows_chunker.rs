@@ -25,6 +25,24 @@ pub struct ChunkColumn {
     pub column_id: u32,
 }
 
+/// Where a [`RowsChunker`] writes: a section's sink, or one that also reads
+/// the values each chunk was encoded from.
+pub trait RowsSink {
+    /// Takes chunk `meta`, `values` (by offset from its first row, ascending)
+    /// encoded as `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// The sink's.
+    fn write_rows(&mut self, meta: ChunkMeta, values: &[(u32, Value)], bytes: &[u8]) -> Result<()>;
+}
+
+impl<S: SectionSink + ?Sized> RowsSink for S {
+    fn write_rows(&mut self, meta: ChunkMeta, _: &[(u32, Value)], bytes: &[u8]) -> Result<()> {
+        self.write_chunk(meta, bytes)
+    }
+}
+
 /// What one column holds in the open chunk.
 #[derive(Debug, Default)]
 struct OpenCells {
@@ -133,9 +151,9 @@ impl RowsChunker {
     /// kind than `Column` or `History`, or a `History` cell with an epoch; a
     /// refused row changes nothing. Returns the encoder's or the sink's error
     /// when the row cuts the open chunk.
-    pub fn push(
+    pub fn push<S: RowsSink + ?Sized>(
         &mut self,
-        sink: &mut dyn SectionSink,
+        sink: &mut S,
         row: u64,
         cells: Vec<Option<(Value, u64)>>,
     ) -> Result<()> {
@@ -170,7 +188,7 @@ impl RowsChunker {
     /// # Errors
     ///
     /// Returns the encoder's or the sink's error.
-    pub fn finish(mut self, sink: &mut dyn SectionSink) -> Result<()> {
+    pub fn finish<S: RowsSink + ?Sized>(mut self, sink: &mut S) -> Result<()> {
         self.write_open_chunk(sink)
     }
 
@@ -269,7 +287,7 @@ impl RowsChunker {
 
     /// Writes one chunk per column that has a value in the open chunk, in
     /// the order of `columns`, and empties them.
-    fn write_open_chunk(&mut self, sink: &mut dyn SectionSink) -> Result<()> {
+    fn write_open_chunk<S: RowsSink + ?Sized>(&mut self, sink: &mut S) -> Result<()> {
         let Some(last_row) = self.last_row else {
             return Ok(());
         };
@@ -289,7 +307,7 @@ impl RowsChunker {
                 ChunkMeta::column(graph_id, column_id, row_start, row_count, codec)
             }
             .in_namespace(column.namespace);
-            sink.write_chunk(meta, &bytes)?;
+            sink.write_rows(meta, &open.values, &bytes)?;
             open.clear();
         }
         Ok(())

@@ -86,6 +86,9 @@ pub struct BufferManager {
     /// whose name is in this set. Populated by the engine at startup based on
     /// `Config.section_configs`.
     force_ram_consumers: RwLock<HashSet<String>>,
+    /// Set of consumer names kept on disk via `TierOverride::ForceDisk`:
+    /// [`Self::reload_eligible`] never brings them back.
+    force_disk_consumers: RwLock<HashSet<String>>,
     /// Computed soft limit in bytes.
     soft_limit: usize,
     /// Computed eviction limit in bytes.
@@ -132,6 +135,7 @@ impl BufferManager {
             ],
             consumers: RwLock::new(Vec::new()),
             force_ram_consumers: RwLock::new(HashSet::new()),
+            force_disk_consumers: RwLock::new(HashSet::new()),
             soft_limit,
             evict_limit,
             hard_limit,
@@ -188,6 +192,26 @@ impl BufferManager {
     #[must_use]
     pub fn empty_grant(self: &Arc<Self>, region: MemoryRegion) -> MemoryGrant {
         MemoryGrant::new(Arc::clone(self) as Arc<dyn GrantReleaser>, 0, region)
+    }
+
+    /// A grant of `size` of `region`, after making what room it could, for work that asks for its
+    /// estimate before it begins.
+    ///
+    /// # Errors
+    ///
+    /// The memory limit's refusal (`GRAFEO-S001`); nothing is reserved. As with
+    /// [`make_room`](Self::make_room), the caller holds no store lock.
+    pub fn reserve(
+        self: &Arc<Self>,
+        size: usize,
+        region: MemoryRegion,
+    ) -> Result<MemoryGrant, LimitRefusal> {
+        let mut grant = self.empty_grant(region);
+        if grant.try_grow(size) || (self.make_room(size) && grant.try_grow(size)) {
+            Ok(grant)
+        } else {
+            Err(self.refusal(LimitBound::MemoryLimit, size))
+        }
     }
 
     /// A grant of `size` whatever the limit, for memory that is held already or must be
@@ -408,6 +432,19 @@ impl BufferManager {
         // Also drop any ForceRam pin so re-registering with a different
         // tier doesn't carry over stale state.
         self.force_ram_consumers.write().remove(name);
+        self.force_disk_consumers.write().remove(name);
+    }
+
+    /// Keeps a consumer on disk via [`crate::storage::TierOverride::ForceDisk`]:
+    /// [`Self::reload_eligible`] skips it. Idempotent.
+    pub fn mark_force_disk(&self, name: &str) {
+        self.force_disk_consumers.write().insert(name.to_string());
+    }
+
+    /// Returns `true` if a consumer is kept on disk via ForceDisk.
+    #[must_use]
+    pub fn is_force_disk(&self, name: &str) -> bool {
+        self.force_disk_consumers.read().contains(name)
     }
 
     /// Pins a consumer to RAM via [`crate::storage::TierOverride::ForceRam`].
@@ -522,7 +559,8 @@ impl BufferManager {
     ///
     /// The walk visits consumers whose
     /// [`MemoryConsumer::current_tier`] is
-    /// [`super::tiered::StorageTier::OnDisk`] and calls
+    /// [`super::tiered::StorageTier::OnDisk`], except those kept there by
+    /// [`Self::mark_force_disk`], and calls
     /// [`MemoryConsumer::reload`] on each. After each reload, if current
     /// allocation exceeds `target_fraction * budget`, the loop stops and
     /// leaves remaining consumers on disk. `reload()` errors are
@@ -540,10 +578,14 @@ impl BufferManager {
         let target_bytes = (self.config.budget as f64 * target_fraction) as usize;
 
         let candidates: Vec<Arc<dyn MemoryConsumer>> = {
+            let force_disk = self.force_disk_consumers.read();
             let mut out: Vec<_> = self
                 .live_consumers()
                 .into_iter()
-                .filter(|c| c.current_tier() == super::tiered::StorageTier::OnDisk)
+                .filter(|c| {
+                    c.current_tier() == super::tiered::StorageTier::OnDisk
+                        && !force_disk.contains(c.name())
+                })
                 .collect();
             // Highest priority first: graph storage > active txn > index > query cache.
             out.sort_by_key(|c| std::cmp::Reverse(c.eviction_priority()));
@@ -1401,6 +1443,33 @@ mod tests {
                 super::super::tiered::StorageTier::InMemory
             }
         }
+    }
+
+    #[test]
+    fn a_reload_skips_a_consumer_kept_on_disk_until_it_unregisters() {
+        let manager = BufferManager::with_budget(10000);
+        let consumer = |name| {
+            let consumer = SpillableConsumer::new(
+                name,
+                500,
+                priorities::INDEX_BUFFERS,
+                MemoryRegion::IndexBuffers,
+                true,
+            );
+            manager.register_consumer(Arc::clone(&consumer) as Arc<dyn MemoryConsumer>);
+            consumer
+        };
+        let kept = consumer("kept");
+        let _other = consumer("other");
+        manager.mark_force_disk("kept");
+        manager.spill_all();
+        assert!(manager.is_force_disk("kept"));
+        assert_eq!(manager.reload_eligible(1.0), 1, "only the other one");
+
+        manager.unregister_consumer("kept");
+        assert!(!manager.is_force_disk("kept"));
+        manager.register_consumer(Arc::clone(&kept) as Arc<dyn MemoryConsumer>);
+        assert_eq!(manager.reload_eligible(1.0), 2, "both, once unpinned");
     }
 
     #[test]

@@ -731,7 +731,7 @@ impl QueryProcessor {
                     elapsed_ms,
                     &grafeo_common::work::take(),
                 )
-                .with_warnings(planner.warnings().raised()));
+                .with_warnings(&planner.warnings()));
             }
 
             let mut physical_plan = planner.plan(&optimized_plan)?;
@@ -1434,6 +1434,9 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &Substitution<'_>) -
         LogicalOperator::Distinct(distinct) => {
             substitute_in_operator(&mut distinct.input, params)?;
         }
+        LogicalOperator::Eager(eager) => {
+            substitute_in_operator(&mut eager.input, params)?;
+        }
         LogicalOperator::CreateNode(create) => {
             for (_, expr) in &mut create.properties {
                 substitute_in_expression(expr, params)?;
@@ -1456,10 +1459,7 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &Substitution<'_>) -
                 substitute_in_operator(input, params)?;
             }
         }
-        LogicalOperator::DeleteNode(delete) => {
-            substitute_in_operator(&mut delete.input, params)?;
-        }
-        LogicalOperator::DeleteEdge(delete) => {
+        LogicalOperator::Delete(delete) => {
             substitute_in_operator(&mut delete.input, params)?;
         }
         LogicalOperator::SetProperty(set) => {
@@ -1834,7 +1834,7 @@ mod tests {
             &["A", "B"],
             [("name", Value::from("ab")), ("k", Value::Int64(1))],
         );
-        store.create_label_index("A", "k");
+        store.create_label_index("A", "k").unwrap();
         let processor = QueryProcessor::for_lpg(Arc::clone(&store));
         let query = "MATCH (n:A|B) WHERE n.k = 1 RETURN n.name AS name";
         let names = |result: QueryResult| -> Vec<String> {

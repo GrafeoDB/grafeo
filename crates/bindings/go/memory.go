@@ -216,7 +216,10 @@ func (db *Database) MemoryUsage() (*MemoryUsage, error) {
 
 // OpenWarning is what an open had to say: MEMORY_LIMIT_PASSED when the data passes the memory
 // limit (reads work, writes that need memory fail with GRAFEO-S001), MEMORY_DETECTION_FALLBACK,
-// GRAPH_TYPE_NOT_BOUND.
+// GRAPH_TYPE_NOT_BOUND, DELETED_EDGES_LEFT_OUT (a file of 0.6.3 or earlier held deleted edges in
+// part, and the open repaired them), DAMAGED_STATISTICS (counts or value ranges in the file are
+// damaged; the data is whole), UNREADABLE_CURSOR (a salvaging open could not read a cursor of the
+// WAL; the log moved past it).
 type OpenWarning struct {
 	Code    string  `json:"code"`
 	Message string  `json:"message"`

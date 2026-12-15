@@ -35,6 +35,9 @@ the database's timeout in milliseconds with `queryTimeout`, or `null` (or `Infin
 const db = GrafeoDB.create('./my-graph', { queryTimeout: 5000 });
 ```
 
+The first query that uses an index after the database opens also builds or loads that index, which a timeout does not
+stop. With a large index it can fail with `GRAFEO-Q003` once; run again, it answers through the index.
+
 ## Closing
 
 Always close the database when done to flush pending writes:

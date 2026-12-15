@@ -1,7 +1,8 @@
 # SPARQL SELECT query basics
 #
 # Covers: SELECT with named variables, multiple variables, SELECT DISTINCT,
-# type patterns via rdf:type, and wildcard SELECT *.
+# type patterns via rdf:type, wildcard SELECT *, and expressions that read an
+# alias the SELECT defines before them (18.2.4.4).
 # Inspired by SPARQL 1.1 Query Language specification.
 
 meta:
@@ -128,3 +129,87 @@ tests:
       rows:
         - [Alix, 30]
         - [Gus, 25]
+
+  # ---------------------------------------------------------------------------
+  # A SELECT expression reads an alias defined before it (18.2.4.4)
+  # ---------------------------------------------------------------------------
+
+  - name: a_select_expression_reads_an_earlier_alias
+    query: |
+      SELECT ?x (?x + 1 AS ?next) (?next * 2 AS ?doubled) (STR(?doubled) AS ?text) WHERE { VALUES ?x { 1 2 } }
+    expect:
+      columns: [x, next, doubled, text]
+      rows:
+        - [1, 2, 4, "4"]
+        - [2, 3, 6, "6"]
+
+  - name: an_earlier_alias_is_the_value_the_select_returns
+    # UUID() is evaluated once for ?id.
+    query: |
+      SELECT (STR(?id) = ?text AS ?same) WHERE {
+        { SELECT (UUID() AS ?id) (STR(?id) AS ?text) WHERE {} }
+      }
+    expect:
+      rows:
+        - [true]
+
+  - name: a_renamed_variable_is_an_earlier_alias
+    query: |
+      SELECT (?x AS ?y) (?y + 1 AS ?next) WHERE { VALUES ?x { 1 2 } }
+    expect:
+      columns: [y, next]
+      rows:
+        - [1, 2]
+        - [2, 3]
+
+  - name: an_expression_over_an_unbound_alias_is_unbound
+    query: |
+      SELECT ("Alix" + 1 AS ?bad) (?bad + 1 AS ?next) (BOUND(?bad) AS ?bound) (COALESCE(?bad, "none") AS ?text) WHERE {}
+    expect:
+      columns: [bad, next, bound, text]
+      rows:
+        - [null, null, false, none]
+
+  - name: an_alias_defined_after_the_expression_is_unbound
+    query: |
+      SELECT (BOUND(?later) AS ?bound) (1 AS ?later) WHERE {}
+    expect:
+      columns: [bound, later]
+      rows:
+        - [false, 1]
+
+  - name: an_earlier_alias_over_aggregates_and_group_keys
+    query: |
+      SELECT ?city (COUNT(?p) * 10 AS ?score) (?score + 1 AS ?next) (CONCAT(?city, STR(?next)) AS ?label) WHERE {
+        VALUES (?city ?p) { ("Amsterdam" "Alix") ("Amsterdam" "Gus") ("Berlin" "Mia") }
+      }
+      GROUP BY ?city
+      ORDER BY DESC(?next)
+    expect:
+      ordered: true
+      columns: [city, score, next, label]
+      rows:
+        - [Amsterdam, 20, 21, Amsterdam21]
+        - [Berlin, 10, 11, Berlin11]
+
+  - name: an_exists_reads_an_earlier_alias
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA { ex:alix ex:age 30 . ex:gus ex:age 31 . }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT ?p (?age + 1 AS ?next) (EXISTS { ?other ex:age ?next } AS ?found) WHERE { ?p ex:age ?age }
+    expect:
+      terms:
+        - ['<http://ex.org/alix>', '"31"^^xsd:integer', '"true"^^xsd:boolean']
+        - ['<http://ex.org/gus>', '"32"^^xsd:integer', '"false"^^xsd:boolean']
+
+  - name: order_by_and_distinct_over_an_earlier_alias
+    query: |
+      SELECT DISTINCT (?x / ?x AS ?one) (?one + 1 AS ?two) WHERE { VALUES ?x { 1 2 4 } } ORDER BY ?two
+    expect:
+      ordered: true
+      columns: [one, two]
+      rows:
+        - [1, 2]

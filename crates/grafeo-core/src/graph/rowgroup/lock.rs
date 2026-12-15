@@ -71,6 +71,22 @@ impl<G: DerefMut> DerefMut for Held<G> {
     }
 }
 
+impl<'a, T> Held<RwLockWriteGuard<'a, T>> {
+    /// Releases the lock to the thread that waits longest for it.
+    pub(super) fn unlock_fair(self) {
+        RwLockWriteGuard::unlock_fair(self.guard);
+    }
+
+    /// The upgradable guard, without releasing the lock: reads go on, and no write comes in
+    /// between.
+    pub(super) fn step_down(self) -> Held<RwLockUpgradableReadGuard<'a, T>> {
+        Held {
+            guard: RwLockWriteGuard::downgrade_to_upgradable(self.guard),
+            _count: self._count,
+        }
+    }
+}
+
 impl<'a, T> Held<RwLockUpgradableReadGuard<'a, T>> {
     /// The write guard, without releasing the lock.
     pub(super) fn upgrade(self) -> Held<RwLockWriteGuard<'a, T>> {

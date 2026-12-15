@@ -17,19 +17,15 @@
 [aggregates]
 "agg_avg_02" = { reason = "spec-disagreement", note = "the result writes the computed decimal 2 in its XSD 1.0 canonical form 2.0; Grafeo writes the XSD 1.1 canonical form 2" }
 "agg_err_02" = { reason = "spec-disagreement", note = "the result writes the computed decimal 2 in its XSD 1.0 canonical form 2.0; Grafeo writes the XSD 1.1 canonical form 2" }
-"agg_count_rows_distinct" = { issue = "fix in 0.6.4", note = "COUNT(DISTINCT *) counts 0" }
-"agg_multiple_having" = { issue = "fix in 0.6.5", note = "HAVING with two constraints does not parse" }
 "agg_avg_distinct" = { reason = "spec-disagreement", note = "the result writes the double 1.05E3 as 1050; exact terms compare lexical forms" }
 "agg_sum_distinct" = { reason = "spec-disagreement", note = "the result writes the double 2.1E3 as 2100; exact terms compare lexical forms" }
 
 [bindings]
-"values_group_order_by" = { issue = "fix in 0.6.4", note = "ORDER BY an expression adds a column" }
 
 [cast]
 "cast_decimal" = { reason = "spec-disagreement", note = "the result writes the computed decimal 1 in its XSD 1.0 canonical form 1.0; Grafeo writes the XSD 1.1 canonical form 1" }
 "cast_double" = { reason = "spec-disagreement", note = "the result keeps each input's lexical form (1, 1.0, 1E0) for a cast double; exact terms compare lexical forms" }
 "cast_float" = { reason = "spec-disagreement", note = "the result keeps each input's lexical form (1, 1.0, 1E0) for a cast float; exact terms compare lexical forms" }
-"cast_string" = { issue = "fix in 0.6.4", note = "xsd:string() of a float or double uses exponent notation (1.25E0 for 1.25)" }
 
 ["csv-tsv-res"]
 "tsv03" = { reason = "spec-disagreement", note = "the TSV result writes the stored 1.0E6 as 1.0e6; exact terms compare lexical forms" }
@@ -37,15 +33,10 @@
 [functions]
 "coalesce01" = { reason = "spec-disagreement", note = "the result writes the computed decimal 2 in its XSD 1.0 canonical form 2.0; Grafeo writes the XSD 1.1 canonical form 2" }
 "plus_1_corrected" = { reason = "spec-disagreement", note = "the result writes the computed decimal 3 in its XSD 1.0 canonical form 3.0; Grafeo writes the XSD 1.1 canonical form 3" }
-"iri01" = { issue = "fix in 0.6.5", note = "IRI() and URI() ignore BASE" }
-"iri02" = { issue = "fix in 0.6.5", note = "IRI() and URI() ignore BASE" }
 
 [negation]
-"full_minuend" = { issue = "fix in 0.6.4", note = "MINUS with shared variables only from an OPTIONAL keeps the wrong rows" }
-"partial_minuend" = { issue = "fix in 0.6.4", note = "MINUS with shared variables only from an OPTIONAL keeps the wrong rows" }
 
 ["project-expression"]
-"projexp03" = { issue = "fix in 0.6.4", note = "a projection expression cannot use an earlier alias" }
 
 ["property-path"]
 "pp37" = { issue = "fix in 0.6.5", note = "nested quantified paths are refused" }

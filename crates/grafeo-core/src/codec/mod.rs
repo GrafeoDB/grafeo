@@ -48,7 +48,7 @@ pub use bitvec::{BitVector, BitVectorBuilder};
 pub use block::{BlockEntry, DEFAULT_BLOCK_ROWS};
 pub use delta::{DeltaEncoding, zigzag_decode, zigzag_encode};
 pub use dictionary::{DictionaryBuilder, DictionaryEncoding};
-pub use rows_chunker::{ChunkColumn, RowsChunker};
+pub use rows_chunker::{ChunkColumn, RowsChunker, RowsSink};
 pub use runlength::{Run, RunLengthAnalyzer, RunLengthEncoding, SignedRunLengthEncoding};
 pub use selector::{
     CodecSelector, CompressedData, CompressionCodec, CompressionMetadata, TypeSpecificCompressor,

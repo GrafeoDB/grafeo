@@ -119,74 +119,66 @@ fn a_drop_while_the_thread_checkpoints_waits_for_it_then_frees_the_store() {
     );
 }
 
-/// An in-memory database whose waiting deleted rows pass half a 2 KiB bound after a few
-/// dozen deletes, so its reclaim thread starts.
-fn in_memory() -> GrafeoDB {
-    let db = GrafeoDB::with_config(Config::in_memory().with_reclaim_limit(2 * 1024)).unwrap();
-    for i in 0..200 {
-        db.execute(&format!(
-            "INSERT (:Person {{i: {i}, bio: 'rides along the canals of Amsterdam'}})"
-        ))
-        .unwrap();
-    }
+/// A thousand people under `config`, with a bound that a few hundred deletes pass half of.
+fn people(config: Config) -> GrafeoDB {
+    let db = GrafeoDB::with_config(config.with_reclaim_limit(64 * 1024)).unwrap();
+    db.execute(
+        "UNWIND range(0, 999) AS i \
+         INSERT (:Person {i: i, bio: 'rides along the canals of Amsterdam'})",
+    )
+    .unwrap();
     db
 }
 
-/// Deletes people one by one until the reclaim thread has started.
-fn start_the_reclaim_thread(db: &GrafeoDB) {
-    for i in 0..200 {
-        if db.live().unwrap().reclaim_task.is_started() {
+/// Deletes people one by one until `done` holds after a delete.
+fn delete_until(db: &GrafeoDB, what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..1_000 {
+        db.execute("MATCH (p:Person) WITH p LIMIT 1 DELETE p")
+            .unwrap();
+        if done() {
             return;
         }
-        db.execute(&format!("MATCH (p:Person {{i: {i}}}) DELETE p"))
-            .unwrap();
     }
-    panic!("200 deletes did not start the reclaim thread");
+    panic!("1,000 deletes: not {what}");
 }
 
-/// An in-memory database whose reclaim thread has run, dropped without `close()`: the thread
-/// is stopped and the store is freed when the drop returns.
+/// An in-memory database whose commits reclaimed, with more deleted rows waiting, dropped
+/// without `close()`: nothing holds the store when the drop returns.
 #[test]
-fn a_dropped_in_memory_database_stops_its_reclaim_thread_and_frees_the_store() {
-    let db = in_memory();
-    start_the_reclaim_thread(&db);
-    wait_for("the thread to reclaim", || {
-        db.memory_usage().store.reclaimable_rows == 0
+fn a_dropped_in_memory_database_frees_the_store() {
+    let db = people(Config::in_memory());
+    let waiting = || db.memory_usage().store.reclaimable_rows;
+    let mut most = 0;
+    delete_until(&db, "fewer rows waiting", || {
+        let fell = waiting() < most;
+        most = most.max(waiting());
+        fell
     });
+    delete_until(&db, "rows waiting again", || waiting() > 0);
     let store = store_of(&db);
     drop(db);
     assert!(store.upgrade().is_none(), "the store outlived the drop");
 }
 
-/// `close()` itself stops and joins the reclaim thread, while the open state is still held
-/// (an async task's handle): the thread does not wait for the last handle to drop.
-#[test]
-fn close_joins_the_reclaim_thread_while_the_open_state_is_held() {
-    let db = in_memory();
-    start_the_reclaim_thread(&db);
-    let open = db.live_arc().unwrap();
-    db.close().unwrap();
-    assert!(
-        !open.reclaim_task.is_started(),
-        "the thread outlived close()"
-    );
-}
+/// The pause point on the checkpoint thread as it starts a reclamation, holding the store
+/// and no lock.
+const BEFORE_RECLAIM: &str = "checkpoint_timer:before_reclaim";
 
-/// The pause point on the reclaim thread as it starts a reclamation, holding no lock.
-const BEFORE_RECLAIM: &str = "reclaim_task:before_reclaim";
-
-/// Child-process entry: the reclaim thread pauses as it starts a reclamation, and the
+/// Child-process entry: the checkpoint thread pauses as it starts a reclamation, and the
 /// database is dropped meanwhile; the drop returns only after the thread is let go, and the
 /// store is freed by then. A no-op when run directly.
 #[test]
 fn drop_while_the_thread_reclaims_child() {
-    let Some(flag) = std::env::var_os(FLAG_VAR) else {
+    let (Some(path), Some(flag)) = (std::env::var_os(PATH_VAR), std::env::var_os(FLAG_VAR)) else {
         return;
     };
     let flag = PathBuf::from(flag);
-    let db = in_memory();
-    start_the_reclaim_thread(&db);
+    // Automatic checkpoints that never come due here: the thread only reclaims.
+    let db = people(Config::persistent(Path::new(&path)).with_checkpoint_wal_size(1 << 30));
     let paused = flag_file(&flag, ".paused");
+    delete_until(&db, "past half the bound", || {
+        db.memory_usage().store.reclaimable_bytes > 32 * 1024
+    });
     wait_for("the thread to pause as it starts a reclamation", || {
         paused.exists()
     });
@@ -202,18 +194,19 @@ fn drop_while_the_thread_reclaims_child() {
     drop(db);
     assert!(
         resume.exists(),
-        "the drop returned while the reclaim thread was still paused"
+        "the drop returned while the checkpoint thread was still paused"
     );
     assert!(store.upgrade().is_none(), "the store outlived the drop");
     letting_go.join().unwrap();
 }
 
-/// A drop that meets the reclaim thread at work waits for it, then frees the store.
+/// A drop that meets the checkpoint thread as it reclaims waits for it, then frees the store.
 #[test]
 fn a_drop_while_the_thread_reclaims_waits_for_it_then_frees_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let output = child_process::output(
         grafeo_common::child_test!("drop_while_the_thread_reclaims_child")
+            .env(PATH_VAR, dir.path().join("lyon.grafeo"))
             .env(POINT_VAR, BEFORE_RECLAIM)
             .env(FLAG_VAR, dir.path().join("flag")),
     )

@@ -33,14 +33,28 @@ impl super::Planner {
     }
 
     /// Plans a RETURN operator with an already-planned input operator.
-    /// This is used by `plan_sort` when ORDER BY needs pre-Return property projections.
     pub(super) fn plan_return_with_input(
         &self,
         ret: &ReturnOp,
         input_op: Box<dyn Operator>,
         input_columns: Vec<String>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (operator, columns) = self.plan_return_projection(ret, input_op, input_columns)?;
+        self.plan_return_over(ret, input_op, input_columns, None)
+    }
+
+    /// Plans a RETURN over `input_op`. With `records`, for a sort above it:
+    /// its columns keep their nodes and edges as ids and references, and
+    /// `records` gets the projections that make their records after the sort
+    /// (see [`Self::leave_records`]).
+    fn plan_return_over(
+        &self,
+        ret: &ReturnOp,
+        input_op: Box<dyn Operator>,
+        input_columns: Vec<String>,
+        records: Option<&mut Vec<ProjectExpr>>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (operator, columns) =
+            self.plan_return_projection(ret, input_op, input_columns, records)?;
 
         // Apply DISTINCT if requested
         if ret.distinct {
@@ -61,6 +75,7 @@ impl super::Planner {
         ret: &ReturnOp,
         input_op: Box<dyn Operator>,
         input_columns: Vec<String>,
+        records: Option<&mut Vec<ProjectExpr>>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let expanded_items = expand_return_star(&ret.items, &input_columns);
         let items = expanded_items.as_deref().unwrap_or(&ret.items);
@@ -328,27 +343,22 @@ impl super::Planner {
                 }
             }
 
-            let operator = Box::new(
-                self.returning(
-                    ProjectOperator::with_store(
-                        input_op,
-                        projections,
-                        output_types,
-                        Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                        self.read_view(),
-                    )
-                    .with_session_context(self.session_context.clone()),
-                ),
-            );
-
-            // RETURN materializes all outputs (PropertyAccess, NodeResolve,
-            // expressions, etc.). Register them as scalar so enclosing Apply
-            // operators do not misinterpret them as raw node/edge IDs.
-            for col in &columns {
-                self.set_column_entity(col, None);
-            }
-
-            Ok((operator, columns))
+            let before_a_sort = records.is_some();
+            self.leave_records(&columns, &mut projections, records);
+            let operator = ProjectOperator::with_store(
+                input_op,
+                projections,
+                output_types,
+                Arc::clone(&self.store) as Arc<dyn GraphStore>,
+                self.read_view(),
+            )
+            .with_session_context(self.session_context.clone());
+            let operator = if before_a_sort {
+                operator
+            } else {
+                self.returning(operator)
+            };
+            Ok((Box::new(operator), columns))
         } else {
             // Simple case: all return items are bare variables
             // Emit resolve variants for entity variables
@@ -380,40 +390,140 @@ impl super::Planner {
                 }
             }
 
-            // RETURN materializes all outputs; register as scalar.
-            for col in &columns {
-                self.set_column_entity(col, None);
-            }
+            let before_a_sort = records.is_some();
+            self.leave_records(&columns, &mut projections, records);
 
             // Skip ProjectOperator only when all projections are plain Column pass-throughs
             // (i.e., only scalar variables with no reordering). NodeResolve/EdgeResolve
             // always require a ProjectOperator with store access, and so does a
             // value that can hold a node or edge reference.
-            if !self.references.get()
+            if (before_a_sort || !self.references.get())
                 && projections.len() == input_columns.len()
-                && projections
-                    .iter()
-                    .enumerate()
-                    .all(|(i, p)| matches!(p, ProjectExpr::Column(c) if *c == i))
+                && passes_through(&projections)
             {
                 // No reordering or resolution needed
                 Ok((input_op, columns))
             } else {
-                let operator = Box::new(
-                    self.returning(
-                        ProjectOperator::with_store(
-                            input_op,
-                            projections,
-                            output_types,
-                            Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                            self.read_view(),
-                        )
-                        .with_session_context(self.session_context.clone()),
-                    ),
-                );
-                Ok((operator, columns))
+                let operator = ProjectOperator::with_store(
+                    input_op,
+                    projections,
+                    output_types,
+                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
+                    self.read_view(),
+                )
+                .with_session_context(self.session_context.clone());
+                let operator = if before_a_sort {
+                    operator
+                } else {
+                    self.returning(operator)
+                };
+                Ok((Box::new(operator), columns))
             }
         }
+    }
+
+    /// Ends the planning of a RETURN's `projections`, which give `columns`.
+    /// Without `records` they make the records themselves, and the columns
+    /// are values from then on (an enclosing Apply must not read them as node
+    /// or edge ids). With `records` each projection that makes one is split:
+    /// what it reads stays below the sort, a column of the kind it has, and
+    /// `records` gets the projection that makes the record from that column;
+    /// it stays empty while every column passes through.
+    fn leave_records(
+        &self,
+        columns: &[String],
+        projections: &mut [ProjectExpr],
+        records: Option<&mut Vec<ProjectExpr>>,
+    ) {
+        let Some(records) = records else {
+            for column in columns {
+                self.set_column_entity(column, None);
+            }
+            return;
+        };
+        for (index, (column, projection)) in columns.iter().zip(projections).enumerate() {
+            let (record, kind) = match projection {
+                ProjectExpr::NodeResolve { column: node } => {
+                    *projection = ProjectExpr::Column(*node);
+                    (
+                        ProjectExpr::NodeResolve { column: index },
+                        Some(EntityValue::Node),
+                    )
+                }
+                ProjectExpr::EdgeResolve { column: edge } => {
+                    *projection = ProjectExpr::Column(*edge);
+                    (
+                        ProjectExpr::EdgeResolve { column: index },
+                        Some(EntityValue::Edge),
+                    )
+                }
+                ProjectExpr::Entities {
+                    expr,
+                    variable_columns,
+                    kind,
+                } => {
+                    let kind = kind.clone();
+                    *projection = ProjectExpr::Expression {
+                        expr: expr.clone(),
+                        variable_columns: variable_columns.clone(),
+                    };
+                    let record = ProjectExpr::Entities {
+                        expr: FilterExpression::Variable(column.clone()),
+                        variable_columns: HashMap::from([(column.clone(), index)]),
+                        kind: kind.clone(),
+                    };
+                    (record, Some(kind))
+                }
+                _ => (ProjectExpr::Column(index), None),
+            };
+            // Columns that pass through make no records until one does.
+            let passes = matches!(record, ProjectExpr::Column(c) if c == index);
+            if !(passes && records.is_empty()) {
+                if records.is_empty() {
+                    records.extend((0..index).map(ProjectExpr::Column));
+                }
+                records.push(record);
+            }
+            self.set_column_entity(column, kind);
+        }
+    }
+
+    /// The `records` of a RETURN's `columns` (see [`Self::leave_records`])
+    /// over `sorted`, its sorted rows.
+    fn records_over(
+        &self,
+        sorted: Box<dyn Operator>,
+        columns: &[String],
+        mut records: Vec<ProjectExpr>,
+    ) -> Box<dyn Operator> {
+        // The columns added for the sort come last, and it has dropped them.
+        records.truncate(columns.len());
+        for column in columns {
+            // A column below the sort that passed through is a value already.
+            if !self.scalar_columns.borrow().contains(column.as_str()) {
+                self.set_column_entity(column, None);
+            }
+        }
+        if !self.references.get() && passes_through(&records) {
+            return sorted;
+        }
+        if records.is_empty() {
+            records.extend((0..columns.len()).map(ProjectExpr::Column));
+        }
+        let types = vec![LogicalType::Any; records.len()];
+        Box::new(
+            self.returning(
+                ProjectOperator::with_store(
+                    sorted,
+                    records,
+                    types,
+                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
+                    self.read_view(),
+                )
+                .with_session_context(self.session_context.clone())
+                .finishing_a_sort(),
+            ),
+        )
     }
 
     /// `project`, a RETURN's projection, resolving node and edge references
@@ -574,7 +684,8 @@ impl super::Planner {
 
     /// The projection of a RETURN expression: node and edge maps when it
     /// yields nodes or edges (see [`entity_value`](Self::entity_value)),
-    /// otherwise the plain value.
+    /// otherwise the value, whose node and edge references the RETURN
+    /// resolves by themselves (see [`Self::references`]).
     fn expression_projection(
         &self,
         expression: &LogicalExpression,
@@ -582,10 +693,7 @@ impl super::Planner {
     ) -> Result<ProjectExpr> {
         let expr = self.convert_expression(expression)?;
         let variable_columns = variable_columns.clone();
-        let kind = self
-            .entity_value(expression)
-            .or_else(|| self.per_row_entity(expression));
-        Ok(match kind {
+        Ok(match self.entity_value(expression) {
             Some(kind) => ProjectExpr::Entities {
                 expr,
                 variable_columns,
@@ -596,67 +704,6 @@ impl super::Planner {
                 variable_columns,
             },
         })
-    }
-
-    /// What a RETURN expression holds whose parts are of different kinds, one
-    /// kind per row ([`EntityValue::PerRow`]): a CASE (its WHEN results, then
-    /// its ELSE), a `coalesce` (its arguments), a list of mixed items taken
-    /// from by a computed index (its items), and a list `+` or `||` (the item
-    /// type of each side, a side that is no list being one item). `None` when
-    /// no part holds a node or an edge, or a side is a list of mixed items
-    /// (which [`Self::entity_value`] types when the other side's length is
-    /// fixed too).
-    fn per_row_entity(&self, expression: &LogicalExpression) -> Option<EntityValue> {
-        let part = |expression: &LogicalExpression| {
-            self.held_entity(expression)
-                .map_or(LogicalType::Any, |kind| kind.logical_type())
-        };
-        let parts: Vec<LogicalType> = match expression {
-            LogicalExpression::Case {
-                when_clauses,
-                else_clause,
-                ..
-            } => when_clauses
-                .iter()
-                .map(|(_, result)| result)
-                .chain(else_clause.as_deref())
-                .map(part)
-                .collect(),
-            LogicalExpression::FunctionCall {
-                callee: Callee::Builtin(BuiltinFunction::Coalesce),
-                args,
-                ..
-            } => args.iter().map(part).collect(),
-            LogicalExpression::IndexAccess { base, index }
-                if !matches!(index.as_ref(), LogicalExpression::Literal(_)) =>
-            {
-                match self.entity_value(base)?.logical_type() {
-                    LogicalType::Tuple(items) => items,
-                    _ => return None,
-                }
-            }
-            LogicalExpression::Binary {
-                left,
-                op: BinaryOp::Add | BinaryOp::Concat,
-                right,
-            } => {
-                let side = |side: &LogicalExpression| match self.held_entity(side) {
-                    None => Some(LogicalType::Any),
-                    Some(kind) => match kind.logical_type() {
-                        LogicalType::List(_) | LogicalType::Tuple(_) => {
-                            Some(kind.item()?.logical_type())
-                        }
-                        single => Some(single),
-                    },
-                };
-                vec![side(left)?, side(right)?]
-            }
-            _ => return None,
-        };
-        parts
-            .iter()
-            .any(|part| EntityValue::of_type(part).is_some())
-            .then_some(EntityValue::PerRow(parts))
     }
 
     /// What `expression` yields when that is a node, an edge, a list of them
@@ -1070,12 +1117,15 @@ impl super::Planner {
         sort: &SortOp,
         top_k: Option<usize>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, input_columns) = self.plan_operator(sort_input(sort))?;
+        let (input_op, input_columns) = self.plan_input(sort_input(sort))?;
         self.sort_over(sort, top_k, input_op, input_columns)
     }
 
     /// The operators of `sort` over `inner_op`, which is [`sort_input`]'s plan: the RETURN's
-    /// input when the sort adds its keys to that RETURN, the sort's input otherwise.
+    /// input when it sorts a RETURN, the sort's input otherwise.
+    ///
+    /// A RETURN's nodes and edges are sorted as ids and references, and their records are made
+    /// of the sorted rows: a sort of the records would compare maps, and give a column one type.
     pub(super) fn sort_over(
         &self,
         sort: &SortOp,
@@ -1090,6 +1140,12 @@ impl super::Planner {
 
         // Number of extra sort-key columns appended after Return items
         let mut sort_extra_count: usize = 0;
+        // What makes the RETURN's records after the sort, unless a key reads
+        // a name that only the record has.
+        let mut records = match sort.input.as_ref() {
+            LogicalOperator::Return(ret) if !reads_a_record(sort, ret) => Some(Vec::new()),
+            _ => None,
+        };
 
         let (mut input_op, input_columns) = if needs_pre_return {
             // The Return's input is planned; build a combined projection that
@@ -1197,13 +1253,19 @@ impl super::Planner {
             // tree and otherwise panics with a count mismatch at the
             // ancestor (typically Limit) once entries run out.
             let (op, columns) = self.maybe_profile(
-                self.plan_return_with_input(&augmented_ret, inner_op, inner_columns),
+                self.plan_return_over(&augmented_ret, inner_op, inner_columns, records.as_mut()),
                 sort.input.as_ref(),
             )?;
             sort_extra_count = extra_columns.len();
             (op, columns)
         } else {
-            let (op, columns) = (inner_op, inner_columns);
+            let (op, columns) = match sort.input.as_ref() {
+                LogicalOperator::Return(ret) => self.maybe_profile(
+                    self.plan_return_over(ret, inner_op, inner_columns, records.as_mut()),
+                    sort.input.as_ref(),
+                )?,
+                _ => (inner_op, inner_columns),
+            };
             // Sort keys that read the graph after a write (`... SET h.c = i
             // WITH h ORDER BY h.c`) read what the whole write left (see
             // `after_write`); the augmented RETURN above reads its input
@@ -1405,6 +1467,10 @@ impl super::Planner {
                 }
                 Box::new(sort)
             }
+        };
+        let operator = match records {
+            Some(records) => self.records_over(operator, &output_columns, records),
+            None => operator,
         };
         Ok((operator, output_columns))
     }
@@ -1907,13 +1973,49 @@ pub(super) fn limit_over(
     common::build_limit(input_op, columns, count)
 }
 
-/// The operator a sort's operators are built over: the RETURN's input when the sort adds its
-/// keys to that RETURN ([`sort_needs_augmenting_projection`]), the sort's input otherwise.
+/// The operator a sort's operators are built over: the RETURN's input when it sorts a RETURN,
+/// whose projection the sort plans itself, the sort's input otherwise.
 pub(super) fn sort_input(sort: &SortOp) -> &LogicalOperator {
     match sort.input.as_ref() {
-        LogicalOperator::Return(ret) if sort_needs_augmenting_projection(sort) => &ret.input,
+        LogicalOperator::Return(ret) => &ret.input,
         input => input,
     }
+}
+
+/// Whether `projections` give the first columns of their input as they are.
+fn passes_through(projections: &[ProjectExpr]) -> bool {
+    projections
+        .iter()
+        .enumerate()
+        .all(|(index, projection)| matches!(projection, ProjectExpr::Column(c) if *c == index))
+}
+
+/// Whether a key of `sort` reads, through an alias of `ret`, a name that the record of a node or
+/// an edge has and the node or edge itself has not (`RETURN n AS m ORDER BY m._id`).
+fn reads_a_record(sort: &SortOp, ret: &ReturnOp) -> bool {
+    fn reads(expression: &LogicalExpression, ret: &ReturnOp) -> bool {
+        match expression {
+            LogicalExpression::Variable(_) | LogicalExpression::Literal(_) => false,
+            LogicalExpression::Property { variable, property } => {
+                matches!(
+                    property.as_str(),
+                    "_id" | "_labels" | "_type" | "_source" | "_target"
+                ) && ret
+                    .items
+                    .iter()
+                    .any(|item| item.alias.as_ref() == Some(variable))
+            }
+            nested => {
+                let mut found = false;
+                let _ = nested.clone().map_children(|child| {
+                    found |= reads(&child, ret);
+                    child
+                });
+                found
+            }
+        }
+    }
+    sort.keys.iter().any(|key| reads(&key.expression, ret))
 }
 
 /// True if `sort` requires injecting extra projection columns before sorting.

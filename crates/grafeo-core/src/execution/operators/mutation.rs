@@ -4,10 +4,9 @@
 //! - `CreateNodeOperator`: Creates new nodes
 //! - `CreateEdgeOperator`: Creates new edges
 //! - `CreateOperator`: Creates the nodes and edges of a whole clause
-//! - `DeleteNodeOperator`: Deletes nodes
-//! - `DeleteEdgeOperator`: Deletes edges
+//! - `DeleteOperator`: Deletes the nodes and edges of a whole clause
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use grafeo_common::types::{EdgeId, LogicalType, NodeId, PropertyKey, Value};
@@ -15,7 +14,7 @@ use grafeo_common::types::{EdgeId, LogicalType, NodeId, PropertyKey, Value};
 use super::filter::{ExpressionPredicate, FilterExpression};
 use super::{GraphWriter, IdKind, Operator, OperatorError, OperatorResult, SessionContext};
 use crate::execution::chunk::{DataChunk, DataChunkBuilder, copied_column_types};
-use crate::execution::vector::ValueVector;
+use crate::execution::vector::{DEFAULT_VECTOR_CAPACITY, ValueVector};
 use crate::graph::GraphStore;
 
 /// Trait for validating schema constraints during mutation operations.
@@ -1104,133 +1103,138 @@ impl Operator for CreateOperator {
     }
 }
 
-/// Operator that deletes nodes.
-pub struct DeleteNodeOperator {
+/// Operator that deletes the nodes and edges of a DELETE clause.
+pub struct DeleteOperator {
     /// Validated, versioned writes.
     writer: GraphWriter,
     /// Input operator.
     input: Box<dyn Operator>,
-    /// Column index for the node to delete.
-    node_column: usize,
+    /// The columns that hold what a row deletes, nodes or edges.
+    columns: Vec<usize>,
     /// Output schema.
     output_schema: Vec<LogicalType>,
     /// Whether to detach (delete connected edges) before deleting.
     detach: bool,
+    /// Whether it reads its whole input before it deletes anything.
+    at_the_end: bool,
+    /// Its rows, once it read them all and deleted what they name.
+    rows: Option<VecDeque<DataChunk>>,
+    /// What those rows and the deletes they name hold under the statement's
+    /// memory (see [`capture`](crate::execution::memory::capture)).
+    memory: crate::execution::memory::OperatorMemory,
 }
 
-impl DeleteNodeOperator {
-    /// Creates a new node deletion operator.
+impl DeleteOperator {
+    /// Creates a delete of what `columns` hold, row by row.
     pub fn new(
         writer: impl Into<GraphWriter>,
         input: Box<dyn Operator>,
-        node_column: usize,
+        columns: Vec<usize>,
         output_schema: Vec<LogicalType>,
         detach: bool,
     ) -> Self {
         Self {
             writer: writer.into(),
             input,
-            node_column,
+            columns,
             output_schema,
             detach,
+            at_the_end: false,
+            rows: None,
+            memory: crate::execution::memory::capture(),
         }
     }
-}
 
-impl Operator for DeleteNodeOperator {
-    fn next(&mut self) -> OperatorResult {
-        let Some(chunk) = self.input.next()? else {
-            return Ok(None);
-        };
-        let types = output_types(&chunk, chunk.column_count(), &self.output_schema);
-        let mut builder = DataChunkBuilder::with_capacity(&types, chunk.row_count());
-
-        for row in chunk.selected_indices() {
-            // DELETE takes an edge item too.
-            match target_at(&chunk, self.node_column, row, "node")? {
-                Some(Target::Node(id)) => self.writer.delete_node(id, self.detach)?,
-                Some(Target::Edge(id)) => self.writer.delete_edge(id)?,
-                None => false,
-            };
-
-            // Pass through all input columns so downstream RETURN can
-            // reference the variable (e.g., count(n) after DELETE n).
-            copy_columns(&chunk, row, &mut builder, chunk.column_count());
-            builder.advance_row();
-        }
-
-        Ok(Some(builder.finish()))
-    }
-
-    fn reset(&mut self) {
-        self.input.reset();
-    }
-
-    fn name(&self) -> &'static str {
-        "DeleteNode"
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+    /// Reads its whole input first, then deletes the edges and then the nodes:
+    /// a node goes with the edges any row names, and one with an edge that no
+    /// row names is refused.
+    #[must_use]
+    pub fn deleting_at_the_end(mut self) -> Self {
+        self.at_the_end = true;
         self
     }
-}
 
-/// Operator that deletes edges.
-pub struct DeleteEdgeOperator {
-    /// Validated, versioned writes.
-    writer: GraphWriter,
-    /// Input operator.
-    input: Box<dyn Operator>,
-    /// Column index for the edge to delete.
-    edge_column: usize,
-    /// Output schema.
-    output_schema: Vec<LogicalType>,
-}
-
-impl DeleteEdgeOperator {
-    /// Creates a new edge deletion operator.
-    pub fn new(
-        writer: impl Into<GraphWriter>,
-        input: Box<dyn Operator>,
-        edge_column: usize,
-        output_schema: Vec<LogicalType>,
-    ) -> Self {
-        Self {
-            writer: writer.into(),
-            input,
-            edge_column,
-            output_schema,
+    /// Reads the whole input and deletes what its rows name.
+    fn delete_all(&mut self) -> Result<VecDeque<DataChunk>, OperatorError> {
+        let mut rows = VecDeque::new();
+        let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+        while let Some(chunk) = self.input.next()? {
+            crate::execution::deadline::check()?;
+            self.memory.add_with(|| {
+                crate::execution::memory::chunk_bytes(&chunk)
+                    + chunk.row_count() * self.columns.len() * size_of::<NodeId>()
+            })?;
+            for row in chunk.selected_indices() {
+                for &column in &self.columns {
+                    match target_at(&chunk, column, row, "DELETE")? {
+                        Some(Target::Node(id)) => nodes.push(id),
+                        Some(Target::Edge(id)) => edges.push(id),
+                        None => {}
+                    }
+                }
+            }
+            rows.push_back(chunk);
         }
+        // A node or edge that several rows name is gone after the first.
+        for edges in edges.chunks(DEFAULT_VECTOR_CAPACITY) {
+            crate::execution::deadline::check()?;
+            for &id in edges {
+                self.writer.delete_edge(id)?;
+            }
+        }
+        for nodes in nodes.chunks(DEFAULT_VECTOR_CAPACITY) {
+            crate::execution::deadline::check()?;
+            for &id in nodes {
+                self.writer.delete_node(id, self.detach)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The rows of `chunk` with the output's columns, for the next clause.
+    fn passed_on(&self, chunk: &DataChunk) -> DataChunk {
+        let types = output_types(chunk, chunk.column_count(), &self.output_schema);
+        let mut builder = DataChunkBuilder::with_capacity(&types, chunk.row_count());
+        for row in chunk.selected_indices() {
+            copy_columns(chunk, row, &mut builder, chunk.column_count());
+            builder.advance_row();
+        }
+        builder.finish()
     }
 }
 
-impl Operator for DeleteEdgeOperator {
+impl Operator for DeleteOperator {
     fn next(&mut self) -> OperatorResult {
+        if self.at_the_end {
+            if self.rows.is_none() {
+                self.rows = Some(self.delete_all()?);
+            }
+            let chunk = self.rows.as_mut().and_then(VecDeque::pop_front);
+            return Ok(chunk.map(|chunk| self.passed_on(&chunk)));
+        }
         let Some(chunk) = self.input.next()? else {
             return Ok(None);
         };
-        let types = output_types(&chunk, chunk.column_count(), &self.output_schema);
-        let mut builder = DataChunkBuilder::with_capacity(&types, chunk.row_count());
-
         for row in chunk.selected_indices() {
-            match target_at(&chunk, self.edge_column, row, "edge")? {
-                Some(Target::Edge(id)) => self.writer.delete_edge(id)?,
-                Some(Target::Node(id)) => self.writer.delete_node(id, false)?,
-                None => false,
-            };
-            copy_columns(&chunk, row, &mut builder, chunk.column_count());
-            builder.advance_row();
+            for &column in &self.columns {
+                match target_at(&chunk, column, row, "DELETE")? {
+                    Some(Target::Node(id)) => self.writer.delete_node(id, self.detach)?,
+                    Some(Target::Edge(id)) => self.writer.delete_edge(id)?,
+                    None => false,
+                };
+            }
         }
-
-        Ok(Some(builder.finish()))
+        Ok(Some(self.passed_on(&chunk)))
     }
 
     fn reset(&mut self) {
         self.input.reset();
+        self.rows = None;
+        self.memory.clear();
     }
 
     fn name(&self) -> &'static str {
-        "DeleteEdge"
+        "Delete"
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
@@ -1618,10 +1622,10 @@ mod tests {
         let node_id = store.create_node(&["Person"]);
         assert_eq!(store.node_count(ReadView::latest()).unwrap(), 1);
 
-        let mut op = DeleteNodeOperator::new(
+        let mut op = DeleteOperator::new(
             Arc::clone(&store),
             MockInput::boxed(node_id_chunk(&[node_id])),
-            0,
+            vec![0],
             vec![LogicalType::Node],
             false,
         );
@@ -1632,7 +1636,7 @@ mod tests {
         assert_eq!(store.node_count(ReadView::latest()).unwrap(), 0);
     }
 
-    // ── DeleteEdgeOperator ───────────────────────────────────────
+    // ── DeleteOperator, edges ────────────────────────────────────
 
     #[test]
     fn test_delete_edge() {
@@ -1643,11 +1647,12 @@ mod tests {
         let eid = store.create_edge(n1, n2, "KNOWS");
         assert_eq!(store.edge_count(ReadView::latest()).unwrap(), 1);
 
-        let mut op = DeleteEdgeOperator::new(
+        let mut op = DeleteOperator::new(
             Arc::clone(&store),
             MockInput::boxed(edge_id_chunk(&[eid])),
-            0,
+            vec![0],
             vec![LogicalType::Node],
+            false,
         );
 
         let chunk = op.next().unwrap().unwrap();
@@ -1659,11 +1664,12 @@ mod tests {
     fn test_delete_edge_no_input_returns_none() {
         let store = create_test_store();
 
-        let mut op = DeleteEdgeOperator::new(
+        let mut op = DeleteOperator::new(
             Arc::clone(&store),
             Box::new(EmptyInput),
-            0,
+            vec![0],
             vec![LogicalType::Int64],
+            false,
         );
 
         assert!(op.next().unwrap().is_none());
@@ -1679,11 +1685,12 @@ mod tests {
         let e2 = store.create_edge(n2, n1, "S");
         assert_eq!(store.edge_count(ReadView::latest()).unwrap(), 2);
 
-        let mut op = DeleteEdgeOperator::new(
+        let mut op = DeleteOperator::new(
             Arc::clone(&store),
             MockInput::boxed(edge_id_chunk(&[e1, e2])),
-            0,
+            vec![0],
             vec![LogicalType::Node],
+            false,
         );
 
         let chunk = op.next().unwrap().unwrap();
@@ -1691,7 +1698,49 @@ mod tests {
         assert_eq!(store.edge_count(ReadView::latest()).unwrap(), 0);
     }
 
-    // ── DeleteNodeOperator with DETACH ───────────────────────────
+    // ── DeleteOperator at the end ────────────────────────────────
+
+    /// The node in the first row, the edge that leaves it in the second.
+    fn node_then_edge(node: NodeId, edge: EdgeId) -> Box<dyn Operator> {
+        let mut builder = DataChunkBuilder::with_capacity(&[LogicalType::Any], 2);
+        for value in [Value::NodeRef(node), Value::EdgeRef(edge)] {
+            builder.column_mut(0).unwrap().push_value(value);
+            builder.advance_row();
+        }
+        MockInput::boxed(builder.finish())
+    }
+
+    #[test]
+    fn a_node_goes_with_an_edge_of_a_later_row() {
+        for at_the_end in [false, true] {
+            let store = create_test_store();
+            let (vincent, jules) = (store.create_node(&["P"]), store.create_node(&["P"]));
+            let edge = store.create_edge(vincent, jules, "KNOWS");
+            let mut op = DeleteOperator::new(
+                Arc::clone(&store),
+                node_then_edge(vincent, edge),
+                vec![0],
+                vec![LogicalType::Any],
+                false,
+            );
+            if at_the_end {
+                op = op.deleting_at_the_end();
+                let chunk = op.next().unwrap().unwrap();
+                assert_eq!(chunk.row_count(), 2, "its rows come back");
+                assert!(op.next().unwrap().is_none());
+                assert_eq!(store.node_count(ReadView::latest()).unwrap(), 1);
+                assert_eq!(store.edge_count(ReadView::latest()).unwrap(), 0);
+            } else {
+                // Row by row the edge still exists at the node's row.
+                assert!(matches!(
+                    op.next(),
+                    Err(OperatorError::ConstraintViolation(..))
+                ));
+            }
+        }
+    }
+
+    // ── DeleteOperator with DETACH ───────────────────────────────
 
     #[test]
     fn test_delete_node_detach() {
@@ -1703,10 +1752,10 @@ mod tests {
         store.create_edge(n2, n1, "FOLLOWS");
         assert_eq!(store.edge_count(ReadView::latest()).unwrap(), 2);
 
-        let mut op = DeleteNodeOperator::new(
+        let mut op = DeleteOperator::new(
             Arc::clone(&store),
             MockInput::boxed(node_id_chunk(&[n1])),
-            0,
+            vec![0],
             vec![LogicalType::Node],
             true, // detach = true
         );
@@ -1994,10 +2043,10 @@ mod tests {
         let n2 = store.create_node(&["Person"]);
         store.create_edge(n1, n2, "KNOWS");
 
-        let mut op = DeleteNodeOperator::new(
+        let mut op = DeleteOperator::new(
             Arc::clone(&store),
             MockInput::boxed(node_id_chunk(&[n1])),
-            0,
+            vec![0],
             vec![LogicalType::Int64],
             false, // no detach
         );
@@ -2366,22 +2415,14 @@ mod tests {
         );
         assert_eq!(op.name(), "CreateEdge");
 
-        let op = DeleteNodeOperator::new(
+        let op = DeleteOperator::new(
             Arc::clone(&store),
             Box::new(EmptyInput),
-            0,
+            vec![0],
             vec![LogicalType::Int64],
             false,
         );
-        assert_eq!(op.name(), "DeleteNode");
-
-        let op = DeleteEdgeOperator::new(
-            Arc::clone(&store),
-            Box::new(EmptyInput),
-            0,
-            vec![LogicalType::Int64],
-        );
-        assert_eq!(op.name(), "DeleteEdge");
+        assert_eq!(op.name(), "Delete");
 
         let op = AddLabelOperator::new(
             Arc::clone(&store),
@@ -2444,30 +2485,17 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_node_into_any() {
+    fn test_delete_into_any() {
         let store = create_test_store();
-        let op = DeleteNodeOperator::new(
+        let op = DeleteOperator::new(
             Arc::clone(&store),
             Box::new(EmptyInput),
-            0,
+            vec![0],
             vec![LogicalType::Int64],
             false,
         );
         let any = Box::new(op).into_any();
-        assert!(any.downcast::<DeleteNodeOperator>().is_ok());
-    }
-
-    #[test]
-    fn test_delete_edge_into_any() {
-        let store = create_test_store();
-        let op = DeleteEdgeOperator::new(
-            Arc::clone(&store),
-            Box::new(EmptyInput),
-            0,
-            vec![LogicalType::Int64],
-        );
-        let any = Box::new(op).into_any();
-        assert!(any.downcast::<DeleteEdgeOperator>().is_ok());
+        assert!(any.downcast::<DeleteOperator>().is_ok());
     }
 
     #[test]

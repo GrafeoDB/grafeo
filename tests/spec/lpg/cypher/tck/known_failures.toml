@@ -112,6 +112,8 @@ s4_fail_when_using_not_on_a_non_boolean_literal_28 = { issue = "#796", note = "a
 s4_fail_when_using_not_on_a_non_boolean_literal_29 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
 s4_fail_when_using_not_on_a_non_boolean_literal_3 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
 s4_fail_when_using_not_on_a_non_boolean_literal_30 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
+s4_fail_when_using_not_on_a_non_boolean_literal_31 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
+s4_fail_when_using_not_on_a_non_boolean_literal_32 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
 s4_fail_when_using_not_on_a_non_boolean_literal_33 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
 s4_fail_when_using_not_on_a_non_boolean_literal_34 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
 s4_fail_when_using_not_on_a_non_boolean_literal_35 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
@@ -142,11 +144,8 @@ s2_standalone_call_to_procedure_that_takes_no_arguments_and_yields_no_results_ca
 [Call2]
 s3_standalone_call_to_procedure_with_implicit_arguments = { reason = "out-of-scope", note = "standalone CALL with implicit arguments" }
 
-[Comparison2]
-s3_comparing_across_types_yields_null_except_numbers_1 = { issue = "fix in 0.7.0", note = "a node or relationship taken from a list of mixed kinds by a computed index and passed on by a WITH comes back as its id; entity values carry its kind" }
-s3_comparing_across_types_yields_null_except_numbers_2 = { issue = "fix in 0.7.0", note = "a node or relationship taken from a list of mixed kinds by a computed index and passed on by a WITH comes back as its id; entity values carry its kind" }
-s3_comparing_across_types_yields_null_except_numbers_3 = { issue = "fix in 0.7.0", note = "a node or relationship taken from a list of mixed kinds by a computed index and passed on by a WITH comes back as its id; entity values carry its kind" }
-s3_comparing_across_types_yields_null_except_numbers_4 = { issue = "fix in 0.7.0", note = "a node or relationship taken from a list of mixed kinds by a computed index and passed on by a WITH comes back as its id; entity values carry its kind" }
+[Create1]
+s13_fail_when_creating_a_node_that_is_already_bound = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
 
 [Create5]
 s5_create_a_pattern_with_multiple_hops_and_varying_directions_control = { issue = "fix in 0.6.5", note = "Cypher column names are not the source text, or RETURN * is not by name" }
@@ -245,7 +244,7 @@ s5_fail_on_invalid_argument_types_for_range_8 = { issue = "fix in 0.7.0", note =
 s5_fail_on_invalid_argument_types_for_range_9 = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
 
 [List12]
-s7_fail_when_using_aggregation_in_list_comprehension = { issue = "#798", note = "an invalid query is accepted" }
+s7_fail_when_using_aggregation_in_list_comprehension = { issue = "fix in 0.7.0", note = "an invalid query is accepted" }
 
 [List5]
 s42_failing_when_using_in_on_a_non_list_literal_1 = { issue = "#796", note = "a statically typed operand of the wrong type is accepted" }
@@ -269,8 +268,6 @@ s13_failing_on_incorrect_unicode_literal = { issue = "#800", note = "an invalid 
 
 [Map1]
 s3_statically_access_a_field_of_a_map_resulting_from_an_expression = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
-s5_statically_access_a_field_with_a_delimited_identifier_5 = { issue = "#800", note = "syntax not supported yet" }
-s5_statically_access_a_field_with_a_delimited_identifier_6 = { issue = "#800", note = "syntax not supported yet" }
 s6_fail_when_performing_property_access_on_a_non_map_1 = { issue = "#796", note = "a run-time type or range error is not raised" }
 s6_fail_when_performing_property_access_on_a_non_map_2 = { issue = "#796", note = "a run-time type or range error is not raised" }
 s6_fail_when_performing_property_access_on_a_non_map_3 = { issue = "#796", note = "a run-time type or range error is not raised" }
@@ -279,8 +276,6 @@ s6_fail_when_performing_property_access_on_a_non_map_5 = { issue = "#796", note 
 s6_fail_when_performing_property_access_on_a_non_map_6 = { issue = "#796", note = "a run-time type or range error is not raised" }
 
 [Map2]
-s5_dynamically_access_a_field_is_case_sensitive_6 = { issue = "#800", note = "syntax not supported yet" }
-s5_dynamically_access_a_field_is_case_sensitive_7 = { issue = "#800", note = "syntax not supported yet" }
 s6_fail_at_runtime_when_attempting_to_index_with_an_int_into_a_map = { issue = "#796", note = "a run-time type or range error is not raised" }
 s7_fail_at_runtime_when_trying_to_index_into_a_map_with_a_non_string = { issue = "#796", note = "a run-time type or range error is not raised" }
 s8_fail_at_runtime_when_trying_to_index_something_which_is_not_a_map = { issue = "#796", note = "a run-time type or range error is not raised" }
@@ -289,7 +284,7 @@ s8_fail_at_runtime_when_trying_to_index_something_which_is_not_a_map = { issue =
 s3_using_keys_on_null_map = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
 [Match3]
-s29_fail_when_re_using_a_relationship_in_the_same_pattern = { issue = "#795", note = "an invalid query is accepted" }
+s29_fail_when_re_using_a_relationship_in_the_same_pattern = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3: a relationship named twice in one pattern matches nothing, since a match never repeats a relationship" }
 
 [Mathematical8]
 s1_arithmetic_precedence_test = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
@@ -310,6 +305,25 @@ s3_relationships_on_null_path = { issue = "#797", note = "an unaliased column na
 [Path3]
 s2_failing_when_using_length_on_a_node = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
 s3_failing_when_using_length_on_a_relationship = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
+
+[Pattern1]
+s10_fail_on_introducing_unbounded_variables_in_pattern_10 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_11 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_12 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_13 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_14 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_15 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_2 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_3 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_4 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_5 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_6 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_7 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_8 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s10_fail_on_introducing_unbounded_variables_in_pattern_9 = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s22_fail_on_using_pattern_in_return_projection = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s23_fail_on_using_pattern_in_with_projection = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
+s24_fail_on_using_pattern_in_right_hand_side_of_set = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
 
 [Pattern2]
 s10_use_a_pattern_comprehension_in_return = { issue = "#800", note = "syntax not supported yet" }
@@ -356,20 +370,18 @@ s6_keeping_used_expression_3 = { issue = "#800", note = "Cypher column names are
 s7_keeping_used_expression_4 = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
 [Return6]
-s15_using_rand_in_aggregations = { issue = "#798", note = "an invalid query is accepted" }
+s15_using_rand_in_aggregations = { issue = "fix in 0.7.0", note = "an invalid query is accepted" }
 s17_handle_constants_and_parameters_inside_an_expression_which_contains_an_aggregation_expression = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
-s21_fail_if_more_complex_expressions_even_if_returned_are_used_inside_expression_which_contains_an_aggregation_expression = { issue = "#798", note = "an invalid query is accepted" }
-s6_handle_aggregates_inside_non_aggregate_expressions = { issue = "#798", note = "syntax not supported yet" }
+s21_fail_if_more_complex_expressions_even_if_returned_are_used_inside_expression_which_contains_an_aggregation_expression = { issue = "fix in 0.7.0", note = "an invalid query is accepted" }
+s6_handle_aggregates_inside_non_aggregate_expressions = { issue = "#800", note = "the column name is not the query's text" }
 
 [Return7]
-s2_fail_when_using_return_without_variables_in_scope = { issue = "#798", note = "an invalid query is accepted" }
+s2_fail_when_using_return_without_variables_in_scope = { issue = "fix in 0.7.0", note = "an invalid query is accepted" }
 
 [ReturnOrderBy1]
-s11_order_by_should_order_distinct_types_in_the_expected_order = { issue = "fix in 0.6.4", passes_in = ["csharp", "dart", "go"], note = "a RETURN with ORDER BY drops the type of a node or relationship in a mixed column; the values and the order are right, and the runners without cell types pass" }
-s12_order_by_desc_should_order_distinct_types_in_the_expected_order = { issue = "fix in 0.6.4", passes_in = ["csharp", "dart", "go"], note = "a RETURN with ORDER BY drops the type of a node or relationship in a mixed column; the values and the order are right, and the runners without cell types pass" }
 
 [ReturnOrderBy6]
-s5_fail_if_more_complex_expressions_even_if_returned_are_used_inside_an_order_by_item_which_contains_an_aggregation_expression = { issue = "#798", note = "an invalid query is accepted" }
+s5_fail_if_more_complex_expressions_even_if_returned_are_used_inside_an_order_by_item_which_contains_an_aggregation_expression = { issue = "fix in 0.7.0", note = "an invalid query is accepted" }
 
 [ReturnSkipLimit1]
 s11_fail_when_using_negative_value_in_skip = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
@@ -928,13 +940,12 @@ s10_fail_tostring_on_invalid_types_example_map_2 = { issue = "fix in 0.7.0", not
 
 [Unwind1]
 s13_multiple_unwinds_after_each_other = { issue = "fix in 0.6.5", note = "Cypher column names are not the source text, or RETURN * is not by name" }
-s6_creating_nodes_from_an_unwound_parameter_list = { issue = "#800", note = "syntax not supported yet" }
 
 [With1]
 s2_forwarind_a_node_variable_2 = { issue = "fix in 0.6.5", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
 [With6]
-s9_fail_if_more_complex_expression_even_if_projected_are_used_inside_expression_which_contains_an_aggregation_expression = { issue = "#798", note = "an invalid query is accepted" }
+s9_fail_if_more_complex_expression_even_if_projected_are_used_inside_expression_which_contains_an_aggregation_expression = { issue = "fix in 0.7.0", note = "an invalid query is accepted" }
 
 [WithOrderBy1]
 s17_sort_local_date_times_in_ascending_order = { issue = "#801", note = "temporal functions and values" }

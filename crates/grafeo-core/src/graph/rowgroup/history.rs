@@ -162,6 +162,8 @@ impl RowGroupStore {
     /// does with the epoch the file's history starts at.
     pub fn set_history_floor(&self, floor: EpochId) {
         self.floor.fetch_max(floor.as_u64(), Ordering::AcqRel);
+        self.collected_at
+            .fetch_max(floor.as_u64(), Ordering::Relaxed);
         for name in self.graph_names() {
             if let Some(graph) = self.graph(&name) {
                 graph.set_history_floor(floor);
@@ -385,7 +387,11 @@ impl Inner {
             for (_, stamp, ids) in group.label_updates.stamped() {
                 add(stamp, Before::Labels(self.label_names(ids)));
             }
-            // Versions on file keep the deletes a history keeps too: they load.
+            // Versions on file keep the deletes a history keeps too: they load. But only a group
+            // read with its history has any in the file.
+            if !group.versions.is_resident() && group.whole.is_none() {
+                continue;
+            }
             let versions = group.versions()?;
             for (row, deleted) in versions.deleted_rows() {
                 // A row its own commit created replaced no committed state (the ledger counts
@@ -401,6 +407,9 @@ impl Inner {
         for (index, group) in self.edge_groups() {
             for (_, stamp, value) in group.columns.stamped_kept() {
                 add(stamp, Before::Value(value.clone()));
+            }
+            if !group.versions.is_resident() && group.whole.is_none() {
+                continue;
             }
             let versions = group.versions()?;
             for (row, deleted) in versions.deleted_rows() {

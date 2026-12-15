@@ -229,9 +229,11 @@ impl ParallelPipeline {
         // the statement's one cap, shared by every worker.
         let deadline = crate::execution::deadline::current();
         let memory = crate::execution::memory::statement();
+        let warnings = crate::execution::warnings::current();
         thread::scope(|s| {
             for worker_id in 0..self.config.num_workers {
                 let memory = memory.clone();
+                let warnings = warnings.clone();
                 let scheduler = Arc::clone(&scheduler);
                 let source = Arc::clone(&self.source);
                 let factory = Arc::clone(&self.operator_factory);
@@ -243,6 +245,7 @@ impl ParallelPipeline {
                 s.spawn(move || {
                     let _deadline = crate::execution::deadline::enter(deadline);
                     let _memory = memory.map(crate::execution::memory::enter);
+                    let _warnings = warnings.map(crate::execution::warnings::enter);
                     if let Err(e) = Self::worker_loop(
                         worker_id,
                         scheduler,

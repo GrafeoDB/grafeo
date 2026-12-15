@@ -4,8 +4,8 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    CallImports, EdgeOccurrence, GeneratedNames, build_left_join_with_predicates, call_imports,
-    check_branch_columns, collect_expression_variables, combine_with_and,
+    CallImports, EdgeOccurrence, GeneratedNames, add_write_clause, build_left_join_with_predicates,
+    call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, different_edges, edges_to_compare,
     expand_subquery_return_star, has_all_labels, is_aggregate_function, is_binary_set_function,
     no_result, optional_join, push_set_property, with_imports, wrap_distinct, wrap_filter,
@@ -15,13 +15,14 @@ use crate::query::functions::resolve_call;
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
-    CountExpr, CreateElement, CreateOp, DeleteNodeOp, ExpandDirection, ExpandOp, JoinCondition,
-    JoinOp, JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression,
-    LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, OtherwiseOp,
-    ParameterScanOp, PathMode, PathSelection, ProcedureYield, ProjectOp, Projection, RemoveLabelOp,
-    ReturnItem, ReturnOp, SetPropertyOp, ShortestPathCondition, ShortestPathOp, SortKey, SortOrder,
-    UnaryOp, UnionOp, UnwindOp,
+    CountExpr, CreateElement, CreateOp, DeleteOp, ExpandDirection, ExpandOp, JoinCondition, JoinOp,
+    JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator,
+    LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, OtherwiseOp, ParameterScanOp, PathMode,
+    PathSelection, ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem, ReturnOp,
+    SetPropertyOp, ShortestPathCondition, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp,
+    UnwindOp,
 };
+use crate::query::planner::lpg::after_write::Touched;
 use grafeo_adapters::query::cypher::{self, ast};
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -111,13 +112,12 @@ struct CypherTranslator {
     /// the graph: a CREATE right after it, reading nothing either, joins its
     /// operator (see [`CypherTranslator::translate_create_clause`]).
     after_create: Cell<bool>,
+    /// Whether the clauses of a `FOREACH` are being translated (see
+    /// [`CypherTranslator::write_clause`]).
+    in_foreach: Cell<bool>,
     /// The variables the `CALL` body being translated imports, which a
     /// `WITH` in it passes on whether it names them or not.
     call_imports: CallImports,
-    /// How many EXISTS, COUNT or CALL bodies the clause being translated is
-    /// in: a WHERE there also reads the outer row, which its plan does not
-    /// show, so its pattern predicates are not checked for new variables.
-    subqueries: Cell<u32>,
 }
 
 /// What a WITH or RETURN projects, for the ORDER BY that follows it
@@ -159,8 +159,8 @@ impl CypherTranslator {
             sort_scope: RefCell::new(None),
             with_columns: RefCell::new(None),
             after_create: Cell::new(false),
+            in_foreach: Cell::new(false),
             call_imports: CallImports::default(),
-            subqueries: Cell::new(0),
         }
     }
 
@@ -314,27 +314,22 @@ impl CypherTranslator {
                 self.translate_create_clause(create_clause, input, after_create)
             }
             ast::Clause::Merge(merge_clause) => self.translate_merge(merge_clause, input),
-            ast::Clause::Delete(delete_clause) => self.translate_delete(delete_clause, input),
-            ast::Clause::Set(set_clause) => self.translate_set(set_clause, input),
-            ast::Clause::Remove(remove_clause) => self.translate_remove(remove_clause, input),
+            ast::Clause::Delete(delete_clause) => {
+                self.write_clause(input, |input| self.translate_delete(delete_clause, input))
+            }
+            ast::Clause::Set(set_clause) => {
+                self.write_clause(input, |input| self.translate_set(set_clause, input))
+            }
+            ast::Clause::Remove(remove_clause) => {
+                self.write_clause(input, |input| self.translate_remove(remove_clause, input))
+            }
             ast::Clause::Call(call) => self.translate_call_clause(call, input),
             ast::Clause::CallSubquery {
                 query,
                 scope,
                 unions,
                 union_all,
-            } => {
-                self.subqueries.set(self.subqueries.get() + 1);
-                let plan = self.translate_call_subquery(
-                    query,
-                    unions,
-                    *union_all,
-                    scope.as_deref(),
-                    input,
-                );
-                self.subqueries.set(self.subqueries.get() - 1);
-                plan
-            }
+            } => self.translate_call_subquery(query, unions, *union_all, scope.as_deref(), input),
             ast::Clause::ForEach(foreach) => self.translate_foreach(foreach, input),
             ast::Clause::LoadCsv(load_csv) => self.translate_load_csv(load_csv),
         };
@@ -602,6 +597,24 @@ impl CypherTranslator {
         Ok(Some(imported))
     }
 
+    /// Adds a write clause to `input` (see [`add_write_clause`]). In a
+    /// `FOREACH` the clauses run in turn for each element of its list, not
+    /// each for the whole list; without a clause before it, `translate` starts
+    /// the plan or fails.
+    fn write_clause(
+        &self,
+        input: Option<LogicalOperator>,
+        translate: impl FnOnce(Option<LogicalOperator>) -> Result<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        match input {
+            Some(mut input) if !self.in_foreach.get() => {
+                crate::query::limits::check_partial_plan_depth(&mut input)?;
+                add_write_clause(input, |input| translate(Some(input)))
+            }
+            input => translate(input),
+        }
+    }
+
     /// Translates `FOREACH (var IN list | clauses)`: for each row, the list is
     /// unwound and the update clauses run once per item, and the row then goes
     /// on once, as it came in (openCypher). The updates run as a unit Apply
@@ -642,10 +655,12 @@ impl CypherTranslator {
         let outer_names = input.bound_variables(self.call_scope.borrow().as_ref());
         let enclosing = self.call_scope.replace(outer_names);
         let enclosing_with = self.with_columns.take();
+        let enclosing_foreach = self.in_foreach.replace(true);
         let mut body = Ok(unwind);
         for clause in &foreach.clauses {
             body = body.and_then(|plan| self.translate_clause(clause, Some(plan)));
         }
+        self.in_foreach.set(enclosing_foreach);
         self.call_scope.replace(enclosing);
         self.with_columns.replace(enclosing_with);
 
@@ -749,7 +764,7 @@ impl CypherTranslator {
     ) -> Option<(Vec<ast::Pattern>, LogicalExpression)> {
         let mut edges: Vec<EdgeOccurrence> = patterns
             .iter()
-            .flat_map(relationship_patterns)
+            .flat_map(chain_of)
             .map(|rel| EdgeOccurrence {
                 variable: rel.variable.clone().unwrap_or_default(),
                 group: rel.length.is_some(),
@@ -1410,11 +1425,6 @@ impl CypherTranslator {
                 "WHERE requires input",
             ))
         })?;
-        if self.subqueries.get() == 0
-            && let Some(scope) = input.bound_variables(self.call_scope.borrow().as_ref())
-        {
-            check_pattern_predicate_names(&where_clause.predicate, &scope)?;
-        }
         let predicate = self.translate_predicate(&where_clause.predicate)?;
 
         // When the input is a LeftJoin (from OPTIONAL MATCH), classify the
@@ -1731,11 +1741,9 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         let pattern = &merge_clause.pattern;
-        let bound = match &input {
-            Some(input) => input.bound_variables(self.call_scope.borrow().as_ref()),
-            None => Some(HashSet::new()),
-        };
-        check_created_names("MERGE", std::slice::from_ref(pattern), bound)?;
+        check_created_names("MERGE", std::slice::from_ref(pattern), || {
+            self.bound_before(input.as_ref())
+        })?;
 
         // Check if this is a relationship (path) pattern
         let path = match pattern {
@@ -3066,6 +3074,15 @@ impl CypherTranslator {
         Ok(wrap_limit(input, count))
     }
 
+    /// The variables bound before a clause on `input` (none without an
+    /// input), or `None` when they are not known here.
+    fn bound_before(&self, input: Option<&LogicalOperator>) -> Option<HashSet<String>> {
+        match input {
+            Some(input) => input.bound_variables(self.call_scope.borrow().as_ref()),
+            None => Some(HashSet::new()),
+        }
+    }
+
     /// A CREATE right after another (`after_create`, no clause between them),
     /// where neither reads the graph, joins the other's operator: its
     /// elements follow the other's, in order. For each row that creates what
@@ -3081,11 +3098,9 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
         after_create: bool,
     ) -> Result<LogicalOperator> {
-        let bound = match &input {
-            Some(input) => input.bound_variables(self.call_scope.borrow().as_ref()),
-            None => Some(HashSet::new()),
-        };
-        check_created_names("CREATE", &create_clause.patterns, bound)?;
+        check_created_names("CREATE", &create_clause.patterns, || {
+            self.bound_before(input.as_ref())
+        })?;
         let elements = self.create_elements(&create_clause.patterns)?;
         if elements.is_empty() {
             return input.ok_or_else(|| {
@@ -3097,15 +3112,25 @@ impl CypherTranslator {
         }
         let joins = after_create && !create_reads_graph(create_clause);
         match input {
-            Some(LogicalOperator::Create(mut previous)) if joins && previous.claim.is_none() => {
+            // One operator, unless a write before the two has to finish before this one.
+            Some(LogicalOperator::Create(mut previous))
+                if joins
+                    && previous.claim.is_none()
+                    && (self.in_foreach.get()
+                        || !previous.input.as_deref().is_some_and(|before| {
+                            Touched::of_create(&elements).meets_pending(before)
+                        })) =>
+            {
                 previous.elements.extend(elements);
                 Ok(LogicalOperator::Create(previous))
             }
-            input => Ok(LogicalOperator::Create(CreateOp {
-                elements,
-                input: input.map(Box::new),
-                claim: None,
-            })),
+            input => self.write_clause(input, |input| {
+                Ok(LogicalOperator::Create(CreateOp {
+                    elements,
+                    input: input.map(Box::new),
+                    claim: None,
+                }))
+            }),
         }
     }
 
@@ -3233,24 +3258,22 @@ impl CypherTranslator {
             })
         })?;
 
-        let mut plan = input;
-
-        // Delete each expression (typically variables)
-        for expr in &delete_clause.expressions {
-            if let ast::Expression::Variable(var) = expr {
-                // A node or an edge: the planner knows which the variable holds.
-                plan = LogicalOperator::DeleteNode(DeleteNodeOp {
-                    variable: var.clone(),
-                    detach: delete_clause.detach,
-                    input: Box::new(plan),
-                });
-            } else {
-                return Err(Error::from(QueryError::new(
+        let variables = delete_clause
+            .expressions
+            .iter()
+            .map(|expression| match expression {
+                ast::Expression::Variable(variable) => Ok(variable.clone()),
+                _ => Err(Error::from(QueryError::new(
                     QueryErrorKind::Unsupported,
                     "DELETE only supports variable expressions",
-                )));
-            }
-        }
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let plan = LogicalOperator::Delete(DeleteOp {
+            variables,
+            detach: delete_clause.detach,
+            input: Box::new(input),
+        });
 
         Ok(plan)
     }
@@ -3623,13 +3646,6 @@ impl CypherTranslator {
     /// Translates the inner query of an EXISTS or COUNT subquery to a
     /// `LogicalOperator`.
     fn translate_exists_subquery(&self, query: &ast::Query) -> Result<LogicalOperator> {
-        self.subqueries.set(self.subqueries.get() + 1);
-        let plan = self.translate_exists_subquery_body(query);
-        self.subqueries.set(self.subqueries.get() - 1);
-        plan
-    }
-
-    fn translate_exists_subquery_body(&self, query: &ast::Query) -> Result<LogicalOperator> {
         let mut plan: Option<LogicalOperator> = None;
 
         for clause in &query.clauses {
@@ -4195,27 +4211,59 @@ fn already_bound(message: String) -> Error {
     Error::from(QueryError::new(QueryErrorKind::Semantic, message))
 }
 
+/// The relationship patterns of `pattern`, in order, as a slice.
+fn chain_of(pattern: &ast::Pattern) -> &[ast::RelationshipPattern] {
+    match pattern {
+        ast::Pattern::Node(_) => &[],
+        ast::Pattern::Path(path) => &path.chain,
+        ast::Pattern::NamedPath { pattern, .. } => chain_of(pattern),
+    }
+}
+
+/// Whether `pattern` names a variable: its path, a node or a relationship.
+fn names_a_variable(pattern: &ast::Pattern) -> bool {
+    match pattern {
+        ast::Pattern::NamedPath { .. } => true,
+        ast::Pattern::Node(node) => node.variable.is_some(),
+        ast::Pattern::Path(path) => {
+            path.start.variable.is_some()
+                || path
+                    .chain
+                    .iter()
+                    .any(|rel| rel.variable.is_some() || rel.target.variable.is_some())
+        }
+    }
+}
+
 /// Checks the patterns of a CREATE or a MERGE (`clause`) against the
-/// variables bound before it (`bound`, `None` when they are not known here)
-/// and in it: a bound node is only an end of a relationship, without labels
-/// or properties (an empty `{}` included), never a pattern of its own
-/// (`MATCH (a) CREATE (a)`), and a relationship is new, and of one hop in a
-/// CREATE (openCypher's VariableAlreadyBound and CreatingVarLength).
+/// variables bound before it (`bound`, called only when a pattern names a
+/// variable; `None` when they are not known here) and in it: a bound node
+/// takes no labels or properties (an empty `{}` included), a MERGE never
+/// makes a bound node a pattern of its own (`MATCH (a) MERGE (a)`), and a
+/// relationship is new, and of one hop in a CREATE (openCypher's
+/// VariableAlreadyBound and CreatingVarLength). `MATCH (a) CREATE (a)` makes
+/// nothing and still runs, as in 0.6.3, until 0.7.0.
 fn check_created_names(
     clause: &str,
     patterns: &[ast::Pattern],
-    bound: Option<HashSet<String>>,
+    bound: impl FnOnce() -> Option<HashSet<String>>,
 ) -> Result<()> {
     // MERGE refuses a variable-length relationship where it plans it.
-    for rel in patterns.iter().flat_map(relationship_patterns) {
-        if rel.length.is_some() && clause == "CREATE" {
-            return Err(Error::from(QueryError::new(
-                QueryErrorKind::Semantic,
-                format!("{clause} cannot make a variable-length relationship: give it one hop"),
-            )));
-        }
+    if clause == "CREATE"
+        && patterns
+            .iter()
+            .flat_map(chain_of)
+            .any(|rel| rel.length.is_some())
+    {
+        return Err(Error::from(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!("{clause} cannot make a variable-length relationship: give it one hop"),
+        )));
     }
-    let Some(mut bound) = bound else {
+    if !patterns.iter().any(names_a_variable) {
+        return Ok(());
+    }
+    let Some(mut bound) = bound() else {
         return Ok(());
     };
     for pattern in patterns {
@@ -4227,7 +4275,8 @@ fn check_created_names(
             },
             ast::Pattern::Path(_) => None,
         };
-        if let Some(name) = lone.and_then(|node| node.variable.as_ref())
+        if clause == "MERGE"
+            && let Some(name) = lone.and_then(|node| node.variable.as_ref())
             && bound.contains(name)
         {
             return Err(already_bound(format!(
@@ -4246,7 +4295,7 @@ fn check_created_names(
                 )));
             }
         }
-        for rel in relationship_patterns(pattern) {
+        for rel in chain_of(pattern) {
             if let Some(name) = &rel.variable
                 && bound.contains(name)
             {
@@ -4261,226 +4310,179 @@ fn check_created_names(
     Ok(())
 }
 
-/// Checks that each pattern predicate of a WHERE (`predicate`) names only
-/// variables bound before it (`scope`) or by an expression around it (a list
-/// predicate's, a comprehension's or a `reduce`'s): a pattern used as a
-/// condition tests the row and binds nothing (openCypher's UndefinedVariable,
-/// TCK Pattern1 [10]); EXISTS { MATCH ... } may bind new ones.
-fn check_pattern_predicate_names(
-    predicate: &ast::Expression,
-    scope: &HashSet<String>,
-) -> Result<()> {
-    visit_pattern_predicates(
-        predicate,
-        true,
-        &mut Vec::new(),
-        &mut |pattern, locals, _| {
-            for name in named_in_pattern(pattern) {
-                if !scope.contains(name) && !locals.contains(&name) {
-                    return Err(Error::from(QueryError::invalid_reference(format!(
-                        "Variable '{name}' is not bound: a pattern used as a condition only tests \
-                     the variables bound before it; write EXISTS {{ MATCH ... }} to bind new ones"
-                    ))));
-                }
-            }
-            Ok(())
-        },
-    )
-}
-
-/// Checks that the values a clause computes (the items of a RETURN or a WITH,
-/// the values of a SET) hold no pattern but as a condition: a pattern is a
-/// condition, not a value (openCypher's UnexpectedSyntax, TCK Pattern1 [22] to
-/// [24], List6 [6]).
+/// Checks that no expression of a clause takes a pattern's size: a pattern is
+/// a condition, not a value (openCypher's UnexpectedSyntax, TCK List6 [6]). A
+/// pattern used as a value otherwise (TCK Pattern1 [22] to [24]) gives its
+/// truth value, as in 0.6.3, until 0.7.0.
 fn check_patterns_in_values(clause: &ast::Clause) -> Result<()> {
-    let items = match clause {
-        ast::Clause::Return(ret) => match &ret.items {
-            ast::ReturnItems::All => Vec::new(),
-            ast::ReturnItems::AllAnd(items) | ast::ReturnItems::Explicit(items) => {
-                items.iter().map(|item| &item.expression).collect()
-            }
-        },
-        ast::Clause::With(with) => with.items.iter().map(|item| &item.expression).collect(),
-        ast::Clause::Set(set) => set
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                ast::SetItem::Property { value, .. } => Some(value),
-                ast::SetItem::AllProperties { properties, .. }
-                | ast::SetItem::MergeProperties { properties, .. } => Some(properties),
-                ast::SetItem::Labels { .. } => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    for value in items {
-        visit_pattern_predicates(value, false, &mut Vec::new(), &mut |_, _, condition| {
-            if condition {
-                Ok(())
-            } else {
-                Err(Error::from(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    "A pattern is a condition, not a value: test it in a WHERE, with \
-                     exists(...), or count its matches with COUNT { MATCH ... }",
-                )))
-            }
-        })?;
+    if takes_a_pattern_size(clause) {
+        return Err(Error::from(QueryError::new(
+            QueryErrorKind::Semantic,
+            "A pattern is a condition, not a value: test it in a WHERE, with exists(...), or \
+             count its matches with COUNT { MATCH ... }",
+        )));
     }
     Ok(())
 }
 
-/// Calls `found` for each pattern predicate in `expression`, with the
-/// variables the expressions around it bind and whether it stands as a
-/// condition (`condition` says whether `expression` does): in a WHERE, under
-/// NOT, AND, OR and XOR, as the argument of `exists()`, as a searched CASE's
-/// test, or as the filter of a comprehension or a list predicate. It does not
-/// go into an EXISTS or COUNT subquery, which has its own WHERE.
-fn visit_pattern_predicates<'e>(
-    expression: &'e ast::Expression,
-    condition: bool,
-    locals: &mut Vec<&'e str>,
-    found: &mut impl FnMut(&'e ast::Pattern, &[&'e str], bool) -> Result<()>,
-) -> Result<()> {
+/// Whether an expression of `clause` takes a pattern's size. Every clause is
+/// named, so a new one must say where its expressions are.
+fn takes_a_pattern_size(clause: &ast::Clause) -> bool {
+    let in_set = |set: &ast::SetClause| {
+        set.items.iter().any(|item| match item {
+            ast::SetItem::Property { value, .. } => sizes_a_pattern(value),
+            ast::SetItem::AllProperties { properties, .. }
+            | ast::SetItem::MergeProperties { properties, .. } => sizes_a_pattern(properties),
+            ast::SetItem::Labels { .. } => false,
+        })
+    };
+    match clause {
+        ast::Clause::Match(clause) | ast::Clause::OptionalMatch(clause) => {
+            clause.patterns.iter().any(pattern_takes_a_size)
+        }
+        ast::Clause::Create(clause) => clause.patterns.iter().any(pattern_takes_a_size),
+        ast::Clause::Merge(merge) => {
+            pattern_takes_a_size(&merge.pattern)
+                || merge.on_create.as_ref().is_some_and(in_set)
+                || merge.on_match.as_ref().is_some_and(in_set)
+        }
+        ast::Clause::Where(clause) => sizes_a_pattern(&clause.predicate),
+        ast::Clause::With(with) => {
+            with.items
+                .iter()
+                .any(|item| sizes_a_pattern(&item.expression))
+                || with
+                    .where_clause
+                    .as_ref()
+                    .is_some_and(|clause| sizes_a_pattern(&clause.predicate))
+        }
+        ast::Clause::Return(ret) => match &ret.items {
+            ast::ReturnItems::All => false,
+            ast::ReturnItems::AllAnd(items) | ast::ReturnItems::Explicit(items) => {
+                items.iter().any(|item| sizes_a_pattern(&item.expression))
+            }
+        },
+        ast::Clause::OrderBy(order) => order
+            .items
+            .iter()
+            .any(|item| sizes_a_pattern(&item.expression)),
+        ast::Clause::Unwind(unwind) => sizes_a_pattern(&unwind.expression),
+        ast::Clause::Skip(expression) | ast::Clause::Limit(expression) => {
+            sizes_a_pattern(expression)
+        }
+        ast::Clause::Delete(delete) => delete.expressions.iter().any(sizes_a_pattern),
+        ast::Clause::Set(set) => in_set(set),
+        ast::Clause::Call(call) => call.arguments.iter().any(sizes_a_pattern),
+        // The body of a FOREACH and a subquery are checked clause by clause
+        // as they are translated.
+        ast::Clause::ForEach(each) => sizes_a_pattern(&each.list),
+        ast::Clause::CallSubquery { .. } | ast::Clause::Remove(_) | ast::Clause::LoadCsv(_) => {
+            false
+        }
+    }
+}
+
+/// Whether a property map or a relationship's WHERE in `pattern` takes a
+/// pattern's size.
+fn pattern_takes_a_size(pattern: &ast::Pattern) -> bool {
+    let node = |node: &ast::NodePattern| {
+        node.properties
+            .iter()
+            .any(|(_, value)| sizes_a_pattern(value))
+    };
+    match pattern {
+        ast::Pattern::Node(start) => node(start),
+        ast::Pattern::Path(path) => {
+            node(&path.start)
+                || path.chain.iter().any(|relationship| {
+                    relationship
+                        .properties
+                        .iter()
+                        .any(|(_, value)| sizes_a_pattern(value))
+                        || relationship
+                            .where_clause
+                            .as_ref()
+                            .is_some_and(sizes_a_pattern)
+                        || node(&relationship.target)
+                })
+        }
+        ast::Pattern::NamedPath { pattern, .. } => pattern_takes_a_size(pattern),
+    }
+}
+
+/// Whether `expression` takes the size of a pattern, `size((n)-->())`. It
+/// does not go into an EXISTS or COUNT subquery, which is checked as a query.
+fn sizes_a_pattern(expression: &ast::Expression) -> bool {
     match expression {
-        ast::Expression::PatternPredicate(pattern) => found(pattern, locals, condition),
+        ast::Expression::FunctionCall { name, args, .. } => {
+            (name.eq_ignore_ascii_case("size")
+                && matches!(args.as_slice(), [ast::Expression::PatternPredicate(_)]))
+                || args.iter().any(sizes_a_pattern)
+        }
         ast::Expression::Literal(_)
         | ast::Expression::Variable(_)
         | ast::Expression::Parameter(_)
         | ast::Expression::Exists(_)
-        | ast::Expression::CountSubquery(_) => Ok(()),
-        ast::Expression::PropertyAccess { base, .. } => {
-            visit_pattern_predicates(base, false, locals, found)
-        }
+        | ast::Expression::CountSubquery(_)
+        | ast::Expression::PatternPredicate(_) => false,
+        ast::Expression::PropertyAccess { base, .. } => sizes_a_pattern(base),
         ast::Expression::IndexAccess { base, index } => {
-            visit_pattern_predicates(base, false, locals, found)?;
-            visit_pattern_predicates(index, false, locals, found)
+            sizes_a_pattern(base) || sizes_a_pattern(index)
         }
         ast::Expression::SliceAccess { base, start, end } => {
-            visit_pattern_predicates(base, false, locals, found)?;
-            for bound in [start, end].into_iter().flatten() {
-                visit_pattern_predicates(bound, false, locals, found)?;
-            }
-            Ok(())
+            sizes_a_pattern(base)
+                || [start, end]
+                    .into_iter()
+                    .flatten()
+                    .any(|bound| sizes_a_pattern(bound))
         }
-        ast::Expression::Binary { left, op, right } => {
-            let logical = matches!(
-                op,
-                ast::BinaryOp::And | ast::BinaryOp::Or | ast::BinaryOp::Xor
-            );
-            visit_pattern_predicates(left, logical, locals, found)?;
-            visit_pattern_predicates(right, logical, locals, found)
+        ast::Expression::Binary { left, right, .. } => {
+            sizes_a_pattern(left) || sizes_a_pattern(right)
         }
-        ast::Expression::Unary { op, operand } => {
-            visit_pattern_predicates(operand, *op == ast::UnaryOp::Not, locals, found)
-        }
-        ast::Expression::FunctionCall { name, args, .. } => {
-            let exists = name.eq_ignore_ascii_case("exists") && args.len() == 1;
-            for arg in args {
-                visit_pattern_predicates(arg, exists, locals, found)?;
-            }
-            Ok(())
-        }
-        ast::Expression::List(items) => items
-            .iter()
-            .try_for_each(|item| visit_pattern_predicates(item, false, locals, found)),
-        ast::Expression::Map(entries) => entries
-            .iter()
-            .try_for_each(|(_, value)| visit_pattern_predicates(value, false, locals, found)),
+        ast::Expression::Unary { operand, .. } => sizes_a_pattern(operand),
+        ast::Expression::List(items) => items.iter().any(sizes_a_pattern),
+        ast::Expression::Map(entries) => entries.iter().any(|(_, value)| sizes_a_pattern(value)),
         ast::Expression::ListComprehension {
-            variable,
             list,
             filter,
             projection,
+            ..
         } => {
-            visit_pattern_predicates(list, false, locals, found)?;
-            locals.push(variable);
-            let inner = filter
-                .iter()
-                .try_for_each(|filter| visit_pattern_predicates(filter, true, locals, found))
-                .and_then(|()| {
-                    projection.iter().try_for_each(|projection| {
-                        visit_pattern_predicates(projection, false, locals, found)
-                    })
-                });
-            locals.pop();
-            inner
+            sizes_a_pattern(list)
+                || filter.iter().any(|filter| sizes_a_pattern(filter))
+                || projection.iter().any(|projection| sizes_a_pattern(projection))
         }
         ast::Expression::PatternComprehension {
-            pattern,
             where_clause,
             projection,
+            ..
         } => {
-            let names = named_in_pattern(pattern);
-            let count = names.len();
-            locals.extend(names);
-            let inner = where_clause
-                .iter()
-                .try_for_each(|filter| visit_pattern_predicates(filter, true, locals, found))
-                .and_then(|()| visit_pattern_predicates(projection, false, locals, found));
-            locals.truncate(locals.len() - count);
-            inner
+            where_clause.iter().any(|filter| sizes_a_pattern(filter))
+                || sizes_a_pattern(projection)
         }
         ast::Expression::Case {
             input,
             whens,
             else_clause,
         } => {
-            if let Some(input) = input {
-                visit_pattern_predicates(input, false, locals, found)?;
-            }
-            for (when, then) in whens {
-                visit_pattern_predicates(when, input.is_none(), locals, found)?;
-                visit_pattern_predicates(then, false, locals, found)?;
-            }
-            else_clause
-                .iter()
-                .try_for_each(|other| visit_pattern_predicates(other, false, locals, found))
+            input.iter().any(|input| sizes_a_pattern(input))
+                || whens
+                    .iter()
+                    .any(|(when, then)| sizes_a_pattern(when) || sizes_a_pattern(then))
+                || else_clause.iter().any(|other| sizes_a_pattern(other))
         }
         ast::Expression::ListPredicate {
-            variable,
-            list,
-            predicate,
-            ..
-        } => {
-            visit_pattern_predicates(list, false, locals, found)?;
-            locals.push(variable);
-            let inner = visit_pattern_predicates(predicate, true, locals, found);
-            locals.pop();
-            inner
-        }
-        ast::Expression::MapProjection { entries, .. } => {
-            entries.iter().try_for_each(|entry| match entry {
-                ast::MapProjectionEntry::LiteralEntry(_, value) => {
-                    visit_pattern_predicates(value, false, locals, found)
-                }
-                ast::MapProjectionEntry::PropertySelector(_)
-                | ast::MapProjectionEntry::AllProperties => Ok(()),
-            })
-        }
+            list, predicate, ..
+        } => sizes_a_pattern(list) || sizes_a_pattern(predicate),
+        ast::Expression::MapProjection { entries, .. } => entries.iter().any(|entry| {
+            matches!(entry, ast::MapProjectionEntry::LiteralEntry(_, value) if sizes_a_pattern(value))
+        }),
         ast::Expression::Reduce {
-            accumulator,
             initial,
-            variable,
             list,
             expression,
-        } => {
-            visit_pattern_predicates(initial, false, locals, found)?;
-            visit_pattern_predicates(list, false, locals, found)?;
-            locals.push(accumulator);
-            locals.push(variable);
-            let inner = visit_pattern_predicates(expression, false, locals, found);
-            locals.truncate(locals.len() - 2);
-            inner
-        }
-    }
-}
-
-/// The relationship patterns of `pattern`, in order.
-fn relationship_patterns(pattern: &ast::Pattern) -> Vec<&ast::RelationshipPattern> {
-    match pattern {
-        ast::Pattern::Node(_) => Vec::new(),
-        ast::Pattern::Path(path) => path.chain.iter().collect(),
-        ast::Pattern::NamedPath { pattern, .. } => relationship_patterns(pattern),
+            ..
+        } => sizes_a_pattern(initial) || sizes_a_pattern(list) || sizes_a_pattern(expression),
     }
 }
 
@@ -5071,8 +5073,8 @@ mod tests {
     fn test_translate_delete_node() {
         let plan = translate("MATCH (n:Person) DELETE n").unwrap();
 
-        if let LogicalOperator::DeleteNode(delete) = without_result(&plan) {
-            assert_eq!(delete.variable, "n");
+        if let LogicalOperator::Delete(delete) = without_result(&plan) {
+            assert_eq!(delete.variables, ["n"]);
             if let LogicalOperator::NodeScan(scan) = delete.input.as_ref() {
                 assert_eq!(scan.variable, "n");
                 assert_eq!(scan.label, Some("Person".into()));
@@ -5080,7 +5082,7 @@ mod tests {
                 panic!("Expected NodeScan input");
             }
         } else {
-            panic!("Expected DeleteNode, got {:?}", without_result(&plan));
+            panic!("Expected Delete, got {:?}", without_result(&plan));
         }
     }
 

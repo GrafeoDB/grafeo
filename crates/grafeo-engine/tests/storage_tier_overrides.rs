@@ -379,11 +379,13 @@ fn near_item_seven(db: &GrafeoDB) -> Vec<grafeo_common::types::NodeId> {
         .collect()
 }
 
-/// `ForceDisk` on the vector store does what it says: the open of a database holding vectors
-/// spills them, so the consumer is on disk right after the open, and searches answer as before.
+/// `ForceDisk` on the vector store does what it says: after the open of a database holding
+/// vectors the consumer is on disk (the open leaves them on the file), a search answers as
+/// before the reopen, and neither the search nor a query that reads every embedding puts a
+/// vector on the heap.
 #[test]
-#[cfg(all(feature = "vector-index", feature = "mmap"))]
-fn force_disk_on_the_vector_store_spills_it_at_open() {
+#[cfg(all(feature = "vector-index", feature = "mmap", feature = "gql"))]
+fn force_disk_on_the_vector_store_holds_through_a_search() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("lille.grafeo");
     items_with_vectors(&path);
@@ -405,6 +407,92 @@ fn force_disk_on_the_vector_store_spills_it_at_open() {
         "the vector store is on disk after the open"
     );
     assert_eq!(near_item_seven(&db), before, "searches answer as before");
+    assert_eq!(
+        db.storage_tiers().get(&SectionType::VectorStore),
+        Some(&StorageTier::OnDisk),
+        "the vector store is on disk after the search"
+    );
+    assert_eq!(
+        reported(&db, "section:VectorStore"),
+        0,
+        "no vector on the heap after the search"
+    );
+    let read = db.execute("MATCH (n:Item) RETURN n.embedding").unwrap();
+    assert_eq!(read.rows().len(), 200, "every embedding reads");
+    assert_eq!(
+        db.storage_tiers().get(&SectionType::VectorStore),
+        Some(&StorageTier::OnDisk),
+        "the vector store is on disk after a read of every embedding"
+    );
+    assert_eq!(
+        reported(&db, "section:VectorStore"),
+        0,
+        "no vector on the heap after a read of every embedding"
+    );
+    db.reload_eligible(1.0);
+    assert_eq!(
+        db.storage_tiers().get(&SectionType::VectorStore),
+        Some(&StorageTier::OnDisk),
+        "a reload leaves the vector store on disk"
+    );
+    assert_eq!(
+        reported(&db, "section:VectorStore"),
+        0,
+        "no vector on the heap after a reload"
+    );
+    db.close().unwrap();
+}
+
+/// Without a spill directory (here an in-memory database) `ForceDisk` on the vector store keeps
+/// no embeddings on disk, and the open says so once, not again for each write or search.
+#[test]
+#[cfg(all(feature = "vector-index", feature = "wal", feature = "tracing"))]
+fn force_disk_without_a_spill_directory_warns_once_at_open() {
+    let (found, logged) = crate::lazy_indexes::logged_warnings(|| {
+        let db = GrafeoDB::with_config(
+            Config::in_memory()
+                .with_section_tier(SectionType::VectorStore, TierOverride::ForceDisk),
+        )
+        .unwrap();
+        for i in 1..=5 {
+            db.create_node_with_props(
+                &["Item"],
+                [("embedding", Value::Vector(make_embedding(i, 8).into()))],
+            )
+            .unwrap();
+        }
+        db.create_vector_index("Item", "embedding", Some(8), None, None, None, None)
+            .unwrap();
+        db.vector_search("Item", "embedding", &make_embedding(3, 8), 2, None, None)
+            .unwrap()
+            .len()
+    });
+    assert_eq!(found, 2);
+    let warned = logged
+        .iter()
+        .filter(|message| message.contains("keeps no embeddings on disk"))
+        .count();
+    assert_eq!(warned, 1, "{logged:?}");
+}
+
+/// The LPG store reports what is true too: after a reopen, its parts the open left on the file
+/// make it on disk, before anything reads them.
+#[test]
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+fn a_reopened_store_is_on_disk_until_it_reads_its_parts() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("rennes.grafeo");
+    items_with_vectors(&path);
+    let db = GrafeoDB::open(&path).unwrap();
+    let tiers = db.storage_tiers();
+    assert_eq!(
+        tiers.get(&SectionType::LpgStore),
+        Some(&StorageTier::OnDisk)
+    );
+    assert_eq!(
+        tiers.get(&SectionType::VectorStore),
+        Some(&StorageTier::OnDisk)
+    );
     db.close().unwrap();
 }
 
@@ -428,6 +516,8 @@ fn the_vector_consumer_reports_what_its_spill_frees() {
     let path = dir.path().join("nantes.grafeo");
     items_with_vectors(&path);
     let db = GrafeoDB::open(&path).unwrap();
+    // The open leaves the vectors on the file; a search brings them in.
+    near_item_seven(&db);
     let before = reported(&db, "section:VectorStore");
     assert!(
         before > 0,
@@ -497,5 +587,119 @@ fn each_consumer_says_whether_it_can_evict() {
         assert!(!can_evict(name), "{name} cannot evict");
     }
     assert!(can_evict("cdc_log"), "the CDC log can evict");
+    db.close().unwrap();
+}
+
+/// A store whose only data is in a named graph is on disk after a reopen too, before anything
+/// reads that graph.
+#[test]
+#[cfg(feature = "gql")]
+fn a_reopened_store_with_data_in_a_named_graph_only_is_on_disk() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("palo-alto.grafeo");
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        db.execute("CREATE GRAPH hooli").unwrap();
+        let session = db.session();
+        session.execute("USE GRAPH hooli").unwrap();
+        session
+            .execute("INSERT (:Company {name: 'Hooli'}), (:Company {name: 'Pied Piper'})")
+            .unwrap();
+        drop(session);
+        db.close().unwrap();
+    }
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_eq!(
+        db.storage_tiers().get(&SectionType::LpgStore),
+        Some(&StorageTier::OnDisk)
+    );
+    db.close().unwrap();
+}
+
+/// Under `ForceDisk`, an index a first use builds from the rows goes back to disk before its
+/// search returns: here the reopen's writes outdate the saved index (more than 2 in 9 of its rows),
+/// so the first search builds it again.
+#[test]
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+fn force_disk_spills_an_index_its_first_search_builds() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("menlo-park.grafeo");
+    items_with_vectors(&path);
+    let db = GrafeoDB::with_config(
+        Config::persistent(&path)
+            .with_section_tier(SectionType::VectorStore, TierOverride::ForceDisk),
+    )
+    .unwrap();
+    for i in 201..=260 {
+        db.create_node_with_props(
+            &["Item"],
+            [("embedding", Value::Vector(make_embedding(i, 8).into()))],
+        )
+        .unwrap();
+    }
+    assert_eq!(near_item_seven(&db).len(), 5);
+    assert_eq!(
+        db.storage_tiers().get(&SectionType::VectorStore),
+        Some(&StorageTier::OnDisk),
+        "the built index is on disk"
+    );
+    assert_eq!(
+        reported(&db, "section:VectorStore"),
+        0,
+        "no vector on the heap after the build"
+    );
+    db.close().unwrap();
+}
+
+/// Under `ForceDisk`, a column whose read chunks are in spill files and whose other chunks are
+/// still on the file stays as it is when the index on it goes: the drop succeeds without a
+/// warning (a reload needs every chunk, so it is not tried), and every embedding reads as written.
+#[test]
+#[cfg(all(
+    feature = "vector-index",
+    feature = "mmap",
+    feature = "gql",
+    feature = "tracing"
+))]
+fn dropping_the_index_of_a_column_partly_spilled_keeps_it_readable() {
+    use grafeo_common::storage::ChunkCaps;
+    use grafeo_common::testing::chunk_caps::with_chunk_caps;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("cupertino.grafeo");
+    let caps = ChunkCaps {
+        max_rows: 16,
+        max_bytes: 1 << 20,
+    };
+    with_chunk_caps(caps, || items_with_vectors(&path));
+    let db = GrafeoDB::with_config(
+        Config::persistent(&path)
+            .with_section_tier(SectionType::VectorStore, TierOverride::ForceDisk),
+    )
+    .unwrap();
+    let embedding_of = |db: &GrafeoDB, name: &str| {
+        db.execute(&format!(
+            "MATCH (i:Item {{name: '{name}'}}) RETURN i.embedding AS e"
+        ))
+        .unwrap()
+        .rows()[0][0]
+            .clone()
+    };
+    let seventh = Value::Vector(make_embedding(7, 8).into());
+    assert_eq!(embedding_of(&db, "item_7"), seventh);
+    let (dropped, logged) =
+        crate::lazy_indexes::logged_warnings(|| db.drop_vector_index("Item", "embedding"));
+    assert!(dropped.unwrap());
+    assert!(
+        !logged
+            .iter()
+            .any(|message| message.contains("stays spilled")),
+        "{logged:?}"
+    );
+    assert_eq!(embedding_of(&db, "item_7"), seventh);
+    assert_eq!(
+        embedding_of(&db, "item_190"),
+        Value::Vector(make_embedding(190, 8).into())
+    );
     db.close().unwrap();
 }

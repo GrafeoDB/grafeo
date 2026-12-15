@@ -1,7 +1,8 @@
 # SPARQL UNION and MINUS
 #
 # Covers: UNION combining two branches, UNION with disjoint variables,
-# MINUS excluding matching solutions.
+# MINUS excluding matching solutions, also where a side leaves a shared
+# variable unbound.
 # Inspired by Blazegraph and Jena UNION/MINUS handling bugs.
 
 meta:
@@ -589,3 +590,144 @@ tests:
       rows:
         - [http://ex.org/a, http://ex.org/c]
         - [http://ex.org/b, http://ex.org/c]
+
+  # ---------------------------------------------------------------------------
+  # A variable a side leaves unbound (18.5: compatible, with a shared variable)
+  # ---------------------------------------------------------------------------
+
+  - name: minus_agrees_on_the_variables_both_sides_bind
+    # (1, 1) goes by ?x, (2, 2) by ?y; (3, 3) disagrees on ?y with (3, 4).
+    query: |
+      SELECT ?x ?y WHERE {
+        { VALUES (?x ?y) { (1 1) (2 2) (3 3) } }
+        MINUS { VALUES (?x ?y) { (1 UNDEF) (UNDEF 2) (3 4) } }
+      }
+    expect:
+      rows:
+        - [3, 3]
+
+  - name: a_minus_solution_that_binds_nothing_removes_nothing
+    query: |
+      SELECT ?x ?y WHERE {
+        { VALUES (?x ?y) { (1 1) (2 UNDEF) (UNDEF UNDEF) } }
+        MINUS { VALUES (?x ?y) { (UNDEF UNDEF) } }
+      }
+    expect:
+      rows:
+        - [1, 1]
+        - [2, null]
+        - [null, null]
+
+  - name: minus_removes_a_solution_with_an_unbound_variable
+    query: |
+      SELECT ?x ?y WHERE {
+        { VALUES (?x ?y) { (1 UNDEF) (UNDEF 2) (3 UNDEF) (UNDEF UNDEF) } }
+        MINUS { VALUES (?x ?y) { (1 2) } }
+      }
+    expect:
+      rows:
+        - [3, null]
+        - [null, null]
+
+  - name: minus_keeps_a_solution_that_shares_no_bound_variable
+    # (1, _) and (_, 2) agree, but no variable is bound in both.
+    query: |
+      SELECT ?x ?y WHERE {
+        { VALUES (?x ?y) { (1 UNDEF) } }
+        MINUS { VALUES (?x ?y) { (UNDEF 2) } }
+      }
+    expect:
+      rows:
+        - [1, null]
+
+  - name: minus_with_one_variable_always_bound_and_one_from_an_optional
+    # c1 is closed for every price, c2 for the price 5 only.
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          ex:a ex:city ex:c1 ; ex:price 1 .
+          ex:b ex:city ex:c2 ; ex:price 5 .
+          ex:c ex:city ex:c2 ; ex:price 6 .
+          ex:d ex:city ex:c3 ; ex:price 5 .
+          ex:x1 ex:closes ex:c1 .
+          ex:x2 ex:closes ex:c2 ; ex:at 5 .
+        }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT ?s WHERE {
+        ?s ex:city ?c ; ex:price ?p
+        MINUS { ?x ex:closes ?c OPTIONAL { ?x ex:at ?p } }
+      }
+    expect:
+      rows:
+        - [http://ex.org/c]
+        - [http://ex.org/d]
+
+  - name: minus_in_a_graph_does_not_share_the_graph_variable
+    # In g1 the OPTIONAL binds ?v to 1, which removes a; in g2 it binds
+    # nothing, and ?g is the graph, not a variable the two sides share.
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          GRAPH ex:g1 { ex:a ex:p 1 . ex:b ex:p 2 . ex:x ex:q 9 . ex:x ex:r 1 . }
+          GRAPH ex:g2 { ex:c ex:p 1 . ex:y ex:q 9 . }
+        }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT ?g ?s WHERE {
+        GRAPH ?g { ?s ex:p ?v MINUS { ?x ex:q ?w OPTIONAL { ?x ex:r ?v } } }
+      }
+    expect:
+      rows:
+        - [http://ex.org/g1, http://ex.org/b]
+        - [http://ex.org/g2, http://ex.org/c]
+
+  - name: minus_inside_an_exists_with_a_variable_from_an_optional
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA {
+          ex:a ex:p 1 . ex:b ex:p 2 .
+          ex:x a ex:Sub ; ex:q 1 .
+        }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT ?s WHERE {
+        ?s ex:p ?o
+        FILTER EXISTS { ?s ex:p ?v MINUS { ?d a ex:Sub OPTIONAL { ?d ex:q ?v } } }
+      }
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  # Inside EXISTS the outer row's ?s and ?o are constants (18.6 substitution): the left side binds
+  # ?v, the right side leaves it unbound and binds ?d, so their domains are disjoint and the row
+  # stays (18.5), as it does outside EXISTS.
+  - name: minus_inside_an_exists_keeps_a_row_whose_optional_variable_stays_unbound
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA { ex:a ex:p 1 . ex:x a ex:Sub . }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT ?s WHERE {
+        ?s ex:p ?o
+        FILTER EXISTS { ?s ex:p ?v MINUS { ?d a ex:Sub OPTIONAL { ?d ex:q ?v } } }
+      }
+    expect:
+      rows:
+        - [http://ex.org/a]
+
+  - name: minus_outside_an_exists_keeps_a_row_whose_optional_variable_stays_unbound
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA { ex:a ex:p 1 . ex:x a ex:Sub . }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT ?s WHERE { ?s ex:p ?v MINUS { ?d a ex:Sub OPTIONAL { ?d ex:q ?v } } }
+    expect:
+      rows:
+        - [http://ex.org/a]

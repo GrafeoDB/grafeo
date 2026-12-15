@@ -146,7 +146,7 @@ mod text {
                     property: &str,
                     index: Arc<RwLock<InvertedIndex>>,
                 ) {
-                    <$store>::add_text_index(self, label, property, index);
+                    <$store>::add_text_index(self, label, property, index).unwrap();
                 }
                 fn remove_text_index(&self, label: &str, property: &str) -> bool {
                     <$store>::remove_text_index(self, label, property)
@@ -379,7 +379,7 @@ mod vector {
                     property: &str,
                     index: Arc<VectorIndexKind>,
                 ) {
-                    <$store>::add_vector_index(self, label, property, index);
+                    <$store>::add_vector_index(self, label, property, index).unwrap();
                 }
                 fn remove_vector_index(&self, label: &str, property: &str) -> bool {
                     <$store>::remove_vector_index(self, label, property)

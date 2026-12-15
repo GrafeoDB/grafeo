@@ -1,12 +1,22 @@
 //! Rows that wait: a collect past the limit leaves a deleted row's data,
 //! a reclamation takes it out, and no reader sees the difference.
 
-use grafeo_common::change::DataOp;
+use std::collections::BTreeMap;
+
+use grafeo_common::change::{DataOp, Table};
+use grafeo_common::storage::section::{ChunkMeta, ChunkPlace};
 use grafeo_common::types::{EdgeId, NodeId, ReadView, Value};
 
 use crate::graph::apply::{ApplyError, GraphBackend, Writer};
-use crate::graph::conformance::{Tx, committed, labels, next_epoch, people, properties};
-use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause, Reclaimable, Reclaimed, RowGroupStore};
+use crate::graph::conformance::{
+    Rng, Tx, apply_all, committed, labels, next_epoch, people, properties,
+};
+use crate::graph::rowgroup::bitset::take_reads;
+use crate::graph::rowgroup::residency::{ChunkRef, ChunkRefs, Installed};
+use crate::graph::rowgroup::{
+    EdgeEnds, ROWS_PER_GROUP, ReclaimBudget, ReclaimCause, ReclaimCounts, Reclaimable, Reclaimed,
+    RowGroupStore, VECTOR_ROWS, locate,
+};
 use crate::graph::traits::GraphStore;
 
 /// Writes `op` at once at the next epoch.
@@ -53,7 +63,7 @@ fn delete_mia(store: &RowGroupStore) -> crate::graph::conformance::People {
 #[test]
 fn a_store_without_a_limit_reclaims_at_every_collect() {
     let store = RowGroupStore::new();
-    store.create_property_index("name");
+    store.create_property_index("name").unwrap();
     delete_mia(&store);
     assert_eq!(store.reclaimable(), Reclaimable::default());
     assert_eq!(store.waiting_rows(), (0, 0));
@@ -67,9 +77,9 @@ fn a_store_without_a_limit_reclaims_at_every_collect() {
 #[test]
 fn under_the_limit_deleted_rows_wait_unseen_until_a_reclamation() {
     let store = keeping();
-    store.create_property_index("name");
+    store.create_property_index("name").unwrap();
     let before = RowGroupStore::new();
-    before.create_property_index("name");
+    before.create_property_index("name").unwrap();
     delete_mia(&store);
     delete_mia(&before);
 
@@ -198,12 +208,129 @@ fn a_reclamation_for_some_bytes_stops_after_the_slice_that_frees_them() {
     assert_eq!(store.waiting_rows(), (0, 0));
 }
 
+/// Deleted rows count for their share of what their table holds, whatever
+/// share of it goes at once: by the average over the rows that stay, the last
+/// rows would count for the whole table each, and a delete of nearly every
+/// row would pass any limit. The list's collect and the one of every vector.
+#[test]
+fn deleted_nodes_count_for_their_share_of_the_table() {
+    const ROWS: usize = 5_000;
+    for every in [false, true] {
+        for gone in [1, ROWS / 2, ROWS - 1, ROWS] {
+            let store = keeping();
+            let nodes = nodes_of(&store, ROWS);
+            let held = super::row_estimates(&lines(&store), [ROWS, 1])[0];
+            assert!(held > 0);
+            let mut tx = Tx::begin(&store, 10);
+            for node in &nodes[..gone] {
+                tx.delete_node(*node).unwrap();
+            }
+            let deleted = tx.commit().unwrap();
+            if every {
+                store.collect_all(deleted);
+            } else {
+                store.collect(deleted);
+            }
+            let waiting = store.reclaimable();
+            assert_eq!(waiting.rows, gone, "every vector: {every}");
+            assert_eq!(
+                waiting.bytes,
+                gone * held,
+                "{gone} rows, every vector: {every}"
+            );
+        }
+    }
+}
+
+/// The same for edges, as many as may wait with no merge due.
+#[test]
+fn deleted_edges_count_for_their_share_of_the_table() {
+    const EDGES: usize = 10_000;
+    for gone in [1, EDGES / 8, EDGES / 4] {
+        let store = keeping();
+        let nodes = nodes_of(&store, 100);
+        let ids = store.reserve_edge_ids(EDGES as u64).unwrap();
+        let creates: Vec<DataOp> = ids
+            .clone()
+            .zip(nodes.iter().cycle().zip(nodes.iter().cycle().skip(1)))
+            .map(|(id, (src, dst))| DataOp::CreateEdge {
+                id: EdgeId::new(id),
+                src: *src,
+                dst: *dst,
+                edge_type: "KNOWS".into(),
+                properties: properties(&[("since", Value::Int64(2_014))]),
+            })
+            .collect();
+        let epoch = next_epoch(&store);
+        apply_all(&store, &creates, Writer::Replay { epoch }).unwrap();
+        store.collect(store.current_epoch());
+        let held = super::row_estimates(&lines(&store), [1, EDGES])[1];
+        assert!(held > 0);
+        let dead: Vec<EdgeId> = ids.map(EdgeId::new).take(gone).collect();
+        delete_edges(&store, &dead, 10);
+        let waiting = store.reclaimable();
+        assert_eq!((waiting.rows, waiting.bytes), (gone, gone * held));
+    }
+}
+
+/// Rows deleted in several commits, each collected, add up to no more than
+/// the table held, down to its last row.
+#[test]
+fn deletes_one_collect_after_the_other_count_for_no_more_than_the_table() {
+    const ROWS: usize = 5_000;
+    let store = keeping();
+    let nodes = nodes_of(&store, ROWS);
+    let held = super::row_estimates(&lines(&store), [1, 1])[0];
+    let mut deleted = 0;
+    for (id, step) in [1, 1_500, 2_000, 1_400, 98, 1].into_iter().enumerate() {
+        let mut tx = Tx::begin(&store, 10 + id as u64);
+        for node in &nodes[deleted..deleted + step] {
+            tx.delete_node(*node).unwrap();
+        }
+        deleted += step;
+        store.collect(tx.commit().unwrap());
+        let waiting = store.reclaimable();
+        assert_eq!(waiting.rows, deleted);
+        // Each collect rounds its average down, and the marks of the dead
+        // rows add a little to the table meanwhile.
+        let share = held * deleted / ROWS;
+        assert!(
+            waiting.bytes <= share + share / 20 && waiting.bytes + 6 * ROWS >= share,
+            "{deleted} rows: {} of {held}",
+            waiting.bytes
+        );
+    }
+    assert_eq!(deleted, ROWS);
+}
+
+/// `rows` nodes in one committed write, collected.
+fn nodes_of(store: &RowGroupStore, rows: usize) -> Vec<NodeId> {
+    let ids = store.reserve_node_ids(rows as u64).unwrap();
+    let creates: Vec<DataOp> = ids
+        .clone()
+        .map(|id| DataOp::CreateNode {
+            id: NodeId::new(id),
+            labels: labels(&["Employee"]),
+            properties: properties(&[("company", Value::from("Hooli"))]),
+        })
+        .collect();
+    let epoch = next_epoch(store);
+    apply_all(store, &creates, Writer::Replay { epoch }).unwrap();
+    store.collect(store.current_epoch());
+    ids.map(NodeId::new).collect()
+}
+
+/// The store's counted bytes, line by line.
+fn lines(store: &RowGroupStore) -> crate::graph::rowgroup::account::Lines {
+    store.inner.read().account.counted_lines()
+}
+
 /// Past the limit, the collect reclaims at once: nothing waits after it.
 #[test]
 fn past_the_limit_the_collect_reclaims_at_once() {
     let store = RowGroupStore::new();
     store.set_reclaim_limit(1);
-    store.create_property_index("name");
+    store.create_property_index("name").unwrap();
     delete_mia(&store);
     assert_eq!(store.reclaimable(), Reclaimable::default());
     assert_eq!(store.waiting_rows(), (0, 0));
@@ -277,7 +404,7 @@ fn a_create_of_a_waiting_row_is_refused() {
 #[test]
 fn a_reclamation_parks_a_value_only_a_cold_chunk_holds() {
     let store = keeping();
-    store.create_property_index("age");
+    store.create_property_index("age").unwrap();
     let ids = store.reserve_node_ids(2_000).unwrap();
     for id in ids.clone() {
         immediately(
@@ -529,7 +656,9 @@ fn a_waiting_nodes_text_leaves_at_the_collect() {
 
     let store = keeping();
     let index = Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default())));
-    store.add_text_index("Person", "bio", Arc::clone(&index));
+    store
+        .add_text_index("Person", "bio", Arc::clone(&index))
+        .unwrap();
     let people = people(&store).unwrap();
     let mut tx = Tx::begin(&store, 10);
     tx.set_node(people.mia, "bio", Value::from("columns"))
@@ -560,7 +689,9 @@ fn a_waiting_nodes_vector_leaves_at_its_reclamation() {
         2,
         DistanceMetric::Euclidean,
     ))));
-    store.add_vector_index("Person", "embedding", Arc::clone(&index));
+    store
+        .add_vector_index("Person", "embedding", Arc::clone(&index))
+        .unwrap();
     let people = people(&store).unwrap();
     let mut tx = Tx::begin(&store, 10);
     for (node, vector) in [(people.alix, [1.0, 0.0]), (people.gus, [0.0, 1.0])] {
@@ -797,6 +928,392 @@ fn dead_edges_that_would_let_a_merge_run_are_reclaimed_at_the_collect() {
     }
 }
 
+/// One collect of rows deleted in a row group where others wait.
+#[derive(Debug, Clone, Copy)]
+struct Collect {
+    /// The table the rows are deleted in.
+    table: Table,
+    /// The vectors of rows the group holds.
+    vectors: usize,
+    /// The rows an earlier collect left waiting, from the first vector on.
+    waiting: usize,
+    /// The rows it takes out, all of one vector.
+    taken: usize,
+    /// Their vector: the group's first, where rows wait, or its last, where
+    /// none does.
+    first: bool,
+}
+
+impl Collect {
+    /// What the collect reads of the store's sets of rows, in words and rows.
+    fn reads(self) -> usize {
+        let rows = (self.vectors * VECTOR_ROWS) as u64;
+        // The edges lie between nodes of one vector, so few of any node's
+        // edges wait and no adjacency merge falls due.
+        let (nodes, edges) = match self.table {
+            Table::Nodes => (rows, 0),
+            Table::Edges => (VECTOR_ROWS as u64, rows),
+        };
+        let store = keeping();
+        store.reserve_node_ids(nodes).unwrap();
+        store.reserve_edge_ids(edges).unwrap();
+        let mut creates: Vec<DataOp> = (0..nodes)
+            .map(|id| DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: labels(&["Employee"]),
+                properties: properties(&[("company", Value::from("Hooli"))]),
+            })
+            .collect();
+        creates.extend((0..edges).map(|id| DataOp::CreateEdge {
+            id: EdgeId::new(id),
+            src: NodeId::new(id % nodes),
+            dst: NodeId::new((id + 1) % nodes),
+            edge_type: "KNOWS".into(),
+            properties: properties(&[("since", Value::Int64(2_014))]),
+        }));
+        let epoch = next_epoch(&store);
+        apply_all(&store, &creates, Writer::Replay { epoch }).unwrap();
+        store.collect(store.current_epoch());
+
+        // Two rows in four stay in every vector: none is left without rows.
+        let last = (self.vectors - 1) * VECTOR_ROWS;
+        let start = if self.first { 0 } else { last };
+        self.delete(&store, 10, (0..self.waiting).map(|row| 4 * row + 1));
+        store.collect(store.current_epoch());
+        self.delete(&store, 11, (0..self.taken).map(|row| start + 4 * row + 2));
+        take_reads();
+        assert_eq!(store.collect(store.current_epoch()), self.taken, "{self:?}");
+        let reads = take_reads();
+
+        let left = self.waiting + self.taken;
+        let left = match self.table {
+            Table::Nodes => (left, 0),
+            Table::Edges => (0, left),
+        };
+        assert_eq!(store.waiting_rows(), left, "{self:?}: every row waits");
+        assert_eq!(store.reclaim_counts(), ReclaimCounts::default(), "{self:?}");
+        reads
+    }
+
+    /// Deletes `rows` of its table in one transaction `id`.
+    fn delete(self, store: &RowGroupStore, id: u64, rows: impl Iterator<Item = usize>) {
+        let mut tx = Tx::begin(store, id);
+        for row in rows {
+            match self.table {
+                Table::Nodes => tx.delete_node(NodeId::new(row as u64)),
+                Table::Edges => tx.delete_edge(EdgeId::new(row as u64)),
+            }
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+}
+
+/// The work of a collect follows the rows it takes out. Rows that wait for a
+/// reclamation add nothing to it, however many they are and wherever the new
+/// ones lie, and neither do the rows that stay: the collects of a long run of
+/// deletes cost alike from the first to the last.
+#[test]
+fn a_collect_costs_what_it_takes_out_however_many_rows_wait() {
+    /// Asking the vector it visits a few times whether a row is left.
+    const ROOM: usize = 4 * VECTOR_ROWS / 64;
+    let mut over = Vec::new();
+    for table in [Table::Nodes, Table::Edges] {
+        for first in [true, false] {
+            let few = Collect {
+                table,
+                vectors: 8,
+                waiting: 1,
+                taken: 8,
+                first,
+            };
+            let base = few.reads();
+            let mut check = |case: Collect, most: usize| {
+                let reads = case.reads();
+                if reads > most {
+                    over.push(format!("{case:?} reads {reads}, at most {most} expected"));
+                }
+            };
+            for waiting in [512, 1_024, 3_584] {
+                check(Collect { waiting, ..few }, base + ROOM);
+            }
+            check(Collect { vectors: 16, ..few }, base + ROOM);
+            for taken in [64, 512] {
+                check(Collect { taken, ..few }, base + ROOM + 4 * taken);
+            }
+        }
+    }
+    assert!(over.is_empty(), "{over:#?}");
+}
+
+/// The dead edges each adjacency counts toward its merge, and those of them
+/// it counts in its delta, are the ones a walk of the waiting edges and of
+/// the lists finds.
+fn leaving_is_the_walk(store: &RowGroupStore, what: &str) {
+    let inner = store.inner.read();
+    let mut walked: BTreeMap<(u64, bool), [usize; 2]> = BTreeMap::new();
+    for (edges, group) in &inner.edges {
+        for row in group.dead.rows() {
+            let edge = edges * ROWS_PER_GROUP + row as u64;
+            let (src, dst, _) = group.ends(row).unwrap();
+            for (node, _, outgoing) in inner.kept_ends(src, dst) {
+                let (index, row) = locate(node);
+                let Some(group) = inner.nodes.get(&index) else {
+                    continue;
+                };
+                let [leaving, in_delta] = walked.entry((index, outgoing)).or_default();
+                *leaving += 1;
+                *in_delta += group
+                    .adjacency(outgoing)
+                    .unwrap()
+                    .delta_of(row)
+                    .iter()
+                    .filter(|adjacent| adjacent.edge == edge)
+                    .count();
+            }
+        }
+    }
+    for (index, group) in &inner.nodes {
+        for outgoing in [true, false] {
+            let counted = [
+                group.leaving[usize::from(!outgoing)] as usize,
+                group.adjacency(outgoing).unwrap().delta_dead(),
+            ];
+            let walked = walked.remove(&(*index, outgoing)).unwrap_or_default();
+            assert_eq!(
+                counted, walked,
+                "{what}: group {index}, outgoing {outgoing}"
+            );
+        }
+    }
+}
+
+/// The hub's lists after [`hub`]: the first 2,050 edges are sorted, the
+/// other 950 wait in the delta. A merge needs more than 1,025 removed ones.
+const SORTED: usize = 2_050;
+
+/// [`hub`] with its 950 edges in the delta and its first 100 deleted: 1,050
+/// wait, more than a merge needs, and only 100 of them will let one run.
+fn hub_with_a_dead_delta(store: &RowGroupStore, into_hub: bool) -> Vec<EdgeId> {
+    let edges = hub(store, into_hub);
+    delete_edges(store, &edges[SORTED..], 10);
+    leaving_is_the_walk(store, "the delta's edges dead");
+    delete_edges(store, &edges[..100], 11);
+    leaving_is_the_walk(store, "and 100 sorted ones");
+    edges
+}
+
+/// A dead edge whose entry is in the delta leaves at its reclamation and
+/// never waits for a merge, so it lets none run: the rows wait until enough
+/// dead edges lie in the sorted lists, and then the merge does run.
+#[test]
+fn dead_edges_in_the_delta_call_no_merge_due() {
+    for into_hub in [false, true] {
+        let what = format!("into the hub: {into_hub}");
+        let (store, eager) = (keeping(), RowGroupStore::new());
+        let edges = hub_with_a_dead_delta(&store, into_hub);
+        assert_eq!(hub_with_a_dead_delta(&eager, into_hub), edges);
+        assert_eq!(store.reclaim_counts().bound, 0, "{what}");
+        assert_eq!(store.reclaimable().rows, 1_050, "{what}");
+
+        // Up to 1,025 dead edges of the sorted lists let no merge run; one
+        // more does.
+        delete_edges(&store, &edges[100..1_025], 12);
+        delete_edges(&eager, &edges[100..1_025], 12);
+        assert_eq!(store.reclaim_counts().bound, 0, "{what}");
+        delete_edges(&store, &edges[1_025..1_026], 13);
+        delete_edges(&eager, &edges[1_025..1_026], 13);
+        assert_eq!(store.reclaim_counts().bound, 1, "{what}");
+        assert_eq!(store.reclaimable(), Reclaimable::default(), "{what}");
+        assert_eq!(store.state(), eager.state(), "{what}");
+        assert_eq!(store.memory(), eager.memory(), "{what}");
+        leaving_is_the_walk(&store, &what);
+    }
+}
+
+/// A merge between the collect that counts a dead edge and its reclamation
+/// puts its entry into the sorted lists: from then on it counts.
+#[test]
+fn a_merge_counts_the_dead_edges_of_the_delta_as_sorted() {
+    let store = keeping();
+    let edges = hub_with_a_dead_delta(&store, false);
+
+    // 76 more edges outgrow the delta, which merges: 3,076 sorted entries,
+    // so a merge needs more than 1,538 removed ones, and 1,050 wait.
+    let (hub, _) = ends_of(&store, edges[0]);
+    let mut tx = Tx::begin(&store, 12);
+    for _ in 0..76 {
+        let other = tx.create_node(&["Person"], &[]).unwrap();
+        tx.create_edge(hub, other, "KNOWS", &[]).unwrap();
+    }
+    tx.commit().unwrap();
+    leaving_is_the_walk(&store, "merged");
+    assert_eq!(store.reclaim_counts().bound, 0);
+
+    delete_edges(&store, &edges[100..588], 13);
+    assert_eq!(store.reclaim_counts().bound, 0, "1,538 of 3,076");
+    delete_edges(&store, &edges[588..589], 14);
+    assert_eq!(store.reclaim_counts().bound, 1, "1,539 of 3,076");
+    assert_eq!(store.reclaimable(), Reclaimable::default());
+    leaving_is_the_walk(&store, "reclaimed");
+}
+
+/// A rollback takes its own edges out of the delta, live ones no collect
+/// counted: the count of the dead ones stays.
+#[test]
+fn a_rollback_leaves_the_count_of_the_dead_edges() {
+    let store = keeping();
+    let edges = hub_with_a_dead_delta(&store, false);
+    let (hub, other) = ends_of(&store, edges[0]);
+    let mut tx = Tx::begin(&store, 12);
+    for _ in 0..50 {
+        tx.create_edge(hub, other, "KNOWS", &[]).unwrap();
+    }
+    tx.roll_back().unwrap();
+    leaving_is_the_walk(&store, "rolled back");
+    delete_edges(&store, &edges[100..1_025], 13);
+    assert_eq!(store.reclaim_counts().bound, 0, "1,025 of 2,050");
+}
+
+/// The nodes at `edge`'s two ends.
+fn ends_of(store: &RowGroupStore, edge: EdgeId) -> (NodeId, NodeId) {
+    let (group, row) = locate(edge.as_u64());
+    let inner = store.inner.read();
+    let (src, dst, _) = inner.edges[&group].ends(row).unwrap();
+    (NodeId::new(src), NodeId::new(dst))
+}
+
+/// Where [`put_ends_on_file`] says the part is.
+fn ends_on_file() -> ChunkRefs {
+    smallvec::smallvec![ChunkRef {
+        meta: ChunkMeta::meta(),
+        place: ChunkPlace {
+            offset: 4096,
+            length: 8,
+            crc: 1,
+        },
+    }]
+}
+
+/// Takes the ends of `store`'s first row group of edges out of memory, as if
+/// they were on file: no public path reaches that state with edges waiting.
+fn put_ends_on_file(store: &RowGroupStore) -> EdgeEnds {
+    let mut inner = store.inner.write();
+    let part = &mut inner.edges.get_mut(&0).unwrap().ends;
+    part.set_refs(ends_on_file());
+    part.evict().unwrap()
+}
+
+/// Puts them back.
+fn load_ends(store: &RowGroupStore, ends: EdgeEnds) {
+    let mut inner = store.inner.write();
+    let part = &mut inner.edges.get_mut(&0).unwrap().ends;
+    assert_eq!(part.install(&ends_on_file(), ends), Installed::Done);
+}
+
+/// A deleted node may go while its edges wait, when a part of theirs is on
+/// file: its lists go with it, and the count of their dead edges too.
+#[test]
+fn a_node_that_goes_before_its_edges_takes_their_count() {
+    let store = keeping();
+    let mut tx = Tx::begin(&store, 2);
+    let alix = tx.create_node(&["Person"], &[]).unwrap();
+    let gus = tx.create_node(&["Person"], &[]).unwrap();
+    let edges: Vec<EdgeId> = (0..5)
+        .map(|_| tx.create_edge(alix, gus, "KNOWS", &[]).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    let mut tx = Tx::begin(&store, 3);
+    for edge in edges {
+        tx.delete_edge(edge).unwrap();
+    }
+    tx.delete_node(alix).unwrap();
+    let deleted = tx.commit().unwrap();
+    store.collect(deleted);
+    assert_eq!(store.waiting_rows(), (1, 5));
+    leaving_is_the_walk(&store, "both wait");
+
+    let part = put_ends_on_file(&store);
+    store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+    load_ends(&store, part);
+    assert_eq!(store.waiting_rows(), (0, 5), "the node went");
+    leaving_is_the_walk(&store, "the edges wait");
+
+    store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+    assert_eq!(store.waiting_rows(), (0, 0));
+    leaving_is_the_walk(&store, "nothing waits");
+}
+
+/// The counts against the walk after random creates, deletes of edges and of
+/// nodes with their edges, rollbacks, collects and reclamations, with enough
+/// edges that lists merge on the way.
+#[test]
+fn the_dead_edges_counted_toward_a_merge_are_the_walk() {
+    let mut merges = 0;
+    for seed in 1..=8 {
+        let store = keeping();
+        let mut rng = Rng::new(seed);
+        let mut tx = Tx::begin(&store, 2);
+        let mut nodes: Vec<NodeId> = (0..30)
+            .map(|_| tx.create_node(&["Person"], &[]).unwrap())
+            .collect();
+        tx.commit().unwrap();
+        let mut edges: Vec<(EdgeId, NodeId, NodeId)> = Vec::new();
+        for step in 0..80 {
+            let what = format!("seed {seed}, step {step}");
+            let kind = rng.below(7);
+            if kind == 0 {
+                store.reclaim(ReclaimBudget::Bytes(1), ReclaimCause::Explicit);
+                leaving_is_the_walk(&store, &what);
+                continue;
+            }
+            let mut tx = Tx::begin(&store, 3 + step);
+            let rolled_back = kind == 1;
+            let mut added = Vec::new();
+            match kind {
+                1..=3 => {
+                    for _ in 0..rng.below(500) {
+                        let (src, dst) = (nodes[rng.below(30)], nodes[rng.below(30)]);
+                        let edge = tx.create_edge(src, dst, "KNOWS", &[]).unwrap();
+                        added.push((edge, src, dst));
+                    }
+                }
+                4 | 5 => {
+                    for _ in 0..rng.below(300).min(edges.len()) {
+                        let (edge, ..) = edges.swap_remove(rng.below(edges.len()));
+                        tx.delete_edge(edge).unwrap();
+                    }
+                }
+                _ => {
+                    let at = rng.below(30);
+                    let gone = nodes[at];
+                    edges.retain(|&(edge, src, dst)| {
+                        let kept = src != gone && dst != gone;
+                        if !kept {
+                            tx.delete_edge(edge).unwrap();
+                        }
+                        kept
+                    });
+                    tx.delete_node(gone).unwrap();
+                    nodes[at] = tx.create_node(&["Person"], &[]).unwrap();
+                }
+            }
+            if rolled_back {
+                tx.roll_back().unwrap();
+            } else {
+                tx.commit().unwrap();
+                edges.extend(added);
+            }
+            if rng.below(3) != 0 {
+                store.collect(store.current_epoch());
+            }
+            leaving_is_the_walk(&store, &what);
+        }
+        merges += store.reclaim_counts().bound;
+    }
+    assert!(merges > 0, "some seed has a merge fall due");
+}
+
 /// The eviction cycle reclaims under pressure only on a thread that holds no
 /// store lock (a debug build checks it): a store's lock taken again by its own
 /// thread would never be granted. Another store's lock is held here, so a
@@ -1017,4 +1534,289 @@ fn a_full_reclamation_wakes_again_only_for_rows_left_while_it_ran() {
     );
     assert_eq!(store.reclaim_counts().bound, 0, "under the limit");
     store.set_reclaiming_hook(None);
+}
+
+/// The rows one commit reclaims past half the limit, at most.
+const SLICE: usize = 4_096;
+
+/// A store with `deleted` nodes that wait and one that stays, returned.
+fn waiting_nodes(store: &RowGroupStore, deleted: usize) -> NodeId {
+    let nodes = nodes_of(store, deleted + 1);
+    let mut tx = Tx::begin(store, 10);
+    for node in &nodes[1..] {
+        tx.delete_node(*node).unwrap();
+    }
+    let gone = tx.commit().unwrap();
+    store.collect(gone);
+    assert_eq!(store.waiting_rows(), (deleted, 0));
+    nodes[0]
+}
+
+/// The limit a byte above what waits: past half of it, and under it.
+fn just_under_the_limit(root: &RowGroupStore) {
+    root.set_reclaim_limit(root.reclaimable().bytes + 1);
+}
+
+/// Writes `node` of `store` at once, and runs on `root` what the engine runs
+/// after the call.
+fn write_and_collect(root: &RowGroupStore, store: &RowGroupStore, node: NodeId, value: i64) {
+    set_title(store, node, value);
+    root.gc_versions_after_write(root.current_epoch().max(store.current_epoch()));
+}
+
+/// Writes `node` of `store` at once, with nothing after it.
+fn set_title(store: &RowGroupStore, node: NodeId, value: i64) {
+    immediately(
+        store,
+        &DataOp::SetNodeProperty {
+            id: node,
+            key: "title".into(),
+            value: Value::Int64(value),
+        },
+    )
+    .unwrap();
+}
+
+/// The writes of `node`, out of `writes` from 1 on, after which fewer rows
+/// wait, with the rows that still do.
+fn rows_after_writes(root: &RowGroupStore, node: NodeId, writes: i64) -> Vec<(i64, usize)> {
+    let mut waiting = root.reclaimable().rows;
+    let mut falls = Vec::new();
+    for write in 1..=writes {
+        write_and_collect(root, root, node, write);
+        let rows = root.reclaimable().rows;
+        if rows != waiting {
+            falls.push((write, rows));
+            waiting = rows;
+        }
+    }
+    falls
+}
+
+/// Past half the limit, without a waker, each collect after a write takes
+/// one slice of the waiting rows until half is left, and a write without a
+/// collect takes none: the writes themselves delete nothing here.
+#[test]
+fn past_half_without_a_waker_each_collect_takes_one_slice() {
+    let store = keeping();
+    let stays = waiting_nodes(&store, 10_000);
+    just_under_the_limit(&store);
+    // A collect is due every 32 writes.
+    assert_eq!(
+        rows_after_writes(&store, stays, 160),
+        [(32, 10_000 - SLICE), (64, 10_000 - 2 * SLICE)]
+    );
+    let counts = store.reclaim_counts();
+    assert_eq!((counts.task, counts.bound), (2, 0));
+}
+
+/// The same with dead edges that share every page and list with live ones,
+/// so that a slice frees next to nothing: what bounds it is its rows.
+#[test]
+fn a_slice_is_bounded_by_its_rows_also_when_it_frees_no_byte() {
+    const NODES: u64 = 2_048;
+    /// One edge in four is deleted.
+    const EDGES: u64 = 40_000;
+
+    let spread = || {
+        let store = keeping();
+        store.reserve_node_ids(NODES).unwrap();
+        store.reserve_edge_ids(EDGES).unwrap();
+        let mut creates: Vec<DataOp> = (0..NODES)
+            .map(|id| DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: labels(&["Employee"]),
+                properties: properties(&[]),
+            })
+            .collect();
+        creates.extend((0..EDGES).map(|id| DataOp::CreateEdge {
+            id: EdgeId::new(id),
+            src: NodeId::new(id % NODES),
+            dst: NodeId::new((id + 1) % NODES),
+            edge_type: "KNOWS".into(),
+            properties: properties(&[("since", Value::Int64(2_014))]),
+        }));
+        let epoch = next_epoch(&store);
+        apply_all(&store, &creates, Writer::Replay { epoch }).unwrap();
+        store.collect(store.current_epoch());
+        let gone: Vec<EdgeId> = (0..EDGES).step_by(4).map(EdgeId::new).collect();
+        delete_edges(&store, &gone, 10);
+        assert_eq!(store.waiting_rows(), (0, 10_000));
+        just_under_the_limit(&store);
+        store
+    };
+    let twin = spread();
+    let freed = twin.reclaim(ReclaimBudget::Bytes(1), ReclaimCause::Pressure);
+    assert!(freed.rows > SLICE, "the first slice frees none: {freed:?}");
+
+    let store = spread();
+    assert_eq!(
+        rows_after_writes(&store, NodeId::new(0), 160),
+        [(32, 10_000 - SLICE), (64, 10_000 - 2 * SLICE)]
+    );
+    let counts = store.reclaim_counts();
+    assert_eq!((counts.task, counts.bound), (2, 0));
+}
+
+/// With a waker set the collects past half take nothing: the waker is called
+/// once, for the thread that reclaims.
+#[test]
+fn past_half_with_a_waker_no_collect_takes_a_slice() {
+    let store = keeping();
+    let called = counting_waker(&store);
+    let stays = waiting_nodes(&store, 10_000);
+    just_under_the_limit(&store);
+    assert_eq!(rows_after_writes(&store, stays, 96), []);
+    assert_eq!(called(), 1);
+    assert_eq!(store.reclaim_counts(), ReclaimCounts::default());
+
+    // Without it the next collect takes a slice.
+    store.set_reclaim_waker(None);
+    assert_eq!(rows_after_writes(&store, stays, 32), [(32, 10_000 - SLICE)]);
+    assert_eq!(called(), 1);
+}
+
+/// The rows a named graph left waiting go with the collects of writes to the
+/// root alone, and a slice is one over the graphs: the rows the root has
+/// waiting leave room in it for the graph's.
+#[test]
+fn a_slice_takes_the_rows_of_every_graph() {
+    for in_root in [0, 100] {
+        let root = keeping();
+        let staff = root.graph_or_create("staff").unwrap();
+        let stays = waiting_nodes(&root, in_root);
+        waiting_nodes(&staff, 12_000);
+        just_under_the_limit(&root);
+        let all = 12_000 + in_root;
+        assert_eq!(
+            rows_after_writes(&root, stays, 160),
+            [(32, all - SLICE), (64, all - 2 * SLICE)],
+            "{in_root} in the root"
+        );
+        assert_eq!(root.waiting_rows(), (0, 0));
+        let counts = root.reclaim_counts();
+        assert_eq!((counts.task, counts.bound), (2, 0));
+    }
+}
+
+/// Deletes that go on in the root leave a few rows there at every collect:
+/// a slice takes them and goes on with the named graph's, whose rows would
+/// else wait for as long as the root is written to.
+#[test]
+fn deletes_in_the_root_keep_no_other_graph_s_rows_waiting() {
+    /// What one collect takes out: a collect is due every 32 deletes.
+    const COLLECTED: usize = 32;
+    let root = keeping();
+    let ids = root.reserve_node_ids(2 * COLLECTED as u64).unwrap();
+    for id in ids.clone() {
+        immediately(
+            &root,
+            &DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: labels(&["Employee"]),
+                properties: properties(&[("company", Value::from("Hooli"))]),
+            },
+        )
+        .unwrap();
+    }
+    root.collect(root.current_epoch());
+    let staff = root.graph_or_create("staff").unwrap();
+    waiting_nodes(&staff, 12_000);
+    // Room for the root's rows under the limit.
+    let held = root.reclaimable().bytes;
+    root.set_reclaim_limit(held + held / 8);
+    for (id, deleted) in ids.zip(1..) {
+        immediately(
+            &root,
+            &DataOp::DeleteNode {
+                id: NodeId::new(id),
+            },
+        )
+        .unwrap();
+        root.gc_versions_after_write(root.current_epoch().max(staff.current_epoch()));
+        let slices = deleted / COLLECTED;
+        assert_eq!(root.reclaim_counts().task, slices as u64);
+        assert_eq!(
+            (root.waiting_rows().0, staff.waiting_rows().0),
+            (0, 12_000 - slices * (SLICE - COLLECTED)),
+            "after {deleted} deletes"
+        );
+    }
+    assert_eq!(root.reclaim_counts().bound, 0);
+}
+
+/// Rows of the root that cannot go yet, a part of theirs on file, use
+/// nothing of the slice: the next graph gets all of it.
+#[test]
+fn rows_that_cannot_go_leave_the_slice_to_the_next_graph() {
+    let root = keeping();
+    let people = people(&root).unwrap();
+    delete_edges(&root, &[people.alix_gus, people.gus_mia], 10);
+    let staff = root.graph_or_create("staff").unwrap();
+    waiting_nodes(&staff, 12_000);
+    just_under_the_limit(&root);
+    let part = put_ends_on_file(&root);
+    assert_eq!(
+        rows_after_writes(&root, people.alix, 160),
+        [(32, 12_002 - SLICE), (64, 12_002 - 2 * SLICE)]
+    );
+    assert_eq!(root.waiting_rows(), (0, 2), "the root's wait");
+    load_ends(&root, part);
+    root.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+    assert_eq!(root.reclaimable(), Reclaimable::default());
+}
+
+/// The collect that lets a slice run may be a named graph's: writes to it
+/// alone take the rows the root has waiting.
+#[test]
+fn writes_to_a_named_graph_take_the_roots_rows() {
+    let root = keeping();
+    let staff = root.graph_or_create("staff").unwrap();
+    waiting_nodes(&root, 5_000);
+    let in_staff = waiting_nodes(&staff, 0);
+    just_under_the_limit(&root);
+    for write in 1..=32 {
+        assert_eq!(root.reclaimable().rows, 5_000, "before write {write}");
+        write_and_collect(&root, &staff, in_staff, write);
+    }
+    assert_eq!(root.reclaimable().rows, 5_000 - SLICE);
+    assert_eq!(root.reclaim_counts().task, 1);
+}
+
+/// One call that collects two graphs takes one slice, not one for each.
+#[test]
+fn a_call_that_collects_two_graphs_takes_one_slice() {
+    let root = keeping();
+    let staff = root.graph_or_create("staff").unwrap();
+    let in_root = waiting_nodes(&root, 6_000);
+    let in_staff = waiting_nodes(&staff, 6_000);
+    just_under_the_limit(&root);
+    for write in 1..=31 {
+        set_title(&root, in_root, write);
+        set_title(&staff, in_staff, write);
+    }
+    set_title(&staff, in_staff, 32);
+    write_and_collect(&root, &root, in_root, 32);
+    assert_eq!(root.reclaimable().rows, 12_000 - SLICE);
+    assert_eq!(root.reclaim_counts().task, 1);
+}
+
+/// Rows past half that cannot go yet are tried once a collect, not at every
+/// write, and go once they can.
+#[test]
+fn rows_that_cannot_go_are_tried_once_a_collect() {
+    let store = keeping();
+    let stays = waiting_nodes(&store, 5_000);
+    just_under_the_limit(&store);
+    super::super::collect::fail_every_clear(true);
+    let falls = rows_after_writes(&store, stays, 31);
+    let before = store.reclaim_counts().task;
+    let more = rows_after_writes(&store, stays, 65);
+    super::super::collect::fail_every_clear(false);
+    assert_eq!((falls, before), (Vec::new(), 0), "no collect ran");
+    assert_eq!(more, [], "no row goes");
+    assert_eq!(store.reclaim_counts().task, 3, "96 writes, 3 collects");
+
+    assert_eq!(rows_after_writes(&store, stays, 32), [(32, 5_000 - SLICE)]);
+    assert_eq!(store.reclaim_counts().bound, 0);
 }

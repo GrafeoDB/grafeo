@@ -254,6 +254,27 @@ fn a_value_beside_a_node_is_refused_when_its_row_is_matched() {
             "cypher",
             format!("{alix} UNWIND [r, 1] AS e WITH e WHERE NOT EXISTS {{ ()-[e]->() }} RETURN 1 AS one"),
         ),
+        // A node where the edge of a pattern between two unnamed nodes belongs
+        (
+            "gql",
+            format!("{alix} UNWIND [a, r, b] AS x WITH x WHERE x:Person AND EXISTS {{ ()-[x]->() }} RETURN 1 AS one"),
+        ),
+        (
+            "cypher",
+            format!("{alix} UNWIND [a, r, b] AS x WITH x WHERE x:Person AND EXISTS {{ ()-[x]->() }} RETURN 1 AS one"),
+        ),
+        (
+            "gql",
+            format!("{alix} UNWIND [a, r, b] AS x WITH x WHERE NOT EXISTS {{ ()-[x]->() }} RETURN 1 AS one"),
+        ),
+        (
+            "cypher",
+            format!("{alix} UNWIND [a, r, b] AS x WITH x WHERE NOT EXISTS {{ ()-[x]->() }} RETURN 1 AS one"),
+        ),
+        (
+            "cypher",
+            format!("{alix} UNWIND [a, r, b] AS x WITH x WHERE COUNT {{ ()-[x]->() }} = 0 RETURN 1 AS one"),
+        ),
         // Only the statement's run tells that a stored list holds no edge
         (
             "gql",

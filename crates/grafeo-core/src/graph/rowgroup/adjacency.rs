@@ -214,6 +214,9 @@ pub(super) struct Adjacency {
     delta_len: usize,
     /// The heap bytes of the lists in `delta`, kept as they change.
     delta_bytes: usize,
+    /// The waiting dead edges (`reclaim`) whose entry is in `delta`: their
+    /// reclamation takes it out at once, so it never enters `removed`.
+    delta_dead: usize,
 }
 
 /// One vector's offsets into the sorted lists: row `at` of the vector, for
@@ -443,6 +446,17 @@ impl Adjacency {
         self.sorted.len()
     }
 
+    /// Whether the row's sorted list holds `entry`.
+    pub(super) fn lists(&self, row: usize, entry: &Adjacent) -> bool {
+        self.sorted_of(row).binary_search(entry).is_ok()
+    }
+
+    /// Takes `edges`, entries of the sorted lists, out of them in one merge.
+    pub(super) fn drop_listed(&mut self, edges: Vec<u64>) {
+        self.removed.extend(edges);
+        self.merge();
+    }
+
     /// Gives back the room the sorted lists grew past their entries, once a
     /// load set every row.
     pub(super) fn shrink_to_fit(&mut self) {
@@ -542,6 +556,32 @@ impl Adjacency {
         }
     }
 
+    /// Whether the row has edges in the delta.
+    pub(super) fn has_delta(&self, row: usize) -> bool {
+        self.delta_rows.get(row)
+    }
+
+    /// Notes the edges of the row that `dead` picks: dead, and waiting for
+    /// their reclamation. Walks the row's delta once, however many they are.
+    pub(super) fn note_dead(&mut self, row: usize, dead: impl Fn(u64) -> bool) {
+        let noted = self
+            .delta_of(row)
+            .iter()
+            .filter(|adjacent| dead(adjacent.edge))
+            .count();
+        self.delta_dead += noted;
+    }
+
+    /// [`remove`](Self::remove) of an edge [`note_dead`](Self::note_dead)
+    /// noted, at its reclamation.
+    pub(super) fn remove_dead(&mut self, row: usize, edge: u64) {
+        let before = self.delta_len;
+        self.remove(row, edge);
+        if self.delta_len < before {
+            self.delta_dead = self.delta_dead.saturating_sub(1);
+        }
+    }
+
     /// Merges once the removed edges are more than half the sorted lists (at
     /// least [`MERGE_MIN`]), as a push merges a delta that large: a deleted
     /// edge's entry leaves the lists then, so a clear gives its entries back
@@ -553,17 +593,20 @@ impl Adjacency {
         }
     }
 
-    /// Whether `pending` more removed edges would make the removed ones
-    /// most of the lists, so the collect after them would merge (see
-    /// [`merge_if_removed_dominate`](Self::merge_if_removed_dominate)).
-    pub(super) fn merge_due_with(&self, pending: usize) -> bool {
-        self.removed.len().saturating_add(pending) > MERGE_MIN.max(self.sorted.len() / 2)
+    /// Whether the reclamation of `leaving` waiting dead edges would make
+    /// the removed ones most of the lists, so the collect after it would
+    /// merge (see [`merge_if_removed_dominate`](Self::merge_if_removed_dominate)).
+    pub(super) fn merge_due_with(&self, leaving: usize) -> bool {
+        let sorted = leaving.saturating_sub(self.delta_dead);
+        self.removed.len().saturating_add(sorted) > MERGE_MIN.max(self.sorted.len() / 2)
     }
 
     /// Takes every edge out of the row's adjacency.
     pub(super) fn clear(&mut self, row: usize) {
         if let Some(list) = self.delta.remove(&row) {
             self.delta_len -= list.len();
+            // Only a node that is gone is cleared, and its edges are dead.
+            self.delta_dead = self.delta_dead.saturating_sub(list.len());
             self.delta_bytes = super::sub_count(self.delta_bytes, list_bytes(&list));
             self.delta_rows.clear(row);
         }
@@ -650,6 +693,14 @@ impl Adjacency {
         self.delta_rows = Bitset::default();
         self.delta_len = 0;
         self.delta_bytes = 0;
+        // Their entries are in the sorted lists from now on.
+        self.delta_dead = 0;
+    }
+
+    /// The waiting dead edges it counts in its delta.
+    #[cfg(test)]
+    pub(super) fn delta_dead(&self) -> usize {
+        self.delta_dead
     }
 
     /// Gives back the offsets of the vectors whose bit `vectors` sets (bit

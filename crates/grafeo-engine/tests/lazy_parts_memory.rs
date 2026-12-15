@@ -39,6 +39,11 @@ use grafeo_engine::{Config, GrafeoDB};
 /// Cities: two store row groups (65,536 rows each).
 const CITIES: i64 = 66_000;
 
+/// The most bytes outside every class a drop of the fixture adds or keeps (973 measured, after the
+/// checkpoint): the file chunks of the columns it leaves only on file, and the room of a column map
+/// that keeps some of its columns.
+const COLUMN_LISTS: usize = 1_024;
+
 /// A closed database file in `dir`: two row groups of cities with an integer, a float and a
 /// string column, people with edges, a property index, and a named graph.
 fn fixture(dir: &Path) -> PathBuf {
@@ -101,10 +106,9 @@ fn assert_counted_is_walked(db: &GrafeoDB, what: &str) {
 }
 
 /// Drops the clean parts: what that frees is what the report called clean, and nothing pinned goes.
-/// A part in no class, or in the wrong one, makes the two differ. `lists` is the most bytes of
-/// chunk lists, which are in no class, the drop adds or frees: a column it takes out of memory
-/// decoded keeps its chunks' metadata, counted from then on, and one whose chunks a checkpoint cut
-/// otherwise takes the list of the file's, without the spare room of its own.
+/// A part in no class, or in the wrong one, makes the two differ. A column that goes is clean with
+/// its entry and chunk list; what is outside every class only grows, by `lists` bytes at most: the
+/// file chunks of the columns the drop leaves only on file, and the room a column map keeps.
 fn drop_what_is_clean(db: &GrafeoDB, lists: usize, what: &str) {
     let store = db.store().unwrap();
     let before = store.memory();
@@ -112,7 +116,7 @@ fn drop_what_is_clean(db: &GrafeoDB, lists: usize, what: &str) {
     let after = store.memory();
     let freed = before.total_bytes() - after.total_bytes();
     assert!(
-        freed.abs_diff(before.clean_bytes) <= lists,
+        freed <= before.clean_bytes && before.clean_bytes - freed <= lists,
         "{what}: {freed} bytes freed, {} clean: {before:?}, {after:?}",
         before.clean_bytes
     );
@@ -179,17 +183,17 @@ const STATEMENTS: &[&str] = &[
 fn the_account_equals_the_walk_with_parts_on_file() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&fixture(dir.path()), None);
-    drop_what_is_clean(&db, 0, "opened");
+    drop_what_is_clean(&db, COLUMN_LISTS, "opened");
     for statement in STATEMENTS {
         assert_counted_is_walked(&db, &format!("dropped, before {statement}"));
         db.execute(statement)
             .unwrap_or_else(|error| panic!("{statement}: {error}"));
         assert_counted_is_walked(&db, statement);
-        drop_what_is_clean(&db, 0, statement);
+        drop_what_is_clean(&db, COLUMN_LISTS, statement);
     }
     db.wal_checkpoint().unwrap();
     assert_counted_is_walked(&db, "after a checkpoint");
-    drop_what_is_clean(&db, 512, "after a checkpoint");
+    drop_what_is_clean(&db, COLUMN_LISTS, "after a checkpoint");
     assert_counted_is_walked(&db, "after a checkpoint and a drop");
     assert!(
         db.store().unwrap().residency_counts().loads_granted > 0,
@@ -258,11 +262,76 @@ fn waiting_rows_are_in_the_class_of_their_group() {
             }
             drop_what_is_clean(&db, LISTS, &what("parked rows, a checkpoint since"));
             assert_eq!(store.parked_rows() > 0, changed, "{}", what("still parked"));
+            // A changed column stays, its entry with it; else every column went, entries too.
+            let after = store.memory();
+            let columns = if table == "nodes" {
+                after.node_columns_bytes
+            } else {
+                after.edge_columns_bytes
+            };
+            assert_eq!(columns > 0, changed, "{}: {after:?}", what("columns left"));
             assert_counted_is_walked(&db, &what("dropped"));
             drop(reader);
             drop(store);
             db.close().unwrap();
         }
+    }
+}
+
+/// A row group's map of columns is clean only when the drop empties it. Parked rows let a group go
+/// while a column changed since its chunks stays: with one or three of the four columns going, the
+/// map stays as it was and is in no class, so the drop frees no more than the report called clean;
+/// with all four going, the map goes with them and is clean.
+#[test]
+fn a_column_map_is_clean_only_when_the_drop_empties_it() {
+    // The file chunks of the four columns left only on file, 88 bytes each, with room.
+    const LISTS: usize = 512;
+
+    let dir = tempfile::tempdir().unwrap();
+    for changed in [&["b", "c", "d"][..], &["d"], &[]] {
+        let what = |step: &str| format!("{} of 4 columns changed: {step}", changed.len());
+        let path = dir.path().join(format!("changed-{}.grafeo", changed.len()));
+        let config = || Config::persistent(&path).with_reclaim_limit(64 << 20);
+        let db = GrafeoDB::with_config(config()).unwrap();
+        db.execute(
+            "UNWIND range(1, 20000) AS i INSERT (:Dev {a: i, b: i * 2, c: i * 3, d: i * 4})",
+        )
+        .unwrap();
+        db.close().unwrap();
+        drop(db);
+        let mut db = GrafeoDB::with_config(config()).unwrap();
+        // Every column compressed: a reclaimed row's values stay in them, parked.
+        db.compact().unwrap();
+        let store = db.store().unwrap();
+        let mut reader = db.session();
+        reader.begin_transaction().unwrap();
+        reader.execute("MATCH (d:Dev) RETURN count(d)").unwrap();
+        db.execute("MATCH (d:Dev) WHERE d.a > 19970 DETACH DELETE d")
+            .unwrap();
+        db.wal_checkpoint().unwrap();
+        reader.commit().unwrap();
+        store.collect(store.current_epoch());
+        db.gc();
+        assert!(store.parked_rows() > 0, "{}", what("rows are parked"));
+        db.wal_checkpoint().unwrap();
+        for key in changed {
+            db.execute(&format!("MATCH (d:Dev {{a: 40}}) SET d.{key} = 0"))
+                .unwrap();
+        }
+        store.collect(store.current_epoch());
+        assert!(store.memory().clean_bytes > 0, "{}", what("chunks to drop"));
+        drop_what_is_clean(&db, LISTS, &what("parked rows, a checkpoint since"));
+        let columns = store.memory().node_columns_bytes;
+        assert_eq!(
+            columns > 0,
+            !changed.is_empty(),
+            "{}",
+            what(&format!("{columns} bytes of columns left"))
+        );
+        assert_counted_is_walked(&db, &what("dropped"));
+        drop(reader);
+        drop(store);
+        db.close().unwrap();
     }
 }
 
@@ -523,14 +592,15 @@ fn a_group_loaded_whole_is_granted() {
     let db = open();
     let store = db.store().unwrap();
     let before = store.residency_counts();
-    assert!(store.drop_every_part() > 0);
-    // A value, as the store keeps a label's count in memory.
+    // The open left the group on file. A value, as the store keeps a label's count in memory.
     rows(&db, "MATCH (c:City {id: 7}) RETURN c.name AS name");
     assert!(
         store.residency_counts().wholes_loaded > before.wholes_loaded,
         "loaded whole"
     );
     assert_counted_is_walked(&db, "a group loaded whole");
+    // It goes as one, with its columns' entries and lists.
+    drop_what_is_clean(&db, COLUMN_LISTS, "a group loaded whole");
 }
 
 /// A database without a file has nothing to read its parts back from: all of them are pinned.

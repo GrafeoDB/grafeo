@@ -1108,7 +1108,7 @@ mod tests {
             // old and pending values the lookups at a view must recheck.
             let indexed = seed % 2 == 0;
             if indexed {
-                store.create_property_index("city");
+                store.create_property_index("city").unwrap();
             }
 
             let mut rng = Rng::new(seed);

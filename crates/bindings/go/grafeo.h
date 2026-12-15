@@ -518,8 +518,12 @@ char*        grafeo_info(GrafeoDatabase* db);
 char*        grafeo_memory_usage_json(GrafeoDatabase* db);
 /* What the open had to say, as a JSON list of {code, message, context}:
    MEMORY_LIMIT_PASSED (reads work, writes that need memory fail with
-   GRAFEO-S001), MEMORY_DETECTION_FALLBACK, GRAPH_TYPE_NOT_BOUND. Free with
-   grafeo_free_string. */
+   GRAFEO-S001), MEMORY_DETECTION_FALLBACK, GRAPH_TYPE_NOT_BOUND,
+   DELETED_EDGES_LEFT_OUT (a file of 0.6.3 or earlier held deleted edges in
+   part, and the open repaired them), DAMAGED_STATISTICS (counts or value
+   ranges in the file are damaged; the data is whole), UNREADABLE_CURSOR (a
+   salvaging open could not read a cursor of the WAL; the log moved past
+   it). Free with grafeo_free_string. */
 char*        grafeo_open_warnings(GrafeoDatabase* db);
 /* Needs the `storage` feature (in the default and `full` builds). */
 GrafeoStatus grafeo_save(GrafeoDatabase* db, const char* path);

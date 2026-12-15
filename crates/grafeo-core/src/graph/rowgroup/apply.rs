@@ -131,7 +131,8 @@ impl Mode {
     /// The vector `op` makes versions in, which the store lists for
     /// `collect`: a create's or a delete's (it stamps the vector), a value
     /// or label write's but in replay without history (which keeps
-    /// nothing). `None` for an RDF op.
+    /// nothing; [`Inner::left_stale`] lists its vector when it must).
+    /// `None` for an RDF op.
     fn lists(self, op: &DataOp) -> Option<(Table, u64)> {
         let replay = matches!(self.writer, Writer::Replay { .. }) && !self.history;
         match op {
@@ -762,7 +763,9 @@ impl RowGroupStore {
                 // have stamped its vector, and a vector listed with nothing in
                 // it leaves the list at the next collect.
                 if !matches!(applied, Ok(Applied::Unchanged)) {
-                    if let Some((table, raw)) = mode.lists(op) {
+                    // A replay that keeps nothing lists what it left for a
+                    // collect all the same (`stale_bounds`).
+                    if let Some((table, raw)) = mode.lists(op).or_else(|| inner.left_stale(op)) {
                         if inner.list(table, raw) {
                             self.note_listed();
                         }
@@ -1148,7 +1151,7 @@ impl RowGroupStore {
         let mut inner = self.inner.write();
         if let Some(missing) = entries
             .iter()
-            .find_map(|change| inner.missing_for_undo(change))
+            .find_map(|change| inner.missing_for_undo(change, pending))
         {
             return Ok(Attempt::Load(missing));
         }
@@ -1173,6 +1176,7 @@ impl RowGroupStore {
             }
         }
         inner.close_bracket();
+        self.stale_bounds.note_undo();
         undone.map(Attempt::Done)
     }
 }
@@ -1665,32 +1669,45 @@ impl Inner {
         Ok(())
     }
 
+    /// Whether transaction `pending` created row `raw` of `table`. A bulk
+    /// range is recorded before its rows are in, so a write that could not
+    /// load a part leaves ids without rows. A group whose versions are on file
+    /// has no change, so none of the transaction's rows: nothing is loaded to
+    /// tell. The lookups fail only with a part on file ([`Missing`]), and the
+    /// match names it, so another error cannot pass for "not created".
+    pub(super) fn created_by(&self, table: Table, raw: u64, pending: u64) -> bool {
+        let created = match table {
+            Table::Nodes => self
+                .node(raw)
+                .and_then(|found| found.map(|(group, row)| group.version(row)).transpose()),
+            Table::Edges => self
+                .edge(raw)
+                .and_then(|found| found.map(|(group, row)| group.version(row)).transpose()),
+        };
+        match created {
+            Ok(Some(version)) => version.created == pending,
+            Ok(None) | Err(Missing { .. }) => false,
+        }
+    }
+
     /// Takes out the rows transaction `pending` created in a bulk range,
     /// last first; absent ids are skipped.
     fn undo_bulk(&mut self, range: &BulkRange, pending: u64) -> Result<(), ApplyError> {
         for raw in range.ids.clone().rev() {
+            if !self.created_by(range.table, raw, pending) {
+                continue;
+            }
             match range.table {
                 Table::Nodes => {
-                    let created = match self.node(raw)? {
-                        Some((group, row)) => group.version(row)?.created == pending,
-                        None => false,
-                    };
-                    if created {
-                        self.touch(Touched {
-                            nodes: [Some(locate(raw).0), None],
-                            edge: None,
-                        });
-                        self.remove_node_row(raw)?;
-                    }
+                    self.touch(Touched {
+                        nodes: [Some(locate(raw).0), None],
+                        edge: None,
+                    });
+                    self.remove_node_row(raw)?;
                 }
                 Table::Edges => {
-                    let ends = match self.edge(raw)? {
-                        Some((group, row)) if group.version(row)?.created == pending => {
-                            Some(group.ends(row)?)
-                        }
-                        _ => None,
-                    };
-                    if let Some((src, dst, _)) = ends {
+                    if let Some((group, row)) = self.edge(raw)? {
+                        let (src, dst, _) = group.ends(row)?;
                         let (src, dst) = (locate(src).0, locate(dst).0);
                         self.touch(Touched {
                             nodes: [Some(src), (dst != src).then_some(dst)],

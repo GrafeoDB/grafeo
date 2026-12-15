@@ -1099,7 +1099,7 @@ fn binds_edge_list(plan: &LogicalOperator, variable: &str) -> bool {
     let named = |name: &Option<String>| name.as_deref() == Some(variable);
     match plan {
         LogicalOperator::Expand(expand) if named(&expand.edge_variable) => {
-            expand.is_variable_length()
+            !expand.binds_one_edge()
         }
         LogicalOperator::ShortestPath(search) if named(&search.edge_variable) => {
             search.quantified

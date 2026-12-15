@@ -3,8 +3,10 @@
 //! Creating or dropping an index is a standalone change (see
 //! [`standalone`](super::standalone)): the index is built from the data
 //! first, without holding commits off, then its catalog record is logged and
-//! the index installed while commits are held off. Replay applies the
-//! record, and builds the index from the replayed data.
+//! the index installed while commits are held off. The build reads at a
+//! pinned epoch, so what commits meanwhile keeps its versions, and the
+//! install takes it from them. Replay applies the record: the index waits for
+//! its first use, which builds it.
 
 #[cfg(feature = "vector-index")]
 use grafeo_common::grafeo_info;
@@ -92,9 +94,7 @@ pub(crate) fn store_has(store: &RowGroupStore, target: &IndexTarget) -> bool {
         IndexType::FullText => {
             #[cfg(feature = "text-index")]
             {
-                store
-                    .get_text_index(&target.label, &target.property)
-                    .is_some()
+                store.has_text_index(&target.label, &target.property)
             }
             #[cfg(not(feature = "text-index"))]
             {
@@ -105,7 +105,7 @@ pub(crate) fn store_has(store: &RowGroupStore, target: &IndexTarget) -> bool {
             #[cfg(feature = "vector-index")]
             {
                 store
-                    .get_vector_index(&target.label, &target.property)
+                    .vector_index_config(&target.label, &target.property)
                     .is_some()
             }
             #[cfg(not(feature = "vector-index"))]
@@ -381,28 +381,42 @@ pub(crate) fn vector_index_lists(
     let mut expected = dimensions;
     let mut lists = Vec::new();
     for node in graph.nodes_by_label(label, latest)? {
-        let (vector, list) = match graph.node_property(node, property, latest)? {
-            Some(Value::Vector(vector)) => (vector, None),
-            Some(list @ Value::List(_)) => (list_vector(node, &list)?, Some(list)),
-            _ => continue,
+        let Some(value) = graph.node_property(node, property, latest)? else {
+            continue;
+        };
+        let Some(vector) = vector_taken(node, &value)? else {
+            continue;
         };
         check_vector_for_index(node, &vector, *expected.get_or_insert(vector.len()))?;
-        if let Some(list) = list {
-            lists.push(VectorIndexList { node, list, vector });
+        if matches!(value, Value::List(_)) {
+            lists.push(VectorIndexList {
+                node,
+                list: value,
+                vector,
+            });
         }
     }
     Ok(lists)
 }
 
-/// The vector a vector index takes `list` (the value of `node`) as: each
-/// element the nearest 32-bit float, as `vector()` makes it.
+/// The vector a vector index takes `value` (of `node`) as: a vector as it is,
+/// a list with each element the nearest 32-bit float, as `vector()` makes it.
+/// `None` for any other value, which the index leaves out.
+///
+/// # Errors
+///
+/// An invalid-value error for a list with an element that is not a number.
 #[cfg(feature = "vector-index")]
-fn list_vector(
+fn vector_taken(
     node: grafeo_common::types::NodeId,
-    list: &grafeo_common::types::Value,
-) -> Result<std::sync::Arc<[f32]>> {
-    let grafeo_common::types::Value::List(items) = list else {
-        return Err(Error::Internal(format!("node {} holds no list", node.0)));
+    value: &grafeo_common::types::Value,
+) -> Result<Option<std::sync::Arc<[f32]>>> {
+    use grafeo_common::types::Value;
+
+    let items = match value {
+        Value::Vector(vector) => return Ok(Some(std::sync::Arc::clone(vector))),
+        Value::List(items) => items,
+        _ => return Ok(None),
     };
     items
         .iter()
@@ -417,7 +431,39 @@ fn list_vector(
                 ))
             })
         })
-        .collect()
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// The refusal of a vector index made inside a transaction over `lists` lists
+/// its build meets: their conversion is a transaction of its own.
+#[cfg(feature = "vector-index")]
+pub(crate) fn lists_in_a_transaction(label: &str, property: &str, lists: usize) -> Error {
+    Error::Transaction(grafeo_common::utils::error::TransactionError::InvalidState(
+        format!(
+            "a vector index on :{label}({property}) converts {lists} lists to vectors, which \
+             cannot run inside a transaction: create it outside one"
+        ),
+    ))
+}
+
+/// `error`, of the conversion that follows the install of a vector index on
+/// lists written while it was built: a conflict also says that the index is
+/// in, and what finishes the conversion.
+#[cfg(feature = "vector-index")]
+pub(crate) fn lists_left_to_a_rebuild(error: Error, label: &str, property: &str) -> Error {
+    use grafeo_common::utils::error::TransactionError;
+
+    match error {
+        Error::Transaction(TransactionError::WriteConflict(conflict)) => {
+            Error::Transaction(TransactionError::WriteConflict(format!(
+                "the vector index on :{label}({property}) is in, but a list written while it was \
+                 built is not a vector yet: {conflict}. Once the other transaction has ended, \
+                 rebuild_vector_index converts it"
+            )))
+        }
+        error => error,
+    }
 }
 
 /// Writes each of `lists` (from [`vector_index_lists`]) to `property` as its
@@ -451,10 +497,11 @@ pub(crate) fn convert_vector_lists(
 }
 
 /// A vector index of `property` on the nodes of `graph` that have `label`,
-/// built from their vectors, for `create_vector_index` and `CREATE VECTOR
-/// INDEX`: `dimensions` from the first vector when `None`, `metric` cosine
-/// when `None`, `m` and `ef_construction` the HNSW defaults when `None`,
-/// quantized as `quantization` says.
+/// built from their vectors as `latest` sees them: `dimensions` from the first
+/// vector when `None`, `metric` cosine when `None`, `m` and `ef_construction`
+/// the HNSW defaults when `None`, quantized as `quantization` says. Lists are
+/// left out; when `lists` is given, each is checked as the vector the index
+/// takes it as and counted there, for the caller to convert.
 ///
 /// # Errors
 ///
@@ -462,42 +509,11 @@ pub(crate) fn convert_vector_lists(
 /// dimensions or with a NaN or infinite value, or no vector and no
 /// dimensions.
 #[cfg(feature = "vector-index")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the arguments of create_vector_index and the graph"
-)]
-pub(crate) fn vector_index_from_data(
-    graph: &dyn GraphStore,
-    label: &str,
-    property: &str,
-    dimensions: Option<usize>,
-    metric: Option<&str>,
-    m: Option<usize>,
-    ef_construction: Option<usize>,
-    quantization: grafeo_core::index::vector::QuantizationType,
-) -> Result<grafeo_core::index::vector::VectorIndexKind> {
-    // The index holds each node's newest vector: it reads every commit so
-    // far, and every search rechecks its candidates at the reader's view.
-    vector_index_at(
-        graph,
-        label,
-        property,
-        dimensions,
-        metric,
-        m,
-        ef_construction,
-        quantization,
-        ReadView::latest(),
-    )
-}
-
-/// [`vector_index_from_data`] of what `latest` sees.
-#[cfg(feature = "vector-index")]
 #[expect(
     clippy::too_many_arguments,
     reason = "the parameters of an index and the view it reads"
 )]
-fn vector_index_at(
+pub(crate) fn vector_index_at(
     graph: &dyn GraphStore,
     label: &str,
     property: &str,
@@ -507,6 +523,7 @@ fn vector_index_at(
     ef_construction: Option<usize>,
     quantization: grafeo_core::index::vector::QuantizationType,
     latest: ReadView,
+    mut lists: Option<&mut usize>,
 ) -> Result<grafeo_core::index::vector::VectorIndexKind> {
     use grafeo_common::types::Value;
 
@@ -521,15 +538,22 @@ fn vector_index_at(
         })
     };
     // A first pass checks the vectors and counts them, a second inserts
-    // them: no copy of every vector is held while the index is built (an
-    // open builds every vector index from the rows).
+    // them: no copy of every vector is held while the index is built.
     let mut found_dims = dimensions;
     let mut count = 0;
     for &node_id in &nodes {
-        if let Some(v) = vector_of(node_id)? {
+        let Some(value) = graph.node_property(node_id, property, latest)? else {
+            continue;
+        };
+        let counted = match (&value, lists.as_deref_mut()) {
+            (Value::List(_), Some(lists)) => lists,
+            (Value::List(_), None) => continue,
+            _ => &mut count,
+        };
+        if let Some(v) = vector_taken(node_id, &value)? {
             let expected = *found_dims.get_or_insert(v.len());
             check_vector_for_index(node_id, &v, expected)?;
-            count += 1;
+            *counted += 1;
         }
     }
     let Some(dims) = found_dims else {
@@ -555,23 +579,35 @@ fn vector_index_at(
     Ok(builder.finish())
 }
 
-/// About the heap bytes a text index takes per node it holds: its
-/// postings, its terms' share and the document's length.
-#[cfg(feature = "text-index")]
-pub(crate) const TEXT_INDEX_BYTES_PER_NODE: usize = 256;
-
-/// About the heap bytes a vector index of `dimensions` takes per node it
-/// holds: its graph's neighbours and, under `quantization`, the node's code.
-/// The vectors stay in the rows, where the index reads them.
-#[cfg(feature = "vector-index")]
-pub(crate) fn vector_index_bytes_per_node(
-    dimensions: Option<usize>,
-    quantization: grafeo_core::index::vector::QuantizationType,
-) -> usize {
-    // Without dimensions yet, a code of 192 (the guess of the estimate before).
-    quantization
-        .code_bytes(dimensions.unwrap_or(192))
-        .saturating_add(256)
+/// Holds the indexes `indexes` defines in `target`, their graph's store, by their definitions: the
+/// first use of each builds it from the rows (#713). One `target` has already is kept.
+pub(super) fn declare_indexes<S: super::root_store::RootStore>(
+    target: &S,
+    indexes: &super::catalog_section::GraphIndexes,
+) {
+    for property in &indexes.property {
+        target.declare_index(None, property);
+    }
+    for (label, property) in &indexes.on_label {
+        target.declare_index(Some(label), property);
+    }
+    #[cfg(feature = "vector-index")]
+    for def in &indexes.vector {
+        let index = super::Open::build_vector_index(
+            def.dimensions,
+            def.metric,
+            Some(def.m),
+            Some(def.ef_construction),
+            def.quantization
+                .unwrap_or(grafeo_core::index::vector::QuantizationType::None),
+            0,
+        );
+        target.declare_vector_index(&def.label, &def.property, index);
+    }
+    #[cfg(feature = "text-index")]
+    for def in &indexes.text {
+        target.declare_text_index(&def.label, &def.property, def.options.clone());
+    }
 }
 
 /// A grant of what an index build over the nodes of `label` in `store`
@@ -589,19 +625,13 @@ pub(crate) fn reserve_index_build(
     per_node: usize,
 ) -> Result<Option<grafeo_common::memory::buffer::MemoryGrant>> {
     use grafeo_common::memory::buffer::MemoryRegion;
-    use grafeo_common::utils::error::LimitBound;
 
     let Some(manager) = store.memory_manager() else {
         return Ok(None);
     };
     let nodes = GraphStore::nodes_by_label_count(store, label, ReadView::latest())?;
     let bytes = nodes.saturating_mul(per_node);
-    let mut grant = manager.empty_grant(MemoryRegion::IndexBuffers);
-    if grant.try_grow(bytes) || (manager.make_room(bytes) && grant.try_grow(bytes)) {
-        Ok(Some(grant))
-    } else {
-        Err(manager.refusal(LimitBound::MemoryLimit, bytes).into())
-    }
+    Ok(Some(manager.reserve(bytes, MemoryRegion::IndexBuffers)?))
 }
 
 /// A text index of `property` on the nodes of `graph` that have `label`,
@@ -614,7 +644,8 @@ pub(crate) fn text_index_from_data(
     property: &str,
     options: &grafeo_core::index::text::TextIndexOptions,
 ) -> Result<grafeo_core::index::text::InvertedIndex> {
-    // The index holds each node's newest text (see `vector_index_from_data`).
+    // The index holds each node's newest text: it reads every commit so far,
+    // and every search rechecks its candidates at the reader's view.
     text_index_at(graph, label, property, options, ReadView::latest())
 }
 
@@ -645,7 +676,8 @@ fn text_index_at(
 ///
 /// # Errors
 ///
-/// The errors of the build, which refuse the commit before anything is logged.
+/// The errors of the build, and of a vector index over a list, which refuse the commit
+/// before anything is logged.
 pub(crate) fn built_for_commit(
     store: &dyn grafeo_core::graph::GraphStore,
     record: &IndexRecord,
@@ -662,7 +694,8 @@ pub(crate) fn built_for_commit(
         let quantization = def
             .quantization
             .unwrap_or(grafeo_core::index::vector::QuantizationType::None);
-        return vector_index_at(
+        let mut lists = 0;
+        let index = vector_index_at(
             store,
             &def.label,
             &def.property,
@@ -672,8 +705,12 @@ pub(crate) fn built_for_commit(
             Some(def.ef_construction),
             quantization,
             view,
-        )
-        .map(|index| Some(crate::transaction::BuiltIndex::Vector(index)));
+            Some(&mut lists),
+        )?;
+        if lists > 0 {
+            return Err(lists_in_a_transaction(&def.label, &def.property, lists));
+        }
+        return Ok(Some(crate::transaction::BuiltIndex::Vector(index)));
     }
     #[cfg(feature = "text-index")]
     if let Some(def) = indexes.text.into_iter().next() {
@@ -812,6 +849,21 @@ pub(crate) fn drops_of_property_indexes(
     drops
 }
 
+/// Runs `call`, a lookup or write of the API, whose result shows no warnings, and logs the ones a
+/// statement would show (an index that could not be built). Inside a statement they are the
+/// statement's.
+pub(crate) fn with_logged_warnings<T>(call: impl FnOnce() -> T) -> T {
+    let warnings = Arc::new(grafeo_common::utils::warning::WarningSink::new());
+    let result = {
+        let _scope = grafeo_core::execution::warnings::enter(Arc::clone(&warnings));
+        call()
+    };
+    for warning in warnings.to_query_warnings() {
+        grafeo_common::grafeo_warn!("{warning}");
+    }
+    result
+}
+
 impl super::Open {
     // =========================================================================
     // PROPERTY INDEX API
@@ -919,8 +971,10 @@ impl super::Open {
         // The index also holds nodes created by transactions that have not
         // committed yet; return only what a reader at the current epoch sees.
         let epoch = self.read_epoch();
-        self.read_store(super::direct::DirectTarget::Current)?
-            .find_nodes_by_property(property, value, ReadView::committed(epoch))
+        let store = self.read_store(super::direct::DirectTarget::Current)?;
+        with_logged_warnings(|| {
+            store.find_nodes_by_property(property, value, ReadView::committed(epoch))
+        })
     }
 
     // =========================================================================
@@ -990,15 +1044,20 @@ impl super::Open {
         self.check_index_change()?;
         // On the current graph, as the other direct calls (#677).
         let key = self.current_graph_key();
+        let converted = self.install_target(key.as_deref())?;
+        self.convert_vector_lists(&converted, key.as_deref(), label, property, dimensions)?;
+        // Pinned until the index is in (see the module docs), after the
+        // conversion, whose rows it would keep twice.
+        let pin = self.transaction_manager.pin_read();
         let (graph, store) = self.index_target(key.as_deref())?;
-        self.convert_vector_lists(&store, key.as_deref(), label, property, dimensions)?;
         // Held until the index is in: the store counts it then.
         let _reserved = reserve_index_build(
             &store,
             label,
-            vector_index_bytes_per_node(dimensions, quantization),
+            grafeo_core::graph::rowgroup::vector_index_bytes_per_node(dimensions, quantization),
         )?;
-        let index = vector_index_from_data(
+        let mut lists = 0;
+        let index = vector_index_at(
             &*graph,
             label,
             property,
@@ -1007,15 +1066,39 @@ impl super::Open {
             m,
             ef_construction,
             quantization,
+            ReadView::committed(pin.epoch()),
+            Some(&mut lists),
         )?;
+        grafeo_common::testing::commit_hook::run_after_index_build();
         let record = vector_index_record(key.as_deref(), label, property, &index)?;
         let held = self.hold_for_standalone(false)?;
+        self.check_built_from(key.as_deref(), &store)?;
+        // What committed since the build read: a vector or a list it would
+        // have refused.
+        let latest = ReadView::latest();
+        for node in store.nodes_changed_after(property, pin.epoch()) {
+            if store.node_has_label(node, label, latest)? == Some(true)
+                && let Some(value) = store.node_property(node, property, latest)?
+                && let Some(vector) = vector_taken(node, &value)?
+            {
+                check_vector_for_index(node, &vector, index.config().dimensions)?;
+                lists += usize::from(matches!(value, grafeo_common::types::Value::List(_)));
+            }
+        }
         let mut change = StandaloneChange::new();
         change.push_built(
             StandaloneOp::PutCatalog(CatalogRecord::Index(record)),
             BuiltIndex::Vector(index),
         );
-        self.commit_standalone(change, &held)
+        self.commit_standalone(change, &held)?;
+        drop(held);
+        drop(pin);
+        // Once is enough: a list written from here on is stored as a vector.
+        if lists > 0 {
+            self.convert_vector_lists(&store, key.as_deref(), label, property, None)
+                .map_err(|error| lists_left_to_a_rebuild(error, label, property))?;
+        }
+        Ok(())
     }
 
     /// The graph an index reads and the store that holds it, for the graph
@@ -1037,55 +1120,24 @@ impl super::Open {
         }
     }
 
+    /// Fails as on a graph that does not exist when the graph with storage key
+    /// `graph` is no longer the one whose store an index was built from
+    /// (`built`): it was dropped meanwhile, or made again. The caller holds
+    /// commits off.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    fn check_built_from(&self, graph: Option<&str>, built: &Arc<RowGroupStore>) -> Result<()> {
+        if Arc::ptr_eq(&self.install_target(graph)?, built) {
+            Ok(())
+        } else {
+            Err(super::direct::missing_graph(graph.unwrap_or("default")))
+        }
+    }
+
     /// The store that takes an index of the graph with storage key `graph`
     /// (`None` for the default graph).
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     fn install_target(&self, graph: Option<&str>) -> Result<Arc<RowGroupStore>> {
         self.index_target(graph).map(|(_, target)| target)
-    }
-
-    /// Builds the vector index a load found defined (in the catalog of the
-    /// image, or put by the replayed WAL) from the data of the graph with
-    /// storage key `graph` (`None` for the default graph), and installs it
-    /// without logging it again.
-    ///
-    /// # Errors
-    ///
-    /// As [`create_vector_index`](Self::create_vector_index), and when the
-    /// graph does not exist.
-    #[cfg(feature = "vector-index")]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the arguments of create_vector_index and the graph"
-    )]
-    pub(super) fn create_vector_index_in(
-        &self,
-        graph: Option<&str>,
-        label: &str,
-        property: &str,
-        dimensions: Option<usize>,
-        metric: Option<&str>,
-        m: Option<usize>,
-        ef_construction: Option<usize>,
-        quantization: grafeo_core::index::vector::QuantizationType,
-    ) -> Result<()> {
-        self.check_index_change()?;
-        let (read, _) = self.index_target(graph)?;
-        let index = vector_index_from_data(
-            &*read,
-            label,
-            property,
-            dimensions,
-            metric,
-            m,
-            ef_construction,
-            quantization,
-        )?;
-        // The store that takes the index is resolved once commits are held.
-        let _held = self.hold_for_standalone(false)?;
-        self.install_target(graph)?
-            .add_vector_index(label, property, Arc::new(index));
-        Ok(())
     }
 
     /// Parses a quantization string into a [`QuantizationType`].
@@ -1140,7 +1192,7 @@ impl super::Open {
         let held = self.hold_for_standalone(false)?;
         if self
             .current_lpg_store()?
-            .get_vector_index(label, property)
+            .vector_index_config(label, property)
             .is_none()
         {
             return Ok(false);
@@ -1190,11 +1242,10 @@ impl super::Open {
     #[cfg(feature = "vector-index")]
     pub(crate) fn rebuild_vector_index(&self, label: &str, property: &str) -> Result<()> {
         // Preserve config and quantization type from existing index if available
-        let existing = self.current_lpg_store()?.get_vector_index(label, property);
+        let store = self.current_lpg_store()?;
 
         // The new index replaces the old one when it is installed.
-        if let Some(idx) = existing {
-            let config = idx.config();
+        if let Some(config) = store.vector_index_config(label, property) {
             self.create_vector_index_with(
                 label,
                 property,
@@ -1202,7 +1253,8 @@ impl super::Open {
                 Some(config.metric.name()),
                 Some(config.m),
                 Some(config.ef_construction),
-                idx.quantization_type()
+                store
+                    .vector_index_quantization(label, property)
                     .unwrap_or(grafeo_core::index::vector::QuantizationType::None),
             )
         } else {
@@ -1235,12 +1287,21 @@ impl super::Open {
         self.check_index_change()?;
         // On the current graph, as the other direct calls (#677).
         let key = self.current_graph_key();
+        // Pinned until the index is in (see the module docs).
+        let pin = self.transaction_manager.pin_read();
         let (graph, store) = self.index_target(key.as_deref())?;
         // Held until the index is in: the store counts it then.
-        let _reserved = reserve_index_build(&store, label, TEXT_INDEX_BYTES_PER_NODE)?;
-        let index = text_index_from_data(&*graph, label, property, &options)?;
+        let _reserved = reserve_index_build(
+            &store,
+            label,
+            grafeo_core::graph::rowgroup::TEXT_INDEX_BYTES_PER_NODE,
+        )?;
+        let view = ReadView::committed(pin.epoch());
+        let index = text_index_at(&*graph, label, property, &options, view)?;
+        grafeo_common::testing::commit_hook::run_after_index_build();
         let kind = text_index_kind(label, property, &options)?;
         let held = self.hold_for_standalone(false)?;
+        self.check_built_from(key.as_deref(), &store)?;
         let mut change = StandaloneChange::new();
         change.push_built(put_index(key.as_deref(), kind), BuiltIndex::Text(index));
         self.commit_standalone(change, &held)
@@ -1257,47 +1318,13 @@ impl super::Open {
         self.root_store()?;
         self.current_lpg_store()
             .ok()?
-            .get_text_index(label, property)
-            .map(|index| index.read().options().clone())
-    }
-
-    /// Builds the text index a load found defined (see
-    /// [`create_vector_index_in`](Self::create_vector_index_in)) from the
-    /// data of the graph with storage key `graph` (`None` for the default
-    /// graph), and installs it without logging it again.
-    ///
-    /// # Errors
-    ///
-    /// As [`create_text_index`](Self::create_text_index), and when the
-    /// graph does not exist.
-    #[cfg(feature = "text-index")]
-    pub(super) fn create_text_index_in(
-        &self,
-        graph: Option<&str>,
-        label: &str,
-        property: &str,
-        options: &grafeo_core::index::text::TextIndexOptions,
-    ) -> Result<()> {
-        self.check_index_change()?;
-        let (read, _) = self.index_target(graph)?;
-        let index = text_index_from_data(&*read, label, property, options)?;
-        let _held = self.hold_for_standalone(false)?;
-        self.install_target(graph)?.add_text_index(
-            label,
-            property,
-            Arc::new(parking_lot::RwLock::new(index)),
-        );
-        Ok(())
+            .text_index_options(label, property)
     }
 
     #[cfg(feature = "text-index")]
     pub(crate) fn drop_text_index(&self, label: &str, property: &str) -> Result<bool> {
         let held = self.hold_for_standalone(false)?;
-        if self
-            .current_lpg_store()?
-            .get_text_index(label, property)
-            .is_none()
-        {
+        if !self.current_lpg_store()?.has_text_index(label, property) {
             return Ok(false);
         }
         let graph = self.current_graph_key();
@@ -1430,13 +1457,19 @@ impl super::GrafeoDB {
     ///
     /// The index is built from the data without holding commits off, then
     /// logged and installed (in place of an index on the same label and
-    /// property) holding them off; a database opened again after a crash
-    /// builds it again, with these parameters.
+    /// property) holding them off: a write that commits while the index is
+    /// built is in it when the call returns. A database opened again after a
+    /// crash builds it again, with these parameters.
     ///
     /// # Errors
     ///
     /// Returns an error if the metric is invalid, no vectors are found, or
-    /// dimensions don't match; the database-closed error after `close()`, and the incomplete-commit
+    /// dimensions don't match, also those of a vector committed while the index is built; a write
+    /// conflict when an open transaction wrote a node whose list of numbers, committed while the
+    /// index was built, is to become a vector: the index is in then, and
+    /// [`rebuild_vector_index`](Self::rebuild_vector_index) after that transaction's end converts
+    /// the list; a graph
+    /// that does not exist, or no longer once the index is built; the database-closed error after `close()`, and the incomplete-commit
     /// error after a commit that did not complete; an error in a build without the `vector-index`
     /// feature.
     #[allow(
@@ -1524,12 +1557,14 @@ impl super::GrafeoDB {
     ///
     /// The index is built from the data without holding commits off, then
     /// logged and installed (in place of an index on the same label and
-    /// property) holding them off.
+    /// property) holding them off: a write that commits while the index is
+    /// built is in it when the call returns.
     ///
     /// # Errors
     ///
-    /// Returns the database-closed error after `close()`, and the incomplete-commit error after a
-    /// commit that did not complete.
+    /// Returns an error for a graph that does not exist, or no longer once the index is built; the
+    /// database-closed error after `close()`, and the incomplete-commit error after a commit that
+    /// did not complete.
     #[cfg(feature = "text-index")]
     pub fn create_text_index(&self, label: &str, property: &str) -> Result<()> {
         self.live()?.create_text_index(label, property)
@@ -1615,26 +1650,5 @@ impl super::GrafeoDB {
     #[cfg(feature = "text-index")]
     pub fn rebuild_text_index(&self, label: &str, property: &str) -> Result<()> {
         self.live()?.rebuild_text_index(label, property)
-    }
-}
-
-#[cfg(all(test, feature = "vector-index"))]
-mod tests {
-    use grafeo_core::index::vector::QuantizationType;
-
-    use super::vector_index_bytes_per_node;
-
-    /// A vector index build reserves the code its quantization keeps per node and the graph's
-    /// neighbours, not a full-precision vector: the index reads the vectors from the rows.
-    #[test]
-    fn a_vector_index_build_reserves_its_code_not_the_vector() {
-        let per_node = |quantization| vector_index_bytes_per_node(Some(768), quantization);
-        assert_eq!(per_node(QuantizationType::None), 256);
-        assert_eq!(per_node(QuantizationType::Scalar), 768 + 256);
-        assert_eq!(per_node(QuantizationType::Binary), 96 + 256);
-        assert_eq!(
-            per_node(QuantizationType::Product { num_subvectors: 16 }),
-            16 + 256
-        );
     }
 }

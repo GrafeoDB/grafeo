@@ -1,5 +1,7 @@
 """GQL hybrid search integration tests."""
 
+import random
+
 import pytest
 
 pytestmark = pytest.mark.requires("text-index", "hybrid-search")
@@ -162,3 +164,29 @@ class TestHybridSearchFilters:
             )
             == []
         )
+
+
+@pytest.mark.requires("vector-index")
+def test_ef_is_the_beam_of_the_vector_half():
+    rng = random.Random(19)
+
+    def vector():
+        return [rng.gauss(0, 1) for _ in range(24)]
+
+    db = GrafeoDB()
+    for number in range(1500):
+        db.create_node(["Doc"], {"content": f"page {number}", "emb": vector()})
+    db.create_text_index("Doc", "content")
+    db.create_vector_index("Doc", "emb", dimensions=24, metric="cosine", m=4, ef_construction=16)
+
+    k = 5
+    narrow, wide = [], []
+    for _ in range(20):
+        query = vector()
+        for ef, found in [(2 * k, narrow), (1500, wide)]:
+            # No text matches, so the result is the vector half's: the first k of the 2k it takes.
+            hybrid = db.hybrid_search("Doc", "content", "emb", "Reykjavik", k, query, ef=ef)
+            nearest = db.vector_search("Doc", "emb", query, 2 * k, ef=ef)
+            assert [node for node, _ in hybrid] == [node for node, _ in nearest[:k]], ef
+            found.append([node for node, _ in hybrid])
+    assert narrow != wide, "a narrow beam misses neighbours a wide one finds"

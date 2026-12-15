@@ -16,6 +16,8 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use parking_lot::Mutex;
+
 use super::gqlstatus::GqlStatus;
 
 /// What a warning tells: a form that is going away, or something else worth knowing.
@@ -187,6 +189,13 @@ warnings! {
         "a snapshot, view, stream outside a transaction, iterator or export",
         "holds replaced data past the snapshot retention limit; drop it when done",
     );
+    /// An index could not be built at its first use after an open, so the statement read without
+    /// it: raised once per index, its message naming the index and the cause.
+    IndexNotBuilt => WarningSpec::notice(
+        *b"01Y03",
+        "an index",
+        "could not be built, and the statement read without it; its next use tries again",
+    );
     /// The test probe (`Session::set_warning_probe`), in test builds only.
     #[cfg(feature = "testing-warning-probe")]
     Probe => WarningSpec::notice(
@@ -293,35 +302,71 @@ impl FromIterator<Warning> for WarningSet {
 /// bodies it runs (subqueries, `EXISTS`, procedure bodies), so a warning reaches the statement
 /// that started it.
 #[derive(Debug, Default)]
-pub struct WarningSink(AtomicU64);
+pub struct WarningSink {
+    /// One bit per warning of the registry raised.
+    raised: AtomicU64,
+    /// The warnings with a message of their own, each by the number of what it tells of, which is
+    /// told of once.
+    told: Mutex<Vec<(u64, QueryWarning)>>,
+}
 
 impl WarningSink {
     /// A sink with nothing raised.
     #[must_use]
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self {
+            raised: AtomicU64::new(0),
+            told: Mutex::new(Vec::new()),
+        }
     }
 
     /// Raises `warning`: one load once it is raised, so a form evaluated per row costs a read.
     #[inline]
     pub fn raise(&self, warning: Warning) {
         let bit = warning.bit();
-        if self.0.load(Ordering::Relaxed) & bit == 0 {
-            self.0.fetch_or(bit, Ordering::Relaxed);
+        if self.raised.load(Ordering::Relaxed) & bit == 0 {
+            self.raised.fetch_or(bit, Ordering::Relaxed);
         }
+    }
+
+    /// Tells `warning`, which has a message of its own, of the thing with the number `of`, unless
+    /// the statement told of that one already.
+    pub fn tell(&self, of: u64, warning: QueryWarning) {
+        let mut told = self.told.lock();
+        if told.iter().all(|(known, _)| *known != of) {
+            told.push((of, warning));
+        }
+    }
+
+    /// Whether the statement told of the thing with the number `of` (see [`tell`](Self::tell)).
+    #[must_use]
+    pub fn has_told(&self, of: u64) -> bool {
+        self.told.lock().iter().any(|(known, _)| *known == of)
     }
 
     /// Raises each of `warnings`.
     pub fn raise_all(&self, warnings: WarningSet) {
         if !warnings.is_empty() {
-            self.0.fetch_or(warnings.0, Ordering::Relaxed);
+            self.raised.fetch_or(warnings.0, Ordering::Relaxed);
         }
     }
 
-    /// What was raised so far.
+    /// What was raised so far, without what was told with a message of its own.
     #[must_use]
     pub fn raised(&self) -> WarningSet {
-        WarningSet(self.0.load(Ordering::Relaxed))
+        WarningSet(self.raised.load(Ordering::Relaxed))
+    }
+
+    /// What was raised and told so far, as a result shows it: ordered by code.
+    #[must_use]
+    pub fn to_query_warnings(&self) -> Vec<QueryWarning> {
+        let mut warnings = self.raised().to_query_warnings();
+        let told = self.told.lock();
+        if !told.is_empty() {
+            warnings.extend(told.iter().map(|(_, warning)| warning.clone()));
+            warnings.sort_by(|a, b| a.code.as_str().cmp(b.code.as_str()));
+        }
+        warnings
     }
 }
 

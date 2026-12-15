@@ -31,6 +31,8 @@ use crate::index::vector::{
     VectorIndexKind,
 };
 
+mod on_file;
+
 const DIMENSIONS: usize = 4;
 
 /// Pieces of a few nodes each, so a row group has several.
@@ -249,7 +251,8 @@ const SECOND_GROUP: u64 = ROWS_PER_GROUP + 1;
 fn docs(build: Build) -> (Arc<RowGroupStore>, Arc<VectorIndexKind>) {
     let root = Arc::new(RowGroupStore::new());
     let index = Arc::new(empty(build, 4));
-    root.add_vector_index("Doc", "emb", Arc::clone(&index));
+    root.add_vector_index("Doc", "emb", Arc::clone(&index))
+        .unwrap();
     for i in 0..40 {
         insert(&root, 1 + i, i);
         insert(&root, SECOND_GROUP + i, 100 + i);
@@ -647,7 +650,8 @@ fn an_index_built_again_on_its_definition_rewrites_every_group() {
             let id = NodeId::new(id);
             index.insert(id, &vectors(id).expect("a doc's vector"), &vectors);
         }
-        root.add_vector_index("Doc", "emb", Arc::clone(&index));
+        root.add_vector_index("Doc", "emb", Arc::clone(&index))
+            .unwrap();
         let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
         assert_eq!(second.written_groups(), vec![0, 1], "{build:?}");
         let (_, restored, _) = restored(&second.image, build);
@@ -688,7 +692,8 @@ fn an_index_built_again_without_a_group_writes_no_piece_of_it() {
         }
         assert!(root.remove_vector_index("Doc", "emb"));
         let index = built_on_the_first_group(build);
-        root.add_vector_index("Doc", "emb", Arc::clone(&index));
+        root.add_vector_index("Doc", "emb", Arc::clone(&index))
+            .unwrap();
         let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
         let (meta, restored, _) = restored(&second.image, build);
         assert_eq!(meta.indexes[0].groups, vec![(0, 40)], "{build:?}");
@@ -703,7 +708,8 @@ fn an_index_built_again_without_a_group_writes_no_piece_of_it() {
 fn a_search_after_an_index_was_built_again_finds_no_node_without_the_label() {
     let root = Arc::new(RowGroupStore::new());
     let index = Arc::new(empty(Build::Plain, 4));
-    root.add_vector_index("Doc", "emb", Arc::clone(&index));
+    root.add_vector_index("Doc", "emb", Arc::clone(&index))
+        .unwrap();
     for i in 0..40 {
         insert(&root, 1 + i, i);
     }
@@ -720,7 +726,8 @@ fn a_search_after_an_index_was_built_again_finds_no_node_without_the_label() {
     // Settled, as the rows of an open are: a restore reads a row with a stamp again.
     root.collect(root.current_epoch());
     assert!(root.remove_vector_index("Doc", "emb"));
-    root.add_vector_index("Doc", "emb", built_on_the_first_group(Build::Plain));
+    root.add_vector_index("Doc", "emb", built_on_the_first_group(Build::Plain))
+        .unwrap();
     let found = nearest(&root, &[6]);
     let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
     restored_into(&root, &second.image);
@@ -954,7 +961,9 @@ fn nearest(store: &RowGroupStore, seeds: &[u64]) -> Vec<Vec<(u64, f64)>> {
 fn doc_rows(indexed: bool, more: &[(u64, u64)]) -> Arc<RowGroupStore> {
     let store = Arc::new(RowGroupStore::new());
     if indexed {
-        store.add_vector_index("Doc", "emb", Arc::new(empty(Build::Plain, 4)));
+        store
+            .add_vector_index("Doc", "emb", Arc::new(empty(Build::Plain, 4)))
+            .unwrap();
     }
     for i in 0..40 {
         insert(&store, 1 + i, i);
@@ -1347,7 +1356,8 @@ fn an_index_made_again_with_another_definition_gets_a_new_column() {
     let before = read_meta(&first.image).unwrap();
     assert!(root.remove_vector_index("Doc", "emb"));
     let index = Arc::new(empty(Build::Plain, 6));
-    root.add_vector_index("Doc", "emb", Arc::clone(&index));
+    root.add_vector_index("Doc", "emb", Arc::clone(&index))
+        .unwrap();
     let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
     let after = read_meta(&second.image).unwrap();
     assert!(second.reused.is_empty(), "{:?}", second.reused);
@@ -1560,7 +1570,9 @@ fn a_restore_that_meets_a_part_on_file_refuses_and_the_build_answers() {
             .unwrap();
         assert!(matches!(part.install(&refs, on_file), Installed::Done));
     }
-    target.add_vector_index("Doc", "emb", Arc::new(empty(Build::Plain, 4)));
+    target
+        .add_vector_index("Doc", "emb", Arc::new(empty(Build::Plain, 4)))
+        .unwrap();
     let seeds = [106, 3, 120];
     assert_eq!(
         nearest(&target, &seeds),

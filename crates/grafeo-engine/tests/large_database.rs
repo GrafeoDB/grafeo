@@ -7,7 +7,7 @@
 //! every chunk at a `u64` file offset. This test writes a database whose LPG
 //! section alone holds about 4.6 GiB: large text and bytes values on 1,490 of
 //! 190,388 nodes, with their edges and a named graph, and a vector and a text
-//! index (when the build has them), which an open builds from the data (a
+//! index (when the build has them), each built from the data at its first use (a
 //! checkpoint writes no section for them). It checkpoints the database with
 //! `close()`, reads every chunk of the file back against its checksum,
 //! reopens it read-write and compares every node, edge and index with what
@@ -442,9 +442,9 @@ fn check(db: &GrafeoDB, ids: &Ids, round: Round, what: &str) {
     }
 }
 
-/// What the indexes of a database hold, in the builds that have them. An
-/// open builds both from the data, so they hold what was written when the
-/// data came back whole.
+/// What the indexes of a database hold, in the builds that have them. After
+/// an open their first use builds both from the data, so they hold what was
+/// written when the data came back whole.
 #[derive(PartialEq)]
 struct IndexState {
     /// The nodes in the HNSW graph of the vector index, by id. A rebuild

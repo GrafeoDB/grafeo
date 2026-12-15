@@ -11,10 +11,10 @@
 //! does not have): those are checked first and change nothing, as they do
 //! in `LpgStore`. [`load_finish`](LoadTarget::load_finish) collapses the
 //! version info of the rows the load stamped, so a migrated graph costs what
-//! one read from a section of version 4 does.
+//! one read from a section of the row-group store does.
 //!
 //! The dictionaries of a section of version 3 are restored id for id, as the
-//! section of version 4 restores them; the store keeps no history, so the
+//! row-group store's section restores them; the store keeps no history, so the
 //! older versions a file or a snapshot holds are dropped (time travel keeps
 //! retained versions from H2c on).
 
@@ -81,6 +81,7 @@ impl RowGroupStore {
         };
         // The store keeps its account and its grants, counted again.
         inner.recount();
+        self.note_declared(&inner.indexes);
         self.next_node_id.store(0, Ordering::Release);
         self.next_edge_id.store(0, Ordering::Release);
     }
@@ -454,7 +455,7 @@ mod tests {
             assert_eq!(inner.edge_types.get_id("VISITED"), Some(1));
         }
 
-        // The checkpoint of the migrated root (version 4) holds the same.
+        // The checkpoint of the migrated root (version 5) holds the same.
         let checkpoint = image_of(&RowGroupStoreSection::new(Arc::clone(&root)));
         let reopened = migrate(&checkpoint);
         assert_migrated(&beta, alix, &reopened);
@@ -635,7 +636,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        store.create_property_index("name");
+        store.create_property_index("name").unwrap();
         store.clear();
         assert_eq!(
             (

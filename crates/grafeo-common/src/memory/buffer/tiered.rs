@@ -25,14 +25,28 @@
 pub enum StorageTier {
     /// Fully in RAM. Fastest access for both reads and writes.
     InMemory,
-    /// On disk, accessed via mmap. The OS page cache provides warm reads.
-    /// Mutations go through a WAL overlay.
+    /// On disk: some of its data only a file holds, whether a spill moved it
+    /// there or an open has not loaded it yet. Reads still work.
     OnDisk,
-    /// Not yet initialized (structure exists but has no data).
+    /// No data anywhere: neither in RAM nor on file.
     Uninitialized,
 }
 
 impl StorageTier {
+    /// The tier of data with parts that only a file holds (`on_file`) and
+    /// `in_memory` bytes in RAM: on disk while any part is only on file,
+    /// whatever put it there; uninitialized only with no data anywhere.
+    #[must_use]
+    pub fn of(on_file: bool, in_memory: usize) -> Self {
+        if on_file {
+            Self::OnDisk
+        } else if in_memory == 0 {
+            Self::Uninitialized
+        } else {
+            Self::InMemory
+        }
+    }
+
     /// Returns `true` if data is fully in RAM.
     #[must_use]
     pub fn is_in_memory(self) -> bool {
@@ -60,6 +74,14 @@ mod tests {
 
         assert!(!StorageTier::Uninitialized.is_in_memory());
         assert!(!StorageTier::Uninitialized.is_on_disk());
+    }
+
+    #[test]
+    fn data_on_file_is_on_disk_and_no_data_is_uninitialized() {
+        assert_eq!(StorageTier::of(true, 0), StorageTier::OnDisk);
+        assert_eq!(StorageTier::of(true, 4096), StorageTier::OnDisk);
+        assert_eq!(StorageTier::of(false, 4096), StorageTier::InMemory);
+        assert_eq!(StorageTier::of(false, 0), StorageTier::Uninitialized);
     }
 
     #[test]

@@ -46,6 +46,22 @@ pub trait ColumnSpill: Send + Sync {
     fn write(&self, bytes: &[u8]) -> std::io::Result<Bytes>;
 }
 
+/// Where a load writes a chunk of a vector-indexed node property column, once
+/// a database keeps those columns on disk
+/// ([`keep_vector_columns_on_disk`](RowGroupStore::keep_vector_columns_on_disk)).
+#[derive(Default)]
+pub(crate) struct KeptOnDisk(pub(crate) std::sync::OnceLock<std::sync::Arc<dyn ColumnSpill>>);
+
+impl std::fmt::Debug for KeptOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "KeptOnDisk(vector columns)"
+        } else {
+            "KeptOnDisk(none)"
+        })
+    }
+}
+
 /// The highest-numbered of `nodes` that holds a row.
 fn append_group(nodes: &std::collections::BTreeMap<u64, super::NodeGroup>) -> Option<u64> {
     nodes
@@ -77,6 +93,32 @@ pub struct ColumnSpillReport {
 }
 
 impl RowGroupStore {
+    /// Keeps its vector-indexed node property columns, and those of its named
+    /// graphs, off the heap: a load of one of their chunks from the database
+    /// file writes it into a file `spill` writes and reads it there, as a
+    /// spilled column does. A store keeps the first it gets.
+    pub fn keep_vector_columns_on_disk(&self, spill: std::sync::Arc<dyn ColumnSpill>) {
+        if self
+            .kept_on_disk
+            .0
+            .set(std::sync::Arc::clone(&spill))
+            .is_err()
+        {
+            return;
+        }
+        for name in self.graph_names() {
+            if let Some(graph) = self.graph(&name) {
+                graph.keep_vector_columns_on_disk(std::sync::Arc::clone(&spill));
+            }
+        }
+    }
+
+    /// Where its loads write the chunks of vector-indexed columns, once kept
+    /// on disk.
+    pub(super) fn kept_on_disk(&self) -> Option<&std::sync::Arc<dyn ColumnSpill>> {
+        self.kept_on_disk.0.get()
+    }
+
     /// Spills the node property column of `key` into files `spill` writes,
     /// a row group at a time (see the module docs): each row group's column
     /// that holds values and no update chains goes into a file of its own, and reads from it from then on.

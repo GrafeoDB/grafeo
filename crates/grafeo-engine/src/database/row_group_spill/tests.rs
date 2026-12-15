@@ -120,6 +120,8 @@ impl Database {
             wal_records_at_checkpoint: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(all(feature = "wal", feature = "grafeo-file"))]
             wal_retention: Arc::default(),
+            #[cfg(feature = "grafeo-file")]
+            compacts: false,
         }
     }
 }
@@ -297,19 +299,22 @@ fn the_registered_consumers_report_the_store_and_its_indexes() {
     let database = Database::new();
     items(&database, None, 100);
     #[cfg(feature = "text-index")]
-    database.root.add_text_index(
-        "Item",
-        "name",
-        Arc::new(parking_lot::RwLock::new(
-            super::super::index::text_index_from_data(
-                &*database.root,
-                "Item",
-                "name",
-                &grafeo_core::index::text::TextIndexOptions::new(),
-            )
-            .unwrap(),
-        )),
-    );
+    database
+        .root
+        .add_text_index(
+            "Item",
+            "name",
+            Arc::new(parking_lot::RwLock::new(
+                super::super::index::text_index_from_data(
+                    &*database.root,
+                    "Item",
+                    "name",
+                    &grafeo_core::index::text::TextIndexOptions::new(),
+                )
+                .unwrap(),
+            )),
+        )
+        .unwrap();
     let manager = BufferManager::with_budget(1 << 30);
     let _consumers = super::register_row_group_consumers(
         &manager,
@@ -371,14 +376,17 @@ mod consumers {
         assert!(database.root.create_graph("trips").unwrap());
         items(&database, Some("trips"), 300);
         for graph in [None, Some("trips")] {
-            database.store(graph).add_vector_index(
-                "Item",
-                "embedding",
-                Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
-                    2,
-                    DistanceMetric::Euclidean,
-                )))),
-            );
+            database
+                .store(graph)
+                .add_vector_index(
+                    "Item",
+                    "embedding",
+                    Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
+                        2,
+                        DistanceMetric::Euclidean,
+                    )))),
+                )
+                .unwrap();
         }
         (database, ids)
     }
@@ -633,7 +641,7 @@ mod file {
                         #[cfg(feature = "triple-store")]
                         &database.rdf_store,
                     )?
-                    .take_history();
+                    .history;
                     assert_eq!(history, None, "no history is kept");
                     Ok(database)
                 })

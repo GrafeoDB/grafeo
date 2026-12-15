@@ -2,14 +2,16 @@
 //!
 //! Translates Gremlin AST to the common logical plan representation.
 
-use super::common::{VarGen, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort};
+use super::common::{
+    VarGen, no_result, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+};
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CreateEdgeOp, CreateNodeOp,
-    DeleteNodeOp, DistinctOp, ExpandDirection, ExpandOp, FilterOp, JoinOp, JoinType,
-    LogicalExpression, LogicalOperator, LogicalPlan, MapCollectOp, NodeScanOp, OtherwiseOp,
-    ParameterScanOp, PathMode, ProjectOp, Projection, ReturnItem, SetPropertyOp, SortKey,
-    SortOrder, UnaryOp, UnionOp, UnwindOp,
+    DeleteOp, DistinctOp, ExpandDirection, ExpandOp, FilterOp, JoinOp, JoinType, LogicalExpression,
+    LogicalOperator, LogicalPlan, MapCollectOp, NodeScanOp, OtherwiseOp, ParameterScanOp, PathMode,
+    ProjectOp, Projection, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnaryOp, UnionOp,
+    UnwindOp,
 };
 use grafeo_adapters::query::gremlin::{self, ast};
 use grafeo_common::types::Value;
@@ -657,12 +659,11 @@ impl GremlinTranslator {
             current_var = edge_var;
         }
 
-        // If the last step doesn't produce a Return, wrap with one
-        // Exception: DeleteNode doesn't have output to return
-        if !matches!(
-            plan,
-            LogicalOperator::Return(_) | LogicalOperator::DeleteNode(_)
-        ) {
+        // A traversal that ends with `drop()` has no result. Any other whose
+        // last step doesn't produce a Return is wrapped with one.
+        if matches!(stmt.steps.last(), Some(ast::Step::Drop)) {
+            plan = no_result(plan);
+        } else if !matches!(plan, LogicalOperator::Return(_)) {
             let items = return_items_override.unwrap_or_else(|| {
                 vec![ReturnItem {
                     expression: LogicalExpression::Variable(current_var),
@@ -1415,12 +1416,14 @@ impl GremlinTranslator {
             ast::Step::Drop => {
                 // Delete the current element
                 // Gremlin drop() is equivalent to DETACH DELETE
-                let plan = LogicalOperator::DeleteNode(DeleteNodeOp {
-                    variable: current_var.to_string(),
+                let plan = LogicalOperator::Delete(DeleteOp {
+                    variables: vec![current_var.to_string()],
                     detach: true,
                     input: Box::new(input),
                 });
-                Ok((plan, None))
+                // It passes nothing on: the limit runs the delete to its end
+                // and gives no row to the next step.
+                Ok((wrap_limit(plan, 0), None))
             }
             ast::Step::AddV(label) => {
                 let var = self.var_gen.next();
@@ -2906,8 +2909,9 @@ mod tests {
 
         fn find_delete(op: &LogicalOperator) -> bool {
             match op {
-                LogicalOperator::DeleteNode(_) => true,
+                LogicalOperator::Delete(_) => true,
                 LogicalOperator::Return(r) => find_delete(&r.input),
+                LogicalOperator::Limit(l) => find_delete(&l.input),
                 _ => false,
             }
         }

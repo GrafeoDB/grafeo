@@ -89,7 +89,7 @@ db.create_node(["Test"], {})  # does not affect the file
 Execute a GQL query.
 
 ```python
-def execute(self, query: str, params: Optional[Dict] = None) -> QueryResult
+def execute(self, query: str, params: Optional[Dict] = None, *, timeout: Optional[float] = None) -> QueryResult
 ```
 
 ### execute_cypher()
@@ -863,7 +863,9 @@ def hybrid_search(
     fusion: Optional[str] = None,          # "rrf" (default) or "weighted"
     weights: Optional[List[float]] = None, # [text_weight, vector_weight]
     rrf_k: Optional[int] = None,
-    filters: Optional[Dict[str, Any]] = None
+    filters: Optional[Dict[str, Any]] = None,
+    *,
+    ef: Optional[int] = None               # beam width of the vector search
 ) -> List[Tuple[int, float]]
 ```
 
@@ -1246,7 +1248,7 @@ schema["edge_types"][0]["endpoints"]
 
 ### validate()
 
-Validate database integrity. Returns a list of error dicts (empty list means valid). Each error dict has keys: `code`, `message`, `context`.
+Validate database integrity. Reads and checks all graph data of the database file, also what no query has read since the open; damage there raises `GrafeoCorruptionError` (`GRAFEO-S002`). Returns a list of error dicts (empty list means valid). Each error dict has keys: `code`, `message`, `context`.
 
 ```python
 def validate(self) -> List[Dict[str, str]]

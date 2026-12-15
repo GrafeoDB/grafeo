@@ -1502,6 +1502,17 @@ pub enum TypeConstraint {
     NotNull(String),
 }
 
+impl TypeConstraint {
+    /// Whether its check looks `key` up: the first key of a uniqueness rule.
+    fn looks_up(&self, key: &str) -> bool {
+        matches!(
+            self,
+            Self::Unique(keys) | Self::PrimaryKey(keys)
+                if keys.first().is_some_and(|first| first == key)
+        )
+    }
+}
+
 /// The constraint as DDL writes it: `PRIMARY KEY (a, b)`, `UNIQUE (email)`,
 /// `NOT NULL name`.
 impl std::fmt::Display for TypeConstraint {
@@ -2718,6 +2729,24 @@ impl CatalogConstraintValidator {
         (!listed).then_some(def)
     }
 
+    /// Whether the check of a uniqueness rule may read the index on `key` of `label`: one on the
+    /// nodes with that label. An index on every label (`None`) may serve a rule on any.
+    pub(crate) fn looks_up(&self, label: Option<&str>, key: &str) -> bool {
+        match label {
+            Some(label) => self
+                .node_type(label)
+                .is_some_and(|def| def.constraints.iter().any(|rule| rule.looks_up(key))),
+            // A rule a type inherits is on the type it comes from.
+            None => self.catalog.schema().is_some_and(|schema| {
+                schema
+                    .node_types
+                    .read()
+                    .values()
+                    .any(|def| def.constraints.iter().any(|rule| rule.looks_up(key)))
+            }),
+        }
+    }
+
     /// The edge type that checks edges of `edge_type`: the one the graph's
     /// closed graph type names, else the one of the schema written in.
     fn edge_type(&self, edge_type: &str) -> Option<EdgeTypeDefinition> {
@@ -2789,6 +2818,9 @@ impl CatalogConstraintValidator {
         {
             None
         } else {
+            // Without the index the check would read the label for each value: a build that fails
+            // refuses the write.
+            store.require_index(&[label], key)?;
             store.find_few_indexed_maybe_equal(&[label], key, value, limit, view)?
         };
         let candidates = match indexed {
@@ -2922,10 +2954,15 @@ impl CatalogConstraintValidator {
     ///
     /// # Errors
     ///
-    /// The schema violation a write of it would meet.
+    /// The schema violation a write of it would meet. A write conflict for a list the
+    /// transaction wrote (its value differs from the `committed` node's) that a vector index
+    /// on the property takes as a vector: the write that converts it runs before the commit,
+    /// so the transaction has to run again. A list committed before is left to the index
+    /// build, or to the rebuild the build asked for.
     pub(crate) fn check_node_as_it_stands(
         &self,
         node: &grafeo_core::graph::lpg::Node,
+        committed: Option<&grafeo_core::graph::lpg::Node>,
     ) -> Result<(), OperatorError> {
         let labels: Vec<String> = node.labels.iter().map(ToString::to_string).collect();
         let properties: Vec<(String, Value)> = node
@@ -2934,6 +2971,27 @@ impl CatalogConstraintValidator {
             .map(|(key, value)| (key.as_str().to_string(), value.clone()))
             .collect();
         self.check_node_values(&labels, &properties, true)?;
+        #[cfg(not(feature = "vector-index"))]
+        let _ = committed;
+        #[cfg(feature = "vector-index")]
+        for (key, value) in &properties {
+            let unchanged = committed.is_some_and(|before| {
+                before
+                    .properties
+                    .get(&grafeo_common::types::PropertyKey::from(key.as_str()))
+                    == Some(value)
+            });
+            if unchanged {
+                continue;
+            }
+            if let Some(vector) = self.list_as_vector(&labels, key, value) {
+                self.validate_node_property(&labels, key, &vector)?;
+                return Err(OperatorError::WriteConflict(format!(
+                    "property '{key}' got a vector index after this transaction wrote a list to \
+                     it: run the transaction again, which stores the list as a vector"
+                )));
+            }
+        }
         let Some(ref store) = self.store else {
             return Ok(());
         };
@@ -3053,6 +3111,51 @@ impl CatalogConstraintValidator {
         }
         Ok(())
     }
+}
+
+/// Checks what `transaction` wrote (`changes`) against the rules of `catalog`, as it stands:
+/// for a commit whose writes were checked before a rule changed. `store_of` gives the store of
+/// a graph by its storage key.
+///
+/// # Errors
+///
+/// What a write of it would meet now (see
+/// [`check_node_as_it_stands`](CatalogConstraintValidator::check_node_as_it_stands)).
+pub(crate) fn check_writes_against_rules(
+    catalog: &Arc<Catalog>,
+    transaction: grafeo_common::types::TransactionId,
+    changes: &crate::transaction::TransactionChanges,
+    store_of: impl Fn(Option<&str>) -> Arc<dyn grafeo_core::graph::GraphStore>,
+) -> grafeo_common::utils::error::Result<()> {
+    let view = ReadView::transaction(transaction, grafeo_common::types::EpochId::LATEST);
+    let error = crate::query::executor::convert_operator_error;
+    changes.read(|set| {
+        for written in set.written_entities() {
+            let store = store_of(written.graph);
+            let validator = CatalogConstraintValidator::of_graph(catalog, written.graph)
+                .with_store(Arc::clone(&store))
+                .with_transaction_context(grafeo_common::types::EpochId::LATEST, Some(transaction));
+            for id in written.nodes {
+                if let Some(node) = store.node(id, view)? {
+                    let committed = store.node(
+                        id,
+                        ReadView::committed(grafeo_common::types::EpochId::LATEST),
+                    )?;
+                    validator
+                        .check_node_as_it_stands(&node, committed.as_ref())
+                        .map_err(error)?;
+                }
+            }
+            for id in written.edges {
+                if let Some(edge) = store.edge(id, view)? {
+                    validator
+                        .check_edge_as_it_stands(&*store, &edge, true, view)
+                        .map_err(error)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// What a statement's new rules cover in a graph.
@@ -3968,6 +4071,57 @@ mod tests {
             .unwrap();
         asked.validate_node_labels_allowed(&town).unwrap();
         validator().validate_node_labels_allowed(&town).unwrap_err();
+    }
+
+    /// Which waiting index a write's uniqueness check may build: the one on the label of a rule on
+    /// its first key, also an inherited one and one of the graph's schema only, and the one on every
+    /// label for a rule on any.
+    #[test]
+    fn a_uniqueness_rule_looks_up_its_first_key_on_its_own_label() {
+        let catalog = Arc::new(Catalog::new());
+        let rules = [
+            ("Developer", vec!["login", "company"], None),
+            ("Maintainer", vec![], Some("Developer")),
+            ("City", vec![], None),
+            ("hooli/Repository", vec!["name"], None),
+        ];
+        for (name, keys, parent) in rules {
+            let mut constraints = vec![TypeConstraint::NotNull("id".to_string())];
+            if !keys.is_empty() {
+                let keys = keys.into_iter().map(ToString::to_string).collect();
+                constraints.push(TypeConstraint::Unique(keys));
+            }
+            catalog
+                .register_node_type(NodeTypeDefinition {
+                    name: name.to_string(),
+                    properties: Vec::new(),
+                    constraints,
+                    parent_types: parent.into_iter().map(ToString::to_string).collect(),
+                    key_labels: Vec::new(),
+                    standalone: false,
+                })
+                .unwrap();
+        }
+        for (graph, label, key, looked_up) in [
+            (None, Some("Developer"), "login", true),
+            (None, Some("Developer"), "company", false),
+            (None, Some("Developer"), "id", false),
+            (None, Some("Maintainer"), "login", true),
+            (None, Some("City"), "login", false),
+            (None, Some("Person"), "login", false),
+            (None, Some("Repository"), "name", false),
+            (Some("hooli/code"), Some("Repository"), "name", true),
+            (Some("hooli/code"), Some("Developer"), "login", false),
+            (None, None, "login", true),
+            (None, None, "name", true),
+            (None, None, "company", false),
+        ] {
+            assert_eq!(
+                CatalogConstraintValidator::of_graph(&catalog, graph).looks_up(label, key),
+                looked_up,
+                "{label:?}({key}) of {graph:?}"
+            );
+        }
     }
 
     /// A graph type created under the name of a dropped one types no graph:

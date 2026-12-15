@@ -21,7 +21,8 @@
 //! while the next RDF load builds the write set that the transactions open
 //! across it check their commits against (`during_next_load_writes`), or
 //! once a GraphQL query over RDF has resolved its names and before it runs
-//! (`after_next_graphql_names`).
+//! (`after_next_graphql_names`), or once a direct call has built a vector or
+//! text index and before the index is installed (`after_next_index_build`).
 //! `fail_next_change_record`
 //! makes the recording of a direct write's change fail.
 //! `checkpoints_started` counts the checkpoints started on a database
@@ -68,6 +69,23 @@ mod inner {
             const { RefCell::new(None) };
         static DURING_LOAD_WRITES: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER_GRAPHQL_NAMES: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_INDEX_BUILD: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Arms `hook` to run once, in the next direct call on this thread that
+    /// creates or rebuilds a vector or text index, once the index is built
+    /// and before it is installed.
+    pub fn after_next_index_build(hook: impl FnOnce() + 'static) {
+        AFTER_INDEX_BUILD.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the [`after_next_index_build`] hook armed on this thread, if any.
+    /// Called by a direct index creation between its build and its install.
+    #[inline]
+    pub fn run_after_index_build() {
+        if let Some(hook) = AFTER_INDEX_BUILD.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 
     /// Arms `hook` to run once, in the next GraphQL query over RDF on this
@@ -520,6 +538,10 @@ mod inner {
     /// No-op when injection is disabled.
     #[inline]
     pub fn run_during_held_change() {}
+
+    /// No-op when injection is disabled.
+    #[inline]
+    pub fn run_after_index_build() {}
 
     /// No-op when injection is disabled.
     pub fn count_checkpoint(_path: &Path) {}

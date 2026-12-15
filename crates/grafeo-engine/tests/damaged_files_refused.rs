@@ -11,7 +11,9 @@
 //! - **On disk**, which the chunk's checksum sees: a byte flipped at the chunk's first, middle and
 //!   last byte, its first page zeroed, the file cut where it starts. The open, or a read after it,
 //!   must fail with `Error::Corruption` naming the file, or read exactly what the undamaged file
-//!   reads (a reader that rebuilds a derived section loses nothing).
+//!   reads (a reader that rebuilds a derived section loses nothing). Damage to the data itself (the
+//!   catalog, the nodes and edges, the triples) is refused by the open or by `validate()`, also
+//!   where no read of the test meets it.
 //! - **Behind a valid checksum** (the chunk written again, damaged, by a checkpoint): emptied, cut
 //!   to half, given trailing bytes, a byte flipped, zeroed. Such a chunk can be a valid encoding
 //!   (no records, or another value), so a reader cannot always tell; the rule is no panic and no
@@ -19,7 +21,8 @@
 //!   version") is a refusal: the reader cannot tell damage from a newer release's bytes.
 //!
 //! What may write the file: a read-only open never does, and neither does an open that fails or a
-//! read-write open whose read is refused (`Error::Corruption`, or `Serialization` from a section).
+//! read-write open whose read or `validate()` is refused (`Error::Corruption`, or `Serialization`
+//! from a section).
 //! A read-write open that succeeds and meets no refusal may save what it rebuilt (a vector index
 //! the file did not hold) at its close, also when a read fails otherwise (a catalog decoded
 //! behind a valid checksum that lost an index fails with `InvalidValue`). Each open is compared
@@ -47,11 +50,11 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-use grafeo_common::storage::{ChunkMeta, SectionType};
+use grafeo_common::storage::{ChunkKind, ChunkMeta, SectionType};
 use grafeo_common::testing::lengths;
 use grafeo_common::types::EpochId;
 use grafeo_common::utils::error::{Error, Result};
-use grafeo_engine::{Config, GrafeoDB, GraphModel, HistoryRetention};
+use grafeo_engine::{Config, GrafeoDB, GraphModel, HistoryRetention, OpenWarning};
 use grafeo_storage::file::legacy::{LegacyContents, LegacyFile};
 use grafeo_storage::file::v3::ImageReader;
 
@@ -88,8 +91,8 @@ const KINDS: [Kind; 6] = [
     Kind::ReleasedLpg("released/0.5.44/compacted.grafeo"),
     // The vector and text index sections, which 0.6.0 development builds wrote.
     Kind::ReleasedLpg("search-indexes/0.6.0-dev/documents.grafeo"),
-    // A vector index without its saved section, which the read-write open builds and its close
-    // saves.
+    // A vector index without its saved section, which its first use builds and the read-write
+    // close saves.
     Kind::ReleasedLpg("released/0.6.3/vectors.grafeo"),
 ];
 
@@ -215,6 +218,7 @@ fn read_whole(db: &GrafeoDB, kind: Kind, early: EpochId) -> Result<Vec<String>> 
 #[derive(Clone, Copy, Debug)]
 struct Chunk {
     section: SectionType,
+    kind: ChunkKind,
     index: usize,
     of: usize,
     offset: u64,
@@ -241,6 +245,7 @@ fn legacy_chunks(path: &Path) -> Vec<Chunk> {
                 .expect("a 0.5 section is stored as it reads");
             Chunk {
                 section,
+                kind: ChunkKind::Raw,
                 index: 0,
                 of: 1,
                 offset: u64::try_from(at).unwrap(),
@@ -249,6 +254,21 @@ fn legacy_chunks(path: &Path) -> Vec<Chunk> {
             }
         })
         .collect()
+}
+
+impl Chunk {
+    /// Whether it holds data no other part of the file has. The streams of the node and edge
+    /// section (counts and zones) are made again from the rows, as the index sections are.
+    fn is_data(self) -> bool {
+        match self.section {
+            SectionType::Catalog
+            | SectionType::RdfStore
+            | SectionType::CompactStore
+            | SectionType::OverlayDeletions => true,
+            SectionType::LpgStore => self.kind != ChunkKind::Stream,
+            _ => false,
+        }
+    }
 }
 
 fn chunks(path: &Path) -> Vec<Chunk> {
@@ -274,6 +294,7 @@ fn chunks(path: &Path) -> Vec<Chunk> {
         };
         found.push(Chunk {
             section: entry.section_type,
+            kind: entry.meta.kind,
             index,
             of: 0,
             offset: entry.offset,
@@ -379,25 +400,32 @@ impl Found {
     }
 }
 
-/// Opens `path` read-only, then read-write, and reads it whole each time. Per open: what it found,
-/// and whether it changed the file where it must not (see the module docs).
-fn open_and_read(
-    path: &Path,
-    kind: Kind,
-    early: EpochId,
-    whole: &[String],
-) -> Vec<(&'static str, Found, bool)> {
+/// One open of a damaged copy.
+struct Opened {
+    mode: &'static str,
+    found: Found,
+    /// Whether the open or `validate()` refused the file.
+    refused: bool,
+    /// Whether it changed the file where it must not (see the module docs).
+    wrote: bool,
+}
+
+/// Opens `path` read-only, then read-write, reads it whole each time and validates it.
+fn open_and_read(path: &Path, kind: Kind, early: EpochId, whole: &[String]) -> Vec<Opened> {
     let mut found = Vec::new();
     for mode in ["read-only", "read-write"] {
         let before = std::fs::read(path).unwrap();
         let mut opened = false;
+        let mut refused = true;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let db = match mode {
                 "read-only" => GrafeoDB::open_read_only(path)?,
                 _ => GrafeoDB::with_config(config(kind, path))?,
             };
             opened = true;
-            read_whole(&db, kind, early)
+            let read = read_whole(&db, kind, early);
+            refused = matches!(db.validate(), Err(Error::Corruption(_)));
+            read
         }));
         let found_here = match outcome {
             Ok(Ok(read)) if read == whole => Found::Same,
@@ -418,12 +446,18 @@ fn open_and_read(
         // (`Serialization`), which a reader cannot tell from a newer release's.
         let kept = mode == "read-only"
             || !opened
+            || refused
             || matches!(
                 found_here,
                 Found::Refused | Found::Failed(Error::Serialization(_))
             );
         let wrote = kept && std::fs::read(path).unwrap() != before;
-        found.push((mode, found_here, wrote));
+        found.push(Opened {
+            mode,
+            found: found_here,
+            refused,
+            wrote,
+        });
     }
     found
 }
@@ -508,13 +542,23 @@ fn a_damaged_file_is_refused_or_reads_the_same() {
             ] {
                 std::fs::write(&copy, &pristine).unwrap();
                 damage_on_disk(&copy, chunk, damage);
-                for (mode, found, wrote) in open_and_read(&copy, file.kind, file.early, &file.whole)
-                {
+                for opened in open_and_read(&copy, file.kind, file.early, &file.whole) {
+                    let Opened {
+                        mode,
+                        found,
+                        refused,
+                        wrote,
+                    } = opened;
                     checked += 1;
                     if wrote {
                         wrong.push(format!(
                             "{at}, {damage:?} on disk, {mode}: {}, and the file changed",
                             found.show()
+                        ));
+                    }
+                    if chunk.is_data() && !refused {
+                        wrong.push(format!(
+                            "{at}, {damage:?} on disk, {mode}: neither the open nor validate() refused it"
                         ));
                     }
                     if !matches!(found, Found::Same | Found::Refused) {
@@ -539,8 +583,10 @@ fn a_damaged_file_is_refused_or_reads_the_same() {
                 }
                 std::fs::write(&copy, &pristine).unwrap();
                 damage_decoded(&copy, chunk.section, chunk.index, damage);
-                for (mode, found, wrote) in open_and_read(&copy, file.kind, file.early, &file.whole)
-                {
+                for opened in open_and_read(&copy, file.kind, file.early, &file.whole) {
+                    let Opened {
+                        mode, found, wrote, ..
+                    } = opened;
                     if wrote {
                         wrong.push(format!(
                             "{at}, {damage:?} behind its checksum, {mode}: {}, and the file changed",
@@ -569,6 +615,112 @@ fn a_damaged_file_is_refused_or_reads_the_same() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// The counts and value ranges of a graph only speed things up. An open that finds them damaged
+/// reads every row, says which graph's they are (read-only and in memory too, which leave the file
+/// as it was), and the next read-write close writes them again, without a change of the user's.
+#[test]
+fn damaged_statistics_are_told_and_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pied-piper.grafeo");
+    let db = GrafeoDB::open(&path).unwrap();
+    db.execute("INSERT (:Dev {name: 'Jared'}), (:Dev {name: 'Gilfoyle'})")
+        .unwrap();
+    db.execute("CREATE GRAPH hooli").unwrap();
+    let session = db.session();
+    session.execute("USE GRAPH hooli").unwrap();
+    session.execute("INSERT (:Dev {name: 'Gavin'})").unwrap();
+    drop(session);
+    db.close().unwrap();
+    drop(db);
+    let pristine = std::fs::read(&path).unwrap();
+
+    let warned = |db: &GrafeoDB| -> Vec<(String, String)> {
+        let warnings = db.open_warnings().iter();
+        warnings
+            .map(|warning| match warning {
+                OpenWarning::DamagedStatistics { graph, .. } => {
+                    assert_eq!(warning.code(), "DAMAGED_STATISTICS");
+                    (graph.clone(), warning.to_string())
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let names = |db: &GrafeoDB, when: &str| {
+        for (graph, want) in [(None, "Gilfoyle Jared"), (Some("hooli"), "Gavin")] {
+            let session = db.session();
+            if let Some(graph) = graph {
+                session.execute(&format!("USE GRAPH {graph}")).unwrap();
+            }
+            let result = session
+                .execute("MATCH (d:Dev) RETURN d.name ORDER BY d.name")
+                .unwrap();
+            let names: Vec<&str> = result
+                .rows()
+                .iter()
+                .map(|row| row[0].as_str().unwrap())
+                .collect();
+            assert_eq!(names.join(" "), want, "{graph:?}, {when}");
+        }
+    };
+
+    let streams: Vec<(u32, Chunk)> = {
+        let manager = GrafeoFileManager::open_read_only(&path, None).unwrap();
+        let root = manager.active_header().root;
+        drop(manager);
+        let file = std::fs::File::open(&path).unwrap();
+        let reader = ImageReader::open(&file, root, None).unwrap();
+        let entries = reader.entries().iter().map(|entry| entry.meta);
+        entries
+            .zip(chunks(&path))
+            .filter(|(meta, chunk)| {
+                chunk.section == SectionType::LpgStore && meta.kind == ChunkKind::Stream
+            })
+            .map(|(meta, chunk)| (meta.graph_id, chunk))
+            .collect()
+    };
+    assert_eq!(streams.len(), 6, "the three streams of two graphs");
+    for (graph, chunk) in streams {
+        let (graph, named) = if graph == 0 {
+            ("", "the default graph")
+        } else {
+            ("hooli", "graph \"hooli\"")
+        };
+        std::fs::write(&path, &pristine).unwrap();
+        damage_on_disk(&path, chunk, OnDisk::FlipMiddle);
+        let damaged = std::fs::read(&path).unwrap();
+        for mode in ["read-only", "in memory", "read-write"] {
+            let db = match mode {
+                "read-only" => GrafeoDB::open_read_only(&path),
+                "in memory" => GrafeoDB::open_in_memory(&path),
+                _ => GrafeoDB::open(&path),
+            }
+            .unwrap();
+            let when = format!("{chunk:?}, {mode}");
+            let warnings = warned(&db);
+            assert_eq!(warnings.len(), 1, "{when}: {warnings:?}");
+            assert_eq!(warnings[0].0, graph, "{when}");
+            assert!(warnings[0].1.contains(named), "{when}: {}", warnings[0].1);
+            let mut found = db.validate().unwrap().warnings;
+            found.retain(|warning| warning.code == "DAMAGED_STATISTICS");
+            let found: Vec<_> = found.into_iter().map(|warning| warning.message).collect();
+            // In memory there is no file to check.
+            let told = warnings.iter().map(|(_, text)| text.clone());
+            let want: Vec<_> = told.filter(|_| mode != "in memory").collect();
+            assert_eq!(found, want, "{when}: validate()");
+            names(&db, &when);
+            db.close().unwrap();
+            drop(db);
+            let kept = std::fs::read(&path).unwrap() == damaged;
+            assert_eq!(kept, mode != "read-write", "{when}: the file");
+        }
+        let db = GrafeoDB::open(&path).unwrap();
+        assert_eq!(warned(&db), [], "{chunk:?}: written again");
+        names(&db, "after the close");
+        db.close().unwrap();
+    }
 }
 
 /// The catalog of a released 0.5.44 file with the most strings: one blob, as 0.5.x wrote every
@@ -613,7 +765,10 @@ fn a_string_length_past_the_data_of_a_raw_catalog_is_refused() {
         rewrite_section(&path, SectionType::Catalog, |target| {
             target.chunks = vec![(ChunkMeta::raw(), blob)];
         });
-        for (mode, found, wrote) in open_and_read(&path, Kind::Lpg, early, &[]) {
+        for opened in open_and_read(&path, Kind::Lpg, early, &[]) {
+            let Opened {
+                mode, found, wrote, ..
+            } = opened;
             if is_damaged {
                 assert!(matches!(found, Found::Refused), "{mode}: {}", found.show());
                 assert!(!wrote, "{mode}: the file changed");

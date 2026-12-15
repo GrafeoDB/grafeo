@@ -1,9 +1,11 @@
-# A Cypher write clause finishes for every row before the next clause reads
+# A Cypher write clause finishes for every row before the next clause starts
 #
 # openCypher runs a query clause by clause: a CREATE has made its writes for
 # every incoming row before a later clause reads the graph. A second CREATE
 # whose properties count what the first one created therefore sees all of
 # the first CREATE's nodes, on every row.
+#
+# The GQL twin is ../gql/13.1_write_statements_in_order.gtest.
 
 meta:
   language: cypher
@@ -16,9 +18,6 @@ meta:
 tests:
 
   - name: a_second_create_counts_every_node_the_first_one_made
-    xfail:
-      spec: "openCypher: a CREATE finishes for every row before a later clause reads the graph"
-      issue: "#808"
     setup:
       - "CREATE (:H)"
       - |
@@ -31,3 +30,62 @@ tests:
       rows:
         - [2]
         - [2]
+
+  - name: a_later_clause_reads_what_the_earlier_one_wrote
+    setup:
+      - "CREATE (:H {x: 0})"
+      - |
+        UNWIND [1, 2] AS k
+        MATCH (h:H)
+        SET h.x = k
+        CREATE (:B {n: h.x})
+    query: "MATCH (b:B) RETURN b.n AS n ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [2]
+
+  - name: an_earlier_clause_does_not_read_what_a_later_one_writes
+    setup:
+      - "CREATE (:H {x: 0})"
+      - |
+        UNWIND [1, 2] AS k
+        MATCH (h:H)
+        CREATE (:B {n: h.x})
+        SET h.x = k
+    query: "MATCH (b:B) RETURN b.n AS n ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [0]
+        - [0]
+
+  - name: the_later_of_two_clauses_that_set_one_property_wins
+    setup:
+      - "CREATE (x:N), (y:N), (x)-[:K]->(y), (y)-[:K]->(x)"
+      - |
+        MATCH (a:N)-[:K]->(b:N)
+        SET a.v = 1
+        SET b.v = 2
+    query: "MATCH (a:N) RETURN a.v AS v"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [2]
+
+  - name: a_delete_runs_after_the_edges_of_every_row_are_made
+    setup:
+      - "CREATE (:H)"
+      - |
+        UNWIND [1, 2] AS k
+        MATCH (h:H)
+        CREATE (h)-[:R]->(:A {k: k})
+        DETACH DELETE h
+    query: "MATCH (n) RETURN labels(n) AS l, n.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - ["[A]", 1]
+        - ["[A]", 2]

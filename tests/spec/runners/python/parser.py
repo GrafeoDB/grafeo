@@ -13,22 +13,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Try PyYAML first, fall back to our own line-based parser
+# PyYAML reads every .gtest file that is strict YAML; it is required
 # ---------------------------------------------------------------------------
 try:
     import yaml as _yaml
-
-    class _TextFloatLoader(_yaml.SafeLoader):
-        """A safe loader that keeps each YAML float as its source text, as the Rust
-        runner reads it: an expected ``8.0`` is a decimal's ``8.0``, not the float 8."""
-
-    _TextFloatLoader.add_constructor(
-        "tag:yaml.org,2002:float", lambda loader, node: loader.construct_scalar(node)
-    )
-
-    HAS_YAML = True
 except ImportError:
-    HAS_YAML = False
+    # Without PyYAML every file would go to the line-based parser below, which misreads
+    # some cells (nulls, label colons): stop instead of failing cases.
+    raise ImportError(
+        "the Python spec runner needs PyYAML: install it with `uv pip install pyyaml`"
+    ) from None
+
+
+class _TextFloatLoader(_yaml.SafeLoader):
+    """A safe loader that keeps each YAML float as its source text, as the Rust
+    runner reads it: an expected ``8.0`` is a decimal's ``8.0``, not the float 8."""
+
+
+_TextFloatLoader.add_constructor(
+    "tag:yaml.org,2002:float", lambda loader, node: loader.construct_scalar(node)
+)
 
 
 # ---------------------------------------------------------------------------
@@ -258,19 +262,16 @@ class GtestFile:
 def parse_gtest_file(path: Path) -> GtestFile:
     """Parse a .gtest file and return a GtestFile with meta + test cases.
 
-    Tries PyYAML first but falls back to the line-based parser when the
-    file contains constructs that are valid in .gtest but not in strict YAML
-    (e.g. unquoted strings with embedded colons).
+    Reads it with PyYAML, and with the line-based parser when the file contains
+    constructs that are valid in .gtest but not in strict YAML (e.g. unquoted
+    strings with embedded colons).
     """
     content = path.read_text(encoding="utf-8")
-    if HAS_YAML:
-        try:
-            parsed = _parse_with_yaml(content, path)
-        except (_yaml.YAMLError, TypeError):
-            # .gtest files may contain bare strings with colons that YAML
-            # rejects: the line-based parser reads them.
-            parsed = _parse_line_based(content, path)
-    else:
+    try:
+        parsed = _parse_with_yaml(content, path)
+    except (_yaml.YAMLError, TypeError):
+        # .gtest files may contain bare strings with colons that YAML
+        # rejects: the line-based parser reads them.
         parsed = _parse_line_based(content, path)
     for tc in parsed.tests:
         _check_marks(tc, path)
@@ -526,12 +527,12 @@ def _parse_expect_dict(d: dict) -> Expect:
 
 
 # ---------------------------------------------------------------------------
-# Line-based fallback parser
+# Line-based parser, for the .gtest files strict YAML refuses
 # ---------------------------------------------------------------------------
 
 
 def _parse_line_based(content: str, path: Path) -> GtestFile:
-    """Minimal line-based parser for when PyYAML is not installed.
+    """Minimal line-based parser for the .gtest files that strict YAML refuses.
 
     This handles the subset of YAML used by .gtest files:
     top-level ``meta:`` / ``tests:`` blocks, inline ``[a, b]`` lists,

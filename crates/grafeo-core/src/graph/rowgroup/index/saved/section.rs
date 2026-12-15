@@ -3,7 +3,9 @@
 //! checkpoint took with its marks, written after commits go on (the parent
 //! module has the format). A checkpoint reuses the pieces of each node row
 //! group whose content for an index did not change since the image it
-//! follows; a copy writes every piece.
+//! follows; a copy writes every piece. Of an index still to be restored from
+//! its saved form (`on_file`) both write that form, a copy by copying its
+//! pieces, with the rows the store changed since in its list.
 //!
 //! The pieces are read from the indexes while writes go on, so a written
 //! piece may hold content past the checkpoint's epoch E. The list makes
@@ -24,11 +26,14 @@ use grafeo_common::utils::error::{Error, Result};
 
 use super::{
     IndexColumns, Reusable, SAVED_META_LAYOUT, SavedDefinition, SavedIndexMeta, SavedMeta,
-    VECTOR_INDEX_SECTION_VERSION, encode_meta, quantizer_kind, read_meta, write_index,
+    VECTOR_INDEX_SECTION_VERSION, WrittenIndex, encode_meta, quantizer_kind, read_meta,
+    reused_chunks, write_form, write_index,
 };
 use crate::graph::rowgroup::CheckpointSnapshot;
 use crate::graph::rowgroup::checkpoint::SnapshotGraph;
-use crate::graph::rowgroup::index::TakenVectorIndex;
+use crate::graph::rowgroup::index::on_file::TakenForm;
+use crate::graph::rowgroup::index::vector::built_cheaper;
+use crate::graph::rowgroup::index::{IndexNotice, TakenVectorIndex};
 use crate::index::vector::VectorIndexKind;
 
 /// The catalog's record of the vector index on `label` and `property`:
@@ -178,14 +183,47 @@ impl VectorIndexSection {
             reusable.map(|reusable| (reusable, &changed as &dyn Fn(u64) -> bool)),
             self.caps,
         )?;
-        Ok(SavedIndexMeta {
-            graph_id: columns.graph_id,
-            column: columns.column,
-            quantizer_column: columns.quantizer_column,
-            definition: planned.definition.clone(),
-            groups: written.groups,
-            entry: written.entry,
-        })
+        Ok(planned.meta(written))
+    }
+
+    /// Writes one planned index as its saved `form` has it. `None`, with no
+    /// chunk written, when so many rows changed that a build costs less, or
+    /// when the form has to be copied and does not read, which the store is
+    /// told of: an open of the image builds the index from the rows.
+    fn write_saved(
+        &self,
+        sink: &mut dyn SectionSink,
+        planned: &Planned<'_>,
+        form: &TakenForm,
+    ) -> Result<Option<SavedIndexMeta>> {
+        let store = &planned.graph.store;
+        let Some(files) = store.files() else {
+            return Err(Error::Internal(
+                "a saved vector index of a store without a file".to_string(),
+            ));
+        };
+        if built_cheaper(form.listed.len(), form.image.meta.members()) {
+            return Ok(None);
+        }
+        let source = form.image.source(&**files, &store.residency);
+        let previous = sink.previous().map(|(_, previous)| previous);
+        let columns = planned.columns;
+        let reused = match reused_chunks(form, &source, columns, previous) {
+            Ok(reused) => reused,
+            Err(error) => {
+                let taken = planned.taken;
+                store.notify(IndexNotice::LeftOut {
+                    index: format!(":{}({})", taken.label, taken.property),
+                    error: &files.in_file_remade(error),
+                });
+                return Ok(None);
+            }
+        };
+        let written = write_form(sink, form, &source, columns, reused.as_deref(), self.caps)?;
+        let meta = planned.meta(written);
+        // Written twice, a section writes the same.
+        let _ = form.written.set(meta.clone());
+        Ok(Some(meta))
     }
 }
 
@@ -198,6 +236,20 @@ struct Planned<'s> {
     definition: SavedDefinition,
     columns: IndexColumns,
     before: Option<usize>,
+}
+
+impl Planned<'_> {
+    /// Its entry in the section's metadata, `written` as its columns.
+    fn meta(&self, written: WrittenIndex) -> SavedIndexMeta {
+        SavedIndexMeta {
+            graph_id: self.columns.graph_id,
+            column: self.columns.column,
+            quantizer_column: self.columns.quantizer_column,
+            definition: self.definition.clone(),
+            groups: written.groups,
+            entry: written.entry,
+        }
+    }
 }
 
 impl Section for VectorIndexSection {
@@ -246,11 +298,11 @@ impl Section for VectorIndexSection {
             };
         let mut indexes = Vec::with_capacity(planned.len());
         for one in &planned {
-            indexes.push(self.write_one(
-                sink,
-                one,
-                followed.as_ref().map(|(image, meta)| (*image, meta)),
-            )?);
+            let followed = followed.as_ref().map(|(image, meta)| (*image, meta));
+            indexes.extend(match &one.taken.on_file {
+                Some(form) => self.write_saved(sink, one, form)?,
+                None => Some(self.write_one(sink, one, followed)?),
+            });
         }
         indexes.sort_by_key(|index| (index.graph_id, index.column));
         let meta = SavedMeta {

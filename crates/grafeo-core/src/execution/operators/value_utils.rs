@@ -129,16 +129,11 @@ pub fn compare_values_total(a: &Value, b: &Value) -> Ordering {
 
 /// Whether `a` and `b` are of two kinds, which `=` keeps apart and `<` orders by each
 /// language's rule: numbers are one kind, and a zoned and a local datetime or time are one too,
-/// compared as the statement's temporal mode reads them. A null is of no kind. A node or edge
-/// reference and an integer, which may be the id of a node or an edge, are left to their ids, as
-/// [`equals`] leaves them.
+/// compared as the statement's temporal mode reads them. A null is of no kind. A node and the
+/// integer its id is are of two kinds.
 #[must_use]
 pub fn of_two_kinds(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::NodeRef(_) | Value::EdgeRef(_), Value::Int64(_))
-        | (Value::Int64(_), Value::NodeRef(_) | Value::EdgeRef(_)) => false,
-        _ => matches!((kind_of(a), kind_of(b)), (Some(a), Some(b)) if a != b),
-    }
+    matches!((kind_of(a), kind_of(b)), (Some(a), Some(b)) if a != b)
 }
 
 /// The kind of `value` that `=` keeps apart from the others (see [`of_two_kinds`]): its type's
@@ -200,7 +195,57 @@ impl ValueKinds {
     pub const fn from_bits(bits: u32) -> Self {
         Self(bits)
     }
+
+    /// The word a database file holds for it: a bit per kind, by the kind's
+    /// place in [`KINDS_ON_FILE`]. `None` when a kind has no place there.
+    pub(crate) fn to_file(self) -> Option<u32> {
+        let (mut word, mut left) = (0, self.0);
+        for (bit, kind) in KINDS_ON_FILE.iter().enumerate() {
+            if left & (1 << kind) != 0 {
+                word |= 1 << bit;
+                left &= !(1 << kind);
+            }
+        }
+        (left == 0).then_some(word)
+    }
+
+    /// The set of a word [`to_file`](Self::to_file) gave; `None` for a bit
+    /// this version has no kind for.
+    pub(crate) fn from_file(word: u32) -> Option<Self> {
+        if word >> KINDS_ON_FILE.len() != 0 {
+            return None;
+        }
+        let kinds = KINDS_ON_FILE.iter().enumerate();
+        Some(Self(
+            kinds
+                .filter(|(bit, _)| word & (1 << bit) != 0)
+                .fold(0, |bits, (_, kind)| bits | (1 << kind)),
+        ))
+    }
 }
+
+/// The kinds by the bit a database file has for each: part of the file
+/// format, so a kind keeps its place here whatever its place in the order
+/// across types becomes, and a new one goes at the end.
+const KINDS_ON_FILE: [u8; 17] = [
+    NUMBER_RANK,
+    STRING_RANK,
+    BOOL_RANK,
+    DATE_RANK,
+    ZONED_DATETIME_RANK,
+    ZONED_TIME_RANK,
+    DURATION_RANK,
+    BYTES_RANK,
+    LIST_RANK,
+    MAP_RANK,
+    VECTOR_RANK,
+    PATH_RANK,
+    NODE_RANK,
+    EDGE_RANK,
+    COUNTER_RANK,
+    RDF_TERM_RANK,
+    POINT_RANK,
+];
 
 /// What `=` gives two values of two kinds (see [`of_two_kinds`]): a comparison rule, which each
 /// statement's language picks, as [`AcrossKinds`] is `<`'s.
@@ -298,45 +343,58 @@ pub fn sequences<'a>(
     }
 }
 
-/// The places in the order across types that [`kind_of`] names.
+/// The places in the order across types.
+const MAP_RANK: u8 = 0;
+const NODE_RANK: u8 = 1;
+const EDGE_RANK: u8 = 2;
+const LIST_RANK: u8 = 3;
+const PATH_RANK: u8 = 4;
+const VECTOR_RANK: u8 = 5;
 const ZONED_DATETIME_RANK: u8 = 6;
 const LOCAL_DATETIME_RANK: u8 = 7;
+const DATE_RANK: u8 = 8;
 const ZONED_TIME_RANK: u8 = 9;
 const LOCAL_TIME_RANK: u8 = 10;
+const DURATION_RANK: u8 = 11;
+const BYTES_RANK: u8 = 12;
 const STRING_RANK: u8 = 13;
+const BOOL_RANK: u8 = 14;
+const COUNTER_RANK: u8 = 15;
+const RDF_TERM_RANK: u8 = 16;
+const POINT_RANK: u8 = 17;
 const NUMBER_RANK: u8 = 18;
 const NULL_RANK: u8 = 19;
 
 /// The position of a value's type in the order across types.
 fn type_rank(value: &Value) -> u8 {
     match value {
-        Value::Map(_) => 0,
-        Value::NodeRef(_) => 1,
-        Value::EdgeRef(_) => 2,
-        Value::List(_) => 3,
-        Value::Path { .. } => 4,
-        Value::Vector(_) => 5,
+        Value::Map(_) => MAP_RANK,
+        Value::NodeRef(_) => NODE_RANK,
+        Value::EdgeRef(_) => EDGE_RANK,
+        Value::List(_) => LIST_RANK,
+        Value::Path { .. } => PATH_RANK,
+        Value::Vector(_) => VECTOR_RANK,
         Value::ZonedDatetime(_) => ZONED_DATETIME_RANK,
         Value::Timestamp(_) => LOCAL_DATETIME_RANK,
-        Value::Date(_) => 8,
+        Value::Date(_) => DATE_RANK,
         Value::Time(time) if time.offset_seconds().is_some() => ZONED_TIME_RANK,
         Value::Time(_) => LOCAL_TIME_RANK,
-        Value::Duration(_) => 11,
-        Value::Bytes(_) => 12,
+        Value::Duration(_) => DURATION_RANK,
+        Value::Bytes(_) => BYTES_RANK,
         Value::String(_) => STRING_RANK,
-        Value::Bool(_) => 14,
-        Value::GCounter(_) | Value::OnCounter { .. } => 15,
+        Value::Bool(_) => BOOL_RANK,
+        Value::GCounter(_) | Value::OnCounter { .. } => COUNTER_RANK,
         Value::Int64(_) | Value::Float64(_) | Value::Decimal(_) => NUMBER_RANK,
         Value::Null => NULL_RANK,
         // RDF terms: SPARQL results order them among themselves; next to other
         // types they take the place openCypher leaves for types it does not define.
-        Value::RdfTerm(_) => 16,
+        Value::RdfTerm(_) => RDF_TERM_RANK,
         // Points: after every kind openCypher orders but the numbers, which
         // keep its tail of numbers, then null.
-        Value::Point(_) => 17,
+        Value::Point(_) => POINT_RANK,
         // A type added later goes before the numbers: openCypher keeps types
         // it does not define out from after them.
-        _ => 16,
+        _ => RDF_TERM_RANK,
     }
 }
 
@@ -429,14 +487,6 @@ pub fn equals(left: &Value, right: &Value, temporal: TemporalComparison) -> Opti
             } else {
                 Some(false)
             }
-        }
-        // A reference and a bare id: the evaluator keeps a node and an edge
-        // apart by their kinds first (`OperandKind`), so the ids decide.
-        (Value::NodeRef(id), Value::Int64(other)) | (Value::Int64(other), Value::NodeRef(id)) => {
-            Some(u64::try_from(*other) == Ok(id.as_u64()))
-        }
-        (Value::EdgeRef(id), Value::Int64(other)) | (Value::Int64(other), Value::EdgeRef(id)) => {
-            Some(u64::try_from(*other) == Ok(id.as_u64()))
         }
         _ => Some(values_equal(left, right, temporal)),
     }
@@ -982,8 +1032,7 @@ mod tests {
     }
 
     /// Each type has a kind of its own, which `=` keeps apart from the others and `<` orders in
-    /// GQL; only a zoned and a local datetime, and a zoned and a local time, are one. A reference
-    /// and an integer are left to their ids: a node of a plain column is its id.
+    /// GQL; only a zoned and a local datetime, and a zoned and a local time, are one.
     #[test]
     fn every_two_types_are_two_kinds() {
         let values = one_of_each_type();
@@ -993,8 +1042,6 @@ mod tests {
                 (Value::ZonedDatetime(_), Value::Timestamp(_))
                     | (Value::Timestamp(_), Value::ZonedDatetime(_))
                     | (Value::Time(_), Value::Time(_))
-                    | (Value::NodeRef(_) | Value::EdgeRef(_), Value::Int64(_))
-                    | (Value::Int64(_), Value::NodeRef(_) | Value::EdgeRef(_))
             )
         };
         for (i, a) in values.iter().enumerate() {
@@ -1003,6 +1050,52 @@ mod tests {
                 assert_eq!(of_two_kinds(a, b), want, "{a:?} and {b:?}");
             }
         }
+    }
+
+    /// Each kind has a bit of its own in a database file, which never moves: a file that says a
+    /// chunk holds only numbers must not say so of another kind to a later version.
+    #[test]
+    fn a_kind_keeps_its_bit_in_a_file() {
+        // In the order of `one_of_each_type`: a zoned and a local value of one kind share a bit.
+        let bits = [
+            9, 12, 13, 8, 11, 10, 4, 4, 3, 5, 5, 6, 7, 1, 2, 14, 15, 16, 0,
+        ];
+        let values = one_of_each_type();
+        assert_eq!(
+            values.len(),
+            bits.len() + 1,
+            "every type but the null has a bit"
+        );
+        for (value, bit) in values.iter().zip(bits) {
+            let kinds = ValueKinds::of(value);
+            assert_eq!(kinds.to_file(), Some(1 << bit), "{value:?}");
+            assert_eq!(ValueKinds::from_file(1 << bit), Some(kinds), "{value:?}");
+        }
+        let (null, every) = values
+            .split_last()
+            .map(|(null, every)| {
+                (
+                    ValueKinds::of(null),
+                    every
+                        .iter()
+                        .map(ValueKinds::of)
+                        .fold(ValueKinds::default(), ValueKinds::union),
+                )
+            })
+            .unwrap();
+        assert_eq!(null.to_file(), Some(0), "a null is of no kind");
+        assert_eq!(every.to_file(), Some(0x1FFFF));
+        assert_eq!(ValueKinds::from_file(0x1FFFF), Some(every));
+        assert_eq!(
+            ValueKinds::from_file(1 << 17),
+            None,
+            "a bit of a later version"
+        );
+        assert_eq!(
+            ValueKinds::from_bits(1 << NULL_RANK).to_file(),
+            None,
+            "a kind without a place"
+        );
     }
 
     #[test]

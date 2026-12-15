@@ -229,7 +229,9 @@ impl super::Planner {
         // the path's edges. The variable a translator adds for an anonymous
         // edge with a property map gets one too: that map is checked over
         // the path's edges, never on this column.
-        let binds_edge_list = is_variable_length && expand.edge_variable.is_some();
+        // A questioned edge (`->?`) has none: its column holds the edge, or
+        // null for the path without one.
+        let binds_edge_list = !expand.binds_one_edge() && expand.edge_variable.is_some();
 
         let operator: Box<dyn Operator> = if is_variable_length || needs_path_details {
             // Use VariableLengthExpandOperator for multi-hop paths or named paths
@@ -372,7 +374,7 @@ impl super::Planner {
                 Some(grafeo_core::execution::operators::EntityValue::Edges),
             );
         }
-        if is_variable_length {
+        if !expand.binds_one_edge() {
             self.group_list_variables
                 .borrow_mut()
                 .insert(edge_col_name.clone());

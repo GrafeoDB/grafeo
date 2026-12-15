@@ -61,7 +61,7 @@ def test_no_old_path_is_a_new_page():
 
 # --- links from the rest of the repo -------------------------------------------------------
 
-URL = re.compile(r"https://(?:www\.)?grafeo\.dev(/[^\s)\"'<>`\]\\,;*|{}]*)?")
+URL = re.compile(r"https://(?:www\.|docs\.)?grafeo\.dev(/[^\s)\"'<>`\]\\,;*|{}]*)?")
 SKIP_DIRS = {
     "target",
     "node_modules",
@@ -112,7 +112,7 @@ def repo_files():
 
 
 def repo_links():
-    """Yield (file, url_path_with_fragment) for every grafeo.dev URL."""
+    """Yield (file, url_path_with_fragment) for every grafeo.dev and docs.grafeo.dev URL."""
     for path in repo_files():
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")

@@ -761,20 +761,6 @@ fn joined(first: &[Value], second: &[Value]) -> Value {
     Value::List(items.into())
 }
 
-/// Which part of an expression a row's value came from (see
-/// [`ExpressionPredicate::eval_choosing`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChosenPart {
-    /// Part `.0`: a CASE result (the ELSE after the WHEN clauses), a
-    /// `coalesce` argument, or an item of a list taken by its index.
-    Part(usize),
-    /// A list `+` or `||`: its first `.0` items come from the left side,
-    /// the rest from the right.
-    Joined(usize),
-    /// No part: a null, or an expression of another form.
-    None,
-}
-
 /// The position `index` names in a list of `len` items (a negative index
 /// counts from the end), `None` outside the list.
 fn list_position(len: usize, index: i64) -> Option<usize> {
@@ -886,72 +872,17 @@ fn number_of_text(text: &str) -> Option<Value> {
     text.parse::<f64>().ok().map(Value::Float64)
 }
 
-/// What a comparison operand is, as far as the evaluator can tell (see
-/// `ExpressionPredicate::operand_kind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OperandKind {
-    Node,
-    Edge,
-    Value,
-    Unknown,
-}
-
-impl OperandKind {
-    /// A node or an edge by its shape, unknown otherwise.
-    fn of_shape(shape: &LogicalType) -> Self {
-        match shape {
-            LogicalType::Node => Self::Node,
-            LogicalType::Edge => Self::Edge,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// A node or an edge by the type of item `position` of a list of type `list`, read without
-    /// building that type (see `item_type_at`), unknown otherwise.
-    fn of_item(list: &LogicalType, position: usize) -> Self {
-        match list {
-            LogicalType::Tuple(items) => items.get(position).map_or(Self::Unknown, Self::of_shape),
-            LogicalType::List(item) => Self::of_shape(item),
-            _ => Self::Unknown,
-        }
-    }
-
-    /// Whether two operands are known to be of kinds a comparison keeps
-    /// apart: an entity and a value, or a node and an edge.
-    fn apart_from(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Unknown, _) | (_, Self::Unknown) => false,
-            (a, b) => a != b,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Node => "a node",
-            Self::Edge => "an edge",
-            Self::Value | Self::Unknown => "a value",
-        }
-    }
-}
-
-/// The error of a comparison between a node or an edge and a value of
-/// another kind, in GQL (22G04).
-fn not_comparable(
-    left: &Value,
-    left_kind: OperandKind,
-    right: &Value,
-    right_kind: OperandKind,
-) -> OperatorError {
-    let describe = |value: &Value, kind: OperandKind| match kind {
-        OperandKind::Value | OperandKind::Unknown => {
-            format!("{} of type {} ({value})", kind.name(), value.type_name())
-        }
-        entity => entity.name().to_string(),
+/// The error of a comparison between two values of two kinds (22G04).
+fn not_comparable(left: &Value, right: &Value) -> OperatorError {
+    let describe = |value: &Value| match value {
+        Value::NodeRef(_) => "a node".to_string(),
+        Value::EdgeRef(_) => "an edge".to_string(),
+        _ => format!("a value of type {} ({value})", value.type_name()),
     };
     OperatorError::values_not_comparable(format!(
         "{} cannot be compared with {}",
-        describe(left, left_kind),
-        describe(right, right_kind)
+        describe(left),
+        describe(right)
     ))
 }
 
@@ -1165,8 +1096,6 @@ pub enum FilterExpression {
     InConstantList {
         /// What the list is searched for.
         needle: Box<FilterExpression>,
-        /// The list as written, which types its items.
-        list: Box<FilterExpression>,
         /// The list's items.
         items: Arc<[Value]>,
         /// The list's items as a set, when it is long enough.
@@ -2026,109 +1955,6 @@ impl ExpressionPredicate {
         self.errors.take().map_or(Ok(value), Err)
     }
 
-    /// [`eval_at`](Self::eval_at), and which part of the expression the
-    /// value came from when it is a CASE, a `coalesce`, an index, a `+` or a `||`
-    /// (see [`ChosenPart`]); each part is evaluated once, as `eval_at` does.
-    ///
-    /// # Errors
-    ///
-    /// As [`eval_at`](Self::eval_at).
-    pub fn eval_choosing(
-        &self,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Result<(Option<Value>, ChosenPart), OperatorError> {
-        let chosen = self.eval_choosing_expr(&self.expression, chunk, row);
-        self.errors.take().map_or(Ok(chosen), Err)
-    }
-
-    fn eval_choosing_expr(
-        &self,
-        expr: &FilterExpression,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> (Option<Value>, ChosenPart) {
-        match expr {
-            FilterExpression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => match self.case_part(operand.as_deref(), when_clauses, chunk, row) {
-                Some(index) => (
-                    self.eval_expr(&when_clauses[index].1, chunk, row),
-                    ChosenPart::Part(index),
-                ),
-                None => match else_clause {
-                    Some(else_expr) => (
-                        self.eval_expr(else_expr, chunk, row),
-                        ChosenPart::Part(when_clauses.len()),
-                    ),
-                    None => (Some(Value::Null), ChosenPart::None),
-                },
-            },
-            FilterExpression::FunctionCall {
-                function: BuiltinFunction::Coalesce,
-                args,
-            } => match self.coalesce_part(args, chunk, row) {
-                Some((value, index)) => (Some(value), ChosenPart::Part(index)),
-                None => (Some(Value::Null), ChosenPart::None),
-            },
-            FilterExpression::IndexAccess { base, index } => {
-                // As the ordinary arm: no index is read without a base.
-                let Some(base_val) = self.eval_expr(base, chunk, row) else {
-                    return (None, ChosenPart::None);
-                };
-                let Some(index_val) = self.eval_expr(index, chunk, row) else {
-                    return (None, ChosenPart::None);
-                };
-                let part = match (&base_val, &index_val) {
-                    (Value::List(items), Value::Int64(i)) => {
-                        list_position(items.len(), *i).map_or(ChosenPart::None, ChosenPart::Part)
-                    }
-                    _ => ChosenPart::None,
-                };
-                (
-                    self.index_access(base, &base_val, &index_val, chunk, row),
-                    part,
-                )
-            }
-            FilterExpression::Binary {
-                left,
-                op: op @ (BinaryFilterOp::Add | BinaryFilterOp::Concat),
-                right,
-            } => {
-                // As the binary arm reads them: a `+` takes a missing value as
-                // a null, and a `||` with one has no value.
-                let (left_val, right_val) = if *op == BinaryFilterOp::Add {
-                    (
-                        self.eval_expr(left, chunk, row).unwrap_or(Value::Null),
-                        self.eval_expr(right, chunk, row).unwrap_or(Value::Null),
-                    )
-                } else {
-                    let Some(left_val) = self.eval_expr(left, chunk, row) else {
-                        return (None, ChosenPart::None);
-                    };
-                    let Some(right_val) = self.eval_expr(right, chunk, row) else {
-                        return (None, ChosenPart::None);
-                    };
-                    (left_val, right_val)
-                };
-                let left_items = match &left_val {
-                    Value::List(items) => items.len(),
-                    _ => 1,
-                };
-                let value = self.binary_values(left, &left_val, *op, right, &right_val, chunk, row);
-                let part = if matches!(value, Some(Value::List(_))) {
-                    ChosenPart::Joined(left_items)
-                } else {
-                    ChosenPart::None
-                };
-                (value, part)
-            }
-            other => (self.eval_expr(other, chunk, row), ChosenPart::None),
-        }
-    }
-
     /// Records `error`, which fails the query (see [`ErrorSlot`]), and gives
     /// the `None` evaluation goes on with.
     fn fail(&self, error: OperatorError) -> Option<Value> {
@@ -2179,12 +2005,9 @@ impl ExpressionPredicate {
                     value => value.component(property),
                 }
             }
-            FilterExpression::InConstantList {
-                needle,
-                list,
-                items,
-                set,
-            } => self.eval_in_constant_list(needle, list, items, set.as_deref(), chunk, row),
+            FilterExpression::InConstantList { needle, items, set } => {
+                self.eval_in_constant_list(needle, items, set.as_deref(), chunk, row)
+            }
             FilterExpression::Binary { left, op, right } => {
                 if *op == BinaryFilterOp::SameElement {
                     return self.same_element_again(left, right, chunk, row);
@@ -2194,7 +2017,7 @@ impl ExpressionPredicate {
                     // A needle with no value is a null, which `IN []` still
                     // answers with false.
                     let left_val = self.eval_expr(left, chunk, row).unwrap_or(Value::Null);
-                    return self.eval_in_operator(left, &left_val, right, chunk, row);
+                    return self.eval_in_operator(&left_val, right, chunk, row);
                 }
                 // For logical operators (AND/OR/XOR), treat missing values as
                 // NULL so three-valued logic works correctly. Without this,
@@ -2228,7 +2051,7 @@ impl ExpressionPredicate {
                         self.eval_expr(right, chunk, row)?,
                     )
                 };
-                self.binary_values(left, &left_val, *op, right, &right_val, chunk, row)
+                self.binary_values(&left_val, *op, &right_val)
             }
             FilterExpression::Unary { op, operand } => {
                 let val = self.eval_expr(operand, chunk, row);
@@ -2648,12 +2471,7 @@ impl ExpressionPredicate {
                 if self.session_context.language == StatementLanguage::SqlPgq
                     && super::value_utils::of_two_kinds(left, right) =>
             {
-                self.fail(not_comparable(
-                    left,
-                    OperandKind::Value,
-                    right,
-                    OperandKind::Value,
-                ))
+                self.fail(not_comparable(left, right))
             }
             // `same_element_again` reads the columns' kinds; two values alone compare as `=`.
             BinaryFilterOp::Eq | BinaryFilterOp::SameElement => {
@@ -3179,15 +2997,12 @@ impl ExpressionPredicate {
         }
     }
 
-    /// `needle IN list` of the constant `items`: through their `set`, for an integer, float, string
-    /// or boolean that is not known to be a node or an edge, which evaluates to its id and meets
-    /// only items of its kind. The walk answers without a set and for any other needle, by its
-    /// rules for it.
+    /// `needle IN items` of the constant `items`: through their `set`, for an integer, float,
+    /// string or boolean. The walk answers without a set and for any other needle.
     #[inline(never)]
     fn eval_in_constant_list(
         &self,
         needle: &FilterExpression,
-        list: &FilterExpression,
         items: &[Value],
         set: Option<&super::InSet>,
         chunk: &DataChunk,
@@ -3200,15 +3015,11 @@ impl ExpressionPredicate {
             return Some(Value::Bool(false));
         }
         let Some(set) = set else {
-            return self.walk_in_list(needle, &left, list, items, chunk, row);
+            return self.walk_in_list(&left, items);
         };
         let answers = match &left {
             Value::Null => return Some(Value::Null),
-            Value::Float64(_) | Value::String(_) | Value::Bool(_) => true,
-            Value::Int64(_) => !matches!(
-                self.operand_kind(needle, chunk, row),
-                OperandKind::Node | OperandKind::Edge
-            ),
+            Value::Int64(_) | Value::Float64(_) | Value::String(_) | Value::Bool(_) => true,
             _ => false,
         };
         if answers
@@ -3219,12 +3030,12 @@ impl ExpressionPredicate {
         {
             // SQL/PGQ compares the needle with every item, and one of another kind is not
             // comparable (22G04): the walk finds it and raises.
-            return self.walk_in_list(needle, &left, list, items, chunk, row);
+            return self.walk_in_list(&left, items);
         }
         if answers {
             Some(set.answer(&left, |item| self.equals(&left, item) == Some(true)))
         } else {
-            self.walk_in_list(needle, &left, list, items, chunk, row)
+            self.walk_in_list(&left, items)
         }
     }
 
@@ -3235,28 +3046,19 @@ impl ExpressionPredicate {
     /// - Otherwise yields `true` on first match, `false` if none match.
     fn eval_in_operator(
         &self,
-        needle: &FilterExpression,
         left: &Value,
         right: &FilterExpression,
         chunk: &DataChunk,
         row: usize,
     ) -> Option<Value> {
         match self.eval_expr(right, chunk, row)? {
-            Value::List(items) => self.walk_in_list(needle, left, right, &items, chunk, row),
+            Value::List(items) => self.walk_in_list(left, &items),
             _ => None,
         }
     }
 
-    /// `left IN items`, `items` being the value of `right`, item by item.
-    fn walk_in_list(
-        &self,
-        needle: &FilterExpression,
-        left: &Value,
-        right: &FilterExpression,
-        items: &[Value],
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<Value> {
+    /// `left IN items`, item by item.
+    fn walk_in_list(&self, left: &Value, items: &[Value]) -> Option<Value> {
         // Three-valued IN: NULL IN (...) is UNKNOWN, except for an empty
         // list, which no value is in.
         if items.is_empty() {
@@ -3265,49 +3067,20 @@ impl ExpressionPredicate {
         if left.is_null() {
             return Some(Value::Null);
         }
-        // A node or an edge meets only items of its own kind (see
-        // `compare_across_kinds`), item by item as the list's shape types
-        // them. A needle of no known kind is apart from nothing, so no item's
-        // kind is read; only a list value's shape types its items.
-        let needle_kind = self.value_kind(needle, left, chunk, row);
-        let list_shape = match (needle_kind, right) {
-            (OperandKind::Unknown, _) | (_, FilterExpression::List(_)) => LogicalType::Any,
-            _ => self.shape(right, chunk, row),
-        };
         // SQL/PGQ compares the needle with every item (`= ANY`), so an item of another kind raises
         // wherever it stands; a match found before it waits for the end of the list.
         let compares_every_item = self.session_context.language == StatementLanguage::SqlPgq;
         let mut has_null = false;
         let mut found = false;
-        for (position, item) in items.iter().enumerate() {
+        for item in items {
             if item.is_null() {
                 has_null = true;
                 continue;
             }
-            // An item of a list written in the query has the kind of
-            // its expression; one of a list value, its shape's
-            let item_kind = match (needle_kind, right, item) {
-                (_, _, Value::NodeRef(_)) => OperandKind::Node,
-                (_, _, Value::EdgeRef(_)) => OperandKind::Edge,
-                (OperandKind::Unknown, ..) => OperandKind::Unknown,
-                (_, FilterExpression::List(expressions), _) => expressions
-                    .get(position)
-                    .map_or(OperandKind::Unknown, |expression| {
-                        self.operand_kind(expression, chunk, row)
-                    }),
-                _ => OperandKind::of_item(&list_shape, position),
-            };
             // SQL/PGQ's `IN` is `= ANY` (ISO/IEC 9075-2 8.4): an item of another kind is not
             // comparable with the needle (22G04), as for `=`.
-            if self.session_context.language == StatementLanguage::SqlPgq
-                && (needle_kind.apart_from(item_kind)
-                    || super::value_utils::of_two_kinds(left, item))
-            {
-                return self.fail(not_comparable(left, needle_kind, item, item_kind));
-            }
-            // An item of the other kind is not equal to it, in GQL and Cypher.
-            if needle_kind.apart_from(item_kind) {
-                continue;
+            if compares_every_item && super::value_utils::of_two_kinds(left, item) {
+                return self.fail(not_comparable(left, item));
             }
             match self.equals(left, item) {
                 Some(true) if compares_every_item => found = true,
@@ -3780,8 +3553,10 @@ impl ExpressionPredicate {
                 }
             }
             BuiltinFunction::Coalesce => Some(
-                self.coalesce_part(args, chunk, row)
-                    .map_or(Value::Null, |(value, _)| value),
+                args.iter()
+                    .filter_map(|arg| self.eval_expr(arg, chunk, row))
+                    .find(|value| !value.is_null())
+                    .unwrap_or(Value::Null),
             ),
             BuiltinFunction::Exists => {
                 if args.len() != 1 {
@@ -5370,44 +5145,30 @@ impl ExpressionPredicate {
         }
     }
 
-    /// `left op right` of the evaluated operands, for an operator other than
-    /// `IN`, AND, OR and XOR: a node or edge beside a string under `+`, and
-    /// operands of kinds kept apart, are not compared as their ids.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "both operands as expressions (for their kind) and as values, as the binary arm has them"
-    )]
-    fn binary_values(
-        &self,
-        left: &FilterExpression,
-        left_val: &Value,
-        op: BinaryFilterOp,
-        right: &FilterExpression,
-        right_val: &Value,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<Value> {
-        if matches!(op, BinaryFilterOp::Add | BinaryFilterOp::Concat)
-            && let Some(entity) =
-                self.entity_beside_a_string(left, left_val, right, right_val, chunk, row)
-        {
-            return self.fail(OperatorError::wrong_kind(format!(
-                "no {} of {} and a string: {}",
-                if op == BinaryFilterOp::Add {
+    /// `left op right` of two values, for an operator other than `IN`, AND, OR
+    /// and XOR.
+    fn binary_values(&self, left: &Value, op: BinaryFilterOp, right: &Value) -> Option<Value> {
+        match op {
+            BinaryFilterOp::Add | BinaryFilterOp::Concat => {
+                let entity = match (left, right) {
+                    (Value::String(_), Value::NodeRef(_))
+                    | (Value::NodeRef(_), Value::String(_)) => "a node",
+                    (Value::String(_), Value::EdgeRef(_))
+                    | (Value::EdgeRef(_), Value::String(_)) => "an edge",
+                    _ => return self.eval_binary_op(left, op, right),
+                };
+                let joined = if op == BinaryFilterOp::Add {
                     "sum"
                 } else {
                     "concatenation"
-                },
-                entity.name(),
-                binary_text(left_val, op, right_val)
-            )));
+                };
+                self.fail(OperatorError::wrong_kind(format!(
+                    "no {joined} of {entity} and a string: {}",
+                    binary_text(left, op, right)
+                )))
+            }
+            _ => self.eval_binary_op(left, op, right),
         }
-        if let Some((left_kind, right_kind)) =
-            self.kinds_apart(left, left_val, op, right, right_val, chunk, row)
-        {
-            return self.compare_across_kinds(left_val, left_kind, op, right_val, right_kind);
-        }
-        self.eval_binary_op(left_val, op, right_val)
     }
 
     /// `base[index]` of the evaluated `base_val` and `index_val`; `base` is
@@ -5540,21 +5301,6 @@ impl ExpressionPredicate {
         }
     }
 
-    /// The first argument of a `coalesce` that is not null, and its
-    /// position; `None` when every argument is null.
-    fn coalesce_part(
-        &self,
-        args: &[FilterExpression],
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<(Value, usize)> {
-        args.iter().enumerate().find_map(|(index, arg)| {
-            self.eval_expr(arg, chunk, row)
-                .filter(|value| !value.is_null())
-                .map(|value| (value, index))
-        })
-    }
-
     fn eval_unary_op(&self, op: UnaryFilterOp, val: Option<Value>) -> Option<Value> {
         match op {
             UnaryFilterOp::Not => {
@@ -5589,100 +5335,6 @@ impl ExpressionPredicate {
         }
     }
 
-    /// The kinds of the operands of `=`, `<>`, `<`, `<=`, `>` and `>=` when
-    /// they are known to be kept apart (see `OperandKind::apart_from`): a node
-    /// or an edge, which evaluate to their ids, against a value or an entity
-    /// of the other kind. `None` when the comparison runs on the values.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "both operands as expressions (for their kind) and as values, as the binary arm has them"
-    )]
-    fn kinds_apart(
-        &self,
-        left: &FilterExpression,
-        left_val: &Value,
-        op: BinaryFilterOp,
-        right: &FilterExpression,
-        right_val: &Value,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<(OperandKind, OperandKind)> {
-        let comparison = matches!(
-            op,
-            BinaryFilterOp::Eq
-                | BinaryFilterOp::Ne
-                | BinaryFilterOp::Lt
-                | BinaryFilterOp::Le
-                | BinaryFilterOp::Gt
-                | BinaryFilterOp::Ge
-        );
-        // An entity evaluates to its id, an integer, or to its reference: only then can the kinds
-        // differ
-        let may_be_entity = |value: &Value| {
-            matches!(
-                value,
-                Value::Int64(_) | Value::NodeRef(_) | Value::EdgeRef(_)
-            )
-        };
-        if !comparison
-            || left_val.is_null()
-            || right_val.is_null()
-            || !(may_be_entity(left_val) || may_be_entity(right_val))
-        {
-            return None;
-        }
-        let left_kind = self.value_kind(left, left_val, chunk, row);
-        let right_kind = self.value_kind(right, right_val, chunk, row);
-        left_kind
-            .apart_from(right_kind)
-            .then_some((left_kind, right_kind))
-    }
-
-    /// The kind of an operand whose value is `value`: a node or edge
-    /// reference says its own, any other value its expression's (see
-    /// [`operand_kind`](Self::operand_kind)).
-    fn value_kind(
-        &self,
-        expr: &FilterExpression,
-        value: &Value,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> OperandKind {
-        match value {
-            Value::NodeRef(_) => OperandKind::Node,
-            Value::EdgeRef(_) => OperandKind::Edge,
-            _ => self.operand_kind(expr, chunk, row),
-        }
-    }
-
-    /// The kind of the node or edge that a `+` or a `||` joins to a string, on either side: it
-    /// evaluates to its id, an integer, or (taken from a path, `nodes(p)[0]`) to its record,
-    /// a map, which the operator would write as text, so only its shape tells it apart;
-    /// `None` for any other operands.
-    fn entity_beside_a_string(
-        &self,
-        left: &FilterExpression,
-        left_val: &Value,
-        right: &FilterExpression,
-        right_val: &Value,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<OperandKind> {
-        let beside = match (left_val, right_val) {
-            (Value::String(_), Value::NodeRef(_)) | (Value::NodeRef(_), Value::String(_)) => {
-                return Some(OperandKind::Node);
-            }
-            (Value::String(_), Value::EdgeRef(_)) | (Value::EdgeRef(_), Value::String(_)) => {
-                return Some(OperandKind::Edge);
-            }
-            (Value::String(_), Value::Map(_)) => right,
-            (Value::Map(_), Value::String(_)) => left,
-            _ => return None,
-        };
-        let kind = self.operand_kind(beside, chunk, row);
-        matches!(kind, OperandKind::Node | OperandKind::Edge).then_some(kind)
-    }
-
     /// The error of `||` of operands it does not join (only strings, and a list with a list):
     /// invalid value type (22G12). A string beside a value a cast writes as text (a number, a
     /// boolean, a temporal value or a duration) names the cast that keeps its text:
@@ -5715,79 +5367,6 @@ impl ExpressionPredicate {
         OperatorError::wrong_kind(format!(
             "{text}; write CAST(x AS {string}) to join its text"
         ))
-    }
-
-    /// A comparison between operands of kinds kept apart: `=` is false and
-    /// `<>` true in GQL and Cypher (ISO/IEC 39075 19.3 General Rule 2 a i
-    /// with universal comparison, and openCypher). SQL/PGQ's comparands must
-    /// be comparable, for `=` and `<>` too (ISO/IEC 9075-2 8.2 Syntax Rule 3),
-    /// so there every operator fails as not comparable (22G04), as a
-    /// comparison of two values of different kinds does. The ordering
-    /// operators are null in Cypher, and in GQL still fail as not comparable
-    /// until a value can hold a node or an edge. A null never gets here: a
-    /// comparison with one is unknown.
-    fn compare_across_kinds(
-        &self,
-        left: &Value,
-        left_kind: OperandKind,
-        op: BinaryFilterOp,
-        right: &Value,
-        right_kind: OperandKind,
-    ) -> Option<Value> {
-        match op {
-            _ if self.session_context.language == StatementLanguage::SqlPgq => {
-                self.fail(not_comparable(left, left_kind, right, right_kind))
-            }
-            BinaryFilterOp::Eq => Some(Value::Bool(false)),
-            BinaryFilterOp::Ne => Some(Value::Bool(true)),
-            _ if self.follows_opencypher() => None,
-            _ => self.fail(not_comparable(left, left_kind, right, right_kind)),
-        }
-    }
-
-    /// What a comparison operand is: a node or an edge by its shape (they
-    /// evaluate to their ids), a value by the form of its expression (a
-    /// literal, a property, arithmetic, a sign, or a function that gives a
-    /// value, such as `id()`), and otherwise unknown: a column whose type is
-    /// lost (after `collect()`, a list value) may hold either.
-    fn operand_kind(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> OperandKind {
-        if matches!(expr, FilterExpression::Literal(value) if !value.is_null()) {
-            return OperandKind::Value;
-        }
-        match OperandKind::of_shape(&self.shape(expr, chunk, row)) {
-            OperandKind::Unknown => {}
-            entity => return entity,
-        }
-        match expr {
-            FilterExpression::Literal(value) if !value.is_null() => OperandKind::Value,
-            FilterExpression::Property { .. } => OperandKind::Value,
-            FilterExpression::Binary {
-                op:
-                    BinaryFilterOp::Add
-                    | BinaryFilterOp::Sub
-                    | BinaryFilterOp::Mul
-                    | BinaryFilterOp::Div
-                    | BinaryFilterOp::Mod
-                    | BinaryFilterOp::Concat,
-                ..
-            } => OperandKind::Value,
-            FilterExpression::Unary {
-                op: UnaryFilterOp::Neg | UnaryFilterOp::Pos,
-                ..
-            } => OperandKind::Value,
-            FilterExpression::FunctionCall {
-                function:
-                    BuiltinFunction::Id
-                    | BuiltinFunction::ElementId
-                    | BuiltinFunction::Type
-                    | BuiltinFunction::Size
-                    | BuiltinFunction::ToString
-                    | BuiltinFunction::ToInteger
-                    | BuiltinFunction::ToFloat,
-                ..
-            } => OperandKind::Value,
-            _ => OperandKind::Unknown,
-        }
     }
 
     /// Whether one operand is a NaN float and the other a number.
@@ -5906,13 +5485,6 @@ impl ExpressionPredicate {
             // Two nodes, or two edges, by id, as the ids of two plain columns compare.
             (Value::NodeRef(a), Value::NodeRef(b)) => Some(a.cmp(b) as i32),
             (Value::EdgeRef(a), Value::EdgeRef(b)) => Some(a.cmp(b) as i32),
-            // A reference and a bare id (see `value_utils::equals`).
-            (Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id)), Value::Int64(other)) => {
-                Some(i128::from(*id).cmp(&i128::from(*other)) as i32)
-            }
-            (Value::Int64(other), Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id))) => {
-                Some(i128::from(*other).cmp(&i128::from(*id)) as i32)
-            }
             // False is below true (ISO/IEC 39075 19.3).
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b) as i32),
             // NaN is neither less nor greater than anything (IEEE).
@@ -5951,12 +5523,7 @@ impl ExpressionPredicate {
         if self.session_context.language == StatementLanguage::SqlPgq
             && super::value_utils::of_two_kinds(left, right)
         {
-            self.fail(not_comparable(
-                left,
-                OperandKind::Value,
-                right,
-                OperandKind::Value,
-            ));
+            self.fail(not_comparable(left, right));
             return None;
         }
         super::value_utils::order_beyond_kind(left, right, self.across_kinds())
@@ -9090,8 +8657,9 @@ mod tests {
     }
 
     /// A node or edge reference compares as the node or edge of a plain column does: two of one
-    /// kind by id, a node and an edge not equal, and `<` across kinds null in Cypher and not
-    /// comparable (22G04) in GQL; SQL/PGQ raises that for `=` and `<>` too.
+    /// kind by id, a node and an edge not equal, and `<` across kinds by the order across kinds in
+    /// GQL, null in Cypher and not comparable (22G04) in SQL/PGQ, which raises that for `=` and
+    /// `<>` too.
     #[test]
     fn a_reference_compares_as_its_node_or_edge() {
         use grafeo_common::types::{EdgeId, NodeId};
@@ -9125,7 +8693,6 @@ mod tests {
             (Value::String("a".into()), edge(1)),
         ] {
             for (language, less, equal, not_equal) in [
-                (StatementLanguage::Gql, &raises, &no, &yes),
                 (StatementLanguage::Cypher, &null, &no, &yes),
                 (StatementLanguage::SqlPgq, &raises, &raises, &raises),
             ] {
@@ -9141,6 +8708,22 @@ mod tests {
                 }
                 assert_eq!(&eval(BinaryFilterOp::Eq), equal, "{label}");
                 assert_eq!(&eval(BinaryFilterOp::Ne), not_equal, "{label}");
+            }
+            // GQL: by the order across kinds, whatever the ids are
+            let less = super::super::value_utils::compare_values_total(&left, &right).is_lt();
+            for (op, holds) in [
+                (BinaryFilterOp::Lt, less),
+                (BinaryFilterOp::Le, less),
+                (BinaryFilterOp::Gt, !less),
+                (BinaryFilterOp::Ge, !less),
+                (BinaryFilterOp::Eq, false),
+                (BinaryFilterOp::Ne, true),
+            ] {
+                assert_eq!(
+                    eval_in(StatementLanguage::Gql, left.clone(), op, right.clone()),
+                    Ok(Some(Value::Bool(holds))),
+                    "{left:?} {op:?} {right:?}"
+                );
             }
         }
     }
@@ -10282,7 +9865,9 @@ mod text_fn_tests {
         let mut index = InvertedIndex::new(BM25Config::default());
         index.insert(n1, "rust graph database engine");
         index.insert(n2, "python web framework");
-        store.add_text_index("Article", "body", Arc::new(RwLock::new(index)));
+        store
+            .add_text_index("Article", "body", Arc::new(RwLock::new(index)))
+            .unwrap();
 
         (store, n1, n2)
     }

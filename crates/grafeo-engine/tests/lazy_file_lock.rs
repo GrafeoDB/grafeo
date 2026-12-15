@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use grafeo_common::types::{ReadView, Value};
 use grafeo_core::graph::GraphStore;
+use grafeo_core::graph::rowgroup::RowGroupStore;
 use grafeo_engine::GrafeoDB;
 
 /// The names the fixture holds, sorted.
@@ -39,6 +40,15 @@ fn assert_locked(path: &Path, held: &str) {
         Ok(_) => panic!("{held}: a second open succeeded"),
         Err(error) => assert!(error.to_string().contains("locked"), "{held}: {error}"),
     }
+}
+
+/// No part is in memory: the open left them on file, so the next read goes through it.
+fn assert_on_file(store: &RowGroupStore) {
+    let parts = store.part_refs();
+    assert!(
+        !parts.is_empty() && parts.iter().all(|part| !part.resident),
+        "{parts:?}"
+    );
 }
 
 /// The names in `rows`, sorted.
@@ -73,7 +83,7 @@ fn a_held_session_keeps_the_file_locked_past_a_drop() {
     let store = db.store().unwrap();
     drop(db);
     assert_locked(&path, "a session and a store");
-    assert!(store.drop_clean_parts() > 0, "the parts go to the file");
+    assert_on_file(&store);
     drop(store);
     assert_locked(&path, "a session");
 
@@ -100,7 +110,7 @@ fn a_held_snapshot_keeps_the_file_locked_past_close() {
     let view = snapshot.view();
     drop(snapshot);
     db.close().unwrap();
-    assert!(store.drop_clean_parts() > 0, "the parts go to the file");
+    assert_on_file(&store);
     drop(store);
     assert_locked(&path, "a snapshot's store");
 
@@ -129,7 +139,7 @@ fn a_held_store_keeps_the_file_locked_past_close() {
     let store = db.store().unwrap();
     db.close().unwrap();
     assert_locked(&path, "a store");
-    assert!(store.drop_clean_parts() > 0, "the parts go to the file");
+    assert_on_file(&store);
     let persons = store.nodes_by_label("Person", ReadView::latest()).unwrap();
     assert_eq!(persons.len(), NAMES.len(), "a cold read through the file");
     assert_locked(&path, "a store after its read");

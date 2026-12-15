@@ -8,6 +8,7 @@ use super::lexer::{Lexer, Token, TokenKind};
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
 };
+use grafeo_common::types::rdf::{resolve_iri, unescape_iri};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 
 /// SPARQL Parser.
@@ -26,6 +27,8 @@ pub struct Parser<'a> {
     /// The prefixes in scope: the predefined ones ([`PREDEFINED_PREFIXES`])
     /// and those the query declared so far.
     prefixes: std::collections::HashSet<String>,
+    /// The base IRI the prologue declared last.
+    base: Option<Iri>,
     /// Whether the parser is reading a `PREFIX` declaration, whose name is
     /// not a use of the prefix.
     declaring_prefix: bool,
@@ -77,6 +80,7 @@ impl<'a> Parser<'a> {
                 .iter()
                 .map(|(prefix, _)| (*prefix).to_string())
                 .collect(),
+            base: None,
             declaring_prefix: false,
             undeclared: None,
         }
@@ -102,8 +106,7 @@ impl<'a> Parser<'a> {
     ///
     /// Returns an error if the input contains invalid or unexpected SPARQL syntax.
     pub fn parse(&mut self) -> Result<Query> {
-        let base = self.parse_base()?;
-        let prefixes = self.parse_prefixes()?;
+        let prefixes = self.parse_prologue()?;
         let query_form = self.parse_query_form()?;
 
         if self.current.kind != TokenKind::Eof {
@@ -123,7 +126,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Query {
-            base,
+            base: self.base.take(),
             prefixes,
             query_form,
         })
@@ -131,19 +134,15 @@ impl<'a> Parser<'a> {
 
     // ==================== Prologue ====================
 
-    fn parse_base(&mut self) -> Result<Option<Iri>> {
-        if self.current.kind == TokenKind::Base {
-            self.advance();
-            let iri = self.expect_iri()?;
-            Ok(Some(iri))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn parse_prefixes(&mut self) -> Result<Vec<PrefixDeclaration>> {
+    /// The `BASE` and `PREFIX` declarations, in any order (SPARQL 1.1 rule
+    /// [4]). A declaration's IRI resolves against the base before it.
+    fn parse_prologue(&mut self) -> Result<Vec<PrefixDeclaration>> {
         let mut prefixes = Vec::new();
-        while self.current.kind == TokenKind::Prefix {
+        while matches!(self.current.kind, TokenKind::Base | TokenKind::Prefix) {
+            if self.take(TokenKind::Base) {
+                self.base = Some(self.parse_iri()?);
+                continue;
+            }
             self.declaring_prefix = true;
             self.advance();
             self.declaring_prefix = false;
@@ -960,8 +959,22 @@ impl<'a> Parser<'a> {
             let expr = self.parse_expression()?;
             self.expect(TokenKind::RightParen)?;
             Ok(expr)
+        } else if self.starts_call() {
+            self.parse_call("a FILTER or HAVING")
         } else {
-            self.parse_built_in_call()
+            Err(self.error("expected expression"))
+        }
+    }
+
+    /// Parses a condition that is a built-in call (`STR(?x)`) or a function
+    /// call (`xsd:double(?price)`); `clause` names its clause in the error.
+    fn parse_call(&mut self, clause: &str) -> Result<Expression> {
+        match self.parse_primary_expression()? {
+            Expression::Iri(_) => Err(self.error(&format!(
+                "{clause} condition is a bracketed expression or a function call (in GROUP BY \
+                 and ORDER BY also a variable), not an IRI"
+            ))),
+            call => Ok(call),
         }
     }
 
@@ -1556,7 +1569,10 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::By)?;
 
         let mut conditions = Vec::new();
-        while self.current.kind == TokenKind::Variable || self.current.kind == TokenKind::LeftParen
+        while matches!(
+            self.current.kind,
+            TokenKind::Variable | TokenKind::LeftParen
+        ) || self.starts_call()
         {
             conditions.push(self.parse_group_condition()?);
         }
@@ -1586,8 +1602,7 @@ impl<'a> Parser<'a> {
             let name = self.expect_variable_name()?;
             Ok(GroupCondition::Variable(name))
         } else {
-            let expr = self.parse_built_in_call()?;
-            Ok(GroupCondition::BuiltInCall(expr))
+            Ok(GroupCondition::BuiltInCall(self.parse_call("a GROUP BY")?))
         }
     }
 
@@ -1596,7 +1611,11 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance();
-        Ok(Some(self.parse_constraint()?))
+        // One or more constraints (SPARQL 1.1 rule [21]), which all hold.
+        self.parse_balanced_chain(BinaryOperator::And, Self::parse_constraint, |parser| {
+            parser.current.kind == TokenKind::LeftParen || parser.starts_call()
+        })
+        .map(Some)
     }
 
     fn parse_order_by(&mut self) -> Result<Option<Vec<OrderCondition>>> {
@@ -1629,17 +1648,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RightParen)?;
                 (expr, SortDirection::Ascending)
             } else if self.starts_call() {
-                // A Constraint (SPARQL 1.1 rule [24]): a built-in call
-                // (`STR(?x)`) or a function call (`xsd:double(?price)`).
-                match self.parse_primary_expression()? {
-                    Expression::Iri(_) => {
-                        return Err(self.error(
-                            "an ORDER BY condition is a variable, a bracketed expression or a \
-                             function call, not an IRI",
-                        ));
-                    }
-                    call => (call, SortDirection::Ascending),
-                }
+                (self.parse_call("an ORDER BY")?, SortDirection::Ascending)
             } else {
                 break;
             };
@@ -1686,40 +1695,41 @@ impl<'a> Parser<'a> {
 
     fn parse_conditional_or_expression(&mut self) -> Result<Expression> {
         self.parse_balanced_chain(
-            TokenKind::OrOp,
             BinaryOperator::Or,
             Self::parse_conditional_and_expression,
+            |parser| parser.take(TokenKind::OrOp),
         )
     }
 
     fn parse_conditional_and_expression(&mut self) -> Result<Expression> {
-        self.parse_balanced_chain(
-            TokenKind::AndOp,
-            BinaryOperator::And,
-            Self::parse_value_logical,
-        )
+        self.parse_balanced_chain(BinaryOperator::And, Self::parse_value_logical, |parser| {
+            parser.take(TokenKind::AndOp)
+        })
     }
 
-    /// Parses `operand` joined by `token`, an associative operator, into a
-    /// balanced tree of `operator` (see [`Nesting::join_balanced`]): a chain
-    /// of any length stays shallow.
+    /// Parses each `operand` while there is `another`, which takes the token
+    /// between two if they have one, and joins them by `operator`, which is
+    /// associative, into a balanced tree (see [`Nesting::join_balanced`]): a
+    /// chain of any length stays shallow.
     fn parse_balanced_chain(
         &mut self,
-        token: TokenKind,
         operator: BinaryOperator,
         operand: fn(&mut Self) -> Result<Expression>,
+        another: fn(&mut Self) -> bool,
     ) -> Result<Expression> {
         let chain = self.begin_chain();
         let first = operand(self)?;
-        if self.current.kind != token {
+        if !another(self) {
             self.end_chain(chain);
             return Ok(first);
         }
         let mut operands = vec![(first, self.nesting.take_operand())];
-        while self.current.kind == token {
-            self.advance();
+        loop {
             let next = operand(self)?;
             operands.push((next, self.nesting.take_operand()));
+            if !another(self) {
+                break;
+            }
         }
         let tree = self
             .nesting
@@ -2451,6 +2461,7 @@ impl<'a> Parser<'a> {
 
     // ==================== IRIs ====================
 
+    /// The IRI written between `<` and `>`, resolved against the base IRI.
     fn parse_iri(&mut self) -> Result<Iri> {
         if self.current.kind != TokenKind::Iri {
             return Err(self.error("expected IRI"));
@@ -2461,14 +2472,17 @@ impl<'a> Parser<'a> {
         // are one IRI, as the N-Triples and Turtle loaders read them. The
         // lexer took only escapes with all their digits, so what can still
         // fail is a code point that is no character.
-        let iri = grafeo_common::types::rdf::unescape_iri(&text[1..text.len() - 1])
+        let iri = unescape_iri(&text[1..text.len() - 1])
             .map_err(|_| {
                 let reason = "an escape that spells no Unicode scalar value (a surrogate, or above U+10FFFF)";
                 self.error(&format!("the IRI {text} has {reason}"))
             })?
             .into_owned();
         self.advance();
-        Ok(Iri::new(iri))
+        Ok(match &self.base {
+            Some(base) => Iri::new(resolve_iri(base.as_str(), &iri)),
+            None => Iri::new(iri),
+        })
     }
 
     fn parse_prefixed_iri(&mut self) -> Result<Iri> {
@@ -2516,6 +2530,15 @@ impl<'a> Parser<'a> {
                 self.undeclared = Some(self.current.clone());
             }
         }
+    }
+
+    /// Whether the current token is a `kind`, which is then read.
+    fn take(&mut self, kind: TokenKind) -> bool {
+        let taken = self.current.kind == kind;
+        if taken {
+            self.advance();
+        }
+        taken
     }
 
     fn expect(&mut self, kind: TokenKind) -> Result<()> {
@@ -2815,6 +2838,17 @@ mod tests {
             PropertyPath::OneOrMore(Box::new(PropertyPath::Predicate(Iri::new("urn:p"))))
         );
         assert_eq!(term, TripleTerm::Literal(number("1", "integer")));
+    }
+
+    /// A HAVING of any number of constraints is a shallow tree, which the stages after the
+    /// parser (and the drop of the query) recurse into.
+    #[test]
+    fn a_having_of_many_constraints_stays_shallow() {
+        let query = format!(
+            "SELECT ?s WHERE {{}} GROUP BY ?s HAVING {}",
+            "(?s > 1) ".repeat(50_000)
+        );
+        Parser::new(&query).parse().unwrap();
     }
 
     /// An operand followed by a signed number is a sum or a difference (grammar [116]), with or
@@ -3376,6 +3410,34 @@ mod tests {
             result.is_ok(),
             "Bare duplicate variables parse; rejection is deferred to the engine"
         );
+    }
+
+    // --- Names follow VARNAME and BLANK_NODE_LABEL (SPARQL 1.1 sec 19.8) ---
+
+    /// A variable takes letters of the name grammar outside ASCII, but no other character,
+    /// no `-` and no leading `\u{b7}`; a blank node label no leading `-` or `\u{b7}`.
+    #[test]
+    fn names_take_only_the_characters_of_their_grammar() {
+        for query in [
+            "SELECT ?na\u{ef}ef ?\u{540d} ?x\u{b7}1 ?a\u{203f}b WHERE { ?na\u{ef}ef ?p ?\u{540d} }",
+            "SELECT ?1a WHERE { ?1a ?p ?o }",
+            "SELECT * WHERE { _:\u{e9}\u{e9}n ?p _:a-b.c . _:1a ?p ?o }",
+        ] {
+            parse(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        }
+        for query in [
+            "SELECT ?a\u{d7}b WHERE { ?s ?p ?o }",
+            "SELECT ?x\u{2192} WHERE { ?s ?p ?o }",
+            "SELECT ?\u{b7}a WHERE { ?s ?p ?o }",
+            "SELECT ?a-b WHERE { ?s ?p ?o }",
+            "SELECT * WHERE { _:-a ?p ?o }",
+            "SELECT * WHERE { _:\u{b7}a ?p ?o }",
+            "SELECT * WHERE { _:a\u{d7} ?p ?o }",
+            "SELECT $\u{b7}a WHERE { ?s ?p ?o }",
+            "SELECT $ WHERE { ?s ?p ?o }",
+        ] {
+            assert!(parse(query).is_err(), "{query}");
+        }
     }
 
     // --- AS targets must not be in scope in WHERE (SPARQL 1.1 sec 18.2.1) ---

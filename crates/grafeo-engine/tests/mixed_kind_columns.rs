@@ -3,7 +3,6 @@
 //! `+` of nodes and plain values) gives each row the type of the part it
 //! took: a node where the row took the node, the plain value where it took
 //! that. It gave every row plain values, so a node came back as its id.
-//! An ORDER BY still gives such a node as an untyped map.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main mixed_kind_columns::
@@ -12,7 +11,6 @@
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
 use grafeo_common::types::{LogicalType, PropertyKey, Value};
-use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::database::QueryResult;
 use grafeo_engine::{Config, GrafeoDB};
 
@@ -389,8 +387,9 @@ fn more_forms_give_each_row_its_part() {
 
 /// A comparison of an item taken from a mixed list by a computed index
 /// compares the item, not its id, by each language's rule for a node against
-/// a number: `=` is false in both; `<` is null in Cypher (openCypher) and
-/// raises values not comparable (22G04) in GQL.
+/// a number: `=` is false in both; `<` is null in Cypher (openCypher) and, in
+/// GQL, true: a node is below every number (ISO/IEC 39075 19.3 General Rule 2
+/// with GA04).
 #[test]
 fn a_comparison_of_a_mixed_item_compares_the_item() {
     let db = three_edges();
@@ -404,27 +403,10 @@ fn a_comparison_of_a_mixed_item_compares_the_item() {
     let result = run(
         &db,
         "gql",
-        "MATCH (a:A {n: 3}) LET i = toInteger('0') RETURN [a, 1][i] = id(a) AS eq",
+        "MATCH (a:A {n: 3}) LET i = toInteger('0') \
+         RETURN [a, 1][i] = id(a) AS eq, [a, 1][i] < id(a) - 1 AS lt",
     );
-    assert_eq!(result.rows()[0], [Value::Bool(false)]);
-    let error = db
-        .execute("MATCH (a:A {n: 3}) LET i = toInteger('0') RETURN [a, 1][i] < id(a) + 1 AS lt")
-        .expect_err("GQL orders a node against a number");
-    assert_eq!(GqlStatus::from(&error).as_str(), "22G04", "{error}");
-}
-
-/// A strict expected failure that pins what happens instead: `observed`
-/// must be `wrong`, the outcome until `issue` fixes it. When it is `right`
-/// the test fails so the mark is removed, and so does any other outcome.
-fn xfail<T: PartialEq + std::fmt::Debug>(spec: &str, issue: &str, observed: T, right: T, wrong: T) {
-    assert_ne!(
-        observed, right,
-        "XPASS: {spec} ({issue}) holds now; remove the xfail"
-    );
-    assert_eq!(
-        observed, wrong,
-        "{spec} ({issue}): neither the known outcome nor the right one"
-    );
+    assert_eq!(result.rows()[0], [Value::Bool(false), Value::Bool(true)]);
 }
 
 /// A cell as its type and value say it: the type, then `map n=3` for a map
@@ -488,28 +470,20 @@ fn a_mixed_value_keeps_its_kind_wherever_it_is_passed_on() {
     }
 }
 
-/// What is still wrong: an ORDER BY gives the nodes of a mixed column as maps
-/// of no node type (the sort keeps one type per column).
+/// An ORDER BY keeps each row's type: the sort runs on references, and RETURN
+/// makes the records of the sorted rows.
 #[test]
-fn an_order_by_of_a_mixed_column_keeps_its_known_outcome() {
+fn an_order_by_of_a_mixed_column_keeps_the_rows_types() {
     let db = three_edges();
-    let cells = |of: &str| {
-        let mut cells = vec![format!("Any {}", int(1))];
-        cells.extend([3, 5].map(|n| format!("{of} map n={:?}", Value::Int64(n))));
-        cells
-    };
+    let mut expected = vec![format!("Any {}", int(1))];
+    expected.extend([3, 5].map(|n| format!("Node map n={:?}", Value::Int64(n))));
     for language in ["gql", "cypher"] {
-        xfail(
-            "a value of a mixed RETURN column keeps its type through ORDER BY",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
-                "MATCH (a:A) RETURN a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
-                 ORDER BY k DESC",
-            )),
-            cells("Node"),
-            cells("Any"),
+        let query = "MATCH (a:A) RETURN a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
+                     ORDER BY k DESC";
+        assert_eq!(
+            typed_cells(&run(&db, language, query)),
+            expected,
+            "{language}"
         );
     }
 }

@@ -15,7 +15,7 @@ use grafeo_common::utils::error::Result;
 
 use crate::execution::operators::value_utils::ValueKinds;
 use crate::graph::lpg::CompareOp;
-use crate::graph::rowgroup::Bound;
+use crate::graph::rowgroup::{Bound, RangeWalk};
 use crate::graph::traits::compare_for_range;
 
 use super::{
@@ -455,9 +455,8 @@ impl PointView {
                 // The value tags seen: one value of each is decoded for its kind.
                 let (mut tags, mut kinds) = (0_u32, ValueKinds::default());
                 // The bound widens as a thawed column's would, until values do
-                // not order; `extremes` holds its witnesses' values, least first.
-                let mut bound = Bound::Empty;
-                let mut extremes = [Value::Null, Value::Null];
+                // not order.
+                let mut walk = RangeWalk::default();
                 for index in 0..count {
                     if index % step == 0 {
                         starts.push(pos);
@@ -467,7 +466,7 @@ impl PointView {
                     // A tag past the set's bits is read as new each time.
                     let tag = 1_u32.checked_shl(u32::from(data[start]));
                     let new_kind = tag.is_none_or(|tag| tags & tag == 0);
-                    if !new_kind && bound == Bound::Any {
+                    if !new_kind && walk.bound() == Bound::Any {
                         continue;
                     }
                     let value = decode_value(data, &mut start.clone())
@@ -476,29 +475,14 @@ impl PointView {
                         tags |= tag.unwrap_or(0);
                         kinds = kinds.union(ValueKinds::of(&value));
                     }
-                    let least = match bound {
-                        Bound::Range { min, .. } => min,
-                        Bound::Empty | Bound::Any => None,
-                    };
-                    bound = bound.widened_by(start, |_, witness| {
-                        let extreme = &extremes[usize::from(Some(witness) != least)];
-                        compare_for_range(&value, extreme)
-                    });
-                    if let Bound::Range { min, max } = bound {
-                        if min == Some(start) {
-                            extremes[0] = value.clone();
-                        }
-                        if max == Some(start) {
-                            extremes[1] = value;
-                        }
-                    }
+                    walk.take(start, value);
                 }
                 Body::Values {
                     data: data.clone(),
                     starts: starts.into_boxed_slice(),
                     step,
                     kinds,
-                    bound,
+                    bound: walk.bound(),
                 }
             }
         };

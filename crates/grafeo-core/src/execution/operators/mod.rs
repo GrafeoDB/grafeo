@@ -95,7 +95,7 @@ pub use factorized_filter::{
     FactorizedPredicate, OrPredicate, PropertyPredicate,
 };
 pub use filter::{
-    BinaryFilterOp, ChosenPart, ExpressionPredicate, FilterExpression, FilterOperator, LazyValue,
+    BinaryFilterOp, ExpressionPredicate, FilterExpression, FilterOperator, LazyValue,
     ListPredicateKind, PatternCache, Predicate, SessionContext, StatementClock, UnaryFilterOp,
 };
 pub use functions::{
@@ -106,8 +106,8 @@ pub use horizontal_aggregate::{EntityKind, HorizontalAggregateOperator};
 pub use in_set::InSet;
 pub use intersect_expand::{IntersectExpandOperator, IntersectSide};
 pub use join::{
-    CompatibleCondition, EqualityCondition, HashJoinOperator, HashKey, JoinCondition, JoinType,
-    JoinedRowCondition, NestedLoopJoinOperator,
+    BothBindCondition, CompatibleCondition, EqualityCondition, HashJoinOperator, HashKey,
+    JoinCondition, JoinType, JoinedRowCondition, NestedLoopJoinOperator,
 };
 pub use key_column_scan::{KeyColumnChecks, KeyColumnIndexes, KeyColumnScanOperator};
 pub use label_count::LabelCountOperator;
@@ -118,15 +118,14 @@ pub use map_collect::MapCollectOperator;
 pub use merge::{MergeConfig, MergeOperator, MergeRelationshipConfig, MergeRelationshipOperator};
 pub use mutation::{
     AddLabelOperator, ConstraintValidator, CreateEdgeOperator, CreateNodeOperator, CreateOperator,
-    CreateStep, DeleteEdgeOperator, DeleteNodeOperator, PropertySource, RemoveLabelOperator,
-    SetPropertyOperator,
+    CreateStep, DeleteOperator, PropertySource, RemoveLabelOperator, SetPropertyOperator,
 };
 pub use node_seek::{
     NodeSeekOperator, SeekKey, find_indexed_as_compared, find_through_label_indexes,
 };
 pub use parameter_scan::{ParameterScanOperator, ParameterState};
 pub use path_expansions::{DEFAULT_PATH_EXPANSION_LIMIT, PathExpansions};
-pub use project::{EntityValue, ProjectExpr, ProjectOperator};
+pub use project::{EntityValue, ProjectExpr, ProjectOperator, SortedProjectPushOperator};
 pub use push::{
     AggregatePushOperator, DistinctMaterializingOperator, DistinctPushOperator, FilterPushOperator,
     LimitPushOperator, ProjectPushOperator, SkipLimitPushOperator, SkipPushOperator,
@@ -704,6 +703,12 @@ pub trait Operator: Send + Sync {
 
     /// Returns a name for debugging/explain output.
     fn name(&self) -> &'static str;
+
+    /// The name PROFILE shows: [`name`](Self::name), except for an operator
+    /// that runs as a part of another.
+    fn profile_name(&self) -> &'static str {
+        self.name()
+    }
 
     /// What PROFILE shows of a choice the operator made while it ran (a join
     /// that chose to hash, and after how many rows); `None` for an operator

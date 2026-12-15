@@ -242,6 +242,115 @@ tests:
         - [Alix, Amsterdam]
         - [Vincent, Paris]
 
+  # VALUES after a pattern joins as VALUES before it: a row binds what the
+  # pattern does not, and an UNDEF is compatible with any value (18.3).
+  - name: values_with_undef_after_a_pattern_binds_its_other_variables
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> <http://ex.org/name> "Alix" .
+          <http://ex.org/alix> <http://ex.org/score> 3.5 .
+          <http://ex.org/gus> <http://ex.org/name> "Gus" .
+          <http://ex.org/gus> <http://ex.org/score> 7 .
+        }
+    query: |
+      SELECT ?name ?b ?c WHERE {
+        ?s <http://ex.org/name> ?name .
+        ?s <http://ex.org/score> ?b .
+        VALUES (?b ?c) { (3.5 1) (UNDEF 2) }
+      } ORDER BY ?c ?name
+    expect:
+      ordered: true
+      rows:
+        - [Alix, 3.5, 1]
+        - [Alix, 3.5, 2]
+        - [Gus, 7, 2]
+
+  - name: values_with_undef_after_a_pattern_gives_the_rows_values_first_gives
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> <http://ex.org/name> "Alix" .
+          <http://ex.org/alix> <http://ex.org/score> 3.5 .
+          <http://ex.org/gus> <http://ex.org/name> "Gus" .
+          <http://ex.org/gus> <http://ex.org/score> 7 .
+        }
+    query: |
+      SELECT ?name ?b ?c WHERE {
+        VALUES (?b ?c) { (3.5 1) (UNDEF 2) }
+        ?s <http://ex.org/name> ?name .
+        ?s <http://ex.org/score> ?b .
+      } ORDER BY ?c ?name
+    expect:
+      ordered: true
+      rows:
+        - [Alix, 3.5, 1]
+        - [Alix, 3.5, 2]
+        - [Gus, 7, 2]
+
+  # A join compares terms, not values: 7 and 7.0 are two terms (18.3).
+  - name: values_with_undef_after_a_pattern_compares_terms
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/gus> <http://ex.org/name> "Gus" .
+          <http://ex.org/gus> <http://ex.org/score> 7 .
+        }
+    query: |
+      SELECT ?name ?c WHERE {
+        ?s <http://ex.org/name> ?name .
+        ?s <http://ex.org/score> ?b .
+        VALUES (?b ?c) { (7.0 1) (UNDEF 2) }
+      }
+    expect:
+      rows:
+        - [Gus, 2]
+
+  # When the pattern binds every VALUES variable, an entry matches by term and an UNDEF
+  # row keeps every solution: Gus is compatible with both rows of `{ 7 UNDEF }`.
+  - name: values_with_undef_after_a_pattern_that_binds_its_variable
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> <http://ex.org/name> "Alix" .
+          <http://ex.org/alix> <http://ex.org/score> 3.5 .
+          <http://ex.org/gus> <http://ex.org/name> "Gus" .
+          <http://ex.org/gus> <http://ex.org/score> 7 .
+        }
+    query: |
+      SELECT ?name WHERE {
+        ?s <http://ex.org/name> ?name .
+        ?s <http://ex.org/score> ?b .
+        VALUES ?b { 7.0 UNDEF }
+      } ORDER BY ?name
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: values_with_undef_after_a_pattern_keeps_a_solution_per_compatible_row
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> <http://ex.org/name> "Alix" .
+          <http://ex.org/alix> <http://ex.org/score> 3.5 .
+          <http://ex.org/gus> <http://ex.org/name> "Gus" .
+          <http://ex.org/gus> <http://ex.org/score> 7 .
+        }
+    query: |
+      SELECT ?name WHERE {
+        ?s <http://ex.org/name> ?name .
+        ?s <http://ex.org/score> ?b .
+        VALUES ?b { 7 UNDEF }
+      } ORDER BY ?name
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Gus]
+
   - name: values_restricting_join_results
     setup:
       - |

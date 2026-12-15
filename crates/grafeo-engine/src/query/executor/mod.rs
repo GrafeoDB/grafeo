@@ -21,7 +21,7 @@ use grafeo_core::execution::memory::HeapColumns;
 use grafeo_core::execution::operators::{Operator, OperatorError, ReadCounter, WriteCounter};
 use grafeo_core::execution::{
     DataChunk, OperatorMemory, OperatorMemoryContext, Pipeline, Sink, current_operator_memory,
-    deadline,
+    deadline, warnings,
 };
 
 /// Executes a physical operator tree and collects results.
@@ -139,7 +139,7 @@ impl Executor {
             result.rows_scanned = Some(counter.get());
         }
         if let Some(sink) = &self.warnings {
-            result.warnings = sink.raised().to_query_warnings();
+            result.warnings = sink.to_query_warnings();
         }
         result
     }
@@ -215,6 +215,7 @@ impl Executor {
         let source = Box::new(OperatorSource::new(source));
         let mut pipeline = Pipeline::new(source, push_ops, Box::new(sink));
         pipeline.set_deadline(self.deadline);
+        let _warnings = self.warnings.clone().map(warnings::enter);
         pipeline
             .execute()
             .map_err(|error| self.operator_error(error))?;
@@ -244,6 +245,7 @@ impl Executor {
         let mut collected = 0;
         // The operators check the deadline in their own loops too.
         let _deadline = deadline::enter(self.deadline);
+        let _warnings = self.warnings.clone().map(warnings::enter);
 
         while collected < limit {
             self.check_deadline()?;

@@ -228,6 +228,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::Desc
                     | TokenKind::Limit
                     | TokenKind::Skip
+                    | TokenKind::Offset
                     | TokenKind::With
                     | TokenKind::Optional
                     | TokenKind::Null
@@ -1785,10 +1786,7 @@ impl<'a> Parser<'a> {
                 || self.current.kind == TokenKind::PipePlusPipe
             {
                 if self.current.kind != first_op {
-                    return Err(self.error(
-                        "Cannot mix '|' (set union) and '|+|' (multiset union) in the same \
-                         alternation; use one operator consistently",
-                    ));
+                    return Err(self.mixed_unions());
                 }
                 self.advance();
                 let alternative = self.parse_aliased_pattern()?;
@@ -2281,6 +2279,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The error for `|` and `|+|` beside each other: a path pattern
+    /// expression is the one or the other (ISO/IEC 39075:2024 16.7).
+    fn mixed_unions(&self) -> Error {
+        self.error(
+            "Cannot mix '|' (set union) and '|+|' (multiset union) in the same \
+             alternation; use one operator consistently",
+        )
+    }
+
     /// Parses a parenthesized path pattern with optional quantifier.
     ///
     /// ```text
@@ -2330,10 +2337,11 @@ impl<'a> Parser<'a> {
         // A pattern in parentheses nests as a subquery: it plans as one.
         self.enter_subquery()?;
         let mut patterns = vec![self.parse_pattern()?];
-        let mut is_multiset = false;
+        let first_op = self.current.kind;
+        let is_multiset = first_op == TokenKind::PipePlusPipe;
         while self.current.kind == TokenKind::Pipe || self.current.kind == TokenKind::PipePlusPipe {
-            if self.current.kind == TokenKind::PipePlusPipe {
-                is_multiset = true;
+            if self.current.kind != first_op {
+                return Err(self.mixed_unions());
             }
             self.advance();
             patterns.push(self.parse_pattern()?);
@@ -2862,17 +2870,18 @@ impl<'a> Parser<'a> {
                 return Err(self.error("Expected edge pattern"));
             };
 
-        // Check for questioned edge: ->?(node) means optional (0 or 1 hop)
-        let questioned = if self.current.kind == TokenKind::QuestionMark {
+        // Questioned edge, zero or one edge: ->?  (ISO GQL G037). It stands
+        // alone, as a quantifier does.
+        let questioned = min_hops.is_none()
+            && max_hops.is_none()
+            && self.current.kind == TokenKind::QuestionMark;
+        if questioned {
             self.advance();
-            true
-        } else {
-            false
-        };
+        }
 
         // Post-arrow quantifier: ->{m,n}, ->+, ->*  (ISO GQL G036/G060/G061)
         // Only applies when no in-bracket quantifier was parsed (Cypher *1..3 form).
-        if min_hops.is_none() && max_hops.is_none() {
+        if !questioned && min_hops.is_none() && max_hops.is_none() {
             if self.current.kind == TokenKind::Plus {
                 self.advance();
                 min_hops = Some(1);
@@ -2890,7 +2899,7 @@ impl<'a> Parser<'a> {
             }
         } else if matches!(
             self.current.kind,
-            TokenKind::Plus | TokenKind::Star | TokenKind::LBrace
+            TokenKind::Plus | TokenKind::Star | TokenKind::LBrace | TokenKind::QuestionMark
         ) {
             return Err(self.error(
                 "An edge pattern takes one quantifier: write it inside the brackets or after \
@@ -9537,6 +9546,38 @@ mod tests {
         assert!(err.contains("Expected map key"), "got: {err}");
     }
 
+    #[test]
+    fn the_keywords_of_a_result_clause_name_properties_and_keys() {
+        let parsed = |query: &str| {
+            let Statement::Query(q) = Parser::new(query).parse().unwrap() else {
+                panic!("Expected Query statement");
+            };
+            q
+        };
+        let property = |name: &str| Expression::PropertyAccess {
+            variable: "n".to_string(),
+            property: name.to_string(),
+        };
+        for name in ["offset", "limit", "skip"] {
+            let q = parsed(&format!("MATCH (n) RETURN n.{name}, n.meta.{name}"));
+            assert_eq!(
+                format!("{:?}", q.return_clause.items[0].expression),
+                format!("{:?}", property(name))
+            );
+            let key = Expression::MapAccess {
+                base: Box::new(property("meta")),
+                key: name.to_string(),
+            };
+            assert_eq!(
+                format!("{:?}", q.return_clause.items[1].expression),
+                format!("{key:?}")
+            );
+        }
+        // After a whole expression the keyword still starts its clause.
+        let q = parsed("MATCH (n) RETURN n.a OFFSET 1 LIMIT 2");
+        assert!(q.return_clause.skip.is_some() && q.return_clause.limit.is_some());
+    }
+
     // --- CAST expressions ---
 
     #[test]
@@ -12545,6 +12586,16 @@ mod tests {
             msg.contains("mix") || msg.contains("Mix"),
             "Error should mention mixing operators: {msg}"
         );
+        // In parentheses too, in either order; nested, each has its own.
+        for query in [
+            "MATCH ((a)-[:X]->(b) | (c) |+| (d)) RETURN a",
+            "MATCH ((a)-[:X]->(b) |+| (c) | (d)) RETURN a",
+        ] {
+            let error = Parser::new(query).parse().expect_err(query).to_string();
+            assert!(error.contains("Cannot mix"), "{query}: {error}");
+        }
+        let nested = "MATCH ((a) | ((b) |+| (c))) RETURN a";
+        assert!(Parser::new(nested).parse().is_ok(), "{nested}");
     }
 
     #[test]

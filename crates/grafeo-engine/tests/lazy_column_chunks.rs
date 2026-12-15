@@ -66,6 +66,13 @@ struct Fixture {
     epoch: EpochId,
 }
 
+/// `db` with every part of its file in memory, as an open reads an older file: the resident side of
+/// a comparison.
+fn loaded(db: GrafeoDB) -> GrafeoDB {
+    db.store().unwrap().load_every_part().unwrap();
+    db
+}
+
 /// Opens `path` without history, under `limit` when given.
 fn open(path: &Path, limit: Option<usize>) -> GrafeoDB {
     open_with(path, limit, HistoryRetention::Off)
@@ -436,7 +443,8 @@ fn read_kinds(db: &GrafeoDB) -> Vec<Read<'_>> {
 fn every_read_kind_with_column_chunks_on_file_equals_in_memory() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = fixture(dir.path());
-    let resident = open(&copy_of(&fixture, dir.path(), "resident.grafeo"), None);
+    let resident = copy_of(&fixture, dir.path(), "resident.grafeo");
+    let resident = loaded(open(&resident, None));
     let lazy = open(&copy_of(&fixture, dir.path(), "lazy.grafeo"), None);
     let store = lazy.store().unwrap();
 
@@ -476,7 +484,8 @@ fn a_rolled_back_vector_member_leaves_the_index_while_its_other_group_is_on_file
     type Write = fn(&grafeo_engine::Session);
     let dir = tempfile::tempdir().unwrap();
     let fixture = fixture(dir.path());
-    let resident = open(&copy_of(&fixture, dir.path(), "resident.grafeo"), None);
+    let resident = copy_of(&fixture, dir.path(), "resident.grafeo");
+    let resident = loaded(open(&resident, None));
     let lazy = open(&copy_of(&fixture, dir.path(), "lazy.grafeo"), None);
     let search = |db: &GrafeoDB| {
         format!(
@@ -636,7 +645,8 @@ fn a_loaded_column_chunk_is_charged_until_it_is_dropped() {
 fn a_range_fold_over_chunks_on_file_counts_each_row_once() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = fixture(dir.path());
-    let resident = open(&copy_of(&fixture, dir.path(), "resident.grafeo"), None);
+    let resident = copy_of(&fixture, dir.path(), "resident.grafeo");
+    let resident = loaded(open(&resident, None));
     let lazy = open(&copy_of(&fixture, dir.path(), "lazy.grafeo"), None);
     let query = "MATCH (c:City) WHERE c.pop > 100.0 RETURN count(*) AS n, avg(c.pop) AS mean";
     let answer = |db: &GrafeoDB| format!("{:?}", db.execute(query).unwrap().rows());
@@ -664,7 +674,8 @@ fn a_group_that_keeps_history_loads_whole_for_an_old_version() {
     let query = "MATCH (c:City) WHERE c.id IN [5, 7, 40000] RETURN c.id AS id, c.name AS name, \
                  c.pop AS pop, c.note AS note ORDER BY id";
     let expected = {
-        let db = open_with_history(&copy_of(&fixture, dir.path(), "resident.grafeo"));
+        let path = copy_of(&fixture, dir.path(), "resident.grafeo");
+        let db = loaded(open_with_history(&path));
         let rows = format!(
             "{:?}",
             db.execute_at_epoch(query, fixture.epoch).unwrap().rows()
@@ -676,7 +687,8 @@ fn a_group_that_keeps_history_loads_whole_for_an_old_version() {
         expected.contains("city 40000") && expected.contains("1.25"),
         "the old name and pop: {expected}"
     );
-    let db = open_with_history(&copy_of(&fixture, dir.path(), "lazy.grafeo"));
+    let path = copy_of(&fixture, dir.path(), "lazy.grafeo");
+    let db = loaded(open_with_history(&path));
     let store = db.store().unwrap();
     // Its chains pin it to memory; this drop takes such groups too.
     assert!(store.drop_every_part() > 0);
@@ -744,7 +756,8 @@ fn a_group_that_keeps_history_loads_whole_for_an_old_version() {
 fn assert_range_scans_load_only_what_they_overlap(key: &str, value_of: impl Fn(i64) -> String) {
     let dir = tempfile::tempdir().unwrap();
     let fixture = fixture(dir.path());
-    let resident = open(&copy_of(&fixture, dir.path(), "resident.grafeo"), None);
+    let resident = copy_of(&fixture, dir.path(), "resident.grafeo");
+    let resident = loaded(open(&resident, None));
     let db = open(&fixture.path, None);
     let range = |low: i64, high: i64| {
         let (low, high) = (value_of(low), value_of(high));
@@ -806,8 +819,8 @@ fn assert_range_scans_load_only_what_they_overlap(key: &str, value_of: impl Fn(i
 #[test]
 fn a_range_scan_loads_only_the_chunks_it_overlaps() {
     xfail(
-        "lazy column chunks: a range scan loads only the chunks it overlaps",
-        "#713 (eviction), fix in 0.6.4",
+        "lazy column chunks: a range scan loads only the chunks it overlaps (#713, eviction)",
+        "fix in 0.6.4",
         || {
             #[expect(clippy::cast_precision_loss, reason = "city ids stay far below 2^52")]
             assert_range_scans_load_only_what_they_overlap("pop", |city| {
@@ -823,8 +836,8 @@ fn a_range_scan_loads_only_the_chunks_it_overlaps() {
 #[test]
 fn a_range_scan_over_integers_loads_only_the_chunks_it_overlaps() {
     xfail(
-        "lazy column chunks: a range scan over integers loads only the chunks it overlaps",
-        "#713 (eviction), fix in 0.6.4",
+        "lazy column chunks: a range scan over integers loads only the chunks it overlaps (#713, eviction)",
+        "fix in 0.6.4",
         || assert_range_scans_load_only_what_they_overlap("id", |city| city.to_string()),
     );
 }
@@ -914,8 +927,25 @@ fn a_writes_loads_are_its_ops_parts_and_the_ruled_superset() {
         &|| store.set_node_property(ids[&65_560], "pop", Value::Float64(2.5)),
     );
 
-    // A key with a property index on :City and one on :Capital: also the group's label part of
-    // each index's label.
+    // A key with a property index on :City and one on :Capital, both waiting for their first use
+    // after the open: as a key no index covers.
+    write(
+        "a write to a key whose indexes wait",
+        &|on_file| {
+            let mut want = column(on_file, Some(0), name);
+            want.insert(versions(0));
+            want
+        },
+        &|| store.set_node_property(ids[&20], "name", Value::from("first")),
+    );
+
+    // Once a lookup built both: also the group's label part of each index's label.
+    for label in ["City", "Capital"] {
+        let query = format!("MATCH (c:{label} {{name: 'city 21'}}) RETURN c.id");
+        db.execute(&query).unwrap();
+        let held = store.label_index_holds(label, "name", &Value::from("city 21"));
+        assert!(held.is_some(), "the lookup built the index on :{label}");
+    }
     write(
         "an indexed key's write",
         &|on_file| {
@@ -952,6 +982,11 @@ fn a_writes_loads_are_its_ops_parts_and_the_ruled_superset() {
         &|| assert!(store.add_label(ids[&21], "Capital")),
     );
 
+    // The first search builds the vector index, which no write above did.
+    let searched = db
+        .vector_search("City", "vec", &[20.0, 1.0], 1, None, None)
+        .unwrap();
+    assert_eq!(searched.len(), 1);
     // A key with a vector index whose members sit in both groups: the row as for an indexed key,
     // and the versions and `vec` columns of every group holding a member.
     let vector = || Value::Vector(Arc::from([20.0_f32, 1.0].as_slice()));
@@ -1027,12 +1062,13 @@ fn reads_under_a_small_limit_answer_as_in_memory() {
     // A read is never refused at the read itself, but its loads stay until loads take grants:
     // the next statement's admission refuses with S001 past the limit.
     xfail(
-        "lazy column chunks: reads under a small limit answer as in memory, each round fetching again",
-        "#713 (the limit for loads), fix in 0.6.4",
+        "lazy column chunks: reads under a small limit answer as in memory, each round fetching again (#713, the limit for loads)",
+        "fix in 0.6.4",
         || {
             let dir = tempfile::tempdir().unwrap();
             let fixture = fixture(dir.path());
-            let resident = open(&copy_of(&fixture, dir.path(), "resident.grafeo"), None);
+            let resident = copy_of(&fixture, dir.path(), "resident.grafeo");
+            let resident = loaded(open(&resident, None));
             let expected: Vec<String> = read_kinds(&resident)
                 .into_iter()
                 .map(|(_, read)| read())

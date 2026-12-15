@@ -657,9 +657,6 @@ tests:
 
   # HAVING: multiple conditions
   - name: agg_multiple_having
-    xfail:
-      spec: "W3C SPARQL 1.1 aggregates/agg-multiple-having"
-      issue: fix in 0.6.5
     setup:
       - |
         INSERT DATA {
@@ -786,9 +783,6 @@ tests:
 
   # COUNT(DISTINCT *) with GROUP BY
   - name: agg_count_rows_distinct
-    xfail:
-      spec: "W3C SPARQL 1.1 aggregates/agg-count-rows-distinct"
-      issue: fix in 0.6.4
     setup:
       - |
         INSERT DATA {

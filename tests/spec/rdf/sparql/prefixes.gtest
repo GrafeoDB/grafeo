@@ -5,12 +5,15 @@
 # without a PREFIX is a syntax error naming it, in every position and in
 # updates too. An undeclared prefix was kept as text: `xsd:integer("5")`
 # gave no value and `?s ex:p ?o` matched nothing, without an error.
+#
+# A relative IRI resolves against the BASE declared last before it (sec 4.1.1),
+# wherever it stands, and IRI() resolves its text (sec 17.4.2.8).
 
 meta:
   language: sparql
   model: rdf
   section: prefixes
-  title: Predefined and undeclared prefixes
+  title: Prefixes and the base IRI
   dataset: empty
   requires: [sparql, rdf]
 
@@ -184,3 +187,115 @@ tests:
     expect:
       error: ":"
       gql_status: "42001"
+
+  # ---------------------------------------------------------------------------
+  # BASE
+  # ---------------------------------------------------------------------------
+
+  - name: a_relative_iri_resolves_against_the_base_in_every_position
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/people/alix> <http://ex.org/knows> <http://ex.org/people/gus> .
+          <http://ex.org/people/gus> <http://ex.org/age> "30"^^<http://ex.org/years> .
+          GRAPH <http://ex.org/people/> { <http://ex.org/people/mia> a <http://ex.org/Person> }
+        }
+    query: |
+      BASE <http://ex.org/people/alix>
+      SELECT ?age ?mia (<#me> AS ?me) WHERE {
+        <> </knows> ?friend .
+        FILTER(?friend = <gus>)
+        ?friend <../age> ?age .
+        FILTER(?age = "30"^^<../years>)
+        GRAPH <.> { ?mia a ?class }
+        VALUES ?class { <../Person> }
+      }
+    expect:
+      rows:
+        - ["30", "http://ex.org/people/mia", "http://ex.org/people/alix#me"]
+
+  - name: an_update_writes_the_resolved_iris
+    statements:
+      - "BASE <http://ex.org/people/> INSERT DATA { <alix> <knows> <gus> }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/people/alix", "http://ex.org/people/knows", "http://ex.org/people/gus"]
+
+  - name: base_and_prefix_come_in_any_order
+    # Prologue ::= ( BaseDecl | PrefixDecl )* (grammar [4]): each IRI resolves
+    # against the BASE before it, a BASE against the one before.
+    query: |
+      PREFIX a: <first/>
+      BASE <http://ex.org/>
+      PREFIX b: <second/>
+      BASE <people/>
+      PREFIX c: <#>
+      SELECT (STR(a:x) AS ?a) (STR(b:x) AS ?b) (STR(c:x) AS ?c) (STR(<x>) AS ?x) WHERE {}
+    expect:
+      rows:
+        - ["first/x", "http://ex.org/second/x", "http://ex.org/people/#x", "http://ex.org/people/x"]
+
+  - name: iri_resolves_text_and_keeps_an_iri
+    query: |
+      BASE <http://ex.org/people/>
+      SELECT (STR(IRI(?t)) AS ?i) WHERE { VALUES ?t { "alix" "../gus" "https://grafeo.dev/" <http://ex.org/a/../b> "" "x"@en } }
+    expect:
+      rows:
+        - ["http://ex.org/people/alix"]
+        - ["http://ex.org/gus"]
+        - ["https://grafeo.dev/"]
+        - ["http://ex.org/a/../b"]
+        - ["http://ex.org/people/"]
+        - [null]
+
+  - name: iri_in_a_sub_select_and_a_group_key_reads_the_base
+    query: |
+      BASE <http://ex.org/>
+      SELECT (STR(?i) AS ?iri) (COUNT(*) AS ?n) WHERE {
+        { SELECT (IRI(?t) AS ?u) WHERE { VALUES ?t { "alix" "./alix" "gus" } } }
+      }
+      GROUP BY (IRI(STR(?u)) AS ?i)
+    expect:
+      rows:
+        - ["http://ex.org/alix", 2]
+        - ["http://ex.org/gus", 1]
+
+  - name: without_a_base_a_relative_iri_stays_as_it_is
+    query: "SELECT (STR(<alix>) AS ?a) (STR(IRI(\"gus\")) AS ?b) WHERE {}"
+    expect:
+      rows:
+        - ["alix", "gus"]
+
+  # Names: VARNAME, BLANK_NODE_LABEL and the local part of a prefixed name take letters outside
+  # ASCII (19.8).
+  - name: names_take_letters_outside_ascii
+    setup:
+      - |
+        PREFIX ex: <http://ex.org/>
+        INSERT DATA { ex:Kraków ex:près _:één . _:één ex:name "één" }
+    query: |
+      PREFIX ex: <http://ex.org/>
+      SELECT ?naïef $名 WHERE { ?naïef ex:près ?één . ?één ex:name ?名 }
+    expect:
+      rows:
+        - ["http://ex.org/Kraków", "één"]
+
+  - name: a_name_holds_no_character_outside_its_grammar
+    query: "SELECT ?a×b WHERE { ?s ?p ?o }"
+    expect:
+      gql_status: "42001"
+
+  - name: a_blank_node_label_starts_with_no_hyphen
+    query: "INSERT DATA { _:-a <http://ex.org/p> 1 }"
+    expect:
+      gql_status: "42001"
+
+  - name: a_dot_right_after_a_blank_node_label_ends_the_statement
+    setup:
+      - "INSERT DATA { <http://ex.org/mia> <http://ex.org/knows> _:b.1. _:b.1 <http://ex.org/name> \"Jules\". }"
+    query: |
+      SELECT ?name WHERE { <http://ex.org/mia> <http://ex.org/knows> _:x. _:x <http://ex.org/name> ?name. }
+    expect:
+      rows:
+        - ["Jules"]

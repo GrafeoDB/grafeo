@@ -29,6 +29,12 @@
 //! file, which the next writable open removes (#725). Rotation syncs the
 //! old segment first, so only the last segment can hold unsynced frames.
 //!
+//! Over an image of an older format ([`WalOptions::over_older_image`]) the
+//! first group starts a segment as well, and every segment the writer
+//! creates carries a mark: what an older release wrote stays in segments of
+//! its own, unchanged, for the copy the upgrade keeps
+//! ([`older_release_segments`](super::older_release_segments)).
+//!
 //! **Group commit:** [`Wal::sync_until`] makes every group up to a log
 //! position durable; one fsync covers every group published before it, and
 //! a caller whose group a concurrent sync already covered returns at once.
@@ -118,6 +124,11 @@ pub struct WalOptions {
     /// creates then carries the points flag. The writer also takes it from
     /// the newest segment it appends to.
     pub points: bool,
+    /// Whether the database file holds an image of an older format, or none:
+    /// every segment the writer creates is marked so
+    /// ([`SegmentHeader::over_older_image`]), and no group goes into one
+    /// without the mark, until [`Wal::image_is_current`].
+    pub over_older_image: bool,
 }
 
 impl WalOptions {
@@ -135,6 +146,7 @@ impl WalOptions {
             cipher_for_salt: None,
             frames_per_segment_key: DEFAULT_FRAMES_PER_SEGMENT_KEY,
             points: false,
+            over_older_image: false,
         }
     }
 }
@@ -150,6 +162,7 @@ impl std::fmt::Debug for WalOptions {
             .field("encrypted", &self.cipher_for_salt.is_some())
             .field("frames_per_segment_key", &self.frames_per_segment_key)
             .field("points", &self.points)
+            .field("over_older_image", &self.over_older_image)
             .finish()
     }
 }
@@ -172,6 +185,8 @@ struct ActiveSegment {
     cipher: Option<Arc<WalCipher>>,
     /// Whether its header carries the points flag.
     points: bool,
+    /// Whether its header carries the mark.
+    over_older_image: bool,
 }
 
 impl ActiveSegment {
@@ -260,6 +275,9 @@ pub struct Wal {
     /// Whether new segments carry the points flag; set for good by
     /// [`begin_point_group`](Self::begin_point_group).
     points: AtomicBool,
+    /// Whether new segments carry the mark
+    /// ([`WalOptions::over_older_image`]).
+    over_older_image: AtomicBool,
 }
 
 /// What [`Wal::set_waker`] calls when a group crosses the armed mark.
@@ -331,6 +349,7 @@ impl Wal {
                     options.database_id,
                     options.cipher_for_salt.as_ref(),
                     options.points,
+                    options.over_older_image,
                 )
                 .map_err(|failure| failure.error)?;
                 maybe_crash("wal:after_segment_rename");
@@ -380,6 +399,7 @@ impl Wal {
             wake_at: AtomicU64::new(u64::MAX),
             waker: Mutex::new(None),
             points: AtomicBool::new(points),
+            over_older_image: AtomicBool::new(options.over_older_image),
         })
     }
 
@@ -426,7 +446,8 @@ impl Wal {
     ///
     /// A segment that has reached the configured size, or holds the frames
     /// one segment key may seal, is rotated first, so the group starts the
-    /// next one.
+    /// next one. So is one of an older release
+    /// ([`WalOptions::over_older_image`]); one without frames is replaced.
     ///
     /// # Errors
     ///
@@ -471,14 +492,16 @@ impl Wal {
         let used = state.end_lsn - state.segment.first_lsn;
         let full = (SEGMENT_HEADER_BYTES as u64).saturating_add(used) >= self.segment_bytes
             || state.frames >= self.frames_per_segment_key;
+        let of_older_release = self.over_older_image() && !state.segment.over_older_image;
         if points && !state.segment.points {
             self.points.store(true, Ordering::Release);
             maybe_crash("wal:before_points_rotation");
             self.switch_segment(&mut state)
                 .map_err(GroupError::NotWritten)?;
             maybe_crash("wal:after_points_rotation");
-        } else if used > 0 && full {
-            self.rotate_locked(&mut state)
+        } else if of_older_release || (used > 0 && full) {
+            // A sync marker needs no such check: it only ever follows a group.
+            self.switch_segment(&mut state)
                 .map_err(GroupError::NotWritten)?;
         }
         // This group's prologue records every sync so far: no marker is due
@@ -714,6 +737,19 @@ impl Wal {
         self.poison_reason.lock().clone()
     }
 
+    /// Whether the writer marks its segments as written over an image of an
+    /// older format ([`WalOptions::over_older_image`]).
+    #[must_use]
+    pub fn over_older_image(&self) -> bool {
+        self.over_older_image.load(Ordering::Acquire)
+    }
+
+    /// Ends the marking ([`WalOptions::over_older_image`]): the database
+    /// file holds an image of the current format now.
+    pub fn image_is_current(&self) {
+        self.over_older_image.store(false, Ordering::Release);
+    }
+
     /// The WAL directory.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -820,6 +856,7 @@ impl Wal {
             self.database_id,
             self.cipher_for_salt.as_ref(),
             self.points.load(Ordering::Acquire),
+            self.over_older_image(),
         ) {
             Ok(segment) => segment,
             Err(failure) => {
@@ -1291,6 +1328,7 @@ fn open_newest(
         first_lsn,
         cipher,
         points: header.points,
+        over_older_image: header.over_older_image,
     }))
 }
 
@@ -1346,6 +1384,7 @@ fn create_segment(
     database_id: u128,
     cipher_for_salt: Option<&CipherForSalt>,
     points: bool,
+    over_older_image: bool,
 ) -> Result<ActiveSegment, CreateFailure> {
     let temporary = dir.join(segment_temp_file_name(first_lsn));
     let path = dir.join(segment_file_name(first_lsn));
@@ -1367,14 +1406,19 @@ fn create_segment(
         let _removed: std::io::Result<()> = std::fs::remove_file(&temporary);
         CreateFailure { error, poisons }
     };
-    let cipher = match write_and_sync_header(
-        &file,
-        &temporary,
+    let header = new_header(
         first_lsn,
         database_id,
         cipher_for_salt,
         points,
-    ) {
+        over_older_image,
+    );
+    let cipher = match header
+        .map_err(|error| (error, false))
+        .and_then(|(header, cipher)| {
+            write_and_sync_header(&file, &temporary, &header)?;
+            Ok(cipher)
+        }) {
         Ok(cipher) => cipher,
         Err((error, sync_failed)) => return Err(given_up(file, error, sync_failed)),
     };
@@ -1399,6 +1443,7 @@ fn create_segment(
         first_lsn,
         cipher,
         points,
+        over_older_image,
     })
 }
 
@@ -1440,21 +1485,15 @@ fn remove_dead_files(dir: &Path, listing: &WalDirectory) -> Result<(), WalError>
 fn write_and_sync_header(
     file: &File,
     path: &Path,
-    first_lsn: u64,
-    database_id: u128,
-    cipher_for_salt: Option<&CipherForSalt>,
-    points: bool,
-) -> Result<Option<Arc<WalCipher>>, (WalError, bool)> {
-    let (header, cipher) = new_header(first_lsn, database_id, cipher_for_salt, points)
-        .map_err(|error| (error, false))?;
+    header: &SegmentHeader,
+) -> Result<(), (WalError, bool)> {
     maybe_fail("wal:write").map_err(|error| (WalError::injected(path, error), false))?;
     let mut writer = file;
     writer
         .write_all(&header.encode())
         .map_err(|source| (WalError::io(path, source), false))?;
     maybe_crash("wal:after_segment_header");
-    sync_file(file, path).map_err(|error| (error, true))?;
-    Ok(cipher)
+    sync_file(file, path).map_err(|error| (error, true))
 }
 
 /// The header of a new segment, with a fresh salt and its key check when
@@ -1464,10 +1503,12 @@ fn new_header(
     database_id: u128,
     cipher_for_salt: Option<&CipherForSalt>,
     points: bool,
+    over_older_image: bool,
 ) -> Result<(SegmentHeader, Option<Arc<WalCipher>>), WalError> {
     let plain = SegmentHeader {
         encrypted: false,
         points,
+        over_older_image,
         database_id,
         first_lsn,
         creation_time_ms: now_ms(),
@@ -1544,6 +1585,7 @@ mod tests {
     use std::sync::Barrier;
 
     use super::super::frame::FRAME_HEADER_BYTES;
+    use super::super::segment::older_release_segments;
     use super::*;
 
     const DATABASE: u128 = 0x0319_1988_0003_0019_0088_0319_1988_0003;
@@ -2289,6 +2331,175 @@ mod tests {
                 if found == DATABASE && expected == DATABASE ^ 1),
             "{error}"
         );
+    }
+
+    /// The options of a writer over an image of an older format.
+    fn over_older_image(start_lsn: u64) -> WalOptions {
+        WalOptions {
+            over_older_image: true,
+            ..options(start_lsn)
+        }
+    }
+
+    /// The first LSN of each segment in `dir`, and whether it is marked.
+    fn marks(dir: &Path) -> Vec<(u64, bool)> {
+        list_wal_directory(dir)
+            .unwrap()
+            .segments
+            .iter()
+            .map(|(first_lsn, path)| {
+                let bytes = std::fs::read(path).unwrap();
+                let header = SegmentHeader::decode(&bytes, path).unwrap();
+                (*first_lsn, header.over_older_image)
+            })
+            .collect()
+    }
+
+    /// Every segment in `dir`: its name and its bytes.
+    fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        list_wal_directory(dir)
+            .unwrap()
+            .segments
+            .into_iter()
+            .map(|(_, path)| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    }
+
+    /// [`older_release_segments`] with their bytes.
+    fn older(dir: &Path, from_lsn: u64) -> Vec<(PathBuf, Vec<u8>)> {
+        older_release_segments(dir, from_lsn)
+            .unwrap()
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    }
+
+    /// What an older release wrote stays as it is over two reopens that
+    /// write and never checkpoint: neither open nor a sync changes a byte,
+    /// the first group starts a marked segment, and later ones go on in it.
+    #[test]
+    fn no_group_goes_into_a_segment_of_an_older_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = |options: WalOptions| WalOptions {
+            segment_bytes: 256,
+            ..options
+        };
+        let wal = Wal::open(dir.path(), small(options(19))).unwrap();
+        // Id 1 is the system's, which a sync's marker carries.
+        for id in 2..=7 {
+            write_group(&wal, id, &["Vincent in Amsterdam", "Jules in Berlin"]);
+        }
+        let end = wal.end_lsn();
+        drop(wal);
+        let released = files(dir.path());
+        assert!(released.len() > 2, "several segments: {}", released.len());
+
+        let wal = Wal::open(dir.path(), small(over_older_image(end))).unwrap();
+        assert!(wal.over_older_image());
+        wal.sync().unwrap();
+        assert_eq!(files(dir.path()), released, "an open and a sync");
+        let first = write_group(&wal, 8, &["Mia"]);
+        assert_eq!(first.start_lsn, end, "the log goes on where it ended");
+        write_group(&wal, 9, &["Butch"]);
+        wal.sync().unwrap();
+        drop(wal);
+        let wal = Wal::open(dir.path(), small(over_older_image(wal_end(dir.path())))).unwrap();
+        write_group(&wal, 10, &["Django"]);
+
+        assert_eq!(older(dir.path(), 19), released);
+        let found = marks(dir.path());
+        assert_eq!(found[released.len()], (end, true));
+        assert!(found[..released.len()].iter().all(|(_, marked)| !marked));
+        assert!(found[released.len()..].iter().all(|(_, marked)| *marked));
+        let ids: Vec<u64> = raw_groups(&raw_frames(dir.path()))
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| *id != TransactionId::SYSTEM.as_u64())
+            .collect();
+        assert_eq!(ids, [2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    /// Where the log in `dir` ends.
+    fn wal_end(dir: &Path) -> u64 {
+        let (first_lsn, path) = list_wal_directory(dir).unwrap().segments.pop().unwrap();
+        first_lsn + std::fs::metadata(path).unwrap().len() - SEGMENT_HEADER_BYTES as u64
+    }
+
+    /// A newest segment of an older release that holds no frame is replaced
+    /// by a marked one of the same name, and the older log ends before it.
+    #[test]
+    fn an_empty_segment_of_an_older_release_is_replaced_by_a_marked_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), options(0)).unwrap();
+        write_group(&wal, 1, &["Shosanna"]);
+        let empty = wal.rotate().unwrap();
+        drop(wal);
+        let released = files(dir.path());
+        let wal = Wal::open(dir.path(), over_older_image(empty)).unwrap();
+        assert_eq!(files(dir.path()), released, "an open changes nothing");
+        assert_eq!(older(dir.path(), 0), released[..1], "no frame, no segment");
+        assert_eq!(write_group(&wal, 2, &["Hans"]).start_lsn, empty);
+        assert_eq!(marks(dir.path()), [(0, false), (empty, true)]);
+        assert_eq!(older(dir.path(), 0), released[..1]);
+        assert_eq!(
+            raw_groups(&raw_frames(dir.path())),
+            [
+                (1, vec!["Shosanna".to_string()]),
+                (2, vec!["Hans".to_string()])
+            ]
+        );
+    }
+
+    /// A new log over an older image, or none, is marked from its first
+    /// segment, until the image is a current one.
+    #[test]
+    fn the_marking_ends_with_the_first_current_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), over_older_image(3)).unwrap();
+        let first = write_group(&wal, 1, &["Beatrix"]);
+        let second = wal.rotate().unwrap();
+        assert_eq!(second, first.end_lsn);
+        wal.image_is_current();
+        assert!(!wal.over_older_image());
+        let end = write_group(&wal, 2, &["Harm"]).end_lsn;
+        wal.rotate().unwrap();
+        assert_eq!(
+            marks(dir.path()),
+            [(3, true), (second, true), (end, false)],
+            "a marked segment goes on being written"
+        );
+        assert_eq!(older(dir.path(), 3), []);
+    }
+
+    /// The log of the older release starts at the image: what the image
+    /// covers is kept for a cursor only, marked or not.
+    #[test]
+    fn the_older_log_starts_at_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), over_older_image(0)).unwrap();
+        write_group(&wal, 1, &["Maxence"]);
+        // From here on as an older release that checkpoints and writes on.
+        wal.image_is_current();
+        let image = wal.rotate().unwrap();
+        write_group(&wal, 2, &["Lucas"]);
+        let next = wal.rotate().unwrap();
+        write_group(&wal, 3, &["Marcus"]);
+        drop(wal);
+        assert_eq!(
+            marks(dir.path()),
+            [(0, true), (image, false), (next, false)]
+        );
+        assert_eq!(older(dir.path(), image), files(dir.path())[1..]);
+        assert_eq!(older(dir.path(), next), files(dir.path())[2..]);
+        assert_eq!(older(dir.path(), wal_end(dir.path())), []);
+        assert_eq!(older(dir.path(), 0), [], "the first one is marked");
+        assert_eq!(older(&dir.path().join("none"), 0), []);
     }
 
     #[test]

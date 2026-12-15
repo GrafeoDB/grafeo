@@ -117,9 +117,6 @@ tests:
 
   # [6] Creating nodes from an unwound parameter list
   - name: s6_creating_nodes_from_an_unwound_parameter_list
-    xfail:
-      spec: "openCypher TCK 2024.3 Unwind1: [6] Creating nodes from an unwound parameter list"
-      issue: "#800"
     setup:
       - |
         CREATE (:Year {year: 2016})

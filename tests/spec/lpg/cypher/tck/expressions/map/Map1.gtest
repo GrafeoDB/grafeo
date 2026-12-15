@@ -167,9 +167,6 @@ tests:
 
   # [5] Statically access a field with a delimited identifier #5
   - name: s5_statically_access_a_field_with_a_delimited_identifier_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Map1: [5] Statically access a field with a delimited identifier #5"
-      issue: "#800"
     query: |
       WITH {null: 'Mats', NULL: 'Pontus'} AS map
       RETURN map.`null` AS result
@@ -181,9 +178,6 @@ tests:
 
   # [5] Statically access a field with a delimited identifier #6
   - name: s5_statically_access_a_field_with_a_delimited_identifier_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Map1: [5] Statically access a field with a delimited identifier #6"
-      issue: "#800"
     query: |
       WITH {null: 'Mats', NULL: 'Pontus'} AS map
       RETURN map.`NULL` AS result

@@ -88,9 +88,8 @@ impl ProcedureCallOperator {
         }
     }
 
-    /// Checks the procedure's result against the columns it declares (see
-    /// [`check_shape`]): a result of other columns, or a row of another
-    /// width, fails the call.
+    /// Checks the procedure's result against the columns it declares: a
+    /// result of other columns, or a row of another width, fails the call.
     #[must_use]
     pub fn with_shape_check(mut self) -> Self {
         self.checks_shape = true;

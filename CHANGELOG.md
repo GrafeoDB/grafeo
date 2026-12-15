@@ -3,22 +3,12 @@
 All notable changes to Grafeo, for future reference (and enjoyment).
 
 
-
-### Added
-
-- **Cypher truncates temporals** ([#804](https://github.com/GrafeoDB/grafeo/issues/804)): `date.truncate`, `datetime.truncate`, `localdatetime.truncate`, `time.truncate` and `localtime.truncate` cut a value down to a unit from `'millennium'` to `'microsecond'` (`'weekYear'`, `'quarter'` and `'week'` among them) and set the fields of an optional map after, as openCypher defines them. A named time zone and nanoseconds in a datetime wait for 0.7.0 ([#806](https://github.com/GrafeoDB/grafeo/issues/806)).
-- **Cypher measures the duration between two temporals** ([#804](https://github.com/GrafeoDB/grafeo/issues/804)): `duration.between` in months, days and the time left, and `duration.inMonths`, `duration.inDays` and `duration.inSeconds` in one unit each; a value without a date, a time or a zone takes it from the other.
-- **Cypher builds a datetime from the epoch** ([#804](https://github.com/GrafeoDB/grafeo/issues/804)): `datetime.fromepoch(seconds, nanoseconds)` and `datetime.fromepochmillis(milliseconds)`, at UTC.
-- **Cypher's named clocks** ([#804](https://github.com/GrafeoDB/grafeo/issues/804)): `date`, `time`, `localtime`, `datetime` and `localdatetime` each take `.statement()`, the statement's instant as the plain form reads it, `.transaction()`, the instant the transaction began, and `.realtime()`, the clock on each call, with an optional offset such as `'+01:00'`.
-
-### Changed
-
-- **Cypher writes temporals as openCypher does**: `toString()` leaves out seconds that are zero, with their fraction (`12:00`, `2024-03-15T10:00+01:00`), and puts the sign on each part of a duration (`PT-1M-0.5S`, `P-1DT-2H`), as java.time and the openCypher TCK write them; it wrote `12:00:00` and `-PT1M0.5S`. GQL and SQL/PGQ are unchanged.
-
 ### Fixed
 
-- **An offset without a colon is read**: a time or a datetime in text may end in `+0100`, ISO 8601's basic form, as well as `+01:00`; it was not read.
-- **A year beyond the range of a date is no value**: `date('+999999999-12-31')` gave a wrong date, and a local datetime more than about 292,000 years from 1970 overflowed; both are now null.
+- **A path variable keeps its kind** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): a name bound to a path is refused as a node or an edge, and a node, an edge or a value as a path (`MATCH p = (p)-->()`, `WITH 1 AS p MATCH p = ()-->()`); they ran and matched nothing. A path's property (`p.name`) is refused, in GQL as well. A list is no node, edge or path either, also a list of nodes (`WITH [n] AS users MATCH (users)`); a list of relationships still binds a variable-length relationship (`[rs*]`).
+- **A node, an edge or a path is no condition** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): `WHERE n` (or `WHERE (n)`) is refused, where it was accepted.
+- **Cypher's CREATE and MERGE do not make a bound node again** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): `MATCH (a) CREATE (a)`, `MATCH (a) MERGE (a)`, and a bound node given labels or properties in a CREATE or a MERGE (`CREATE (n:Foo) CREATE (n:Bar)-[:R]->()`) are refused, as openCypher does; a bound node still ends a new relationship. CREATE refuses a variable-length relationship.
+- **A Cypher pattern used as a condition binds nothing and is no value** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): `WHERE (n)-[r]->(m)` with `r` or `m` new is refused (write `EXISTS { MATCH ... }` to bind them), and so is a pattern returned, passed on by a WITH, set or given to `size()`; as a condition in `exists()`, `NOT`, `CASE WHEN` and the like it is unchanged.
 
 ## [0.6.4] - Unreleased
 

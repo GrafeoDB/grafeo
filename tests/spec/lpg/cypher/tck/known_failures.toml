@@ -148,18 +148,6 @@ s3_comparing_across_types_yields_null_except_numbers_2 = { issue = "fix in 0.7.0
 s3_comparing_across_types_yields_null_except_numbers_3 = { issue = "fix in 0.7.0", note = "a node or relationship taken from a list of mixed kinds by a computed index and passed on by a WITH comes back as its id; entity values carry its kind" }
 s3_comparing_across_types_yields_null_except_numbers_4 = { issue = "fix in 0.7.0", note = "a node or relationship taken from a list of mixed kinds by a computed index and passed on by a WITH comes back as its id; entity values carry its kind" }
 
-[Create1]
-s13_fail_when_creating_a_node_that_is_already_bound = { issue = "#795", note = "an invalid query is accepted" }
-s14_fail_when_creating_a_node_with_properties_that_is_already_bound = { issue = "#795", note = "an invalid query is accepted" }
-s15_fail_when_adding_a_new_label_predicate_on_a_node_that_is_already_bound_1 = { issue = "#795", note = "an invalid query is accepted" }
-s16_fail_when_adding_new_label_predicate_on_a_node_that_is_already_bound_2 = { issue = "#795", note = "an invalid query is accepted" }
-s17_fail_when_adding_new_label_predicate_on_a_node_that_is_already_bound_3 = { issue = "#795", note = "an invalid query is accepted" }
-s18_fail_when_adding_new_label_predicate_on_a_node_that_is_already_bound_4 = { issue = "#795", note = "an invalid query is accepted" }
-s19_fail_when_adding_new_label_predicate_on_a_node_that_is_already_bound_5 = { issue = "#795", note = "an invalid query is accepted" }
-
-[Create2]
-s22_fail_when_creating_a_variable_length_relationship = { issue = "#795", note = "an invalid query is accepted" }
-
 [Create5]
 s5_create_a_pattern_with_multiple_hops_and_varying_directions_control = { issue = "fix in 0.6.5", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
@@ -269,14 +257,6 @@ s42_failing_when_using_in_on_a_non_list_literal_5 = { issue = "#796", note = "a 
 [List6]
 s4_size_on_null_list = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 s5_fail_for_size_on_paths = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
-s6_fail_for_size_on_pattern_predicates_1 = { issue = "#795", note = "an invalid query is accepted" }
-s6_fail_for_size_on_pattern_predicates_2 = { issue = "#795", note = "an invalid query is accepted" }
-s6_fail_for_size_on_pattern_predicates_3 = { issue = "#795", note = "an invalid query is accepted" }
-s6_fail_for_size_on_pattern_predicates_4 = { issue = "#795", note = "an invalid query is accepted" }
-s6_fail_for_size_on_pattern_predicates_5 = { issue = "#795", note = "an invalid query is accepted" }
-s6_fail_for_size_on_pattern_predicates_6 = { issue = "#795", note = "an invalid query is accepted" }
-s6_fail_for_size_on_pattern_predicates_7 = { issue = "#795", note = "an invalid query is accepted" }
-s6_fail_for_size_on_pattern_predicates_8 = { issue = "#795", note = "an invalid query is accepted" }
 
 [Literals3]
 s8_return_the_smallest_hexadecimal_integer = { issue = "#800", note = "syntax not supported yet" }
@@ -308,168 +288,17 @@ s8_fail_at_runtime_when_trying_to_index_something_which_is_not_a_map = { issue =
 [Map3]
 s3_using_keys_on_null_map = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
-[Match1]
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_1 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_10 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_11 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_12 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_13 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_14 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_15 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_16 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_17 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_18 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_19 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_2 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_20 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_3 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_4 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_5 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_6 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_7 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_8 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_9 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_1 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_10 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_11 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_12 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_13 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_14 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_15 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_16 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_2 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_3 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_4 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_5 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_6 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_7 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_8 = { issue = "#795", note = "an invalid query is accepted" }
-s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_9 = { issue = "#795", note = "an invalid query is accepted" }
-
-[Match2]
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_1 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_10 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_11 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_12 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_13 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_14 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_15 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_17 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_18 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_19 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_2 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_3 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_4 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_5 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_6 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_7 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_8 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_when_a_path_has_the_same_variable_in_a_preceding_match_9 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_1 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_2 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_3 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_4 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_5 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_6 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_7 = { issue = "#795", note = "an invalid query is accepted" }
-s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_8 = { issue = "#795", note = "an invalid query is accepted" }
-
 [Match3]
 s29_fail_when_re_using_a_relationship_in_the_same_pattern = { issue = "#795", note = "an invalid query is accepted" }
-s30_fail_when_using_a_list_or_nodes_as_a_node = { issue = "#795", note = "an invalid query is accepted" }
-
-[Match6]
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_1 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_10 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_11 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_12 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_13 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_14 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_2 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_3 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_4 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_5 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_6 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_7 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_8 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_9 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_1 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_10 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_11 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_12 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_13 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_14 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_15 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_2 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_3 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_4 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_5 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_6 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_7 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_8 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_9 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_1 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_10 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_11 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_12 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_13 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_14 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_15 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_16 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_17 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_18 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_19 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_2 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_20 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_3 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_4 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_5 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_6 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_7 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_8 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_9 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_1 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_10 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_11 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_12 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_13 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_14 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_15 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_16 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_17 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_18 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_19 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_2 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_20 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_3 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_4 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_5 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_6 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_7 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_8 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_9 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_1 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_2 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_3 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_4 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_5 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_6 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_7 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-s25_fail_when_matching_a_path_variable_bound_to_a_value_8 = { issue = "fix in 0.6.5", note = "an invalid query is accepted" }
-
-[MatchWhere1]
-s14_fail_when_filtering_path_with_property_predicate = { issue = "#795", note = "a statically typed operand of the wrong type is accepted" }
 
 [Mathematical8]
 s1_arithmetic_precedence_test = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 s2_arithmetic_precedence_with_parenthesis_test = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
 [Merge1]
-s15_fail_when_merge_a_node_that_is_already_bound = { issue = "#795", note = "an invalid query is accepted" }
 s17_fail_on_merging_node_with_null_property = { issue = "#797", note = "an invalid query is accepted" }
 
 [Merge5]
-s22_fail_when_imposing_new_predicates_on_a_variable_that_is_already_bound = { issue = "#795", note = "an invalid query is accepted" }
 s29_fail_on_merging_relationship_with_null_property = { issue = "#797", note = "an invalid query is accepted" }
 
 [Path1]
@@ -481,26 +310,6 @@ s3_relationships_on_null_path = { issue = "#797", note = "an unaliased column na
 [Path3]
 s2_failing_when_using_length_on_a_node = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
 s3_failing_when_using_length_on_a_relationship = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
-
-[Pattern1]
-s10_fail_on_introducing_unbounded_variables_in_pattern_10 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_11 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_12 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_13 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_14 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_15 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_2 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_3 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_4 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_5 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_6 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_7 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_8 = { issue = "#795", note = "an invalid query is accepted" }
-s10_fail_on_introducing_unbounded_variables_in_pattern_9 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_on_checking_self_pattern = { issue = "#795", note = "a statically typed operand of the wrong type is accepted" }
-s22_fail_on_using_pattern_in_return_projection = { issue = "#795", note = "an invalid query is accepted" }
-s23_fail_on_using_pattern_in_with_projection = { issue = "#795", note = "an invalid query is accepted" }
-s24_fail_on_using_pattern_in_right_hand_side_of_set = { issue = "#795", note = "an invalid query is accepted" }
 
 [Pattern2]
 s10_use_a_pattern_comprehension_in_return = { issue = "#800", note = "syntax not supported yet" }

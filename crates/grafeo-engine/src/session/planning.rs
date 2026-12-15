@@ -256,6 +256,8 @@ pub(crate) struct SessionPlanning {
     pub(super) plan_options: super::PlanOptions,
     /// The database's projections, for `CALL grafeo.<algorithm>({projection: ...})`.
     pub(super) projections: super::ProjectionRegistry,
+    /// The procedures registered on the database's configuration, which `CALL` calls.
+    pub(super) procedures: crate::procedures::RegisteredProcedures,
     /// How GQL compares a zoned datetime or time with a local one, for a
     /// stored procedure's body, which is GQL whatever the language of the
     /// statement that calls it.
@@ -413,6 +415,7 @@ impl StatementPlanning {
         .with_read_only(session.read_only)
         .with_recording(recording)
         .with_projections(Arc::clone(&session.projections))
+        .with_procedures(session.procedures.clone())
         .with_validator(Arc::new(validator));
         let planner = match lpg_store {
             Some(store) => planner.with_lpg_store(store),

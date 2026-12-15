@@ -1030,7 +1030,7 @@ impl super::Planner {
         // Special case: grafeo.procedures() lists all procedures
         let resolved_name = call.name.join(".");
         if resolved_name == "grafeo.procedures" || resolved_name == "procedures" {
-            let result = procedures::procedures_result(registry);
+            let result = procedures::procedures_listing(registry, &self.procedures);
             return self.plan_static_result(result, &call.yield_items);
         }
 
@@ -1042,8 +1042,12 @@ impl super::Planner {
             return self.plan_user_procedure(call, &proc_def);
         }
 
-        // Look up the procedure
-        let procedure = registry.get(&call.name).ok_or_else(|| {
+        // Look up the procedure: a built-in one, else one registered on the database's
+        // configuration, by its whole name
+        let builtin = registry.get(&call.name);
+        let registered = builtin.is_none();
+        let procedure = builtin.or_else(|| self.procedures.get(&call.name));
+        let procedure = procedure.ok_or_else(|| {
             let name = call.name.join(".");
             // A procedure that builds with more features have is no misspelling: the error
             // names the feature that brings it.
@@ -1112,6 +1116,10 @@ impl super::Planner {
         .with_warnings(self.warnings());
         if let Some(lpg_store) = self.lpg_store.as_ref() {
             op = op.with_lpg_store(Arc::clone(lpg_store));
+        }
+        // A registered procedure's result is checked against the columns it declares.
+        if registered {
+            op = op.with_shape_check();
         }
         let operator: Box<dyn Operator> = Box::new(op);
 

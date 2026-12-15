@@ -28,7 +28,7 @@
 
 use std::sync::Arc;
 
-use grafeo_adapters::plugins::Domain;
+pub use grafeo_adapters::plugins::Domain;
 #[cfg(feature = "algos")]
 use grafeo_adapters::plugins::algorithms::{
     ArticulationPointsAlgorithm, BellmanFordAlgorithm, BetweennessCentralityAlgorithm,
@@ -39,8 +39,9 @@ use grafeo_adapters::plugins::algorithms::{
     PageRankAlgorithm, PrimAlgorithm, SsspAlgorithm, StronglyConnectedComponentsAlgorithm,
     SubgraphIsomorphismAlgorithm, TopologicalSortAlgorithm, TotalTrianglesAlgorithm,
 };
-use grafeo_adapters::plugins::{
-    AlgorithmResult, ParameterDef, ParameterType, Parameters, Prepared, prepare,
+// What a procedure's methods take and return, so a procedure of one's own needs no other crate.
+pub use grafeo_adapters::plugins::{
+    AlgorithmResult, ParameterDef, ParameterType, Parameters, Prepared, Ticker, prepare,
 };
 
 pub use crate::auth::ExternalAccess;
@@ -61,15 +62,32 @@ pub enum GraphAccess {
     Writes,
 }
 
-/// Unified interface for built-in procedures callable via `CALL`.
+/// Unified interface for procedures callable via `CALL`.
 ///
 /// Subsumes graph algorithms (through [`GraphAlgorithmProcedure`]), catalog
 /// introspection, and vector/text search procedures. The planner dispatches
 /// every `CALL grafeo.<name>(...)` through this trait, so adding a new
 /// procedure reduces to implementing [`Procedure`] and registering it in
 /// [`BuiltinProcedures::new`].
+///
+/// A procedure of one's own is registered on the database's configuration
+/// with [`Config::with_procedure`](crate::Config::with_procedure) and called by
+/// its whole name (`CALL myapp.score(...)`). It goes through the checks a
+/// built-in one does: its arguments are prepared before it runs, a YIELD of a
+/// column it does not have fails when the call is planned, and a session
+/// without external access refuses one that reaches outside. It reads the
+/// graph through its [`ProcedureContext`], as the calling query sees it; it
+/// polls a [`Ticker`](grafeo_adapters::plugins::Ticker) in its work
+/// loops to stop at the query timeout, and the rows it returns count against
+/// the query's memory limit.
+///
+/// # Stability: Experimental
+///
+/// Implementing this trait for a registered procedure is experimental through
+/// 0.6.x: a release may add a required method.
 pub trait Procedure: Send + Sync {
-    /// Returns the procedure name (without the `grafeo.` prefix).
+    /// Returns the procedure name: without the `grafeo.` prefix for a built-in
+    /// procedure, and whole for a registered one (`myapp.score`).
     fn name(&self) -> &str;
 
     /// Returns a short description for `grafeo.procedures()` listings.
@@ -965,14 +983,7 @@ impl BuiltinProcedures {
         let mut result: Vec<ProcedureInfo> = self
             .procedures
             .values()
-            .map(|proc| ProcedureInfo {
-                name: format!("grafeo.{}", proc.name()),
-                description: proc.description().to_string(),
-                parameters: proc.parameters().to_vec(),
-                output_columns: proc.output_columns(),
-                writes: proc.graph_access() == GraphAccess::Writes,
-                external_access: proc.external_access(),
-            })
+            .map(|proc| ProcedureInfo::of(format!("grafeo.{}", proc.name()), proc.as_ref()))
             .collect();
         result.sort_by(|a, b| a.name.cmp(&b.name));
         result
@@ -1006,6 +1017,166 @@ pub struct ProcedureInfo {
     pub writes: bool,
     /// Whether it reaches outside the database (see [`Procedure::external_access`]).
     pub external_access: ExternalAccess,
+}
+
+impl ProcedureInfo {
+    /// The listing of `procedure`, named `name`.
+    fn of(name: String, procedure: &dyn Procedure) -> Self {
+        Self {
+            name,
+            description: procedure.description().to_string(),
+            parameters: procedure.parameters().to_vec(),
+            output_columns: procedure.output_columns(),
+            writes: procedure.graph_access() == GraphAccess::Writes,
+            external_access: procedure.external_access(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registered procedures
+// ---------------------------------------------------------------------------
+
+/// The namespaces of the built-in procedures, which no registered procedure takes, in any
+/// case and in every build: `search` too where the search procedures are not built.
+const RESERVED_NAMESPACES: &[&str] = &["grafeo", "db", "search"];
+
+/// The procedures registered on a database's configuration
+/// ([`Config::with_procedure`](crate::Config::with_procedure)), which `CALL` calls by their
+/// whole name (`CALL myapp.score(...)`) beside the built-in ones.
+///
+/// The set is fixed for as long as the database is open, so a call reads it without a lock.
+/// An open checks it first (see [`check`](Self::check)): a name that breaks a rule, or a
+/// procedure that writes the graph, fails the open.
+#[derive(Clone, Default)]
+pub struct RegisteredProcedures(Arc<Vec<Arc<dyn Procedure>>>);
+
+impl std::fmt::Debug for RegisteredProcedures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|procedure| procedure.name()))
+            .finish()
+    }
+}
+
+impl RegisteredProcedures {
+    /// Adds `procedure`, which [`check`](Self::check) checks with the others.
+    pub(crate) fn push(&mut self, procedure: Arc<dyn Procedure>) {
+        Arc::make_mut(&mut self.0).push(procedure);
+    }
+
+    /// Whether no procedure is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The registered procedures, in the order of their registration.
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Procedure>> {
+        self.0.iter()
+    }
+
+    /// The procedure registered under the whole name `name`, its parts as a call writes them
+    /// joined with dots (as a stored procedure is looked up, so Cypher's `` `myapp.score` ``
+    /// is `myapp.score` too): names match exactly, so `MyApp.Score` is not `myapp.score`.
+    #[must_use]
+    pub fn get(&self, name: &[String]) -> Option<Arc<dyn Procedure>> {
+        self.get_by_name(&name.join(".")).cloned()
+    }
+
+    /// The procedure registered under `name`, written whole (`myapp.score`).
+    #[must_use]
+    pub fn get_by_name(&self, name: &str) -> Option<&Arc<dyn Procedure>> {
+        self.0.iter().find(|procedure| procedure.name() == name)
+    }
+
+    /// Checks the registrations: each name is a namespace and a name (`myapp.score`), each
+    /// part an identifier, the namespace none of the built-in ones (`grafeo`, `db`, `search`,
+    /// in any case), no two names the same or the same but for case, and no procedure writes
+    /// the graph.
+    ///
+    /// # Errors
+    ///
+    /// The first registration that breaks a rule, with the name and the rule.
+    pub fn check(&self) -> std::result::Result<(), crate::config::ConfigError> {
+        let refused = |name: &str, rule: String| crate::config::ConfigError::RegisteredProcedure {
+            name: name.to_string(),
+            rule,
+        };
+        for (index, procedure) in self.0.iter().enumerate() {
+            let name = procedure.name();
+            let parts: Vec<&str> = name.split('.').collect();
+            if parts.len() < 2 {
+                return Err(refused(
+                    name,
+                    "a registered procedure's name has a namespace of its own, as in \
+                     'myapp.score'"
+                        .to_string(),
+                ));
+            }
+            if let Some(part) = parts.iter().find(|part| !is_identifier(part)) {
+                return Err(refused(
+                    name,
+                    format!(
+                        "each part of the name is an identifier (a letter or '_', then letters, \
+                         digits or '_'), and '{part}' is not"
+                    ),
+                ));
+            }
+            if let Some(reserved) = RESERVED_NAMESPACES
+                .iter()
+                .find(|reserved| parts[0].eq_ignore_ascii_case(reserved))
+            {
+                return Err(refused(
+                    name,
+                    format!(
+                        "the namespace '{reserved}' is reserved for built-in procedures (as are \
+                         {}), in any case",
+                        RESERVED_NAMESPACES
+                            .iter()
+                            .filter(|other| *other != reserved)
+                            .map(|other| format!("'{other}'"))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    ),
+                ));
+            }
+            if let Some(earlier) = self.0[..index]
+                .iter()
+                .find(|earlier| earlier.name().eq_ignore_ascii_case(name))
+            {
+                let rule = if earlier.name() == name {
+                    "it is registered twice".to_string()
+                } else {
+                    format!(
+                        "'{}' is registered too, and two names that differ only in case are \
+                         refused",
+                        earlier.name()
+                    )
+                };
+                return Err(refused(name, rule));
+            }
+            if procedure.graph_access() == GraphAccess::Writes {
+                return Err(refused(
+                    name,
+                    "it declares that it writes the graph, and a registered procedure only \
+                     reads it"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `part` of a procedure name is an identifier: an ASCII letter or `_`, then ASCII
+/// letters, digits or `_`.
+fn is_identifier(part: &str) -> bool {
+    let mut chars = part.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Resolves a dotted procedure name to its lookup key.
@@ -1279,7 +1450,22 @@ fn set_parameter(
 /// reaches outside the database (`external_access`: 'none', 'reads' or 'writes').
 #[must_use]
 pub fn procedures_result(registry: &BuiltinProcedures) -> AlgorithmResult {
-    let procedures = registry.list();
+    procedures_listing(registry, &RegisteredProcedures::default())
+}
+
+/// The `grafeo.procedures()` result of a database: the built-in procedures of `registry` and
+/// the procedures `registered` on its configuration, under their whole names, sorted by name.
+pub(crate) fn procedures_listing(
+    registry: &BuiltinProcedures,
+    registered: &RegisteredProcedures,
+) -> AlgorithmResult {
+    let mut procedures = registry.list();
+    procedures.extend(
+        registered
+            .iter()
+            .map(|proc| ProcedureInfo::of(proc.name().to_string(), proc.as_ref())),
+    );
+    procedures.sort_by(|a, b| a.name.cmp(&b.name));
     let mut result = AlgorithmResult::new(vec![
         "name".into(),
         "description".into(),

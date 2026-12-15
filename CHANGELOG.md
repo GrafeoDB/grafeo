@@ -2,6 +2,12 @@
 
 All notable changes to Grafeo, for future reference (and enjoyment).
 
+## [0.6.5] - Unreleased
+
+### Added
+
+- **Procedures of one's own** (Experimental, [#802](https://github.com/GrafeoDB/grafeo/issues/802)): `Config::with_procedure` registers a `Procedure` before the database opens, called by its whole name (`CALL myapp.score(...)`) in GQL, Cypher and SQL/PGQ, also from a stored procedure's body, and listed by `CALL grafeo.procedures()`. The new `grafeo::procedures` module exports the trait and what it takes, `Ticker` among them, now in every build. A name has a namespace of its own; `grafeo`, `db` and `search` are reserved in any case and in every build, and a name that breaks a rule, two that differ only in case, or a procedure that declares it writes the graph fail the open with `ConfigError::RegisteredProcedure`, naming the rule. A registered name cannot be taken by `CREATE PROCEDURE` or dropped by `DROP PROCEDURE`, and a database file that holds a stored procedure of that name does not open with the registration. A call is checked as a built-in one is, and a result whose columns or rows do not match the columns the procedure declares fails with an error instead of a panic.
+
 ## [0.6.4] - Unreleased
 
 Performance and memory release, in progress: this section lists what has landed so far. GQL's and SQL/PGQ's `||` now joins only strings, and a list with a list, so a string beside a number, a date or another value raises `22G12`; `CAST(x AS STRING)` keeps the text. An id no longer stands in for its node or edge, nor a node or edge for its id: a value where a pattern needs a node or an edge (`UNWIND [1] AS x MATCH (x)`), and a node, an edge or a path written to a property (`SET a.friend = b`) or computed with (`b + 1`), are refused; write `MATCH (x) WHERE id(x) = 1` and `id(b)`.

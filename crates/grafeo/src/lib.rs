@@ -147,33 +147,92 @@ pub use grafeo_common::types::{EdgeId, NodeId, Value};
 // Re-export error types so users don't need to depend on grafeo-common directly
 pub use grafeo_common::utils::error::{Error, Result};
 
-/// RDF triples and their terms, as [`Session::insert_triples`] and
-/// [`Session::delete_triples`] take them.
+/// Procedures of one's own: what a procedure implements to be called with
+/// `CALL`, registered on a database's configuration with
+/// [`Config::with_procedure`] before it opens.
+///
+/// A registered procedure has a namespace of its own (`myapp.labels`, called
+/// as `CALL myapp.labels()`); `grafeo`, `db` and `search` are the built-in
+/// procedures'. It is called in every query language, its arguments are
+/// checked against its [`ParameterDef`](procedures::ParameterDef)s, it reads
+/// the graph through its [`ProcedureContext`](procedures::ProcedureContext) as
+/// the calling query sees it, and `CALL grafeo.procedures()` lists it. It only
+/// reads the graph: one that declares [`GraphAccess::Writes`](procedures::GraphAccess::Writes)
+/// fails the open. It polls a [`Ticker`](procedures::Ticker) in its work loops
+/// to stop at the query timeout.
 ///
 /// ```
-/// use grafeo::{Config, GrafeoDB, GraphModel};
-/// use grafeo::rdf::{Term, Triple};
+/// use std::sync::Arc;
 ///
-/// # fn main() -> grafeo::Result<()> {
-/// let db = GrafeoDB::with_config(Config::in_memory().with_graph_model(GraphModel::Rdf))?;
-/// let session = db.session();
-/// let founds = Triple::new(
-///     Term::iri("https://example.org/Richard"),
-///     Term::iri("https://example.org/founded"),
-///     Term::iri("https://example.org/PiedPiper"),
-/// );
-/// assert_eq!(session.insert_triples(None, vec![founds.clone()])?, 1);
-/// assert_eq!(session.delete_triples(None, &[founds])?, 1);
-/// # Ok(())
-/// # }
+/// use grafeo::procedures::{
+///     AlgorithmResult, ExternalAccess, GraphAccess, ParameterDef, Prepared, Procedure,
+///     ProcedureContext, Ticker,
+/// };
+/// use grafeo::{Config, GrafeoDB, Result, Value};
+///
+/// /// `myapp.labels`: the labels in use, as `grafeo.labels` lists them.
+/// struct Labels;
+///
+/// impl Procedure for Labels {
+///     fn name(&self) -> &str {
+///         "myapp.labels"
+///     }
+///     fn description(&self) -> &str {
+///         "Lists the node labels in use"
+///     }
+///     fn parameters(&self) -> &[ParameterDef] {
+///         &[]
+///     }
+///     fn external_access(&self) -> ExternalAccess {
+///         ExternalAccess::None
+///     }
+///     fn graph_access(&self) -> GraphAccess {
+///         GraphAccess::Reads
+///     }
+///     fn output_columns(&self) -> Vec<String> {
+///         vec!["label".into()]
+///     }
+///     fn compute(&self, ctx: &ProcedureContext<'_>, _: &Prepared) -> Result<AlgorithmResult> {
+///         let mut ticker = Ticker::new();
+///         let mut labels = Vec::new();
+///         for id in ctx.store().node_ids(ctx.view())? {
+///             ticker.tick()?;
+///             if let Some(node_labels) = ctx.store().node_labels(id, ctx.view())? {
+///                 labels.extend(node_labels.iter().map(|label| label.to_string()));
+///             }
+///         }
+///         labels.sort();
+///         labels.dedup();
+///         let mut result = AlgorithmResult::new(self.output_columns());
+///         for label in labels {
+///             result.add_row(vec![Value::from(label.as_str())]);
+///         }
+///         Ok(result)
+///     }
+/// }
+///
+/// let db = GrafeoDB::with_config(Config::in_memory().with_procedure(Arc::new(Labels)))?;
+/// db.execute("INSERT (:Person {name: 'Alix'}), (:City {name: 'Amsterdam'})")?;
+///
+/// let labels = db.execute("CALL myapp.labels() YIELD label RETURN label")?;
+/// assert_eq!(labels.rows().len(), 2);
+///
+/// let listed = db.execute(
+///     "CALL grafeo.procedures() YIELD name, writes \
+///      FILTER name = 'myapp.labels' RETURN writes",
+/// )?;
+/// assert_eq!(listed.rows()[0][0], Value::Bool(false));
+/// # Ok::<(), grafeo::Error>(())
 /// ```
 ///
 /// # Stability: Experimental
 ///
-/// New in 0.6.4. The types may change with the RDF store.
-#[cfg(feature = "triple-store")]
-pub mod rdf {
-    pub use grafeo_core::graph::rdf::{BlankNode, Iri, Literal, Term, Triple};
+/// The registration and these types may change in a 0.6.x release.
+pub mod procedures {
+    pub use grafeo_engine::procedures::{
+        AlgorithmResult, Domain, ExternalAccess, GraphAccess, ParameterDef, ParameterType,
+        Parameters, Prepared, Procedure, ProcedureContext, Ticker, prepare,
+    };
 }
 
 /// The store contract: what a store of one's own implements to hold a

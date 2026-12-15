@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Encryption-at-rest configuration.
@@ -510,6 +511,14 @@ pub enum ConfigError {
     /// `GrafeoDB::set_cdc` on a database on a store of its own (`with_store`),
     /// which has no file to store the setting in.
     CdcWithoutFile,
+    /// A procedure registered with [`Config::with_procedure`] breaks a rule
+    /// of registration: its name, and the rule.
+    RegisteredProcedure {
+        /// The procedure's name.
+        name: String,
+        /// The rule it breaks.
+        rule: String,
+    },
 }
 
 /// Whether a section of `section_type` can be moved to disk: whether its
@@ -629,6 +638,9 @@ impl fmt::Display for ConfigError {
                 "a database on a store of its own has no file to store the change data \
                  capture setting in: turn capture on for an open with Config::with_cdc()"
             ),
+            Self::RegisteredProcedure { name, rule } => {
+                write!(f, "the registered procedure '{name}' is refused: {rule}")
+            }
         }
     }
 }
@@ -1066,6 +1078,10 @@ pub struct Config {
     /// The plan cache's bound ([`with_plan_cache_limit`](Self::with_plan_cache_limit)): per
     /// open, never stored.
     plan_cache_limit: PlanCacheLimit,
+
+    /// The procedures registered for `CALL` ([`with_procedure`](Self::with_procedure)): per
+    /// open, never stored.
+    procedures: crate::procedures::RegisteredProcedures,
 }
 
 /// The settings of a [`Config`] a database file can store, as a set: a
@@ -1216,6 +1232,7 @@ impl Default for Config {
             snapshot_retention_limit: None,
             history_retention_limit: None,
             plan_cache_limit: PlanCacheLimit::Default,
+            procedures: crate::procedures::RegisteredProcedures::default(),
             spill_path: None,
             threads: num_cpus::get(),
             wal_enabled: true,
@@ -1611,6 +1628,80 @@ impl Config {
     #[must_use]
     pub fn with_plan_cache_limit(mut self, bytes: usize) -> Self {
         self.plan_cache_limit = PlanCacheLimit::Bytes(bytes);
+        self
+    }
+
+    /// Registers `procedure`, which `CALL` then calls by its whole name
+    /// (`CALL myapp.score(...)`) in every query language, for every database
+    /// opened with this configuration (or a clone of it).
+    ///
+    /// The set is fixed for as long as the database is open. An open checks
+    /// it with the rest of the configuration (see [`validate`](Self::validate)),
+    /// and fails with an error that names the rule
+    /// for a name without a namespace of its own (`score`), with a part that
+    /// is no identifier (`my-app.score`), in a built-in namespace (`grafeo`,
+    /// `db` or `search`, in any case and in every build), registered twice or
+    /// the same as another but for case, and for a procedure that declares it
+    /// writes the graph: a registered procedure only reads it. An open of a
+    /// database file that holds a stored procedure (`CREATE PROCEDURE`) of a
+    /// registered name fails too, until the stored one is renamed or dropped.
+    /// `CREATE PROCEDURE` and `DROP PROCEDURE` refuse a registered name.
+    ///
+    /// `CALL grafeo.procedures()` lists a registered procedure with the
+    /// built-in ones. Per open, never stored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use grafeo_adapters::plugins::{AlgorithmResult, ParameterDef, Prepared};
+    /// use grafeo_common::types::Value;
+    /// use grafeo_common::utils::error::Result;
+    /// use grafeo_engine::procedures::{ExternalAccess, GraphAccess, Procedure, ProcedureContext};
+    /// use grafeo_engine::{Config, GrafeoDB};
+    ///
+    /// struct Answer;
+    ///
+    /// impl Procedure for Answer {
+    ///     fn name(&self) -> &str {
+    ///         "myapp.answer"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "The answer"
+    ///     }
+    ///     fn parameters(&self) -> &[ParameterDef] {
+    ///         &[]
+    ///     }
+    ///     fn external_access(&self) -> ExternalAccess {
+    ///         ExternalAccess::None
+    ///     }
+    ///     fn graph_access(&self) -> GraphAccess {
+    ///         GraphAccess::Reads
+    ///     }
+    ///     fn output_columns(&self) -> Vec<String> {
+    ///         vec!["answer".into()]
+    ///     }
+    ///     fn compute(&self, _: &ProcedureContext<'_>, _: &Prepared) -> Result<AlgorithmResult> {
+    ///         let mut result = AlgorithmResult::new(self.output_columns());
+    ///         result.add_row(vec![Value::Int64(42)]);
+    ///         Ok(result)
+    ///     }
+    /// }
+    ///
+    /// let db = GrafeoDB::with_config(Config::in_memory().with_procedure(Arc::new(Answer)))?;
+    /// let result = db.execute("CALL myapp.answer() YIELD answer RETURN answer")?;
+    /// assert_eq!(result.rows()[0][0], Value::Int64(42));
+    /// # Ok::<(), grafeo_common::utils::error::Error>(())
+    /// ```
+    ///
+    /// # Stability: Experimental
+    ///
+    /// The registration and the [`Procedure`](crate::procedures::Procedure)
+    /// trait a registered procedure implements may change in a 0.6.x release.
+    #[must_use]
+    pub fn with_procedure(mut self, procedure: Arc<dyn crate::procedures::Procedure>) -> Self {
+        self.procedures.push(procedure);
         self
     }
 
@@ -2128,6 +2219,12 @@ impl Config {
         self.plan_cache_limit
     }
 
+    /// The procedures registered for `CALL` (see [`with_procedure`](Self::with_procedure)).
+    #[must_use]
+    pub fn procedures(&self) -> &crate::procedures::RegisteredProcedures {
+        &self.procedures
+    }
+
     /// The number of worker threads, which has no effect.
     #[must_use]
     #[deprecated(
@@ -2359,6 +2456,7 @@ impl Config {
     ///
     /// Returns [`ConfigError`] if any setting is invalid.
     pub fn validate(&self) -> std::result::Result<(), ConfigError> {
+        self.procedures.check()?;
         if let Some(limit) = self.memory_limit
             && limit == 0
         {
@@ -3197,6 +3295,8 @@ mod tests {
             history_retention_limit,
             plan_cache_limit,
             reclaim_limit,
+            // What `with_procedure` registers: see the registered procedures tests.
+            procedures: _,
         } = config;
 
         assert_eq!(

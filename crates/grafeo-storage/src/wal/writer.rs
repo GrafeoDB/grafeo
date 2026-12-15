@@ -114,6 +114,10 @@ pub struct WalOptions {
     /// (and with it a new segment key). 2^24 by default
     /// (`DEFAULT_FRAMES_PER_SEGMENT_KEY`); smaller only in tests.
     pub frames_per_segment_key: u64,
+    /// Whether the database may hold point values: every segment the writer
+    /// creates then carries the points flag. The writer also takes it from
+    /// the newest segment it appends to.
+    pub points: bool,
 }
 
 impl WalOptions {
@@ -130,6 +134,7 @@ impl WalOptions {
             frame_target_bytes: FRAME_TARGET,
             cipher_for_salt: None,
             frames_per_segment_key: DEFAULT_FRAMES_PER_SEGMENT_KEY,
+            points: false,
         }
     }
 }
@@ -144,6 +149,7 @@ impl std::fmt::Debug for WalOptions {
             .field("frame_target_bytes", &self.frame_target_bytes)
             .field("encrypted", &self.cipher_for_salt.is_some())
             .field("frames_per_segment_key", &self.frames_per_segment_key)
+            .field("points", &self.points)
             .finish()
     }
 }
@@ -164,6 +170,8 @@ struct ActiveSegment {
     path: PathBuf,
     first_lsn: u64,
     cipher: Option<Arc<WalCipher>>,
+    /// Whether its header carries the points flag.
+    points: bool,
 }
 
 impl ActiveSegment {
@@ -249,6 +257,9 @@ pub struct Wal {
     /// What a crossing of `wake_at` calls, after the writer's lock is
     /// released ([`set_waker`](Self::set_waker)).
     waker: Mutex<Option<Waker>>,
+    /// Whether new segments carry the points flag; set for good by
+    /// [`begin_point_group`](Self::begin_point_group).
+    points: AtomicBool,
 }
 
 /// What [`Wal::set_waker`] calls when a group crosses the armed mark.
@@ -319,6 +330,7 @@ impl Wal {
                     start,
                     options.database_id,
                     options.cipher_for_salt.as_ref(),
+                    options.points,
                 )
                 .map_err(|failure| failure.error)?;
                 maybe_crash("wal:after_segment_rename");
@@ -328,6 +340,7 @@ impl Wal {
             }
         };
         let first_lsn = segment.first_lsn;
+        let points = options.points || segment.points;
         // A segment the writer appends to holds at most one frame per frame
         // header of its bytes.
         let frames = (start - first_lsn) / FRAME_HEADER_BYTES as u64;
@@ -366,6 +379,7 @@ impl Wal {
             directory_sync_due: AtomicBool::new(false),
             wake_at: AtomicU64::new(u64::MAX),
             waker: Mutex::new(None),
+            points: AtomicBool::new(points),
         })
     }
 
@@ -422,6 +436,33 @@ impl Wal {
         &self,
         transaction_id: TransactionId,
     ) -> Result<GroupWriter<'_>, GroupError> {
+        self.begin(transaction_id, false)
+    }
+
+    /// [`begin_group`](Self::begin_group) of a group that may hold a point
+    /// value. Its segment, and every later one, carries the points flag, so
+    /// 0.6.0 to 0.6.3 refuse the log as one of a newer version instead of
+    /// failing on the value: an active segment without the flag is replaced
+    /// by a flagged one at the same position when it has no frames, and is
+    /// sealed and followed by one when it has.
+    ///
+    /// # Errors
+    ///
+    /// As [`begin_group`](Self::begin_group). After a failed switch new
+    /// segments still carry the flag, and the next group that may hold a
+    /// point tries the switch again.
+    pub fn begin_point_group(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<GroupWriter<'_>, GroupError> {
+        self.begin(transaction_id, true)
+    }
+
+    fn begin(
+        &self,
+        transaction_id: TransactionId,
+        points: bool,
+    ) -> Result<GroupWriter<'_>, GroupError> {
         self.check_available().map_err(as_unavailable)?;
         let mut state = self.state.lock();
         self.check_available().map_err(as_unavailable)?;
@@ -430,7 +471,13 @@ impl Wal {
         let used = state.end_lsn - state.segment.first_lsn;
         let full = (SEGMENT_HEADER_BYTES as u64).saturating_add(used) >= self.segment_bytes
             || state.frames >= self.frames_per_segment_key;
-        if used > 0 && full {
+        if points && !state.segment.points {
+            self.points.store(true, Ordering::Release);
+            maybe_crash("wal:before_points_rotation");
+            self.switch_segment(&mut state)
+                .map_err(GroupError::NotWritten)?;
+            maybe_crash("wal:after_points_rotation");
+        } else if used > 0 && full {
             self.rotate_locked(&mut state)
                 .map_err(GroupError::NotWritten)?;
         }
@@ -747,6 +794,19 @@ impl Wal {
         if end_lsn == state.segment.first_lsn {
             return Ok(end_lsn);
         }
+        self.switch_segment(state)
+    }
+
+    /// Whether new segments carry the points flag.
+    #[must_use]
+    pub fn holds_points(&self) -> bool {
+        self.points.load(Ordering::Acquire)
+    }
+
+    /// Seals the active segment (sync) and starts a new one at the end of
+    /// the log, which replaces the active one when it has no frames.
+    fn switch_segment(&self, state: &mut WriterState) -> Result<u64, WalError> {
+        let end_lsn = state.end_lsn;
         if let Err(error) = sync_file(state.segment.open_file()?, &state.segment.path) {
             self.poison(format!(
                 "syncing a WAL segment before rotating failed: {error}"
@@ -759,6 +819,7 @@ impl Wal {
             end_lsn,
             self.database_id,
             self.cipher_for_salt.as_ref(),
+            self.points.load(Ordering::Acquire),
         ) {
             Ok(segment) => segment,
             Err(failure) => {
@@ -1229,6 +1290,7 @@ fn open_newest(
         path: path.to_path_buf(),
         first_lsn,
         cipher,
+        points: header.points,
     }))
 }
 
@@ -1283,6 +1345,7 @@ fn create_segment(
     first_lsn: u64,
     database_id: u128,
     cipher_for_salt: Option<&CipherForSalt>,
+    points: bool,
 ) -> Result<ActiveSegment, CreateFailure> {
     let temporary = dir.join(segment_temp_file_name(first_lsn));
     let path = dir.join(segment_file_name(first_lsn));
@@ -1304,11 +1367,17 @@ fn create_segment(
         let _removed: std::io::Result<()> = std::fs::remove_file(&temporary);
         CreateFailure { error, poisons }
     };
-    let cipher =
-        match write_and_sync_header(&file, &temporary, first_lsn, database_id, cipher_for_salt) {
-            Ok(cipher) => cipher,
-            Err((error, sync_failed)) => return Err(given_up(file, error, sync_failed)),
-        };
+    let cipher = match write_and_sync_header(
+        &file,
+        &temporary,
+        first_lsn,
+        database_id,
+        cipher_for_salt,
+        points,
+    ) {
+        Ok(cipher) => cipher,
+        Err((error, sync_failed)) => return Err(given_up(file, error, sync_failed)),
+    };
     let occupied = match std::fs::symlink_metadata(&path) {
         Ok(_) => segment_may_hold_frames(&path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1329,6 +1398,7 @@ fn create_segment(
         path,
         first_lsn,
         cipher,
+        points,
     })
 }
 
@@ -1373,9 +1443,10 @@ fn write_and_sync_header(
     first_lsn: u64,
     database_id: u128,
     cipher_for_salt: Option<&CipherForSalt>,
+    points: bool,
 ) -> Result<Option<Arc<WalCipher>>, (WalError, bool)> {
-    let (header, cipher) =
-        new_header(first_lsn, database_id, cipher_for_salt).map_err(|error| (error, false))?;
+    let (header, cipher) = new_header(first_lsn, database_id, cipher_for_salt, points)
+        .map_err(|error| (error, false))?;
     maybe_fail("wal:write").map_err(|error| (WalError::injected(path, error), false))?;
     let mut writer = file;
     writer
@@ -1392,9 +1463,11 @@ fn new_header(
     first_lsn: u64,
     database_id: u128,
     cipher_for_salt: Option<&CipherForSalt>,
+    points: bool,
 ) -> Result<(SegmentHeader, Option<Arc<WalCipher>>), WalError> {
     let plain = SegmentHeader {
         encrypted: false,
+        points,
         database_id,
         first_lsn,
         creation_time_ms: now_ms(),
@@ -1597,6 +1670,15 @@ mod tests {
 
     fn write_group(wal: &Wal, id: u64, texts: &[&str]) -> GroupEnd {
         let mut group = wal.begin_group(transaction(id)).unwrap();
+        for text in texts {
+            group.push(&record(text)).unwrap();
+        }
+        group.finish().unwrap()
+    }
+
+    /// [`write_group`] of a group that may hold a point value.
+    fn write_point_group(wal: &Wal, id: u64, texts: &[&str]) -> GroupEnd {
+        let mut group = wal.begin_point_group(transaction(id)).unwrap();
         for text in texts {
             group.push(&record(text)).unwrap();
         }
@@ -2015,6 +2097,136 @@ mod tests {
         let next = write_group(&wal, 2, &["Mia"]);
         assert_eq!(next.start_lsn, end.end_lsn);
         assert_eq!(raw_groups(&raw_frames(dir.path())).len(), 2);
+    }
+
+    /// The first LSN of each segment in `dir` and whether its header carries
+    /// the points flag.
+    fn points_flags(dir: &Path) -> Vec<(u64, bool)> {
+        list_wal_directory(dir)
+            .unwrap()
+            .segments
+            .iter()
+            .map(|(lsn, path)| {
+                let bytes = std::fs::read(path).unwrap();
+                (*lsn, SegmentHeader::decode(&bytes, path).unwrap().points)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_log_that_never_held_a_point_has_no_flagged_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), options(0)).unwrap();
+        let end = write_group(&wal, 1, &["Alix"]);
+        wal.rotate().unwrap();
+        write_group(&wal, 2, &["Gus"]);
+        assert!(!wal.holds_points());
+        assert_eq!(points_flags(dir.path()), [(0, false), (end.end_lsn, false)]);
+    }
+
+    #[test]
+    fn a_point_group_replaces_an_empty_segment_with_a_flagged_one_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), options(3)).unwrap();
+        let end = write_point_group(&wal, 1, &["Vincent"]);
+        assert!(wal.holds_points());
+        assert_eq!(end.start_lsn, 3);
+        assert_eq!(points_flags(dir.path()), [(3, true)]);
+        assert_eq!(
+            raw_groups(&raw_frames(dir.path())),
+            [(1, vec!["Vincent".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn a_point_group_seals_a_segment_with_frames_and_every_later_one_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), options(0)).unwrap();
+        let first = write_group(&wal, 1, &["Jules"]);
+        let second = write_point_group(&wal, 2, &["Mia"]);
+        assert_eq!(second.start_lsn, first.end_lsn);
+        assert!(
+            wal.synced_lsn() >= first.end_lsn,
+            "the sealed segment was synced"
+        );
+        assert_eq!(
+            points_flags(dir.path()),
+            [(0, false), (first.end_lsn, true)]
+        );
+        let third = write_point_group(&wal, 3, &["Butch"]);
+        assert_eq!(
+            points_flags(dir.path()).len(),
+            2,
+            "a flagged active segment stays"
+        );
+        assert_eq!(wal.rotate().unwrap(), third.end_lsn);
+        write_group(&wal, 4, &["Marcus"]);
+        assert_eq!(
+            points_flags(dir.path()),
+            [(0, false), (first.end_lsn, true), (third.end_lsn, true)]
+        );
+        let groups: Vec<u64> = raw_groups(&raw_frames(dir.path()))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(groups, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_reopened_log_flags_new_segments_after_a_flagged_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let end = {
+            let wal = Wal::open(dir.path(), options(0)).unwrap();
+            write_group(&wal, 1, &["Django"]);
+            write_point_group(&wal, 2, &["Shosanna"])
+        };
+        let wal = Wal::open(dir.path(), options(end.end_lsn)).unwrap();
+        assert!(wal.holds_points(), "taken from the newest segment");
+        let later = write_group(&wal, 3, &["Hans"]);
+        wal.rotate().unwrap();
+        assert_eq!(
+            points_flags(dir.path()).last(),
+            Some(&(later.end_lsn, true))
+        );
+    }
+
+    #[test]
+    fn the_points_option_flags_the_segments_after_an_unflagged_one_it_appends_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let end = {
+            let wal = Wal::open(dir.path(), options(0)).unwrap();
+            write_group(&wal, 1, &["Beatrix"])
+        };
+        let wal = Wal::open(
+            dir.path(),
+            WalOptions {
+                points: true,
+                ..options(end.end_lsn)
+            },
+        )
+        .unwrap();
+        assert!(wal.holds_points());
+        let later = write_group(&wal, 2, &["Harm"]);
+        wal.rotate().unwrap();
+        assert_eq!(
+            points_flags(dir.path()),
+            [(0, false), (later.end_lsn, true)]
+        );
+    }
+
+    #[test]
+    fn the_points_option_flags_the_first_segment_of_a_new_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(
+            dir.path(),
+            WalOptions {
+                points: true,
+                ..options(5)
+            },
+        )
+        .unwrap();
+        assert!(wal.holds_points());
+        assert_eq!(points_flags(dir.path()), [(5, true)]);
     }
 
     #[test]

@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 use grafeo_common::types::rdf::Term;
 use grafeo_common::types::{
-    Date, Decimal, Duration, PropertyKey, Time, Timestamp, Value, ZonedDatetime,
+    Crs, Date, Decimal, Duration, EdgeId, NodeId, Point, PropertyKey, Time, Timestamp, Value,
+    ZonedDatetime,
 };
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::query::optimizer::PlannerRules;
@@ -164,12 +165,32 @@ fn representatives(name: &str) -> Vec<Value> {
             Value::RdfTerm(Arc::new(Term::iri("urn:a"))),
             Value::RdfTerm(Arc::new(Term::iri("urn:b"))),
         ],
+        // Alix's id is 0 as a node and as an edge: the kind tells them apart.
+        "NodeRef" => vec![
+            Value::NodeRef(NodeId::new(0)),
+            Value::NodeRef(NodeId::new(1)),
+        ],
+        "EdgeRef" => vec![Value::EdgeRef(EdgeId::new(0))],
+        // `-0.0` and `0.0` are one point; equal coordinates in two systems are two.
+        "Point" => vec![
+            Value::Point(Point::cartesian(0.0, 1.0).unwrap()),
+            Value::Point(Point::cartesian(-0.0, 1.0).unwrap()),
+            Value::Point(Point::wgs84(0.0, 1.0).unwrap()),
+            Value::Point(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(0.0)).unwrap()),
+            Value::Point(Point::new(Crs::Wgs84_3d, 4.9041, 52.3676, Some(-2.0)).unwrap()),
+        ],
         other => panic!("the catalogue names {other}: give it a row in `representatives`"),
     }
 }
 
 /// The variants a property cannot hold: they are read through parameters only.
 const NOT_STORED: &[&str] = &[];
+
+/// The variants no parameter can carry: a node or edge reference is refused
+/// at the parameter boundary, so it reaches the deciders only as an item of a
+/// list whose items differ in kind (`entity_values::`, the probes of DISTINCT,
+/// grouping, `count(DISTINCT)`, `=`, IN and a join).
+const NOT_PARAMETERS: &[&str] = &["NodeRef", "EdgeRef"];
 
 fn catalogue_names() -> Vec<&'static str> {
     CATALOGUE
@@ -183,6 +204,7 @@ fn catalogue_names() -> Vec<&'static str> {
 fn values() -> Vec<(&'static str, Value)> {
     catalogue_names()
         .into_iter()
+        .filter(|name| !NOT_PARAMETERS.contains(name))
         .flat_map(|name| representatives(name).into_iter().map(move |v| (name, v)))
         .collect()
 }
@@ -308,6 +330,23 @@ impl Reference {
 /// The values at `indexes`, for a message.
 fn shown<'a>(values: &'a [Value], indexes: &BTreeSet<usize>) -> Vec<&'a Value> {
     indexes.iter().map(|&i| &values[i]).collect()
+}
+
+/// A reference given as a parameter is refused, alone or inside a list.
+#[test]
+fn a_node_or_edge_reference_is_no_parameter() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for name in NOT_PARAMETERS {
+        for value in representatives(name) {
+            for value in [value.clone(), list(vec![Value::Int64(1), value])] {
+                let error = session
+                    .execute_with_params("RETURN $v AS v", params(&[("v", value.clone())]))
+                    .expect_err(&format!("{value:?}"));
+                assert!(error.to_string().contains("parameter $v"), "{error}");
+            }
+        }
+    }
 }
 
 #[test]

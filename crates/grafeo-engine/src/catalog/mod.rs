@@ -2866,6 +2866,21 @@ impl CatalogConstraintValidator {
     }
 }
 
+/// Refuses a property value that is or holds a node, an edge or a path (an
+/// item of a list, a value of a map): no property holds one, as openCypher
+/// refuses it (`InvalidPropertyType`) and ISO/IEC 39075 leaves the property
+/// value types to the implementation (4.3.4). An invalid value type of a
+/// dynamically typed operand (22G12).
+fn refuse_reference(key: &str, value: &Value) -> Result<(), OperatorError> {
+    if value.holds_reference() {
+        return Err(OperatorError::wrong_kind(format!(
+            "property '{key}': a node, an edge or a path is no property value; store the id, \
+             id(x), or the ids of a list, [x IN xs | id(x)], for a path p of nodes(p)"
+        )));
+    }
+    Ok(())
+}
+
 impl CatalogConstraintValidator {
     /// Whether `value` is a list a vector index on `key` may take as a
     /// vector, for some label: a write of it then needs the node's labels.
@@ -3235,6 +3250,7 @@ impl ConstraintValidator for CatalogConstraintValidator {
         key: &str,
         value: &Value,
     ) -> Result<(), OperatorError> {
+        refuse_reference(key, value)?;
         // A vector index on the property takes a list of numbers as a vector
         // (`convert_node_property`); a list still a list has an element that
         // is not a number, which the index could not see (#587).
@@ -3477,6 +3493,7 @@ impl ConstraintValidator for CatalogConstraintValidator {
         key: &str,
         value: &Value,
     ) -> Result<(), OperatorError> {
+        refuse_reference(key, value)?;
         if let Some(limit) = self.max_property_size {
             let size = value.estimated_size_bytes();
             if size > limit {

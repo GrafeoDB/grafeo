@@ -469,8 +469,9 @@ fn a_database_on_its_own_store_registers_its_consumers_and_keeps_the_cdc_retenti
 }
 
 /// A column dropped back to the file and read in again counts the thaw a later write makes of
-/// it: a delete, then a collect that takes the row out of every column, for integers, strings and
-/// values of mixed kinds; the account equals the walk after each step.
+/// it, for integers, strings and values of mixed kinds: a delete and its collect decode no
+/// column, a SET decodes the one it writes, and the next collect takes the deleted row's value out
+/// of it. The account equals the walk after each step.
 #[cfg(feature = "testing-residency")]
 #[test]
 fn a_column_dropped_to_the_file_counts_its_next_thaw() {
@@ -514,6 +515,18 @@ fn a_column_dropped_to_the_file_counts_its_next_thaw() {
         matches("deleted");
         db.gc();
         matches("collected");
+        let cold = || db.store().unwrap().cold_columns();
+        let encoded = cold();
+        assert_eq!(encoded, 2, "{shape}: the id and the note, still encoded");
+        let value = value.replace("{i}", "1008");
+        db.execute(&format!(
+            "MATCH (n:Item) WHERE n.id = 8 SET n.note = {value}"
+        ))
+        .unwrap();
+        assert_eq!(cold(), encoded - 1, "{shape}: the SET decoded the note");
+        matches("thawed");
+        db.gc();
+        matches("collected after the thaw");
         db.close().unwrap();
     }
 }

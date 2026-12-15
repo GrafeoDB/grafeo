@@ -355,10 +355,12 @@ impl TurtleParser {
         let start = self.pos;
         while self.pos < self.input.len() {
             let b = self.input[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':' {
-                // Percent-encoded characters.
+            // A byte of a character outside ASCII is a letter of the name.
+            if b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b'-' | b'.' | b':')
+            {
                 self.advance_byte();
             } else if b == b'%' && self.pos + 2 < self.input.len() {
+                // A percent-encoded character.
                 self.advance_byte();
                 self.advance_byte();
                 self.advance_byte();
@@ -387,7 +389,7 @@ impl TurtleParser {
         let start = self.pos;
         while self.pos < self.input.len() {
             let b = self.input[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
+            if b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b'-' | b'.') {
                 self.advance_byte();
             } else {
                 break;
@@ -923,6 +925,18 @@ mod tests {
             triples[0].object(),
             &Term::typed_literal("42", Literal::XSD_INTEGER)
         );
+    }
+
+    #[test]
+    fn a_name_and_a_blank_node_label_take_letters_outside_ascii() {
+        let input = "@prefix ex: <http://ex.org/> .\nex:Kraków ex:près ex:阿姆斯特丹 .\n_:één ex:près ex:Kraków .";
+        let triples = TurtleParser::new().parse(input).unwrap();
+        assert_eq!(triples.len(), 2);
+        assert!(triples.contains(&Triple::new(
+            Term::iri("http://ex.org/Kraków"),
+            Term::iri("http://ex.org/près"),
+            Term::iri("http://ex.org/阿姆斯特丹"),
+        )));
     }
 
     #[test]

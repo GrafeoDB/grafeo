@@ -89,7 +89,7 @@ python scripts/check_policy.py diff --base origin/release/0.5.44
 | `grafeo-node` | Node.js/TypeScript bindings (napi-rs) |
 | `grafeo-c` | C FFI layer (also used by Go via CGO) |
 | `grafeo-wasm` | WebAssembly bindings (wasm-bindgen) |
-| `grafeo-csharp` | C# / .NET 8 bindings (P/Invoke, wraps grafeo-c) |
+| `grafeo-csharp` | C# / .NET 10 bindings (P/Invoke, wraps grafeo-c) |
 | `grafeo-dart` | Dart bindings (dart:ffi, wraps grafeo-c) |
 
 ## Integration Tests
@@ -196,8 +196,8 @@ pull request:
 
 - A breaking change to the stable surface (the `grafeo` crate and its re-exports, the bindings, the CLI, the file
   format) or a higher minimum Rust version goes into a minor release (`0.6` to `0.7`). Mark its CHANGELOG entry
-  **Breaking**; patch releases have none. 0.6.3 is the one exception: it raises the minimum Rust version from 1.99
-  to 1.100 in a patch release.
+  **Breaking**; patch releases have none. Two are exceptions: 0.6.3 raises the minimum Rust version from 1.99 to
+  1.100, and the C# package of 0.6.4 needs .NET 10.
 - Changes inside the implementation crates (`grafeo-common`, `grafeo-core`, `grafeo-storage`, `grafeo-adapters`,
   `grafeo-engine`) that do not reach the stable surface can go into any release.
 - Bug fixes go into patch releases, also when they change query results.

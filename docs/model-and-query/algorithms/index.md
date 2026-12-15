@@ -125,7 +125,6 @@ The `db.algorithms` object provides these methods:
 - `pagerank()` - PageRank algorithm
 - `betweenness_centrality()` - Betweenness centrality
 - `closeness_centrality()` - Closeness centrality
-- `eigenvector_centrality()` - Eigenvector centrality
 - `degree_centrality()` - Degree centrality
 
 **Community Detection:**
@@ -139,7 +138,7 @@ The `db.algorithms` object provides these methods:
 
 - `total_triangles()` - Triangle counting: each triangle once
 - `triangle_count()` - The triangles each node is in
-- `transitivity()` - Global clustering coefficient
+- `global_clustering_coefficient()` - Average clustering coefficient (the mean of the local coefficients)
 - `ktruss(k=None)` - K-truss decomposition (dense subgraph discovery)
 - `subgraph_isomorphism_count(pattern_edges, pattern_nodes)` - Count non-induced subgraph isomorphisms of a pattern
 - `kruskal()` and `prim()` - Minimum spanning tree (forest) construction

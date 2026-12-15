@@ -1814,3 +1814,678 @@ fn a_degree_across_two_edge_groups_counts_the_same_with_its_parts_on_file() {
     drop(store);
     db.close().unwrap();
 }
+
+/// A query's rows, as text.
+fn rows_of(db: &GrafeoDB, query: &str) -> String {
+    format!("{:?}", db.execute(query).unwrap().rows())
+}
+
+/// Whether every column part of node group `group` of the default graph is on file.
+fn columns_on_file(db: &GrafeoDB, group: u64) -> bool {
+    let parts = db.store().unwrap().part_refs();
+    let columns: Vec<_> = parts
+        .iter()
+        .filter(|part| {
+            part.graph.is_none()
+                && part.table == "nodes"
+                && part.group == group
+                && part.part.starts_with("column ")
+        })
+        .collect();
+    !columns.is_empty() && columns.iter().all(|part| !part.resident)
+}
+
+/// A file of a hundred cities with a label index on their names, written and closed.
+fn named_cities(path: &Path) {
+    let db = GrafeoDB::open(path).unwrap();
+    db.execute("CREATE INDEX city_name FOR (c:City) ON (c.name)")
+        .unwrap();
+    db.execute(
+        "UNWIND range(1, 100) AS i INSERT (:City {id: i, name: 'Amsterdam ' || CAST(i AS STRING)})",
+    )
+    .unwrap();
+    db.close().unwrap();
+}
+
+/// A create whose properties leave out a key a label index covers loads, before it writes, the
+/// column its index maintenance reads, so it succeeds with that column on file and the store
+/// equals one built in memory.
+#[test]
+fn a_create_without_an_indexed_key_loads_the_indexed_column_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("create.grafeo");
+    named_cities(&path);
+    let db = GrafeoDB::open(&path).unwrap();
+    let store = db.store().unwrap();
+    store.drop_clean_parts();
+    assert!(columns_on_file(&db, 0), "the group's columns are on file");
+    db.execute("INSERT (:City {id: 101})").unwrap();
+    assert_eq!(
+        rows_of(&db, "MATCH (c:City {id: 101}) RETURN c.id AS id"),
+        "[[Int64(101)]]"
+    );
+    assert_eq!(
+        rows_of(
+            &db,
+            "MATCH (c:City {name: 'Amsterdam 7'}) RETURN c.id AS id"
+        ),
+        "[[Int64(7)]]"
+    );
+    store.reload_and_compare();
+    drop(store);
+    db.close().unwrap();
+}
+
+/// A pending label write keeps every part of its group in memory through a drop of clean
+/// parts, so its rollback, which brings every label index in line, meets no part on file and
+/// leaves the labels and the index as they were.
+#[test]
+fn a_pending_label_write_keeps_its_group_in_memory_for_the_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undo.grafeo");
+    named_cities(&path);
+    let db = GrafeoDB::open(&path).unwrap();
+    let store = db.store().unwrap();
+    let labels = "MATCH (c:City {id: 7}) RETURN labels(c) AS l";
+    let by_name = "MATCH (c:City {name: 'Amsterdam 7'}) RETURN c.id AS id";
+    let (labels_before, found_before) = (rows_of(&db, labels), rows_of(&db, by_name));
+    let mut session = db.session();
+    session.begin_transaction().unwrap();
+    session
+        .execute("MATCH (c:City {id: 7}) SET c:Capital")
+        .unwrap();
+    store.drop_clean_parts();
+    let parts: Vec<(String, bool)> = store
+        .part_refs()
+        .into_iter()
+        .filter(|part| part.graph.is_none() && part.table == "nodes" && part.group == 0)
+        .map(|part| (part.part, part.resident))
+        .collect();
+    assert!(
+        parts.iter().all(|(_, resident)| *resident),
+        "the group stays in memory: {parts:?}"
+    );
+    session.rollback().unwrap();
+    assert_eq!(rows_of(&db, labels), labels_before);
+    assert_eq!(rows_of(&db, by_name), found_before);
+    store.reload_and_compare();
+    drop(session);
+    drop(store);
+    db.close().unwrap();
+}
+
+/// A checkpoint after a collect that only settled a vector of a group that keeps history (its
+/// LPG state unchanged) leaves every part naming the active image, and the group reads back from
+/// the file now and at an earlier epoch.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_checkpoint_after_a_settle_alone_keeps_the_history_groups_chunks() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settle.grafeo");
+    let db = GrafeoDB::with_config(
+        Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+    )
+    .unwrap();
+    db.execute("CREATE VECTOR INDEX doc_emb ON :Doc(emb) DIMENSION 3 METRIC 'euclidean'")
+        .unwrap();
+    db.execute(
+        "UNWIND range(1, 50) AS i INSERT (:Doc {n: i, emb: vector([CAST(i AS FLOAT), 1.0, 2.0])})",
+    )
+    .unwrap();
+    let epoch = db.current_epoch();
+    let query = "MATCH (d:Doc) RETURN d.n AS n ORDER BY n";
+    let then = rows_of(&db, query);
+    db.execute("MATCH (d:Doc) WHERE d.n % 2 = 0 SET d.n = d.n + 100")
+        .unwrap();
+    db.wal_checkpoint().unwrap();
+    // A reader holds the horizon, so the vector written next is still unsettled at the
+    // checkpoint after it.
+    let mut reader = db.session();
+    reader.begin_transaction().unwrap();
+    reader.execute("MATCH (d:Doc) RETURN count(d)").unwrap();
+    db.execute("MATCH (d:Doc {n: 1}) SET d.emb = vector([9.0, 9.0, 9.0])")
+        .unwrap();
+    db.wal_checkpoint().unwrap();
+    assert_parts_name_the_active_image(&db, "after the vector's checkpoint");
+    reader.commit().unwrap();
+    let store = db.store().unwrap();
+    db.gc();
+    let now = rows_of(&db, query);
+    assert_eq!(
+        format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
+        then,
+        "in memory, the old state"
+    );
+    db.wal_checkpoint().unwrap();
+    assert_parts_name_the_active_image(&db, "after the settle's checkpoint");
+    store.drop_every_part();
+    assert_eq!(
+        format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
+        then
+    );
+    store.drop_every_part();
+    assert_eq!(rows_of(&db, query), now);
+    drop(reader);
+    drop(store);
+    db.close().unwrap();
+}
+
+/// A history chunk that runs across the two store groups (only test caps cut one) reads back
+/// when one of the groups loads whole: the reload takes that group's rows of the chunk alone.
+#[test]
+fn a_history_chunk_across_two_store_groups_reads_back_with_its_group() {
+    use grafeo_common::storage::ChunkCaps;
+    use grafeo_common::testing::chunk_caps::with_chunk_caps;
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history-crossing.grafeo");
+    let open = || {
+        GrafeoDB::with_config(
+            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap()
+    };
+    let caps = ChunkCaps {
+        max_rows: 3_000,
+        ..ChunkCaps::DEFAULT
+    };
+    let query = "MATCH (c:City) WHERE c.id > 64000 RETURN sum(c.pop) AS s";
+    let (epoch, then) = with_chunk_caps(caps, || {
+        let db = open();
+        db.execute("UNWIND range(1, 66000) AS i INSERT (:City {id: i, pop: i})")
+            .unwrap();
+        let epoch = db.current_epoch();
+        let then = rows_of(&db, query);
+        db.execute("MATCH (c:City) WHERE c.id > 64000 SET c.pop = 0")
+            .unwrap();
+        db.close().unwrap();
+        (epoch, then)
+    });
+    let db = open();
+    let crossing = db
+        .active_section_chunks(SectionType::LpgStore)
+        .into_iter()
+        .filter(|(meta, _)| {
+            meta.kind == ChunkKind::History
+                && meta.row_start / STORE_GROUP_ROWS
+                    != (meta.row_start + u64::from(meta.row_count) - 1) / STORE_GROUP_ROWS
+        })
+        .count();
+    assert!(
+        crossing > 0,
+        "the caps cut a history chunk across the groups"
+    );
+    let now = rows_of(&db, query);
+    assert_eq!(
+        format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
+        then,
+        "in memory, the old state"
+    );
+    let store = db.store().unwrap();
+    store.drop_every_part();
+    assert_eq!(
+        format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
+        then
+    );
+    store.drop_every_part();
+    assert_eq!(rows_of(&db, query), now);
+    drop(store);
+    db.close().unwrap();
+}
+
+/// Every read of a group that holds history and loads whole gives at an old epoch with the group
+/// on file what it gives with the group in memory: range folds, filters, lookups, label scans.
+#[test]
+fn every_read_at_an_old_epoch_is_the_same_with_a_whole_group_on_file() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history-whole.grafeo");
+    let open = || {
+        GrafeoDB::with_config(
+            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap()
+    };
+    let queries = [
+        "MATCH (c:City) WHERE c.id > 1500 RETURN sum(c.pop) AS s",
+        "MATCH (c:City) WHERE c.id > 1500 RETURN count(c) AS n, min(c.pop) AS lo",
+        "MATCH (c:City) WHERE c.pop > 1900 RETURN count(c) AS n",
+        "MATCH (c:City) RETURN count(c) AS n, sum(c.pop) AS s",
+        "MATCH (c:City {id: 1600}) RETURN c.pop AS p",
+        "MATCH (c:City) WHERE c.id >= 1998 RETURN c.id AS id, c.pop AS p ORDER BY id",
+    ];
+    let (epoch, then) = {
+        let db = open();
+        db.execute("UNWIND range(1, 2000) AS i INSERT (:City {id: i, pop: i})")
+            .unwrap();
+        let epoch = db.current_epoch();
+        let then: Vec<String> = queries.iter().map(|query| rows_of(&db, query)).collect();
+        db.execute("MATCH (c:City) WHERE c.id > 1500 SET c.pop = 0")
+            .unwrap();
+        db.close().unwrap();
+        (epoch, then)
+    };
+    let db = open();
+    let store = db.store().unwrap();
+    for (query, then) in queries.iter().zip(&then) {
+        let read = || format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows());
+        assert_eq!(&read(), then, "{query}");
+        assert!(
+            store.drop_every_part() > 0,
+            "{query}: the parts go to the file"
+        );
+        assert_eq!(&read(), then, "{query}, on file");
+    }
+    drop(store);
+    db.close().unwrap();
+}
+
+/// A write while a checkpoint writes a group's history for the first time (the image before kept
+/// none) leaves no part of the group naming a chunk of the image before it, and the group reads
+/// back from the file now and at an earlier epoch.
+#[cfg(feature = "testing-statement-injection")]
+#[test]
+fn a_write_during_a_groups_first_history_checkpoint_leaves_no_older_chunk_named() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history-first.grafeo");
+    {
+        let db = GrafeoDB::with_config(Config::persistent(&path)).unwrap();
+        db.execute("UNWIND range(1, 100) AS i INSERT (:City {id: i, pop: i})")
+            .unwrap();
+        db.execute(
+            "MATCH (a:City), (b:City) WHERE b.id = a.id + 1 INSERT (a)-[:ROAD {km: a.id}]->(b)",
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    let db = Arc::new(
+        GrafeoDB::with_config(
+            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap(),
+    );
+    let queries = [
+        "MATCH (c:City) RETURN count(c) AS n, sum(c.pop) AS s",
+        "MATCH (a:City)-[r:ROAD]->(b:City) RETURN count(r) AS n, sum(r.km) AS s, sum(b.id) AS t",
+        "MATCH (a:City)<-[r:ROAD]-(b:City) WHERE a.id > 90 RETURN a.id AS a, b.id AS b ORDER BY a",
+    ];
+    let epoch = db.current_epoch();
+    let then: Vec<String> = queries.iter().map(|query| rows_of(&db, query)).collect();
+    db.execute("UNWIND range(101, 120) AS i INSERT (:City {id: i, pop: i})")
+        .unwrap();
+    db.execute("MATCH (a:City {id: 100}), (b:City {id: 101}) INSERT (a)-[:ROAD {km: 100}]->(b)")
+        .unwrap();
+    db.execute("MATCH (c:City) WHERE c.id > 50 SET c.pop = 0")
+        .unwrap();
+    db.execute("MATCH ()-[r:ROAD]->() WHERE r.km > 50 SET r.km = 0")
+        .unwrap();
+    let hook_db = Arc::clone(&db);
+    grafeo_common::testing::commit_hook::during_next_checkpoint_write(move || {
+        std::thread::spawn(move || {
+            hook_db
+                .execute("MATCH (c:City {id: 1})-[r:ROAD]->() SET c.pop = 7, r.km = 7")
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+    });
+    db.wal_checkpoint().unwrap();
+    chunk_owners(&db, "after the checkpoint that first wrote the history");
+    db.gc();
+    let store = db.store().unwrap();
+    for (query, then) in queries.iter().zip(&then) {
+        let now = rows_of(&db, query);
+        store.drop_every_part();
+        assert_eq!(rows_of(&db, query), now, "{query}");
+        store.drop_every_part();
+        assert_eq!(
+            &format!("{:?}", db.execute_at_epoch(query, epoch).unwrap().rows()),
+            then,
+            "{query}, at the old epoch"
+        );
+    }
+    drop(store);
+    db.close().unwrap();
+}
+
+/// Where a load is overtaken: after its fetch, before its install, or in its fetch, which fails.
+#[derive(Debug, Clone, Copy)]
+enum Overtaken {
+    BeforeInstall,
+    InFetch,
+}
+
+/// Runs `hook` once, `at` the load this thread does after `skipped` others.
+fn overtake_load(at: Overtaken, skipped: usize, hook: impl FnOnce() + 'static) {
+    use grafeo_common::testing::residency::{before_next_install, instead_of_next_fetch};
+
+    match (at, skipped) {
+        (Overtaken::BeforeInstall, 0) => before_next_install(hook),
+        (Overtaken::BeforeInstall, _) => {
+            before_next_install(move || overtake_load(at, skipped - 1, hook));
+        }
+        // A hook in a fetch fails it, so the fetches before are let through by place, not by hook.
+        (Overtaken::InFetch, _) => instead_of_next_fetch(skipped, hook),
+    }
+}
+
+/// Lets go of an [`overtake_load`] hook no load reached, and of the database it holds.
+fn disarm_overtake() {
+    use grafeo_common::testing::residency::{
+        before_next_install, instead_of_next_fetch, run_before_install, run_instead_of_fetch,
+    };
+
+    before_next_install(|| ());
+    run_before_install();
+    instead_of_next_fetch(0, || ());
+    assert!(run_instead_of_fetch().is_err());
+}
+
+/// A load that the first checkpoint with its group's history overtakes, with the group dropped to
+/// the file after it, reads the group as one.
+#[test]
+fn a_load_overtaken_by_a_groups_first_history_reads_the_group_whole() {
+    every_overtaken_load_reads_the_rows(&[]);
+}
+
+/// The same for a group the file holds history of already: the overtaken load is the one of the
+/// whole group, which the checkpoint moved.
+#[test]
+fn a_whole_load_overtaken_by_a_checkpoint_loads_again() {
+    every_overtaken_load_reads_the_rows(&[
+        "MATCH (c:City) WHERE c.id > 80 SET c.pop = 1",
+        "MATCH ()-[r:ROAD]->() WHERE r.km > 80 SET r.km = 1",
+    ]);
+}
+
+/// Writes `history` to a file and has a checkpoint overtake a load of it, at every load of every
+/// query, between the fetch and the install and in a fetch that fails: the read it runs for gives
+/// what it gives undisturbed, and nothing of the group goes missing, then, after the next
+/// checkpoint and after a reopen.
+fn every_overtaken_load_reads_the_rows(history: &[&str]) {
+    use grafeo_engine::config::{Config, HistoryRetention};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first-history.grafeo");
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        for statement in [
+            "UNWIND range(1, 100) AS i INSERT (:City {id: i, pop: i})",
+            "MATCH (c:City) WHERE c.id % 4 = 0 SET c:Port",
+            "MATCH (a:City), (b:City) WHERE b.id = a.id + 1 INSERT (a)-[:ROAD {km: a.id}]->(b)",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        db.close().unwrap();
+    }
+    let open = |path: &Path| {
+        GrafeoDB::with_config(
+            Config::persistent(path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap()
+    };
+    if !history.is_empty() {
+        let db = open(&path);
+        for write in history {
+            db.execute(write).unwrap();
+        }
+        db.close().unwrap();
+    }
+    let queries = [
+        "MATCH (c:City) RETURN count(c) AS n, sum(c.pop) AS s",
+        "MATCH (c:Port) RETURN c.id AS id, labels(c) AS l ORDER BY id",
+        "MATCH (a:City {id: 60})-[r:ROAD]->(b:City) RETURN b.id AS b, r.km AS km",
+        "MATCH (a:City {id: 60})<-[r:ROAD]-(b:City) RETURN b.id AS b, r.km AS km",
+        "MATCH ()-[r:ROAD]->() RETURN count(r) AS n, sum(r.km) AS s",
+    ];
+    let writes = [
+        "MATCH (c:City) WHERE c.id > 50 SET c.pop = 0",
+        "MATCH (c:City) WHERE c.id % 8 = 0 REMOVE c:Port",
+        "MATCH ()-[r:ROAD]->() WHERE r.km > 50 SET r.km = 0",
+    ];
+    // What each query gives before and after the writes, with every part in memory.
+    let (then, now) = {
+        let db = open(&copy_of(&path, &dir.path().join("oracle.grafeo")));
+        let all = || queries.map(|query| rows_of(&db, query));
+        let then = all();
+        for write in writes {
+            db.execute(write).unwrap();
+        }
+        (then, all())
+    };
+
+    // A read's rows or its error, so that one difference does not hide the next.
+    let read = |db: &GrafeoDB, query: &str| match db.execute(query) {
+        Ok(result) => format!("{:?}", result.rows()),
+        Err(error) => error.to_string(),
+    };
+    let wrong = RefCell::new(Vec::new());
+    for at in [Overtaken::BeforeInstall, Overtaken::InFetch] {
+        for (query, then) in queries.iter().zip(&then) {
+            let mut overtaken = 0;
+            loop {
+                let copy = copy_of(&path, &dir.path().join("overtaken.grafeo"));
+                let db = Arc::new(open(&copy));
+                let store = db.store().unwrap();
+                // Also a group with history, which a drop of the clean parts leaves in memory.
+                assert!(store.drop_every_part() > 0);
+                let ran = Arc::new(AtomicBool::new(false));
+                let (hook_db, hook_ran) = (Arc::clone(&db), Arc::clone(&ran));
+                overtake_load(at, overtaken, move || {
+                    // On a thread of its own: its loads are not this thread's.
+                    std::thread::spawn(move || {
+                        for write in writes {
+                            hook_db.execute(write).unwrap();
+                        }
+                        hook_db.wal_checkpoint().unwrap();
+                        assert!(hook_db.store().unwrap().drop_every_part() > 0);
+                        hook_ran.store(true, Ordering::Release);
+                    })
+                    .join()
+                    .unwrap();
+                });
+                let compare = |stage: &str, query: &str, is: String, expected: &String| {
+                    if &is != expected {
+                        wrong.borrow_mut().push(format!(
+                            "{at:?} of load {overtaken}, {stage}, {query}\n  is {is}\n  not {expected}"
+                        ));
+                    }
+                };
+                compare("the read itself", query, read(&db, query), then);
+                if !ran.load(Ordering::Acquire) {
+                    disarm_overtake();
+                    db.close().unwrap();
+                    break;
+                }
+                for (query, now) in queries.iter().zip(&now) {
+                    compare("the next read", query, read(&db, query), now);
+                }
+                if wrong.borrow().is_empty() {
+                    assert_account_matches_walk(&db, query);
+                }
+                db.wal_checkpoint().unwrap();
+                db.close().unwrap();
+                drop((store, db));
+                let db = open(&copy);
+                for (query, now) in queries.iter().zip(&now) {
+                    compare("after a reopen", query, read(&db, query), now);
+                }
+                db.close().unwrap();
+                overtaken += 1;
+            }
+            // A group read as one is one load, its parts are several.
+            assert!(
+                overtaken > usize::from(history.is_empty()),
+                "{query}, {at:?}: {overtaken} loads overtaken"
+            );
+        }
+    }
+    let wrong = wrong.into_inner();
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The superseded states a database keeps for its history are the same with every part on file:
+/// a group whose versions are on file still counts the deletes it keeps, of nodes and of edges.
+#[test]
+fn kept_superseded_states_are_the_same_with_every_part_on_file() {
+    use grafeo_engine::config::{Config, HistoryRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept.grafeo");
+    let open = || {
+        GrafeoDB::with_config(
+            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+        )
+        .unwrap()
+    };
+    {
+        let db = open();
+        db.execute("UNWIND range(1, 100) AS i INSERT (:City {id: i, pop: i})")
+            .unwrap();
+        db.execute(
+            "MATCH (a:City), (b:City) WHERE b.id = a.id + 1 INSERT (a)-[:ROAD {km: a.id}]->(b)",
+        )
+        .unwrap();
+        db.execute("MATCH ()-[r:ROAD]->() WHERE r.km % 10 = 5 DELETE r")
+            .unwrap();
+        db.execute("MATCH (c:City) WHERE c.id % 10 = 3 DETACH DELETE c")
+            .unwrap();
+        db.close().unwrap();
+    }
+    let db = open();
+    let store = db.store().unwrap();
+    let kept = || {
+        let mut kept = store.kept_superseded().unwrap();
+        kept.sort_unstable();
+        kept
+    };
+    let resident = kept();
+    assert!(!resident.is_empty(), "the deletes are kept");
+    assert!(store.drop_every_part() > 0, "the parts go to the file");
+    assert_eq!(kept(), resident);
+    drop(store);
+    db.close().unwrap();
+}
+
+/// A compaction under other caps, which cuts every chunk again, leaves no column with a chunk on
+/// file and nothing to read it from: every part names the new image and reads back.
+#[test]
+fn a_compaction_under_other_caps_leaves_every_column_readable() {
+    use grafeo_common::storage::ChunkCaps;
+    use grafeo_common::testing::chunk_caps::with_chunk_caps;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recut.grafeo");
+    {
+        let db = GrafeoDB::open(&path).unwrap();
+        db.execute("UNWIND range(1, 66000) AS i INSERT (:City {id: i, pop: CAST(i AS FLOAT)})")
+            .unwrap();
+        db.close().unwrap();
+    }
+    let mut db = GrafeoDB::open(&path).unwrap();
+    let query = "MATCH (c:City) WHERE c.id > 64000 RETURN sum(c.pop) AS s";
+    let expected = rows_of(&db, query);
+    db.store().unwrap().drop_clean_parts();
+    assert!(columns_on_file(&db, 0), "the group's columns are on file");
+    let caps = ChunkCaps {
+        max_rows: 3_000,
+        ..ChunkCaps::DEFAULT
+    };
+    with_chunk_caps(caps, || db.compact().map(|_| ())).unwrap();
+    chunk_owners(&db, "after the compaction");
+    assert_eq!(rows_of(&db, query), expected);
+    db.store().unwrap().reload_and_compare();
+    db.close().unwrap();
+}
+
+/// What a drop of every clean part must not change: the rows, the edges and both directions of
+/// the adjacency, in the default graph and in `branch`, a graph created after the open.
+fn assert_reads_back_after_a_checkpoint(db: &GrafeoDB, what: &str) {
+    let reads = [
+        "MATCH (c:City) RETURN count(c) AS n, sum(c.id) AS s",
+        "MATCH (:City)-[r:ROAD]->(:City) RETURN count(r) AS n, sum(r.km) AS s",
+        "MATCH (c:City {id: 5})-[:ROAD]->(d) RETURN d.id AS id ORDER BY id",
+        "MATCH (c:City {id: 5})<-[:ROAD]-(d) RETURN d.id AS id ORDER BY id",
+        "USE branch MATCH (:City {id: 5})-[:ROAD]->(d) RETURN d.id AS id",
+        "USE branch MATCH (:City {id: 5})<-[:ROAD]-(d) RETURN d.id AS id",
+    ];
+    let expected: Vec<String> = reads.iter().map(|read| rows_of(db, read)).collect();
+    db.wal_checkpoint().unwrap();
+    let store = db.store().unwrap();
+    for (read, expected) in reads.iter().zip(&expected) {
+        assert!(
+            store.drop_clean_parts() > 0,
+            "{what}, {read}: parts on file"
+        );
+        assert_eq!(&rows_of(db, read), expected, "{what}, {read}");
+    }
+}
+
+/// Roads between 1,000 cities, and a smaller map in the graph `branch`.
+fn roads(db: &GrafeoDB) {
+    for statement in [
+        "UNWIND range(1, 1000) AS i INSERT (:City {id: i})",
+        "MATCH (a:City), (b:City) WHERE b.id = a.id + 1 INSERT (a)-[:ROAD {km: a.id}]->(b)",
+        "CREATE GRAPH branch",
+        "USE branch UNWIND range(1, 400) AS i INSERT (:City {id: i})",
+        "USE branch MATCH (a:City), (b:City) WHERE b.id = a.id + 1 INSERT (a)-[:ROAD]->(b)",
+    ] {
+        db.execute(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+}
+
+/// A database created and never opened again reads its parts back from the image its own
+/// checkpoint wrote.
+#[test]
+fn a_new_databases_parts_read_back_after_its_first_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = GrafeoDB::open(dir.path().join("new.grafeo")).unwrap();
+    roads(&db);
+    assert_reads_back_after_a_checkpoint(&db, "a new database");
+    db.close().unwrap();
+}
+
+/// A checkpoint with a higher row cap than the file was opened with writes chunks of more rows
+/// than that open's cap, and they read back.
+#[test]
+fn parts_read_back_after_a_checkpoint_with_a_higher_row_cap() {
+    use grafeo_common::storage::ChunkCaps;
+    use grafeo_common::testing::chunk_caps::with_chunk_caps;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("caps.grafeo");
+    let small = ChunkCaps {
+        max_rows: 300,
+        ..ChunkCaps::DEFAULT
+    };
+    with_chunk_caps(small, || {
+        let db = GrafeoDB::open(&path).unwrap();
+        roads(&db);
+        db.close().unwrap();
+    });
+    let db = GrafeoDB::open(&path).unwrap();
+    for graph in ["", "USE branch "] {
+        db.execute(&format!(
+            "{graph}MATCH (a:City {{id: 5}}), (b:City {{id: 9}}) INSERT (a)-[:ROAD {{km: 1}}]->(b)"
+        ))
+        .unwrap();
+    }
+    assert_reads_back_after_a_checkpoint(&db, "a higher cap");
+    db.close().unwrap();
+}

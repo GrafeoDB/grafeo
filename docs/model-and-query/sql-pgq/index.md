@@ -112,9 +112,9 @@ As in GQL, a cast of text to an integer trims the spaces around it and truncates
 the integer range fails with `22003`. Another value that does not convert, such as an invalid date,
 is `NULL`.
 
-`||` joins two strings: a string beside a number, a boolean, a date, a time, a timestamp or another
-kind raises `22G12` on either side, and a null on either side gives `NULL`. Cast the value to join
-its text:
+`||` joins two strings or two lists: a string beside a number, a boolean, a date, a time, a
+timestamp or another kind raises `22G12` on either side, and so does a pair of byte strings,
+durations or vectors. A null on either side gives `NULL`. Cast the value to join its text:
 
 ```sql
 COLUMNS (a.name || ' is ' || CAST(a.age AS VARCHAR) AS intro)

@@ -14,7 +14,7 @@ import { readFileSync, readdirSync, statSync, existsSync } from 'fs'
 import { join, relative, resolve } from 'path'
 import { parseGtestFile, coerceParams, paramValue, configOptions, parseConfig, datasetFile } from './parser.mjs'
 import { assertRowsSorted, assertRowsOrdered, assertRowsWithPrecision, assertHash, describeError, assertGqlStatus, assertTerms, assertValues, assertSideEffects, observation } from './comparator.mjs'
-import { SpecFailure, skipCase, runMarked, runProbe, specRoot, summary, summaryLine } from './xfail.mjs'
+import { SpecFailure, skipCase, runMarked, runProbe, specRoot, summaryLine } from './xfail.mjs'
 import { caseCellType, matches as matchCell, parse as parseCell, toNeutral } from './tck_values.mjs'
 
 // ---------------------------------------------------------------------------

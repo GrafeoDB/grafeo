@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "grafeo-datasets"
-version = "0.6.3"
+version = "0.6.4"
 description = "The Silicon Valley demo dataset for Grafeo: nodes and edges, a timeline, GQL, Cypher, Turtle and MiniLM vectors."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -28,7 +28,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-grafeo = ["grafeo>=0.6.3"]
+grafeo = ["grafeo>=0.6.4"]
 
 [project.urls]
 Homepage = "https://grafeo.dev"

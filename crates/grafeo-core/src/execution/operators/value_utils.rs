@@ -56,10 +56,10 @@ pub fn compare_values(a: &Value, b: &Value) -> Option<Ordering> {
 /// Compares two values for `ORDER BY`: a total order over every value, the
 /// orderability of openCypher.
 ///
-/// Values of different types order by type, ascending: maps, lists, paths,
-/// vectors, zoned datetimes, datetimes, dates, zoned times, local times,
-/// durations, bytes, strings, booleans, counters, numbers, then null. A sort
-/// key's own nulls do not get here: they go first or last as its
+/// Values of different types order by type, ascending: maps, nodes, edges,
+/// lists, paths, vectors, zoned datetimes, datetimes, dates, zoned times, local
+/// times, durations, bytes, strings, booleans, counters, RDF terms, points, numbers,
+/// then null. A sort key's own nulls do not get here: they go first or last as its
 /// `NULLS FIRST` / `NULLS LAST` says (see [`compare_sort_values`]); null
 /// inside a list or map is larger than any other value.
 ///
@@ -67,10 +67,11 @@ pub fn compare_values(a: &Value, b: &Value) -> Option<Ordering> {
 /// exactly with integers and by a float's shortest text with floats, with NaN
 /// after positive infinity; strings by code point; `false` before `true`;
 /// temporal values in time order; durations by months, then days, then
-/// nanoseconds; lists and paths element by element, a prefix first; maps by
-/// size, then their keys, then their values; vectors and bytes element by
+/// nanoseconds; nodes and edges by id; lists and paths element by element, a
+/// prefix first; maps by size, then their keys, then their values; vectors and bytes element by
 /// element; counters by their value; RDF terms in SPARQL order (see
-/// [`sparql_order`](grafeo_common::types::sparql_order)).
+/// [`sparql_order`](grafeo_common::types::sparql_order)); points by SRID,
+/// then x, y and z.
 #[must_use]
 pub fn compare_values_total(a: &Value, b: &Value) -> Ordering {
     grafeo_common::work::count(grafeo_common::work::Work::ValueCompare, 1);
@@ -117,6 +118,9 @@ pub fn compare_values_total(a: &Value, b: &Value) -> Ordering {
             counter_value(a).cmp(&counter_value(b))
         }
         (Value::RdfTerm(a), Value::RdfTerm(b)) => grafeo_common::types::sparql_order(a, b),
+        (Value::NodeRef(a), Value::NodeRef(b)) => a.cmp(b),
+        (Value::EdgeRef(a), Value::EdgeRef(b)) => a.cmp(b),
+        (Value::Point(a), Value::Point(b)) => a.cmp(b),
         // Values of the same rank not matched above are equal: nulls, and
         // values of a type added later.
         _ => Ordering::Equal,
@@ -125,12 +129,15 @@ pub fn compare_values_total(a: &Value, b: &Value) -> Ordering {
 
 /// Whether `a` and `b` are of two kinds, which `=` keeps apart and `<` orders by each
 /// language's rule: numbers are one kind, and a zoned and a local datetime or time are one too,
-/// compared as the statement's temporal mode reads them. A null is of no kind.
+/// compared as the statement's temporal mode reads them. A null is of no kind. A node or edge
+/// reference and an integer, which may be the id of a node or an edge, are left to their ids, as
+/// [`equals`] leaves them.
 #[must_use]
 pub fn of_two_kinds(a: &Value, b: &Value) -> bool {
-    match (kind_of(a), kind_of(b)) {
-        (Some(a), Some(b)) => a != b,
-        _ => false,
+    match (a, b) {
+        (Value::NodeRef(_) | Value::EdgeRef(_), Value::Int64(_))
+        | (Value::Int64(_), Value::NodeRef(_) | Value::EdgeRef(_)) => false,
+        _ => matches!((kind_of(a), kind_of(b)), (Some(a), Some(b)) if a != b),
     }
 }
 
@@ -292,39 +299,44 @@ pub fn sequences<'a>(
 }
 
 /// The places in the order across types that [`kind_of`] names.
-const ZONED_DATETIME_RANK: u8 = 4;
-const LOCAL_DATETIME_RANK: u8 = 5;
-const ZONED_TIME_RANK: u8 = 7;
-const LOCAL_TIME_RANK: u8 = 8;
-const STRING_RANK: u8 = 11;
-const NUMBER_RANK: u8 = 15;
-const NULL_RANK: u8 = 16;
+const ZONED_DATETIME_RANK: u8 = 6;
+const LOCAL_DATETIME_RANK: u8 = 7;
+const ZONED_TIME_RANK: u8 = 9;
+const LOCAL_TIME_RANK: u8 = 10;
+const STRING_RANK: u8 = 13;
+const NUMBER_RANK: u8 = 18;
+const NULL_RANK: u8 = 19;
 
 /// The position of a value's type in the order across types.
 fn type_rank(value: &Value) -> u8 {
     match value {
         Value::Map(_) => 0,
-        Value::List(_) => 1,
-        Value::Path { .. } => 2,
-        Value::Vector(_) => 3,
+        Value::NodeRef(_) => 1,
+        Value::EdgeRef(_) => 2,
+        Value::List(_) => 3,
+        Value::Path { .. } => 4,
+        Value::Vector(_) => 5,
         Value::ZonedDatetime(_) => ZONED_DATETIME_RANK,
         Value::Timestamp(_) => LOCAL_DATETIME_RANK,
-        Value::Date(_) => 6,
+        Value::Date(_) => 8,
         Value::Time(time) if time.offset_seconds().is_some() => ZONED_TIME_RANK,
         Value::Time(_) => LOCAL_TIME_RANK,
-        Value::Duration(_) => 9,
-        Value::Bytes(_) => 10,
+        Value::Duration(_) => 11,
+        Value::Bytes(_) => 12,
         Value::String(_) => STRING_RANK,
-        Value::Bool(_) => 12,
-        Value::GCounter(_) | Value::OnCounter { .. } => 13,
+        Value::Bool(_) => 14,
+        Value::GCounter(_) | Value::OnCounter { .. } => 15,
         Value::Int64(_) | Value::Float64(_) | Value::Decimal(_) => NUMBER_RANK,
         Value::Null => NULL_RANK,
         // RDF terms: SPARQL results order them among themselves; next to other
         // types they take the place openCypher leaves for types it does not define.
-        Value::RdfTerm(_) => 14,
+        Value::RdfTerm(_) => 16,
+        // Points: after every kind openCypher orders but the numbers, which
+        // keep its tail of numbers, then null.
+        Value::Point(_) => 17,
         // A type added later goes before the numbers: openCypher keeps types
         // it does not define out from after them.
-        _ => 14,
+        _ => 16,
     }
 }
 
@@ -417,6 +429,14 @@ pub fn equals(left: &Value, right: &Value, temporal: TemporalComparison) -> Opti
             } else {
                 Some(false)
             }
+        }
+        // A reference and a bare id: the evaluator keeps a node and an edge
+        // apart by their kinds first (`OperandKind`), so the ids decide.
+        (Value::NodeRef(id), Value::Int64(other)) | (Value::Int64(other), Value::NodeRef(id)) => {
+            Some(u64::try_from(*other) == Ok(id.as_u64()))
+        }
+        (Value::EdgeRef(id), Value::Int64(other)) | (Value::Int64(other), Value::EdgeRef(id)) => {
+            Some(u64::try_from(*other) == Ok(id.as_u64()))
         }
         _ => Some(values_equal(left, right, temporal)),
     }
@@ -705,9 +725,88 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use grafeo_common::types::{Date, Duration, PropertyKey, Time, Timestamp, ZonedDatetime};
+    use grafeo_common::types::{
+        Date, Duration, EdgeId, NodeId, PropertyKey, Time, Timestamp, ZonedDatetime,
+    };
 
     use super::*;
+
+    fn point(crs: grafeo_common::types::Crs, x: f64, y: f64, z: Option<f64>) -> Value {
+        Value::Point(grafeo_common::types::Point::new(crs, x, y, z).unwrap())
+    }
+
+    /// `ORDER BY` orders points by SRID, then x, y and z; `-0.0` and `0.0` are
+    /// one; points come after every other kind but the numbers (which keep
+    /// openCypher's tail of numbers, then null).
+    #[test]
+    fn points_order_by_srid_then_coordinates_after_the_other_kinds() {
+        use grafeo_common::types::Crs::{Cartesian, Cartesian3d, Wgs84, Wgs84_3d};
+        use grafeo_common::types::rdf::Term;
+        let ascending = [
+            Value::Bool(true),
+            Value::RdfTerm(Arc::new(Term::iri("urn:a"))),
+            point(Wgs84, -10.0, 5.0, None),
+            point(Wgs84, 10.0, -5.0, None),
+            point(Wgs84_3d, 0.0, 0.0, Some(5.0)),
+            point(Cartesian, 1.0, -9.0, None),
+            point(Cartesian, 1.0, 9.0, None),
+            point(Cartesian3d, 0.0, 0.0, Some(-1.0)),
+            point(Cartesian3d, 0.0, 0.0, Some(1.0)),
+            Value::Int64(-5),
+            Value::Null,
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(compare_values_total(a, b), i.cmp(&j), "{a:?} against {b:?}");
+            }
+        }
+        assert_eq!(
+            compare_values_total(
+                &point(Cartesian, -0.0, 1.0, None),
+                &point(Cartesian, 0.0, 1.0, None)
+            ),
+            Ordering::Equal
+        );
+    }
+
+    /// Points have no `<`: a range comparison of two points, or of a point and
+    /// another value, is unknown.
+    #[test]
+    fn a_range_comparison_with_a_point_is_unknown() {
+        use grafeo_common::types::Crs::Cartesian;
+        let (a, b) = (
+            point(Cartesian, 0.0, 0.0, None),
+            point(Cartesian, 1.0, 1.0, None),
+        );
+        assert_eq!(compare_values(&a, &b), None);
+        assert_eq!(compare_values(&a, &a), None);
+        assert_eq!(compare_values(&a, &Value::Int64(0)), None);
+        assert_eq!(compare_values(&Value::Float64(0.0), &a), None);
+    }
+
+    /// `=` takes points of one system with equal coordinates as equal, and a
+    /// point as apart from every other kind.
+    #[test]
+    fn points_are_equal_by_system_and_coordinates() {
+        use grafeo_common::types::Crs::{Cartesian, Wgs84};
+        let temporal = TemporalComparison::default();
+        let a = point(Cartesian, -0.0, 1.0, None);
+        assert_eq!(
+            equals(&a, &point(Cartesian, 0.0, 1.0, None), temporal),
+            Some(true)
+        );
+        assert_eq!(
+            equals(&a, &point(Wgs84, 0.0, 1.0, None), temporal),
+            Some(false)
+        );
+        assert_eq!(equals(&a, &Value::Null, temporal), None);
+        assert!(of_two_kinds(&a, &Value::Int64(0)));
+        assert!(of_two_kinds(
+            &a,
+            &Value::RdfTerm(Arc::new(grafeo_common::types::rdf::Term::iri("urn:a")))
+        ));
+        assert!(!of_two_kinds(&a, &point(Wgs84, 0.0, 1.0, None)));
+    }
 
     #[test]
     fn value_to_f64_int() {
@@ -813,6 +912,8 @@ mod tests {
     fn one_of_each_type() -> Vec<Value> {
         vec![
             map(&[("k", Value::Int64(1))]),
+            Value::NodeRef(NodeId::new(1)),
+            Value::EdgeRef(EdgeId::new(1)),
             list(vec![Value::Int64(1)]),
             Value::Path {
                 nodes: vec![Value::Int64(0), Value::Int64(1)].into(),
@@ -832,6 +933,8 @@ mod tests {
             Value::String("a".into()),
             Value::Bool(false),
             Value::GCounter(Arc::new(HashMap::from([("r".to_string(), 3_u64)]))),
+            Value::RdfTerm(Arc::new(grafeo_common::types::rdf::Term::blank("b0"))),
+            point(grafeo_common::types::Crs::Wgs84, 4.9, 52.37, None),
             Value::Int64(1),
             Value::Null,
         ]
@@ -861,6 +964,44 @@ mod tests {
             shuffled.rotate_left(rotation);
             shuffled.reverse();
             assert_eq!(sorted(shuffled), ascending, "rotation {rotation}");
+        }
+    }
+
+    /// Two nodes, and two edges, by id; a node before an edge whatever their ids.
+    #[test]
+    fn nodes_and_edges_order_by_kind_then_id() {
+        let node = |id| Value::NodeRef(NodeId::new(id));
+        let edge = |id| Value::EdgeRef(EdgeId::new(id));
+        let ascending = [node(0), node(1), node(10), edge(0), edge(1), edge(10)];
+        for rotation in 0..ascending.len() {
+            let mut shuffled = ascending.to_vec();
+            shuffled.rotate_left(rotation);
+            shuffled.reverse();
+            assert_eq!(sorted(shuffled), ascending, "rotation {rotation}");
+        }
+    }
+
+    /// Each type has a kind of its own, which `=` keeps apart from the others and `<` orders in
+    /// GQL; only a zoned and a local datetime, and a zoned and a local time, are one. A reference
+    /// and an integer are left to their ids: a node of a plain column is its id.
+    #[test]
+    fn every_two_types_are_two_kinds() {
+        let values = one_of_each_type();
+        let one_kind = |a: &Value, b: &Value| {
+            matches!(
+                (a, b),
+                (Value::ZonedDatetime(_), Value::Timestamp(_))
+                    | (Value::Timestamp(_), Value::ZonedDatetime(_))
+                    | (Value::Time(_), Value::Time(_))
+                    | (Value::NodeRef(_) | Value::EdgeRef(_), Value::Int64(_))
+                    | (Value::Int64(_), Value::NodeRef(_) | Value::EdgeRef(_))
+            )
+        };
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                let want = i != j && !a.is_null() && !b.is_null() && !one_kind(a, b);
+                assert_eq!(of_two_kinds(a, b), want, "{a:?} and {b:?}");
+            }
         }
     }
 
@@ -1098,6 +1239,9 @@ mod tests {
             map(&[("a", Value::Null)]),
             Value::Vector(vec![f32::NAN].into()),
             Value::Bytes(vec![].into()),
+            Value::NodeRef(NodeId::new(0)),
+            Value::EdgeRef(EdgeId::new(0)),
+            list(vec![Value::NodeRef(NodeId::new(0))]),
             Value::OnCounter {
                 pos: Arc::new(HashMap::from([("r".to_string(), 1_u64)])),
                 neg: Arc::new(HashMap::from([("r".to_string(), 5_u64)])),

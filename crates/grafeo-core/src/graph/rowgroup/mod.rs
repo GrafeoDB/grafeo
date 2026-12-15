@@ -69,6 +69,7 @@ mod history;
 mod index;
 mod key_column;
 mod load;
+mod lock;
 mod missing_for;
 mod part_load;
 mod read;
@@ -90,7 +91,6 @@ use grafeo_common::change::{DataOp, EdgeImage, Labels, NodeImage, Properties, Ta
 use grafeo_common::memory::buffer::BufferManager;
 use grafeo_common::types::{EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, Value};
 use grafeo_common::utils::hash::FxHashMap;
-use parking_lot::RwLock;
 use smallvec::SmallVec;
 
 use self::account::{LINES, Line, Lines, StoreAccount, add_lines};
@@ -1086,9 +1086,6 @@ struct Inner {
     /// How many parts only the file holds: with none, `missing_for` is one
     /// compare. Kept by the load and the eviction.
     on_file: usize,
-    /// The row cap of the image its parts are read from (the bound of an
-    /// adjacency chunk's entries); 0 before a section gives it one.
-    file_max_rows: u32,
     /// The checkpoints that took this store's marks, and the last of them
     /// whose image was published: a group parked after the published one
     /// took its marks stays in memory (a group's `parked_at`).
@@ -1904,7 +1901,7 @@ impl Inner {
 /// One graph's store of row groups.
 #[derive(Debug, Default)]
 pub struct RowGroupStore {
-    inner: RwLock<Inner>,
+    inner: lock::StoreLock<Inner>,
     next_node_id: AtomicU64,
     next_edge_id: AtomicU64,
     /// The latest epoch a write was stamped at.
@@ -1950,6 +1947,9 @@ pub struct RowGroupStore {
     files: residency::Files,
     /// What its loads did (`residency_counts`).
     residency: residency::ResidencyCounters,
+    /// Whether a write put a point into it, or it was marked as a store that
+    /// may hold one (`graphs`).
+    points: AtomicBool,
 }
 
 /// A number no other row-group store of the process has: a filter one store
@@ -2050,7 +2050,7 @@ impl RowGroupStore {
                     "{missing}, again after {READ_RELOADS} loads"
                 )));
             }
-            self.load(missing)?;
+            self.load(missing, part_load::Room::Forced)?;
             let next = read(&self.inner.read());
             missing = match next {
                 Ok(value) => return Ok(value),

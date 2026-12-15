@@ -4,11 +4,12 @@
 //! a dictionary body by its code and entry, and a body of encoded values from
 //! the nearest recorded start (see [`values_step`]).
 
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arcstr::ArcStr;
 use bytes::Bytes;
-use grafeo_common::storage::{decode_value, value_end};
+use grafeo_common::storage::{decode_value, skip_value, value_end};
 use grafeo_common::types::{Decimal, Value};
 use grafeo_common::utils::error::Result;
 
@@ -604,7 +605,8 @@ impl PointView {
                 let mut pos = *starts.get(index / step)?;
                 let skips = index % step;
                 for _ in 0..skips {
-                    pos = value_end(data, pos).ok()?;
+                    // The build checked every value; a skip reads only tags and lengths.
+                    pos = skip_value(data, pos)?;
                 }
                 #[cfg(test)]
                 VALUES_READ.with(|read| {
@@ -669,6 +671,63 @@ impl PointView {
             }
             _ => None,
         }
+    }
+
+    /// Finds the rows of `rows` and of `scope` (by the word of rows) whose value `finds` takes, given
+    /// the body's bytes and where the value starts in them, calling `found` with each one's offset;
+    /// returns how many rows it compared, or `None` for a body other than encoded values. Values
+    /// are skipped to, from the nearest recorded start, and built only if `finds` builds them.
+    pub(crate) fn find_in_values(
+        &self,
+        rows: Range<u32>,
+        scope: impl Fn(usize) -> u64,
+        mut finds: impl FnMut(&[u8], usize) -> bool,
+        mut found: impl FnMut(u32),
+    ) -> Option<usize> {
+        let Body::Values {
+            data, starts, step, ..
+        } = &self.body
+        else {
+            return None;
+        };
+        let (from, to) = (rows.start, rows.end.min(self.row_count));
+        let mut compared = 0;
+        // The value `at` starts at `pos`; none read yet.
+        let (mut at, mut pos) = (usize::MAX, 0);
+        for (word, first) in
+            (from as usize / 64..(to as usize).div_ceil(64)).zip((from / 64 * 64..).step_by(64))
+        {
+            let mut asked =
+                scope(word) & present_in_word(self.presence.as_ref(), self.row_count, word);
+            while asked != 0 {
+                let row = first + asked.trailing_zeros();
+                asked &= asked - 1;
+                let Some(index) = (from..to)
+                    .contains(&row)
+                    .then(|| self.index_of(row))
+                    .flatten()
+                else {
+                    continue;
+                };
+                if at > index || index / step > at / step {
+                    let Some(start) = starts.get(index / step) else {
+                        break;
+                    };
+                    (at, pos) = (index / step * step, *start);
+                }
+                while at < index {
+                    let Some(end) = skip_value(data, pos) else {
+                        return Some(compared);
+                    };
+                    (at, pos) = (at + 1, end);
+                }
+                compared += 1;
+                if finds(data, pos) {
+                    found(row);
+                }
+            }
+        }
+        Some(compared)
     }
 
     /// The kinds of a body of encoded values (a null has none), `None` for
@@ -920,6 +979,34 @@ mod tests {
         let wide: Vec<f32> = (0..1_536u16).map(f32::from).collect();
         parity(3, &[(1, vector(&wide))], None);
         parity(1, &[(0, vector(&[0.25]))], None);
+    }
+
+    /// Every row after a spatial point of each system reads its own value, whatever its kind: a
+    /// read steps over the points before it.
+    #[test]
+    fn spatial_points_among_other_values_match_full_decoder() {
+        use grafeo_common::types::{Crs, Point};
+
+        let values: Vec<(u32, Value)> = (0..200)
+            .map(|row| {
+                let at = f64::from(row % 80);
+                let value = match row % 6 {
+                    0 => Value::Point(Point::wgs84(at, -at).unwrap()),
+                    1 => Value::Int64(i64::from(row)),
+                    2 => Value::Point(Point::new(Crs::Wgs84_3d, at, at, Some(35.0)).unwrap()),
+                    3 => Value::String(format!("hooli campus {row}").into()),
+                    4 => Value::Point(Point::cartesian(at, 1.5).unwrap()),
+                    _ => Value::Point(Point::new(Crs::Cartesian3d, at, 1.0, Some(at)).unwrap()),
+                };
+                (row, value)
+            })
+            .collect();
+        parity(200, &values, None);
+        let only_points: Vec<_> = values
+            .into_iter()
+            .filter(|(_, value)| matches!(value, Value::Point(_)))
+            .collect();
+        parity(200, &only_points, None);
     }
 
     /// A vector body whose component count disagrees with its vectors is

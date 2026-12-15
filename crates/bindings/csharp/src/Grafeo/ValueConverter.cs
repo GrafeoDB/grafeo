@@ -59,6 +59,7 @@ internal static class ValueConverter
             string s => JsonValue.Create(s),
             GrafeoDecimal g => new JsonObject { ["$decimal"] = g.Text },
             RdfTerm term => term.ToJson(),
+            GrafeoPoint point => point.ToJson(),
             decimal m => new JsonObject
             {
                 ["$decimal"] = m.ToString(System.Globalization.CultureInfo.InvariantCulture)
@@ -101,7 +102,7 @@ internal static class ValueConverter
     /// integer), and NaN or an infinity, which JSON cannot write, as the
     /// {"$float": "NaN"} tag.
     /// </summary>
-    private static JsonNode FloatNode(double d)
+    internal static JsonNode FloatNode(double d)
     {
         if (double.IsNaN(d))
             return new JsonObject { ["$float"] = "NaN" };
@@ -230,6 +231,10 @@ internal static class ValueConverter
         // An RDF term: the "$term" tag as the object's only key
         if (RdfTerm.FromJson(element) is { } term)
             return term;
+
+        // A point: the "$point" tag as the object's only key
+        if (GrafeoPoint.FromJson(element) is { } point)
+            return point;
 
         // Bytes: the "$bytes" tag, standard base64, as the object's only key
         if (element.TryGetProperty("$bytes", out var bytesElement)

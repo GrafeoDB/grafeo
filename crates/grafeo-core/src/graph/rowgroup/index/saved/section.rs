@@ -10,10 +10,10 @@
 //! that safe: it holds every row whose state for the index may differ from
 //! its state at E, in written and reused groups alike, every node a write
 //! changed in the index while it was written, and the listed rows of the
-//! reused groups. A deleted node stays a member until its version is
-//! collected, while the rows at E hold no deleted row, so it is listed until
-//! then; a removed value or label leaves the index at its commit. An open
-//! derives the listed rows again from the rows at E.
+//! reused groups. A deleted node stays a member until its reclamation,
+//! while the rows at E hold no deleted row, so it is listed until then; a
+//! removed value or label leaves the index at its commit. An open derives
+//! the listed rows again from the rows at E.
 
 use std::sync::Arc;
 
@@ -149,19 +149,18 @@ impl VectorIndexSection {
         // when a write to the index touched the group. Every write that
         // changes it records the groups it changed (`note_changed`), under
         // the topology's write lock: `HnswIndex::insert` (an alias, a first
-        // node, a node with its relinked neighbours; `batch_insert` inserts
-        // one by one), `HnswIndex::remove` (an alias, a promoted successor
-        // and its aliases, a node with its mended neighbours), the quantized
-        // index's insert and remove through them (a code changes only with
-        // its node), and a quantizer fit (every member). The store writes
-        // the index only through these: `sync_vector_entry` (a value, a
+        // node, a node with its relinked neighbours), `HnswIndex::remove` (an
+        // alias, a promoted successor and its aliases, a node with its mended
+        // neighbours), the quantized index's insert and remove through them
+        // (a code changes only with its node), and a quantizer fit (every
+        // member). The store writes the index only through these:
+        // `sync_vector_entry` (a value, a
         // label or a created row, their rollback, and `reconcile_vectors`),
         // `unindex_vectors` (a collected delete, a rolled-back create), and
         // an index built again is a new index built by `insert`. The restore
         // functions (`restore_saved`, `restore_code`, `restore_quantizer`,
-        // `begin_restore`, `restore_node`, `repick_entry_point`) and
-        // `adopt_mmap_topology` run when an index is loaded, before a
-        // checkpoint follows its image. A row, key, label or settle mark
+        // `begin_restore`, `restore_node`, `repick_entry_point`) run when an
+        // index is loaded, before a checkpoint follows its image. A row, key, label or settle mark
         // without a touched group leaves the pieces as they were.
         let changed = |group: u64| taken.touched.contains(&group);
         let reusable = match (followed, before) {

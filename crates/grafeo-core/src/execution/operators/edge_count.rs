@@ -166,8 +166,7 @@ impl EdgeCountOperator {
         if column.is_null(row) {
             return Ok(0);
         }
-        let node = column
-            .get_node_id(row)
+        let node = super::node_at(column, row)?
             .ok_or_else(|| OperatorError::Internal("Expected node ID in source column".into()))?;
         if let Some(chain) = &mut self.chain {
             return chain.count(node);

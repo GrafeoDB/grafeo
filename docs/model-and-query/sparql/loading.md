@@ -158,6 +158,12 @@ graphs:
 let nquads_string = store.to_nquads()?;
 ```
 
+Both exports load back as the same graph. An IRI, a datatype or a graph name with a character an IRI in a
+document cannot hold as it is (a space, a control character, `<`, `>`, `"`, `{`, `}`, `|`, `^`, a backtick, a
+backslash) has it written as a `\u` escape, which the loaders decode. A blank node label that the format does not
+allow (Turtle ends a label at a `:`) is written under a label of its own that starts with `_·`; labels belong to
+their document, so the graph is the same.
+
 ## Custom Sinks
 
 For advanced use cases the `TripleSink` trait decouples parsing from storage.

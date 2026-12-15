@@ -1,0 +1,202 @@
+# Rosetta: points and the point functions
+#
+# point(map) makes a point: longitude and latitude (and height) in WGS84, x and
+# y (and z) in a Cartesian system. Cypher names the functions point.distance and
+# point.withinBBox; GQL's names for them, distance and withinBBox, are an
+# extension, and Cypher takes those too. One degree of longitude on the equator
+# is 111,195.08 m on a sphere of radius 6,371,008.8 m.
+
+meta:
+  model: lpg
+  section: rosetta
+  title: Points and the point functions
+  dataset: empty
+  requires: [cypher, spatial]
+
+tests:
+
+  # ---------------------------------------------------------------------------
+  # point(map) and the components of a point
+  # ---------------------------------------------------------------------------
+
+  - name: a_wgs84_point_reads_as_degrees_and_as_coordinates
+    variants:
+      gql: "UNWIND [point({longitude: 4.9041, latitude: 52.3676})] AS p RETURN p.longitude, p.latitude, p.x, p.y, p.crs, p.srid"
+      cypher: "UNWIND [point({longitude: 4.9041, latitude: 52.3676})] AS p RETURN p.longitude, p.latitude, p.x, p.y, p.crs, p.srid"
+    expect:
+      rows:
+        - [4.9041, 52.3676, 4.9041, 52.3676, wgs-84, 4326]
+
+  - name: each_system_has_its_name_and_srid
+    variants:
+      gql: "UNWIND [point({longitude: 1, latitude: 2}), point({longitude: 1, latitude: 2, height: 3}), point({x: 1, y: 2}), point({x: 1, y: 2, z: 3})] AS p RETURN p.crs, p.srid"
+      cypher: "UNWIND [point({longitude: 1, latitude: 2}), point({longitude: 1, latitude: 2, height: 3}), point({x: 1, y: 2}), point({x: 1, y: 2, z: 3})] AS p RETURN p.crs, p.srid"
+    expect:
+      rows:
+        - [wgs-84, 4326]
+        - [wgs-84-3d, 4979]
+        - [cartesian, 7203]
+        - [cartesian-3d, 9157]
+
+  - name: x_and_y_are_degrees_in_a_wgs84_system
+    variants:
+      gql: "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 4.9041, y: 52.3676, z: 12, crs: 'wgs-84-3d'})] AS p RETURN p.longitude, p.latitude, p.height, p.srid"
+      cypher: "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 4.9041, y: 52.3676, z: 12, crs: 'wgs-84-3d'})] AS p RETURN p.longitude, p.latitude, p.height, p.srid"
+    expect:
+      rows:
+        - [4.9041, 52.3676, null, 4326]
+        - [4.9041, 52.3676, 12, 4979]
+
+  - name: a_component_a_point_lacks_is_null
+    variants:
+      gql: "UNWIND [point({x: 1.5, y: 2.5})] AS p RETURN p.z, p.height, p.latitude, p.longitude, p.name"
+      cypher: "UNWIND [point({x: 1.5, y: 2.5})] AS p RETURN p.z, p.height, p.latitude, p.longitude, p.name"
+    expect:
+      rows:
+        - [null, null, null, null, null]
+
+  - name: a_stored_point_keeps_its_coordinates
+    setup:
+      - "INSERT (:Stop {name: 'Dam', loc: point({longitude: 4.8936, latitude: 52.3731})})"
+    variants:
+      gql: "MATCH (s:Stop) WHERE s.loc = point({longitude: 4.8936, latitude: 52.3731}) RETURN s.name, s.loc.longitude, s.loc.latitude"
+      cypher: "MATCH (s:Stop) WHERE s.loc = point({longitude: 4.8936, latitude: 52.3731}) RETURN s.name, s.loc.longitude, s.loc.latitude"
+    expect:
+      rows:
+        - [Dam, 4.8936, 52.3731]
+
+  - name: a_null_coordinate_gives_no_point
+    variants:
+      gql: "RETURN point(null) IS NULL AS none, point({x: null, y: 1}) IS NULL AS half"
+      cypher: "RETURN point(null) IS NULL AS none, point({x: null, y: 1}) IS NULL AS half"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: an_unknown_key_is_refused
+    variants:
+      gql: "RETURN point({longitude: 4.9, latitudes: 52.4}) AS p"
+      cypher: "RETURN point({longitude: 4.9, latitudes: 52.4}) AS p"
+    expect:
+      error: "latitudes"
+      gql_status: "22"
+
+  - name: keys_of_two_systems_are_refused
+    variants:
+      gql: "RETURN point({x: 4.9, latitude: 52.4}) AS p"
+      cypher: "RETURN point({x: 4.9, latitude: 52.4}) AS p"
+    expect:
+      error: "latitude"
+      gql_status: "22"
+
+  - name: a_latitude_past_the_pole_is_refused
+    variants:
+      gql: "RETURN point({longitude: 4.9, latitude: 90.5}) AS p"
+      cypher: "RETURN point({longitude: 4.9, latitude: 90.5}) AS p"
+    expect:
+      error: "90.5"
+      gql_status: "22"
+
+  # ---------------------------------------------------------------------------
+  # distance
+  # ---------------------------------------------------------------------------
+
+  - name: a_degree_of_longitude_on_the_equator
+    variants:
+      gql: "RETURN distance(point({longitude: 0, latitude: 0}), point({longitude: 1, latitude: 0})) AS metres"
+      cypher: "RETURN point.distance(point({longitude: 0, latitude: 0}), point({longitude: 1, latitude: 0})) AS metres"
+    expect:
+      precision: 1
+      rows:
+        - [111195.08]
+
+  - name: across_the_antimeridian_is_the_short_way
+    variants:
+      gql: "RETURN distance(point({longitude: 179.5, latitude: 0}), point({longitude: -179.5, latitude: 0})) AS metres"
+      cypher: "RETURN point.distance(point({longitude: 179.5, latitude: 0}), point({longitude: -179.5, latitude: 0})) AS metres"
+    expect:
+      precision: 1
+      rows:
+        - [111195.08]
+
+  - name: cartesian_distances_in_two_and_three_dimensions
+    variants:
+      gql: "RETURN distance(point({x: 0, y: 0}), point({x: 3, y: 4})) = 5 AS flat, distance(point({x: 1, y: 2, z: 3}), point({x: 3, y: 5, z: 9})) = 7 AS space"
+      cypher: "RETURN point.distance(point({x: 0, y: 0}), point({x: 3, y: 4})) = 5 AS flat, point.distance(point({x: 1, y: 2, z: 3}), point({x: 3, y: 5, z: 9})) = 7 AS space"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: the_distance_to_null_and_between_systems_is_null
+    variants:
+      gql: "RETURN distance(point({x: 1, y: 2}), null) IS NULL AS missing, distance(point({x: 1, y: 2}), point({longitude: 1, latitude: 2})) IS NULL AS mixed"
+      cypher: "RETURN point.distance(point({x: 1, y: 2}), null) IS NULL AS missing, point.distance(point({x: 1, y: 2}), point({longitude: 1, latitude: 2})) IS NULL AS mixed"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: the_distance_of_two_vectors_names_the_vector_functions
+    variants:
+      gql: "RETURN distance(vector([1.0, 2.0]), vector([3.0, 4.0])) AS d"
+      cypher: "RETURN point.distance(vector([1.0, 2.0]), vector([3.0, 4.0])) AS d"
+    expect:
+      error: "euclidean_distance"
+      gql_status: "22"
+
+  - name: the_nearest_stops_first
+    setup:
+      - "INSERT (:Stop {name: 'Utrecht', loc: point({longitude: 5.1214, latitude: 52.0907})}), (:Stop {name: 'Paris', loc: point({longitude: 2.3522, latitude: 48.8566})}), (:Stop {name: 'Berlin', loc: point({longitude: 13.4050, latitude: 52.5200})}), (:Stop {name: 'nowhere'})"
+    variants:
+      gql: "MATCH (s:Stop) WHERE distance(s.loc, point({longitude: 4.9041, latitude: 52.3676})) < 500000 RETURN s.name ORDER BY distance(s.loc, point({longitude: 4.9041, latitude: 52.3676}))"
+      cypher: "MATCH (s:Stop) WHERE point.distance(s.loc, point({longitude: 4.9041, latitude: 52.3676})) < 500000 RETURN s.name ORDER BY point.distance(s.loc, point({longitude: 4.9041, latitude: 52.3676}))"
+    expect:
+      ordered: true
+      rows:
+        - [Utrecht]
+        - [Paris]
+
+  # ---------------------------------------------------------------------------
+  # withinBBox
+  # ---------------------------------------------------------------------------
+
+  - name: a_box_includes_its_edges
+    variants:
+      gql: "UNWIND [[5, 2], [0, 0], [10, 5], [11, 2], [5, -1]] AS c RETURN c[0], c[1], withinBBox(point({x: c[0], y: c[1]}), point({x: 0, y: 0}), point({x: 10, y: 5})) AS inside"
+      cypher: "UNWIND [[5, 2], [0, 0], [10, 5], [11, 2], [5, -1]] AS c RETURN c[0], c[1], point.withinBBox(point({x: c[0], y: c[1]}), point({x: 0, y: 0}), point({x: 10, y: 5})) AS inside"
+    expect:
+      rows:
+        - [5, 2, true]
+        - [0, 0, true]
+        - [10, 5, true]
+        - [11, 2, false]
+        - [5, -1, false]
+
+  - name: a_box_whose_west_is_east_of_its_east_crosses_the_antimeridian
+    variants:
+      gql: "UNWIND [175, -175, 0] AS lon RETURN lon, withinBBox(point({longitude: lon, latitude: 0}), point({longitude: 170, latitude: -10}), point({longitude: -170, latitude: 10})) AS inside"
+      cypher: "UNWIND [175, -175, 0] AS lon RETURN lon, point.withinBBox(point({longitude: lon, latitude: 0}), point({longitude: 170, latitude: -10}), point({longitude: -170, latitude: 10})) AS inside"
+    expect:
+      rows:
+        - [175, true]
+        - [-175, true]
+        - [0, false]
+
+  - name: a_box_of_another_system_gives_null
+    variants:
+      gql: "RETURN withinBBox(point({x: 1, y: 1}), point({longitude: 0, latitude: 0}), point({longitude: 2, latitude: 2})) IS NULL AS unknown"
+      cypher: "RETURN point.withinBBox(point({x: 1, y: 1}), point({longitude: 0, latitude: 0}), point({longitude: 2, latitude: 2})) IS NULL AS unknown"
+    expect:
+      rows:
+        - [true]
+
+  # ---------------------------------------------------------------------------
+  # Cypher takes the undotted names too
+  # ---------------------------------------------------------------------------
+
+  - name: the_undotted_names_in_both_languages
+    variants:
+      gql: "RETURN distance(point({x: 0, y: 0}), point({x: 3, y: 4})) = 5 AS d, withinBBox(point({x: 1, y: 1}), point({x: 0, y: 0}), point({x: 2, y: 2})) AS inside"
+      cypher: "RETURN distance(point({x: 0, y: 0}), point({x: 3, y: 4})) = 5 AS d, withinBBox(point({x: 1, y: 1}), point({x: 0, y: 0}), point({x: 2, y: 2})) AS inside"
+    expect:
+      rows:
+        - [true, true]

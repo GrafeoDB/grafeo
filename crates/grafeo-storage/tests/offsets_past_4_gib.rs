@@ -252,6 +252,7 @@ fn image_past_4_gib_reads_back(cipher: impl Fn() -> Option<ChunkCipher>) {
                 last_transaction_id: 23,
                 node_count: 4,
                 edge_count: 2,
+                format_revision: 1,
             },
         )
         .unwrap();

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use grafeo_common::types::{Decimal, Value};
+use grafeo_common::types::{Decimal, Point, Value};
 use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::session::Session;
@@ -296,6 +296,7 @@ fn probe(db: &GrafeoDB, name: &str) -> Probe {
         "List" => Probe::Value(Value::List(vec![Value::Int64(1)].into())),
         "Map" => literal("{k: 1}"),
         "Vector" => Probe::Value(Value::Vector(vec![1.0f32, 2.0].into())),
+        "Point" => Probe::Value(Value::Point(Point::wgs84(4.9041, 52.3676).unwrap())),
         "Path" => Probe::OwnCase(
             "a path, with a node and an edge: `an_entity_beside_a_string_is_refused_in_both_languages`",
         ),
@@ -303,6 +304,9 @@ fn probe(db: &GrafeoDB, name: &str) -> Probe {
             "a counter lives inside a CRDT property and reaches no expression as a value",
         ),
         "RdfTerm" => Probe::NotReachable("an RDF term reaches no LPG expression"),
+        "NodeRef" | "EdgeRef" => Probe::OwnCase(
+            "an item of a list of mixed items: `an_entity_beside_a_string_is_refused_in_both_languages`",
+        ),
         other => panic!("`{other}` is new in the catalogue: give it a probe or a reason here"),
     }
 }
@@ -335,7 +339,7 @@ fn every_variant_of_the_catalogue_has_a_row() {
             }
         }
     }
-    assert_eq!(kinds(&db).len(), 13, "the probed variants");
+    assert_eq!(kinds(&db).len(), 14, "the probed variants");
 }
 
 /// `+` of the string `'x'` and `value` in `language`: `[parameters, string first; parameters,
@@ -384,8 +388,8 @@ fn gql_refuses_a_string_beside_every_other_kind() {
 
 /// Cypher's answer for each kind, string first and string last. A number becomes its
 /// `toString()` text and a list joins (the ruling); the rest is today's answer, which no TCK
-/// scenario pins: a boolean joins only after the string, and a temporal, a duration, a map, bytes
-/// and a vector give null.
+/// scenario pins: a boolean joins only after the string, and a temporal, a duration, a map, bytes,
+/// a vector and a point give null.
 #[test]
 fn cypher_answers_each_kind_as_it_does_today() {
     let db = GrafeoDB::new_in_memory();
@@ -411,25 +415,41 @@ fn cypher_answers_each_kind_as_it_does_today() {
     }
 }
 
-/// A node, an edge and a path beside a string raise 22G12 in both languages, either way round.
+/// A node, an edge and a path beside a string raise 22G12 in both languages, either way round; so
+/// do a node and an edge taken from a list of mixed items (`x`), each in a query of its own: in one
+/// query the first item's error would hide the second's answer.
 #[test]
 fn an_entity_beside_a_string_is_refused_in_both_languages() {
     let db = GrafeoDB::new_in_memory();
-    db.execute("INSERT (:E {s: 'x'})-[:R]->(:E {s: 'y'})")
+    db.execute("INSERT (:E {s: 'node'})-[:R {s: 'edge'}]->(:E {s: 'y'})")
         .unwrap();
     for language in ["gql", "cypher"] {
-        for expression in [
-            "n.s + n", "n + n.s", "n.s + r", "r + n.s", "n.s + p", "p + n.s",
-        ] {
-            let query = format!("MATCH p = (n:E)-[r:R]->() RETURN {expression} AS v");
+        let refused = |query: &str| {
             let error = db
-                .execute_language(&query, language, None)
-                .expect_err(&format!("{language}: {expression}"));
+                .execute_language(query, language, None)
+                .expect_err(&format!("{language}: {query}"));
             assert_eq!(
                 GqlStatus::from(&error).as_str(),
                 "22G12",
-                "{language}: {expression}: {error}"
+                "{language}: {query}: {error}"
             );
+        };
+        for expression in [
+            "n.s + n", "n + n.s", "n.s + r", "r + n.s", "n.s + p", "p + n.s",
+        ] {
+            refused(&format!(
+                "MATCH p = (n:E)-[r:R]->() RETURN {expression} AS v"
+            ));
+        }
+        for (item, only) in [("node", "x:E"), ("edge", "type(x) = 'R'")] {
+            let one =
+                format!("MATCH (n:E)-[r:R]->() UNWIND [n, r] AS x WITH n, x WHERE {only} RETURN");
+            let kept = db
+                .execute_language(&format!("{one} x.s AS v"), language, None)
+                .unwrap();
+            assert_eq!(kept.rows(), [vec![text(item)]], "{language}: {only}");
+            refused(&format!("{one} n.s + x AS v"));
+            refused(&format!("{one} x + n.s AS v"));
         }
     }
 }

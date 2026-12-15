@@ -316,13 +316,29 @@ pub(super) fn granted_chunk(bytes: Bytes, memory: Option<&Arc<BufferManager>>) -
     match memory {
         Some(manager) if !bytes.is_empty() => {
             let grant = manager.reserve_forced(bytes.len(), MemoryRegion::GraphStorage);
-            Bytes::from_owner(GrantedChunk {
-                bytes,
-                _grant: grant,
-            })
+            holding(bytes, grant)
         }
         _ => bytes,
     }
+}
+
+/// `bytes`, a cold chunk's, holding `grant`, taken for them, for as long as
+/// any clone of them lives.
+pub(super) fn holding(bytes: Bytes, grant: MemoryGrant) -> Bytes {
+    Bytes::from_owner(GrantedChunk {
+        bytes,
+        _grant: grant,
+    })
+}
+
+/// The bytes of `lines` the graph storage's grant covers and those the index
+/// buffers' covers.
+pub(super) fn bytes_by_region(lines: &Lines) -> [usize; 2] {
+    let mut totals = [0_usize; 3];
+    for (index, bytes) in lines.iter().enumerate() {
+        totals[REGION_OF[index]] += bytes;
+    }
+    [totals[0], totals[1]]
 }
 
 /// The buffer manager of an account, which shows as such in its debug form.
@@ -708,10 +724,20 @@ impl StoreAccount {
     fn adopt_thaw_grant(&mut self) {
         let grant = self.thaws.grant.lock().take();
         if let Some(grant) = grant {
-            match self.storage.as_mut() {
-                Some(storage) => storage.merge(grant),
-                None => self.storage = Some(grant),
-            }
+            self.adopt(grant);
+        }
+    }
+
+    /// Takes `grant` into its region's: what a load asked for the part it
+    /// installed, which a settle then finds covered.
+    pub(super) fn adopt(&mut self, grant: MemoryGrant) {
+        let held = match grant.region() {
+            MemoryRegion::IndexBuffers => &mut self.indexes,
+            _ => &mut self.storage,
+        };
+        match held {
+            Some(held) => held.merge(grant),
+            None => *held = Some(grant),
         }
     }
 

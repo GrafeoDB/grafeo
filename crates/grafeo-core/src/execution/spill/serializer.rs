@@ -8,8 +8,8 @@
 
 use arcstr::ArcStr;
 use grafeo_common::storage::MAX_VALUE_DEPTH;
-use grafeo_common::types::Value;
 use grafeo_common::types::rdf::Term;
+use grafeo_common::types::{EdgeId, NodeId, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -34,6 +34,9 @@ const TAG_GCOUNTER: u8 = 15;
 const TAG_PNCOUNTER: u8 = 16;
 const TAG_DECIMAL: u8 = 17;
 const TAG_RDF_TERM: u8 = 18;
+const TAG_NODE_REF: u8 = 19;
+const TAG_EDGE_REF: u8 = 20;
+const TAG_POINT: u8 = 21;
 
 /// The kind byte after [`TAG_RDF_TERM`], as in the storage codec.
 const RDF_IRI: u8 = 0;
@@ -242,6 +245,25 @@ fn serialize_value_at<W: Write + ?Sized>(
                 }
             };
             Ok(2 + written)
+        }
+        // A node or an edge reference: its kind's tag and its id.
+        Value::NodeRef(id) => {
+            w.write_all(&[TAG_NODE_REF])?;
+            w.write_all(&id.as_u64().to_le_bytes())?;
+            Ok(1 + 8)
+        }
+        Value::EdgeRef(id) => {
+            w.write_all(&[TAG_EDGE_REF])?;
+            w.write_all(&id.as_u64().to_le_bytes())?;
+            Ok(1 + 8)
+        }
+        // Tag, then the point as in the storage codec.
+        Value::Point(point) => {
+            let mut bytes = Vec::with_capacity(1 + point.encoded_len());
+            bytes.push(TAG_POINT);
+            point.encode_into(&mut bytes);
+            w.write_all(&bytes)?;
+            Ok(bytes.len())
         }
         // `Value` is `#[non_exhaustive]`: a kind added without a tag here
         // fails the spill instead of coming back as null.
@@ -467,6 +489,31 @@ fn deserialize_value_at<R: Read + ?Sized>(r: &mut R, depth: usize) -> std::io::R
             };
             Ok(Value::RdfTerm(Arc::new(term)))
         }
+        TAG_NODE_REF | TAG_EDGE_REF => {
+            let mut id = [0u8; 8];
+            r.read_exact(&mut id)?;
+            let id = u64::from_le_bytes(id);
+            Ok(if tag[0] == TAG_NODE_REF {
+                Value::NodeRef(NodeId::new(id))
+            } else {
+                Value::EdgeRef(EdgeId::new(id))
+            })
+        }
+        TAG_POINT => {
+            let mut bytes = [0u8; 25];
+            r.read_exact(&mut bytes[..1])?;
+            let length =
+                grafeo_common::types::Point::encoded_len_of(bytes[0]).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unknown point system {}", bytes[0]),
+                    )
+                })?;
+            r.read_exact(&mut bytes[1..length])?;
+            let (point, _) = grafeo_common::types::Point::decode(&bytes[..length])
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            Ok(Value::Point(point))
+        }
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("Unknown value tag: {}", tag[0]),
@@ -663,6 +710,12 @@ mod tests {
             },
             Value::Decimal(Decimal::parse("1.50").unwrap()),
             Value::RdfTerm(Arc::new(Term::lang_literal("Kraków", "pl"))),
+            Value::NodeRef(NodeId::new(3)),
+            Value::EdgeRef(EdgeId::new(3)),
+            list(vec![
+                Value::NodeRef(NodeId::new(0)),
+                Value::EdgeRef(EdgeId::new(0)),
+            ]),
         ] {
             assert_eq!(
                 format!("{:?}", roundtrip_value(value.clone())),
@@ -685,6 +738,23 @@ mod tests {
         }
         let bad_flag = [TAG_RDF_TERM, RDF_LITERAL, 0, 0, 0, 0, 0, 0, 0, 0, 7];
         assert!(deserialize_value(&mut Cursor::new(bad_flag)).is_err());
+    }
+
+    #[test]
+    fn test_serialize_point_of_every_system_roundtrip() {
+        use grafeo_common::types::{Crs, Point};
+        for point in [
+            Point::wgs84(4.9041, 52.3676).unwrap(),
+            Point::new(Crs::Wgs84_3d, -0.0, -90.0, Some(12.5)).unwrap(),
+            Point::cartesian(f64::MAX, f64::MIN).unwrap(),
+            Point::new(Crs::Cartesian3d, 1.0, 2.0, Some(3.0)).unwrap(),
+        ] {
+            let value = Value::Point(point);
+            let mut bytes = Vec::new();
+            let written = serialize_value(&value, &mut bytes).unwrap();
+            assert_eq!(written, bytes.len(), "{point}");
+            assert_eq!(roundtrip_value(value.clone()), value);
+        }
     }
 
     /// A spilled decimal comes back with its value and its scale.

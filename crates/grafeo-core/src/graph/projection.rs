@@ -30,7 +30,7 @@ use grafeo_common::utils::hash::FxHashMap;
 
 use super::Direction;
 use super::lpg::{CompareOp, Edge, Node};
-use super::traits::{GraphStore, Labels};
+use super::traits::{GraphStore, IdCursor, Labels};
 use crate::statistics::Statistics;
 
 /// Defines which nodes and edges are included in a projection.
@@ -475,6 +475,41 @@ impl GraphStore for GraphProjection {
         self.projected(ids, view)
     }
 
+    // The inner store's pages, filtered as the lists above filter them; a
+    // page the filter empties is followed by the next, so no call appends
+    // nothing while ids are left.
+    fn node_ids_after(
+        &self,
+        labels: &[&str],
+        view: ReadView,
+        cursor: &mut IdCursor,
+        want: usize,
+        into: &mut Vec<NodeId>,
+    ) -> Result<()> {
+        let unfiltered = !self.spec.filters_labels()
+            || (!labels.is_empty() && labels.iter().all(|label| self.label_is_projected(label)));
+        loop {
+            let from = into.len();
+            self.inner
+                .node_ids_after(labels, view, cursor, want, into)?;
+            if unfiltered || into.len() == from {
+                return Ok(());
+            }
+            let mut kept = from;
+            for index in from..into.len() {
+                let id = into[index];
+                if self.node_id_matches(id, view)? {
+                    into[kept] = id;
+                    kept += 1;
+                }
+            }
+            into.truncate(kept);
+            if kept > from {
+                return Ok(());
+            }
+        }
+    }
+
     // Exact for a label outside the spec as well: `count(n)` reads it, not
     // only the planner.
     fn nodes_by_label_count(&self, label: &str, view: ReadView) -> Result<usize> {
@@ -795,6 +830,38 @@ mod tests {
         store.create_edge(alix, grafeo, "CONTRIBUTES_TO");
 
         store
+    }
+
+    /// A paged scan of a projection lists what its whole lists list, a page
+    /// at a time, though most of the inner store's nodes are outside the spec:
+    /// no page is empty while ids are left.
+    #[test]
+    fn a_paged_scan_lists_the_projected_nodes_a_page_at_a_time() {
+        use crate::graph::traits::paged_node_ids;
+
+        let store = Arc::new(RowGroupStore::new());
+        for index in 0..300 {
+            store.create_node(if index % 150 == 0 {
+                &["Person", "Admin"][..]
+            } else {
+                &["Admin"][..]
+            });
+        }
+        store.create_node(&["City"]);
+        let spec = ProjectionSpec::new().with_node_labels(["Person", "City"]);
+        let proj = GraphProjection::new(store, spec);
+        let view = ReadView::latest();
+        for labels in [&[][..], &["Admin"], &["Person"], &["Admin", "City"]] {
+            let (ids, pages) = paged_node_ids(&proj, labels, 1);
+            let whole = match labels {
+                [] => proj.node_ids(view),
+                [label] => proj.nodes_by_label(label, view),
+                labels => proj.nodes_with_any_label(labels, view),
+            }
+            .unwrap();
+            assert_eq!(ids, whole, "{labels:?}");
+            assert!(pages.len() > 1, "{labels:?}: one page: {pages:?}");
+        }
     }
 
     #[test]

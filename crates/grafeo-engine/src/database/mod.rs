@@ -34,6 +34,7 @@ mod cdc_feed;
 mod checkpoint_timer;
 #[cfg(all(feature = "grafeo-file", feature = "testing-crash-injection"))]
 pub(crate) use checkpoint_timer::RearmGate;
+mod reclaim_task;
 // What runs after each immediate call and commit: the version collect.
 pub(crate) mod collect;
 mod crud;
@@ -77,7 +78,7 @@ mod persistence;
 mod processor_claims_tests;
 mod query;
 #[cfg(feature = "triple-store")]
-mod rdf_ops;
+pub(crate) mod rdf_ops;
 #[cfg(feature = "wal")]
 mod schema_replay;
 mod search;
@@ -214,6 +215,9 @@ pub(crate) struct Open {
     /// because `close()` takes `&self` but needs to stop it.
     #[cfg(feature = "grafeo-file")]
     checkpoint_timer: parking_lot::Mutex<Option<checkpoint_timer::CheckpointTimer>>,
+    /// The background reclamation of deleted rows without a checkpoint thread
+    /// (#660), started the first time it is woken; `close()` joins it.
+    reclaim_task: reclaim_task::ReclaimTask,
     /// The automatic checkpoint triggers in force (see
     /// [`set_checkpoint_triggers`](Self::set_checkpoint_triggers)).
     #[cfg(feature = "grafeo-file")]
@@ -877,6 +881,14 @@ impl Open {
                 // checkpoint writes only what changes from here on (the
                 // replay below included).
                 row_group_sections::follow_image(&store, fm.active_image());
+                // An image of the points revision may hold points: its next
+                // checkpoint and the WAL keep marking the database for older
+                // versions.
+                if fm.active_header().format_revision
+                    >= grafeo_storage::file::v3::header::POINTS_FORMAT_REVISION
+                {
+                    store.mark_points();
+                }
                 Self::continue_from_checkpoint(&fm, &store);
                 row_group_sections::restore_row_group_history(
                     &store,
@@ -1060,6 +1072,7 @@ impl Open {
             file_manager,
             #[cfg(feature = "grafeo-file")]
             checkpoint_timer: parking_lot::Mutex::new(None),
+            reclaim_task: reclaim_task::ReclaimTask::default(),
             #[cfg(feature = "grafeo-file")]
             checkpoint_triggers: parking_lot::Mutex::new(crate::admin::CheckpointTriggers::none()),
             #[cfg(feature = "grafeo-file")]
@@ -1225,6 +1238,12 @@ impl Open {
             *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
             db.start_checkpoint_timer();
         }
+        // Without a checkpoint thread, the reclaim thread takes the waiting
+        // rows past half their bound.
+        #[cfg(not(feature = "grafeo-file"))]
+        if let Some(store) = db.root_store() {
+            store.set_reclaim_waker(Some(db.reclaim_task.waker(&store)));
+        }
         Ok(db)
     }
 
@@ -1300,6 +1319,7 @@ impl Open {
             file_manager: None,
             #[cfg(feature = "grafeo-file")]
             checkpoint_timer: parking_lot::Mutex::new(None),
+            reclaim_task: reclaim_task::ReclaimTask::default(),
             #[cfg(feature = "grafeo-file")]
             checkpoint_triggers: parking_lot::Mutex::new(crate::admin::CheckpointTriggers::none()),
             #[cfg(feature = "grafeo-file")]
@@ -1412,6 +1432,7 @@ impl Open {
             file_manager: None,
             #[cfg(feature = "grafeo-file")]
             checkpoint_timer: parking_lot::Mutex::new(None),
+            reclaim_task: reclaim_task::ReclaimTask::default(),
             #[cfg(feature = "grafeo-file")]
             checkpoint_triggers: parking_lot::Mutex::new(crate::admin::CheckpointTriggers::none()),
             #[cfg(feature = "grafeo-file")]
@@ -1603,6 +1624,10 @@ impl Open {
                     durability,
                     segment_bytes: self.config.wal_segment_size(),
                     cipher_for_salt: keys.wal_segment_ciphers(database_id),
+                    points: self
+                        .store
+                        .as_ref()
+                        .is_some_and(|store| store.holds_points()),
                     ..WalOptions::new(database_id, start_lsn)
                 },
             )
@@ -2725,6 +2750,9 @@ impl Open {
             self.transaction_manager.close_for_writes();
         }
 
+        // The reclaim thread stops too, after the reclamation it runs.
+        self.reclaim_task.stop();
+
         // Stop the periodic checkpoint timer first, before any early return,
         // so it does not race with the closed file manager.
         #[cfg(feature = "grafeo-file")]
@@ -3287,6 +3315,7 @@ impl Open {
         {
             let checkpoint_fm = Arc::clone(fm);
             let hopeless_fm = Arc::clone(fm);
+            let reclaim_root = Arc::downgrade(&sources.store);
             let transaction_manager = Arc::clone(&self.transaction_manager);
             // The interval's work is what the close would save: log records
             // past the file's checkpoint, or a change no checkpoint covers.
@@ -3312,6 +3341,14 @@ impl Open {
                 log,
                 segment_bytes: self.config.wal_segment_size(),
                 changed,
+                reclaim: Some(Box::new(move || {
+                    if let Some(root) = reclaim_root.upgrade() {
+                        root.reclaim(
+                            grafeo_core::graph::rowgroup::ReclaimBudget::All,
+                            grafeo_core::graph::rowgroup::ReclaimCause::Task,
+                        );
+                    }
+                })),
             };
             let shared = checkpoint_timer::Shared {
                 failures: Arc::clone(&self.checkpoint_failures),
@@ -3339,6 +3376,20 @@ impl Open {
                 }
             }
             *running = Some(timer);
+        }
+        // The store's waiting rows past half their bound are reclaimed on the
+        // checkpoint thread, or on the reclaim thread without one (#660): one
+        // of them at a time. A wake the old one was to take (or that reached
+        // it as it stopped) is lost, so the ledger is asked again.
+        if let Some(store) = self.root_store() {
+            match running.as_ref() {
+                Some(timer) => {
+                    store.set_reclaim_waker(Some(timer.reclaimer()));
+                    self.reclaim_task.stop();
+                }
+                None => store.set_reclaim_waker(Some(self.reclaim_task.waker(&store))),
+            }
+            store.wake_reclaim_if_past_half();
         }
     }
 
@@ -4908,6 +4959,45 @@ impl GrafeoDB {
             .map_or_else(Default::default, |store| store.reclaim_counts())
     }
 
+    /// Whether the reclaim thread of a database without a checkpoint thread was started
+    /// (#660, for tests): past half the reclamation bound; `false` after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reclaim_thread_started(&self) -> bool {
+        self.live_if()
+            .is_some_and(|open| open.reclaim_task.is_started())
+    }
+
+    /// Holds the reclaim thread before its next reclamation until the returned guard drops
+    /// (#660, for tests); `None` after `close()`.
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_reclaim_task(&self) -> Option<impl Drop + use<>> {
+        self.live_if().map(|open| open.reclaim_task.hold())
+    }
+
+    /// Sets the test hook run when the default graph's store wakes its background
+    /// reclamation, between the clone of the waker and its call (#660, for tests).
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    pub fn set_reclaim_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(store) = self.live_if().and_then(|open| open.root_store()) {
+            store.set_reclaim_wake_hook(hook);
+        }
+    }
+
+    /// Sets the test hook run in a reclamation of every waiting row after its last slice,
+    /// before it opens the gate of the wake (#660, for tests).
+    #[cfg(feature = "testing-reclaim")]
+    #[doc(hidden)]
+    pub fn set_reclaiming_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(store) = self.live_if().and_then(|open| open.root_store()) {
+            store.set_reclaiming_hook(hook);
+        }
+    }
+
     /// The rows of the default graph's store that were reclaimed while a compressed column
     /// still holds a value of theirs (parked), by a walk (#660, for tests); 0 after `close()`.
     #[cfg(feature = "testing-reclaim")]
@@ -4920,7 +5010,8 @@ impl GrafeoDB {
     }
 
     /// The node and edge rows the default graph's store holds, by a walk: the rows that exist
-    /// and the deleted rows whose data waits (#660, for tests); `(0, 0)` after `close()`.
+    /// and the deleted rows whose data waits, dead or parked (#660, for tests); `(0, 0)` after
+    /// `close()`.
     #[cfg(feature = "testing-reclaim")]
     #[doc(hidden)]
     #[must_use]

@@ -625,6 +625,18 @@ fn hash_key(key: &[Value]) -> u64 {
                 18u8.hash(&mut hasher);
                 term.hash(&mut hasher);
             }
+            Value::NodeRef(id) => {
+                19u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            Value::EdgeRef(id) => {
+                20u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            Value::Point(point) => {
+                21u8.hash(&mut hasher);
+                point.hash(&mut hasher);
+            }
             _ => {
                 255u8.hash(&mut hasher);
             }
@@ -1050,6 +1062,23 @@ mod tests {
         let decimal = |text: &str| hash_key(&[Value::Decimal(Decimal::parse(text).unwrap())]);
         assert_eq!(decimal("1.50"), decimal("1.5"));
         assert_ne!(decimal("1.5"), decimal("2.5"));
+    }
+
+    #[test]
+    fn hash_key_tells_points_apart_and_agrees_with_equality() {
+        use grafeo_common::types::{Crs, Point};
+        let point = |point: Point| hash_key(&[Value::Point(point)]);
+        let cartesian = |x: f64, y: f64| Point::cartesian(x, y).unwrap();
+        assert_eq!(point(cartesian(-0.0, 1.0)), point(cartesian(0.0, 1.0)));
+        assert_ne!(point(cartesian(0.0, 1.0)), point(cartesian(1.0, 0.0)));
+        assert_ne!(
+            point(cartesian(0.0, 1.0)),
+            point(Point::wgs84(0.0, 1.0).unwrap())
+        );
+        assert_ne!(
+            point(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(2.0)).unwrap()),
+            point(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(3.0)).unwrap())
+        );
     }
 
     /// A group key nested past what the spill format writes (see

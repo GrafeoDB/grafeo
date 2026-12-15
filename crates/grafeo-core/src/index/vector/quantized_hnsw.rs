@@ -22,7 +22,7 @@
 //!
 //! ```
 //! use grafeo_core::index::vector::{
-//!     QuantizedHnswIndex, HnswConfig, DistanceMetric, QuantizationType
+//!     DistanceMetric, HnswConfig, QuantizationType, QuantizedHnswIndex, VectorIndexBuilder,
 //! };
 //! use grafeo_common::types::NodeId;
 //! use std::collections::HashMap;
@@ -30,14 +30,16 @@
 //!
 //! // Create config with scalar quantization
 //! let config = HnswConfig::new(384, DistanceMetric::Cosine);
-//! let index = QuantizedHnswIndex::new(config, QuantizationType::Scalar);
+//! let mut builder =
+//!     VectorIndexBuilder::new(QuantizedHnswIndex::new(config, QuantizationType::Scalar));
 //!
 //! // The vectors live outside the index; the accessor reads them
 //! let mut vectors: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
 //! vectors.insert(NodeId::new(1), vec![0.1f32; 384].into());
 //! let accessor = |id: NodeId| vectors.get(&id).cloned();
 //!
-//! index.insert(NodeId::new(1), &vec![0.1f32; 384], &accessor);
+//! builder.insert(NodeId::new(1), &vec![0.1f32; 384], &accessor);
+//! let index = builder.finish();
 //!
 //! // Search with rescoring (default: rescore top 2*k candidates)
 //! let query = vec![0.15f32; 384];
@@ -270,7 +272,7 @@ impl QuantizedHnswIndex {
     /// # Panics
     ///
     /// Panics if vector dimensions don't match configuration.
-    pub fn insert(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
+    pub(crate) fn insert(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
         let _edit = self.edits.write();
         self.hnsw.insert(id, vector, accessor);
 
@@ -690,7 +692,7 @@ impl QuantizedHnswIndex {
     /// Removes a vector from the index, mending the links of the nodes that
     /// led to it with the vectors `accessor` reads (see
     /// [`HnswIndex::remove`]).
-    pub fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
+    pub(crate) fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
         let _edit = self.edits.write();
         let removed = self.hnsw.remove(id, accessor);
         match self.quantization_type {
@@ -706,16 +708,6 @@ impl QuantizedHnswIndex {
             }
         }
         removed
-    }
-
-    /// Batch insert multiple vectors.
-    pub fn batch_insert<'a, I>(&self, vectors: I, accessor: &impl VectorAccessor)
-    where
-        I: IntoIterator<Item = (NodeId, &'a [f32])>,
-    {
-        for (id, vec) in vectors {
-            self.insert(id, vec, accessor);
-        }
     }
 
     /// Batch search for multiple queries in parallel.
@@ -841,7 +833,7 @@ impl QuantizedHnswIndex {
     /// [`Error::Corruption`] when it is not of this index's quantization, or
     /// a fitted quantizer is for other dimensions or another number of
     /// subvectors.
-    pub fn restore_quantizer(&self, saved: SavedQuantizer) -> Result<()> {
+    pub(crate) fn restore_quantizer(&self, saved: SavedQuantizer) -> Result<()> {
         let dimensions = self.config().dimensions;
         let refused = |what: &str| {
             Err(Error::corruption(format!(
@@ -923,7 +915,7 @@ impl QuantizedHnswIndex {
     ///
     /// [`Error::Corruption`] when the index keeps no codes or `code` is not
     /// [`code_length`](Self::code_length) bytes.
-    pub fn restore_code(&self, id: NodeId, code: &[u8]) -> Result<()> {
+    pub(crate) fn restore_code(&self, id: NodeId, code: &[u8]) -> Result<()> {
         let length = self.code_length();
         if length != Some(code.len()) {
             return Err(Error::corruption(format!(
@@ -962,7 +954,7 @@ impl QuantizedHnswIndex {
     }
 
     /// Restore topology from a snapshot. Replaces all current data.
-    pub fn restore_topology(
+    pub(crate) fn restore_topology(
         &self,
         entry_point: Option<NodeId>,
         max_level: usize,
@@ -985,14 +977,19 @@ impl QuantizedHnswIndex {
     /// Starts restoring a topology node by node (see
     /// [`HnswIndex::begin_restore`]). The codes and the quantizer are not
     /// touched.
-    pub fn begin_restore(&self, entry_point: Option<NodeId>, max_level: usize, node_count: usize) {
+    pub(crate) fn begin_restore(
+        &self,
+        entry_point: Option<NodeId>,
+        max_level: usize,
+        node_count: usize,
+    ) {
         self.hnsw.begin_restore(entry_point, max_level, node_count);
     }
 
     /// Restores one node of a topology begun with
     /// [`begin_restore`](Self::begin_restore) (see
     /// [`HnswIndex::restore_node`]).
-    pub fn restore_node(&self, id: NodeId, layers: Vec<Vec<NodeId>>) {
+    pub(crate) fn restore_node(&self, id: NodeId, layers: Vec<Vec<NodeId>>) {
         self.hnsw.restore_node(id, layers);
     }
 
@@ -1233,8 +1230,8 @@ mod tests {
 
         for &(id, vector) in &pairs {
             store.put(id, vector);
+            index.insert(id, vector, &store);
         }
-        index.batch_insert(pairs, &store);
         assert_eq!(index.len(), 50);
 
         // Batch search

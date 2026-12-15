@@ -2114,8 +2114,9 @@ impl Optimizer {
                 Self::collect_output_variables_recursive(&proj.input, vars);
             }
             LogicalOperator::Join(join) => {
-                Self::collect_output_variables_recursive(&join.left, vars);
-                Self::collect_output_variables_recursive(&join.right, vars);
+                for side in join.passed_on() {
+                    Self::collect_output_variables_recursive(side, vars);
+                }
             }
             LogicalOperator::Aggregate(agg) => {
                 for expr in &agg.group_by {

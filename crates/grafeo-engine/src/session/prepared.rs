@@ -158,7 +158,8 @@ impl SessionInner {
     /// It binds the plan with the values filled in first, as a statement
     /// with literal values is bound, so a call fails as it would with the
     /// literals, and with the same error. Then, unless the binder answers by
-    /// a value (a WITH or RETURN item that is a parameter alone, see
+    /// a value (a WITH or RETURN item that is a parameter alone, a pattern's
+    /// node or edge taken from a parameter, see
     /// [`Binder::binds_by_value`]), it optimizes the plan with its parameters
     /// in once and caches it as the statement's prepared plan, which every
     /// later call fills with its own values (`Session::fill_prepared`): no value is

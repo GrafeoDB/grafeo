@@ -655,6 +655,80 @@ fn an_index_built_again_on_its_definition_rewrites_every_group() {
     }
 }
 
+/// A fresh index of `build` over the first group's docs, with the vectors
+/// [`docs`] gave them, for a store whose second group has no member left.
+fn built_on_the_first_group(build: Build) -> Arc<VectorIndexKind> {
+    let index = Arc::new(empty(build, 4));
+    let vectors = |id: NodeId| match vector(id.as_u64() - 1) {
+        Value::Vector(vector) => Some(vector),
+        _ => None,
+    };
+    for id in (1..=40).map(NodeId::new) {
+        index.insert(id, &vectors(id).expect("a doc's vector"), &vectors);
+    }
+    index
+}
+
+/// An index built again after every member of a row group left it has no
+/// piece of that group: the ones the image followed holds are of members the
+/// index does not have, and nothing touched the group in the new index.
+#[test]
+fn an_index_built_again_without_a_group_writes_no_piece_of_it() {
+    for build in BUILDS {
+        let (root, _) = docs(build);
+        let first = checkpoint(&root, None, 1);
+        for id in SECOND_GROUP..SECOND_GROUP + 40 {
+            immediately(
+                &root,
+                &DataOp::RemoveNodeProperty {
+                    id: NodeId::new(id),
+                    key: PropertyKey::new("emb"),
+                },
+            );
+        }
+        assert!(root.remove_vector_index("Doc", "emb"));
+        let index = built_on_the_first_group(build);
+        root.add_vector_index("Doc", "emb", Arc::clone(&index));
+        let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+        let (meta, restored, _) = restored(&second.image, build);
+        assert_eq!(meta.indexes[0].groups, vec![(0, 40)], "{build:?}");
+        assert_eq!(content(&restored), content(&index), "{build:?}");
+    }
+}
+
+/// A search through the index of such an image finds no node that lost the
+/// label: the second group's only doc, saved as an alias of doc 7, would come
+/// back with its old piece.
+#[test]
+fn a_search_after_an_index_was_built_again_finds_no_node_without_the_label() {
+    let root = Arc::new(RowGroupStore::new());
+    let index = Arc::new(empty(Build::Plain, 4));
+    root.add_vector_index("Doc", "emb", Arc::clone(&index));
+    for i in 0..40 {
+        insert(&root, 1 + i, i);
+    }
+    insert(&root, SECOND_GROUP, 6);
+    assert_eq!(alias_sets(&index), vec![(SECOND_GROUP, 7)]);
+    let first = checkpoint(&root, None, 1);
+    immediately(
+        &root,
+        &DataOp::RemoveNodeLabel {
+            id: NodeId::new(SECOND_GROUP),
+            label: ArcStr::from("Doc"),
+        },
+    );
+    // Settled, as the rows of an open are: a restore reads a row with a stamp again.
+    root.collect(root.current_epoch());
+    assert!(root.remove_vector_index("Doc", "emb"));
+    root.add_vector_index("Doc", "emb", built_on_the_first_group(Build::Plain));
+    let found = nearest(&root, &[6]);
+    let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+    restored_into(&root, &second.image);
+    assert_eq!(nearest(&root, &[6]), found);
+    assert_eq!(found[0][0], (7, 0.0));
+    assert!(found[0].iter().all(|(id, _)| *id != SECOND_GROUP));
+}
+
 /// A row group whose rows, keys, labels or settled versions changed while
 /// what the index holds of it did not keeps its pieces: a node of another
 /// label, a vector on it, a label added to a doc and a committed write
@@ -771,6 +845,67 @@ fn a_member_whose_row_is_gone_at_the_epoch_is_listed() {
             "{build:?}: a collected delete is gone: {listed:?}"
         );
     }
+}
+
+/// A doc a collect took out of the rows stays a member of the index until its
+/// reclamation, so it is listed while it waits for that: collected before
+/// the snapshot, or between the snapshot and the write of the section.
+#[test]
+fn a_member_that_waits_for_its_reclamation_is_listed() {
+    let deleted = NodeId::new(7);
+    for build in BUILDS {
+        for before_the_snapshot in [true, false] {
+            let (root, index) = docs(build);
+            root.set_reclaim_limit(usize::MAX);
+            immediately(&root, &DataOp::DeleteNode { id: deleted });
+            let collect = || {
+                root.collect(root.current_epoch());
+            };
+            if before_the_snapshot {
+                collect();
+            }
+            let image = checkpoint_with(&root, None, 1, || {
+                if !before_the_snapshot {
+                    collect();
+                }
+            })
+            .image;
+            let case = format!("{build:?}, collected before the snapshot: {before_the_snapshot}");
+            assert_eq!(root.waiting_rows().0, 1, "{case}: it waits");
+            assert!(index.contains(deleted), "{case}: a member still");
+            let (_, _, listed) = restored(&image, build);
+            assert_eq!(listed, vec![deleted], "{case}");
+        }
+    }
+}
+
+/// A search after such an image is restored finds the doc that shares the
+/// deleted one's vector: as its alias it would be lost with it, since the rows
+/// at the epoch have no vector for the deleted doc.
+#[test]
+fn a_search_finds_the_living_twin_of_a_deleted_doc() {
+    let twin = SECOND_GROUP + 6;
+    let (root, index) = docs(Build::Plain);
+    root.set_reclaim_limit(usize::MAX);
+    set(&root, twin, 6);
+    assert_eq!(alias_sets(&index), vec![(twin, 7)]);
+    immediately(&root, &DataOp::DeleteNode { id: NodeId::new(7) });
+    root.collect(root.current_epoch());
+    assert_eq!(root.waiting_rows().0, 1, "doc 7 waits");
+    let image = checkpoint(&root, None, 1).image;
+
+    // The rows at the epoch, as an open has them.
+    let rows = RowGroupStore::new();
+    for i in (0..40).filter(|i| *i != 6) {
+        insert(&rows, 1 + i, i);
+    }
+    for i in 0..40 {
+        insert(&rows, SECOND_GROUP + i, if i == 6 { 6 } else { 100 + i });
+    }
+    restored_into(&rows, &image);
+    let found = nearest(&rows, &[6]);
+    assert_eq!(found[0][0], (twin, 0.0));
+    assert_eq!(found, nearest(&root, &[6]), "what the live store finds");
 }
 
 /// The aliases of `index`, each with its representative, by alias.
@@ -1584,4 +1719,55 @@ fn a_reclamation_ends_and_goes_past_rows_that_wait_for_a_part_on_file() {
         "every doc goes once the part is back"
     );
     assert!(waiting.iter().all(|&id| !index.contains(NodeId::new(id))));
+}
+
+/// Each piece and stream a restore fetches counts against the memory account
+/// while it decodes (#711): with the fetched bytes held, the manager holds at
+/// least their length more than before the restore, for the listed nodes,
+/// the quantizer of a quantized build and the pieces of both row groups, and
+/// nothing more once it ends.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_restore_counts_each_fetch_against_the_account_while_it_decodes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use grafeo_common::memory::buffer::BufferManager;
+    use grafeo_common::testing::residency;
+
+    for build in BUILDS {
+        let (root, index) = docs(build);
+        let image = checkpoint(&root, None, 1).image;
+        let meta = read_meta(&image).unwrap();
+        let manager = BufferManager::with_budget(64 << 20);
+        let before = manager.allocated();
+        // Each fetch's length and the account while it decodes.
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        residency::while_restores_decode({
+            let (seen, manager) = (Rc::clone(&seen), Arc::clone(&manager));
+            move |length| seen.borrow_mut().push((length, manager.allocated()))
+        });
+        let restored = empty(build, 4);
+        let result = read_vector_index(&image, &meta.indexes[0], &restored, Some(&manager));
+        residency::disarm_while_restores_decode();
+        result.unwrap();
+        let seen = seen.take();
+        // The listed nodes, the quantizer of a quantized build, and the pieces
+        // (cut by bytes: at least one per row group).
+        let streams = if matches!(build, Build::Plain) { 1 } else { 2 };
+        assert!(seen.len() >= streams + 2, "{build:?}: {seen:?}");
+        for (length, held) in seen {
+            assert!(length > 0, "{build:?}: an empty fetch");
+            assert!(
+                held >= before + length,
+                "{build:?}: {held} bytes held while a fetch of {length} decodes, from {before}"
+            );
+        }
+        assert_eq!(
+            manager.allocated(),
+            before,
+            "{build:?}: the grants outlive the restore"
+        );
+        assert_eq!(content(&restored), content(&index), "{build:?}");
+    }
 }

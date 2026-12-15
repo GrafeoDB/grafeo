@@ -129,7 +129,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: actions/cache@v6
         with:
@@ -215,7 +215,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0'
+          dotnet-version: '10.0'
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: actions/cache@v6
         with:
@@ -469,11 +469,11 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-      - name: Test the query memory limit without spilling
+      - name: Test the query memory limit without spilling, a copy without the file format
         run: |
           cargo nextest run -p grafeo-core --no-default-features --lib -E 'test(/memory::operator_memory_tests::/)'
           cargo nextest run -p grafeo-engine --no-default-features --features gql,cypher,sparql,triple-store,regex,algos --test memory_query_limit_operators --test sparql_order_under_limit
-          cargo nextest run -p grafeo-engine --no-default-features --features gql,regex-lite --test memory_query_limit_operators
+          cargo nextest run -p grafeo-engine --no-default-features --features gql,regex-lite,testing-statement-injection --lib --test memory_query_limit_operators -E 'binary(memory_query_limit_operators) or test(/a_copy_keeps_its_history/)'
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
@@ -702,8 +702,8 @@ jobs:
             engine_features: "--features lpg,graphql"
           # LPG persona: Graph App Developer (LPG model + all LPG query languages)
           - profile: lpg
-            features: "--features gql,cypher,gremlin,sql-pgq,spill,mmap,regex"
-            engine_features: "--features gql,cypher,gremlin,sql-pgq,wal,grafeo-file,spill,mmap,regex"
+            features: "--features gql,cypher,gremlin,sql-pgq,spatial,spill,mmap,regex"
+            engine_features: "--features gql,cypher,gremlin,sql-pgq,spatial,wal,grafeo-file,spill,mmap,regex"
           # RDF persona: Knowledge Engineer (RDF model + SPARQL/GraphQL + SHACL)
           - profile: rdf
             features: "--features gql,sparql,graphql,triple-store,spill,mmap,regex"
@@ -729,7 +729,7 @@ jobs:
             engine_test: "--features gql,wal,grafeo-file,tracing,testing-crash-injection --test storage_events"
           # Full: all features combined (`full` is a deprecated alias, removed in 0.7.0 per #468; use persona combos)
           - profile: full
-            features: "--features gql,cypher,sparql,gremlin,graphql,sql-pgq,triple-store,algos,parallel,vector-index,text-index,hybrid-search,spill,mmap,regex,jsonl-import,parquet-import"
+            features: "--features gql,cypher,sparql,gremlin,graphql,sql-pgq,triple-store,algos,spatial,parallel,vector-index,text-index,hybrid-search,spill,mmap,regex,jsonl-import,parquet-import"
             engine_features: "--features full"
     steps:
       - uses: actions/checkout@v7
@@ -1063,7 +1063,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1129,7 +1129,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1207,7 +1207,7 @@ jobs:
 
       - name: Install uv
         if: steps.gate.outputs.run == 'true'
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Rust toolchain
         if: steps.gate.outputs.run == 'true'
@@ -1417,7 +1417,7 @@ jobs:
       - name: Set up .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0'
+          dotnet-version: '10.0'
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1567,6 +1567,10 @@ jobs:
       # the native clippy job never lints it.
       - name: Clippy (wasm32)
         run: cargo clippy -p grafeo-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      # The one profile without gql: what calls a GQL-only method must be gated.
+      - name: Clippy (wasm32, rdf-lite)
+        run: cargo clippy -p grafeo-wasm --target wasm32-unknown-unknown --no-default-features --features rdf-lite --all-targets -- -D warnings
 
       # The WASM binding's own tests (tests/web.rs), run in Node by
       # wasm-bindgen-test-runner, which wasm-bindgen-cli installs.
@@ -1777,7 +1781,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: actions/cache@v6
         with:
@@ -1793,8 +1797,8 @@ jobs:
           uv pip install --system pytest rdflib
           pytest scripts/tests -q
 
-  # The one check to require on main and release/*: fails when any job it needs failed
-  # or was cancelled. Skipped jobs pass (they skip when an earlier job already failed,
+  # The one check to require on main and release/*: fails when any job it needs did not
+  # succeed (failed, cancelled, or never got a runner). Skipped jobs pass (they skip when an earlier job already failed,
   # which fails this gate through that job). Coverage and benchmarks stay informational.
   ci-gate:
     name: CI Gate
@@ -1839,8 +1843,9 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' | sort
-          failed=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key')
+          # Anything but success or skipped fails the gate, so a job GitHub gave no runner is no pass.
+          failed=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key')
           if [ -n "$failed" ]; then
-            echo "::error::Required jobs failed or were cancelled: $(echo $failed | tr '\n' ' ')"
+            echo "::error::Required jobs did not succeed: $(echo $failed | tr '\n' ' ')"
             exit 1
           fi

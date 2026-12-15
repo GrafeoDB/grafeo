@@ -447,3 +447,10 @@ tests:
       values: |
         | path                     |
         | ['Alix', 'KNOWS', 'Gus'] |
+
+  - name: unfolded_path_reads_each_element_as_its_own_kind
+    # [Alix, Alix-KNOWS->Gus, Gus]: only the edge has `since`; Alix and the edge share an id
+    query: "g.V().has('Person', 'name', 'Alix').outE('KNOWS').inV().path().unfold().values('since')"
+    expect:
+      rows:
+        - [2020]

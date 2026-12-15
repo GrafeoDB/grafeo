@@ -35,6 +35,9 @@ pub(super) struct FlushContext {
     pub transaction_id: u64,
     pub node_count: u64,
     pub edge_count: u64,
+    /// Whether a graph's values may hold a point: the image then needs the
+    /// points format revision.
+    pub holds_points: bool,
 }
 
 #[cfg(feature = "grafeo-file")]
@@ -49,6 +52,11 @@ impl FlushContext {
             last_transaction_id: self.transaction_id,
             node_count: self.node_count,
             edge_count: self.edge_count,
+            format_revision: if self.holds_points {
+                grafeo_storage::file::v3::header::POINTS_FORMAT_REVISION
+            } else {
+                grafeo_storage::file::v3::header::FORMAT_REVISION
+            },
         }
     }
 }
@@ -123,17 +131,20 @@ pub(super) fn flush_covering(
     // Refused before the WAL starts a segment for it.
     fm.check_checkpoint_allowed()?;
     // The rows deleted below the horizon go before the image, so the file holds none: a
-    // collect and a reclamation with commits still going on, then under the hold again for
-    // those that died in between.
-    let collect = || {
-        let horizon = sources.transaction_manager.collect_horizon();
-        sources.store.gc_versions_for_checkpoint(horizon);
-    };
-    collect();
+    // collect and a reclamation with commits still going on, then under the hold again
+    // (`flush_holding`) for those that died in between.
+    collect_for_checkpoint(sources);
     grafeo_common::testing::commit_hook::run_before_checkpoint_hold();
     let commits = sources.transaction_manager.hold_commits()?;
-    collect();
     flush_held(fm, sources, covered_lsn, commits)
+}
+
+/// Collects at the horizon and reclaims every waiting row of every graph, for
+/// a checkpoint's image.
+#[cfg(feature = "grafeo-file")]
+fn collect_for_checkpoint(sources: &CheckpointSources) {
+    let horizon = sources.transaction_manager.collect_horizon();
+    sources.store.gc_versions_for_checkpoint(horizon);
 }
 
 /// Whether `error` is the outcome-unknown error (`GRAFEO-S008`): a
@@ -195,6 +206,9 @@ fn flush_holding(
     covered_lsn: Option<u64>,
     hold: Hold<'_, '_>,
 ) -> Result<FlushResult> {
+    // Every checkpoint collects first, those whose callers hold commits
+    // already (a configuration change, a restore) as well.
+    collect_for_checkpoint(sources);
     let image = match &hold {
         Hold::Release(commits) => sources.snapshot(commits)?,
         Hold::Keep(commits) => sources.snapshot(commits)?,
@@ -654,6 +668,7 @@ impl CheckpointSources {
             transaction_id,
             node_count: nodes as u64,
             edge_count: edges as u64,
+            holds_points: self.store.holds_points(),
         }
     }
 }
@@ -740,6 +755,7 @@ mod tests {
             transaction_id: 1,
             node_count: 0,
             edge_count: 0,
+            holds_points: false,
         };
         run_with(fm, sections, &context)
     }
@@ -765,6 +781,7 @@ mod tests {
             transaction_id: 88,
             node_count: 3,
             edge_count: 319,
+            holds_points: false,
         };
         assert_eq!(run_with(&fm, &[&catalog], &context), 1);
 

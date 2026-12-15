@@ -3,8 +3,8 @@
   "toolchain": "1.100.0",
   "work": {
     "changed agg_out_degree_top10": {
-      "allocated_bytes": 12024786,
-      "allocations": 30154,
+      "allocated_bytes": 12024578,
+      "allocations": 30153,
       "budget_checks": 6,
       "chunks_built": 6,
       "column_reads": 9900,
@@ -192,7 +192,7 @@
       "rowgroup_lookups": 9854,
       "rows_built": 40,
       "stamped_reads": 230,
-      "string_clones": 706,
+      "string_clones": 686,
       "value_compares": 152,
       "value_hashes": 618,
       "visibility_tests": 11122
@@ -212,7 +212,7 @@
       "rowgroup_lookups": 9854,
       "rows_built": 40,
       "stamped_reads": 230,
-      "string_clones": 706,
+      "string_clones": 686,
       "value_compares": 152,
       "value_hashes": 618,
       "visibility_tests": 13740
@@ -329,8 +329,8 @@
     },
     "changed pm_two_hop_top10": {
       "adjacency_reads": 10729,
-      "allocated_bytes": 25105738,
-      "allocations": 72005,
+      "allocated_bytes": 25105530,
+      "allocations": 72004,
       "budget_checks": 3,
       "chunks_built": 2,
       "column_reads": 10993,
@@ -347,8 +347,8 @@
       "visibility_tests": 364329
     },
     "changed scan_aggregate": {
-      "allocated_bytes": 2029433,
-      "allocations": 360,
+      "allocated_bytes": 2029025,
+      "allocations": 359,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -359,14 +359,14 @@
       "plans_built": 1,
       "rowgroup_lookups": 8004,
       "rows_built": 24,
-      "string_clones": 4174,
+      "string_clones": 4150,
       "value_compares": 4028,
       "value_hashes": 4002,
       "visibility_tests": 8036
     },
     "changed scan_aggregate_sql": {
-      "allocated_bytes": 1931315,
-      "allocations": 357,
+      "allocated_bytes": 1930907,
+      "allocations": 356,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -377,13 +377,13 @@
       "plans_built": 1,
       "rowgroup_lookups": 8004,
       "rows_built": 24,
-      "string_clones": 4174,
+      "string_clones": 4150,
       "value_compares": 4028,
       "value_hashes": 4002,
       "visibility_tests": 8036
     },
     "changed scan_filter": {
-      "allocated_bytes": 1254363,
+      "allocated_bytes": 1254371,
       "allocations": 5222,
       "budget_checks": 3,
       "column_reads": 204019,
@@ -424,7 +424,7 @@
       "visibility_tests": 199927
     },
     "changed scan_filter_sql": {
-      "allocated_bytes": 1254588,
+      "allocated_bytes": 1254596,
       "allocations": 5224,
       "budget_checks": 3,
       "column_reads": 204019,
@@ -437,7 +437,7 @@
       "visibility_tests": 204946
     },
     "changed scan_label": {
-      "allocated_bytes": 42844883,
+      "allocated_bytes": 42844891,
       "allocations": 201144,
       "budget_checks": 99,
       "column_reads": 199000,
@@ -450,7 +450,7 @@
       "visibility_tests": 398927
     },
     "changed scan_label_sql": {
-      "allocated_bytes": 42844954,
+      "allocated_bytes": 42844962,
       "allocations": 201142,
       "budget_checks": 99,
       "column_reads": 199000,
@@ -463,8 +463,8 @@
       "visibility_tests": 398927
     },
     "changed scan_order_limit": {
-      "allocated_bytes": 16479622,
-      "allocations": 51277,
+      "allocated_bytes": 16479519,
+      "allocations": 51278,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 298862,
@@ -481,7 +481,7 @@
       "visibility_tests": 299789
     },
     "changed scan_order_limit_sql": {
-      "allocated_bytes": 18313916,
+      "allocated_bytes": 18313932,
       "allocations": 51294,
       "budget_checks": 2,
       "chunks_built": 1,
@@ -511,8 +511,8 @@
       "visibility_tests": 80
     },
     "loaded agg_out_degree_top10": {
-      "allocated_bytes": 12041681,
-      "allocations": 30830,
+      "allocated_bytes": 12041473,
+      "allocations": 30829,
       "budget_checks": 6,
       "chunks_built": 6,
       "column_reads": 10000,
@@ -700,7 +700,7 @@
       "plans_built": 1,
       "rowgroup_lookups": 24236,
       "rows_built": 40,
-      "string_clones": 706,
+      "string_clones": 686,
       "value_compares": 152,
       "value_hashes": 618,
       "visibility_tests": 27555
@@ -720,7 +720,7 @@
       "plans_built": 1,
       "rowgroup_lookups": 17534,
       "rows_built": 40,
-      "string_clones": 706,
+      "string_clones": 686,
       "value_compares": 152,
       "value_hashes": 618,
       "visibility_tests": 21421
@@ -823,8 +823,8 @@
       "visibility_tests": 351
     },
     "loaded pm_two_hop_count": {
-      "allocated_bytes": 147930,
-      "allocations": 608,
+      "allocated_bytes": 147800,
+      "allocations": 605,
       "budget_checks": 2,
       "deadline_checks": 5,
       "grant_growths": 2,
@@ -836,8 +836,8 @@
     },
     "loaded pm_two_hop_top10": {
       "adjacency_reads": 10732,
-      "allocated_bytes": 25288607,
-      "allocations": 73366,
+      "allocated_bytes": 25288269,
+      "allocations": 73362,
       "budget_checks": 3,
       "chunks_built": 2,
       "column_reads": 11000,
@@ -854,8 +854,8 @@
       "visibility_tests": 365575
     },
     "loaded scan_aggregate": {
-      "allocated_bytes": 2061842,
-      "allocations": 816,
+      "allocated_bytes": 2061434,
+      "allocations": 815,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -867,14 +867,14 @@
       "plans_built": 1,
       "rowgroup_lookups": 8004,
       "rows_built": 24,
-      "string_clones": 4174,
+      "string_clones": 4150,
       "value_compares": 4028,
       "value_hashes": 4002,
       "visibility_tests": 8036
     },
     "loaded scan_aggregate_sql": {
-      "allocated_bytes": 1965023,
-      "allocations": 800,
+      "allocated_bytes": 1964615,
+      "allocations": 799,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -886,13 +886,13 @@
       "plans_built": 1,
       "rowgroup_lookups": 8004,
       "rows_built": 24,
-      "string_clones": 4174,
+      "string_clones": 4150,
       "value_compares": 4028,
       "value_hashes": 4002,
       "visibility_tests": 8036
     },
     "loaded scan_filter": {
-      "allocated_bytes": 1277534,
+      "allocated_bytes": 1277542,
       "allocations": 5506,
       "budget_checks": 3,
       "column_reads": 205046,
@@ -933,7 +933,7 @@
       "visibility_tests": 3126
     },
     "loaded scan_filter_sql": {
-      "allocated_bytes": 1278573,
+      "allocated_bytes": 1278581,
       "allocations": 5521,
       "budget_checks": 3,
       "column_reads": 205046,
@@ -946,7 +946,7 @@
       "visibility_tests": 8172
     },
     "loaded scan_label": {
-      "allocated_bytes": 43009344,
+      "allocated_bytes": 43009352,
       "allocations": 202276,
       "budget_checks": 99,
       "column_reads": 200000,
@@ -959,7 +959,7 @@
       "visibility_tests": 203126
     },
     "loaded scan_label_sql": {
-      "allocated_bytes": 43010270,
+      "allocated_bytes": 43010278,
       "allocations": 202295,
       "budget_checks": 99,
       "column_reads": 200000,
@@ -972,8 +972,8 @@
       "visibility_tests": 203126
     },
     "loaded scan_order_limit": {
-      "allocated_bytes": 16574682,
-      "allocations": 51881,
+      "allocated_bytes": 16574579,
+      "allocations": 51882,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300334,
@@ -990,7 +990,7 @@
       "visibility_tests": 103460
     },
     "loaded scan_order_limit_sql": {
-      "allocated_bytes": 18414348,
+      "allocated_bytes": 18414364,
       "allocations": 51897,
       "budget_checks": 2,
       "chunks_built": 1,
@@ -1008,8 +1008,8 @@
       "visibility_tests": 103500
     },
     "loaded sem_trail_self_loop": {
-      "allocated_bytes": 82010,
-      "allocations": 599,
+      "allocated_bytes": 81880,
+      "allocations": 596,
       "budget_checks": 2,
       "deadline_checks": 1,
       "grant_growths": 2,
@@ -1019,6 +1019,77 @@
       "rowgroup_lookups": 47,
       "stamped_reads": 48,
       "visibility_tests": 80
+    },
+    "reopened cities": {
+      "allocated_bytes": 2533622,
+      "allocations": 20192,
+      "budget_checks": 6,
+      "column_reads": 10000,
+      "grant_growths": 6,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 10000,
+      "string_clones": 10000,
+      "visibility_tests": 10157
+    },
+    "reopened city_counts": {
+      "allocated_bytes": 3057088,
+      "allocations": 51043,
+      "budget_checks": 3,
+      "chunks_built": 1,
+      "column_reads": 10000,
+      "deadline_checks": 5,
+      "grant_growths": 3,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 10000,
+      "rows_built": 100,
+      "string_clones": 10200,
+      "value_hashes": 10000,
+      "visibility_tests": 10157
+    },
+    "reopened expand_names": {
+      "adjacency_reads": 1,
+      "allocated_bytes": 102726,
+      "allocations": 286,
+      "budget_checks": 1,
+      "column_reads": 52,
+      "grant_growths": 1,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 103,
+      "string_clones": 50,
+      "value_hashes": 11,
+      "visibility_tests": 104
+    },
+    "reopened names": {
+      "allocated_bytes": 2626437,
+      "allocations": 20192,
+      "budget_checks": 6,
+      "column_reads": 10000,
+      "grant_growths": 6,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 10000,
+      "string_clones": 10000,
+      "visibility_tests": 10157
+    },
+    "reopened top_names": {
+      "allocated_bytes": 1976535,
+      "allocations": 20273,
+      "budget_checks": 3,
+      "chunks_built": 1,
+      "column_reads": 10000,
+      "columns_copied": 10,
+      "deadline_checks": 5,
+      "grant_growths": 3,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 10000,
+      "rows_built": 10,
+      "string_clones": 10064,
+      "value_compares": 10232,
+      "visibility_tests": 10157
     }
   },
   "workload": {
@@ -1026,6 +1097,7 @@
     "edges": 140000,
     "knows": 36000,
     "memory limit": 4294967296,
+    "people": 10000,
     "persons": 2001,
     "query timeout seconds": 600,
     "seed": "0x5eed07940001",

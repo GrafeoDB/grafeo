@@ -106,6 +106,19 @@ db.execute("RETURN 0.1 + 0.2 AS x");      // [{ x: { $decimal: '0.3' } }]
 db.executeWithParams("RETURN $p * 3 AS x", { p: { $decimal: '0.10' } });  // { $decimal: '0.30' }
 ```
 
+## Points
+
+A point (experimental, new in 0.6.4) is
+`{ $point: { crs: 'wgs-84', longitude: 4.9041, latitude: 52.3676 } }`, both
+ways. `wgs-84-3d` adds a `height`, `cartesian` has `x` and `y`, and
+`cartesian-3d` adds a `z`. With another key beside `$point`, or content that
+makes no point, the object is a map.
+
+```javascript
+const at = { $point: { crs: 'wgs-84', longitude: 4.9041, latitude: 52.3676 } };
+db.executeWithParams("INSERT (:City {name: 'Amsterdam', at: $at})", { at });
+```
+
 ## Dates, Times and Durations
 
 A date, time, datetime or duration comes back as its ISO text
@@ -308,7 +321,7 @@ const snapshot = db.exportSnapshot();
 const db2 = Database.importSnapshot(snapshot);
 ```
 
-`importSnapshot(data, options)` and `importSnapshotSigned(data, key, options)` take the constructor's options and `maxSnapshotBytes`, the most bytes the snapshot may have: by default the memory limit (`memoryLimit`, or its 768 MiB default). A bigger snapshot is refused, naming the option, before any of it is read:
+`importSnapshot(data, options)` and `importSnapshotSigned(data, key, options)` take the constructor's options and `maxSnapshotBytes`, the most bytes the snapshot may have: by default the memory limit (`memoryLimit`, or its 768 MiB default). A bigger snapshot is refused, naming the option, before it is decoded:
 
 ```javascript
 const db3 = Database.importSnapshot(snapshot, { memoryLimit: 256 * 1024 * 1024, maxSnapshotBytes: 512 * 1024 * 1024 });

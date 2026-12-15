@@ -280,6 +280,41 @@ An update of triples (`INSERT`, `DELETE` and the forms above) and a graph operat
 
 In a transaction, `COPY`, `MOVE` and `ADD` copy the source as the transaction sees it. Two transactions that both change one graph with a graph operation conflict: the second fails with a write conflict (`GRAFEO-T001`), at the statement while the first is open, or at its commit when the first committed after it started. `COPY` changes its destination, `MOVE` its source and destination; `ADD` only inserts triples. A graph operation and a triple update in the same graph do not conflict, and neither do graph operations on different graphs.
 
+## Triples by value in Rust
+
+A Rust application that holds triples already can insert and delete them without writing SPARQL text.
+`Session::insert_triples` and `Session::delete_triples` take them for the default graph (`None`) or a named graph, in the
+open transaction or one of their own, and return how many triples changed:
+
+```rust
+use grafeo::rdf::{Term, Triple};
+use grafeo::{Config, GrafeoDB, GraphModel};
+
+let db = GrafeoDB::with_config(Config::in_memory().with_graph_model(GraphModel::Rdf))?;
+let mut session = db.session();
+
+let role = |name: &str| Triple::new(
+    Term::iri("https://example.org/Dinesh"),
+    Term::iri("https://example.org/role"),
+    Term::literal(name),
+);
+session.insert_triples(None, vec![role("Engineer")])?;
+
+session.begin_transaction()?;
+let removed = session.delete_triples(None, &[role("Engineer")])?;
+let added = session.insert_triples(Some("https://example.org/PiedPiper"), vec![role("Lead engineer")])?;
+session.commit()?;
+assert_eq!((removed, added), (1, 1));
+```
+
+Each call is one statement: a triple whose subject is a literal, or whose predicate is not an IRI, fails it before
+anything is written. An insert also refuses a malformed language tag (a tag is letters, then parts of letters and
+digits after a `-`, as `en-GB`), which no RDF document can hold. A triple that is there already, or that a delete does
+not find, counts as no change.
+
+A blank node keeps its label, so a later call finds it by that label. In `INSERT DATA` a label stands for a new node,
+and `DELETE DATA` cannot name a stored one.
+
 ## Complete Example
 
 === "Python"

@@ -4156,22 +4156,12 @@ impl TransactionManager {
             .restart(EpochId::new(self.published_epoch.load(Ordering::Acquire)));
     }
 
-    /// The epoch a checkpoint writes history from, while the database keeps it: the collect
-    /// horizon now (the later of the window's starts by time and by bytes, never past an open
-    /// reader), which the floor moves to first, so the time index the checkpoint writes starts
-    /// where the history it writes does. `None` while history is off.
-    pub(crate) fn history_checkpoint_floor(&self) -> Option<EpochId> {
-        self.history.is_on().then(|| {
-            // The floor moves to the horizon when it is later: the later of the two.
-            let horizon = self.collect_horizon();
-            horizon.max(self.history.floor())
-        })
-    }
-
-    /// [`history_checkpoint_floor`](Self::history_checkpoint_floor) with a read pinned there,
-    /// under the one lock the floor moves under, so no collect passes it before the image is
-    /// read (`None` while history is off). The pin's epoch is where the history starts.
-    #[cfg(feature = "grafeo-file")]
+    /// The epoch a checkpoint or a copy writes history from, while the database keeps it, with
+    /// a read pinned there: the collect horizon now (the later of the window's starts by time
+    /// and by bytes, never past an open reader), which the floor moves to first, so the time
+    /// index the image holds starts where its history does. Both under the one lock the floor
+    /// moves under, so no collect passes it while the pin lives, which the caller holds until
+    /// the image is written. `None` while history is off.
     pub(crate) fn pin_history_checkpoint(&self) -> Option<ReadPin> {
         if !self.history.is_on() {
             return None;

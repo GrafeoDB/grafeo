@@ -220,7 +220,7 @@ impl PushOperator for SortPushOperator {
             for col_idx in 0..num_cols {
                 let val = chunk
                     .column(col_idx)
-                    .and_then(|c| c.get_value(i))
+                    .and_then(|c| c.kept_value(i))
                     .unwrap_or(Value::Null);
                 if counts {
                     bytes = bytes.saturating_add(val.estimated_size_bytes());
@@ -612,7 +612,7 @@ impl PushOperator for SpillableSortPushOperator {
             for col_idx in 0..num_cols {
                 let val = chunk
                     .column(col_idx)
-                    .and_then(|c| c.get_value(i))
+                    .and_then(|c| c.kept_value(i))
                     .unwrap_or(Value::Null);
                 self.estimated_bytes += val.estimated_size_bytes();
                 row.push(val);
@@ -769,10 +769,15 @@ mod tests {
 
     /// Two chunks of mixed values with nulls.
     fn mixed_chunks() -> Vec<DataChunk> {
+        use grafeo_common::types::{Crs, EdgeId, NodeId, Point};
+
         let first = [
+            Value::EdgeRef(EdgeId::new(0)),
+            Value::NodeRef(NodeId::new(9)),
             Value::Int64(3),
             Value::String("a".into()),
             Value::Null,
+            Value::Point(Point::new(Crs::Cartesian, 1.0, 2.0, None).unwrap()),
             Value::Float64(2.5),
         ];
         let second = [
@@ -780,6 +785,8 @@ mod tests {
             Value::Null,
             Value::Int64(1),
             Value::List(vec![Value::Int64(1)].into()),
+            Value::NodeRef(NodeId::new(4)),
+            Value::EdgeRef(EdgeId::new(5)),
         ];
         vec![
             DataChunk::new(vec![ValueVector::from_values(&first)]),
@@ -788,8 +795,21 @@ mod tests {
     }
 
     /// `ORDER BY x DESC NULLS LAST` over [`mixed_chunks`].
-    const MIXED_DESC_NULLS_LAST: [&str; 8] =
-        ["3", "2.5", "1", "true", "\"a\"", "[1]", "NULL", "NULL"];
+    const MIXED_DESC_NULLS_LAST: [&str; 13] = [
+        "3",
+        "2.5",
+        "1",
+        "point({srid: 7203, x: 1.0, y: 2.0})",
+        "true",
+        "\"a\"",
+        "[1]",
+        "edge 5",
+        "edge 0",
+        "node 9",
+        "node 4",
+        "NULL",
+        "NULL",
+    ];
 
     fn first_column_texts(sink: CollectorSink) -> Vec<String> {
         sink.into_chunks()
@@ -903,6 +923,55 @@ mod tests {
         assert!(spilled.runs.is_some(), "the rows were spilled");
         spilled.finalize(&mut sink).unwrap();
         assert_eq!(node_ids(sink), [8, 9, 7]);
+    }
+
+    /// Pushes nodes 4 and 1 by their IDs, then 3 and 2 by their references in a
+    /// column of any value, and gives the nodes that come out.
+    fn nodes_sorted_by(sort: &mut dyn PushOperator) -> Vec<Option<u64>> {
+        use grafeo_common::types::{LogicalType, NodeId};
+
+        let mut sink = CollectorSink::new();
+        for (kind, ids) in [(LogicalType::Node, [4, 1]), (LogicalType::Any, [3, 2])] {
+            let mut column = ValueVector::with_type(kind);
+            for id in ids {
+                column.push_node_id(NodeId::new(id));
+            }
+            sort.push(DataChunk::new(vec![column]), &mut sink).unwrap();
+        }
+        sort.finalize(&mut sink).unwrap();
+        let chunk = sink.into_chunks().remove(0);
+        let nodes = chunk.column(0).unwrap();
+        (0..chunk.row_count())
+            .map(|row| nodes.get_node_id(row).map(|id| id.as_u64()))
+            .collect()
+    }
+
+    /// Nodes that come by their IDs in one chunk and by their references in
+    /// the next stay nodes, in one order.
+    #[test]
+    fn node_ids_and_references_sort_as_nodes() {
+        assert_eq!(
+            nodes_sorted_by(&mut SortPushOperator::ascending(0)),
+            [1, 2, 3, 4].map(Some)
+        );
+    }
+
+    /// The same for the spillable sort, in memory and after its spilled runs
+    /// are merged.
+    #[test]
+    #[cfg(feature = "spill")]
+    fn spillable_sort_keeps_node_ids_and_references_as_nodes() {
+        let keys = || vec![SortKey::ascending(0)];
+        assert_eq!(
+            nodes_sorted_by(&mut SpillableSortPushOperator::new(keys())),
+            [1, 2, 3, 4].map(Some)
+        );
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(SpillManager::new(temp_dir.path()).unwrap());
+        // A threshold of one row spills every chunk.
+        let mut spilled = SpillableSortPushOperator::with_spilling(keys(), manager, 1);
+        assert_eq!(nodes_sorted_by(&mut spilled), [1, 2, 3, 4].map(Some));
     }
 
     /// Spilled runs merge in the same order as an in-memory sort.

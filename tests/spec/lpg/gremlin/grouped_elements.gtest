@@ -1,0 +1,30 @@
+# Gremlin group() of vertices and edges: TinkerPop's `group()` without a value
+# modulator holds the elements themselves, as `fold()` does, so each value of
+# the map is a list of vertices or edges, not of their ids.
+
+meta:
+  language: gremlin
+  model: lpg
+  section: "grouped-elements"
+  title: Vertices and edges in a grouped map
+  dataset: empty
+
+tests:
+
+  - name: group_by_a_property_holds_the_vertices
+    setup_gql:
+      - "INSERT (:A {n: 1})-[:K {w: 3}]->(:B {n: 2})"
+    query: "g.V().group().by('n').as('m').select('m')"
+    expect:
+      values: |
+        | m                                |
+        | {1: [(:A {n: 1})], 2: [(:B {n: 2})]} |
+
+  - name: group_by_a_property_holds_the_edges
+    setup_gql:
+      - "INSERT (:A {n: 1})-[:K {w: 3}]->(:B {n: 2})-[:L {w: 19}]->(:C {n: 3})"
+    query: "g.E().group().by('w').as('m').select('m')"
+    expect:
+      values: |
+        | m                                    |
+        | {3: [[:K {w: 3}]], 19: [[:L {w: 19}]]} |

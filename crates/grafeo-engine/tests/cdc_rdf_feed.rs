@@ -163,6 +163,36 @@ fn each_changed_triple_gives_one_event() {
     }
 }
 
+/// An event writes its terms as N-Triples writes them: an IRI with a character an IRI holds
+/// only escaped has it as a `\u` escape, so the strings read back as the triple, with its id.
+#[test]
+fn an_event_writes_an_iri_with_its_escapes() {
+    use grafeo_core::graph::rdf::{Term, Triple};
+
+    let db = GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap();
+    let triple = Triple::new(
+        Term::iri("http://ex.org/a>b"),
+        Term::iri("http://ex.org/p q"),
+        Term::literal("x"),
+    );
+    db.session().insert_triples(None, vec![triple]).unwrap();
+    let events = triple_events(&db);
+    let [event] = &events[..] else {
+        panic!("one event: {events:?}")
+    };
+    let (Some(s), Some(p), Some(o)) = (
+        &event.triple_subject,
+        &event.triple_predicate,
+        &event.triple_object,
+    ) else {
+        panic!("{event:?}")
+    };
+    assert_eq!(s, "<http://ex.org/a\\u003Eb>");
+    assert_eq!(p, "<http://ex.org/p\\u0020q>");
+    assert_eq!(o, "\"x\"");
+    assert_eq!(event.entity_id, EntityId::Triple(helper_id(s, p, o, None)));
+}
+
 /// A rolled-back transaction gives no events; a transaction with an LPG and an RDF write gives
 /// both events, at its one epoch.
 #[test]

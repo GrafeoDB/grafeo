@@ -86,9 +86,9 @@ impl ScanOperator {
         }
     }
 
-    /// Sets the chunk capacity.
+    /// Sets the chunk capacity, at least 1 row.
     pub fn with_chunk_capacity(mut self, capacity: usize) -> Self {
-        self.chunk_capacity = capacity;
+        self.chunk_capacity = capacity.max(1);
         self
     }
 
@@ -719,6 +719,19 @@ mod tests {
             });
             assert_eq!(ids.len(), 3_000);
             assert_eq!(held(&ctx), (0, 0));
+        }
+
+        /// A chunk capacity of 0 is one of 1: every node comes, a row a chunk.
+        #[test]
+        fn a_chunk_capacity_of_zero_gives_a_row_a_chunk() {
+            let store = persons(5);
+            let mut scan = ScanOperator::with_label(store, "Person", ReadView::latest())
+                .with_chunk_capacity(0);
+            let mut chunks = Vec::new();
+            while let Some(chunk) = scan.next().unwrap() {
+                chunks.push(chunk.row_count());
+            }
+            assert_eq!(chunks, [1, 1, 1, 1, 1]);
         }
 
         /// A scan never lists the nodes its reader creates while it runs,

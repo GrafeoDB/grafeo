@@ -17,7 +17,6 @@ mod always_bound;
 #[cfg(any(feature = "sparql", feature = "triple-store"))]
 pub(crate) use always_bound::always_bound;
 
-#[cfg(any(feature = "sparql", feature = "triple-store"))]
 pub(crate) mod subqueries;
 
 #[cfg(any(
@@ -1510,8 +1509,9 @@ impl LogicalOperator {
                 bound.insert(bind.variable.clone());
             }
             Self::Join(join) => {
-                bound = join.left.bound_variables(imports)?;
-                bound.extend(join.right.bound_variables(imports)?);
+                for side in join.passed_on() {
+                    bound.extend(side.bound_variables(imports)?);
+                }
             }
             Self::LeftJoin(join) => {
                 bound = join.left.bound_variables(imports)?;
@@ -2440,9 +2440,13 @@ fn binding_strength(op: BinaryOp) -> u8 {
         BinaryOp::Or => 1,
         BinaryOp::Xor => 2,
         BinaryOp::And => 3,
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            4
-        }
+        BinaryOp::Eq
+        | BinaryOp::Ne
+        | BinaryOp::Lt
+        | BinaryOp::Le
+        | BinaryOp::Gt
+        | BinaryOp::Ge
+        | BinaryOp::SameElement => 4,
         BinaryOp::Add | BinaryOp::Sub => 6,
         BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 7,
         _ => 5,
@@ -2559,6 +2563,17 @@ pub struct JoinOp {
     pub join_type: JoinType,
     /// Join conditions.
     pub conditions: Vec<JoinCondition>,
+}
+
+impl JoinOp {
+    /// The sides whose columns the joined rows hold: not the right side of a
+    /// semi- or anti-join, which only says whether a left row stays (an
+    /// `EXISTS`), so a name bound there is another variable than the same name
+    /// outside.
+    pub(crate) fn passed_on(&self) -> impl Iterator<Item = &LogicalOperator> {
+        let right = !matches!(self.join_type, JoinType::Semi | JoinType::Anti);
+        std::iter::once(self.left.as_ref()).chain(right.then_some(self.right.as_ref()))
+    }
 }
 
 /// Join type.
@@ -3407,8 +3422,6 @@ pub struct SetPropertyOp {
     pub properties: Vec<(String, LogicalExpression)>,
     /// Whether to replace all properties (vs. merge).
     pub replace: bool,
-    /// Whether the target variable is an edge (vs. node).
-    pub is_edge: bool,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }
@@ -5056,6 +5069,11 @@ pub enum BinaryOp {
     Regex,
     /// Power/exponentiation (^).
     Pow,
+    /// The node or edge a pattern meets (the left variable) is the one a variable
+    /// bound before (the right) holds: a planner check, no language writes it. A
+    /// value, or an element of the other kind, is refused (22G12), where `=` would
+    /// find them apart or read an integer as an id; a null matches nothing.
+    SameElement,
 }
 
 /// Unary operator.
@@ -5638,7 +5656,6 @@ mod tests {
             variable: "mia".into(),
             properties: vec![("city".into(), LogicalExpression::Literal(Value::Null))],
             replace: false,
-            is_edge: false,
             input: leaf_node_scan("mia"),
         });
         assert!(set_prop.has_mutations());
@@ -5676,7 +5693,6 @@ mod tests {
             variable: "mia".into(),
             properties: vec![("city".into(), LogicalExpression::Literal(Value::Null))],
             replace: false,
-            is_edge: false,
             input: leaf_node_scan("mia"),
         }));
         let scan = LogicalOperator::NodeScan(NodeScanOp {
@@ -5695,7 +5711,6 @@ mod tests {
                 variable: "butch".into(),
                 properties: vec![],
                 replace: false,
-                is_edge: false,
                 input: leaf_node_scan("butch"),
             })
         };
@@ -6395,7 +6410,6 @@ mod tests {
             variable: "beatrix".into(),
             properties: vec![],
             replace: false,
-            is_edge: false,
             input: leaf_empty(),
         });
         assert_eq!(set_prop.display_label(), "beatrix");
@@ -6918,7 +6932,6 @@ mod tests {
             variable: "n".into(),
             properties: vec![("name".into(), var("x")), ("age".into(), var("y"))],
             replace: false,
-            is_edge: false,
             input: leaf_empty(),
         });
         let s = set_prop.explain_tree();
@@ -7245,7 +7258,7 @@ mod catalogue {
     catalogue!(
         binary_op_name,
         BINARY_OP_NAMES,
-        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow
+        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow, SameElement
     );
 
     catalogue!(

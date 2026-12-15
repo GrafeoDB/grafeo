@@ -329,10 +329,6 @@ s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_6 = { issue = "#7
 s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_7 = { issue = "#795", note = "an invalid query is accepted" }
 s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_8 = { issue = "#795", note = "an invalid query is accepted" }
 s10_fail_when_a_path_has_the_same_variable_in_the_same_pattern_9 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_5 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_6 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_7 = { issue = "#795", note = "an invalid query is accepted" }
-s11_fail_when_matching_a_node_variable_bound_to_a_value_8 = { issue = "#795", note = "an invalid query is accepted" }
 s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_1 = { issue = "#795", note = "an invalid query is accepted" }
 s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_10 = { issue = "#795", note = "an invalid query is accepted" }
 s8_fail_when_a_path_has_the_same_variable_in_a_preceding_match_11 = { issue = "#795", note = "an invalid query is accepted" }
@@ -377,10 +373,6 @@ s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_5 = { issue = "#7
 s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_6 = { issue = "#795", note = "an invalid query is accepted" }
 s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_7 = { issue = "#795", note = "an invalid query is accepted" }
 s12_fail_when_a_path_has_the_same_variable_in_the_same_pattern_8 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_5 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_6 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_7 = { issue = "#795", note = "an invalid query is accepted" }
-s13_fail_when_matching_a_relationship_variable_bound_to_a_value_8 = { issue = "#795", note = "an invalid query is accepted" }
 
 [Match3]
 s29_fail_when_re_using_a_relationship_in_the_same_pattern = { issue = "#795", note = "an invalid query is accepted" }
@@ -564,8 +556,8 @@ s6_handle_aggregates_inside_non_aggregate_expressions = { issue = "#798", note =
 s2_fail_when_using_return_without_variables_in_scope = { issue = "#798", note = "an invalid query is accepted" }
 
 [ReturnOrderBy1]
-s11_order_by_should_order_distinct_types_in_the_expected_order = { issue = "#799", note = "a node or relationship comes back as its id" }
-s12_order_by_desc_should_order_distinct_types_in_the_expected_order = { issue = "#799", note = "a node or relationship comes back as its id" }
+s11_order_by_should_order_distinct_types_in_the_expected_order = { issue = "fix in 0.6.4", passes_in = ["csharp", "dart", "go"], note = "a RETURN with ORDER BY drops the type of a node or relationship in a mixed column; the values and the order are right, and the runners without cell types pass" }
+s12_order_by_desc_should_order_distinct_types_in_the_expected_order = { issue = "fix in 0.6.4", passes_in = ["csharp", "dart", "go"], note = "a RETURN with ORDER BY drops the type of a node or relationship in a mixed column; the values and the order are right, and the runners without cell types pass" }
 
 [ReturnOrderBy6]
 s5_fail_if_more_complex_expressions_even_if_returned_are_used_inside_an_order_by_item_which_contains_an_aggregation_expression = { issue = "#798", note = "an invalid query is accepted" }
@@ -1564,9 +1556,6 @@ s6_fail_tofloat_on_invalid_types_example_relationship_5 = { issue = "fix in 0.7.
 [TypeConversion4]
 s10_fail_tostring_on_invalid_types_example_list_1 = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
 s10_fail_tostring_on_invalid_types_example_map_2 = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
-s10_fail_tostring_on_invalid_types_example_node_3 = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
-s10_fail_tostring_on_invalid_types_example_path_5 = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
-s10_fail_tostring_on_invalid_types_example_relationship_4 = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
 
 [Unwind1]
 s13_multiple_unwinds_after_each_other = { issue = "fix in 0.6.5", note = "Cypher column names are not the source text, or RETURN * is not by name" }
@@ -1585,8 +1574,6 @@ s17_sort_local_date_times_in_ascending_order = { issue = "#801", note = "tempora
 s18_sort_local_date_times_in_descending_order = { issue = "#801", note = "temporal functions and values" }
 s19_sort_date_times_in_ascending_order = { issue = "#801", note = "temporal functions and values" }
 s20_sort_date_times_in_descending_order = { issue = "#801", note = "temporal functions and values" }
-s21_sort_distinct_types_in_ascending_order = { issue = "#799", note = "a node or relationship comes back as its id" }
-s22_sort_distinct_types_in_descending_order = { issue = "#799", note = "a node or relationship comes back as its id" }
 s35_sort_by_a_local_time_variable_projected_from_a_node_property_in_ascending_order_1 = { issue = "#801", note = "temporal functions and values" }
 s35_sort_by_a_local_time_variable_projected_from_a_node_property_in_ascending_order_2 = { issue = "#801", note = "temporal functions and values" }
 s35_sort_by_a_local_time_variable_projected_from_a_node_property_in_ascending_order_3 = { issue = "#801", note = "temporal functions and values" }

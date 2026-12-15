@@ -759,7 +759,9 @@ fn quantizer_kind(index: &VectorIndexKind) -> Option<u8> {
 /// Writes `index` into `sink` as column `column` of graph `graph_id`, every
 /// piece anew: its pieces, its list stream with `listed` (ascending), and
 /// for a quantized index its quantizer as stream `quantizer_column`. The
-/// entry point is read after the pieces.
+/// entry point is read after the pieces. A piece holds one row group's
+/// nodes and is cut on `caps.max_bytes` only: the row group bounds its rows,
+/// and `caps.max_rows` is not read.
 ///
 /// # Errors
 ///
@@ -915,9 +917,8 @@ pub(super) fn write_index(
         .iter()
         .map(|id| id.as_u64() / ROWS_PER_GROUP)
         .collect();
-    if let Some((reusable, _)) = &reusable {
-        to_write.extend(reusable.meta.groups.iter().map(|(group, _)| *group));
-    }
+    // Not the groups of the image followed: one without a member now has no piece, also when
+    // nothing touched it (an index built again).
     to_write.sort_unstable();
     to_write.dedup();
     let mut groups: Vec<(u64, u64)> = Vec::new();
@@ -1048,8 +1049,12 @@ pub fn read_listed(
     meta: &SavedIndexMeta,
     memory: Option<&Arc<BufferManager>>,
 ) -> Result<Vec<NodeId>> {
-    let bytes = read_stream(source, meta.graph_id, meta.column)?;
-    decode_list(&super::super::account::granted_chunk(bytes, memory))
+    let bytes = super::super::account::granted_chunk(
+        read_stream(source, meta.graph_id, meta.column)?,
+        memory,
+    );
+    grafeo_common::testing::residency::run_while_restore_decodes(bytes.len());
+    decode_list(&bytes)
 }
 
 /// Restores the index `meta` describes from `source` into `index`, a fresh
@@ -1103,6 +1108,7 @@ pub fn read_vector_index_listing(
     match (quantized, quantizer_kind(index), meta.quantizer_column) {
         (Some(quantized), Some(kind), Some(stream)) => {
             let bytes = counted(read_stream(source, meta.graph_id, stream)?);
+            grafeo_common::testing::residency::run_while_restore_decodes(bytes.len());
             quantized.restore_quantizer(decode_quantizer(&bytes, kind)?)?;
         }
         (_, None, None) => {}
@@ -1150,6 +1156,7 @@ pub fn read_vector_index_listing(
             )));
         }
         let bytes = counted(source.fetch(position)?);
+        grafeo_common::testing::residency::run_while_restore_decodes(bytes.len());
         let mut members: u64 = 0;
         for (id, node, code) in decode_piece(&bytes, chunk.row_start, chunk.row_count, code_length)?
         {

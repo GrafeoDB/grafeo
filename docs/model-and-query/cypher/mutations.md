@@ -68,6 +68,19 @@ MATCH (p:Person {name: 'Alix'})
 SET p += {city: 'NYC', active: true}
 ```
 
+A property holds a value, never a node, a relationship or a path, nor a list or a map with one in it. Writing one (`SET p.friend = q`, `CREATE (:Team {members: collect(q)})`) raises an invalid value type error (`22G12`), and the statement writes nothing. Create a relationship to point at a node, or store ids:
+
+```cypher
+// Store the id of a node
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q:Person {name: 'Gus'})
+SET p.friendId = id(q)
+
+// Store the ids of a list of nodes
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q)
+WITH p, collect(q) AS friends
+SET p.friendIds = [x IN friends | id(x)]
+```
+
 ## Removing Properties
 
 ```cypher

@@ -10,7 +10,21 @@ use std::sync::Arc;
 use base64::Engine as _;
 
 use grafeo_common::types::rdf::{Literal, Term, UnsupportedTermKind};
-use grafeo_common::types::{PropertyKey, Value};
+use grafeo_common::types::{Point, PropertyKey, Value};
+use grafeo_engine::memory_usage::MemoryUsage;
+
+/// The memory report as a JSON object, with the `rdf` and `cdc` parts also when they hold
+/// nothing, which the report's own serialization leaves out.
+///
+/// # Errors
+///
+/// An error of the serialization, which the report's plain fields do not raise.
+pub fn memory_usage_to_json(usage: &MemoryUsage) -> serde_json::Result<serde_json::Value> {
+    let mut json = serde_json::to_value(usage)?;
+    json["rdf"] = serde_json::to_value(&usage.rdf)?;
+    json["cdc"] = serde_json::to_value(&usage.cdc)?;
+    Ok(json)
+}
 
 /// Convert a `serde_json::Value` to a Grafeo [`Value`].
 ///
@@ -54,8 +68,8 @@ pub fn json_to_value(v: &serde_json::Value) -> Result<Value, String> {
 /// for the types they have no literal for: `{ "$timestamp_us": 1700000000000000 }`
 /// (used by the C binding), `{ "$date": "2024-01-15" }`, `{ "$time": ... }`,
 /// `{ "$duration": ... }`, `{ "$zoned_datetime": ... }`,
-/// `{ "$decimal": "1.50" }` and an RDF term `{ "$term": { "type": "uri",
-/// "value": ... } }` (see [`term_to_json`]), these two as the map's only key
+/// `{ "$decimal": "1.50" }`, a point (see [`point_tag`]) and an RDF term `{ "$term": { "type": "uri",
+/// "value": ... } }` (see [`term_to_json`]), each as the map's only key
 /// (with other keys it is a map). `None` when the map is none of these, or
 /// its content does not read.
 #[must_use]
@@ -101,7 +115,41 @@ pub fn tagged_value(map: &BTreeMap<PropertyKey, Value>) -> Option<Value> {
     {
         return Some(Value::ZonedDatetime(zdt));
     }
+    if let Some(Value::Map(content)) = map.get(&PropertyKey::new(POINT_TAG))
+        && let Ok(Some(point)) = Point::from_map(content)
+    {
+        return Some(Value::Point(point));
+    }
     None
+}
+
+/// The key of the tag a point travels in as JSON (see [`point_tag`]).
+pub const POINT_TAG: &str = "$point";
+
+/// A point as the tagged map every JSON and JavaScript result gives it as:
+/// `{"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676}}`,
+/// with `height` in 3D, and `x`, `y` (and `z`) for the Cartesian systems.
+/// [`tagged_value`] reads it back; content that `point({...})` would refuse
+/// leaves the map a map.
+#[must_use]
+pub fn point_tag(point: &Point) -> Value {
+    let keys = if point.crs().is_geographic() {
+        ["longitude", "latitude", "height"]
+    } else {
+        ["x", "y", "z"]
+    };
+    let coordinates = [Some(point.x()), Some(point.y()), point.z()];
+    let content: BTreeMap<PropertyKey, Value> = keys
+        .into_iter()
+        .zip(coordinates)
+        .filter_map(|(key, value)| Some((PropertyKey::new(key), Value::Float64(value?))))
+        .chain([(PropertyKey::new("crs"), Value::from(point.crs().name()))])
+        .collect();
+    let content = Value::Map(Arc::new(content));
+    Value::Map(Arc::new(BTreeMap::from([(
+        PropertyKey::new(POINT_TAG),
+        content,
+    )])))
 }
 
 /// The key of the tag bytes travel in as JSON: `{"$bytes": "AQL/"}`, their
@@ -233,7 +281,8 @@ pub fn rdfjs_term(
 ///
 /// Timestamps are encoded as `{ "$timestamp_us": <micros> }`, decimals as
 /// `{ "$decimal": "1.50" }` (the text with its scale), RDF terms as
-/// `{ "$term": { "type": ..., "value": ... } }` (see [`term_to_json`]).
+/// `{ "$term": { "type": ..., "value": ... } }` (see [`term_to_json`]),
+/// points as the `$point` tag (see [`point_tag`]).
 /// Bytes are encoded as the `$bytes` tag, their standard base64 (see
 /// [`BYTES_TAG`]), which [`json_to_value`] reads back as bytes.
 /// Vectors are encoded as a JSON array of floats.
@@ -312,6 +361,7 @@ pub fn value_to_json(v: &Value) -> Result<serde_json::Value, UnsupportedTermKind
             })
         }
         Value::RdfTerm(term) => term_to_json(term)?,
+        Value::Point(point) => value_to_json(&point_tag(point))?,
         _ => serde_json::Value::String(v.to_string()),
     })
 }
@@ -410,6 +460,89 @@ mod tests {
             }))),
             term(Term::literal("Apple"))
         );
+    }
+
+    /// A point of each system as the `$point` tag, and back, also inside a
+    /// list and a map.
+    #[test]
+    fn points_round_trip_as_point_tags() {
+        use grafeo_common::types::Crs;
+        let point = |crs, x, y, z| Value::Point(Point::new(crs, x, y, z).unwrap());
+        for (value, json) in [
+            (
+                point(Crs::Wgs84, 4.9041, 52.3676, None),
+                serde_json::json!({"$point": {
+                    "crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676
+                }}),
+            ),
+            (
+                point(Crs::Wgs84_3d, 6.8652, 45.8326, Some(4805.59)),
+                serde_json::json!({"$point": {
+                    "crs": "wgs-84-3d", "longitude": 6.8652, "latitude": 45.8326, "height": 4805.59
+                }}),
+            ),
+            (
+                point(Crs::Cartesian, 3.0, -0.5, None),
+                serde_json::json!({"$point": {"crs": "cartesian", "x": 3.0, "y": -0.5}}),
+            ),
+            (
+                point(Crs::Cartesian3d, 0.1, 0.2, Some(0.3)),
+                serde_json::json!({"$point": {
+                    "crs": "cartesian-3d", "x": 0.1, "y": 0.2, "z": 0.3
+                }}),
+            ),
+        ] {
+            assert_eq!(value_to_json(&value), json, "{value}");
+            assert_eq!(json_to_value(&json), value, "{json}");
+            let inside = Value::List(vec![value, Value::Null].into());
+            assert_eq!(json_to_value(&value_to_json(&inside)), inside);
+        }
+        // The coordinates alone name the system, and integers are coordinates.
+        assert_eq!(
+            json_to_value(&serde_json::json!({"$point": {"x": 1, "y": 2}})),
+            point(Crs::Cartesian, 1.0, 2.0, None)
+        );
+        assert_eq!(
+            json_to_value(&serde_json::json!({"$point": {"latitude": 52, "longitude": 5}})),
+            point(Crs::Wgs84, 5.0, 52.0, None)
+        );
+        // With a WGS84 system, `x` and `y` are degrees; the tag a point comes
+        // back as has the names of its system.
+        for system in [
+            serde_json::json!({"x": 5, "y": 52, "crs": "wgs-84"}),
+            serde_json::json!({"x": 5, "y": 52, "srid": 4326}),
+        ] {
+            let read = json_to_value(&serde_json::json!({"$point": system}));
+            assert_eq!(read, point(Crs::Wgs84, 5.0, 52.0, None), "{system}");
+            assert_eq!(
+                value_to_json(&read),
+                serde_json::json!({"$point": {"crs": "wgs-84", "longitude": 5.0, "latitude": 52.0}})
+            );
+        }
+    }
+
+    /// Only the `$point` tag alone, with content that makes a point, is one:
+    /// a map of coordinates and a tag with anything else stay maps, and come
+    /// back as they went in.
+    #[test]
+    fn maps_shaped_like_points_stay_maps() {
+        for json in [
+            serde_json::json!({"crs": "cartesian", "x": 1.0, "y": 2.0}),
+            serde_json::json!({"$point": {"x": 1.0, "y": 2.0}, "name": "Paris"}),
+            serde_json::json!({"$point": {"x": 1.0}}),
+            serde_json::json!({"$point": {"x": 1.0, "y": null}}),
+            serde_json::json!({"$point": {"x": 1.0, "y": 2.0, "note": "a"}}),
+            serde_json::json!({"$point": {"x": 1.0, "latitude": 2.0}}),
+            serde_json::json!({"$point": {"crs": "cartesian", "longitude": 1.0, "latitude": 2.0}}),
+            serde_json::json!({"$point": {"crs": "wgs-84", "x": 1.0, "y": 2.0, "z": 3.0}}),
+            serde_json::json!({"$point": {"longitude": 4.9, "latitude": 95.0}}),
+            serde_json::json!({"$point": [1.0, 2.0]}),
+            serde_json::json!({"$point": "1 2"}),
+        ] {
+            let value = json_to_value(&json);
+            assert!(matches!(value, Value::Map(_)), "{json}");
+            assert_eq!(value_to_json(&value), json, "{json}");
+        }
     }
 
     /// A map with the keys of a SPARQL JSON term is a map: only the `$term`
@@ -593,6 +726,16 @@ mod tests {
         let map = json_params_to_map(Some(&params)).unwrap().unwrap();
         assert_eq!(map.get("name"), Some(&Value::String("Alix".into())));
         assert_eq!(map.get("age"), Some(&Value::Int64(30)));
+    }
+
+    /// A report that holds nothing still has its `rdf` and `cdc` parts, every field of them.
+    #[test]
+    fn memory_usage_has_every_part() {
+        let json = memory_usage_to_json(&MemoryUsage::default()).unwrap();
+        assert_eq!(json["rdf"]["snapshot_bytes"], 0);
+        assert_eq!(json["cdc"]["event_count"], 0);
+        assert_eq!(json["store"]["clean_bytes"], 0);
+        assert_eq!(json["spill"]["limit_bytes"], serde_json::Value::Null);
     }
 
     #[test]

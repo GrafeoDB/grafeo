@@ -18,7 +18,7 @@ is experimental only when its documentation says so.
 A stable API still grows within a minor version: a patch release can add a setting, a field to a result type, or a
 key to a dict or object a binding returns (see [Versioning](versioning.md#the-stable-surface)).
 
-If you depend on an experimental API, pin the exact version (`grafeo = "=0.6.2"`, `grafeo==0.6.2`) and read the
+If you depend on an experimental API, pin the exact version (`grafeo = "=0.6.4"`, `grafeo==0.6.4`) and read the
 CHANGELOG before you upgrade.
 
 ## Where the Levels Are Marked
@@ -48,10 +48,13 @@ The implementation crates (`grafeo-common`, `grafeo-core`, `grafeo-storage`, `gr
 | `Session::statement_writes`: whether a statement writes, without running it | New in 0.6.0; which statements count as writes may be refined |
 | File import from Rust: `import::import_nodes` and `ImportFormat` (the Python `import_csv` and `import_jsonl`, the Node.js `importCsv` and `importJsonl` and the CLI `grafeo import csv` and `grafeo import jsonl` that run it are stable) | New in 0.6.0; formats and options may be added |
 | The RDF loader: `GrafeoDB::load_rdf`, `GrafeoDB::load_rdf_into`, `GrafeoDB::load_rdf_text`, `grafeo::database::RdfFormat` and the Python `load_rdf` and `load_rdf_text` | New in 0.6.1; formats (N-Quads, RDF/XML) and options may be added |
+| RDF triples by value: `Session::insert_triples`, `Session::delete_triples` and the types of `grafeo::rdf` | New in 0.6.4; the term and triple types may change with the RDF store |
 | The native loader: the module `grafeo::loader` (its load descriptions and report), `GrafeoDB::load_nodes_csv`, `GrafeoDB::load_edges_csv`, `Session::load_nodes_csv` and `Session::load_edges_csv`, the Python `load_nodes_csv` and `load_edges_csv`, and the `grafeo.load_nodes_csv` and `grafeo.load_edges_csv` procedures | New in 0.6.1; formats (Parquet, JSON Lines), sources (bytes) and options may be added |
 | Query warnings: `QueryResult::warnings` and the warnings it holds, the streams' `warnings()`, the Python, Node.js, C#, Dart and Go `warnings`, the WASM `warnings` key, the C `grafeo_result_warning_*` and `grafeo_stream_warning_*` calls and the CLI's `warning <code>:` lines | New in 0.6.2; new warnings and kinds may be added in any release, and a warning's message may change. Its code never changes, and a removed warning's code is never reused |
 | Cell types: `QueryResult::cell_type`, `QueryResult::cell_types` and `CellTypes`, the Python `cell_type`, the Node.js `cellType`, the WASM `cellTypes` key and the C `grafeo_result_types_json` | New in 0.6.4: they say where the nodes and edges of a result are until node and edge values have types of their own; the names of the types may still change |
 | The Python temporal types `grafeo.Time`, `grafeo.Duration`, `grafeo.Date`, `grafeo.Timestamp` and `grafeo.ZonedDateTime`, returned where Python's own type would lose data | New in 0.6.4: their names and attributes may change; values that Python's own types hold exactly keep those types |
+| Points in the bindings: `grafeo.Point` in Python and Go, the C# and Dart point types, and the `$point` object in C, Node.js and WebAssembly | New in 0.6.4: the names and attributes may change |
+| The point functions `point`, `distance` and `withinBBox` (in Cypher also `point.distance` and `point.withinBBox`) and the components of a point (`p.latitude`) | New in 0.6.4: ISO GQL has no points, so the names, the rules and the sphere the distance is computed on may change |
 | The operator tree of a `PROFILE` statement: `QueryResult::profile`, `QueryProfile` and `OperatorProfile`, the Python and Node.js `profile` and the WASM `profile` key | New in 0.6.0; its operators and fields may still change |
 | A store of one's own: `GrafeoDB::with_store` and `GrafeoDB::with_read_store`, implementing `GraphStore` or `GraphBackend`, and the `store::conformance` suite that checks an implementation | The write contract is new in 0.6.0, and no backend outside Grafeo has run it yet: a required method may be added within 0.6.x. Calling the traits is stable |
 | The durable change feed: `GrafeoDB::read_cdc_feed`, `GrafeoDB::acknowledge_cdc_feed`, `CdcPosition` and `CdcBatch` | New in 0.6.4; the calls and the position's token may change in a patch release until the feed is stable |

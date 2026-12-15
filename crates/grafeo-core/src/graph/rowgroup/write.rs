@@ -239,7 +239,8 @@ impl RowGroupStore {
             Ok(edges)
         })?;
         for id in edges {
-            let _deleted = self.write_now(&DataOp::DeleteEdge { id }, false);
+            self.write_now(&DataOp::DeleteEdge { id }, false)
+                .map_err(|refused| error(&refused))?;
         }
         Ok(())
     }

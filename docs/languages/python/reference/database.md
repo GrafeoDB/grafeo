@@ -1213,7 +1213,7 @@ Returns a hierarchical memory usage breakdown. Walks all internal structures (st
 def memory_usage(self) -> Dict[str, Any]
 ```
 
-Returns a dict with keys: `total_bytes`, `store`, `indexes`, `mvcc`, `caches`, `string_pool`, `buffer_manager`. Each sub-key is itself a dict with a detailed breakdown.
+Returns a dict with the keys `total_bytes`, `limit_bytes` (the memory limit), `query_limit_bytes` (what one statement may hold) and `reclaim_limit_bytes` (what deleted rows may hold before a commit reclaims them), and a dict with a detailed breakdown for each of `store`, `indexes`, `mvcc`, `caches`, `string_pool`, `buffer_manager`, `rdf`, `cdc` and `spill`.
 
 ```python
 usage = db.memory_usage()

@@ -125,7 +125,7 @@ fn fail_clear_after(succeeding: usize) {
 
 /// A test makes every clear fail from now on, or none.
 #[cfg(test)]
-fn fail_every_clear(fail: bool) {
+pub(super) fn fail_every_clear(fail: bool) {
     FAIL_EVERY_CLEAR.with(|cell| cell.set(fail));
 }
 
@@ -293,7 +293,7 @@ impl Inner {
             group.listed = mask;
             self.account.moved(&held, &group.lines());
         }
-        for index in nodes.iter().filter(|index| !waiting.contains(index)) {
+        for index in nodes.iter().filter(|index| !waiting.contains(*index)) {
             let Some(group) = self.nodes.get_mut(index) else {
                 continue;
             };
@@ -696,11 +696,12 @@ impl RowGroupStore {
     /// a vector index reads. A collect decides from the parts in memory and
     /// never fetches (#713), so a row it would take out waits while one is on
     /// file; `compact()`, which promises the deleted values leave, runs this
-    /// first. Without a part on file it is one compare per store.
+    /// first. The loads may pass the memory limit, since a compaction gives
+    /// memory back. Without a part on file it is one compare per store.
     ///
     /// # Errors
     ///
-    /// A load's: a failed read of the file, or the memory limit.
+    /// A load's: a failed read of the file.
     pub fn load_for_collect(&self, horizon: EpochId) -> grafeo_common::utils::error::Result<()> {
         self.read_or_fail(|inner| match inner.missing_for_collect(horizon.as_u64()) {
             Some(missing) => Err(missing.into()),

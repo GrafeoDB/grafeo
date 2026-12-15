@@ -470,6 +470,8 @@ WRITE_FIXTURES = {
     "listed_type": {"EP"},
     # A graph created, filled and replaced in one session
     "graph_replace": {"EQ"},
+    # Writes of a node, an edge or a path to a property (0.6.3 stored ids)
+    "element_writes": {"FS"},
 }
 
 
@@ -820,6 +822,7 @@ FIXTURES = {
     "listed_type": listed_type,
     "string_id_square": string_id_square,
     "graph_replace": empty,
+    "element_writes": social,
 }
 
 CASES: list[Case] = []
@@ -3937,7 +3940,7 @@ for case_id, query in [
 
 # FF4, FF5: the 4-cycle split in two halves at the person opposite the bound one (0.6.4): a
 #     repeated VALUES row multiplies its rows once, and a cycle in a named graph splits there too
-case(
+ordered(
     "FF4",
     "PREFIX v: <http://graph-bench.example/v/> SELECT ?b ?c ?d WHERE { VALUES ?personId { \"p0\" \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . } ORDER BY ?b ?c ?d",
     SPARQL,
@@ -4001,5 +4004,124 @@ case("FL3", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 
 case("FL4", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name').by('age')", GREMLIN)
 # FL5: path().by() applies its modulators to the path's elements in turn (0.6.4)
 case("FL5", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().by('name').by(label)", GREMLIN)
+# FL6 to FL8: an item of a list of nodes and edges keeps its kind after unfold() or UNWIND (0.6.4;
+#     a property read took the node or edge with the same id), also through DISTINCT and a sort (FL8):
+#     node `w` values are 100 and up, edge ones below 100
+case("FL6", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().values('w')", GREMLIN)
+case("FL7", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x RETURN x.w AS w, x.name AS name")
+ordered("FL8", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b, r] AS x WITH DISTINCT x RETURN x.w AS w ORDER BY w")
+# FL9 to FL11: a pattern starts from a node item of such a list (0.6.4; an OPTIONAL MATCH from it found
+#     nothing, a Gremlin vertex step after unfold() was refused), and an edge item where a node belongs
+#     is refused (FL10)
+ordered("FL9", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
+     "OPTIONAL MATCH (x)-[e]->(y) RETURN x.name AS x, y.name AS y ORDER BY x, y")
+case("FL10", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE type(x) = 'KNOWS' "
+     "MATCH (x)-[e]->(y) RETURN y.name AS y")
+case("FL11", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().hasLabel('Person').out().values('name')", GREMLIN)
+# FL12: a node item of such a list where an edge belongs is refused (0.6.4; it matched nothing)
+case("FL12", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
+     "MATCH (s)-[x]->(t) RETURN s.name AS s")
+
+# FM: SAME and ALL_DIFFERENT over element variables compare the elements: a node and an edge are two
+#     elements, also with equal ids (0.6.4; they compared the bare ids)
+case("FM1", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) "
+     "RETURN same(a, r) AS s, all_different(a, r) AS d, all_different(a, b, r) AS three, same(a, a) AS self")
+
+# FN: a pattern comprehension starts from a row's variable of unknown kind, an UNWIND item, as a
+#     MATCH does (0.6.4; it was refused as "not a node"): nodes of a collected list (FN1), the node
+#     of a mixed list a label keeps (FN2); one that holds a value is refused as a MATCH is (FN3)
+ordered("FN1", "MATCH (a:Person) WITH collect(a) AS l UNWIND l AS x "
+     "RETURN x.name AS n, size([(x)-[:LIVES_IN]->(c) | c]) AS k ORDER BY n", CYPHER)
+case("FN2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [a, r, c] AS x WITH x WHERE x:Person "
+     "RETURN [(x)-[:LIVES_IN]->(y) | y.name] AS m", CYPHER)
+case("FN3", "WITH 1 AS x RETURN [(x)<--(y) | y] AS ys", CYPHER)
+
+# FP: a value where a pattern needs a node or an edge is never read as an id (0.6.4; an integer
+#     found node or edge 0): an UNWIND list of values is refused before it runs (FP1, FP2), a value
+#     beside a node when its row is matched, as the start, the node the pattern comes back to, or
+#     an edge bound again (FP3 to FP5); a null matches nothing (FP6)
+case("FP1", "UNWIND [0] AS x MATCH (x)-->(y) RETURN y.name AS y")
+case("FP2", "UNWIND [0] AS r MATCH ()-[r]->(y) RETURN y.name AS y")
+case("FP3", "MATCH (a:Person {name: 'Alix'}) UNWIND [a, 0] AS x MATCH (x)-->(y) RETURN y.name AS y")
+case("FP4", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b) UNWIND [b, 0] AS n MATCH (m)-->(n) "
+     "RETURN m.name AS m")
+case("FP5", "MATCH (:Person {name: 'Alix'})-[r:KNOWS]->() UNWIND [r, 0] AS e MATCH ()-[e]->(m) "
+     "RETURN m.name AS m")
+case("FP6", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [b, null] AS n MATCH (m)-[:KNOWS]->(n) "
+     "RETURN m.name AS m")
+
+# FS: a node or an edge that an expression gives is read as one (`w` is 100 and up for a node, below for
+#     an edge): items of a `+` or `||`, a comprehension and a CASE (FS1 to FS3), the node `reduce` picks,
+#     also as the start of a pattern (FS4, FS5), an item beside an integer equal to an id (FS6); in a
+#     list of a node and an edge each keeps its kind (FS7, FS8; 0.6.4). Its id is no value: a property
+#     refuses a node, an edge, a list of them and a path (FS9 to FS12), a null still removes it (FS13),
+#     an operator, a sign, an index and toString refuse it (FS14 to FS17), so do sum and avg (FS18, FS19),
+#     and toInteger and range give null (FS20, FS21); an item of `nodes(p)` is the node (FS22 to FS24);
+#     a list or a map of a node is none of an edge with the same id (FS25, FS26; 0.6.4)
+case("FS1", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b) RETURN [x IN [a] + [b] | x.name] AS names")
+case("FS2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, c] | q] AS x "
+     "RETURN labels(x) AS l, x.w AS w")
+case("FS3", "MATCH (a:Person {name: 'Alix'})-[:LIVES_IN]->(c) UNWIND CASE WHEN a.age > 0 THEN [a, c] ELSE [] END AS x "
+     "RETURN x.name AS name")
+case("FS4", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) "
+     "WITH reduce(m = b, q IN [a] | CASE WHEN q.age > m.age THEN q ELSE m END) AS x RETURN x.name AS name")
+case("FS5", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) "
+     "WITH reduce(m = b, q IN [a] | CASE WHEN q.age > m.age THEN q ELSE m END) AS x "
+     "MATCH (x)-[:LIVES_IN]->(c) RETURN c.name AS city")
+case("FS6", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) RETURN [x IN [a] + [id(b)] | x.name] AS names")
+case("FS7", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [x IN [a] + [r] + [c] | x.w] AS ws")
+case("FS8", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, r, c] | q] AS x RETURN x")
+FS_PATH = "MATCH p = (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) "
+case("FS9", FS_PATH + "SET c.p = a RETURN c.p AS v", fixture="element_writes")
+case("FS10", FS_PATH + "WITH c, collect(a) AS xs SET c.p = xs RETURN c.p AS v", fixture="element_writes")
+case("FS11", FS_PATH + "SET c += {p: r} RETURN c.p AS v", fixture="element_writes")
+case("FS12", FS_PATH + "SET r.p = p RETURN r.p AS v", fixture="element_writes")
+case("FS13", FS_PATH + "OPTIONAL MATCH (c)-[:KNOWS]->(z) SET c.p = z RETURN c.p AS v", fixture="element_writes")
+case("FS14", FS_PATH + "RETURN a * 2 AS v")
+case("FS15", FS_PATH + "RETURN -r AS v")
+case("FS16", FS_PATH + "RETURN [1, 2, 3][a] AS v")
+case("FS17", FS_PATH + "RETURN toString(a) AS v")
+case("FS18", FS_PATH + "RETURN sum(a) AS v")
+case("FS19", FS_PATH + "RETURN avg(r) AS v")
+case("FS20", FS_PATH + "RETURN toInteger(a) AS v")
+case("FS21", FS_PATH + "RETURN range(0, r) AS v")
+case("FS22", FS_PATH + "RETURN nodes(p)[0] = a AS v")
+case("FS23", FS_PATH + "RETURN r IN relationships(p) AS v")
+case("FS24", FS_PATH + "RETURN labels(nodes(p)[1]) AS v")
+case("FS25", "MATCH (x), ()-[y]->() WHERE id(x) = id(y) RETURN DISTINCT [x] = [y] AS v")
+case("FS26", "MATCH (x), ()-[y]->() WHERE id(x) = id(y) RETURN DISTINCT {k: x} = {k: y} AS v")
+# FS27 to FS30: a grouped aggregate of two values skips a node, as the ungrouped one does, and the
+# groups of Gremlin's group() hold the vertices (0.6.4; both read the ids)
+case("FS27", "MATCH (a:Person) RETURN a.w > 0 AS g, covar_samp(a, a.w) AS c, corr(a, a.w) AS r")
+case("FS28", "MATCH (a:Person) RETURN covar_samp(a, a.w) AS c, corr(a, a.w) AS r")
+case("FS29", "g.V().hasLabel('Person').group().by('name')", GREMLIN)
+case("FS30", "g.V().hasLabel('Person').group().by(label)", GREMLIN)
+# FS31 and FS32: each branch of a set operation in a CALL keeps the kind of its values (0.6.4; the
+# last branch's kind read every row)
+case("FS31", "CALL { MATCH (a:Person) RETURN collect(a) AS x UNION ALL MATCH (:Person)-[r:KNOWS]->() "
+     "RETURN collect(r) AS x } UNWIND x AS y RETURN y.name AS name, y.since AS since")
+case("FS32", "CALL { MATCH (a:Person) RETURN {k: a} AS x EXCEPT MATCH (:Person)-[r:KNOWS]->() "
+     "RETURN {k: r} AS x } RETURN x.k.name AS name", GQL)
+# FR: points (0.6.4; these functions were unknown). The undotted names run in both languages (FR1 to
+#     FR6), Cypher's dotted ones name the same functions (FR7 and FR8), and a dotted name no function
+#     has is an unknown function (FR9; it was a syntax error)
+case("FR1", "UNWIND [point({longitude: 4.9041, latitude: 52.3676}), point({longitude: 1, latitude: 2, height: 3}), "
+     "point({x: 1, y: 2}), point({x: 1, y: 2, z: 3})] AS p "
+     "RETURN p.crs AS crs, p.srid AS srid, p.x AS x, p.y AS y, p.z AS z, p.latitude AS lat, p.height AS h")
+case("FR2", "RETURN point({longitude: 4.9, latitude: 90.5}) AS p")
+case("FR3", "RETURN point({longitude: 4.9, latitudes: 52.4}) AS p")
+case("FR4", "MATCH (a:Person), (b:Person {name: 'Alix'}) "
+     "RETURN a.name AS n, distance(point({x: a.age, y: a.w}), point({x: b.age, y: b.w})) AS d")
+case("FR5", "MATCH (p:Person) RETURN p.name AS n, "
+     "withinBBox(point({x: p.age, y: 0}), point({x: 28, y: 0}), point({x: 35, y: 0})) AS inside")
+case("FR6", "RETURN distance(1, point({x: 1, y: 2})) AS d")
+case("FR7", "MATCH (a:Person), (b:Person {name: 'Alix'}) "
+     "RETURN a.name AS n, point.distance(point({x: a.age, y: a.w}), point({x: b.age, y: b.w})) AS d", CYPHER)
+case("FR8", "MATCH (p:Person) RETURN p.name AS n, "
+     "point.withinBBox(point({x: p.age, y: 0}), point({x: 28, y: 0}), point({x: 35, y: 0})) AS inside", CYPHER)
+case("FR9", "RETURN point.length(point({x: 1, y: 2})) AS d", CYPHER)
+# FR10: `x`, `y` and `z` are degrees and a height with a WGS84 number or name (0.6.4)
+case("FR10", "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 1, y: 2, z: 3, crs: 'wgs-84-3d'})] AS p "
+     "RETURN p.longitude AS lon, p.latitude AS lat, p.height AS h, p = point({longitude: 4.9041, latitude: 52.3676}) AS same")
 
 # fmt: on

@@ -94,7 +94,7 @@ ai = ["vector-index", "text-index", "hybrid-search", "cdc"]  # All AI/RAG featur
 storage = ["wal", "grafeo-file", "spill", "mmap"]  # Persistent storage (WAL, single-file, disk spill, mmap)
 
 # Named profiles (ecosystem-aligned)
-full = ["languages", "ai", "triple-store", "regex", "parallel", "algos", "storage", "jsonl-import", "parquet-import"]
+full = ["languages", "ai", "triple-store", "regex", "parallel", "algos", "spatial", "storage", "jsonl-import", "parquet-import"]
 
 # Data import
 jsonl-import = ["grafeo-core/jsonl-import"]  # JSON Lines file import
@@ -105,6 +105,7 @@ vector-index = ["grafeo-core/vector-index"]  # HNSW vector index for k-NN search
 text-index = ["grafeo-core/text-index"]  # BM25 inverted index for full-text search
 hybrid-search = ["grafeo-core/hybrid-search", "text-index", "vector-index"]  # Combined text + vector search
 cdc = []  # Change data capture with history API
+spatial = ["grafeo-core/spatial"]  # Point functions: point(), distance(), withinBBox()
 metrics = []  # Lock-free query, transaction, and session metrics
 embed = ["ort", "tokenizers", "hf-hub"]  # ONNX embedding generation (opt-in, adds ~17MB)
 tracing = ["dep:tracing", "grafeo-common/tracing", "grafeo-storage?/tracing"]  # Observability spans and events
@@ -155,7 +156,7 @@ harness = false
 [[bench]]
 name = "work_per_query"
 harness = false
-required-features = ["gql", "cypher", "sql-pgq", "algos"]
+required-features = ["gql", "cypher", "sql-pgq", "algos", "wal"]
 
 [[bench]]
 name = "algorithms_bench"

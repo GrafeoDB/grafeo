@@ -352,7 +352,8 @@ impl DataChunk {
 
     /// Concatenates multiple chunks into a single chunk.
     ///
-    /// All chunks must have the same schema (same number and types of columns).
+    /// All chunks must have the same number of columns; a column whose type
+    /// differs between them is of any type (see `ColumnTypes`).
     pub fn concat(chunks: &[DataChunk]) -> DataChunk {
         if chunks.is_empty() {
             return DataChunk::empty();
@@ -379,16 +380,19 @@ impl DataChunk {
         // Concatenate each column
         let mut result_columns = Vec::with_capacity(num_columns);
 
+        let mut types = ColumnTypes::default();
+        for chunk in chunks {
+            types.add(chunk);
+        }
+
         for col_idx in 0..num_columns {
-            let mut concat_vector = ValueVector::new();
+            let mut concat_vector = ValueVector::with_type(types.types()[col_idx].clone());
 
             for chunk in chunks {
                 if let Some(col) = chunk.column(col_idx) {
                     // Append all values from this column
                     for i in chunk.selected_indices() {
-                        if let Some(val) = col.get(i) {
-                            concat_vector.push(val);
-                        }
+                        col.copy_row_to(i, &mut concat_vector);
                     }
                 }
             }
@@ -487,7 +491,10 @@ impl DataChunk {
 /// only until one with rows comes. Rows copied into columns of these types keep
 /// every value: a typed column stores a value of another type as that type's
 /// default (see [`ValueVector::push_value`]), so an operator that only reorders,
-/// cuts or deduplicates rows must not copy them by a declared schema.
+/// cuts or deduplicates rows must not copy them by a declared schema. A node or
+/// edge that comes into a column of any type must come as its reference (see
+/// [`ValueVector::copy_row_to`] and [`ValueVector::kept_value`]): an ID there is
+/// an integer.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ColumnTypes {
     /// The types so far (none before the first chunk).
@@ -516,21 +523,6 @@ impl ColumnTypes {
                 self.types = Some(chunk.column_types());
                 self.from_rows = has_rows;
             }
-        }
-    }
-
-    /// Whether adding `chunk` would put node or edge IDs in a column with
-    /// values of another type: the column would then be of any type, and its
-    /// IDs plain integers that no longer say whether they are nodes or edges.
-    pub(crate) fn mixes_ids(&self, chunk: &DataChunk) -> bool {
-        let is_id = |kind: &LogicalType| matches!(kind, LogicalType::Node | LogicalType::Edge);
-        match &self.types {
-            Some(types) if self.from_rows && chunk.row_count() > 0 => {
-                types.iter().zip(chunk.columns()).any(|(known, column)| {
-                    known != column.data_type() && (is_id(known) || is_id(column.data_type()))
-                })
-            }
-            _ => false,
         }
     }
 
@@ -702,6 +694,48 @@ mod tests {
         let filtered = builder.finish().filter(&SelectionVector::new_all(2));
         assert_eq!(filtered.column_types(), [LogicalType::Node, records]);
         assert_eq!(filtered.len(), 2);
+    }
+
+    /// Chunks whose types differ in a column join in one of any type, which
+    /// keeps a node and an edge with the same id as that node and that edge.
+    #[test]
+    fn concatenated_chunks_keep_their_nodes_and_edges() {
+        use grafeo_common::types::{EdgeId, NodeId};
+
+        let chunk = |kind: LogicalType, push: &dyn Fn(&mut ValueVector)| {
+            let mut builder = DataChunkBuilder::new(&[kind]);
+            push(builder.column_mut(0).unwrap());
+            builder.advance_row();
+            builder.finish()
+        };
+        let null = chunk(LogicalType::Any, &|column| column.push_value(Value::Null));
+        let number = chunk(LogicalType::Int64, &|column| column.push_int64(7));
+        let node = chunk(LogicalType::Node, &|column| {
+            column.push_node_id(NodeId::new(7));
+        });
+        let edge = chunk(LogicalType::Edge, &|column| {
+            column.push_edge_id(EdgeId::new(7));
+        });
+
+        let all = DataChunk::concat(&[null, node.clone(), edge, number]);
+        let column = all.column(0).unwrap();
+        assert_eq!(all.row_count(), 4);
+        assert_eq!(
+            (0..4)
+                .map(|row| column.get_node_id(row))
+                .collect::<Vec<_>>(),
+            [None, Some(NodeId::new(7)), None, None]
+        );
+        assert_eq!(
+            (0..4)
+                .map(|row| column.get_edge_id(row))
+                .collect::<Vec<_>>(),
+            [None, None, Some(EdgeId::new(7)), None]
+        );
+        assert_eq!(column.get_value(3), Some(Value::Int64(7)));
+
+        let nodes = DataChunk::concat(&[node.clone(), node]);
+        assert_eq!(nodes.column_types(), [LogicalType::Node]);
     }
 
     /// A copied column keeps its input type; a declared node or edge only
@@ -999,7 +1033,7 @@ mod tests {
     fn test_sort_by_column_node_ids() {
         use grafeo_common::types::NodeId;
 
-        let mut id_col = ValueVector::new();
+        let mut id_col = ValueVector::with_type(LogicalType::Node);
         id_col.push_node_id(NodeId::new(100));
         id_col.push_node_id(NodeId::new(5));
         id_col.push_node_id(NodeId::new(50));

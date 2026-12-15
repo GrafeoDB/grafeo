@@ -9,15 +9,22 @@
 //! its value ([`Installed::Raced`]), and a part a checkpoint gave other
 //! chunks meanwhile is read again from those ([`Installed::Moved`]).
 //!
+//! What a load puts in memory is granted before it is installed, with the
+//! store's lock released: asked of the memory limit, once more after the
+//! buffer manager freed what it can, and then refused or taken past the
+//! limit, as its caller's [`Room`] says.
+//!
 //! The chunks were checked when the section was read, and a fetch checks
 //! each one's CRC: the load decodes, it does not check again what only the
 //! open checks across parts.
 
 use bytes::Bytes;
 use grafeo_common::change::Table;
+use grafeo_common::memory::buffer::{MemoryGrant, MemoryRegion};
 use grafeo_common::storage::{ChunkFetch, SectionType};
-use grafeo_common::utils::error::{Error, Result};
+use grafeo_common::utils::error::{Error, LimitBound, Result};
 
+use super::account::{bytes_by_region, holding};
 use super::adjacency::Adjacency;
 use super::adjacency_chunk;
 use super::bitset::Bitset;
@@ -30,6 +37,80 @@ use super::{EdgeEnds, Inner, RowGroupStore, locate};
 /// gives up: each checkpoint that overtakes it costs one more read, and a
 /// load that keeps losing the race reports it instead of running on.
 const MAX_MOVES: usize = 64;
+
+/// What a load does when the memory limit has no room for it, after the
+/// buffer manager freed what it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Room {
+    /// It fails with the limit's refusal, and nothing changed: a write's.
+    Refusable,
+    /// It takes its grant past the limit: a read's, which keeps working, and
+    /// an undo's or a replay's, which must not fail.
+    Forced,
+}
+
+impl Room {
+    /// Whether the memory limit may refuse `writer`: a transaction or an
+    /// immediate write. Replay never refuses (the log holds what committed).
+    pub(super) fn of(writer: crate::graph::apply::Writer) -> Self {
+        match writer {
+            crate::graph::apply::Writer::Replay { .. } => Self::Forced,
+            _ => Self::Refusable,
+        }
+    }
+}
+
+/// The grants one load takes, outside the store's lock.
+struct Grants<'a> {
+    store: &'a RowGroupStore,
+    room: Room,
+    /// Whether one was taken past the limit.
+    forced: bool,
+}
+
+impl<'a> Grants<'a> {
+    fn new(store: &'a RowGroupStore, room: Room) -> Self {
+        Self {
+            store,
+            room,
+            forced: false,
+        }
+    }
+
+    /// A grant of `bytes` in `region`; `None` without a buffer manager.
+    ///
+    /// # Errors
+    ///
+    /// The memory limit's refusal of a refusable load.
+    fn take(&mut self, bytes: usize, region: MemoryRegion) -> Result<Option<MemoryGrant>> {
+        let Some(manager) = self.store.memory.get() else {
+            return Ok(None);
+        };
+        let mut grant = manager.empty_grant(region);
+        if grant.try_grow(bytes) || (manager.make_room(bytes) && grant.try_grow(bytes)) {
+            return Ok(Some(grant));
+        }
+        if self.room == Room::Refusable {
+            ResidencyCounters::add(&self.store.residency.loads_refused, 1);
+            return Err(manager.refusal(LimitBound::MemoryLimit, bytes).into());
+        }
+        self.forced = true;
+        grant.grow_forced(bytes);
+        Ok(Some(grant))
+    }
+
+    /// Counts the part they were taken for, once it is installed.
+    fn installed(&self) {
+        let counters = &self.store.residency;
+        ResidencyCounters::add(&counters.parts_loaded, 1);
+        let taken = if self.forced {
+            &counters.loads_forced
+        } else {
+            &counters.loads_granted
+        };
+        ResidencyCounters::add(taken, 1);
+    }
+}
 
 /// The chunks a load reads for a part.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +129,19 @@ enum Loaded {
     Chunk(Bytes),
     Adjacency(Adjacency),
     Ends(EdgeEnds),
+}
+
+impl Loaded {
+    /// The heap bytes it holds, and the region its grant is of.
+    fn held(&self) -> (usize, MemoryRegion) {
+        match self {
+            Self::Versions(versions) => (versions.heap_bytes(), MemoryRegion::GraphStorage),
+            Self::Label(bits) => (bits.heap_bytes(), MemoryRegion::GraphStorage),
+            Self::Chunk(bytes) => (bytes.len(), MemoryRegion::GraphStorage),
+            Self::Adjacency(adjacency) => (adjacency.heap_bytes(), MemoryRegion::IndexBuffers),
+            Self::Ends(ends) => (ends.heap_bytes(), MemoryRegion::GraphStorage),
+        }
+    }
 }
 
 impl Inner {
@@ -136,12 +230,14 @@ impl Inner {
         }
     }
 
-    /// Puts `loaded`, read as `reading` says, into its part.
+    /// Puts `loaded`, read as `reading` says, into its part, and `grant`, taken
+    /// for it, into the account's; a part not installed drops both.
     fn install(
         &mut self,
         missing: Missing,
         reading: &Reading,
         loaded: Loaded,
+        grant: Option<MemoryGrant>,
     ) -> Result<Installed> {
         // A load changes what a group holds behind an open bracket's reading.
         self.close_bracket();
@@ -213,6 +309,9 @@ impl Inner {
         };
         if installed == Installed::Done {
             self.on_file = self.on_file.saturating_sub(1);
+            if let Some(grant) = grant {
+                self.account.adopt(grant);
+            }
             // The grants cover what the load put in memory.
             self.settle();
         }
@@ -229,6 +328,7 @@ fn fetch(
     refs.iter()
         .map(|chunk| {
             ResidencyCounters::add(&counters.chunks_fetched, 1);
+            grafeo_common::testing::residency::run_instead_of_fetch()?;
             files.fetch(SectionType::LpgStore, &chunk.meta, chunk.place)
         })
         .collect()
@@ -242,7 +342,6 @@ fn decode(
     reading: &Reading,
     own: &[Bytes],
     sources: &[Bytes],
-    max_rows: u32,
 ) -> std::result::Result<Loaded, String> {
     let group = missing.group();
     let in_group = |id: u64| {
@@ -287,7 +386,10 @@ fn decode(
         PartKind::Adjacency { .. } => {
             let mut adjacency = Adjacency::default();
             for (chunk, bytes) in chunks() {
-                let decoded = adjacency_chunk::decode(bytes, chunk.meta.row_count, max_rows)
+                // The format's cap, not one an image was written with: the
+                // store's image changes with every checkpoint.
+                let cap = grafeo_common::storage::ChunkCaps::DEFAULT.max_rows;
+                let decoded = adjacency_chunk::decode(bytes, chunk.meta.row_count, cap)
                     .map_err(|error| error.to_string())?;
                 if chunk.meta.column_id > 0 {
                     // A piece continues the list of its row, which the chunk
@@ -358,31 +460,43 @@ fn decode(
 
 impl RowGroupStore {
     /// Loads `missing` from the database file and installs it; the caller
-    /// runs again.
+    /// runs again. Its size is known once it is decoded, so until its grant
+    /// each load holds one part the memory limit does not count.
     ///
     /// # Errors
     ///
     /// The fetch's corruption or I/O error, or a decode that fails, naming
-    /// the database file; an internal error for a store without a file or a
-    /// load a checkpoint keeps overtaking.
-    pub(super) fn load(&self, missing: Missing) -> Result<()> {
+    /// the database file; the memory limit's refusal, as `room` says; an
+    /// internal error for a store without a file, a part on file that names
+    /// no chunk or a load a checkpoint keeps overtaking.
+    pub(super) fn load(&self, missing: Missing, room: Room) -> Result<()> {
         let Some(files) = self.files() else {
             return Err(Error::Internal(format!(
                 "{missing}, and the store has no database file to read it from"
             )));
         };
-        let missing = self.inner.read().whole_of(missing);
-        if missing.kind() == PartKind::Whole {
-            return self.load_whole(files.as_ref(), missing);
-        }
         for _ in 0..MAX_MOVES {
-            let (reading, max_rows) = {
+            let reading = {
                 let inner = self.inner.read();
+                // At every try: the checkpoint that moved the chunks may have
+                // written the group's first history, and no part of the group
+                // has chunks of its own from then on.
+                let whole = inner.whole_of(missing);
+                if whole.kind() == PartKind::Whole {
+                    drop(inner);
+                    return self.load_whole(files.as_ref(), whole, room);
+                }
                 match inner.reading(missing) {
                     None => return Ok(()),
-                    Some(reading) => (reading, inner.file_max_rows),
+                    Some(reading) => reading,
                 }
             };
+            // Read from no chunk, it would come back empty, its rows gone.
+            if reading.own.is_empty() {
+                return Err(Error::Internal(format!(
+                    "{missing}, and it names no chunk of the file"
+                )));
+            }
             let fetched = fetch(files.as_ref(), &reading.own, &self.residency).and_then(|own| {
                 Ok((
                     own,
@@ -401,20 +515,24 @@ impl RowGroupStore {
                     return Err(files.in_file(error));
                 }
             };
-            let loaded =
-                match decode(missing, &reading, &own, &sources, max_rows).map_err(|what| {
-                    files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
-                })? {
-                    // A chunk in memory holds its grant, as the open's do.
-                    Loaded::Chunk(bytes) => {
-                        Loaded::Chunk(super::account::granted_chunk(bytes, self.memory.get()))
-                    }
-                    loaded => loaded,
-                };
+            let loaded = decode(missing, &reading, &own, &sources).map_err(|what| {
+                files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
+            })?;
+            let mut grants = Grants::new(self, room);
+            let (bytes, region) = loaded.held();
+            let (loaded, grant) = match (loaded, grants.take(bytes, region)?) {
+                // A chunk in memory holds its grant, as the open's do.
+                (Loaded::Chunk(bytes), Some(grant)) => (Loaded::Chunk(holding(bytes, grant)), None),
+                taken => taken,
+            };
             grafeo_common::testing::residency::run_before_install();
-            match self.inner.write().install(missing, &reading, loaded)? {
+            let installed = self
+                .inner
+                .write()
+                .install(missing, &reading, loaded, grant)?;
+            match installed {
                 Installed::Done => {
-                    ResidencyCounters::add(&self.residency.parts_loaded, 1);
+                    grants.installed();
                     return Ok(());
                 }
                 Installed::Raced => {
@@ -436,13 +554,29 @@ enum WholeGroup {
     Edges(Box<super::EdgeGroup>),
 }
 
+impl WholeGroup {
+    /// What it holds by its walk, as its install counts it.
+    fn walk_lines(&self) -> super::account::Lines {
+        match self {
+            Self::Nodes(group) => group.walk_lines(),
+            Self::Edges(group) => group.walk_lines(),
+        }
+    }
+}
+
+/// Whether a property chunk of row group `group` stays encoded in its column:
+/// it lies inside the group, where one that runs into the next is decoded.
+fn stays_encoded(meta: &grafeo_common::storage::ChunkMeta, group: u64) -> bool {
+    let end = meta.row_start + u64::from(meta.row_count) - 1;
+    locate(meta.row_start).0 == group && locate(end).0 == group
+}
+
 /// Builds the group `missing` names from `refs`, every chunk of it in file
 /// order, with the parts' own decoders and the reader's history restore.
 fn build_whole(
     missing: Missing,
     refs: &ChunkRefs,
     bytes: &[Bytes],
-    max_rows: u32,
     keeps_incoming: bool,
     thaws: &super::account::ThawSink,
 ) -> std::result::Result<WholeGroup, String> {
@@ -500,13 +634,7 @@ fn build_whole(
             },
         };
         let source_bytes: &[Bytes] = if ends { &sources.1 } else { &[] };
-        decode(
-            missing.with_kind(kind),
-            &reading,
-            &bytes,
-            source_bytes,
-            max_rows,
-        )
+        decode(missing.with_kind(kind), &reading, &bytes, source_bytes)
     };
     // The history's thaws are in the group's walk, which its install counts:
     // reported to a sink of their own, then the store's from the install on.
@@ -550,7 +678,15 @@ fn build_whole(
     // chunks were checked against the dictionaries and the epoch at the open.
     let mut kept = super::section::LoadedHistory::default();
     for (meta, bytes) in &history {
-        super::section::read_history_into(&scratch, &mut kept, meta, bytes, u64::MAX, false)?;
+        super::section::read_history_into(
+            &scratch,
+            &mut kept,
+            meta,
+            bytes,
+            u64::MAX,
+            false,
+            Some(index),
+        )?;
     }
     kept.apply(&mut scratch)?;
     let built = if nodes {
@@ -583,9 +719,8 @@ fn add_properties(
     for (meta, bytes) in properties {
         let decoded = decode_column_chunk_bytes(bytes, meta.codec, meta.row_count)
             .map_err(|error| error.to_string())?;
-        let end = meta.row_start + u64::from(meta.row_count) - 1;
-        let (group, first_row) = locate(meta.row_start);
-        if group == index && locate(end).0 == index {
+        if stays_encoded(meta, index) {
+            let first_row = locate(meta.row_start).1;
             let decoded_bytes = super::column::decoded_size(first_row, &decoded.values);
             columns.add_cold_reporting(
                 meta.column_id,
@@ -629,12 +764,13 @@ impl Inner {
     }
 
     /// Swaps in a group read back whole, when it is still on file and read
-    /// from `refs`; lists its vectors.
+    /// from `refs`, with the `grants` taken for it; lists its vectors.
     fn install_whole(
         &mut self,
         missing: Missing,
         refs: &ChunkRefs,
         built: WholeGroup,
+        grants: [Option<MemoryGrant>; 2],
     ) -> Installed {
         self.close_bracket();
         let found = match missing.table() {
@@ -685,6 +821,9 @@ impl Inner {
         self.account.moved(&held, &after);
         self.relist_group(missing.table() == Table::Nodes, missing.group(), before);
         self.on_file = self.on_file.saturating_sub(1);
+        for grant in grants.into_iter().flatten() {
+            self.account.adopt(grant);
+        }
         // The grants cover what the load put in memory.
         self.settle();
         Installed::Done
@@ -693,21 +832,20 @@ impl Inner {
 
 impl RowGroupStore {
     /// Loads a group the file holds `History` chunks of, as one part.
-    fn load_whole(&self, files: &dyn ChunkFetch, missing: Missing) -> Result<()> {
+    fn load_whole(&self, files: &dyn ChunkFetch, missing: Missing, room: Room) -> Result<()> {
         for _ in 0..MAX_MOVES {
-            let (refs, max_rows, keeps_incoming, thaws) = {
+            let (refs, keeps_incoming, thaws) = {
                 let inner = self.inner.read();
                 let Some(refs) = inner.whole_on_file(missing) else {
                     return Ok(());
                 };
                 (
                     refs,
-                    inner.file_max_rows,
                     inner.keeps_incoming(),
                     inner.account.sink(missing.table()),
                 )
             };
-            let bytes = match fetch(files, &refs, &self.residency) {
+            let mut bytes = match fetch(files, &refs, &self.residency) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     if self.inner.read().whole_on_file(missing).as_ref() != Some(&refs) {
@@ -717,15 +855,40 @@ impl RowGroupStore {
                     return Err(files.in_file(error));
                 }
             };
-            let built = build_whole(missing, &refs, &bytes, max_rows, keeps_incoming, &thaws)
-                .map_err(|what| {
+            let mut grants = Grants::new(self, room);
+            // The property chunks that stay encoded hold their grants, as the
+            // open's do.
+            for (chunk, bytes) in refs.iter().zip(&mut bytes) {
+                use grafeo_common::storage::{ChunkKind, ChunkNamespace};
+                let meta = &chunk.meta;
+                if meta.kind != ChunkKind::History
+                    && matches!(
+                        meta.namespace,
+                        ChunkNamespace::NodeProperties | ChunkNamespace::EdgeProperties
+                    )
+                    && stays_encoded(meta, missing.group())
+                    && let Some(grant) = grants.take(bytes.len(), MemoryRegion::GraphStorage)?
+                {
+                    *bytes = holding(std::mem::take(bytes), grant);
+                }
+            }
+            let built =
+                build_whole(missing, &refs, &bytes, keeps_incoming, &thaws).map_err(|what| {
                     files.in_file(Error::corruption(format!("LPG section, {missing}: {what}")))
                 })?;
+            let [storage, indexes] = bytes_by_region(&built.walk_lines());
+            let taken = [
+                grants.take(storage, MemoryRegion::GraphStorage)?,
+                grants.take(indexes, MemoryRegion::IndexBuffers)?,
+            ];
             grafeo_common::testing::residency::run_before_install();
-            let installed = self.inner.write().install_whole(missing, &refs, built);
+            let installed = self
+                .inner
+                .write()
+                .install_whole(missing, &refs, built, taken);
             match installed {
                 Installed::Done => {
-                    ResidencyCounters::add(&self.residency.parts_loaded, 1);
+                    grants.installed();
                     ResidencyCounters::add(&self.residency.wholes_loaded, 1);
                     if !self.inner.read().listed.is_empty() {
                         self.note_listed();
@@ -742,6 +905,151 @@ impl RowGroupStore {
         Err(Error::Internal(format!(
             "{missing}: checkpoints moved its chunks {MAX_MOVES} times while it loaded"
         )))
+    }
+}
+
+/// What a store's parts hold, by whether an eviction may drop them.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ClassBytes {
+    /// Clean: the file holds them too.
+    pub(super) clean: usize,
+    /// Pinned: only memory holds them, or a reader needs them there.
+    pub(super) pinned: usize,
+}
+
+impl ClassBytes {
+    /// Adds `bytes` to the class `clean` says.
+    pub(super) fn add(&mut self, clean: bool, bytes: usize) {
+        if clean {
+            self.clean += bytes;
+        } else {
+            self.pinned += bytes;
+        }
+    }
+}
+
+/// The clean rule (#713): what an eviction may drop back to the file, and what
+/// the report counts as clean. A part goes when its group may
+/// (`parts_may_go`) and it is clean itself (`is_clean`); a group read back as
+/// one goes whole.
+impl super::NodeGroup {
+    /// Whether its clean parts may go, with `published` checkpoints of the
+    /// store published: no checkpoint runs on its marks, no row of it changed
+    /// since its chunks, no dead row's data waits for a reclamation (the file
+    /// still holds it), and no stamp or chain lives, which the chunks do not
+    /// hold. A parked row's values are in no image a checkpoint that took the
+    /// marks after its park wrote; once one is published, the group may go.
+    ///
+    /// A group read as one goes with nothing of it changed; its chunks hold
+    /// its chains too, so with `whole` set (the reload mode) it goes whatever
+    /// it lists.
+    fn parts_may_go(&self, whole: bool, published: u64) -> bool {
+        let unlisted = self.listed == 0;
+        !self.diverged
+            && !self.marks.rows
+            && self.dead.is_empty()
+            && (self.parked.is_empty() || published > self.parked_at)
+            && if self.whole.is_some() {
+                (whole || unlisted) && self.versions.is_resident() && self.marks.is_empty()
+            } else {
+                unlisted
+            }
+    }
+
+    /// Whether its part `kind` is in memory as its file chunks hold it. A
+    /// column's chunks answer for themselves
+    /// ([`Columns::add_class_bytes`](super::column::Columns::add_class_bytes)).
+    fn is_clean(&self, kind: PartKind) -> bool {
+        match kind {
+            PartKind::Versions => self.versions.has_file_copy(),
+            PartKind::Label(label) => {
+                !self.marks.labels.contains(label)
+                    && self
+                        .labels
+                        .get(&label)
+                        .is_some_and(super::residency::Part::has_file_copy)
+            }
+            PartKind::Adjacency { outgoing } => {
+                let part = if outgoing {
+                    &self.outgoing
+                } else {
+                    &self.incoming
+                };
+                !self.marks.adjacency_changed(outgoing) && part.has_file_copy()
+            }
+            PartKind::ColumnChunk { .. } | PartKind::Ends | PartKind::Whole => false,
+        }
+    }
+
+    /// Adds what its parts hold to `classes`, from their counts.
+    pub(super) fn add_class_bytes(&self, published: u64, classes: &mut ClassBytes) {
+        let may_go = self.parts_may_go(false, published);
+        // A group read as one goes whole, so all of it is of one class.
+        let whole = may_go && self.whole.is_some();
+        let clean = |kind| whole || (may_go && self.is_clean(kind));
+        classes.add(
+            clean(PartKind::Versions),
+            self.versions.get().map_or(0, Versions::counted_bytes),
+        );
+        for (&label, part) in &self.labels {
+            classes.add(
+                clean(PartKind::Label(label)),
+                part.get().map_or(0, Bitset::heap_bytes),
+            );
+        }
+        for (outgoing, part) in [(true, &self.outgoing), (false, &self.incoming)] {
+            classes.add(
+                clean(PartKind::Adjacency { outgoing }),
+                part.get().map_or(0, Adjacency::counted_bytes),
+            );
+        }
+        classes.add(whole, self.label_updates.counted_bytes());
+        let pinned = classes.pinned;
+        self.columns.add_class_bytes(whole, may_go, classes);
+        // The parked rows go with the last column: one that stays may hold their values.
+        classes.add(may_go && classes.pinned == pinned, self.waiting_bytes());
+    }
+}
+
+/// As [`NodeGroup`](super::NodeGroup)'s.
+impl super::EdgeGroup {
+    fn parts_may_go(&self, whole: bool, published: u64) -> bool {
+        let unlisted = self.listed == 0;
+        !self.diverged
+            && !self.marks.rows
+            && self.dead.is_empty()
+            && (self.parked.is_empty() || published > self.parked_at)
+            && if self.whole.is_some() {
+                (whole || unlisted) && self.versions.is_resident() && self.marks.is_empty()
+            } else {
+                unlisted
+            }
+    }
+
+    fn is_clean(&self, kind: PartKind) -> bool {
+        match kind {
+            PartKind::Versions => self.versions.has_file_copy(),
+            PartKind::Ends => self.ends.has_file_copy(),
+            PartKind::Label(_)
+            | PartKind::Adjacency { .. }
+            | PartKind::ColumnChunk { .. }
+            | PartKind::Whole => false,
+        }
+    }
+
+    pub(super) fn add_class_bytes(&self, published: u64, classes: &mut ClassBytes) {
+        let may_go = self.parts_may_go(false, published);
+        let whole = may_go && self.whole.is_some();
+        let clean = |kind| whole || (may_go && self.is_clean(kind));
+        classes.add(
+            clean(PartKind::Versions),
+            self.versions.get().map_or(0, Versions::counted_bytes),
+        );
+        classes.add(clean(PartKind::Ends), self.ends_bytes());
+        let pinned = classes.pinned;
+        self.columns.add_class_bytes(whole, may_go, classes);
+        // As for a node group's.
+        classes.add(may_go && classes.pinned == pinned, self.waiting_bytes());
     }
 }
 
@@ -788,18 +1096,10 @@ impl super::NodeGroup {
         dropped: &mut Dropped,
         thaws: &super::account::ThawSink,
     ) -> usize {
-        // A dead row's data is not the file's: its group stays until the
-        // reclamation took it out. A parked row's values are in no image a
-        // checkpoint that took the marks after its park wrote; once one is
-        // published, the group may go.
-        if self.diverged
-            || self.marks.rows
-            || !self.dead.is_empty()
-            || (!self.parked.is_empty() && published <= self.parked_at)
-        {
+        if !self.parts_may_go(whole, published) {
             return 0;
         }
-        let evicted = self.evict_parts(whole, dropped, thaws);
+        let evicted = self.evict_parts(dropped, thaws);
         if evicted > 0 {
             forget_parked_on_file(&mut self.parked, &mut self.columns);
         }
@@ -807,19 +1107,8 @@ impl super::NodeGroup {
     }
 
     /// What [`evict_clean`](Self::evict_clean) drops once the group may go.
-    fn evict_parts(
-        &mut self,
-        whole: bool,
-        dropped: &mut Dropped,
-        thaws: &super::account::ThawSink,
-    ) -> usize {
+    fn evict_parts(&mut self, dropped: &mut Dropped, thaws: &super::account::ThawSink) -> usize {
         if self.whole.is_some() {
-            if !(whole || self.listed == 0)
-                || !self.versions.is_resident()
-                || !self.marks.is_empty()
-            {
-                return 0;
-            }
             evict_whole_parts(&mut self.versions, dropped);
             for part in self.labels.values_mut() {
                 evict_whole_parts(part, dropped);
@@ -834,20 +1123,22 @@ impl super::NodeGroup {
             dropped.push(Box::new(std::mem::take(&mut self.label_updates)));
             return 1;
         }
-        // Stamps or chains live: what the chunks hold is not all of it.
-        if self.listed != 0 {
-            return 0;
-        }
         let mut evicted = usize::from(evict_part(&mut self.versions, dropped));
-        for (&label, part) in &mut self.labels {
-            if !self.marks.labels.contains(label) {
+        let clean: Vec<u32> = self
+            .labels
+            .keys()
+            .copied()
+            .filter(|&label| self.is_clean(PartKind::Label(label)))
+            .collect();
+        for label in clean {
+            if let Some(part) = self.labels.get_mut(&label) {
                 evicted += usize::from(evict_part(part, dropped));
             }
         }
-        if !self.marks.adjacency_changed(true) {
+        if self.is_clean(PartKind::Adjacency { outgoing: true }) {
             evicted += usize::from(evict_part(&mut self.outgoing, dropped));
         }
-        if !self.marks.adjacency_changed(false) {
+        if self.is_clean(PartKind::Adjacency { outgoing: false }) {
             evicted += usize::from(evict_part(&mut self.incoming, dropped));
         }
         evicted += self.columns.evict_chunks(dropped, thaws);
@@ -866,18 +1157,10 @@ impl super::EdgeGroup {
         dropped: &mut Dropped,
         thaws: &super::account::ThawSink,
     ) -> usize {
-        // A dead row's data is not the file's: its group stays until the
-        // reclamation took it out. A parked row's values are in no image a
-        // checkpoint that took the marks after its park wrote; once one is
-        // published, the group may go.
-        if self.diverged
-            || self.marks.rows
-            || !self.dead.is_empty()
-            || (!self.parked.is_empty() && published <= self.parked_at)
-        {
+        if !self.parts_may_go(whole, published) {
             return 0;
         }
-        let evicted = self.evict_parts(whole, dropped, thaws);
+        let evicted = self.evict_parts(dropped, thaws);
         if evicted > 0 {
             forget_parked_on_file(&mut self.parked, &mut self.columns);
         }
@@ -885,19 +1168,8 @@ impl super::EdgeGroup {
     }
 
     /// What [`evict_clean`](Self::evict_clean) drops once the group may go.
-    fn evict_parts(
-        &mut self,
-        whole: bool,
-        dropped: &mut Dropped,
-        thaws: &super::account::ThawSink,
-    ) -> usize {
+    fn evict_parts(&mut self, dropped: &mut Dropped, thaws: &super::account::ThawSink) -> usize {
         if self.whole.is_some() {
-            if !(whole || self.listed == 0)
-                || !self.versions.is_resident()
-                || !self.marks.is_empty()
-            {
-                return 0;
-            }
             evict_whole_parts(&mut self.versions, dropped);
             evict_whole_parts(&mut self.ends, dropped);
             let columns = std::mem::replace(
@@ -907,9 +1179,6 @@ impl super::EdgeGroup {
             dropped.push(Box::new(columns));
             return 1;
         }
-        if self.listed != 0 {
-            return 0;
-        }
         let mut evicted = usize::from(evict_part(&mut self.versions, dropped));
         evicted += usize::from(evict_part(&mut self.ends, dropped));
         evicted += self.columns.evict_chunks(dropped, thaws);
@@ -917,14 +1186,15 @@ impl super::EdgeGroup {
     }
 }
 
-/// Unparks the rows of `parked` no cold column of `columns` in memory
-/// covers any more, once their group's parts went back to the file: their
-/// values went with them, and the file holds none (`evict_clean`).
+/// Unparks the rows of `parked` no column of `columns` in memory holds a
+/// value of any more, once their group's parts went back to the file: their
+/// values went with them, and the file holds none (`evict_clean`). A hot
+/// column that stayed keeps its rows parked.
 #[cfg(feature = "testing-residency")]
 fn forget_parked_on_file(parked: &mut super::bitset::Bitset, columns: &mut super::column::Columns) {
     let rows: Vec<usize> = parked.rows().collect();
     for row in rows {
-        if !columns.cold_in_memory_covers(row) {
+        if !columns.in_memory_holds(row) {
             parked.clear(row);
         }
     }
@@ -960,6 +1230,9 @@ impl Inner {
             self.account.moved(&held, &group.walk_lines());
         }
         self.on_file += evicted;
+        // As after a spill: what was dropped leaves the buffer manager's
+        // count now, not at the next write's settle.
+        self.settle_tight();
         evicted
     }
 }
@@ -1013,6 +1286,29 @@ impl RowGroupStore {
     #[must_use]
     pub fn residency_counts(&self) -> super::residency::ResidencyCounts {
         self.residency.read()
+    }
+
+    /// A reader's clone of the first chunk of key `key`'s column in row group
+    /// `group` of `table` (`"nodes"` or `"edges"`), loaded for it; `None` when
+    /// there is none or the column is decoded (#713, for tests).
+    ///
+    /// # Panics
+    ///
+    /// When the chunk cannot be loaded, or `table` is another name.
+    #[must_use]
+    pub fn held_chunk(&self, table: &str, group: u64, key: &str) -> Option<Bytes> {
+        self.read_with(|inner| {
+            let Some(key) = inner.keys.get_id(key) else {
+                return Ok(None);
+            };
+            let columns = match table {
+                "nodes" => inner.nodes.get(&group).map(|group| &group.columns),
+                "edges" => inner.edges.get(&group).map(|group| &group.columns),
+                _ => panic!("no table {table:?}: \"nodes\" or \"edges\""),
+            };
+            columns.map_or(Ok(None), |columns| columns.first_chunk(key))
+        })
+        .unwrap_or_else(|error| panic!("the chunk of {key} could not be loaded: {error}"))
     }
 
     /// Every part of the store and its named graphs that names file chunks,
@@ -1279,7 +1575,7 @@ impl RowGroupStore {
         let load_every_part = || {
             let missing = self.inner.read().every_missing();
             for part in missing {
-                if let Err(error) = self.load(part) {
+                if let Err(error) = self.load(part, Room::Forced) {
                     panic!("the reload mode could not load {part}: {error}");
                 }
             }
@@ -1296,6 +1592,66 @@ impl RowGroupStore {
             before.len(),
             after.len(),
             "the reload mode changed the groups"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use grafeo_common::storage::{ChunkFetch, ChunkMeta, ChunkPlace, SectionType};
+    use grafeo_common::types::ReadView;
+    use grafeo_common::utils::error::{Error, Result};
+
+    use super::super::residency::{ChunkRef, ChunkRefs, Part};
+    use super::super::versions::Versions;
+    use crate::graph::rowgroup::RowGroupStore;
+    use crate::graph::traits::GraphStore;
+
+    /// A file no chunk is read from.
+    struct NoChunks;
+
+    impl ChunkFetch for NoChunks {
+        fn fetch(&self, _: SectionType, _: &ChunkMeta, _: ChunkPlace) -> Result<bytes::Bytes> {
+            Err(Error::Internal("a fetch of a part without chunks".into()))
+        }
+
+        fn in_file(&self, error: Error) -> Error {
+            error
+        }
+    }
+
+    /// A part on file that names no chunk is an error, never an empty part: an empty one would
+    /// take its group's rows out of every read without a word.
+    #[test]
+    fn a_part_on_file_without_chunks_is_an_error() {
+        let store = RowGroupStore::new();
+        let alix = store.create_node_with_props(&["Person"], &[]);
+        store.attach_files(Arc::new(NoChunks));
+        {
+            let mut inner = store.inner.write();
+            let chunk = ChunkRef {
+                meta: ChunkMeta::meta(),
+                place: ChunkPlace {
+                    offset: 4096,
+                    length: 8,
+                    crc: 1,
+                },
+            };
+            let mut versions = Part::loaded(Versions::default(), std::iter::once(chunk).collect());
+            assert!(versions.evict().is_some());
+            versions.set_refs(ChunkRefs::new());
+            inner.nodes.get_mut(&0).unwrap().versions = versions;
+        }
+        let error = store.node(alix, ReadView::latest()).unwrap_err();
+        assert!(
+            error.to_string().contains("names no chunk of the file"),
+            "{error}"
+        );
+        assert!(
+            !store.inner.read().nodes[&0].versions.is_resident(),
+            "nothing is installed"
         );
     }
 }

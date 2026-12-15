@@ -85,6 +85,33 @@ A dataframe (`to_arrow()`, `to_pandas()`, `to_polars()`, `nodes_df()`) holds
 a duration as `{"months": ..., "days": ..., "nanos": ...}`, with or without
 pyarrow.
 
+## Points
+
+A point comes back as a `grafeo.Point` (experimental, new in 0.6.4), and
+passed back as a parameter it is the same value:
+
+```python
+import grafeo
+
+amsterdam = grafeo.Point(longitude=4.9041, latitude=52.3676)
+db.execute("INSERT (:City {name: 'Amsterdam', at: $at})", {"at": amsterdam})
+at = db.execute("MATCH (c:City) RETURN c.at AS at")[0]["at"]
+at.longitude, at.latitude, at.crs  # (4.9041, 52.3676, 'wgs-84')
+```
+
+It takes keywords only: `longitude` and `latitude` in degrees (and `height` in
+metres) for WGS84, or `x` and `y` (and `z`) for a Cartesian plane. A `crs` name
+or `srid` number may be added: with a WGS84 one, `x`, `y` and `z` are the
+longitude, the latitude and the height. Anything else raises `ValueError`: a
+coordinate missing, one too many for the system, not finite or out of range,
+keywords of both systems, or a Cartesian system for a longitude and a latitude.
+A `dict` with the same keys stays a map.
+
+`x`, `y` and `z` read the coordinates in either system; `longitude`,
+`latitude` and `height` are `None` for a Cartesian point. Points compare with
+`==` and hash, and `str()` gives the engine's text,
+`point({srid: 4326, x: 4.9041, y: 52.3676})`. A dataframe holds that text.
+
 ## RDF Terms
 
 A SPARQL result holds each IRI, blank node and literal as the exact term:

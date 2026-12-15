@@ -270,7 +270,7 @@ impl super::Planner {
             })
             .collect();
         for column in &columns {
-            self.scalar_columns.borrow_mut().insert(column.clone());
+            self.set_column_entity(column, None);
         }
         // PROFILE names the scan the count stands in for.
         self.record_absorbed_scan_entry("NodeScan", &agg.input);
@@ -344,7 +344,7 @@ impl super::Planner {
             })
             .collect();
         for column in &columns {
-            self.scalar_columns.borrow_mut().insert(column.clone());
+            self.set_column_entity(column, None);
         }
         // PROFILE names what the fold stands in for.
         let filter = match agg.input.as_ref() {
@@ -564,9 +564,7 @@ impl super::Planner {
             count_column.push('_');
         }
         columns.push(count_column.clone());
-        self.scalar_columns
-            .borrow_mut()
-            .insert(count_column.clone());
+        self.set_column_entity(&count_column, None);
         // Each count sums the rows' counts, under the name it had.
         let summed = AggregateOp {
             group_by: agg.group_by.clone(),
@@ -862,7 +860,7 @@ impl super::Planner {
 
         // Add aggregate result columns
         for agg_expr in &agg.aggregates {
-            let collected = match (agg_expr.function, &agg_expr.expression) {
+            let held = match (agg_expr.function, &agg_expr.expression) {
                 // The list of what `collect` gathers keeps its kind: a node or
                 // edge column, or an expression that yields one (`head(rs)`,
                 // `last(relationships(p))`), or a value with them inside
@@ -870,6 +868,11 @@ impl super::Planner {
                 (LogicalAggregateFunction::Collect, Some(expression)) => {
                     self.held_entity(expression).map(|item| item.list())
                 }
+                // The smallest or largest is one of the nodes or edges read.
+                (
+                    LogicalAggregateFunction::Min | LogicalAggregateFunction::Max,
+                    Some(expression),
+                ) => self.held_entity(expression),
                 _ => None,
             };
             let result_type = match agg_expr.function {
@@ -883,10 +886,10 @@ impl super::Planner {
                     // MIN/MAX preserve input type: the result can be any type
                     // (Int64, Float64, String, Date, etc.), so use Any/Generic
                     // to avoid type mismatch when pushing the finalized value.
-                    LogicalType::Any
+                    entity_type(held.as_ref())
                 }
                 // A list of nodes or edges, or of any values
-                LogicalAggregateFunction::Collect => entity_type(collected.as_ref()),
+                LogicalAggregateFunction::Collect => entity_type(held.as_ref()),
                 LogicalAggregateFunction::GroupConcat => LogicalType::String,
                 LogicalAggregateFunction::Sample => LogicalType::Any,
                 // Statistical functions return Float64
@@ -916,7 +919,7 @@ impl super::Planner {
                     crate::query::planner::common::aggregate_column_name(agg_expr)
                 }),
             );
-            output_entities.push(collected);
+            output_entities.push(held);
         }
 
         for (column, entity) in output_columns.iter().zip(&output_entities) {
@@ -997,7 +1000,7 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
         let predicate = ExpressionPredicate::new(
-            self.convert_expression(having)?,
+            self.convert_predicate(having)?,
             having_columns,
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),
@@ -1148,7 +1151,7 @@ impl super::Planner {
         // projection would treat them as node IDs and attempt NodeResolve, which
         // corrupts the result on 3+ hop queries.
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         // Create the factorized aggregate operator

@@ -349,37 +349,45 @@ fn the_reclaim_limit_follows_its_default_and_setting() {
     }
 }
 
-/// Statement 5: deleting 20,000 people with ten edges each, one autocommit statement at a
-/// time, keeps the waiting estimate under the bound after every statement, and what a `gc()`
-/// frees at every 1,000th is at most the bound plus one grant step; at a 64 MiB limit and at
-/// the detected default.
+/// Statement 5: deleting people with ten edges each, one autocommit statement at a time, keeps
+/// the waiting estimate under the bound after every statement, and what a `gc()` frees with
+/// more than a third of the bound waiting is at most the bound plus one grant step; at a
+/// 64 MiB limit and at the detected default.
+///
+/// Each person's bio is sized so that the deletes free three times the bound: were nothing
+/// reclaimed for the bound, the estimate would pass it. An adjacency merge reclaims too, but
+/// only once half the edges are gone, so it cannot hide that.
 #[test]
 fn deleted_rows_stay_under_the_bound() {
-    const PEOPLE: usize = 20_000;
+    const PEOPLE: usize = 4_000;
     for config in [
         Config::in_memory().with_memory_limit(64 * MIB),
         Config::in_memory(),
     ] {
         let db = GrafeoDB::with_config(config).unwrap();
-        db.execute(&format!(
-            "UNWIND range(0, {}) AS i INSERT (:Person {{name: 'Person ' || toString(i), i: i}})",
-            PEOPLE - 1
-        ))
-        .unwrap();
-        db.create_property_index("name").unwrap();
-        db.create_property_index("i").unwrap();
-        // By 2,000 people a statement: one transaction of all 200,000 edges passes 64 MiB.
-        for from in (0..PEOPLE).step_by(2_000) {
-            db.execute(&format!(
-                "MATCH (a:Person) WHERE a.i >= {from} AND a.i < {} UNWIND range(1, 10) AS step \
-                 MATCH (b:Person {{i: (a.i + step) % {PEOPLE}}}) INSERT (a)-[:KNOWS]->(b)",
-                from + 2_000
-            ))
+        let bound = db.memory_usage().reclaim_limit_bytes;
+        let pad = Value::from("b".repeat(3 * bound / PEOPLE).as_str());
+        for from in (0..PEOPLE).step_by(500) {
+            db.execute_with_params(
+                &format!(
+                    "UNWIND range({from}, {}) AS i INSERT \
+                     (:Person {{name: 'Person ' || toString(i), i: i, bio: $pad || toString(i)}})",
+                    from + 499
+                ),
+                params(&[("pad", pad.clone())]),
+            )
             .unwrap();
         }
-        let bound = db.memory_usage().reclaim_limit_bytes;
+        db.create_property_index("name").unwrap();
+        db.create_property_index("i").unwrap();
+        db.execute(&format!(
+            "MATCH (a:Person) UNWIND range(1, 10) AS step \
+             MATCH (b:Person {{i: (a.i + step) % {PEOPLE}}}) INSERT (a)-[:KNOWS]->(b)"
+        ))
+        .unwrap();
         // The grant step: a 64th of the budget, at most 1 MiB; 1 MiB for both budgets here.
         let step = MIB;
+        let mut freed = None;
         for i in 0..PEOPLE {
             db.execute_with_params(
                 "MATCH (p:Person {name: $n}) DETACH DELETE p",
@@ -387,21 +395,26 @@ fn deleted_rows_stay_under_the_bound() {
             )
             .unwrap();
             let usage = db.memory_usage();
+            let waiting = usage.store.reclaimable_bytes;
             assert!(
-                usage.store.reclaimable_bytes <= bound,
-                "statement {i}: {} bytes wait, over the bound of {bound}",
-                usage.store.reclaimable_bytes
+                waiting <= bound,
+                "statement {i}: {waiting} bytes wait, over the bound of {bound}"
             );
-            if i % 1_000 == 999 {
-                let before = usage.total_bytes;
+            // In the second half, so the first half runs up to the bound without a `gc()`.
+            if freed.is_none() && i > PEOPLE / 2 && waiting > bound / 3 {
                 db.gc();
-                let freed = before.saturating_sub(db.memory_usage().total_bytes);
-                assert!(
-                    freed <= bound + step,
-                    "statement {i}: gc() freed {freed} bytes, over the bound {bound} and a step {step}"
+                freed = Some(
+                    usage
+                        .total_bytes
+                        .saturating_sub(db.memory_usage().total_bytes),
                 );
             }
         }
+        let freed = freed.expect("more than a third of the bound waits in the second half");
+        assert!(
+            freed <= bound + step,
+            "gc() freed {freed} bytes, over the bound {bound} and a step {step}"
+        );
     }
 }
 
@@ -597,6 +610,8 @@ fn history_before_a_delete_survives_reclamation() {
 
 #[cfg(feature = "testing-reclaim")]
 mod triggers {
+    use std::sync::Arc;
+
     use super::*;
 
     /// Statement 4: past a 64 KiB bound the commit reclaims inline, and the estimate stays
@@ -616,6 +631,512 @@ mod triggers {
             );
         }
         assert!(db.reclaim_counts().bound > 0, "inline reclamations ran");
+    }
+
+    /// The checkpoints a configuration change writes (change capture turned on, a history
+    /// retention stored) reclaim the waiting rows first, as every checkpoint does.
+    #[cfg(all(feature = "cdc", feature = "wal", feature = "grafeo-file"))]
+    #[test]
+    fn a_configuration_checkpoint_reclaims_every_waiting_row() {
+        use grafeo_engine::HistoryRetention;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = people(
+            Config::persistent(dir.path().join("config.grafeo")).with_reclaim_limit(64 * MIB),
+            120,
+        );
+        let changes: [(&str, &dyn Fn(&GrafeoDB)); 2] = [
+            ("change capture", &|db| db.set_cdc(true).unwrap()),
+            ("history retention", &|db| {
+                db.set_stored_config(
+                    &Config::in_memory().with_history_retention(HistoryRetention::Off),
+                )
+                .unwrap();
+            }),
+        ];
+        for (age, (what, change)) in [30, 50].into_iter().zip(changes) {
+            db.execute(&format!(
+                "MATCH (p:Person) WHERE p.age >= {age} AND p.age < {} DETACH DELETE p",
+                age + 20
+            ))
+            .unwrap();
+            assert!(
+                db.memory_usage().store.reclaimable_rows > 0,
+                "{what}: rows wait"
+            );
+            let before = db.reclaim_counts().checkpoint;
+            change(&db);
+            assert_eq!(db.memory_usage().store.reclaimable_rows, 0, "{what}");
+            assert!(db.reclaim_counts().checkpoint > before, "{what}: reclaimed");
+        }
+    }
+
+    /// A consumer at the operators' priority that counts the times the eviction cycle asks it
+    /// to free memory, and frees nothing.
+    struct OperatorProbe(std::sync::atomic::AtomicUsize);
+
+    impl grafeo_common::memory::buffer::MemoryConsumer for OperatorProbe {
+        fn name(&self) -> &str {
+            "test:operator-probe"
+        }
+
+        fn memory_usage(&self) -> usize {
+            GIB
+        }
+
+        fn eviction_priority(&self) -> u8 {
+            grafeo_common::memory::buffer::priorities::EXECUTION_BUFFERS
+        }
+
+        fn region(&self) -> grafeo_common::memory::buffer::MemoryRegion {
+            grafeo_common::memory::buffer::MemoryRegion::ExecutionBuffers
+        }
+
+        fn evict(&self, _target_bytes: usize) -> usize {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+
+        fn can_evict(&self) -> bool {
+            true
+        }
+
+        fn current_tier(&self) -> grafeo_common::memory::buffer::StorageTier {
+            grafeo_common::memory::buffer::StorageTier::InMemory
+        }
+    }
+
+    /// Statement 6: under memory pressure, waiting rows go first. A write they make room for
+    /// succeeds, and no operator is asked to free memory for it; one larger than everything is
+    /// refused and changes nothing.
+    #[test]
+    fn under_pressure_waiting_rows_go_first() {
+        use grafeo_common::utils::error::ErrorCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let db = GrafeoDB::with_config(
+            Config::in_memory()
+                .with_memory_limit(16 * MIB)
+                .with_reclaim_limit(8 * MIB),
+        )
+        .unwrap();
+        // Held, the reclaim thread leaves the waiting rows to the pressure path.
+        let _held = db.hold_reclaim_task();
+        let batch = |round: usize| {
+            format!(
+                "UNWIND range(1, 500) AS i INSERT (:Fill {{round: {round}, text: '{}'}})",
+                "x".repeat(400)
+            )
+        };
+        let mut round = 0;
+        let refused = loop {
+            match db.execute(&batch(round)) {
+                Ok(_) => round += 1,
+                Err(error) => break error,
+            }
+            assert!(round < 10_000, "the limit never bound");
+        };
+        assert_eq!(refused.error_code(), ErrorCode::StorageFull, "{refused}");
+        // A quarter of the rounds deleted: they wait, under the 8 MiB bound, and hold more
+        // than twice a round, so the first pass of the eviction cycle frees enough.
+        db.execute(&format!(
+            "MATCH (f:Fill) WHERE f.round < {} DELETE f",
+            round / 4
+        ))
+        .unwrap();
+        assert!(db.memory_usage().store.reclaimable_rows > 0, "rows wait");
+        let probe = Arc::new(OperatorProbe(AtomicUsize::new(0)));
+        db.buffer_manager().register_consumer(
+            Arc::clone(&probe) as Arc<dyn grafeo_common::memory::buffer::MemoryConsumer>
+        );
+        let pressure = db.reclaim_counts().pressure;
+        db.execute(&batch(round)).expect("reclamation made room");
+        assert!(
+            db.reclaim_counts().pressure > pressure,
+            "the pressure path ran"
+        );
+        assert_eq!(probe.0.load(Ordering::Relaxed), 0, "no operator was asked");
+        let count = |db: &GrafeoDB| {
+            db.execute("MATCH (f:Fill) RETURN count(f) AS c")
+                .unwrap()
+                .rows()[0][0]
+                .clone()
+        };
+        let held = count(&db);
+        let huge = format!(
+            "UNWIND range(1, 100000) AS i INSERT (:Fill {{text: '{}'}})",
+            "x".repeat(400)
+        );
+        let error = db.execute(&huge).expect_err("larger than all room");
+        assert_eq!(error.error_code(), ErrorCode::StorageFull, "{error}");
+        assert_eq!(count(&db), held, "the refused write changed nothing");
+    }
+
+    /// Past half the bound the reclaim thread takes the waiting rows before a write needs the
+    /// room: the refused batch then succeeds with no reclamation under pressure.
+    #[test]
+    fn the_reclaim_thread_frees_waiting_rows_before_pressure_needs_them() {
+        use grafeo_common::utils::error::ErrorCode;
+
+        let db = GrafeoDB::with_config(
+            Config::in_memory()
+                .with_memory_limit(16 * MIB)
+                .with_reclaim_limit(8 * MIB),
+        )
+        .unwrap();
+        let batch = |round: usize| {
+            format!(
+                "UNWIND range(1, 500) AS i INSERT (:Fill {{round: {round}, text: '{}'}})",
+                "x".repeat(400)
+            )
+        };
+        let mut round = 0;
+        let refused = loop {
+            match db.execute(&batch(round)) {
+                Ok(_) => round += 1,
+                Err(error) => break error,
+            }
+            assert!(round < 10_000, "the limit never bound");
+        };
+        assert_eq!(refused.error_code(), ErrorCode::StorageFull, "{refused}");
+        db.execute(&format!(
+            "MATCH (f:Fill) WHERE f.round < {} DELETE f",
+            round / 4
+        ))
+        .unwrap();
+        wait_for("the thread to reclaim every waiting row", || {
+            db.memory_usage().store.reclaimable_rows == 0
+        });
+        assert!(db.reclaim_counts().task > 0, "on the thread");
+        db.execute(&batch(round)).unwrap();
+        assert_eq!(
+            db.reclaim_counts().pressure,
+            0,
+            "no reclamation under pressure"
+        );
+    }
+
+    /// Deletes people one by one from `from` until more than half of a 64 KiB bound waits, or
+    /// waited and went to a reclamation in the background before the next look; returns the
+    /// next index.
+    fn delete_past_half(db: &GrafeoDB, from: usize) -> usize {
+        let reclaimed = db.reclaim_counts().task;
+        let mut i = from;
+        // The bytes first: a reclamation counts itself before it takes a row.
+        while db.memory_usage().store.reclaimable_bytes <= 32 * KIB
+            && db.reclaim_counts().task == reclaimed
+        {
+            assert!(i < 400, "400 deletes stay under half the bound");
+            db.execute_with_params(
+                "MATCH (p:Person {name: $n}) DETACH DELETE p",
+                params(&[("n", Value::from(name(i).as_str()))]),
+            )
+            .unwrap();
+            i += 1;
+        }
+        i
+    }
+
+    /// Waits until `done` holds, for at most 30 seconds.
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waited 30 s for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Statement 9 (Q2 a): an in-memory database below half the bound starts no thread; past
+    /// it the maintenance thread reclaims (the `task` counter) without an inline reclamation;
+    /// `close()` returns while it is held mid-run.
+    #[test]
+    fn the_maintenance_thread_starts_only_past_half_the_bound() {
+        let db = people(Config::in_memory().with_reclaim_limit(64 * KIB), 400);
+        // The collect runs every few commits: delete until a row waits.
+        let mut i = 0;
+        while db.memory_usage().store.reclaimable_rows == 0 {
+            assert!(i < 100, "100 deletes left no row waiting");
+            db.execute_with_params(
+                "MATCH (p:Person {name: $n}) DETACH DELETE p",
+                params(&[("n", Value::from(name(i).as_str()))]),
+            )
+            .unwrap();
+            i += 1;
+        }
+        assert!(db.memory_usage().store.reclaimable_bytes <= 32 * KIB);
+        assert!(
+            !db.reclaim_thread_started(),
+            "below half the bound: no thread"
+        );
+
+        let held = db.hold_reclaim_task();
+        let next = delete_past_half(&db, i);
+        assert!(db.reclaim_thread_started(), "past half the bound");
+        assert_eq!(db.reclaim_counts().task, 0, "held");
+        drop(held);
+        wait_for("the thread to reclaim every waiting row", || {
+            db.memory_usage().store.reclaimable_rows == 0
+        });
+        assert_eq!(db.reclaim_counts().task, 1, "one wake, one reclamation");
+        assert_eq!(db.reclaim_counts().bound, 0, "no inline reclamation");
+
+        // The full reclamation opened the gate again: past half once more, a second wake.
+        let held = db.hold_reclaim_task();
+        let next = delete_past_half(&db, next);
+        drop(held);
+        wait_for("the second reclamation", || {
+            db.memory_usage().store.reclaimable_rows == 0
+        });
+        assert_eq!(db.reclaim_counts().task, 2, "two wakes");
+        assert_eq!(db.reclaim_counts().bound, 0, "no inline reclamation");
+
+        // Past half again, the thread is held mid-run: `close()` does not wait for it.
+        let _held = db.hold_reclaim_task();
+        delete_past_half(&db, next);
+        let started = std::time::Instant::now();
+        db.close().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "close() stops it"
+        );
+    }
+
+    /// A file database reclaims on its checkpoint thread: no thread of its own.
+    #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+    #[test]
+    fn a_file_database_reclaims_on_its_checkpoint_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = people(
+            Config::persistent(dir.path().join("file.grafeo")).with_reclaim_limit(64 * KIB),
+            400,
+        );
+        delete_past_half(&db, 0);
+        wait_for("the checkpoint thread to reclaim", || {
+            db.reclaim_counts().task > 0
+        });
+        assert_eq!(db.reclaim_counts().bound, 0, "no inline reclamation");
+        assert!(!db.reclaim_thread_started(), "no thread of its own");
+    }
+
+    /// One maintenance thread at a time when the checkpoint triggers change on an open
+    /// database: with none, the reclaim thread takes the waiting rows; turned on, it stops and
+    /// hands its wake to the checkpoint thread; turned off again, the next wake starts it.
+    #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+    #[test]
+    fn the_maintenance_thread_follows_the_checkpoint_triggers() {
+        use grafeo_engine::admin::CheckpointTriggers;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = people(
+            Config::persistent(dir.path().join("triggers.grafeo")).with_reclaim_limit(64 * KIB),
+            400,
+        );
+        let on = db.checkpoint_status().triggers;
+        db.set_checkpoint_triggers(CheckpointTriggers::none())
+            .unwrap();
+        let held = db.hold_reclaim_task();
+        let next = delete_past_half(&db, 0);
+        assert!(
+            db.reclaim_thread_started(),
+            "no triggers: the reclaim thread"
+        );
+
+        db.set_checkpoint_triggers(on).unwrap();
+        assert!(!db.reclaim_thread_started(), "the reclaim thread stopped");
+        wait_for("the checkpoint thread to take the wake over", || {
+            db.memory_usage().store.reclaimable_rows == 0
+        });
+        assert_eq!(db.reclaim_counts().task, 1, "the wake was carried over");
+        drop(held);
+
+        db.set_checkpoint_triggers(CheckpointTriggers::none())
+            .unwrap();
+        assert!(!db.reclaim_thread_started(), "started only by a wake");
+        delete_past_half(&db, next);
+        wait_for("the reclaim thread to start again", || {
+            db.memory_usage().store.reclaimable_rows == 0
+        });
+        assert!(db.reclaim_thread_started());
+        assert_eq!(db.reclaim_counts().task, 2);
+        assert_eq!(db.reclaim_counts().bound, 0, "no inline reclamation");
+    }
+
+    /// The test's side of [`stop_once`].
+    struct Stop {
+        stopped: std::sync::mpsc::Receiver<()>,
+        go: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Stop {
+        /// Waits until the hooked thread stopped, for at most 30 seconds.
+        fn stopped(&self) {
+            self.stopped
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the hook ran within 30 s");
+        }
+
+        /// Lets the hooked thread go on.
+        fn go(&self) {
+            let _ = self.go.send(());
+        }
+    }
+
+    /// A hook that stops its thread the first time it runs, until the test lets it go (or
+    /// for 30 seconds, so a failed test never hangs).
+    fn stop_once() -> (Arc<dyn Fn() + Send + Sync>, Stop) {
+        let (stopped_tx, stopped) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let once = std::sync::atomic::AtomicBool::new(false);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = stopped_tx.send(());
+                let _ = go_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(30));
+            }
+        });
+        (hook, Stop { stopped, go })
+    }
+
+    /// A wake on its way to the reclaim thread when the checkpoint triggers are turned on
+    /// reaches a stopped thread and is lost: the restart asks the ledger again, and the
+    /// checkpoint thread reclaims, before the late wake, which starts no second thread.
+    #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+    #[test]
+    fn a_wake_lost_to_a_trigger_change_goes_to_the_checkpoint_thread() {
+        use grafeo_engine::admin::CheckpointTriggers;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = people(
+            Config::persistent(dir.path().join("lost.grafeo")).with_reclaim_limit(64 * KIB),
+            400,
+        );
+        let on = db.checkpoint_status().triggers;
+        db.set_checkpoint_triggers(CheckpointTriggers::none())
+            .unwrap();
+        let (hook, stop) = stop_once();
+        db.set_reclaim_wake_hook(Some(hook));
+        std::thread::scope(|scope| {
+            let deleting = scope.spawn(|| delete_past_half(&db, 0));
+            // The commit past half holds the reclaim thread's waker, not yet called.
+            stop.stopped();
+            db.set_checkpoint_triggers(on).unwrap();
+            wait_for("the checkpoint thread to reclaim", || {
+                db.memory_usage().store.reclaimable_rows == 0
+            });
+            stop.go();
+            deleting.join().unwrap();
+        });
+        db.set_reclaim_wake_hook(None);
+        assert_eq!(db.memory_usage().store.reclaimable_rows, 0);
+        assert_eq!(db.reclaim_counts().task, 1);
+        assert_eq!(db.reclaim_counts().bound, 0, "no inline reclamation");
+        assert!(
+            !db.reclaim_thread_started(),
+            "the late wake started no thread"
+        );
+    }
+
+    /// Rows a collect leaves while the reclaim thread runs find the gate shut: the
+    /// reclamation, at its end, wakes the thread again for them, with no commit after.
+    #[test]
+    fn rows_left_while_the_thread_reclaims_wake_it_again() {
+        let db = people(Config::in_memory().with_reclaim_limit(64 * KIB), 400);
+        let (hook, stop) = stop_once();
+        db.set_reclaiming_hook(Some(hook));
+        let next = delete_past_half(&db, 0);
+        // The thread is in its reclamation, after its last slice.
+        stop.stopped();
+        delete_past_half(&db, next);
+        stop.go();
+        wait_for("the second reclamation", || {
+            db.memory_usage().store.reclaimable_rows == 0
+        });
+        db.set_reclaiming_hook(None);
+        assert_eq!(db.reclaim_counts().task, 2, "woken again");
+        assert_eq!(db.reclaim_counts().bound, 0, "no inline reclamation");
+    }
+
+    /// A wake whose rows the inline bound took before the thread ran leaves the gate open: the
+    /// next pass past half wakes the thread again, and it reclaims.
+    #[test]
+    fn rows_the_bound_took_before_the_thread_ran_leave_the_wake_gate_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let db = people(Config::in_memory().with_reclaim_limit(64 * KIB), 400);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        db.set_reclaim_wake_hook(Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })));
+        let held = db.hold_reclaim_task();
+        let mut next = delete_past_half(&db, 0);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "past half");
+        while db.reclaim_counts().bound == 0 {
+            assert!(next < 400, "400 deletes stay under the bound");
+            db.execute_with_params(
+                "MATCH (p:Person {name: $n}) DETACH DELETE p",
+                params(&[("n", Value::from(name(next).as_str()))]),
+            )
+            .unwrap();
+            next += 1;
+        }
+        assert_eq!(
+            db.memory_usage().store.reclaimable_rows,
+            0,
+            "the bound took them"
+        );
+
+        delete_past_half(&db, next);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2, "woken again");
+        drop(held);
+        wait_for("the thread to reclaim", || {
+            db.memory_usage().store.reclaimable_rows == 0
+        });
+        db.set_reclaim_wake_hook(None);
+        assert_eq!(db.reclaim_counts().task, 1);
+        assert_eq!(db.reclaim_counts().bound, 1);
+    }
+
+    /// The old versions a transaction held back go once its snapshot expires, with no commit
+    /// after the one that expired it (#713 Q8 for versions in memory; its parts on file follow
+    /// with eviction).
+    #[test]
+    fn the_commit_that_expires_a_snapshot_frees_what_it_held() {
+        let db = people(
+            Config::in_memory().with_snapshot_retention_limit(MIB as u64),
+            400,
+        );
+        let mut reader = db.session();
+        reader.begin_transaction().unwrap();
+        reader.execute("MATCH (p:Person) RETURN count(p)").unwrap();
+        // 400 distinct bios of 1,000 bytes replaced five times: past the 1 MiB the snapshot
+        // may keep.
+        for round in 0..5 {
+            db.execute(&format!(
+                "MATCH (p:Person) SET p.bio = toString(p.i) || '{}'",
+                round.to_string().repeat(1000)
+            ))
+            .unwrap();
+            if round == 1 {
+                assert!(
+                    db.memory_usage().mvcc.node_version_chains_bytes > 256 * KIB,
+                    "kept for the reader"
+                );
+            }
+        }
+        // The collect of the commit that expired the snapshot freed them, on the committing
+        // thread; what the store keeps with no old version is far below what the reader held.
+        assert!(db.memory_usage().mvcc.node_version_chains_bytes <= 64 * KIB);
+        assert!(
+            reader.execute("MATCH (p:Person) RETURN count(p)").is_err(),
+            "the snapshot expired"
+        );
     }
 
     /// A checkpoint reclaims every waiting row before it holds commits off, with commits still

@@ -25,7 +25,7 @@ memory they take drops, in a database file and in memory alike. Every read retur
 returned before, at every point in time a transaction or a time-travel read looks at. A
 column goes back to its decoded form when it is written, until the next `compact()`. A
 column whose earlier values an open transaction may still read stays decoded, and so does
-one its encoded form would not make smaller.
+one whose encoded form would not be smaller.
 
 === "Python"
 

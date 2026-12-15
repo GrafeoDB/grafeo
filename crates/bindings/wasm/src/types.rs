@@ -16,7 +16,8 @@ use wasm_bindgen::prelude::*;
 /// vector (of 32-bit floats, as vectors are stored), a `Uint8Array`
 /// bytes, an RDF/JS term (see [`rdfjs_term`]) that term, a `Map` or a plain
 /// object a map, and a tagged object (`{ $decimal: "1.50" }`,
-/// `{ $date: "2024-01-15" }`, ...) the value it stands for.
+/// `{ $date: "2024-01-15" }`, `{ $point: { x: 1, y: 2 } }`, ...) the value it
+/// stands for.
 ///
 /// # Errors
 ///
@@ -326,6 +327,8 @@ pub fn value_to_js(value: &Value) -> Result<JsValue, JsValue> {
             );
             wrapper.into()
         }
+        // `{ $point: { crs: "wgs-84", longitude, latitude } }`, as parameters take it.
+        Value::Point(point) => value_to_js(&grafeo_bindings_common::json::point_tag(point))?,
         Value::RdfTerm(term) => term_to_js(term)
             .map_err(|error| crate::database_error(grafeo_common::utils::Error::from(error)))?,
         _ => JsValue::from_str(&value.to_string()),

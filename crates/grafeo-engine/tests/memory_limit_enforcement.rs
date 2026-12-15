@@ -138,9 +138,15 @@ fn xfail(spec: &str, issue: &str, body: impl FnOnce()) {
 const ROW_GROUP: usize = 65_536;
 
 /// The dimensions of the spill rows' vectors: 128 bytes each, so one row group's embedding
-/// column is 8 MiB and four groups pass the 32 MiB limit.
+/// column is 8 MiB.
 #[cfg(all(feature = "grafeo-file", feature = "wal"))]
 const DIMENSIONS: usize = 32;
+
+/// One in so many of the spill rows is a `:Blob`, whose embedding the index holds; the others are
+/// `:Draft`s. A spill takes a row group's whole embedding column, whatever the rows' labels, so
+/// the columns fill as with an index on every row, without the time its inserts take.
+#[cfg(all(feature = "grafeo-file", feature = "wal"))]
+const INDEXED_EVERY: usize = 64;
 
 /// A vector of [`DIMENSIONS`] that differs per seed.
 #[cfg(all(feature = "grafeo-file", feature = "wal"))]
@@ -153,8 +159,18 @@ fn small_vector(seed: usize) -> Value {
     Value::Vector((0..DIMENSIONS).map(|i| base + i as f32 / 64.0).collect())
 }
 
-/// Writes `:Blob` nodes `from..to` with an embedding each; the first id written. Panics on a
-/// refused write, naming the row.
+/// The label of row `seed`: see [`INDEXED_EVERY`].
+#[cfg(all(feature = "grafeo-file", feature = "wal"))]
+fn label(seed: usize) -> &'static str {
+    if seed.is_multiple_of(INDEXED_EVERY) {
+        "Blob"
+    } else {
+        "Draft"
+    }
+}
+
+/// Writes the nodes `from..to` with an embedding each; the first id written, a `:Blob` when `from`
+/// is 0. Panics on a refused write, naming the row.
 #[cfg(all(feature = "grafeo-file", feature = "wal"))]
 fn write_blobs(db: &GrafeoDB, from: usize, to: usize) -> grafeo_common::types::NodeId {
     use grafeo_common::types::PropertyKey;
@@ -163,7 +179,7 @@ fn write_blobs(db: &GrafeoDB, from: usize, to: usize) -> grafeo_common::types::N
     for seed in from..to {
         let id = db
             .create_node_with_props(
-                &["Blob"],
+                &[label(seed)],
                 [(PropertyKey::new("embedding"), small_vector(seed))],
             )
             .unwrap_or_else(|error| panic!("row {seed} of {to}: {error}"));
@@ -192,10 +208,10 @@ fn blobs_file(config: Config, index: bool) -> GrafeoDB {
     db
 }
 
-/// The limit at which `rows` blobs (with `index`, a vector index first) load only by spilling
+/// The limit at which `rows` rows (with `index`, a vector index first) load only by spilling
 /// the older row groups' columns: measured on a database without a limit holding the same rows,
 /// what stays granted once every column is spilled (the store and the vector index, which a
-/// spill never frees and which grows with every row), plus 1.1 times one row group's column,
+/// spill never frees and which grows with the rows), plus 1.1 times one row group's column,
 /// plus four grant steps. The newest group (at most one group's column) and the whole index fit
 /// under it; two groups' columns do not.
 #[cfg(all(feature = "grafeo-file", feature = "wal"))]
@@ -213,17 +229,17 @@ fn pressure_limit(dir: &std::path::Path, index: bool, rows: usize) -> usize {
     without_columns + column * 11 / 10 + 4 * step
 }
 
-/// A database file at its limit holding four row groups and a bit of `:Blob` nodes with an
-/// embedding each (with `index`, a vector index on them first), at the [`pressure_limit`] of
-/// those rows: the newest group never spills under pressure, so the writes into groups 1 to 4
-/// complete because the full groups' columns spill. Returns the database, its limit, the first
+/// A database file at its limit holding two row groups and a bit of nodes with an embedding each
+/// (with `index`, a vector index on the `:Blob`s first), at the [`pressure_limit`] of those rows:
+/// the newest group never spills under pressure, so the writes into groups 1 and 2 complete
+/// because the full groups' columns spill. Returns the database, its limit, the first
 /// node's id and the number of rows; panics on a refused write.
 #[cfg(all(feature = "grafeo-file", feature = "wal"))]
 fn spilled_across_row_groups(
     dir: &std::path::Path,
     index: bool,
 ) -> (GrafeoDB, usize, grafeo_common::types::NodeId, usize) {
-    let rows = 4 * ROW_GROUP + 1_000;
+    let rows = 2 * ROW_GROUP + 1_000;
     let limit = pressure_limit(dir, index, rows);
     let path = dir.join("vectors.grafeo");
     let db = blobs_file(Config::persistent(&path).with_memory_limit(limit), index);
@@ -233,7 +249,7 @@ fn spilled_across_row_groups(
 
 /// A database file spills its indexed vectors at its limit instead of failing: rows over
 /// several row groups load under the limit, the spill happened, and every sampled embedding
-/// reads back.
+/// reads back, from the spilled groups and from the newest.
 #[cfg(all(feature = "grafeo-file", feature = "wal", feature = "vector-index"))]
 #[test]
 fn a_persistent_database_spills_vectors_at_its_limit() {
@@ -251,10 +267,10 @@ fn a_persistent_database_spills_vectors_at_its_limit() {
         "{} bytes granted under the limit {limit} and one step of {step}",
         usage.buffer_manager.allocated_bytes
     );
-    for seed in [0, ROW_GROUP + 1, rows / 2, rows - 1] {
+    for seed in [0, ROW_GROUP - 1, ROW_GROUP, rows - 1] {
         let found = db
             .execute_with_params(
-                "MATCH (b:Blob) WHERE b.embedding = $e RETURN count(b)",
+                "MATCH (b) WHERE b.embedding = $e RETURN count(b)",
                 std::iter::once(("e".to_string(), small_vector(seed))).collect(),
             )
             .unwrap();
@@ -287,7 +303,13 @@ fn a_persistent_database_spills_unindexed_vectors_at_its_limit() {
 #[test]
 fn a_write_into_a_spilled_row_group_at_the_limit_succeeds() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _, first, _) = spilled_across_row_groups(dir.path(), true);
+    let (db, limit, first, _) = spilled_across_row_groups(dir.path(), true);
+    let granted = db.memory_usage().buffer_manager.allocated_bytes;
+    let column = ROW_GROUP * DIMENSIONS * size_of::<f32>();
+    assert!(
+        granted + column > limit,
+        "no room to load the spilled column back: {granted} of {limit} bytes granted"
+    );
     db.set_node_property(first, "embedding", small_vector(1_000_000))
         .unwrap();
     db.close().unwrap();
@@ -317,7 +339,7 @@ fn vectors_only_in_the_newest_row_group_are_refused_not_spilled() {
     let mut refusal = None;
     while written < 60_000 {
         match db.create_node_with_props(
-            &["Blob"],
+            &[label(written)],
             [(PropertyKey::new("embedding"), small_vector(written))],
         ) {
             Ok(_) => written += 1,
@@ -335,7 +357,7 @@ fn vectors_only_in_the_newest_row_group_are_refused_not_spilled() {
     );
     let count = i64::try_from(written).unwrap();
     assert_eq!(
-        db.execute("MATCH (b:Blob) RETURN count(b)").unwrap().rows(),
+        db.execute("MATCH (b) RETURN count(b)").unwrap().rows(),
         [[Value::Int64(count)]],
         "the refused write left nothing"
     );

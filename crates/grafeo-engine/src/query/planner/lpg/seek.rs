@@ -737,7 +737,7 @@ impl super::Planner {
                     .map(|(i, name)| (name.clone(), i))
                     .collect();
                 Ok(ExpressionPredicate::new(
-                    self.convert_expression(expr)?,
+                    self.convert_predicate(expr)?,
                     variable_columns,
                     Arc::clone(&store),
                     self.read_view(),

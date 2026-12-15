@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use arcstr::ArcStr;
 use grafeo_common::types::rdf::Term;
-use grafeo_common::types::{Decimal, HashableValue, LogicalType, TemporalComparison, Value};
+use grafeo_common::types::{
+    Decimal, EdgeId, HashableValue, LogicalType, NodeId, TemporalComparison, Value,
+};
 
-use super::{Operator, OperatorError, OperatorResult};
+use super::{IdKind, Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::{
     ColumnTypes, DEFAULT_CHUNK_SIZE, DataChunkBuilder, copied_column_types,
 };
@@ -65,6 +67,11 @@ pub enum HashKey {
     Decimal(Decimal),
     /// RDF term key, by term identity (SPARQL `sameTerm`).
     Term(Arc<Term>),
+    /// A node, by id: from a node column or a node reference alike, and
+    /// never meeting the edge with the same id.
+    Node(u64),
+    /// An edge, by id, as [`Node`](Self::Node) is a node.
+    Edge(u64),
 }
 
 impl Ord for HashKey {
@@ -91,6 +98,11 @@ impl Ord for HashKey {
             (HashKey::Decimal(a), HashKey::Decimal(b)) => a.cmp(b),
             (HashKey::Decimal(_), _) => Ordering::Less,
             (_, HashKey::Decimal(_)) => Ordering::Greater,
+            (HashKey::Node(a), HashKey::Node(b)) | (HashKey::Edge(a), HashKey::Edge(b)) => a.cmp(b),
+            (HashKey::Node(_), _) => Ordering::Less,
+            (_, HashKey::Node(_)) => Ordering::Greater,
+            (HashKey::Edge(_), _) => Ordering::Less,
+            (_, HashKey::Edge(_)) => Ordering::Greater,
             // Equal only for the same term, as `Eq`
             (HashKey::Term(a), HashKey::Term(b)) => grafeo_common::types::sparql_order(a, b),
         }
@@ -179,13 +191,34 @@ impl HashKey {
             Value::Decimal(decimal) => HashKey::Decimal(*decimal),
             // Term identity: two terms join only when they are the same term.
             Value::RdfTerm(term) => HashKey::Term(Arc::clone(term)),
+            // Kind, then id, as a node or edge column keys: node n and edge n
+            // never meet.
+            Value::NodeRef(id) => HashKey::Node(id.as_u64()),
+            Value::EdgeRef(id) => HashKey::Edge(id.as_u64()),
+            // By system and coordinate bits: a point's zeros are normalized,
+            // so equal points have equal bits.
+            Value::Point(point) => HashKey::Composite(vec![
+                HashKey::Int64(i64::from(point.srid())),
+                HashKey::Int64(point.x().to_bits().cast_signed()),
+                HashKey::Int64(point.y().to_bits().cast_signed()),
+                HashKey::Int64(point.z().unwrap_or(0.0).to_bits().cast_signed()),
+            ]),
             _ => HashKey::Null,
         }
     }
 
     /// Creates a hash key from a column value at a given row.
     pub fn from_column(column: &ValueVector, row: usize) -> Option<Self> {
-        column.get_value(row).map(|v| Self::from_value(&v))
+        // A node or edge column keys by kind, as a reference does.
+        match column.data_type() {
+            LogicalType::Node if !column.is_null(row) => {
+                column.get_node_id(row).map(|id| HashKey::Node(id.as_u64()))
+            }
+            LogicalType::Edge if !column.is_null(row) => {
+                column.get_edge_id(row).map(|id| HashKey::Edge(id.as_u64()))
+            }
+            _ => column.get_value(row).map(|v| Self::from_value(&v)),
+        }
     }
 
     /// The key of `value` for a join on `=` (see
@@ -217,6 +250,11 @@ impl HashKey {
             // this `f64`.
             Value::Int64(i) => Self::number_key(*i as f64),
             Value::Float64(f) => Self::number_key(*f),
+            // `=` meets a node or an edge with its id (an id column holds
+            // integers), and `=` itself keeps node n and edge n apart.
+            Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id)) => {
+                return key(&Value::Int64(id.cast_signed()));
+            }
             // A decimal equals the integer and the float of its value.
             Value::Decimal(d) => Self::number_key(d.to_f64()),
             // A string equals only itself, never the number it spells.
@@ -620,6 +658,37 @@ impl HashJoinOperator {
         }
     }
 
+    /// Refuses a probe row that holds anything but a node or an edge where a
+    /// key of the build side is one, so that a pattern joined on a variable
+    /// of the row (an item of a list of nodes, edges and values) refuses what
+    /// a pattern that starts from it refuses (see [`super::node_at`]). A null
+    /// matches nothing, as any null key. Keys by value equality are no pattern's.
+    fn check_probe_elements(&self, chunk: &DataChunk) -> Result<(), OperatorError> {
+        if self.keys != KeyMatch::Exact {
+            return Ok(());
+        }
+        for (&probe, &build) in self.probe_keys.iter().zip(&self.build_keys) {
+            let needed = match self.build_types.types().get(build) {
+                Some(LogicalType::Node) => IdKind::Node,
+                Some(LogicalType::Edge) => IdKind::Edge,
+                _ => continue,
+            };
+            let Some(column) = chunk.column(probe) else {
+                continue;
+            };
+            if super::id_kind(column) == Some(needed) {
+                continue;
+            }
+            for row in chunk.selected_indices() {
+                match needed {
+                    IdKind::Node => super::node_at(column, row).map(drop)?,
+                    IdKind::Edge => super::edge_at(column, row).map(drop)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Produces an output row from a probe row and build row.
     fn produce_output_row(
         &self,
@@ -640,11 +709,7 @@ impl HashJoinOperator {
                 .column_mut(col_idx)
                 .ok_or_else(|| OperatorError::ColumnNotFound(format!("output column {col_idx}")))?;
 
-            if let Some(value) = src_col.get_value(probe_row) {
-                dst_col.push_value(value);
-            } else {
-                dst_col.push_value(Value::Null);
-            }
+            src_col.copy_row_to(probe_row, dst_col);
         }
 
         // Copy build side columns
@@ -664,11 +729,7 @@ impl HashJoinOperator {
                                 ))
                             })?;
 
-                    if let Some(value) = src_col.get_value(row) {
-                        dst_col.push_value(value);
-                    } else {
-                        dst_col.push_value(Value::Null);
-                    }
+                    src_col.copy_row_to(row, dst_col);
                 }
             }
             _ => {
@@ -707,6 +768,7 @@ impl HashJoinOperator {
             ProbeInput::ReadFirst(None) | ProbeInput::Streamed => self.probe_side.next()?,
         };
         if let Some(ref c) = chunk {
+            self.check_probe_elements(c)?;
             // Initialize match tracking for outer joins
             if matches!(self.join_type, JoinType::Left | JoinType::Full) {
                 self.probe_matched = vec![false; c.row_count()];
@@ -755,11 +817,7 @@ impl HashJoinOperator {
                             chunk.column(col_idx),
                             builder.column_mut(probe_col_count + col_idx),
                         ) {
-                            if let Some(value) = src_col.get_value(self.unmatched_row_idx) {
-                                dst_col.push_value(value);
-                            } else {
-                                dst_col.push_value(Value::Null);
-                            }
+                            src_col.copy_row_to(self.unmatched_row_idx, dst_col);
                         }
                     }
 
@@ -888,9 +946,8 @@ impl Operator for HashJoinOperator {
                                 for col_idx in 0..probe_chunk.column_count() {
                                     if let (Some(src_col), Some(dst_col)) =
                                         (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                        && let Some(value) = src_col.get_value(probe_row)
                                     {
-                                        dst_col.push_value(value);
+                                        src_col.copy_row_to(probe_row, dst_col);
                                     }
                                 }
                                 builder.advance_row();
@@ -904,9 +961,8 @@ impl Operator for HashJoinOperator {
                                 for col_idx in 0..probe_chunk.column_count() {
                                     if let (Some(src_col), Some(dst_col)) =
                                         (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                        && let Some(value) = src_col.get_value(probe_row)
                                     {
-                                        dst_col.push_value(value);
+                                        src_col.copy_row_to(probe_row, dst_col);
                                     }
                                 }
                                 builder.advance_row();
@@ -920,9 +976,8 @@ impl Operator for HashJoinOperator {
                             for col_idx in 0..width {
                                 if let (Some(src_col), Some(dst_col)) =
                                     (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                    && let Some(value) = src_col.get_value(probe_row)
                                 {
-                                    dst_col.push_value(value);
+                                    src_col.copy_row_to(probe_row, dst_col);
                                 }
                             }
                             if let Some(mark) = builder.column_mut(width) {
@@ -1361,11 +1416,7 @@ impl NestedLoopJoinOperator {
             if let (Some(src), Some(dst)) =
                 (left_chunk.column(col_idx), builder.column_mut(col_idx))
             {
-                if let Some(val) = src.get_value(left_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(left_row, dst);
             }
         }
 
@@ -1376,11 +1427,7 @@ impl NestedLoopJoinOperator {
                 right_chunk.column(col_idx),
                 builder.column_mut(left_col_count + col_idx),
             ) {
-                if let Some(val) = src.get_value(right_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(right_row, dst);
             }
         }
 
@@ -1400,11 +1447,7 @@ impl NestedLoopJoinOperator {
             if let (Some(src), Some(dst)) =
                 (left_chunk.column(col_idx), builder.column_mut(col_idx))
             {
-                if let Some(val) = src.get_value(left_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(left_row, dst);
             }
         }
 
@@ -1914,6 +1957,121 @@ mod tests {
         assert!(join.next().unwrap().is_none());
     }
 
+    /// A build side whose first rows hold nulls where later ones hold a node
+    /// and an edge gives that node and that edge, not their ids as integers,
+    /// in a hash join, as its unmatched rows, and in a nested loop join.
+    #[test]
+    fn a_join_keeps_the_elements_after_a_batch_of_nulls() {
+        use grafeo_common::types::{EdgeId, NodeId};
+
+        let build = || {
+            let mut nulls =
+                DataChunkBuilder::new(&[LogicalType::Int64, LogicalType::Any, LogicalType::Any]);
+            nulls.column_mut(0).unwrap().push_int64(1);
+            nulls.column_mut(1).unwrap().push_value(Value::Null);
+            nulls.column_mut(2).unwrap().push_value(Value::Null);
+            nulls.advance_row();
+            let mut elements =
+                DataChunkBuilder::new(&[LogicalType::Int64, LogicalType::Node, LogicalType::Edge]);
+            elements.column_mut(0).unwrap().push_int64(2);
+            elements.column_mut(1).unwrap().push_node_id(NodeId::new(7));
+            elements.column_mut(2).unwrap().push_edge_id(EdgeId::new(7));
+            elements.advance_row();
+            Box::new(MockOperator::new(vec![nulls.finish(), elements.finish()]))
+        };
+        let probe = |key: i64| {
+            let mut probe = DataChunkBuilder::new(&[LogicalType::Int64]);
+            probe.column_mut(0).unwrap().push_int64(key);
+            probe.advance_row();
+            Box::new(MockOperator::new(vec![probe.finish()]))
+        };
+        let schema = || vec![LogicalType::Any; 4];
+        let hash = |key, join_type| {
+            HashJoinOperator::new(probe(key), build(), vec![0], vec![0], join_type, schema())
+        };
+        let joins: [(&str, Box<dyn Operator>); 3] = [
+            ("hash", Box::new(hash(2, JoinType::Inner))),
+            ("unmatched", Box::new(hash(1, JoinType::Right))),
+            (
+                "nested loop",
+                Box::new(NestedLoopJoinOperator::new(
+                    probe(2),
+                    build(),
+                    None,
+                    JoinType::Cross,
+                    schema(),
+                )),
+            ),
+        ];
+        for (name, mut join) in joins {
+            let mut elements = Vec::new();
+            while let Some(chunk) = join.next().unwrap() {
+                for row in chunk.selected_indices() {
+                    let node = chunk.column(2).unwrap().get_node_id(row);
+                    let edge = chunk.column(3).unwrap().get_edge_id(row);
+                    elements.extend(node.zip(edge));
+                }
+            }
+            assert_eq!(elements, [(NodeId::new(7), EdgeId::new(7))], "{name}");
+        }
+    }
+
+    /// A probe key that is no node where the build side's key is one is
+    /// refused (22G12), a null matches nothing, and a node reference matches.
+    #[test]
+    fn a_probe_key_of_another_kind_is_refused() {
+        use grafeo_common::types::{EdgeId, NodeId};
+
+        let join = |join_type, probe: Value| {
+            let columns = if matches!(join_type, JoinType::Semi | JoinType::Anti) {
+                1
+            } else {
+                2
+            };
+            let schema = vec![LogicalType::Any; columns];
+            let mut left = DataChunkBuilder::new(&[LogicalType::Any]);
+            left.column_mut(0).unwrap().push_value(probe);
+            left.advance_row();
+            let mut right = DataChunkBuilder::new(&[LogicalType::Node]);
+            right.column_mut(0).unwrap().push_node_id(NodeId::new(3));
+            right.advance_row();
+            HashJoinOperator::new(
+                Box::new(MockOperator::new(vec![left.finish()])),
+                Box::new(MockOperator::new(vec![right.finish()])),
+                vec![0],
+                vec![0],
+                join_type,
+                schema,
+            )
+            .next()
+            .map(|chunk| chunk.map_or(0, |chunk| chunk.row_count()))
+        };
+        for join_type in [
+            JoinType::Semi,
+            JoinType::Anti,
+            JoinType::Inner,
+            JoinType::Left,
+        ] {
+            for value in [
+                Value::Int64(3),
+                Value::EdgeRef(EdgeId::new(3)),
+                Value::from("a"),
+            ] {
+                let error = join(join_type, value.clone()).unwrap_err().to_string();
+                assert!(
+                    error.contains("a node is needed here"),
+                    "{join_type:?} {value:?}: {error}"
+                );
+            }
+        }
+        assert_eq!(
+            join(JoinType::Semi, Value::NodeRef(NodeId::new(3))).unwrap(),
+            1
+        );
+        assert_eq!(join(JoinType::Semi, Value::Null).unwrap(), 0);
+        assert_eq!(join(JoinType::Anti, Value::Null).unwrap(), 1);
+    }
+
     /// A semi-join returns its probe rows in their own types.
     #[test]
     fn a_semi_join_keeps_the_probe_types() {
@@ -2039,6 +2197,31 @@ mod tests {
     }
 
     #[test]
+    fn test_hash_key_from_point_keys_system_and_coordinates() {
+        use grafeo_common::types::{Crs, Point};
+        let key = |point: Point| HashKey::from_value(&Value::Point(point));
+        let cartesian = |x: f64, y: f64| Point::cartesian(x, y).unwrap();
+        assert_eq!(key(cartesian(-0.0, 1.0)), key(cartesian(0.0, 1.0)));
+        assert_ne!(key(cartesian(0.0, 1.0)), HashKey::Null);
+        assert_ne!(key(cartesian(0.0, 1.0)), key(cartesian(1.0, 0.0)));
+        assert_ne!(
+            key(cartesian(0.0, 1.0)),
+            key(Point::wgs84(0.0, 1.0).unwrap())
+        );
+        assert_ne!(
+            key(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(2.0)).unwrap()),
+            key(Point::new(Crs::Cartesian3d, 0.0, 1.0, Some(3.0)).unwrap())
+        );
+        // The `=` key agrees: equal points share it, others do not.
+        let equality = |point: Point| HashKey::for_equality(&Value::Point(point)).unwrap();
+        assert_eq!(
+            equality(cartesian(-0.0, 1.0)),
+            equality(cartesian(0.0, 1.0))
+        );
+        assert_ne!(equality(cartesian(0.0, 1.0)), equality(cartesian(0.0, 2.0)));
+    }
+
+    #[test]
     fn test_hash_key_from_rdf_term() {
         let key = |term: Term| HashKey::from_value(&Value::RdfTerm(Arc::new(term)));
         assert_eq!(
@@ -2070,6 +2253,31 @@ mod tests {
     /// A decimal key is its value, apart from integers and floats: `1.50`
     /// meets `1.5`, not `2.5`, and no decimal is a NULL key (which an inner
     /// join skips and an outer join matches with every NULL).
+    /// A node or edge reference is keyed by kind and id, as a node or edge
+    /// column is: it meets only the same node or edge, and is no NULL key.
+    #[test]
+    fn a_node_or_edge_reference_keys_as_its_column_does() {
+        let node = |id| HashKey::from_value(&Value::NodeRef(NodeId::new(id)));
+        let edge = |id| HashKey::from_value(&Value::EdgeRef(EdgeId::new(id)));
+        assert_eq!(node(3), node(3));
+        assert_ne!(node(3), node(4));
+        assert_ne!(node(3), edge(3));
+        assert_ne!(node(3), HashKey::Int64(3));
+        assert_ne!(node(3), HashKey::Null);
+        assert_ne!(edge(3), HashKey::Null);
+        let mut nodes = ValueVector::with_type(LogicalType::Node);
+        nodes.push_node_id(NodeId::new(3));
+        let mut edges = ValueVector::with_type(LogicalType::Edge);
+        edges.push_edge_id(EdgeId::new(3));
+        assert_eq!(HashKey::from_column(&nodes, 0), Some(node(3)));
+        assert_eq!(HashKey::from_column(&edges, 0), Some(edge(3)));
+        // `=` meets a reference and its id, as an id column holds it.
+        assert_eq!(
+            HashKey::for_equality(&Value::NodeRef(NodeId::new(3))),
+            HashKey::for_equality(&Value::Int64(3))
+        );
+    }
+
     #[test]
     fn test_hash_key_from_decimal() {
         let key = |text: &str| HashKey::from_value(&Value::Decimal(Decimal::parse(text).unwrap()));

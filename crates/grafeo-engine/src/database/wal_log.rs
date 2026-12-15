@@ -294,7 +294,13 @@ pub(crate) fn write_commit<'a>(
     if !TransactionChanges::records_a_change(Some(changes), schema) {
         return Ok((commit, None));
     }
-    let mut group = match wal.begin_group(transaction_id) {
+    // A group that may hold a point goes into a segment flagged for it.
+    let begun = if changes.read(ChangeSet::holds_point) {
+        wal.begin_point_group(transaction_id)
+    } else {
+        wal.begin_group(transaction_id)
+    };
+    let mut group = match begun {
         Ok(group) => group,
         Err(error) => {
             commit.abort();

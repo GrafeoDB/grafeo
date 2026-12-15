@@ -44,7 +44,7 @@ use super::term::{Literal, Term};
 use super::triple::Triple;
 use crate::graph::Direction;
 use crate::graph::lpg::{Edge, Node};
-use crate::graph::traits::{GraphStore, Labels, list_self_loops_once};
+use crate::graph::traits::{GraphStore, IdCursor, Labels, list_self_loops_once};
 use crate::statistics::{EdgeTypeStatistics, LabelStatistics, Statistics};
 use arcstr::ArcStr;
 use grafeo_common::types::{EdgeId, EpochId, NodeId, PropertyKey, ReadView, Value};
@@ -380,6 +380,41 @@ impl GraphStore for RdfGraphStoreAdapter {
             .collect())
     }
 
+    // The nodes are the ids below the count, so a page reads `want` of them
+    // with one of `labels` (any for none) and no list of the rest.
+    fn node_ids_after(
+        &self,
+        labels: &[&str],
+        _view: ReadView,
+        cursor: &mut IdCursor,
+        want: usize,
+        into: &mut Vec<NodeId>,
+    ) -> Result<()> {
+        let end = cursor
+            .end
+            .get_or_insert(NodeId::new(self.node_to_term.len() as u64))
+            .as_u64();
+        let end = usize::try_from(end).unwrap_or(usize::MAX);
+        let start = cursor.after.map_or(0, |id| {
+            usize::try_from(id.as_u64()).map_or(usize::MAX, |index| index.saturating_add(1))
+        });
+        let from = into.len();
+        let mut scanned = None;
+        for (index, names) in self.node_labels.iter().enumerate().take(end).skip(start) {
+            if into.len() - from >= want.max(1) {
+                break;
+            }
+            scanned = Some(index);
+            if labels.is_empty() || names.iter().any(|name| labels.contains(&name.as_str())) {
+                into.push(NodeId::new(index as u64));
+            }
+        }
+        if let Some(last) = scanned {
+            cursor.after = Some(NodeId::new(last as u64));
+        }
+        Ok(())
+    }
+
     fn node_count(&self, _view: ReadView) -> Result<usize> {
         Ok(self.node_to_term.len())
     }
@@ -531,6 +566,36 @@ mod tests {
 
     fn rdf_type() -> Term {
         Term::iri(RDF_TYPE)
+    }
+
+    /// A paged scan lists what the whole lists list, at most `want` ids a
+    /// page, for no label, one label and two.
+    #[test]
+    fn a_paged_scan_lists_what_the_whole_lists_list() {
+        use crate::graph::traits::paged_node_ids;
+
+        let store = RdfStore::new();
+        for index in 0..10 {
+            let class = if index % 3 == 0 { "Person" } else { "Agent" };
+            store.insert(Triple::new(
+                ex(&format!("city{index}")),
+                rdf_type(),
+                foaf(class),
+            ));
+        }
+        let adapter = RdfGraphStoreAdapter::new(&store);
+        let view = ReadView::latest();
+        for labels in [&[][..], &["Person"], &["Agent", "Person"], &["Missing"]] {
+            let (ids, pages) = paged_node_ids(&adapter, labels, 2);
+            let whole = match labels {
+                [] => adapter.node_ids(view),
+                [label] => adapter.nodes_by_label(label, view),
+                labels => adapter.nodes_with_any_label(labels, view),
+            }
+            .unwrap();
+            assert_eq!(ids, whole, "{labels:?}");
+            assert!(pages.iter().all(|&page| page <= 2), "{labels:?}: {pages:?}");
+        }
     }
 
     #[test]

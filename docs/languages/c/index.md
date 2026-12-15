@@ -148,6 +148,10 @@ All `grafeo_open*` functions return `NULL` on error. A handle lives until `grafe
 - `grafeo_free_database` frees the handle and closes the database first if it is still open, without reporting an error there: call `grafeo_close` first to see one. A graph handle (`grafeo_graph`) keeps the database open until it is freed too.
 - Call `grafeo_free_database` exactly once per handle and use no handle after it: as with `free()`, a second call is undefined behavior. Both accept `NULL` and ignore it.
 
+## Thread Stack Size
+
+A statement at the nesting limits needs up to 640 KiB of stack while it is parsed, planned and run. Call Grafeo from a thread with at least that much: the main thread has more, but some platforms give a thread the application creates less by default. On a smaller stack a deeply nested statement can overflow the stack instead of failing with the limit's error. The same holds for the Go, Dart and C# packages, which call this library.
+
 ## Query Execution
 
 All query functions return a `GrafeoResult*` pointer, or `NULL` on error.
@@ -237,6 +241,10 @@ the same type. The temporal tags:
 | `$date` | `DATE` | `2024-01-15`, with a leading minus for a year before year 0 |
 | `$time` | `TIME` | `14:30:00`, `14:30:00.123456789`, and for a time with an offset `Z` or `+HH:MM` after it |
 | `$duration` | `DURATION` | ISO 8601: `P1Y2M3DT4H5M6.5S`, `-P1D`, `PT0S`; months, days and the rest are kept apart |
+
+A point (Experimental, new in 0.6.4) travels as `{"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude":
+52.3676}}`. Its `crs` is `wgs-84`, `wgs-84-3d` (with a `height`), `cartesian` (with `x` and `y`) or `cartesian-3d`
+(with `x`, `y` and `z`). A `$point` tag whose content makes no point, such as a latitude of 91, is a map.
 
 A SPARQL result's JSON holds each IRI, blank node and literal in the `$term` tag, around the term form of the SPARQL
 1.1 Query Results JSON format: `{"$term": {"type": "uri", "value": "http://ex.org/apple"}}`, `{"$term": {"type":
@@ -636,8 +644,8 @@ Requires the `cdc` feature.
 ```c
 /* Stores the setting with the database: a reopen has it as it was. Stored on,
  * it keeps the WAL for the durable change feed (read by the Rust API only in
- * 0.6.4) up to the retention limit; turned off, that WAL goes at the next
- * checkpoint. */
+ * 0.6.4) up to the retention limit; turned off, the next checkpoint drops
+ * that WAL unless a backup cursor still keeps it (up to the same limit). */
 GrafeoStatus grafeo_set_cdc(GrafeoDatabase* db, bool enabled);
 bool grafeo_is_cdc_enabled(GrafeoDatabase* db);
 /* Deprecated since 0.6.4, removed in 0.7.0: changes the setting for this open only. */

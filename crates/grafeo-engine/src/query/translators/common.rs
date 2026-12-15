@@ -782,32 +782,32 @@ pub(crate) struct PathHop {
     pub segment: Option<String>,
 }
 
-/// `[id(variable)]`, or `[]` when `variable` is null: the hop of a
+/// `[variable]`, or `[]` when `variable` is null: the hop of a
 /// questioned edge (`->?`) that matched nothing has a null edge and node, and
 /// the path leaves the hop out. (A list literal keeps a null item, so the
 /// null is tested here.)
 #[cfg(any(feature = "gql", feature = "cypher", test))]
-pub(crate) fn id_list(variable: &str) -> LogicalExpression {
-    let id = LogicalExpression::Id(variable.to_string());
+pub(crate) fn element_list(variable: &str) -> LogicalExpression {
+    let element = LogicalExpression::Variable(variable.to_string());
     LogicalExpression::Case {
         operand: None,
         when_clauses: vec![(
             LogicalExpression::Unary {
                 op: crate::query::plan::UnaryOp::IsNull,
-                operand: Box::new(id.clone()),
+                operand: Box::new(element.clone()),
             },
             LogicalExpression::List(Vec::new()),
         )],
-        else_clause: Some(Box::new(LogicalExpression::List(vec![id]))),
+        else_clause: Some(Box::new(LogicalExpression::List(vec![element]))),
     }
 }
 
-/// The ids of the nodes of the path that starts at `source` and takes `hops`,
+/// The nodes of the path that starts at `source` and takes `hops`,
 /// as one list. A hop that is missing (a questioned edge, `->?`, that
-/// matched nothing) is left out (see [`id_list`]).
+/// matched nothing) is left out (see [`element_list`]).
 #[cfg(any(feature = "gql", feature = "cypher"))]
-fn path_node_ids(source: &str, hops: &[PathHop]) -> LogicalExpression {
-    let mut parts = vec![id_list(source)];
+fn path_nodes(source: &str, hops: &[PathHop]) -> LogicalExpression {
+    let mut parts = vec![element_list(source)];
     for hop in hops {
         parts.push(match &hop.segment {
             // The first node of a segment is the last node of the hop before
@@ -817,21 +817,21 @@ fn path_node_ids(source: &str, hops: &[PathHop]) -> LogicalExpression {
                     "_path_nodes_{segment}"
                 ))],
             ),
-            None => id_list(&hop.target),
+            None => element_list(&hop.target),
         });
     }
     concatenation(parts)
 }
 
-/// The ids of the edges of the path that takes `hops`, as one list (a
-/// missing hop left out, see [`path_node_ids`]).
+/// The edges of the path that takes `hops`, as one list (a
+/// missing hop left out, see [`path_nodes`]).
 #[cfg(any(feature = "gql", feature = "cypher"))]
-pub(crate) fn path_edge_ids(hops: &[PathHop]) -> LogicalExpression {
+pub(crate) fn path_edges(hops: &[PathHop]) -> LogicalExpression {
     concatenation(
         hops.iter()
             .map(|hop| match &hop.segment {
                 Some(segment) => LogicalExpression::Variable(format!("_path_edges_{segment}")),
-                None => id_list(&hop.edge),
+                None => element_list(&hop.edge),
             })
             .collect(),
     )
@@ -857,7 +857,7 @@ fn concatenation(parts: Vec<LogicalExpression>) -> LogicalExpression {
 pub(crate) fn whole_path(source: &str, hops: &[PathHop]) -> LogicalExpression {
     LogicalExpression::builtin(
         BuiltinFunction::Path,
-        vec![path_node_ids(source, hops), path_edge_ids(hops)],
+        vec![path_nodes(source, hops), path_edges(hops)],
     )
 }
 
@@ -880,10 +880,10 @@ pub(crate) fn bind_whole_path(
     };
     LogicalOperator::Project(crate::query::plan::ProjectOp {
         projections: vec![
-            projection(path_node_ids(source, hops), format!("_path_nodes_{alias}")),
-            projection(path_edge_ids(hops), format!("_path_edges_{alias}")),
+            projection(path_nodes(source, hops), format!("_path_nodes_{alias}")),
+            projection(path_edges(hops), format!("_path_edges_{alias}")),
             projection(
-                LogicalExpression::builtin(BuiltinFunction::Size, vec![path_edge_ids(hops)]),
+                LogicalExpression::builtin(BuiltinFunction::Size, vec![path_edges(hops)]),
                 format!("_path_length_{alias}"),
             ),
             projection(whole_path(source, hops), alias.to_string()),
@@ -989,21 +989,21 @@ impl EdgeOccurrence {
                 .any(|edge_type| other.types.contains(edge_type))
     }
 
-    /// The ids of the edges the pattern binds, as a list. An edge that
+    /// The edges the pattern binds, as a list. An edge that
     /// matched nothing (GQL's questioned edge, `->?`) is null and binds no
-    /// edge: an empty list (see [`id_list`]).
-    fn edge_ids(&self) -> LogicalExpression {
+    /// edge: an empty list (see [`element_list`]).
+    fn edge_list(&self) -> LogicalExpression {
         if self.group {
             LogicalExpression::Variable(self.variable.clone())
         } else {
-            id_list(&self.variable)
+            element_list(&self.variable)
         }
     }
 
     /// The condition that the single edges this pattern and `other` bind
     /// differ: `id(e1) <> id(e2)`, a comparison per row with no list built.
     /// A pattern that may leave its edge null (see [`Self::may_be_null`])
-    /// also passes the row when it does, as an empty list of ids would.
+    /// also passes the row when it does, as an empty list would.
     fn differs_from(&self, other: &Self) -> LogicalExpression {
         let id = |edge: &Self| LogicalExpression::Id(edge.variable.clone());
         let differ = LogicalExpression::Binary {
@@ -1061,7 +1061,7 @@ pub(crate) fn edges_to_compare(edges: &[EdgeOccurrence], lone_groups: bool) -> V
 }
 
 /// The most single edge patterns [`different_edges`] compares pair by pair:
-/// 28 comparisons, each cheaper than building a list of ids per row.
+/// 28 comparisons, each cheaper than building a list per row.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 const PAIRWISE_EDGES: usize = 8;
 
@@ -1074,7 +1074,7 @@ const PAIRWISE_EDGES: usize = 8;
 /// [`EdgeOccurrence::differs_from`]): no list per row. A larger group, whose
 /// pairs grow with the square of its size, and a group with a group
 /// variable, which needs the list of its edges, check `all_different` over
-/// the ids of all its patterns.
+/// the edges of all its patterns.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) fn different_edges(
     edges: &[EdgeOccurrence],
@@ -1088,7 +1088,7 @@ pub(crate) fn different_edges(
                 vec![concatenation(
                     members
                         .iter()
-                        .map(|&index| edges[index].edge_ids())
+                        .map(|&index| edges[index].edge_list())
                         .collect(),
                 )],
             ));
@@ -1254,10 +1254,10 @@ pub(crate) fn map_access(base: LogicalExpression, key: &str) -> Result<LogicalEx
     })
 }
 
-/// Whether an expression can evaluate to a map, a node or an edge: a
+/// Whether an expression can evaluate to a map, a node, an edge or a point: a
 /// variable, a parameter, a property, a map literal or projection,
 /// `properties(...)`, `startNode(r)` and `endNode(r)`, the first or last item
-/// of a list (`head`, `last`), or a key or element of one of those (or of a
+/// of a list (`head`, `last`), `point(...)`, or a key or element of one of those (or of a
 /// list literal, or of a list of nodes or edges such as `nodes(p)`).
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 fn can_be_map(expr: &LogicalExpression) -> bool {
@@ -1279,6 +1279,7 @@ fn can_be_map(expr: &LogicalExpression) -> bool {
                     | BuiltinFunction::EndNode
                     | BuiltinFunction::Head
                     | BuiltinFunction::Last
+                    | BuiltinFunction::Point
             )
         ),
         _ => false,
@@ -1887,7 +1888,6 @@ pub(crate) fn push_set_property(
     variable: &str,
     property: String,
     value: LogicalExpression,
-    is_edge: bool,
 ) -> LogicalOperator {
     let constant = |value: &LogicalExpression| {
         matches!(
@@ -1899,7 +1899,6 @@ pub(crate) fn push_set_property(
         LogicalOperator::SetProperty(mut set)
             if constant(&value)
                 && set.variable == variable
-                && set.is_edge == is_edge
                 && !set.replace
                 && set
                     .properties
@@ -1913,7 +1912,6 @@ pub(crate) fn push_set_property(
             variable: variable.to_string(),
             properties: vec![(property, value)],
             replace: false,
-            is_edge,
             input: Box::new(plan),
         }),
     }

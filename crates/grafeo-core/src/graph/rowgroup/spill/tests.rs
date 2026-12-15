@@ -282,7 +282,19 @@ fn string_and_mixed_columns_spill_and_read_back_exact() {
         assert_eq!(report.spilled_groups, 2, "{key}: {report:?}");
     }
     assert_eq!(files.written(), 4);
-    for id in [0, 63, 64, 4_099, ROWS_PER_GROUP + 3].map(NodeId::new) {
+    // Every kind of note (see `note_of`) in the first group, and an integer and none in the second.
+    for id in [
+        0,
+        1,
+        2,
+        63,
+        64,
+        4_099,
+        ROWS_PER_GROUP + 1,
+        ROWS_PER_GROUP + 3,
+    ]
+    .map(NodeId::new)
+    {
         let raw = id.as_u64();
         let name = ["Alix", "Gus", "Vincent", "Jules", "Mia"][(raw % 5) as usize];
         assert_eq!(

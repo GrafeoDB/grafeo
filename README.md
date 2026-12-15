@@ -39,7 +39,7 @@ Grafeo supports both **Labeled Property Graph (LPG)** and **Resource Description
 - **Dual data model support**: LPG and RDF with optimized storage for each
 - **Multi-language queries**: GQL, Cypher, Gremlin, GraphQL, SPARQL and SQL/PGQ
 - Embeddable with zero external dependencies: no JVM, no Docker, no external processes
-- **Multi-language bindings**: Python (PyO3), Node.js/TypeScript (napi-rs), Go (CGO), C (FFI), C# (.NET 8 P/Invoke), Dart (dart:ffi), WebAssembly (wasm-bindgen)
+- **Multi-language bindings**: Python (PyO3), Node.js/TypeScript (napi-rs), Go (CGO), C (FFI), C# (.NET 10 P/Invoke), Dart (dart:ffi), WebAssembly (wasm-bindgen)
 - In-memory and persistent storage modes
 - MVCC transactions with snapshot isolation
 
@@ -164,6 +164,22 @@ cargo add grafeo --features embed                            # ONNX embeddings (
 
 The default build includes the write-ahead log (since 0.6.4), so a commit survives a crash, as in the Python, Node.js, C, C#, Dart and Go packages. See [Installation](https://docs.grafeo.dev/get-started/install/).
 
+### Python
+
+```bash
+uv add grafeo
+# or with pip
+pip install grafeo
+```
+
+With CLI support:
+
+```bash
+uv add grafeo[cli]
+# or with pip
+pip install grafeo[cli]
+```
+
 ### Node.js / TypeScript
 
 ```bash
@@ -193,23 +209,7 @@ dotnet add package Grafeo
 ```yaml
 # pubspec.yaml
 dependencies:
-  grafeo: ^0.6.3
-```
-
-### Python
-
-```bash
-pip install grafeo
-# or with uv
-uv add grafeo
-```
-
-With CLI support:
-
-```bash
-pip install grafeo[cli]
-# or with uv
-uv add grafeo[cli]
+  grafeo: ^0.6.4
 ```
 
 ## Quick Start
@@ -459,6 +459,16 @@ Thank you to the people who supported Grafeo's development:
 
 - [**Thibaut Mélen**](https://github.com/ThibautMelen)
 - [**Mintactus**](https://github.com/Mintactus)
+
+[CodSpeed](https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=grafeodb) sponsors Grafeo's performance testing through its open source program:
+
+<a href="https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=grafeodb">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://codspeed.io/codspeed-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://codspeed.io/codspeed-logo-light.svg">
+    <img alt="CodSpeed logo" src="https://codspeed.io/codspeed-logo-light.svg" width="400">
+  </picture>
+</a>
 
 ## Acknowledgments
 

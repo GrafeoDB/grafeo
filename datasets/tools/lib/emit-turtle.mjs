@@ -99,9 +99,9 @@ export function turtleObject(o) {
 }
 
 /**
- * The data as subject blocks, in output order: one per node, one block of plain edge triples, then one per
- * qualified resource (an edge with properties). A block is `{subject, cls, pairs}`; the plain block has
- * `cls` null and its `triples` as `[subject, predicate, object]`.
+ * The data in output order, as `{nodes, plain, qualified}`: `nodes` has one block per node, `plain` the edge
+ * triples as `[subject, predicate, object]`, and `qualified` one block per qualified resource (an edge with
+ * properties). A block is `{subject, cls, pairs}`.
  * @param {import('./validate.mjs').Source} source
  */
 export function rdfData(source) {

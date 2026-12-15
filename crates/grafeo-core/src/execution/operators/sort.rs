@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use grafeo_common::types::{TemporalComparison, Value};
+use grafeo_common::types::TemporalComparison;
 
 use super::value_utils::compare_sort_values_under;
 use super::{Operator, OperatorError, OperatorResult};
@@ -199,10 +199,10 @@ impl SortOperator {
 
                 let val_a = chunk_a
                     .column(key.column)
-                    .and_then(|c| c.get_value(a.row_index));
+                    .and_then(|c| c.kept_value(a.row_index));
                 let val_b = chunk_b
                     .column(key.column)
-                    .and_then(|c| c.get_value(b.row_index));
+                    .and_then(|c| c.kept_value(b.row_index));
 
                 let cmp = compare_sort_values_under(
                     val_a.as_ref(),
@@ -249,11 +249,7 @@ impl Operator for SortOperator {
                 if let (Some(src_col), Some(dst_col)) =
                     (source_chunk.column(col_idx), builder.column_mut(col_idx))
                 {
-                    if let Some(value) = src_col.get_value(row_ref.row_index) {
-                        dst_col.push_value(value);
-                    } else {
-                        dst_col.push_value(Value::Null);
-                    }
+                    src_col.copy_row_to(row_ref.row_index, dst_col);
                 }
             }
 
@@ -293,7 +289,7 @@ impl Operator for SortOperator {
 mod tests {
     use super::*;
     use crate::execution::chunk::DataChunkBuilder;
-    use grafeo_common::types::LogicalType;
+    use grafeo_common::types::{LogicalType, Value};
 
     struct MockOperator {
         chunks: Vec<DataChunk>,

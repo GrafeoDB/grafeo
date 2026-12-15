@@ -186,33 +186,29 @@ impl ValueVector {
 
     /// Pushes a node ID (see the type for a value that does not fit).
     pub fn push_node_id(&mut self, value: NodeId) {
-        // A generic vector keeps an ID as its bits in an i64, which
-        // `get_node_id` casts back to the same u64.
-        let id = Value::Int64(value.as_u64().cast_signed());
+        // Outside a node column the ID says that it is a node's.
         match &mut self.data {
             VectorData::NodeId(vec) => vec.push(value),
-            VectorData::Generic(vec) => vec.push(id),
-            _ => self.push_unfit(id),
+            VectorData::Generic(vec) => vec.push(Value::NodeRef(value)),
+            _ => self.push_unfit(Value::NodeRef(value)),
         }
         self.len += 1;
     }
 
     /// Pushes an edge ID (see the type for a value that does not fit).
     pub fn push_edge_id(&mut self, value: EdgeId) {
-        // As in `push_node_id`: the ID's bits, which `get_edge_id` reads back.
-        let id = Value::Int64(value.as_u64().cast_signed());
         match &mut self.data {
             VectorData::EdgeId(vec) => vec.push(value),
-            VectorData::Generic(vec) => vec.push(id),
-            _ => self.push_unfit(id),
+            VectorData::Generic(vec) => vec.push(Value::EdgeRef(value)),
+            _ => self.push_unfit(Value::EdgeRef(value)),
         }
         self.len += 1;
     }
 
     /// Stores `value`, which does not fit this vector's typed storage, by
     /// turning the vector generic: every value so far is kept as a [`Value`]
-    /// (nulls stay null) and the type becomes [`LogicalType::Any`]. The
-    /// caller counts the row.
+    /// (nulls stay null, a node or edge is its reference) and the type becomes
+    /// [`LogicalType::Any`]. The caller counts the row.
     ///
     /// # Panics
     ///
@@ -226,7 +222,7 @@ impl ValueVector {
             self.data_type
         );
         let mut values: Vec<Value> = (0..self.len)
-            .map(|row| self.get_value(row).unwrap_or(Value::Null))
+            .map(|row| self.kept_value(row).unwrap_or(Value::Null))
             .collect();
         values.push(value);
         self.data = VectorData::Generic(values);
@@ -264,6 +260,8 @@ impl ValueVector {
             // reason: ID encoding: i64 <-> u64 round-trip
             #[allow(clippy::cast_sign_loss)]
             (VectorData::EdgeId(vec), Value::Int64(i)) => vec.push(EdgeId::new(i as u64)),
+            (VectorData::NodeId(vec), Value::NodeRef(id)) => vec.push(id),
+            (VectorData::EdgeId(vec), Value::EdgeRef(id)) => vec.push(id),
             (VectorData::Generic(vec), value) => vec.push(value),
             (_, value) => self.push_unfit(value),
         }
@@ -330,11 +328,16 @@ impl ValueVector {
         }
         match &self.data {
             VectorData::NodeId(vec) => vec.get(index).copied(),
-            // Handle Generic vectors that contain node IDs stored as Int64
+            // A node reference (never an edge reference with the same id), or
+            // a node id stored as Int64 in a column the plan typed as nodes:
+            // an integer anywhere else is a value, never read as an id.
             VectorData::Generic(vec) => match vec.get(index) {
                 // reason: ID encoding: i64 <-> u64 round-trip
                 #[allow(clippy::cast_sign_loss)]
-                Some(Value::Int64(i)) => Some(NodeId::new(*i as u64)),
+                Some(Value::Int64(i)) if self.data_type == LogicalType::Node => {
+                    Some(NodeId::new(*i as u64))
+                }
+                Some(Value::NodeRef(id)) => Some(*id),
                 _ => None,
             },
             _ => None,
@@ -349,14 +352,29 @@ impl ValueVector {
         }
         match &self.data {
             VectorData::EdgeId(vec) => vec.get(index).copied(),
-            // Handle Generic vectors that contain edge IDs stored as Int64
+            // An edge reference (never a node reference with the same id), or
+            // an edge id stored as Int64 in a column the plan typed as edges,
+            // as for nodes in `get_node_id`.
             VectorData::Generic(vec) => match vec.get(index) {
                 // reason: ID encoding: i64 <-> u64 round-trip
                 #[allow(clippy::cast_sign_loss)]
-                Some(Value::Int64(i)) => Some(EdgeId::new(*i as u64)),
+                Some(Value::Int64(i)) if self.data_type == LogicalType::Edge => {
+                    Some(EdgeId::new(*i as u64))
+                }
+                Some(Value::EdgeRef(id)) => Some(*id),
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Whether a [kept value](Self::kept_value) of the column is a node or edge
+    /// reference or holds one (see [`Value::holds_reference`]), read in place.
+    pub(crate) fn holds_reference(&self) -> bool {
+        match &self.data {
+            VectorData::Generic(values) => values.iter().any(Value::holds_reference),
+            VectorData::NodeId(_) | VectorData::EdgeId(_) => true,
+            _ => false,
         }
     }
 
@@ -396,6 +414,19 @@ impl ValueVector {
                 }
                 value.clone()
             }),
+        }
+    }
+
+    /// The value at `index` to keep outside this column (a row of a sort, a
+    /// group's key): a node or edge of an ID column as its reference, so the
+    /// column it goes to next holds that node or edge whatever its type is,
+    /// where [`get_value`](Self::get_value) gives the ID as an integer.
+    #[must_use]
+    pub fn kept_value(&self, index: usize) -> Option<Value> {
+        match &self.data {
+            VectorData::NodeId(_) => self.get_node_id(index).map(Value::NodeRef),
+            VectorData::EdgeId(_) => self.get_edge_id(index).map(Value::EdgeRef),
+            _ => self.get_value(index),
         }
     }
 
@@ -735,6 +766,32 @@ mod tests {
         assert_eq!(vec.get_node_id(0), Some(NodeId::new(3)));
         assert_eq!(vec.get_value(1), Some(Value::String("Amsterdam".into())));
         assert_eq!(vec.get_node_id(1), None, "a string is no node");
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "does not fit"))]
+    fn a_string_between_the_edges_of_an_edge_column_is_no_edge() {
+        let mut vec = ValueVector::with_type(LogicalType::Edge);
+        vec.push_edge_id(EdgeId::new(3));
+        vec.push_value(Value::String("Prague".into()));
+        vec.push_edge_id(EdgeId::new(4));
+        let edges: Vec<_> = (0..vec.len()).map(|row| vec.get_edge_id(row)).collect();
+        assert_eq!(edges, [Some(EdgeId::new(3)), None, Some(EdgeId::new(4))]);
+        assert_eq!(vec.get_value(1), Some(Value::String("Prague".into())));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "does not fit"))]
+    fn a_node_in_an_edge_column_leaves_the_edges_edges() {
+        let mut vec = ValueVector::with_type(LogicalType::Edge);
+        vec.push_edge_id(EdgeId::new(3));
+        vec.push_value(Value::Null);
+        vec.push_value(Value::NodeRef(NodeId::new(3)));
+        assert_eq!(vec.get_edge_id(0), Some(EdgeId::new(3)));
+        assert_eq!(vec.get_node_id(0), None, "an edge is no node");
+        assert_eq!(vec.get_value(1), Some(Value::Null), "a null stays null");
+        assert_eq!(vec.get_node_id(2), Some(NodeId::new(3)));
+        assert_eq!(vec.get_edge_id(2), None, "a node is no edge");
     }
 
     #[test]

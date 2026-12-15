@@ -1,30 +1,30 @@
 //! Runs a test's code inside a commit or a checkpoint, to check what other
 //! threads can do meanwhile: right after a commit's epoch is assigned
-//! ([`after_next_commit_epoch`]), once its WAL group is written and the
+//! (`after_next_commit_epoch`), once its WAL group is written and the
 //! commit lock released but before it is synced and published
-//! ([`after_next_commit_written`]), once its versions are stamped but before
-//! its events are reported ([`after_next_commit_stamped`]), once its events
+//! (`after_next_commit_written`), once its versions are stamped but before
+//! its events are reported (`after_next_commit_stamped`), once its events
 //! are reported but before the commit is complete
-//! ([`after_next_commit_logged`]), inside a checkpoint once it reclaimed
+//! (`after_next_commit_logged`), inside a checkpoint once it reclaimed
 //! deleted rows and before it holds commits off
-//! ([`before_next_checkpoint_hold`]), inside a checkpoint while it holds
-//! commits off, before it writes its image ([`during_next_checkpoint`]),
+//! (`before_next_checkpoint_hold`), inside a checkpoint while it holds
+//! commits off, before it writes its image (`during_next_checkpoint`),
 //! inside a checkpoint once it let commits go on again and wrote its first
 //! row group's chunks, while it writes the rest
-//! ([`during_next_checkpoint_write`]), or
+//! (`during_next_checkpoint_write`), or
 //! inside a change outside any commit (a schema statement, a graph command, an
 //! RDF update, a direct write, a direct graph or index call, an import or an
 //! RDF batch insert) once it holds commits off and before it changes anything
-//! ([`during_next_held_change`]), or after a backend write has been applied
-//! and recorded ([`after_next_data_write`]), at a step of the next RDF
-//! commit's apply under the dataset guard ([`during_next_rdf_apply`]), or
+//! (`during_next_held_change`), or after a backend write has been applied
+//! and recorded (`after_next_data_write`), at a step of the next RDF
+//! commit's apply under the dataset guard (`during_next_rdf_apply`), or
 //! while the next RDF load builds the write set that the transactions open
-//! across it check their commits against ([`during_next_load_writes`]), or
+//! across it check their commits against (`during_next_load_writes`), or
 //! once a GraphQL query over RDF has resolved its names and before it runs
-//! ([`after_next_graphql_names`]).
-//! [`fail_next_change_record`]
+//! (`after_next_graphql_names`).
+//! `fail_next_change_record`
 //! makes the recording of a direct write's change fail.
-//! [`checkpoints_started`] counts the checkpoints started on a database
+//! `checkpoints_started` counts the checkpoints started on a database
 //! file, from any thread (the engine calls [`count_checkpoint`]).
 //!
 //! With the `testing-statement-injection` feature, the `run_*` functions run
@@ -548,7 +548,7 @@ mod inner {
 pub use inner::*;
 
 /// A step of an RDF commit's apply, all while it holds the dataset's apply
-/// guard (see [`during_next_rdf_apply`]).
+/// guard (see `during_next_rdf_apply`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RdfApplyStep {
     /// The guard is taken; nothing is applied yet.

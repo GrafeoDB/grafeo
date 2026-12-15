@@ -366,6 +366,10 @@ fn exists_over_an_ungrouped_variable_still_runs() {
     );
     assert_eq!(columns, ["type", "named", "unnamed"]);
     assert_eq!(rows.len(), 2, "{rows:?}");
+    // `?s` is not bound in a group, so the pattern matches any named subject.
+    for row in &rows {
+        assert_eq!(row[1..], ["true", "false"], "{rows:?}");
+    }
 }
 
 /// A blank node of the pattern is no variable of the query: a grouped

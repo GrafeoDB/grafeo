@@ -55,13 +55,15 @@
 //! ```no_run
 //! # #[cfg(feature = "vector-index")]
 //! # {
-//! use grafeo_core::index::vector::{HnswIndex, HnswConfig, DistanceMetric, VectorAccessor};
+//! use grafeo_core::index::vector::{
+//!     DistanceMetric, HnswConfig, HnswIndex, VectorAccessor, VectorIndexBuilder,
+//! };
 //! use grafeo_common::types::NodeId;
 //! use std::sync::Arc;
 //! use std::collections::HashMap;
 //!
 //! let config = HnswConfig::new(384, DistanceMetric::Cosine);
-//! let index = HnswIndex::new(config);
+//! let mut builder = VectorIndexBuilder::new(HnswIndex::new(config));
 //!
 //! // Build an accessor backed by a HashMap
 //! let mut map: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
@@ -69,8 +71,9 @@
 //! map.insert(NodeId::new(1), embedding.clone());
 //! let accessor = |id: NodeId| -> Option<Arc<[f32]>> { map.get(&id).cloned() };
 //!
-//! // Insert vectors (requires accessor for neighbor lookups)
-//! index.insert(NodeId::new(1), &embedding, &accessor);
+//! // Insert vectors while building (the accessor reads the neighbors')
+//! builder.insert(NodeId::new(1), &embedding, &accessor);
+//! let index = builder.finish();
 //!
 //! // Search (O(log n))
 //! let query = vec![0.15f32; 384];
@@ -218,7 +221,7 @@ impl VectorIndexKind {
     /// led to it (see [`HnswIndex::remove`]).
     ///
     /// The accessor reads the vectors of those nodes.
-    pub fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
+    pub(crate) fn remove(&self, id: NodeId, accessor: &impl VectorAccessor) -> bool {
         match self {
             Self::Hnsw(idx) => idx.remove(id, accessor),
             Self::Quantized(idx) => idx.remove(id, accessor),
@@ -229,7 +232,7 @@ impl VectorIndexKind {
     ///
     /// The accessor reads the other members' vectors (neighbor distances,
     /// and a quantizer's training).
-    pub fn insert(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
+    pub(crate) fn insert(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
         match self {
             Self::Hnsw(idx) => idx.insert(id, vector, accessor),
             Self::Quantized(idx) => idx.insert(id, vector, accessor),
@@ -408,7 +411,7 @@ impl VectorIndexKind {
     }
 
     /// Restore topology from a snapshot.
-    pub fn restore_topology(
+    pub(crate) fn restore_topology(
         &self,
         entry_point: Option<NodeId>,
         max_level: usize,
@@ -443,7 +446,12 @@ impl VectorIndexKind {
 
     /// Starts restoring a topology node by node (see
     /// [`HnswIndex::begin_restore`]).
-    pub fn begin_restore(&self, entry_point: Option<NodeId>, max_level: usize, node_count: usize) {
+    pub(crate) fn begin_restore(
+        &self,
+        entry_point: Option<NodeId>,
+        max_level: usize,
+        node_count: usize,
+    ) {
         match self {
             Self::Hnsw(idx) => idx.begin_restore(entry_point, max_level, node_count),
             Self::Quantized(idx) => idx.begin_restore(entry_point, max_level, node_count),
@@ -453,7 +461,7 @@ impl VectorIndexKind {
     /// Restores one node of a topology begun with
     /// [`begin_restore`](Self::begin_restore) (see
     /// [`HnswIndex::restore_node`]).
-    pub fn restore_node(&self, id: NodeId, layers: Vec<Vec<NodeId>>) {
+    pub(crate) fn restore_node(&self, id: NodeId, layers: Vec<Vec<NodeId>>) {
         match self {
             Self::Hnsw(idx) => idx.restore_node(id, layers),
             Self::Quantized(idx) => idx.restore_node(id, layers),
@@ -537,6 +545,39 @@ impl From<HnswIndex> for VectorIndexKind {
 impl From<QuantizedHnswIndex> for VectorIndexKind {
     fn from(idx: QuantizedHnswIndex) -> Self {
         Self::Quantized(idx)
+    }
+}
+
+/// A vector index being built: the builder alone holds it, so only it
+/// inserts, until [`finish`](Self::finish) gives the index to register (for
+/// example with `RowGroupStore::add_vector_index`). An index the store holds
+/// changes only through the store's writes: [`VectorIndexKind`],
+/// [`HnswIndex`] and [`QuantizedHnswIndex`] have no public mutator.
+#[cfg(feature = "vector-index")]
+pub struct VectorIndexBuilder {
+    index: VectorIndexKind,
+}
+
+#[cfg(feature = "vector-index")]
+impl VectorIndexBuilder {
+    /// A builder of `index`, a new index of either kind.
+    #[must_use]
+    pub fn new(index: impl Into<VectorIndexKind>) -> Self {
+        Self {
+            index: index.into(),
+        }
+    }
+
+    /// Inserts `vector` as node `id`'s. The accessor reads the other
+    /// members' vectors (neighbor distances, and a quantizer's training).
+    pub fn insert(&mut self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
+        self.index.insert(id, vector, accessor);
+    }
+
+    /// The index built, to register.
+    #[must_use]
+    pub fn finish(self) -> VectorIndexKind {
+        self.index
     }
 }
 
@@ -773,6 +814,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A builder fills the index it alone holds, of either kind, and
+    /// `finish` gives it back with every member it inserted.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn a_builder_fills_its_index_and_finish_gives_it_back() {
+        use std::sync::Arc;
+        let vectors: Vec<Arc<[f32]>> = (0..40u8)
+            .map(|i| Arc::from([f32::from(i), 1.0, f32::from(i % 7)].as_slice()))
+            .collect();
+        let accessor = |id: NodeId| vectors.get(usize::try_from(id.as_u64()).ok()?).cloned();
+        let config = || HnswConfig::new(3, DistanceMetric::Euclidean);
+        for kind in [
+            VectorIndexKind::Hnsw(HnswIndex::with_seed(config(), 7)),
+            VectorIndexKind::Quantized(QuantizedHnswIndex::new(config(), QuantizationType::Scalar)),
+        ] {
+            let mut builder = VectorIndexBuilder::new(kind);
+            for (id, vector) in vectors.iter().enumerate() {
+                builder.insert(NodeId::new(id as u64), vector, &accessor);
+            }
+            let index = builder.finish();
+            assert_eq!(index.len(), 40);
+            assert!((0..40).all(|id| index.contains(NodeId::new(id))));
+            assert_eq!(
+                index.search(&[3.0, 1.0, 3.0], 1, &accessor)[0].0,
+                NodeId::new(3)
+            );
+        }
+    }
 
     #[test]
     fn test_vector_config_default() {

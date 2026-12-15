@@ -101,6 +101,9 @@ impl super::Open {
                 if cfg!(feature = "cdc") {
                     f.push("cdc".into());
                 }
+                if cfg!(feature = "spatial") {
+                    f.push("spatial".into());
+                }
                 f
             },
         })

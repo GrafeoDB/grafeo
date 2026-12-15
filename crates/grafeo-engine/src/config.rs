@@ -262,8 +262,9 @@ pub enum SpillLimit {
 /// [`Config::with_reclaim_limit`]).
 ///
 /// A delete takes a row out of every reader's view at its commit; the row's
-/// values, labels, edges and index entries wait for a reclamation: at a
-/// commit once they hold more than this, at every checkpoint, and on
+/// values, labels, edges and index entries wait for a reclamation: in the
+/// background once they hold more than half of this, at a commit once they
+/// hold more than this, at every checkpoint, and on
 /// [`GrafeoDB::gc`](crate::GrafeoDB::gc) and
 /// [`GrafeoDB::compact`](crate::GrafeoDB::compact). Results never depend on
 /// when that happens. Per open, never stored in the database file.

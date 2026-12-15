@@ -2,7 +2,7 @@
 
 use crate::execution::chunk::{ColumnTypes, DataChunk};
 use crate::execution::operators::OperatorError;
-use crate::execution::operators::accumulator::{AggregateExpr, AggregateState, RowKey};
+use crate::execution::operators::accumulator::{AggregateExpr, AggregateState, RowKey, operand};
 use crate::execution::operators::aggregate::GrowingStates;
 use crate::execution::pipeline::{ChunkSizeHint, PushOperator, Sink};
 #[cfg(feature = "spill")]
@@ -30,20 +30,14 @@ fn update_accumulator(
 ) {
     // Bivariate set functions (COVAR, CORR, REGR_*) need two column values
     if expr.column2.is_some() {
-        let y_val = expr
-            .column
-            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row)));
-        let x_val = expr
-            .column2
-            .and_then(|col| chunk.column(col).and_then(|c| c.get_value(row)));
+        let y_val = expr.column.and_then(|col| operand(chunk, col, row));
+        let x_val = expr.column2.and_then(|col| operand(chunk, col, row));
         acc.update_bivariate(y_val, x_val);
         return;
     }
 
     if let Some(col) = expr.column {
-        // An operand: a missing value is a null too, not a row to count.
-        let val = chunk.column(col).and_then(|c| c.get_value(row));
-        acc.update_under(Some(val.unwrap_or(Value::Null)), expr.temporal);
+        acc.update_operand(expr, operand(chunk, col, row));
     } else {
         // COUNT(*)
         acc.update_under(None, expr.temporal);

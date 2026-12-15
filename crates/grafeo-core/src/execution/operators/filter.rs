@@ -27,6 +27,9 @@ use regex_lite as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[cfg(feature = "spatial")]
+mod spatial;
+
 /// Extracts a required integer field from a temporal constructor map.
 ///
 /// Returns `Some(value)` when the key is present and holds a valid integer
@@ -733,6 +736,7 @@ fn binary_text(left: &Value, op: BinaryFilterOp, right: &Value) -> String {
         BinaryFilterOp::Mul => "*",
         BinaryFilterOp::Div => "/",
         BinaryFilterOp::Mod => "%",
+        BinaryFilterOp::Concat => "||",
         other => return format!("{other:?}({left}, {right})"),
     };
     format!("{left} {symbol} {right}")
@@ -777,7 +781,7 @@ fn list_position(len: usize, index: i64) -> Option<usize> {
 /// duration: invalid value type (22G12, see [`wrong_kinds`]).
 fn sign_of_a_non_number(sign: char, value: &Value) -> OperatorError {
     OperatorError::wrong_kind(format!(
-        "unary {sign} takes a number or a duration, got a {} value: {sign}{value}",
+        "unary {sign} takes a number or a duration, not a value of type {}: {sign}{value}",
         value.type_name()
     ))
 }
@@ -1360,6 +1364,10 @@ pub enum BinaryFilterOp {
     Like,
     /// String concatenation (||).
     Concat,
+    /// The node or edge a pattern meets (the left variable) is the one a variable bound before
+    /// (the right) holds: a value, or an element of the other kind, is refused (22G12), and a
+    /// null meets nothing.
+    SameElement,
 }
 
 /// Unary operators for filter expressions.
@@ -1562,6 +1570,81 @@ impl ExpressionPredicate {
         }
     }
 
+    /// Whether the row holds, for the pattern variable `name`, anything but a
+    /// node (an edge, for `edge`) or a null: a reference of the other kind or
+    /// a value, which is recorded as an operand of the wrong kind (22G12) by
+    /// the check of [`node_at`](super::node_at) and [`edge_at`](super::edge_at).
+    fn refused_reference(&self, name: &str, edge: bool, chunk: &DataChunk, row: usize) -> bool {
+        let Some(column) = self
+            .variable_columns
+            .get(name)
+            .and_then(|&index| chunk.column(index))
+        else {
+            return false;
+        };
+        let checked = if edge {
+            super::edge_at(column, row).map(|_| ())
+        } else {
+            super::node_at(column, row).map(|_| ())
+        };
+        match checked {
+            Ok(()) => false,
+            Err(error) => {
+                self.errors.record(error);
+                true
+            }
+        }
+    }
+
+    /// Whether the element `fresh` a pattern met is the one `bound` holds (see
+    /// [`BinaryFilterOp::SameElement`]): `bound` is read as an element of the kind of `fresh`.
+    fn same_element_again(
+        &self,
+        fresh: &FilterExpression,
+        bound: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        let column = |variable: &FilterExpression| match variable {
+            FilterExpression::Variable(name) => chunk.column(*self.variable_columns.get(name)?),
+            _ => None,
+        };
+        let (fresh, bound) = (column(fresh)?, column(bound)?);
+        let same = if super::id_kind(fresh) == Some(super::IdKind::Edge) {
+            super::edge_at(bound, row).map(|id| Some(id? == fresh.get_edge_id(row)?))
+        } else {
+            super::node_at(bound, row).map(|id| Some(id? == fresh.get_node_id(row)?))
+        };
+        match same {
+            Ok(same) => Some(same.map_or(Value::Null, Value::Bool)),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// The element the SAME or ALL_DIFFERENT argument `arg` holds in the row:
+    /// its id and whether it is an edge; `None` for anything but a variable
+    /// holding a node or an edge.
+    fn element_at(
+        &self,
+        arg: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<(u64, bool)> {
+        let FilterExpression::Variable(var) = arg else {
+            return None;
+        };
+        let column = chunk.column(*self.variable_columns.get(var)?)?;
+        Some(match column.data_type() {
+            LogicalType::Node => (column.get_node_id(row)?.0, false),
+            LogicalType::Edge => (column.get_edge_id(row)?.0, true),
+            _ => match column.get_value(row)? {
+                Value::NodeRef(id) => (id.0, false),
+                Value::EdgeRef(id) => (id.0, true),
+                _ => return None,
+            },
+        })
+    }
+
     /// The nodes this query sees, its transaction's own included.
     fn visible_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.seen(self.store.node_ids(self.view), Vec::new())
@@ -1584,9 +1667,22 @@ impl ExpressionPredicate {
         row: usize,
         limit: usize,
     ) -> usize {
+        if [(pattern.start, false), (pattern.end, false)]
+            .into_iter()
+            // A variable-length pattern binds its edge variable to a list.
+            .chain(
+                pattern
+                    .edge
+                    .filter(|_| !matches!(pattern.hops, Hops::Path(_)))
+                    .map(|edge| (edge, true)),
+            )
+            .any(|(name, edge)| self.refused_reference(name, edge, chunk, row))
+        {
+            return 0;
+        }
         let (start, end) = match (
-            self.bound(pattern.start, chunk, row, ValueVector::get_node_id),
-            self.bound(pattern.end, chunk, row, ValueVector::get_node_id),
+            self.bound(pattern.start, chunk, row, checked_node),
+            self.bound(pattern.end, chunk, row, checked_node),
         ) {
             (Bound::Null, _) | (_, Bound::Null) => return 0,
             (start, end) => (start.node(), end.node()),
@@ -1594,9 +1690,10 @@ impl ExpressionPredicate {
         if let Hops::Path(max_hops) = pattern.hops {
             return usize::from(self.path_exists(pattern, chunk, row, start, end, max_hops));
         }
-        match pattern.edge.map_or(Bound::No, |name| {
-            self.bound(name, chunk, row, ValueVector::get_edge_id)
-        }) {
+        match pattern
+            .edge
+            .map_or(Bound::No, |name| self.bound(name, chunk, row, checked_edge))
+        {
             Bound::Null => return 0,
             Bound::To(edge) => {
                 return self
@@ -1842,8 +1939,27 @@ impl ExpressionPredicate {
         }
     }
 
+    /// What `expr` yields at `row` holds, as [`shape`](Self::shape) says it, or
+    /// for a value whose type is lost (an item of a list in a column of any
+    /// value) the references in it.
+    fn shape_of_value(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> LogicalType {
+        match self.shape(expr, chunk, row) {
+            LogicalType::Any => self
+                .eval_expr(expr, chunk, row)
+                .map_or(LogicalType::Any, |value| {
+                    super::project::reference_shape(&value)
+                }),
+            known => known,
+        }
+    }
+
     /// The ID `expr` yields at `row` when it yields a `kind` (a node or an
-    /// edge) by its [`shape`](Self::shape).
+    /// edge), see [`shape_of_value`](Self::shape_of_value).
     fn entity_id(
         &self,
         expr: &FilterExpression,
@@ -1851,11 +1967,13 @@ impl ExpressionPredicate {
         chunk: &DataChunk,
         row: usize,
     ) -> Option<u64> {
-        if self.shape(expr, chunk, row) != *kind {
+        if self.shape_of_value(expr, chunk, row) != *kind {
             return None;
         }
         match self.eval_expr(expr, chunk, row)? {
             Value::Int64(id) => u64::try_from(id).ok(),
+            Value::NodeRef(id) => Some(id.as_u64()),
+            Value::EdgeRef(id) => Some(id.as_u64()),
             _ => None,
         }
     }
@@ -1873,7 +1991,7 @@ impl ExpressionPredicate {
     }
 
     /// [`eval_at`](Self::eval_at), and which part of the expression the
-    /// value came from when it is a CASE, a `coalesce`, an index or a `+`
+    /// value came from when it is a CASE, a `coalesce`, an index, a `+` or a `||`
     /// (see [`ChosenPart`]); each part is evaluated once, as `eval_at` does.
     ///
     /// # Errors
@@ -1992,7 +2110,7 @@ impl ExpressionPredicate {
             FilterExpression::Literal(v) => Some(v.clone()),
             FilterExpression::Variable(name) => {
                 let col_idx = *self.variable_columns.get(name)?;
-                chunk.column(col_idx)?.get_value(row)
+                chunk.column(col_idx)?.kept_value(row)
             }
             FilterExpression::Property { variable, property } => {
                 let col_idx = *self.variable_columns.get(variable)?;
@@ -2021,8 +2139,8 @@ impl ExpressionPredicate {
                 match col.get_value(row)? {
                     // A key of a map value (e.g. from UNWIND with map elements)
                     Value::Map(map) => map.get(&PropertyKey::new(property)).cloned(),
-                    // A component of a temporal value (`d.month`)
-                    value => value.temporal_component(property),
+                    // A component of a temporal value or a point (`d.month`, `p.x`)
+                    value => value.component(property),
                 }
             }
             FilterExpression::InConstantList {
@@ -2032,6 +2150,9 @@ impl ExpressionPredicate {
                 set,
             } => self.eval_in_constant_list(needle, list, items, set.as_deref(), chunk, row),
             FilterExpression::Binary { left, op, right } => {
+                if *op == BinaryFilterOp::SameElement {
+                    return self.same_element_again(left, right, chunk, row);
+                }
                 // For IN operator, right side is a list that we evaluate specially
                 if *op == BinaryFilterOp::In {
                     // A needle with no value is a null, which `IN []` still
@@ -2346,9 +2467,8 @@ impl ExpressionPredicate {
 
     /// The properties of the node or edge the variable's column holds at
     /// `row`, taken from the entity the store resolves (no copy). An edge
-    /// column holds edges and a node column nodes; an untyped column holding
-    /// raw IDs holds a node when one has the ID, otherwise an edge. `None` for
-    /// a value that is neither.
+    /// column holds edges and a node column nodes, and in a column of any value
+    /// a reference says which it is. `None` for a value that is neither.
     fn element_properties(
         &self,
         variable: &str,
@@ -2362,6 +2482,23 @@ impl ExpressionPredicate {
             LogicalType::Edge => edge(),
             LogicalType::Node => node(),
             _ => node().or_else(edge),
+        }
+    }
+
+    /// The properties of the node or edge `expr` yields at `row`: of a
+    /// variable, or one an expression yields (`l[0]`, `m.x`, as `id` reads it).
+    fn properties_of(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<PropertyMap> {
+        match expr {
+            FilterExpression::Variable(variable) => self.element_properties(variable, chunk, row),
+            _ => self
+                .node_of(expr, chunk, row)
+                .map(|node| node.properties)
+                .or_else(|| self.edge_of(expr, chunk, row).map(|edge| edge.properties)),
         }
     }
 
@@ -2482,7 +2619,10 @@ impl ExpressionPredicate {
                     OperandKind::Value,
                 ))
             }
-            BinaryFilterOp::Eq => Some(self.equals(left, right).map_or(Value::Null, Value::Bool)),
+            // `same_element_again` reads the columns' kinds; two values alone compare as `=`.
+            BinaryFilterOp::Eq | BinaryFilterOp::SameElement => {
+                Some(self.equals(left, right).map_or(Value::Null, Value::Bool))
+            }
             BinaryFilterOp::Ne => Some(
                 self.equals(left, right)
                     .map_or(Value::Null, |equal| Value::Bool(!equal)),
@@ -2546,13 +2686,17 @@ impl ExpressionPredicate {
                         };
                         Some(Value::String(joined.into()))
                     }
-                    // A path is no text in openCypher either, on either side (a node and an edge,
-                    // which evaluate to their ids, are refused where their shape is known, see
-                    // `entity_beside_a_string`).
-                    (Value::String(_), Value::Path { .. })
-                    | (Value::Path { .. }, Value::String(_)) => {
-                        self.fail(wrong_kinds(left, op, right))
-                    }
+                    // A path is no text in openCypher either, on either side, and neither is a
+                    // node or an edge reference (a node and an edge, which evaluate to their ids,
+                    // are refused where their shape is known, see `entity_beside_a_string`).
+                    (
+                        Value::String(_),
+                        Value::Path { .. } | Value::NodeRef(_) | Value::EdgeRef(_),
+                    )
+                    | (
+                        Value::Path { .. } | Value::NodeRef(_) | Value::EdgeRef(_),
+                        Value::String(_),
+                    ) => self.fail(wrong_kinds(left, op, right)),
                     (Value::String(a), other) => {
                         let b = match other {
                             Value::Bool(b) => b.to_string(),
@@ -3089,7 +3233,7 @@ impl ExpressionPredicate {
         // `compare_across_kinds`), item by item as the list's shape types
         // them. A needle of no known kind is apart from nothing, so no item's
         // kind is read; only a list value's shape types its items.
-        let needle_kind = self.operand_kind(needle, chunk, row);
+        let needle_kind = self.value_kind(needle, left, chunk, row);
         let list_shape = match (needle_kind, right) {
             (OperandKind::Unknown, _) | (_, FilterExpression::List(_)) => LogicalType::Any,
             _ => self.shape(right, chunk, row),
@@ -3106,9 +3250,11 @@ impl ExpressionPredicate {
             }
             // An item of a list written in the query has the kind of
             // its expression; one of a list value, its shape's
-            let item_kind = match (needle_kind, right) {
-                (OperandKind::Unknown, _) => OperandKind::Unknown,
-                (_, FilterExpression::List(expressions)) => expressions
+            let item_kind = match (needle_kind, right, item) {
+                (_, _, Value::NodeRef(_)) => OperandKind::Node,
+                (_, _, Value::EdgeRef(_)) => OperandKind::Edge,
+                (OperandKind::Unknown, ..) => OperandKind::Unknown,
+                (_, FilterExpression::List(expressions), _) => expressions
                     .get(position)
                     .map_or(OperandKind::Unknown, |expression| {
                         self.operand_kind(expression, chunk, row)
@@ -3160,6 +3306,11 @@ impl ExpressionPredicate {
             FunctionGroup::Path => self.eval_path_fn(function, args, chunk, row),
             FunctionGroup::Vector => self.eval_vector_fn(function, args, chunk, row),
             FunctionGroup::Text => self.eval_text_fn(function, args, chunk, row),
+            #[cfg(feature = "spatial")]
+            FunctionGroup::Spatial => self.eval_spatial_fn(function, args, chunk, row),
+            // The planner refuses the call: `function_support` names the feature.
+            #[cfg(not(feature = "spatial"))]
+            FunctionGroup::Spatial => None,
             FunctionGroup::Session => self.eval_session_fn(function, args, chunk, row),
         }
     }
@@ -3204,10 +3355,7 @@ impl ExpressionPredicate {
                 if let FilterExpression::Variable(var) = &args[0] {
                     let col_idx = *self.variable_columns.get(var)?;
                     let col = chunk.column(col_idx)?;
-                    // Resolve ambiguity between node/edge by verifying against the
-                    // store. VectorData::Generic stores raw Int64 values that both
-                    // get_node_id and get_edge_id accept, so we must check which
-                    // entity actually exists.
+                    // Null for an element the read does not see.
                     if let Some(edge_id) = col.get_edge_id(row)
                         && self.resolve_edge(edge_id).is_some()
                     {
@@ -3249,14 +3397,14 @@ impl ExpressionPredicate {
                     return None;
                 }
                 let edge = self.edge_of(&args[0], chunk, row)?;
-                i64::try_from(edge.src.as_u64()).ok().map(Value::Int64)
+                Some(Value::NodeRef(edge.src))
             }
             BuiltinFunction::EndNode => {
                 if args.len() != 1 {
                     return None;
                 }
                 let edge = self.edge_of(&args[0], chunk, row)?;
-                i64::try_from(edge.dst.as_u64()).ok().map(Value::Int64)
+                Some(Value::NodeRef(edge.dst))
             }
             BuiltinFunction::PropertyExists => {
                 // property_exists(entity, key) - checks if a property key exists on an entity
@@ -3390,6 +3538,10 @@ impl ExpressionPredicate {
                 }
                 match self.eval_expr(&args[0], chunk, row)? {
                     Value::Null => Some(Value::Null),
+                    // A node or an edge has no text (openCypher's toString takes a value).
+                    value if value.holds_reference() => self.fail(OperatorError::wrong_kind(
+                        format!("toString takes no {}", value.type_name()),
+                    )),
                     value => Some(Value::String(value_text(&value).into())),
                 }
             }
@@ -3532,7 +3684,7 @@ impl ExpressionPredicate {
                     return None;
                 };
                 let value_type = ValueType::from_name(&type_name)?;
-                let shape = self.shape(&args[0], chunk, row);
+                let shape = self.shape_of_value(&args[0], chunk, row);
                 let matches = match (&value_type, &shape) {
                     (ValueType::Property(PropertyDataType::Node), _) => shape == LogicalType::Node,
                     (ValueType::Property(PropertyDataType::Edge), _) => shape == LogicalType::Edge,
@@ -3602,12 +3754,10 @@ impl ExpressionPredicate {
                 if args.len() != 1 {
                     return None;
                 }
-                // keys(n) or keys(r) on a node or edge variable: the property
+                // keys(n) or keys(r) on a node or an edge: the property
                 // keys from the store, sorted (as `properties` and map keys
                 // are), so their order does not depend on how they are stored
-                if let FilterExpression::Variable(var) = &args[0]
-                    && let Some(properties) = self.element_properties(var, chunk, row)
-                {
+                if let Some(properties) = self.properties_of(&args[0], chunk, row) {
                     let mut keys: Vec<Value> = properties
                         .into_iter()
                         .map(|(k, _)| Value::String(k.as_str().into()))
@@ -3632,19 +3782,7 @@ impl ExpressionPredicate {
                 let [argument] = args else {
                     return None;
                 };
-                // The properties of a node or an edge, of a variable or one an
-                // expression yields (`l[0]`, `m.x`, as `id` reads it).
-                let properties = match argument {
-                    FilterExpression::Variable(var) => self.element_properties(var, chunk, row),
-                    _ => self
-                        .node_of(argument, chunk, row)
-                        .map(|node| node.properties)
-                        .or_else(|| {
-                            self.edge_of(argument, chunk, row)
-                                .map(|edge| edge.properties)
-                        }),
-                };
-                if let Some(properties) = properties {
+                if let Some(properties) = self.properties_of(argument, chunk, row) {
                     let map: std::collections::BTreeMap<PropertyKey, Value> =
                         properties.into_iter().collect();
                     return Some(Value::Map(Arc::new(map)));
@@ -3777,24 +3915,12 @@ impl ExpressionPredicate {
                         _ => Some(Value::Bool(true)),
                     };
                 }
-                // Multi-argument: compare element IDs
-                let mut ids: Vec<u64> = Vec::with_capacity(args.len());
-                for arg in args {
-                    let FilterExpression::Variable(var) = arg else {
-                        return None;
-                    };
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    if let Some(nid) = col.get_node_id(row) {
-                        ids.push(nid.0);
-                    } else {
-                        ids.push(col.get_edge_id(row)?.0);
-                    }
-                }
-                let length = ids.len();
-                ids.sort_unstable();
-                ids.dedup();
-                Some(Value::Bool(ids.len() == length))
+                // Multi-argument: no two arguments are the same element.
+                let elements = args
+                    .iter()
+                    .map(|arg| self.element_at(arg, chunk, row))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::Bool(every_pair(&elements, |a, b| a != b)))
             }
             BuiltinFunction::Same => {
                 // SAME - ISO GQL predicate (G114)
@@ -3820,26 +3946,12 @@ impl ExpressionPredicate {
                         _ => Some(Value::Bool(true)),
                     };
                 }
-                // Multi-argument: compare element IDs
-                let mut first_id: Option<u64> = None;
-                for arg in args {
-                    let FilterExpression::Variable(var) = arg else {
-                        return None;
-                    };
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    let current_id = if let Some(nid) = col.get_node_id(row) {
-                        nid.0
-                    } else {
-                        col.get_edge_id(row)?.0
-                    };
-                    match first_id {
-                        None => first_id = Some(current_id),
-                        Some(fid) if fid != current_id => return Some(Value::Bool(false)),
-                        _ => {}
-                    }
-                }
-                Some(Value::Bool(true))
+                // Multi-argument: every two arguments are one element.
+                let elements = args
+                    .iter()
+                    .map(|arg| self.element_at(arg, chunk, row))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::Bool(every_pair(&elements, |a, b| a == b)))
             }
             BuiltinFunction::Range => {
                 if args.len() < 2 || args.len() > 3 {
@@ -3897,6 +4009,15 @@ impl ExpressionPredicate {
                 let list_val = self.eval_expr(&args[0], chunk, row)?;
                 let sep_val = self.eval_expr(&args[1], chunk, row)?;
                 match (list_val, sep_val) {
+                    // A node or an edge has no text, as for toString.
+                    (Value::List(ref items), Value::String(_))
+                        if let Some(item) = items.iter().find(|item| item.holds_reference()) =>
+                    {
+                        self.fail(OperatorError::wrong_kind(format!(
+                            "string_join takes no {}",
+                            item.type_name()
+                        )))
+                    }
                     (Value::List(items), Value::String(sep)) => {
                         let sep_str: &str = &sep;
                         let joined: String = items
@@ -4744,28 +4865,7 @@ impl ExpressionPredicate {
                 }
                 let val = self.eval_expr(&args[0], chunk, row)?;
                 match val {
-                    Value::Path { nodes, .. } => {
-                        // Resolve Int64 node IDs to property maps for property access
-                        let resolved: Vec<Value> = nodes
-                            .iter()
-                            .map(|n| {
-                                if let Value::Int64(id) = n {
-                                    // reason: ID encoding: i64 <-> u64 round-trip
-                                    #[allow(clippy::cast_sign_loss)]
-                                    let node_id = NodeId(*id as u64);
-                                    if let Some(node) = self.resolve_node(node_id) {
-                                        // The same record a returned node is.
-                                        super::project::node_to_map(&node)
-                                    } else {
-                                        n.clone()
-                                    }
-                                } else {
-                                    n.clone()
-                                }
-                            })
-                            .collect();
-                        Some(Value::List(resolved.into()))
-                    }
+                    Value::Path { nodes, .. } => Some(Value::List(nodes)),
                     Value::Map(map) => map.get(&PropertyKey::from("nodes")).cloned(),
                     Value::List(items) => {
                         // Legacy: alternating node, edge, node, edge, ...
@@ -5184,15 +5284,25 @@ impl ExpressionPredicate {
                 let prop_key = PropertyKey::new(key.as_str());
                 m.get(&prop_key).cloned()
             }
-            // A component of a temporal property (`n.born.month`).
+            // A component of a temporal property or a point (`n.born.month`,
+            // `n.loc.x`).
             (
                 Value::Date(_)
                 | Value::Time(_)
                 | Value::Timestamp(_)
                 | Value::ZonedDatetime(_)
-                | Value::Duration(_),
+                | Value::Duration(_)
+                | Value::Point(_),
                 Value::String(key),
-            ) => base_val.temporal_component(key),
+            ) => base_val.component(key),
+            // A node or edge reference (an item of a list whose items differ
+            // in kind) says its kind itself.
+            (Value::NodeRef(id), Value::String(key)) => self
+                .resolve_node(*id)
+                .and_then(|node| node.get_property(key.as_str()).cloned()),
+            (Value::EdgeRef(id), Value::String(key)) => self
+                .resolve_edge(*id)
+                .and_then(|edge| edge.get_property(key.as_str()).cloned()),
             (_, Value::String(key)) => {
                 // Node/edge bracket access: n['name'] looks up a property
                 // via the store when the base variable refers to a node or edge.
@@ -5350,19 +5460,43 @@ impl ExpressionPredicate {
                 | BinaryFilterOp::Gt
                 | BinaryFilterOp::Ge
         );
-        // An entity evaluates to its id, an integer: only then can the kinds differ
+        // An entity evaluates to its id, an integer, or to its reference: only then can the kinds
+        // differ
+        let may_be_entity = |value: &Value| {
+            matches!(
+                value,
+                Value::Int64(_) | Value::NodeRef(_) | Value::EdgeRef(_)
+            )
+        };
         if !comparison
             || left_val.is_null()
             || right_val.is_null()
-            || !(matches!(left_val, Value::Int64(_)) || matches!(right_val, Value::Int64(_)))
+            || !(may_be_entity(left_val) || may_be_entity(right_val))
         {
             return None;
         }
-        let left_kind = self.operand_kind(left, chunk, row);
-        let right_kind = self.operand_kind(right, chunk, row);
+        let left_kind = self.value_kind(left, left_val, chunk, row);
+        let right_kind = self.value_kind(right, right_val, chunk, row);
         left_kind
             .apart_from(right_kind)
             .then_some((left_kind, right_kind))
+    }
+
+    /// The kind of an operand whose value is `value`: a node or edge
+    /// reference says its own, any other value its expression's (see
+    /// [`operand_kind`](Self::operand_kind)).
+    fn value_kind(
+        &self,
+        expr: &FilterExpression,
+        value: &Value,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> OperandKind {
+        match value {
+            Value::NodeRef(_) => OperandKind::Node,
+            Value::EdgeRef(_) => OperandKind::Edge,
+            _ => self.operand_kind(expr, chunk, row),
+        }
     }
 
     /// The kind of the node or edge that a `+` or a `||` joins to a string, on either side: it
@@ -5379,8 +5513,14 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<OperandKind> {
         let beside = match (left_val, right_val) {
-            (Value::String(_), Value::Int64(_) | Value::Map(_)) => right,
-            (Value::Int64(_) | Value::Map(_), Value::String(_)) => left,
+            (Value::String(_), Value::NodeRef(_)) | (Value::NodeRef(_), Value::String(_)) => {
+                return Some(OperandKind::Node);
+            }
+            (Value::String(_), Value::EdgeRef(_)) | (Value::EdgeRef(_), Value::String(_)) => {
+                return Some(OperandKind::Edge);
+            }
+            (Value::String(_), Value::Map(_)) => right,
+            (Value::Map(_), Value::String(_)) => left,
             _ => return None,
         };
         let kind = self.operand_kind(beside, chunk, row);
@@ -5607,6 +5747,16 @@ impl ExpressionPredicate {
                 left.compare_decimal(right).map(|o| o as i32)
             }
             (Value::Int64(a), Value::Int64(b)) => Some(a.cmp(b) as i32),
+            // Two nodes, or two edges, by id, as the ids of two plain columns compare.
+            (Value::NodeRef(a), Value::NodeRef(b)) => Some(a.cmp(b) as i32),
+            (Value::EdgeRef(a), Value::EdgeRef(b)) => Some(a.cmp(b) as i32),
+            // A reference and a bare id (see `value_utils::equals`).
+            (Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id)), Value::Int64(other)) => {
+                Some(i128::from(*id).cmp(&i128::from(*other)) as i32)
+            }
+            (Value::Int64(other), Value::NodeRef(NodeId(id)) | Value::EdgeRef(EdgeId(id))) => {
+                Some(i128::from(*other).cmp(&i128::from(*id)) as i32)
+            }
             // False is below true (ISO/IEC 39075 19.3).
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b) as i32),
             // NaN is neither less nor greater than anything (IEEE).
@@ -5699,6 +5849,17 @@ enum Hops {
     Path(Option<u32>),
 }
 
+/// The node `column` holds at `row`, once [`refused_reference`](ExpressionPredicate::refused_reference)
+/// let the row through.
+fn checked_node(column: &ValueVector, row: usize) -> Option<NodeId> {
+    super::node_at(column, row).ok().flatten()
+}
+
+/// The edge `column` holds at `row`, as [`checked_node`].
+fn checked_edge(column: &ValueVector, row: usize) -> Option<EdgeId> {
+    super::edge_at(column, row).ok().flatten()
+}
+
 /// What a row binds a variable of a subquery pattern to.
 enum Bound<T> {
     /// The row has no such variable: the pattern binds it.
@@ -5717,6 +5878,14 @@ impl Bound<NodeId> {
             Self::No | Self::Null => None,
         }
     }
+}
+
+/// Whether `test` holds for every two of `elements`.
+fn every_pair<T: Copy>(elements: &[T], test: impl Fn(T, T) -> bool) -> bool {
+    elements
+        .iter()
+        .enumerate()
+        .all(|(i, &a)| elements[i + 1..].iter().all(|&b| test(a, b)))
 }
 
 /// The decimal `toDecimal` and a cast to `DECIMAL` make of `value`: an
@@ -5746,10 +5915,9 @@ fn edge_id_list(column: &ValueVector, row: usize) -> Option<Vec<EdgeId>> {
     };
     items
         .iter()
-        .map(|item| {
-            item.as_int64()
-                .and_then(|id| u64::try_from(id).ok())
-                .map(EdgeId::new)
+        .map(|item| match item {
+            Value::EdgeRef(id) => Some(*id),
+            _ => None,
         })
         .collect()
 }
@@ -5821,38 +5989,24 @@ impl ItemScope {
     /// which holds what `shape` says (a node, an edge, a map with nodes in
     /// it, ...; `Any` for a plain value).
     fn bind(&mut self, index: usize, value: &Value, shape: &LogicalType) {
-        let entity = match value {
-            Value::Int64(id) => u64::try_from(*id).ok(),
-            Value::Map(map) => match map.get(&PropertyKey::new("_id")) {
-                Some(Value::Int64(id)) => u64::try_from(*id).ok(),
-                _ => None,
-            },
-            _ => None,
+        let id = match value {
+            Value::Map(map) => map.get(&PropertyKey::new("_id")),
+            value => Some(value),
         };
-        let column = match (shape, entity) {
-            (LogicalType::Edge, Some(id)) => {
-                let mut column = ValueVector::with_capacity(LogicalType::Edge, 1);
-                column.push_edge_id(EdgeId::new(id));
-                column
-            }
-            (LogicalType::Node, Some(id)) => {
-                let mut column = ValueVector::with_capacity(LogicalType::Node, 1);
-                column.push_node_id(NodeId::new(id));
-                column
+        let (kind, value) = match (value, shape, id) {
+            // A reference says itself what it is.
+            (Value::NodeRef(_), ..) => (LogicalType::Node, value),
+            (Value::EdgeRef(_), ..) => (LogicalType::Edge, value),
+            (_, LogicalType::Node | LogicalType::Edge, Some(id @ Value::Int64(0..))) => {
+                (shape.clone(), id)
             }
             // A value with nodes or edges inside keeps its type, so a key or
             // item read from it is one (`[x IN xs | x.msg.name]`).
-            (shape, _) if holds_entities(shape) && !shape.is_graph_element() => {
-                let mut column = ValueVector::with_capacity(shape.clone(), 1);
-                column.push_value(value.clone());
-                column
-            }
-            _ => {
-                let mut column = ValueVector::with_capacity(LogicalType::Any, 1);
-                column.push_value(value.clone());
-                column
-            }
+            _ if holds_entities(shape) && !shape.is_graph_element() => (shape.clone(), value),
+            _ => (LogicalType::Any, value),
         };
+        let mut column = ValueVector::with_capacity(kind, 1);
+        column.push_value(value.clone());
         if let Some(slot) = self.chunk.column_mut(self.first + index) {
             *slot = column;
         }
@@ -8779,6 +8933,93 @@ mod tests {
         }
     }
 
+    /// A node or edge reference compares as the node or edge of a plain column does: two of one
+    /// kind by id, a node and an edge not equal, and `<` across kinds null in Cypher and not
+    /// comparable (22G04) in GQL; SQL/PGQ raises that for `=` and `<>` too.
+    #[test]
+    fn a_reference_compares_as_its_node_or_edge() {
+        use grafeo_common::types::{EdgeId, NodeId};
+        let node = |id| Value::NodeRef(NodeId::new(id));
+        let edge = |id| Value::EdgeRef(EdgeId::new(id));
+        let yes = Ok(Some(Value::Bool(true)));
+        let no = Ok(Some(Value::Bool(false)));
+        let raises = Err("22G04".to_string());
+        let null = Ok(None);
+        for (left, right, less, equal) in [
+            (node(0), node(1), &yes, &no),
+            (node(1), node(1), &no, &yes),
+            (node(1), node(0), &no, &no),
+            (edge(0), edge(1), &yes, &no),
+        ] {
+            for language in [
+                StatementLanguage::Gql,
+                StatementLanguage::Cypher,
+                StatementLanguage::SqlPgq,
+            ] {
+                let eval = |op| eval_in(language, left.clone(), op, right.clone());
+                let label = format!("{language:?}: {left:?} and {right:?}");
+                assert_eq!(&eval(BinaryFilterOp::Lt), less, "{label}");
+                assert_eq!(&eval(BinaryFilterOp::Eq), equal, "{label}");
+            }
+        }
+        for (left, right) in [
+            (node(1), edge(1)),
+            (edge(1), node(1)),
+            (node(1), Value::Int64(1)),
+            (Value::String("a".into()), edge(1)),
+        ] {
+            for (language, less, equal, not_equal) in [
+                (StatementLanguage::Gql, &raises, &no, &yes),
+                (StatementLanguage::Cypher, &null, &no, &yes),
+                (StatementLanguage::SqlPgq, &raises, &raises, &raises),
+            ] {
+                let eval = |op| eval_in(language, left.clone(), op, right.clone());
+                let label = format!("{language:?}: {left:?} and {right:?}");
+                for op in [
+                    BinaryFilterOp::Lt,
+                    BinaryFilterOp::Le,
+                    BinaryFilterOp::Gt,
+                    BinaryFilterOp::Ge,
+                ] {
+                    assert_eq!(&eval(op), less, "{label}: {op:?}");
+                }
+                assert_eq!(&eval(BinaryFilterOp::Eq), equal, "{label}");
+                assert_eq!(&eval(BinaryFilterOp::Ne), not_equal, "{label}");
+            }
+        }
+    }
+
+    /// `left op right` of two literals in `language`, or the GQLSTATUS of its error; `None` for
+    /// null, which an evaluator writes either way.
+    fn eval_in(
+        language: StatementLanguage,
+        left: Value,
+        op: BinaryFilterOp,
+        right: Value,
+    ) -> Result<Option<Value>, String> {
+        let store: Arc<dyn GraphStore> = Arc::new(crate::graph::rowgroup::RowGroupStore::new());
+        let pred = ExpressionPredicate::new(
+            binary(left, op, right),
+            HashMap::new(),
+            store,
+            ReadView::latest(),
+        )
+        .with_session_context(SessionContext {
+            language,
+            ..SessionContext::default()
+        });
+        let chunk = DataChunkBuilder::new(&[LogicalType::Int64]).finish();
+        match pred.eval_at(&chunk, 0) {
+            Ok(value) => Ok(value.filter(|value| !value.is_null())),
+            Err(OperatorError::Wrapped(inner)) => Err(
+                grafeo_common::utils::gqlstatus::GqlStatus::from(inner.as_ref())
+                    .as_str()
+                    .to_string(),
+            ),
+            Err(error) => panic!("a query error, not {error:?}"),
+        }
+    }
+
     #[test]
     fn test_eval_concat_null() {
         // Null || Null -> Null (hits the null arm)
@@ -9979,6 +10220,48 @@ mod text_fn_tests {
         );
     }
 
+    /// The variable of a comprehension, list predicate or `reduce` is a node or
+    /// edge column for a node or an edge, whatever the list's type says, and a
+    /// general column for every other item, an integer that is an id included.
+    #[test]
+    fn an_item_is_bound_by_its_own_kind() {
+        let evaluator = ExpressionPredicate::new(
+            FilterExpression::Literal(Value::Null),
+            HashMap::new(),
+            Arc::new(RowGroupStore::new()) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let variable = "x".to_string();
+        let mut scope = ItemScope::new(&evaluator, &[&variable], &DataChunk::empty(), 0);
+        let node = Value::NodeRef(NodeId::new(7));
+        let edge = Value::EdgeRef(EdgeId::new(7));
+        let mut check = |item: &Value, list_item: &LogicalType, column: &LogicalType| {
+            scope.bind(0, item, list_item);
+            let bound = scope.chunk.column(scope.first).unwrap();
+            assert_eq!(bound.data_type(), column, "{item:?} of a {list_item:?}");
+            assert_eq!(
+                scope.eval(&FilterExpression::Variable(variable.clone())),
+                Some(item.clone()),
+                "{item:?} of a {list_item:?}"
+            );
+        };
+        check(&node, &LogicalType::Node, &LogicalType::Node);
+        check(&Value::Null, &LogicalType::Node, &LogicalType::Any);
+        check(&edge, &LogicalType::Edge, &LogicalType::Edge);
+        // A mixed list, whose type says nothing of its items, in both orders:
+        // a node and an edge of one id, and that id as an integer.
+        let mixed = [
+            (&node, LogicalType::Node),
+            (&edge, LogicalType::Edge),
+            (&Value::Int64(7), LogicalType::Any),
+            (&Value::Null, LogicalType::Any),
+            (&Value::from("Alix"), LogicalType::Any),
+        ];
+        for (item, column) in mixed.iter().chain(mixed.iter().rev()) {
+            check(item, &LogicalType::Any, column);
+        }
+    }
+
     #[test]
     fn element_functions_read_the_entity_the_column_holds() {
         let store = Arc::new(RowGroupStore::new());
@@ -10030,9 +10313,11 @@ mod text_fn_tests {
         );
         assert_eq!(map.len(), 1);
 
+        // An integer in a column not typed as edges is a value, never the id
+        // of edge 2: it has no keys.
         let mut untyped = ValueVector::with_capacity(LogicalType::Any, 1);
         untyped.push_value(Value::Int64(i64::try_from(third.as_u64()).unwrap()));
-        assert_eq!(eval(untyped, "keys"), keys(&["w"]));
+        assert_eq!(eval(untyped, "keys"), None);
 
         let mut node = ValueVector::with_capacity(LogicalType::Node, 1);
         node.push_node_id(alix);

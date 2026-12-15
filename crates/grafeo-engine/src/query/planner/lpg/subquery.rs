@@ -312,14 +312,15 @@ impl super::Planner {
         let PerRow {
             outer,
             outer_columns,
-            column,
             input_writes,
             guard,
+            ..
         } = run;
         // After a write the subquery reads the store as the write left it.
         if shared.is_empty() {
-            let (inner, _) = self.plan_after_a_write(input_writes, inner)?;
-            self.scalar_columns.borrow_mut().insert(column.to_string());
+            let (inner, _) = self.plan_beside(outer_columns, || {
+                self.plan_for_a_row(None, input_writes, inner)
+            })?;
             let mut schema = self.derive_schema_from_columns(outer_columns);
             schema.push(added.logical_type.clone());
             let join_type = if added.optional {
@@ -339,15 +340,9 @@ impl super::Planner {
             .iter()
             .filter_map(|name| outer_columns.iter().position(|column| column == name))
             .collect();
-        // A subquery inside this one sets its own state while it is planned;
-        // the one before this subquery comes back afterwards.
-        let previous = self
-            .correlated_param_state
-            .replace(Some(Arc::clone(&state)));
-        let planned = self.plan_after_a_write(input_writes, inner);
-        *self.correlated_param_state.borrow_mut() = previous;
-        let (inner, _) = planned?;
-        self.scalar_columns.borrow_mut().insert(column.to_string());
+        let (inner, _) = self.plan_beside(outer_columns, || {
+            self.plan_for_a_row(Some(&state), input_writes, inner)
+        })?;
         let mut apply = ApplyOperator::new_correlated(outer, inner, state, indices);
         if added.optional {
             apply = apply.with_optional(1);
@@ -384,7 +379,7 @@ impl super::Planner {
             .collect();
         Ok(Some(
             ExpressionPredicate::new(
-                self.convert_expression(guard)?,
+                self.convert_predicate(guard)?,
                 variable_columns,
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
                 self.read_view(),

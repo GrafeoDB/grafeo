@@ -125,6 +125,21 @@ impl Open {
     }
 }
 
+/// Refuses a triple of `triples` that is no RDF triple; `nothing_was` says what the call did
+/// not do (`inserted`).
+pub(crate) fn check_triples(
+    triples: &[grafeo_core::graph::rdf::Triple],
+    nothing_was: &str,
+) -> Result<()> {
+    match triples.iter().find(|triple| !triple.is_valid()) {
+        Some(triple) => Err(grafeo_common::utils::error::Error::InvalidValue(format!(
+            "{triple} is no RDF triple: a subject is an IRI or a blank node, a predicate \
+             an IRI; nothing was {nothing_was}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 // =========================================================================
 // CRUD operations
 // =========================================================================
@@ -148,12 +163,7 @@ impl Open {
         triples: Vec<grafeo_core::graph::rdf::Triple>,
         graph: Option<&str>,
     ) -> Result<usize> {
-        if let Some(triple) = triples.iter().find(|triple| !triple.is_valid()) {
-            return Err(grafeo_common::utils::error::Error::InvalidValue(format!(
-                "{triple} is no RDF triple: a subject is an IRI or a blank node, a predicate \
-                 an IRI; nothing was inserted"
-            )));
-        }
+        check_triples(&triples, "inserted")?;
         // Their estimate is reserved first (refused before anything is
         // inserted, after the buffer manager made what room it could), and
         // the store takes it: the inserts grow its count within it.
@@ -680,7 +690,7 @@ impl GrafeoDB {
     /// that part of the database alive past `close()`.
     #[deprecated(
         since = "0.6.3",
-        note = "writes through the RDF store bypass transactions, snapshots and the log; write with SPARQL updates in a session or transaction, or `batch_insert_rdf`; read with SPARQL in a session. Removed in 0.7.0"
+        note = "writes through the RDF store bypass transactions, snapshots and the log; write in a session or transaction with SPARQL updates, `Session::insert_triples` and `Session::delete_triples`, or with `batch_insert_rdf`; read with SPARQL in a session. Removed in 0.7.0"
     )]
     #[must_use]
     pub fn rdf_store(&self) -> Arc<RdfStore> {
@@ -733,8 +743,8 @@ impl GrafeoDB {
     /// # Errors
     ///
     /// Returns the read-only error on a read-only database, the
-    /// database-closed error after `close()`, and the incomplete-commit error after a commit
-    /// that did not complete.
+    /// database-closed error after `close()`, the incomplete-commit error after a commit
+    /// that did not complete, and an error when a triple is no RDF triple.
     pub fn batch_insert_rdf(
         &self,
         triples: impl IntoIterator<Item = grafeo_core::graph::rdf::Triple>,

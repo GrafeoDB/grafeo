@@ -616,6 +616,24 @@ fn an_entity_taken_from_a_list_comprehension_is_the_entity() {
     }
 }
 
+/// An item of a list of mixed kinds is typed as the node or edge it is, alone and inside a list
+/// or a map, and the plain value beside it as no entity.
+#[test]
+fn an_item_of_a_mixed_list_keeps_its_type() {
+    let db = three_edges();
+    for language in ["gql", "cypher"] {
+        for tail in ["x AS v", "[x] AS v", "{k: x} AS v"] {
+            let query =
+                format!("MATCH (a:A {{n: 1}})-[r:K]->(b:B) UNWIND [a, r, 1] AS x RETURN {tail}");
+            assert_eq!(
+                typed(&run(&db, language, &query)),
+                [vec!["n=Int64(1)"], vec!["w=Int64(1)"], vec![]],
+                "{language}: {query}"
+            );
+        }
+    }
+}
+
 /// What a subquery gives keeps the types of its nodes and edges: a pattern
 /// comprehension, a `VALUE` subquery and a `CALL` subquery, whose columns
 /// join the outer rows.
@@ -634,6 +652,20 @@ fn a_subquery_output_keeps_its_types() {
         (
             "cypher",
             "MATCH (a:A) CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b",
+        ),
+        // An ORDER BY on a variable the RETURN leaves out.
+        (
+            "cypher",
+            "MATCH (a:A) CALL { WITH a MATCH (a)-[r]->(b) WITH r, collect(b) AS bs \
+             RETURN bs ORDER BY r.w } RETURN bs",
+        ),
+        (
+            "cypher",
+            "MATCH (a:A) CALL { WITH a MATCH (a)-[r]->(b) RETURN b ORDER BY r.w } RETURN b",
+        ),
+        (
+            "cypher",
+            "MATCH (a:A) CALL { WITH a MATCH (a)-[r]->(b) RETURN r ORDER BY b.n } RETURN r",
         ),
     ] {
         let result = run(&db, language, query);

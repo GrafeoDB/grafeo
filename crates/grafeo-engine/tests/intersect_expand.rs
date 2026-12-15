@@ -117,6 +117,41 @@ fn triangles_and_squares_intersect() {
     assert!(!explain(&plain, TRIANGLE).contains(MARK));
 }
 
+/// A value where the first hop starts is refused, as the expand refuses it: the intersection
+/// reads no list for it, which is no reason to drop the row.
+#[test]
+fn a_value_at_the_start_of_a_hop_is_refused() {
+    let db = people(Config::in_memory(), 100, 6, 2);
+    let usual = db.session();
+    let off = without(&db);
+    for items in ["[c, 1]", "[1, c]"] {
+        let query = format!(
+            "MATCH (c:Person {{k: 0}}) UNWIND {items} AS n MATCH (k:Person {{k: 1}}) \
+             MATCH (n)-[:KNOWS]->(m)<-[:KNOWS]-(k) RETURN count(*) AS n"
+        );
+        let plan = explain(&usual, &query);
+        assert!(plan.contains(MARK), "{plan}");
+        for session in [&usual, &off] {
+            let error = session.execute(&query).expect_err(&query);
+            assert_eq!(
+                grafeo_common::utils::gqlstatus::GqlStatus::from(&error).as_str(),
+                "22G12",
+                "{query}: {error}"
+            );
+        }
+    }
+    let nodes = "MATCH (c:Person {k: 0}) UNWIND [c, null] AS n MATCH (k:Person {k: 1}) \
+                 MATCH (n)-[:KNOWS]->(m)<-[:KNOWS]-(k) RETURN count(*) AS n";
+    assert!(explain(&usual, nodes).contains(MARK));
+    let written = "MATCH (n:Person {k: 0})-[:KNOWS]->(m), (k:Person {k: 1})-[:KNOWS]->(m) \
+                   RETURN count(*) AS n";
+    let expected = rows(&off, written);
+    assert_ne!(expected, ["[Int64(0)]"]);
+    for session in [&usual, &off] {
+        assert_eq!(rows(session, nodes), expected);
+    }
+}
+
 /// The intersection makes only rows that meet at the node the cycle closes on, so no filter
 /// checks that again: PROFILE runs no filter on the closing variable, in either way the hops
 /// meet (the triangle goes on from where they meet, the join ends there). A condition on the

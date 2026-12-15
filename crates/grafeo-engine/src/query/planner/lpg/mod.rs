@@ -177,6 +177,14 @@ struct ColumnKinds {
 }
 
 impl ColumnKinds {
+    /// Keeps what is known of the names `keep` holds for.
+    fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.scalar.retain(|name| keep(name));
+        self.edge.retain(|name| keep(name));
+        self.entity_list.retain(|name, _| keep(name));
+        self.group_list.retain(|name| keep(name));
+    }
+
     /// Adds what `other` knows.
     fn add(&mut self, other: Self) {
         self.scalar.extend(other.scalar);
@@ -184,6 +192,16 @@ impl ColumnKinds {
         self.entity_list.extend(other.entity_list);
         self.group_list.extend(other.group_list);
     }
+}
+
+/// The outer row of a correlated subquery while that is planned.
+#[derive(Clone)]
+struct CorrelatedRow {
+    /// The values of the columns the subquery imports.
+    state: Arc<grafeo_core::execution::operators::ParameterState>,
+    /// What these columns hold. A scan of them after a `WITH` of the
+    /// subquery that leaves them out brings them, and this, back.
+    kinds: ColumnKinds,
 }
 
 /// Which kind of store the database is on.
@@ -240,6 +258,11 @@ pub struct Planner {
     /// inside the statement's memory scope (see [`Self::in_session`]).
     #[cfg(any(lpg_language, rdf_language))]
     planned_for: super::PlannedFor,
+    /// Whether a value of the query can hold a node or edge reference (an
+    /// expression that reads a node or an edge as a value, a set operation
+    /// whose branches differ in kind): a RETURN planned after that resolves
+    /// them (see `ProjectOperator::resolving_references`), and only then.
+    pub(super) references: std::cell::Cell<bool>,
     /// Variables that hold scalar values (from UNWIND/FOR), not node/edge IDs.
     /// Used by plan_return to assign `LogicalType::Any` instead of `Node`.
     pub(super) scalar_columns: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -266,16 +289,18 @@ pub struct Planner {
     /// The database's named projections, so `CALL grafeo.<algorithm>({projection: ...})`
     /// can run on one.
     pub(super) projections: Option<crate::session::ProjectionRegistry>,
-    /// Shared parameter state for the currently planning correlated Apply.
-    /// Set by `plan_apply` before planning the inner operator, consumed by
-    /// `plan_operator` when encountering `ParameterScan`.
-    pub(super) correlated_param_state:
-        std::cell::RefCell<Option<Arc<grafeo_core::execution::operators::ParameterState>>>,
+    /// The outer row of the correlated subquery being planned, which a
+    /// `ParameterScan` in it reads (see [`Self::plan_for_a_row`]).
+    correlated_row: std::cell::RefCell<Option<CorrelatedRow>>,
     /// The left inputs of the delim joins being planned, innermost last: a
     /// `DelimScan` reads the distinct values of the innermost (see
-    /// `plan_delim_join`).
-    pub(super) delim_buffers:
-        std::cell::RefCell<Vec<Arc<grafeo_core::execution::operators::DelimBuffer>>>,
+    /// `plan_delim_join`), each with what its columns hold.
+    delim_buffers: std::cell::RefCell<
+        Vec<(
+            Arc<grafeo_core::execution::operators::DelimBuffer>,
+            ColumnKinds,
+        )>,
+    >,
     /// Variables from variable-length expand patterns (group-list variables).
     /// Used by the aggregate planner to detect horizontal aggregation (GE09).
     pub(super) group_list_variables: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -366,6 +391,7 @@ impl Planner {
             delivery: Delivery::Collected,
             #[cfg(any(lpg_language, rdf_language))]
             planned_for: super::PlannedFor::Standalone,
+            references: std::cell::Cell::new(false),
             scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             entity_list_columns: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -374,7 +400,7 @@ impl Planner {
             lpg_store: None,
             store_kind: StoreKind::BuiltIn,
             projections: None,
-            correlated_param_state: std::cell::RefCell::new(None),
+            correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             statement_writes: std::cell::Cell::new(None),
@@ -436,6 +462,7 @@ impl Planner {
             delivery: Delivery::Collected,
             #[cfg(any(lpg_language, rdf_language))]
             planned_for: super::PlannedFor::Standalone,
+            references: std::cell::Cell::new(false),
             scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             entity_list_columns: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -444,7 +471,7 @@ impl Planner {
             lpg_store: None,
             store_kind: StoreKind::BuiltIn,
             projections: None,
-            correlated_param_state: std::cell::RefCell::new(None),
+            correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             statement_writes: std::cell::Cell::new(None),
@@ -863,6 +890,7 @@ impl Planner {
         self.scalar_columns.borrow_mut().remove(&name);
         self.edge_columns.borrow_mut().remove(&name);
         self.entity_list_columns.borrow_mut().remove(&name);
+        self.group_list_variables.borrow_mut().remove(&name);
         match kind {
             Some(EntityValue::Node) => {}
             Some(EntityValue::Edge) => {
@@ -885,13 +913,97 @@ impl Planner {
         *self.group_list_variables.borrow_mut() = kinds.group_list;
     }
 
+    /// Ends the scope of every variable that is none of the `columns` an
+    /// operator passes on: a name used again later is a new variable, of
+    /// which nothing is known (so a pattern's node, see
+    /// [`Self::column_entity`]).
+    #[inline(never)]
+    fn keep_kinds_of(&self, columns: &[String]) {
+        // Searched, not hashed: a set would be an allocation for every plan.
+        let kept = |name: &String| columns.contains(name);
+        self.scalar_columns.borrow_mut().retain(kept);
+        self.edge_columns.borrow_mut().retain(kept);
+        self.entity_list_columns
+            .borrow_mut()
+            .retain(|name, _| kept(name));
+        self.group_list_variables.borrow_mut().retain(kept);
+    }
+
+    /// Records that each of `columns` holds what `kinds` says of it.
+    fn set_kinds_of(&self, columns: &[String], mut kinds: ColumnKinds) {
+        let named = |name: &str| columns.iter().any(|column| column == name);
+        kinds.retain(named);
+        let mut known = self.column_kinds();
+        known.retain(|name| !named(name));
+        known.add(kinds);
+        self.set_column_kinds(known);
+    }
+
+    /// Plans a subquery or a side of a join whose columns the rows do not
+    /// get (EXISTS, COUNT): what the planner knows of the names is as it was
+    /// before.
+    pub(super) fn plan_aside<T>(&self, plan: impl FnOnce() -> Result<T>) -> Result<T> {
+        let before = self.column_kinds();
+        let planned = plan();
+        self.set_column_kinds(before);
+        planned
+    }
+
+    /// Plans a subquery or the right side of a join whose columns the rows
+    /// with the columns `outer` get too: a name of theirs keeps its kind, and
+    /// of the others only the returned columns' are known.
+    pub(super) fn plan_beside(
+        &self,
+        outer: &[String],
+        plan: impl FnOnce() -> Result<(Box<dyn Operator>, Vec<String>)>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let ((operator, columns), kinds) =
+            self.plan_aside(|| Ok((plan()?, self.column_kinds())))?;
+        let added: Vec<String> = columns
+            .iter()
+            .filter(|column| !outer.contains(column))
+            .cloned()
+            .collect();
+        self.set_kinds_of(&added, kinds);
+        Ok((operator, columns))
+    }
+
+    /// Plans `inner`, a subquery that runs once per row with the parameters
+    /// `state` (or once, without any): it knows the kinds of the row's
+    /// columns it imports, and no other name of the row. The state and what
+    /// the planner knows of an enclosing subquery come back afterwards.
+    pub(super) fn plan_for_a_row(
+        &self,
+        state: Option<&Arc<grafeo_core::execution::operators::ParameterState>>,
+        after_a_write: bool,
+        inner: &LogicalOperator,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let mut kinds = self.column_kinds();
+        kinds.retain(|name| state.is_some_and(|state| state.columns.iter().any(|c| c == name)));
+        self.set_column_kinds(kinds.clone());
+        let previous = state.map(|state| {
+            self.correlated_row.replace(Some(CorrelatedRow {
+                state: Arc::clone(state),
+                kinds,
+            }))
+        });
+        let planned = self.plan_after_a_write(after_a_write, inner);
+        if let Some(previous) = previous {
+            *self.correlated_row.borrow_mut() = previous;
+        }
+        planned
+    }
+
     /// Plans the branches of a set operation (UNION, EXCEPT, INTERSECT,
     /// OTHERWISE), each from what the planner knew before the first: a branch
     /// is a query of its own, so what one binds or returns under a name says
     /// nothing about that name in the next (an edge `x` in one branch and a
     /// node `x` in the other, or a returned record and a bound ID). After the
     /// last branch the planner knows what any branch added, as the operators
-    /// above the set operation read the columns of every branch.
+    /// above the set operation read the columns of every branch. A column that
+    /// holds one kind in one branch and another in the next (nodes, edges, a
+    /// list, map or path of them, plain values) is a value of any kind to
+    /// them, as the item of a list such as `[a, r, 1]` is.
     pub(super) fn plan_branches<'a>(
         &self,
         branches: impl IntoIterator<Item = &'a LogicalOperator>,
@@ -899,14 +1011,38 @@ impl Planner {
         let before = self.column_kinds();
         let mut after = ColumnKinds::default();
         let mut planned = Vec::new();
+        let mut held: Vec<Vec<Option<EntityValue>>> = Vec::new();
         for (index, branch) in branches.into_iter().enumerate() {
             if index > 0 {
                 self.set_column_kinds(before.clone());
             }
-            planned.push(self.plan_operator(branch)?);
+            let (operator, columns) = self.plan_operator(branch)?;
+            held.push(
+                columns
+                    .iter()
+                    .map(|name| self.column_entity(name))
+                    .collect(),
+            );
+            planned.push((operator, columns));
             after.add(self.column_kinds());
         }
         self.set_column_kinds(after);
+
+        let width = held.iter().map(Vec::len).max().unwrap_or(0);
+        for column in 0..width {
+            let kinds: Vec<_> = held
+                .iter()
+                .filter_map(|branch| branch.get(column))
+                .collect();
+            if kinds.iter().any(|&kind| kind != kinds[0]) {
+                self.references.set(true);
+                for (_, columns) in &planned {
+                    if let Some(name) = columns.get(column) {
+                        self.set_column_entity(name, None);
+                    }
+                }
+            }
+        }
         Ok(planned)
     }
 
@@ -927,7 +1063,7 @@ impl Planner {
                 }
             }
         });
-        self.edge_columns.borrow_mut().insert(name.clone());
+        self.set_column_entity(&name, Some(EntityValue::Edge));
         name
     }
 
@@ -1200,6 +1336,20 @@ impl Planner {
                 std::mem::discriminant(op)
             ))),
         };
+        // These pass on other columns than their input's: the variables they
+        // leave out are out of scope.
+        if let (
+            LogicalOperator::Project(_)
+            | LogicalOperator::Return(_)
+            | LogicalOperator::Aggregate(_)
+            | LogicalOperator::MapCollect(_)
+            | LogicalOperator::Sort(_)
+            | LogicalOperator::Limit(_),
+            Ok((_, columns)),
+        ) = (op, &result)
+        {
+            self.keep_kinds_of(columns);
+        }
         self.maybe_profile(result, op)
     }
 
@@ -1268,7 +1418,7 @@ impl Planner {
         let mut columns = child_columns;
         columns.push(ha.alias.clone());
         // Mark the result as a scalar column
-        self.scalar_columns.borrow_mut().insert(ha.alias.clone());
+        self.set_column_entity(&ha.alias, None);
 
         Ok((operator, columns))
     }
@@ -1295,7 +1445,12 @@ impl Planner {
                 ))
             })?;
         let operator = Box::new(MapCollectOperator::new(child_op, key_idx, value_idx));
-        self.scalar_columns.borrow_mut().insert(mc.alias.clone());
+        // The map's lists hold the nodes or edges of their group (Gremlin's
+        // `group()`), and its column says nothing of that: RETURN has to look.
+        if self.column_entity(&mc.value_var).is_some() {
+            self.references.set(true);
+        }
+        self.set_column_entity(&mc.alias, None);
         Ok((operator, vec![mc.alias.clone()]))
     }
 
@@ -3594,7 +3749,6 @@ mod tests {
                 LogicalExpression::Literal(Value::String("Amsterdam".into())),
             )],
             replace: false,
-            is_edge: false,
             input: Box::new(scan_person("n")),
         }));
         let physical = planner.plan(&logical).unwrap();

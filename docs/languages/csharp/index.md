@@ -1,11 +1,11 @@
 ---
 title: C# / .NET API
-description: C# API reference for Grafeo via .NET 8 P/Invoke bindings.
+description: C# API reference for Grafeo via .NET 10 P/Invoke bindings.
 ---
 
 # C# / .NET API Reference
 
-Complete reference for the `Grafeo` NuGet package, .NET 8 bindings that wrap the `grafeo-c` native library via P/Invoke.
+Complete reference for the `Grafeo` NuGet package, .NET 10 bindings that wrap the `grafeo-c` native library via P/Invoke.
 
 ## Installation
 
@@ -402,6 +402,22 @@ var opens = (GrafeoTime)row["opens"]!;  // 12:30:00+02:00, Offset 02:00:00
 var term = (GrafeoDuration)row["term"]!; // Months 1
 ```
 
+### GrafeoPoint
+
+A point (experimental, new in 0.6.4) comes back as a `GrafeoPoint` with its
+`Crs`, `X`, `Y` and `Z` (null in two dimensions); passed as a parameter it is
+the same point. `GrafeoPoint.Wgs84(longitude, latitude)` makes one in degrees,
+with an optional height in metres, where `X` is the longitude and `Y` the
+latitude. `GrafeoPoint.Cartesian(x, y)`, with an optional `z`, makes one on a
+plane. A coordinate that is not finite or out of range throws
+`ArgumentOutOfRangeException`.
+
+```csharp
+var amsterdam = GrafeoPoint.Wgs84(4.9041, 52.3676);
+db.ExecuteWithParams("INSERT (:City {name: 'Amsterdam', at: $at})",
+    new Dictionary<string, object?> { ["at"] = amsterdam });
+```
+
 ### RdfTerm
 
 An RDF term from a SPARQL result: its `Type` (`RdfTermType.Iri`, `BlankNode`
@@ -539,6 +555,7 @@ catch (GrafeoException ex)
 | `TimeOnly` | Time | A local time, to 100 ns; comes back as a `TimeOnly` |
 | `GrafeoTime` | Time | With an offset, or finer than 100 ns: comes back as a `GrafeoTime` |
 | `TimeSpan`, `GrafeoDuration` | Duration | A `TimeSpan` is a duration of its days and the rest; every duration comes back as a `GrafeoDuration` |
+| `GrafeoPoint` | Point | Comes back as a `GrafeoPoint` |
 | `byte[]` | Bytes | Base64-encoded for transport |
 | `float[]` | Vector | For embeddings and similarity search |
 | `ReadOnlyMemory<float>` | Vector | Zero-copy span-based vector input |

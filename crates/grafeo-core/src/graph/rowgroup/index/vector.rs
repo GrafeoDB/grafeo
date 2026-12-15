@@ -214,11 +214,12 @@ impl Inner {
     /// The node rows, ascending, whose state as an index on `property`
     /// reads it may differ from their state at `epoch`: their create, a
     /// write over their value of the key, or a write over their labels is
-    /// pending or after `epoch`, or they are deleted and not yet collected.
-    /// A deleted node stays in the index until the collect takes its row
-    /// out (`unindex`), while the rows at `epoch` hold no deleted row; a
+    /// pending or after `epoch`, or they are deleted and not yet reclaimed.
+    /// A deleted node stays in the index until its reclamation
+    /// (`unindex_dead`), while the rows at `epoch` hold no deleted row; a
     /// value or a label removed leaves the index at once
-    /// (`sync_vector_entry`). Only a row with a stamp or a chain can (see
+    /// (`sync_vector_entry`). Besides the rows that wait for a reclamation,
+    /// only a row with a stamp or a chain can (see
     /// [`unsettled_rows`](Self::unsettled_rows)).
     pub(in crate::graph::rowgroup) fn rows_changed_after(
         &self,
@@ -229,12 +230,13 @@ impl Inner {
         let after = |stamp: u64| stamp != ABSENT && (stamp & PENDING != 0 || stamp > epoch);
         let mut rows = Vec::new();
         for (index, group) in &self.nodes {
+            let base = index * ROWS_PER_GROUP;
+            rows.extend(group.dead.rows().map(|row| NodeId::new(base + row as u64)));
             // Versions on file hold no stamp, and a chain keeps its group's
             // parts in memory (it lists the group): nothing there changed.
             let Some(versions) = group.versions.get() else {
                 continue;
             };
-            let base = index * ROWS_PER_GROUP;
             let unsettled = Self::unsettled_rows(group, key).expect("its versions are in memory");
             for row in unsettled {
                 let version = versions.get(row);
@@ -252,6 +254,7 @@ impl Inner {
                 }
             }
         }
+        rows.sort_unstable();
         rows
     }
 

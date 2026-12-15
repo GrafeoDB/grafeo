@@ -181,6 +181,29 @@ pub struct KeyColumnGroup {
     pub ids_given: u64,
 }
 
+/// Every id a scan of `store` with `labels` reads, about `want` at a time,
+/// and the size of each page: the scan ends at the first call that appends
+/// none.
+#[cfg(test)]
+pub(crate) fn paged_node_ids(
+    store: &dyn GraphStore,
+    labels: &[&str],
+    want: usize,
+) -> (Vec<NodeId>, Vec<usize>) {
+    let mut cursor = IdCursor::default();
+    let (mut ids, mut pages) = (Vec::new(), Vec::new());
+    loop {
+        let from = ids.len();
+        store
+            .node_ids_after(labels, ReadView::latest(), &mut cursor, want, &mut ids)
+            .unwrap();
+        if ids.len() == from {
+            return (ids, pages);
+        }
+        pages.push(ids.len() - from);
+    }
+}
+
 /// Where a paged read of node ids stands (see
 /// [`GraphStore::node_ids_after`]): the default starts before the first id.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -779,7 +802,9 @@ pub trait GraphStore: Send + Sync {
     /// [`node_ids`](Self::node_ids) for no label) lists at that view.
     ///
     /// The default lists once, at the first call, through those calls, and
-    /// appends every id above `cursor.after`; the next call appends nothing.
+    /// appends every id above `cursor.after`, the whole list before the
+    /// scan's charge for it; the next call appends nothing. Its `end` lies
+    /// just past the last id it appended, which no later call reads.
     ///
     /// # Errors
     ///
@@ -806,7 +831,6 @@ pub trait GraphStore: Send + Sync {
             ids.into_iter()
                 .filter(|id| after.is_none_or(|after| *id > after)),
         );
-        // All of it is listed: the end is just past the last id.
         cursor.after = into[from..].last().copied().or(after);
         cursor.end = Some(NodeId::new(cursor.after.map_or(0, |id| id.as_u64() + 1)));
         Ok(())
@@ -1746,6 +1770,31 @@ mod tests {
     /// A view of a committed reader, for the stores below that keep no
     /// versions.
     const NOW: ReadView = ReadView::committed(EpochId(0));
+
+    /// `<` between points is null, and every pruning site (zone maps, the
+    /// bounds of a column, an ordered index) reads `None` as "may match". An
+    /// order here would let one of them drop rows the filter keeps.
+    #[test]
+    fn a_point_has_no_order_for_a_range() {
+        use grafeo_common::types::{Decimal, Point, Timestamp};
+
+        let point = Value::Point(Point::cartesian(1.0, 2.0).unwrap());
+        for other in [
+            point.clone(),
+            Value::Point(Point::cartesian(3.0, 4.0).unwrap()),
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(1),
+            Value::Float64(1.0),
+            Value::Decimal(Decimal::from_i64(1)),
+            Value::from("Amsterdam"),
+            Value::Timestamp(Timestamp::from_secs(1)),
+            Value::List(vec![point.clone()].into()),
+        ] {
+            assert_eq!(compare_for_range(&point, &other), None, "{other}");
+            assert_eq!(compare_for_range(&other, &point), None, "{other}");
+        }
+    }
 
     #[test]
     fn the_null_store_sees_nothing() {

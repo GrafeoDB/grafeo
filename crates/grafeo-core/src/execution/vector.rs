@@ -116,6 +116,13 @@ impl ValueVector {
         self.len == 0
     }
 
+    /// Returns true if this vector tracks any null entries (when `false`,
+    /// every slot in `0..self.len()` is non-null).
+    #[must_use]
+    pub fn has_validity(&self) -> bool {
+        self.validity.is_some()
+    }
+
     /// Returns true if the value at index is null.
     #[must_use]
     pub fn is_null(&self, index: usize) -> bool {

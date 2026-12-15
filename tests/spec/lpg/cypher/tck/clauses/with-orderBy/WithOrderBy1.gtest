@@ -255,9 +255,6 @@ tests:
 
   # [13] Sort local times in ascending order
   - name: s13_sort_local_times_in_ascending_order
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [13] Sort local times in ascending order"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -333,9 +330,6 @@ tests:
 
   # [16] Sort times in descending order
   - name: s16_sort_times_in_descending_order
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [16] Sort times in descending order"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1255,9 +1249,6 @@ tests:
 
   # [35] Sort by a local time variable projected from a node property in ascending order #1
   - name: s35_sort_by_a_local_time_variable_projected_from_a_node_property_in_ascending_order_1
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [35] Sort by a local time variable projected from a node property in ascending order #1"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1286,9 +1277,6 @@ tests:
 
   # [35] Sort by a local time variable projected from a node property in ascending order #2
   - name: s35_sort_by_a_local_time_variable_projected_from_a_node_property_in_ascending_order_2
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [35] Sort by a local time variable projected from a node property in ascending order #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1317,9 +1305,6 @@ tests:
 
   # [35] Sort by a local time variable projected from a node property in ascending order #3
   - name: s35_sort_by_a_local_time_variable_projected_from_a_node_property_in_ascending_order_3
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [35] Sort by a local time variable projected from a node property in ascending order #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1488,9 +1473,6 @@ tests:
 
   # [38] Sort by a time variable projected from a node property in descending order #1
   - name: s38_sort_by_a_time_variable_projected_from_a_node_property_in_descending_order_1
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [38] Sort by a time variable projected from a node property in descending order #1"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1519,9 +1501,6 @@ tests:
 
   # [38] Sort by a time variable projected from a node property in descending order #2
   - name: s38_sort_by_a_time_variable_projected_from_a_node_property_in_descending_order_2
-    xfail:
-      spec: "openCypher TCK 2024.3 WithOrderBy1: [38] Sort by a time variable projected from a node property in descending order #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"

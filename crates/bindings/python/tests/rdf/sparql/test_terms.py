@@ -359,10 +359,9 @@ def test_the_duckdb_tutorial_averages_sparql_numbers(db):
     assert stats == [("Amsterdam", 2, 36.0), ("Berlin", 1, 35.0)]
 
 
-def test_both_exports_of_a_construct_load_back_as_its_graph():
+def test_both_exports_of_a_construct_load_back_as_its_graph(db):
     """An IRI with `>` or a space is written with `\\u` escapes, and a blank node label that
     Turtle does not allow (a `:`) under a `_·` label of its own, so both exports load back."""
-    db = GrafeoDB()
     db.load_rdf_text(
         f'<{EX}a\\u003Eb> <{EX}p\\u0020q> _:a:b .\n_:a:b <{EX}name> "Erlich" .\n',
         format="ntriples",

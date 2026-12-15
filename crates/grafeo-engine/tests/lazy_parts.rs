@@ -2190,11 +2190,27 @@ fn disarm_overtake() {
 }
 
 /// A load that the first checkpoint with its group's history overtakes, with the group dropped to
-/// the file after it, reads the group as one: the read it runs for gives what it gives undisturbed,
-/// and nothing of the group goes missing, then, after the next checkpoint and after a reopen. At
-/// every load of every query, between the fetch and the install and in a fetch that fails.
+/// the file after it, reads the group as one.
 #[test]
 fn a_load_overtaken_by_a_groups_first_history_reads_the_group_whole() {
+    every_overtaken_load_reads_the_rows(&[]);
+}
+
+/// The same for a group the file holds history of already: the overtaken load is the one of the
+/// whole group, which the checkpoint moved.
+#[test]
+fn a_whole_load_overtaken_by_a_checkpoint_loads_again() {
+    every_overtaken_load_reads_the_rows(&[
+        "MATCH (c:City) WHERE c.id > 80 SET c.pop = 1",
+        "MATCH ()-[r:ROAD]->() WHERE r.km > 80 SET r.km = 1",
+    ]);
+}
+
+/// Writes `history` to a file and has a checkpoint overtake a load of it, at every load of every
+/// query, between the fetch and the install and in a fetch that fails: the read it runs for gives
+/// what it gives undisturbed, and nothing of the group goes missing, then, after the next
+/// checkpoint and after a reopen.
+fn every_overtaken_load_reads_the_rows(history: &[&str]) {
     use grafeo_engine::config::{Config, HistoryRetention};
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2218,6 +2234,13 @@ fn a_load_overtaken_by_a_groups_first_history_reads_the_group_whole() {
         )
         .unwrap()
     };
+    if !history.is_empty() {
+        let db = open(&path);
+        for write in history {
+            db.execute(write).unwrap();
+        }
+        db.close().unwrap();
+    }
     let queries = [
         "MATCH (c:City) RETURN count(c) AS n, sum(c.pop) AS s",
         "MATCH (c:Port) RETURN c.id AS id, labels(c) AS l ORDER BY id",
@@ -2254,7 +2277,8 @@ fn a_load_overtaken_by_a_groups_first_history_reads_the_group_whole() {
                 let copy = copy_of(&path, &dir.path().join("overtaken.grafeo"));
                 let db = Arc::new(open(&copy));
                 let store = db.store().unwrap();
-                assert!(store.drop_clean_parts() > 0);
+                // Also a group with history, which a drop of the clean parts leaves in memory.
+                assert!(store.drop_every_part() > 0);
                 let ran = Arc::new(AtomicBool::new(false));
                 let (hook_db, hook_ran) = (Arc::clone(&db), Arc::clone(&ran));
                 overtake_load(at, overtaken, move || {
@@ -2299,8 +2323,9 @@ fn a_load_overtaken_by_a_groups_first_history_reads_the_group_whole() {
                 db.close().unwrap();
                 overtaken += 1;
             }
+            // A group read as one is one load, its parts are several.
             assert!(
-                overtaken > 1,
+                overtaken > usize::from(history.is_empty()),
                 "{query}, {at:?}: {overtaken} loads overtaken"
             );
         }

@@ -78,7 +78,7 @@ mod persistence;
 mod processor_claims_tests;
 mod query;
 #[cfg(feature = "triple-store")]
-mod rdf_ops;
+pub(crate) mod rdf_ops;
 #[cfg(feature = "wal")]
 mod schema_replay;
 mod search;

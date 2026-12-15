@@ -102,8 +102,9 @@ fn assert_counted_is_walked(db: &GrafeoDB, what: &str) {
 
 /// Drops the clean parts: what that frees is what the report called clean, and nothing pinned goes.
 /// A part in no class, or in the wrong one, makes the two differ. `lists` is the most bytes of
-/// chunk lists the drop adds: a column it takes out of memory decoded keeps its chunks' metadata,
-/// counted from then on.
+/// chunk lists, which are in no class, the drop adds or frees: a column it takes out of memory
+/// decoded keeps its chunks' metadata, counted from then on, and one whose chunks a checkpoint cut
+/// otherwise takes the list of the file's, without the spare room of its own.
 fn drop_what_is_clean(db: &GrafeoDB, lists: usize, what: &str) {
     let store = db.store().unwrap();
     let before = store.memory();
@@ -111,7 +112,7 @@ fn drop_what_is_clean(db: &GrafeoDB, lists: usize, what: &str) {
     let after = store.memory();
     let freed = before.total_bytes() - after.total_bytes();
     assert!(
-        freed <= before.clean_bytes && before.clean_bytes <= freed + lists,
+        freed.abs_diff(before.clean_bytes) <= lists,
         "{what}: {freed} bytes freed, {} clean: {before:?}, {after:?}",
         before.clean_bytes
     );
@@ -194,6 +195,75 @@ fn the_account_equals_the_walk_with_parts_on_file() {
         db.store().unwrap().residency_counts().loads_granted > 0,
         "the loads took grants"
     );
+}
+
+/// The sets of rows that wait for a reclamation are in their group's class, nodes and edges: dead
+/// rows pin their group; parked ones (their values only in compressed columns) are pinned until a
+/// later checkpoint published, then go with the group, unless a changed column stays. The rows
+/// deleted are the last of many, so that their sets hold more than the chunk lists `LISTS` allows.
+#[cfg(feature = "testing-reclaim")]
+#[test]
+fn waiting_rows_are_in_the_class_of_their_group() {
+    const LISTS: usize = 1_400;
+
+    let dir = tempfile::tempdir().unwrap();
+    let deletes = [
+        ("nodes", "MATCH (d:Dev) WHERE d.age > 19970 DETACH DELETE d"),
+        (
+            "edges",
+            "MATCH ()-[k:KNOWS]->() WHERE k.since > 21970 DELETE k",
+        ),
+    ];
+    let changes = [
+        "MATCH (d:Dev {age: 40}) SET d.age = 41",
+        "MATCH ()-[k:KNOWS {since: 2040}]->() SET k.since = 2041",
+    ];
+    for ((table, delete), change) in deletes.into_iter().zip(changes) {
+        for changed in [false, true] {
+            let what = |step: &str| format!("{table}, a column changed {changed}: {step}");
+            let path = dir.path().join(format!("{table}-{changed}.grafeo"));
+            let config = || Config::persistent(&path).with_reclaim_limit(64 << 20);
+            let db = GrafeoDB::with_config(config()).unwrap();
+            db.execute(
+                "UNWIND range(1, 20000) AS i \
+                 INSERT (:Dev {age: i})-[:KNOWS {since: 2000 + i}]->(:Project {id: i})",
+            )
+            .unwrap();
+            db.close().unwrap();
+            drop(db);
+            let mut db = GrafeoDB::with_config(config()).unwrap();
+            // Every column compressed: a reclaimed row's values stay in them, parked.
+            db.compact().unwrap();
+            let store = db.store().unwrap();
+            let mut reader = db.session();
+            reader.begin_transaction().unwrap();
+            reader.execute("MATCH (d:Dev) RETURN count(d)").unwrap();
+            db.execute(delete).unwrap();
+            // The checkpoint takes the delete's marks; the reader holds the rows from its collect.
+            db.wal_checkpoint().unwrap();
+            reader.commit().unwrap();
+            store.collect(store.current_epoch());
+            assert!(store.reclaimable().rows > 0, "{}", what("rows are dead"));
+            drop_what_is_clean(&db, 0, &what("dead rows"));
+
+            db.gc();
+            assert!(store.parked_rows() > 0, "{}", what("rows are parked"));
+            drop_what_is_clean(&db, 0, &what("parked rows, no checkpoint since"));
+
+            db.wal_checkpoint().unwrap();
+            if changed {
+                db.execute(change).unwrap();
+                // Without a version of the change, only its column keeps from going.
+                store.collect(store.current_epoch());
+            }
+            drop_what_is_clean(&db, LISTS, &what("parked rows, a checkpoint since"));
+            assert_eq!(store.parked_rows() > 0, changed, "{}", what("still parked"));
+            assert_counted_is_walked(&db, &what("dropped"));
+            drop(reader);
+            drop(store);
+            db.close().unwrap();
+        }
+    }
 }
 
 /// The store by class: nothing resident after a drop; a read makes clean bytes; a write makes

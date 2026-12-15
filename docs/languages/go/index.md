@@ -16,6 +16,7 @@ go get github.com/GrafeoDB/grafeo/crates/bindings/go
 - Go 1.22+
 - CGO enabled (`CGO_ENABLED=1`)
 - The `grafeo-c` shared library (`libgrafeo_c.so` / `libgrafeo_c.dylib` / `grafeo_c.dll`): download the `all` variant from a GitHub release (see [prebuilt libraries](../c/index.md#prebuilt-libraries)) or build it from source as below. The Go package calls every query language, so it does not link against the `default` variant
+- A thread stack of at least 640 KiB for deeply nested statements (see [thread stack size](../c/index.md#thread-stack-size))
 
 ## Quick Start
 

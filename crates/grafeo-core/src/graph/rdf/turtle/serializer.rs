@@ -6,6 +6,7 @@
 
 use crate::graph::rdf::term::{Iri, Literal, Term};
 use crate::graph::rdf::triple::Triple;
+use grafeo_common::types::rdf::{escape_iri, is_turtle_local_name, turtle_label};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -62,7 +63,7 @@ impl TurtleSerializer {
 
         // Emit @prefix declarations.
         for (prefix, namespace) in &active_prefixes {
-            writeln!(writer, "@prefix {prefix}: <{namespace}> .")?;
+            writeln!(writer, "@prefix {prefix}: <{}> .", escape_iri(namespace))?;
         }
         if !active_prefixes.is_empty() {
             writeln!(writer)?;
@@ -204,7 +205,7 @@ fn group_by_subject(triples: &[Arc<Triple>]) -> Vec<(&Term, Vec<(&Term, Vec<&Ter
 fn format_term(term: &Term, prefixes: &[(String, String)]) -> io::Result<String> {
     Ok(match term {
         Term::Iri(iri) => format_iri(iri, prefixes),
-        Term::BlankNode(bn) => format!("_:{}", bn.id()),
+        Term::BlankNode(bn) => format!("_:{}", turtle_label(bn.id())),
         Term::Literal(lit) => format_literal(lit, prefixes),
         other => {
             return Err(io::Error::new(
@@ -221,12 +222,12 @@ fn format_iri(iri: &Iri, prefixes: &[(String, String)]) -> String {
     for (prefix, namespace) in prefixes {
         if let Some(local) = iri_str.strip_prefix(namespace.as_str()) {
             // Validate that the local name contains only ON_LOCAL characters.
-            if !local.is_empty() && is_valid_local_name(local) {
+            if !local.is_empty() && is_turtle_local_name(local) {
                 return format!("{prefix}:{local}");
             }
         }
     }
-    format!("<{iri_str}>")
+    format!("<{}>", escape_iri(iri_str))
 }
 
 /// Formats a literal in Turtle syntax.
@@ -289,29 +290,6 @@ fn escape_turtle_string(s: &str) -> String {
         }
     }
     out
-}
-
-/// Checks if a string is a valid Turtle ON_LOCAL (prefixed name local part).
-fn is_valid_local_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-
-    // First character: letter, digit, underscore, or colon.
-    if !first.is_alphanumeric() && first != '_' && first != ':' {
-        return false;
-    }
-
-    // Remaining characters: letters, digits, underscore, hyphen, period, colon.
-    for ch in chars {
-        if !ch.is_alphanumeric() && ch != '_' && ch != '-' && ch != '.' && ch != ':' {
-            return false;
-        }
-    }
-
-    // Must not end with a period.
-    !s.ends_with('.')
 }
 
 #[cfg(test)]
@@ -414,6 +392,178 @@ mod tests {
         assert!(output.contains("\"Alix\"@en"));
     }
 
+    /// `triples` as text that does not depend on their order or on the labels of their blank
+    /// nodes, which a reader may give labels of its own: each blank node by its place among the
+    /// distinct blank nodes, every other term exactly.
+    fn by_value(triples: &[Triple]) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        let mut name = |term: &Term| match term.as_blank_node() {
+            Some(node) => {
+                let place = labels.iter().position(|label| label == node.id());
+                let place = place.unwrap_or_else(|| {
+                    labels.push(node.id().to_string());
+                    labels.len() - 1
+                });
+                format!("_:#{place}")
+            }
+            None => format!("{term:?}"),
+        };
+        let mut written: Vec<String> = triples
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} {} {}",
+                    name(t.subject()),
+                    name(t.predicate()),
+                    name(t.object())
+                )
+            })
+            .collect();
+        written.sort();
+        written
+    }
+
+    /// Every term of `unusual_terms()` that an export writes, as N-Quads or as Turtle, our
+    /// readers give back as it was: each IRI and datatype by value, a blank node as one node of
+    /// its document. A language tag that is no tag has no form in a document and is left out.
+    #[test]
+    fn every_term_an_export_writes_is_read_back() {
+        use crate::graph::rdf::store::RdfStore;
+        use grafeo_common::types::rdf::is_language_tag;
+
+        let ex = |local: &str| Term::iri(format!("http://example.org/{local}"));
+        for term in crate::graph::rdf::term::unusual_terms() {
+            let tag = term.as_literal().and_then(Literal::language);
+            if tag.is_some_and(|tag| !is_language_tag(tag)) {
+                continue;
+            }
+            let mut triples = vec![
+                Triple::new_unchecked(ex("s"), ex("p"), term.clone()),
+                Triple::new_unchecked(ex("s"), ex("q"), term.clone()),
+            ];
+            if term.is_iri() || term.is_blank_node() {
+                triples.push(Triple::new_unchecked(
+                    term.clone(),
+                    ex("p"),
+                    Term::literal("x"),
+                ));
+            }
+            if term.is_iri() {
+                triples.push(Triple::new_unchecked(
+                    ex("s"),
+                    term.clone(),
+                    Term::literal("y"),
+                ));
+            }
+            let store = RdfStore::new();
+            for triple in &triples {
+                store.insert(triple.clone());
+            }
+            let nquads = store.to_nquads().unwrap();
+            let arcs: Vec<Arc<Triple>> = triples.iter().cloned().map(Arc::new).collect();
+            let turtle = TurtleSerializer::new()
+                .with_prefix("ex", "http://example.org/")
+                .to_string(&arcs)
+                .unwrap();
+            let read = crate::graph::rdf::parse_ntriples_text(&nquads)
+                .unwrap_or_else(|error| panic!("{term:?}: {error}\n{nquads}"));
+            assert_eq!(by_value(&read), by_value(&triples), "{term:?}\n{nquads}");
+            let read = crate::graph::rdf::turtle::TurtleParser::new()
+                .parse(&turtle)
+                .unwrap_or_else(|error| panic!("{term:?}: {error}\n{turtle}"));
+            assert_eq!(by_value(&read), by_value(&triples), "{term:?}\n{turtle}");
+        }
+    }
+
+    /// A label and the substitute another label is written under are two nodes, in N-Quads and
+    /// in Turtle.
+    #[test]
+    fn a_substitute_label_is_never_a_written_label() {
+        use crate::graph::rdf::store::RdfStore;
+        use grafeo_common::types::rdf::{ntriples_label, turtle_label};
+
+        let knows = Term::iri("http://example.org/knows");
+        let mut labels = vec![
+            "a:b".to_string(),
+            "a b".to_string(),
+            String::new(),
+            "a.".to_string(),
+        ];
+        let substitutes: Vec<String> = labels
+            .iter()
+            .flat_map(|label| {
+                [
+                    ntriples_label(label).into_owned(),
+                    turtle_label(label).into_owned(),
+                ]
+            })
+            .collect();
+        labels.extend(substitutes);
+        labels.sort();
+        labels.dedup();
+        let triples: Vec<Triple> = labels
+            .iter()
+            .map(|label| {
+                Triple::new(
+                    Term::blank(label.as_str()),
+                    knows.clone(),
+                    Term::blank(label.as_str()),
+                )
+            })
+            .collect();
+        let store = RdfStore::new();
+        for triple in &triples {
+            store.insert(triple.clone());
+        }
+        let arcs: Vec<Arc<Triple>> = triples.iter().cloned().map(Arc::new).collect();
+        let nquads = store.to_nquads().unwrap();
+        let turtle = TurtleSerializer::new().to_string(&arcs).unwrap();
+        let read = crate::graph::rdf::parse_ntriples_text(&nquads).unwrap();
+        assert_eq!(by_value(&read), by_value(&triples), "{nquads}");
+        let read = crate::graph::rdf::turtle::TurtleParser::new()
+            .parse(&turtle)
+            .unwrap_or_else(|error| panic!("{error}\n{turtle}"));
+        assert_eq!(by_value(&read), by_value(&triples), "{turtle}");
+    }
+
+    /// N-Triples takes a `:` in a label, Turtle does not: `_:a:b` there is `_:a` and `:b`. Each
+    /// label keeps a node of its own, the one the escape would give included.
+    #[test]
+    fn a_blank_node_label_with_a_colon_is_written_as_one_turtle_label() {
+        let labels = [
+            "a:b",
+            ":a",
+            "a:",
+            "ab",
+            "a\u{b7}b",
+            "a\u{b7}cb",
+            "_\u{b7}a\u{b7}cb",
+            "één",
+        ];
+        let knows = Term::iri("http://example.org/knows");
+        let triples: Vec<Arc<Triple>> = labels
+            .iter()
+            .map(|label| Triple::new(Term::blank(*label), knows.clone(), Term::blank(*label)))
+            .map(Arc::new)
+            .collect();
+        let output = TurtleSerializer::new().to_string(&triples).unwrap();
+        assert!(output.contains("_:één "), "{output}");
+        let read = crate::graph::rdf::turtle::TurtleParser::new()
+            .parse(&output)
+            .unwrap_or_else(|error| panic!("{error}: {output}"));
+        assert_eq!(read.len(), labels.len(), "{output}");
+        let nodes: std::collections::HashSet<String> = read
+            .iter()
+            .map(|triple| triple.subject().to_string())
+            .collect();
+        assert_eq!(nodes.len(), labels.len(), "{output}");
+        assert!(
+            read.iter()
+                .all(|triple| triple.subject() == triple.object()),
+            "{output}"
+        );
+    }
+
     #[test]
     fn test_serialize_blank_node() {
         let triples = vec![Arc::new(Triple::new(
@@ -462,6 +612,63 @@ mod tests {
         assert!(output.contains("@prefix ex: <http://example.org/> ."));
         assert!(output.contains("ex:alix"));
         assert!(output.contains("ex:name"));
+    }
+
+    /// A local part is written after its prefix only when Turtle's grammar takes it as it is:
+    /// letters outside ASCII yes, `\u{bd}` and other characters that are no letter of a name not.
+    #[test]
+    fn a_prefixed_name_holds_only_what_the_grammar_takes() {
+        let ex = |local: &str| {
+            Arc::new(Triple::new(
+                Term::iri("http://example.org/s"),
+                Term::iri("http://example.org/p"),
+                Term::iri(format!("http://example.org/{local}")),
+            ))
+        };
+        let serializer = TurtleSerializer::new().with_prefix("ex", "http://example.org/");
+        for (local, prefixed) in [
+            ("krak\u{f3}w", true),
+            ("a:b", true),
+            ("1a", true),
+            ("a\u{bd}", false),
+            ("a\u{b2}", false),
+            ("\u{aa}a", false),
+            ("a.", false),
+            ("a/b", false),
+        ] {
+            let output = serializer.to_string(&[ex(local)]).unwrap();
+            assert_eq!(
+                output.contains(&format!("ex:{local} ")),
+                prefixed,
+                "{output}"
+            );
+            let read = crate::graph::rdf::turtle::TurtleParser::new()
+                .parse(&output)
+                .unwrap_or_else(|error| panic!("{error}\n{output}"));
+            assert_eq!(read, vec![(*ex(local)).clone()], "{output}");
+        }
+    }
+
+    /// A prefix's namespace is written with the escapes of every IRI.
+    #[test]
+    fn a_prefix_namespace_is_written_with_its_escapes() {
+        let triple = Arc::new(Triple::new(
+            Term::iri("http://ex.org/a b/s"),
+            Term::iri("http://ex.org/a b/p"),
+            Term::literal("x"),
+        ));
+        let output = TurtleSerializer::new()
+            .with_prefix("ex", "http://ex.org/a b/")
+            .to_string(std::slice::from_ref(&triple))
+            .unwrap();
+        assert!(
+            output.contains("@prefix ex: <http://ex.org/a\\u0020b/> ."),
+            "{output}"
+        );
+        let read = crate::graph::rdf::turtle::TurtleParser::new()
+            .parse(&output)
+            .unwrap_or_else(|error| panic!("{error}\n{output}"));
+        assert_eq!(read, vec![(*triple).clone()], "{output}");
     }
 
     #[test]

@@ -1339,6 +1339,84 @@ fn a_node_in_a_nested_map_stays_a_node() {
     );
 }
 
+/// A list, a map or a path that is one item of a mixed list holds its nodes and edges as records
+/// where the item stands beside a value whose kind is known.
+#[test]
+fn a_collection_in_a_mixed_list_keeps_its_nodes_and_edges_beside_another_value() {
+    let db = people();
+    let pair = format!("[{ALIX}, {KNOWS}]");
+    let a_and_pair = format!("{MATCHED} UNWIND [a, [a, r]] AS x");
+    for (query, expected) in [
+        (
+            format!("{a_and_pair} RETURN [a, x]"),
+            [format!("[{ALIX}, {ALIX}]"), format!("[{ALIX}, {pair}]")],
+        ),
+        (
+            format!("{a_and_pair} RETURN {{n: a, x: x}}"),
+            [
+                format!("{{n: {ALIX}, x: {ALIX}}}"),
+                format!("{{n: {ALIX}, x: {pair}}}"),
+            ],
+        ),
+        (
+            format!("{a_and_pair} RETURN coalesce(x, a)"),
+            [ALIX.to_string(), pair.clone()],
+        ),
+        (
+            format!("{a_and_pair} RETURN CASE WHEN true THEN x ELSE a END"),
+            [ALIX.to_string(), pair.clone()],
+        ),
+        (
+            format!("{MATCHED} UNWIND [a, {{k: r}}] AS x WITH x, a RETURN [a, {{y: x}}]"),
+            [
+                format!("[{ALIX}, {{y: {ALIX}}}]"),
+                format!("[{ALIX}, {{y: {{k: {KNOWS}}}}}]"),
+            ],
+        ),
+        (
+            "MATCH p = (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, [p, 1]] AS x \
+             RETURN [a, x]"
+                .to_string(),
+            [
+                format!("[{ALIX}, {ALIX}]"),
+                format!("[{ALIX}, [<{ALIX}, {KNOWS}, {GUS}>, 1]]"),
+            ],
+        ),
+        (
+            // Without a node or an edge in it, the list is what it was.
+            format!("{MATCHED} UNWIND [a, [0, [1]]] AS x RETURN [a, x]"),
+            [format!("[{ALIX}, {ALIX}]"), format!("[{ALIX}, [0, [1]]]")],
+        ),
+    ] {
+        assert_eq!(rows(&db, &query), expected.map(|row| vec![row]), "{query}");
+    }
+    assert_eq!(
+        rows_in(
+            &db,
+            "cypher",
+            &format!("{MATCHED} RETURN [z IN [a, [b, r]] | [z, a]]")
+        ),
+        [[format!("[[{ALIX}, {ALIX}], [[{GUS}, {KNOWS}], {ALIX}]]")]]
+    );
+}
+
+/// A node deleted in the statement is null in such a list, as it is on its own.
+#[test]
+fn a_deleted_node_in_a_list_of_a_mixed_list_is_null() {
+    for language in ["gql", "cypher"] {
+        let db = people();
+        let query = format!(
+            "{MATCHED} WITH a, b, [1, [b, 2]] AS l DETACH DELETE b WITH a, l UNWIND l AS x \
+             RETURN [a, x]"
+        );
+        assert_eq!(
+            rows_in(&db, language, &query),
+            [[format!("[{ALIX}, 1]")], [format!("[{ALIX}, [null, 2]]")]],
+            "{language}"
+        );
+    }
+}
+
 /// `collect` of maps keeps the nodes in them, also the first one (`head`),
 /// as LDBC SNB IC7 reads it.
 #[test]

@@ -34,6 +34,43 @@ def test_the_settings_read_back():
     assert usage["query_limit_bytes"] == 8 * MIB
 
 
+def test_the_report_has_every_part_and_its_fields():
+    """The dict is the engine's whole report, the parts that hold nothing included."""
+    usage = grafeo.GrafeoDB().memory_usage()
+    parts = {
+        "store": {
+            "total_bytes",
+            "clean_bytes",
+            "pinned_bytes",
+            "reclaimable_rows",
+            "reclaimable_bytes",
+        },
+        "indexes": {"total_bytes", "vector_indexes", "text_indexes"},
+        "mvcc": {"total_bytes", "average_chain_depth"},
+        "caches": {"total_bytes", "plan_cache_limit_bytes"},
+        "string_pool": {"total_bytes", "label_count"},
+        "buffer_manager": {"budget_bytes", "hard_limit_bytes"},
+        "rdf": {"total_bytes", "snapshot_bytes"},
+        "cdc": {"total_bytes", "event_count", "limit_bytes"},
+        "spill": {"total_bytes", "limit_bytes"},
+    }
+    limits = {"total_bytes", "limit_bytes", "query_limit_bytes", "reclaim_limit_bytes"}
+    assert usage.keys() == limits | parts.keys()
+    for part, fields in parts.items():
+        assert fields <= usage[part].keys(), part
+    assert isinstance(usage["mvcc"]["average_chain_depth"], float)
+    assert 0 < usage["reclaim_limit_bytes"] <= usage["limit_bytes"]
+
+
+def test_deleted_rows_wait_in_the_report():
+    db = grafeo.GrafeoDB()
+    db.execute("UNWIND range(1, 100) AS i INSERT (:Dev {id: i})")
+    db.execute("MATCH (d:Dev) WHERE d.id > 50 DELETE d")
+    assert db.memory_usage()["store"]["reclaimable_rows"] == 50
+    db.gc()
+    assert db.memory_usage()["store"]["reclaimable_rows"] == 0
+
+
 def test_the_defaults():
     usage = grafeo.GrafeoDB().memory_usage()
     assert usage["limit_bytes"] > 0, "the default is enforced, so it is a number"

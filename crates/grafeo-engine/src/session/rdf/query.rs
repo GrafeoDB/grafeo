@@ -12,49 +12,6 @@ use super::super::Session;
 use crate::session::SessionInner;
 
 impl SessionInner {
-    /// The RDF view a statement reads at: its transaction's snapshot (built
-    /// at the transaction's first RDF statement and kept with its changes),
-    /// or, outside a transaction, the published epoch, read inside the
-    /// statement's pin (see `in_statement_transaction`), so no entry above
-    /// it is pruned while the statement runs.
-    ///
-    /// # Errors
-    ///
-    /// While the session has a viewing epoch set: RDF data keeps no
-    /// history, so a read at an earlier epoch is refused rather than read
-    /// at the present.
-    ///
-    /// In a transaction, the read at its snapshot comes with the view, to hold while the view
-    /// is read: `GRAFEO-T012` once the snapshot expired.
-    pub(crate) fn rdf_view(
-        &self,
-    ) -> Result<(
-        grafeo_core::graph::rdf::RdfView,
-        Option<crate::transaction::SnapshotRead>,
-    )> {
-        if self.viewing_epoch().is_some() {
-            return Err(grafeo_common::utils::error::QueryError::unsupported(
-                "RDF data keeps no history: a SPARQL or RDF read cannot run at a viewing epoch; \
-                 clear it with set_viewing_epoch(None) first",
-            )
-            .into());
-        }
-        if let Some(changes) = self.changes.lock().clone() {
-            // Before the view: an expired snapshot fails with its own error, never as a view
-            // of an epoch the overlay no longer keeps.
-            let read = match *self.current_transaction.lock() {
-                Some(transaction_id) => self.transaction_manager.read_in(transaction_id)?,
-                None => None,
-            };
-            return Ok((changes.rdf_view(&self.rdf_store)?, read));
-        }
-        let view = self
-            .rdf_store
-            .view_at(self.transaction_manager.current_epoch())
-            .map_err(|error| grafeo_common::utils::error::Error::Internal(error.to_string()))?;
-        Ok((view, None))
-    }
-
     /// Runs `read`, a read of the RDF store outside a query plan (SHACL
     /// validation, GraphQL's name lookup), at one view: in the open
     /// transaction at its snapshot, or in a pinned read at the published epoch.
@@ -317,27 +274,6 @@ impl SessionInner {
         let _ = language;
 
         result
-    }
-
-    /// The writer of the session's open transaction, through which an RDF
-    /// update records its triples and graph operations and a read sees them;
-    /// `None` without one. With `expands_copies` (a transaction the session
-    /// opened, which later statements read), a `COPY`, `MOVE` or `ADD` is
-    /// recorded as what it read.
-    fn rdf_writer(&self, expands_copies: bool) -> Result<Option<crate::transaction::RdfWriter>> {
-        let Some(changes) = self.changes.lock().clone() else {
-            return Ok(None);
-        };
-        let writer = crate::transaction::RdfWriter::new(
-            Arc::clone(&self.rdf_store),
-            changes,
-            Arc::clone(&self.transaction_manager),
-        )?;
-        Ok(Some(if expands_copies {
-            writer.expanding_copies()
-        } else {
-            writer
-        }))
     }
 
     #[cfg(feature = "shacl")]

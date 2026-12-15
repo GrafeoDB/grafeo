@@ -148,6 +148,10 @@ All `grafeo_open*` functions return `NULL` on error. A handle lives until `grafe
 - `grafeo_free_database` frees the handle and closes the database first if it is still open, without reporting an error there: call `grafeo_close` first to see one. A graph handle (`grafeo_graph`) keeps the database open until it is freed too.
 - Call `grafeo_free_database` exactly once per handle and use no handle after it: as with `free()`, a second call is undefined behavior. Both accept `NULL` and ignore it.
 
+## Thread Stack Size
+
+A statement at the nesting limits needs up to 640 KiB of stack while it is parsed, planned and run. Call Grafeo from a thread with at least that much: the main thread has more, but some platforms give a thread the application creates less by default. On a smaller stack a deeply nested statement can overflow the stack instead of failing with the limit's error. The same holds for the Go, Dart and C# packages, which call this library.
+
 ## Query Execution
 
 All query functions return a `GrafeoResult*` pointer, or `NULL` on error.

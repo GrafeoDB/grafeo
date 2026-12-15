@@ -470,6 +470,8 @@ WRITE_FIXTURES = {
     "listed_type": {"EP"},
     # A graph created, filled and replaced in one session
     "graph_replace": {"EQ"},
+    # Writes of a node, an edge or a path to a property (0.6.3 stored ids)
+    "element_writes": {"FS"},
 }
 
 
@@ -820,6 +822,7 @@ FIXTURES = {
     "listed_type": listed_type,
     "string_id_square": string_id_square,
     "graph_replace": empty,
+    "element_writes": social,
 }
 
 CASES: list[Case] = []
@@ -4069,11 +4072,11 @@ case("FS6", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) RETURN [x
 case("FS7", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [x IN [a] + [r] + [c] | x.w] AS ws")
 case("FS8", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, r, c] | q] AS x RETURN x")
 FS_PATH = "MATCH p = (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) "
-case("FS9", FS_PATH + "SET c.p = a RETURN c.p AS v")
-case("FS10", FS_PATH + "WITH c, collect(a) AS xs SET c.p = xs RETURN c.p AS v")
-case("FS11", FS_PATH + "SET c += {p: r} RETURN c.p AS v")
-case("FS12", FS_PATH + "SET r.p = p RETURN r.p AS v")
-case("FS13", FS_PATH + "OPTIONAL MATCH (c)-[:KNOWS]->(z) SET c.p = z RETURN c.p AS v")
+case("FS9", FS_PATH + "SET c.p = a RETURN c.p AS v", fixture="element_writes")
+case("FS10", FS_PATH + "WITH c, collect(a) AS xs SET c.p = xs RETURN c.p AS v", fixture="element_writes")
+case("FS11", FS_PATH + "SET c += {p: r} RETURN c.p AS v", fixture="element_writes")
+case("FS12", FS_PATH + "SET r.p = p RETURN r.p AS v", fixture="element_writes")
+case("FS13", FS_PATH + "OPTIONAL MATCH (c)-[:KNOWS]->(z) SET c.p = z RETURN c.p AS v", fixture="element_writes")
 case("FS14", FS_PATH + "RETURN a * 2 AS v")
 case("FS15", FS_PATH + "RETURN -r AS v")
 case("FS16", FS_PATH + "RETURN [1, 2, 3][a] AS v")
@@ -4093,6 +4096,12 @@ case("FS27", "MATCH (a:Person) RETURN a.w > 0 AS g, covar_samp(a, a.w) AS c, cor
 case("FS28", "MATCH (a:Person) RETURN covar_samp(a, a.w) AS c, corr(a, a.w) AS r")
 case("FS29", "g.V().hasLabel('Person').group().by('name')", GREMLIN)
 case("FS30", "g.V().hasLabel('Person').group().by(label)", GREMLIN)
+# FS31 and FS32: each branch of a set operation in a CALL keeps the kind of its values (0.6.4; the
+# last branch's kind read every row)
+case("FS31", "CALL { MATCH (a:Person) RETURN collect(a) AS x UNION ALL MATCH (:Person)-[r:KNOWS]->() "
+     "RETURN collect(r) AS x } UNWIND x AS y RETURN y.name AS name, y.since AS since")
+case("FS32", "CALL { MATCH (a:Person) RETURN {k: a} AS x EXCEPT MATCH (:Person)-[r:KNOWS]->() "
+     "RETURN {k: r} AS x } RETURN x.k.name AS name", GQL)
 # FR: points (0.6.4; these functions were unknown). The undotted names run in both languages (FR1 to
 #     FR6), Cypher's dotted ones name the same functions (FR7 and FR8), and a dotted name no function
 #     has is an unknown function (FR9; it was a syntax error)
@@ -4111,5 +4120,8 @@ case("FR7", "MATCH (a:Person), (b:Person {name: 'Alix'}) "
 case("FR8", "MATCH (p:Person) RETURN p.name AS n, "
      "point.withinBBox(point({x: p.age, y: 0}), point({x: 28, y: 0}), point({x: 35, y: 0})) AS inside", CYPHER)
 case("FR9", "RETURN point.length(point({x: 1, y: 2})) AS d", CYPHER)
+# FR10: `x`, `y` and `z` are degrees and a height with a WGS84 number or name (0.6.4)
+case("FR10", "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 1, y: 2, z: 3, crs: 'wgs-84-3d'})] AS p "
+     "RETURN p.longitude AS lon, p.latitude AS lat, p.height AS h, p = point({longitude: 4.9041, latitude: 52.3676}) AS same")
 
 # fmt: on

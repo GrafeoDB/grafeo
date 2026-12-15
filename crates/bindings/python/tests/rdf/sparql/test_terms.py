@@ -357,3 +357,31 @@ def test_the_duckdb_tutorial_averages_sparql_numbers(db):
         "GROUP BY city ORDER BY count DESC"
     ).fetchall()
     assert stats == [("Amsterdam", 2, 36.0), ("Berlin", 1, 35.0)]
+
+
+def test_both_exports_of_a_construct_load_back_as_its_graph(db):
+    """An IRI with `>` or a space is written with `\\u` escapes, and a blank node label that
+    Turtle does not allow (a `:`) under a `_·` label of its own, so both exports load back."""
+    db.load_rdf_text(
+        f'<{EX}a\\u003Eb> <{EX}p\\u0020q> _:a:b .\n_:a:b <{EX}name> "Erlich" .\n',
+        format="ntriples",
+    )
+    graph = db.execute_sparql("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }")
+    ntriples = graph.to_ntriples()
+    turtle = graph.to_turtle()
+    assert f"<{EX}a\\u003Eb> <{EX}p\\u0020q> _:" in ntriples, ntriples
+    labels = {word for word in ntriples.split() if word.startswith("_:")}
+    assert len(labels) == 1 and labels.pop().endswith("a:b"), ntriples
+    labels = {word for word in turtle.split() if word.startswith("_:")}
+    assert len(labels) == 1, turtle
+    label = labels.pop()
+    assert label.startswith("_:_\u00b7") and label.endswith("a\u00b73a\u00b7b"), turtle
+    query = f"""SELECT ?n WHERE {{
+        ?s ?p ?b . ?b <{EX}name> ?n
+        FILTER(STR(?s) = "{EX}a>b" && STR(?p) = "{EX}p q")
+    }}"""
+    for text, form in [(ntriples, "ntriples"), (turtle, "turtle")]:
+        copy = GrafeoDB()
+        assert copy.load_rdf_text(text, format=form) == 2, text
+        names = [row["n"] for row in copy.execute_sparql(query)]
+        assert names == [Literal("Erlich")], text

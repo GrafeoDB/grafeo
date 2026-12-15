@@ -31,6 +31,13 @@ jobs:
           sccache: "true"
           manylinux: auto
           rust-toolchain: "1.100.0"
+          # The container's user does not own the mounted checkout, and git then refuses to read it
+          before-script-linux: git config --global --add safe.directory '*'
+      - name: Check that each wheel names its commit
+        run: |
+          for wheel in dist/*.whl; do
+            unzip -p "$wheel" '*.so' | grep -ac "$GITHUB_SHA" || { echo "::error::$wheel has no build commit"; exit 1; }
+          done
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
@@ -59,6 +66,12 @@ jobs:
           sccache: "true"
           manylinux: musllinux_1_2
           rust-toolchain: "1.100.0"
+          before-script-linux: git config --global --add safe.directory '*'
+      - name: Check that each wheel names its commit
+        run: |
+          for wheel in dist/*.whl; do
+            unzip -p "$wheel" '*.so' | grep -ac "$GITHUB_SHA" || { echo "::error::$wheel has no build commit"; exit 1; }
+          done
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:

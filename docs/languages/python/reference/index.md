@@ -101,9 +101,11 @@ at.longitude, at.latitude, at.crs  # (4.9041, 52.3676, 'wgs-84')
 
 It takes keywords only: `longitude` and `latitude` in degrees (and `height` in
 metres) for WGS84, or `x` and `y` (and `z`) for a Cartesian plane. A `crs` name
-or `srid` number may be added and must agree. Anything else raises
-`ValueError`: a coordinate missing, not finite or out of range, or keywords of
-both systems. A `dict` with the same keys stays a map.
+or `srid` number may be added: with a WGS84 one, `x`, `y` and `z` are the
+longitude, the latitude and the height. Anything else raises `ValueError`: a
+coordinate missing, one too many for the system, not finite or out of range,
+keywords of both systems, or a Cartesian system for a longitude and a latitude.
+A `dict` with the same keys stays a map.
 
 `x`, `y` and `z` read the coordinates in either system; `longitude`,
 `latitude` and `height` are `None` for a Cartesian point. Points compare with

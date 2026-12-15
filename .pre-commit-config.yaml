@@ -12,9 +12,9 @@ repos:
   - repo: builtin
     hooks:
       - id: trailing-whitespace
-        exclude: '\.md$'
+        exclude: '\.md$|^crates/grafeo-engine/tests/fixtures/salvaged-0\.6\.3/'
       - id: end-of-file-fixer
-        exclude: '\.md$'
+        exclude: '\.md$|^crates/grafeo-engine/tests/fixtures/salvaged-0\.6\.3/'
       - id: check-yaml
       - id: check-toml
       - id: check-merge-conflict

@@ -460,7 +460,8 @@ fn decode(
 
 impl RowGroupStore {
     /// Loads `missing` from the database file and installs it; the caller
-    /// runs again.
+    /// runs again. Its size is known once it is decoded, so until its grant
+    /// each load holds one part the memory limit does not count.
     ///
     /// # Errors
     ///
@@ -1003,7 +1004,10 @@ impl super::NodeGroup {
             );
         }
         classes.add(whole, self.label_updates.counted_bytes());
+        let pinned = classes.pinned;
         self.columns.add_class_bytes(whole, may_go, classes);
+        // The parked rows go with the last column: one that stays may hold their values.
+        classes.add(may_go && classes.pinned == pinned, self.waiting_bytes());
     }
 }
 
@@ -1042,7 +1046,10 @@ impl super::EdgeGroup {
             self.versions.get().map_or(0, Versions::counted_bytes),
         );
         classes.add(clean(PartKind::Ends), self.ends_bytes());
+        let pinned = classes.pinned;
         self.columns.add_class_bytes(whole, may_go, classes);
+        // As for a node group's.
+        classes.add(may_go && classes.pinned == pinned, self.waiting_bytes());
     }
 }
 
@@ -1287,7 +1294,7 @@ impl RowGroupStore {
     ///
     /// # Panics
     ///
-    /// When the chunk cannot be loaded.
+    /// When the chunk cannot be loaded, or `table` is another name.
     #[must_use]
     pub fn held_chunk(&self, table: &str, group: u64, key: &str) -> Option<Bytes> {
         self.read_with(|inner| {
@@ -1296,7 +1303,8 @@ impl RowGroupStore {
             };
             let columns = match table {
                 "nodes" => inner.nodes.get(&group).map(|group| &group.columns),
-                _ => inner.edges.get(&group).map(|group| &group.columns),
+                "edges" => inner.edges.get(&group).map(|group| &group.columns),
+                _ => panic!("no table {table:?}: \"nodes\" or \"edges\""),
             };
             columns.map_or(Ok(None), |columns| columns.first_chunk(key))
         })

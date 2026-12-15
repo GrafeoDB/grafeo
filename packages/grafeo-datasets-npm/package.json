@@ -1,6 +1,6 @@
 {
   "name": "@grafeo-db/datasets",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "The Silicon Valley demo dataset for Grafeo: nodes and edges, a timeline, GQL, Cypher, Turtle (also with its RDFS or OWL vocabulary), import payloads and MiniLM vectors.",
   "license": "Apache-2.0",
   "type": "module",

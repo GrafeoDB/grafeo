@@ -1033,6 +1033,191 @@ fn an_import_holds_the_snapshot_and_the_database_it_builds() {
     assert_eq!(imported.node_count().unwrap(), 136);
 }
 
+/// An incremental backup and a restore read the log in pieces: ten times the log is no more memory,
+/// in one incremental backup or spread over four, up to the end of the chain or to a commit inside
+/// it (#673). The log is the changes of one text, so the database stays as small as it was, and the
+/// growth may be one WAL segment, 1 MiB here; one that held an increment whole would grow by 36 MiB.
+#[test]
+fn backup_and_restore_memory_does_not_grow_with_the_log() {
+    const SEGMENT: u64 = 1 << 20;
+    const CALLS: &[&str] = &[
+        "backup_incremental",
+        "restore to the end",
+        "restore to the middle",
+    ];
+
+    /// The most each of [`CALLS`] held, after `texts` changes of 64 KiB in `increments` backups.
+    fn measured(texts: usize, increments: usize) -> [usize; 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let config = Config::persistent(dir.path().join("live.grafeo"))
+            .with_wal_durability(DurabilityMode::NoSync)
+            .with_wal_segment_size(SEGMENT)
+            .with_history_retention(grafeo_engine::HistoryRetention::Off);
+        let db = GrafeoDB::with_config(config).unwrap();
+        let node = db.create_node(&["Blob"]).unwrap();
+        db.backup_full(&backups).unwrap();
+        let text = |index: usize| Value::from(text_of(index, 64 << 10));
+        let (mut held, mut middle) = (0, db.current_epoch());
+        for index in 0..texts {
+            db.set_node_property(node, "text", text(index)).unwrap();
+            if index == texts / 2 {
+                middle = db.current_epoch();
+            }
+            if (index + 1) % (texts / increments) == 0 {
+                let (backup, taken) = measure(|| db.backup_incremental(&backups));
+                backup.unwrap();
+                held = held.max(taken.above_before());
+            }
+        }
+        let end = db.current_epoch();
+        db.close().unwrap();
+        drop(db);
+        let [to_the_end, to_the_middle] =
+            [(end, texts - 1), (middle, texts / 2)].map(|(epoch, last)| {
+                let path = dir.path().join(format!("restored{last}.grafeo"));
+                let (restored, taken) =
+                    measure(|| GrafeoDB::restore_to_epoch(&backups, epoch, &path));
+                restored.unwrap();
+                let db = GrafeoDB::open(&path).unwrap();
+                let found = db.get_node(node).unwrap().unwrap();
+                assert_eq!(found.get_property("text"), Some(&text(last)), "{last}");
+                db.close().unwrap();
+                taken.above_before()
+            });
+        [held, to_the_end, to_the_middle]
+    }
+
+    let _turn = measuring();
+    for increments in [1, 4] {
+        let [small, large] = [64, 640].map(|texts| measured(texts, increments));
+        for ((call, small), large) in CALLS.iter().zip(small).zip(large) {
+            eprintln!(
+                "{increments} increments, {call}: {} for a log of 4 MiB, {} for one of 40 MiB",
+                mib(small),
+                mib(large)
+            );
+            assert!(
+                large.saturating_sub(small) <= usize::try_from(SEGMENT).unwrap(),
+                "{increments} increments, {call} held {} for a log of 40 MiB, {} for one of 4 MiB",
+                mib(large),
+                mib(small)
+            );
+        }
+    }
+}
+
+/// The size of one transaction does not matter either. A restore copies it a frame at a time, so one
+/// of 40 MiB is no more memory than one of 4 MiB. An incremental backup holds a transaction of up to
+/// 8 MiB whole, as an open does, and reads a larger one in pieces.
+#[test]
+fn backup_and_restore_memory_does_not_grow_with_one_transaction() {
+    let _turn = measuring();
+    let [small, large] = [64, 640].map(|texts| {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let config = Config::persistent(dir.path().join("live.grafeo"))
+            .with_wal_durability(DurabilityMode::NoSync)
+            .with_history_retention(grafeo_engine::HistoryRetention::Off);
+        let db = GrafeoDB::with_config(config).unwrap();
+        db.create_node(&["Blob"]).unwrap();
+        db.backup_full(&backups).unwrap();
+        let text = |index: usize| Value::from(text_of(index, 64 << 10));
+        let mut session = db.session();
+        session.begin_transaction().unwrap();
+        let mut last = None;
+        for index in 0..texts {
+            let node = session
+                .create_node_with_props(&["Blob"], [("text", text(index))])
+                .unwrap();
+            last = Some(node);
+        }
+        session.commit().unwrap();
+        drop(session);
+        let (backup, taken) = measure(|| db.backup_incremental(&backups));
+        backup.unwrap();
+        let epoch = db.current_epoch();
+        db.close().unwrap();
+        drop(db);
+        let path = dir.path().join("restored.grafeo");
+        let (restored, restoring) = measure(|| GrafeoDB::restore_to_epoch(&backups, epoch, &path));
+        restored.unwrap();
+        let db = GrafeoDB::open(&path).unwrap();
+        assert_eq!(db.node_count().unwrap(), texts + 1);
+        let found = db.get_node(last.unwrap()).unwrap().unwrap();
+        assert_eq!(found.get_property("text"), Some(&text(texts - 1)));
+        db.close().unwrap();
+        eprintln!(
+            "a commit of {} MiB: the backup held {}, the restore {}",
+            texts / 16,
+            mib(taken.above_before()),
+            mib(restoring.above_before())
+        );
+        [taken.above_before(), restoring.above_before()]
+    });
+    let [backup, restore] = large;
+    assert!(
+        backup <= 9 << 20,
+        "the backup held {} for a commit of 40 MiB",
+        mib(backup)
+    );
+    assert!(
+        restore.saturating_sub(small[1]) <= 1 << 20,
+        "the restore held {} for a commit of 40 MiB, {} for one of 4 MiB",
+        mib(restore),
+        mib(small[1])
+    );
+}
+
+/// A full backup writes its image a chunk at a time, as a checkpoint does, and a restore copies it
+/// in pieces: ten times the database is no more memory than the container format's Memory section
+/// allows a checkpoint.
+#[test]
+fn full_backup_and_restore_memory_does_not_grow_with_the_database() {
+    let _turn = measuring();
+    let Scale {
+        caps,
+        smaller,
+        slack,
+    } = PEOPLE_SCALE;
+    let [small, large] = [smaller, 10 * smaller].map(|people| {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let config = Config::persistent(dir.path().join("live.grafeo"))
+            .with_wal_durability(DurabilityMode::NoSync);
+        let db = GrafeoDB::with_config(config).unwrap();
+        add_people(&db, people, BIO);
+        let epoch = db.current_epoch();
+        let (backup, taken) = with_chunk_caps(caps, || measure(|| db.backup_full(&backups)));
+        let image = backups.join(backup.unwrap().filename);
+        db.close().unwrap();
+        drop(db);
+        let path = dir.path().join("restored.grafeo");
+        let (restored, restoring) = measure(|| GrafeoDB::restore_to_epoch(&backups, epoch, &path));
+        restored.unwrap();
+        let db = GrafeoDB::open(&path).unwrap();
+        check_people(&db, people, BIO);
+        db.close().unwrap();
+        let documented = PERSON.checkpoint * people + DIRECTORY_ENTRY * chunk_count(&image);
+        eprintln!(
+            "{people} people: the backup held {}, the restore {}",
+            mib(taken.above_before()),
+            mib(restoring.above_before())
+        );
+        (taken.above_before(), restoring.above_before(), documented)
+    });
+    let grown = large.0.saturating_sub(small.0);
+    let allowed = 2 * (large.2 - small.2) + slack;
+    assert!(
+        grown <= allowed,
+        "the full backup held {} more, {} are allowed",
+        mib(grown),
+        mib(allowed)
+    );
+    let grown = large.1.saturating_sub(small.1);
+    assert!(grown <= slack, "the restore held {} more", mib(grown));
+}
+
 /// `body` past its leading items and comments (`use`, `const`, `fn`).
 fn first_statement(mut body: &str) -> &str {
     loop {

@@ -143,7 +143,13 @@ fn a_value_at_the_start_of_a_hop_is_refused() {
     let nodes = "MATCH (c:Person {k: 0}) UNWIND [c, null] AS n MATCH (k:Person {k: 1}) \
                  MATCH (n)-[:KNOWS]->(m)<-[:KNOWS]-(k) RETURN count(*) AS n";
     assert!(explain(&usual, nodes).contains(MARK));
-    assert_eq!(rows(&usual, nodes), rows(&off, nodes));
+    let written = "MATCH (n:Person {k: 0})-[:KNOWS]->(m), (k:Person {k: 1})-[:KNOWS]->(m) \
+                   RETURN count(*) AS n";
+    let expected = rows(&off, written);
+    assert_ne!(expected, ["[Int64(0)]"]);
+    for session in [&usual, &off] {
+        assert_eq!(rows(session, nodes), expected);
+    }
 }
 
 /// The intersection makes only rows that meet at the node the cycle closes on, so no filter

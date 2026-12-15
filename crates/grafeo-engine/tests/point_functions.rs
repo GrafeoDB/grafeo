@@ -114,6 +114,16 @@ fn point_reads_its_system_from_the_keys() {
             "point({longitude: 1, latitude: 2, height: 3, srid: 4979})",
             wgs3(1.0, 2.0, 3.0),
         ),
+        // `x`, `y` and `z` in the system named
+        (
+            "point({x: 4.9041, y: 52.3676, srid: 4326})",
+            wgs(4.9041, 52.3676),
+        ),
+        ("point({x: 1, y: -2, crs: 'wgs-84'})", wgs(1.0, -2.0)),
+        (
+            "point({x: 1, y: 2, z: 3, crs: 'wgs-84-3d', srid: 4979})",
+            wgs3(1.0, 2.0, 3.0),
+        ),
     ];
     for language in ["gql", "cypher"] {
         for (expression, expected) in &cases {
@@ -122,6 +132,36 @@ fn point_reads_its_system_from_the_keys() {
                 *expected,
                 "{language}: {expression}"
             );
+        }
+    }
+}
+
+/// The text of a point, run as a query, gives that point.
+#[test]
+fn the_text_of_a_point_reads_back_as_the_point() {
+    for (x, y, z) in [
+        (4.9041, 52.3676, 12.0),
+        (-74.006, -33.8688, -0.5),
+        (0.0, 0.0, 1e300),
+        (4.9041_f64.next_up(), 1e-7, 1e-300),
+        ((-180.0_f64).next_up(), 90.0_f64.next_down(), 0.1 + 0.2),
+    ] {
+        for crs in Crs::ALL {
+            let point = Point::new(crs, x, y, crs.is_3d().then_some(z)).unwrap();
+            for language in ["gql", "cypher"] {
+                assert_eq!(
+                    value(language, &point.to_string(), params([])),
+                    Value::Point(point),
+                    "{language}: {point}"
+                );
+            }
+        }
+    }
+    // Cartesian coordinates have no bounds.
+    for point in [flat(1e300, -1e300), flat3(-1e300, 1e16, 1.0)] {
+        for language in ["gql", "cypher"] {
+            let text = point.to_string();
+            assert_eq!(value(language, &text, params([])), point, "{language}");
         }
     }
 }
@@ -135,6 +175,7 @@ fn point_of_a_null_or_with_a_null_is_null() {
             "point({longitude: 4.9, latitude: null})",
             "point({longitude: 4.9, latitude: 52.4, height: null})",
             "point({x: 1, y: 2, crs: null})",
+            "point({x: null, y: 52.4, srid: 4326})",
         ] {
             assert_eq!(
                 value(language, expression, params([])),
@@ -153,10 +194,17 @@ fn a_point_that_cannot_be_is_an_error_that_names_the_reason() {
         ("point({})", "longitude"),
         ("point({x: 1, latitude: 2})", "latitude"),
         ("point({longitude: 4.9, latitudes: 52.4})", "`latitudes`"),
-        ("point({x: 1, y: 2, crs: 'wgs-84'})", "wgs-84"),
+        ("point({x: 181, y: 2, crs: 'wgs-84'})", "longitude 181"),
+        ("point({x: 1, y: 2, srid: 4979})", "`z`"),
+        ("point({x: 1, y: 2, z: 3, srid: 4326})", "`z`"),
+        (
+            "point({longitude: 1, latitude: 2, crs: 'cartesian'})",
+            "cartesian",
+        ),
+        ("point({x: 1, y: 2, crs: 'wgs-84', srid: 7203})", "wgs-84"),
         ("point({x: 1, y: 2, crs: 'mercator'})", "mercator"),
         ("point({x: 1, y: 2, srid: 3857})", "3857"),
-        ("point({longitude: 1, latitude: 2, srid: 4979})", "srid"),
+        ("point({longitude: 1, latitude: 2, srid: 4979})", "`height`"),
         ("point({longitude: 4.9, latitude: 90.5})", "90.5"),
         ("point({longitude: -180.5, latitude: 0})", "-180.5"),
         ("point({x: 'one', y: 2})", "`x`"),

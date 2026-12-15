@@ -18,7 +18,8 @@ use crate::types::PyValue;
 /// A point, given by keywords: `grafeo.Point(longitude=4.9041,
 /// latitude=52.3676)` (and `height`) on WGS84, or `grafeo.Point(x=1.0, y=2.0)`
 /// (and `z`) on a Cartesian plane. An optional `crs` name or `srid` number
-/// must agree with the coordinates.
+/// names the system: with a WGS84 one, `x`, `y` and `z` are the longitude, the
+/// latitude and the height.
 ///
 /// Experimental, new in 0.6.4.
 #[pyclass(name = "Point", module = "grafeo", frozen)]
@@ -30,9 +31,9 @@ impl PyGrafeoPoint {
     ///
     /// # Errors
     ///
-    /// `ValueError` naming the keyword: a coordinate missing, not a finite
-    /// number or out of range, keywords of both systems, or a `crs` or `srid`
-    /// that is unknown or disagrees.
+    /// `ValueError` naming the keyword: a coordinate missing, not in the
+    /// system, not a finite number or out of range, keywords of both systems,
+    /// or a `crs` or `srid` that is unknown or disagrees.
     #[new]
     #[pyo3(signature = (*, longitude=None, latitude=None, height=None, x=None, y=None, z=None, crs=None, srid=None))]
     #[allow(

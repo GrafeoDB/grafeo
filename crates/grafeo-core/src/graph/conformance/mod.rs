@@ -1120,6 +1120,28 @@ pub(crate) fn paths_at<S: Store + ?Sized>(
             ));
         }
     }
+    let found_single = ok(
+        store.edge_property_batch(&edges, &PropertyKey::new("since"), view),
+        "edge_property_batch",
+    );
+    for (index, edge) in edges.iter().enumerate() {
+        let expected_since = expected
+            .edges
+            .get(&edge.as_u64())
+            .and_then(|(_, _, _, values)| {
+                values
+                    .iter()
+                    .find(|(key, _)| key == "since")
+                    .map(|(_, value)| value.clone())
+            });
+        let value = found_single.get(index).cloned().flatten();
+        if value != expected_since {
+            problems.push(format!(
+                "edge_property_batch: edge {}'s since is {value:?}, expected {expected_since:?}",
+                edge.as_u64()
+            ));
+        }
+    }
     let found = ok(
         store.edge_properties_selective_batch(&edges, &[PropertyKey::new("since")], view),
         "edge_properties_selective_batch",

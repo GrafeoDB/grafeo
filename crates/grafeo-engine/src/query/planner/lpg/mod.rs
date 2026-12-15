@@ -289,6 +289,9 @@ pub struct Planner {
     /// The database's named projections, so `CALL grafeo.<algorithm>({projection: ...})`
     /// can run on one.
     pub(super) projections: Option<crate::session::ProjectionRegistry>,
+    /// The procedures registered on the database's configuration, which `CALL` calls by
+    /// their whole name beside the built-in ones.
+    pub(super) procedures: crate::procedures::RegisteredProcedures,
     /// The outer row of the correlated subquery being planned, which a
     /// `ParameterScan` in it reads (see [`Self::plan_for_a_row`]).
     correlated_row: std::cell::RefCell<Option<CorrelatedRow>>,
@@ -400,6 +403,7 @@ impl Planner {
             lpg_store: None,
             store_kind: StoreKind::BuiltIn,
             projections: None,
+            procedures: crate::procedures::RegisteredProcedures::default(),
             correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -471,6 +475,7 @@ impl Planner {
             lpg_store: None,
             store_kind: StoreKind::BuiltIn,
             projections: None,
+            procedures: crate::procedures::RegisteredProcedures::default(),
             correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -828,6 +833,14 @@ impl Planner {
         self
     }
 
+    /// Attaches the procedures registered on the database's configuration, so `CALL`
+    /// calls them.
+    #[must_use]
+    pub fn with_procedures(mut self, procedures: crate::procedures::RegisteredProcedures) -> Self {
+        self.procedures = procedures;
+        self
+    }
+
     /// Plans the body of a stored procedure the statement calls with a
     /// planner built from `planning`, the session's, as the same statement
     /// run directly is planned.
@@ -1001,8 +1014,9 @@ impl Planner {
     /// node `x` in the other, or a returned record and a bound ID). After the
     /// last branch the planner knows what any branch added, as the operators
     /// above the set operation read the columns of every branch. A column that
-    /// holds nodes in one branch and edges or values in another is a value of
-    /// any kind to them, as the item of a list such as `[a, r, 1]` is.
+    /// holds one kind in one branch and another in the next (nodes, edges, a
+    /// list, map or path of them, plain values) is a value of any kind to
+    /// them, as the item of a list such as `[a, r, 1]` is.
     pub(super) fn plan_branches<'a>(
         &self,
         branches: impl IntoIterator<Item = &'a LogicalOperator>,
@@ -1033,11 +1047,7 @@ impl Planner {
                 .iter()
                 .filter_map(|branch| branch.get(column))
                 .collect();
-            if kinds.iter().any(|&kind| kind != kinds[0])
-                && kinds
-                    .iter()
-                    .any(|kind| matches!(kind, Some(EntityValue::Node | EntityValue::Edge)))
-            {
+            if kinds.iter().any(|&kind| kind != kinds[0]) {
                 self.references.set(true);
                 for (_, columns) in &planned {
                     if let Some(name) = columns.get(column) {

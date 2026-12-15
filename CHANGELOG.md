@@ -2,7 +2,7 @@
 
 All notable changes to Grafeo, for future reference (and enjoyment).
 
-## [0.6.5] - Unreleased
+
 
 ### Added
 
@@ -51,7 +51,7 @@ Performance and memory release, in progress: this section lists what has landed 
 - **Vector indexes reopen from the database file** ([#711](https://github.com/GrafeoDB/grafeo/issues/711)): a checkpoint saves each vector index, quantized ones included, and an open restores it instead of building it from the vectors: opening a file with 100,000 vectors of 128 dimensions and running the first search takes 111 ms instead of 87.5 s. An index the file does not hold in this form (a file from an earlier release, a changed definition, a damaged section) is built at the open and saved by the next read-write close or checkpoint (once a read has met damage in the file, only after a write); a database only ever opened read-only needs one `wal_checkpoint()` from a read-write open.
 - **The demo dataset ships with its vocabulary and as import payloads**: `grafeo-datasets` and `@grafeo-db/datasets` add the Turtle with its vocabulary in RDFS (`rdfs()`, `/silicon-valley/rdfs`) or OWL (`owl()`, `/silicon-valley/owl`), and the payloads `importLpg` and `importRdf` of `@grafeo-db/wasm` take (`lpg_import()`, `rdf_import()`, `/silicon-valley/lpg-import`, `/silicon-valley/rdf-import`). Every domain and range in the vocabulary is the one the data uses.
 - **Deleted rows may wait for their reclamation, up to a limit**: `Config::with_reclaim_limit` sets how many bytes deleted rows may hold before a commit reclaims them, by default a sixteenth of the memory limit, from 4 to 64 MiB; 0 reclaims at every commit, as 0.6.3 did. `memory_usage()` reports the limit as `reclaim_limit_bytes` and what waits as `store.reclaimable_rows` and `store.reclaimable_bytes`.
-- **A session inserts and deletes RDF triples by value** ([#834](https://github.com/GrafeoDB/grafeo/issues/834)): `Session::insert_triples(graph, triples)` and `Session::delete_triples(graph, triples)` write `Triple` values into the default graph (`None`) or a named graph, in the open transaction or in one of their own, as one statement each, as SPARQL `INSERT DATA` and `DELETE DATA` write them: later statements read them, a rollback drops them, the commit logs one WAL group and reports one change event per triple it changed. Blank nodes keep their labels, so a triple with one can be deleted by value. Each returns how many triples were new or deleted; a batch with a triple that is no RDF triple writes nothing.
+- **RDF triples are inserted and deleted by value in a session** (Experimental, Rust, [#834](https://github.com/GrafeoDB/grafeo/issues/834)): `Session::insert_triples` and `Session::delete_triples` take `grafeo::rdf::Triple` values for the default or a named graph, in the open transaction or one of their own, and return how many triples changed. Blank-node labels are kept, so a stored blank node can be deleted by its label; a malformed language tag is refused.
 
 ### Changed
 
@@ -123,7 +123,7 @@ Performance and memory release, in progress: this section lists what has landed 
 - **A prepared statement with a pinned start skips physical planning**: a cached statement such as `MATCH (p:Person {id: $id})-[:KNOWS]->(f) RETURN f.name`, keyed by an integer or string, reuses its plan on every call, also with `ORDER BY` on properties, `LIMIT` and `SKIP` (literal counts or parameters), an aggregate of properties, and conditions over its hops. Graph-bench's IS1-, IS2- and IS3-shaped statements run 12 to 15% fewer instructions per call, the triangle, common-friends and four-cycle counts 24%, 19% and 13%, and the two-hop count 4% (Callgrind).
 - **A quantized vector index keeps no copy of its vectors**: with scalar, binary or product quantization the index reads the full-precision vectors from the nodes' properties instead of a copy of its own. At 20,000 nodes of 64 values the index takes 10.3 MB instead of 15.4 (scalar; binary and product 9.1 instead of 14.3) and builds in 8.3 to 8.6 s instead of 11.7 to 13.0, and a search runs 54 to 69% fewer instructions (Callgrind).
 - **A `DISTINCT` on nodes holds less memory**: a distinct on one node column keeps 9 bytes per node instead of 120 against the query memory limit.
-- **A `STARTS WITH` on a property without an index reads its column**: `MATCH (n:L) WHERE n.p STARTS WITH 'text'` reads only the nodes whose value may start with the text, testing a column's distinct texts once, as an equality already did, and `EXPLAIN` shows `[key column: p]`. A prefix count over 20,000 nodes reopened from a file runs 87% fewer instructions.
+- **Filters read entity properties in one batch per chunk** ([#654](https://github.com/GrafeoDB/grafeo/issues/654)): `FilterOperator`, push filters and `PropertyPredicate` batch unconditional node and edge property reads per chunk through `node_property_batch_into` and `edge_property_batch_into` (with row-group and column caching in `RowGroupStore` and reusable chunk buffers) instead of taking the store lock per row, while preserving left-to-right `AND` short-circuiting, three-valued logic and view isolation. `ProjectOperator` batches edge property columns the same way. On `query_bench`, `query_node_lookup_by_property` drops from 8.53 us to 5.59 us (-34.5%), `query_1hop_pattern` from 10.85 us to 7.49 us (-31.0%) and `query_2hop_pattern` from 28.31 us to 12.36 us (-56.3%).
 
 ### Deprecated
 
@@ -218,6 +218,7 @@ Performance and memory release, in progress: this section lists what has landed 
 - **Gremlin `path()` lists every element of the path**: `g.V().outE('FLIGHT').inV().path()` gives each vertex and traversed edge in order, and `path().by('name')` their names, where it gave only the last vertex. A `path()` after `values()`, `select()` or `repeat()` fails as unsupported.
 - **Gremlin `select()` of `as()` labels and `project()` apply their `by()` modulators to their keys in turn**: `select('a', 'b').by('name')` gives both names, where it returned whole elements, and one `by()` covers every key of a `project()`, as in TinkerPop. A `project()` whose first modulator is `by(id)` no longer fails.
 - **A node or edge taken from a list of mixed items keeps its kind**: after `UNWIND [a, r, b] AS x` in GQL and Cypher and `path().unfold()` in Gremlin, `x.name`, a pattern from `x`, `SET`, `REMOVE` and `DELETE` take that node or edge, also after a sort, `DISTINCT` or grouping, where they could take the node or edge with the same id. `RETURN x` gives the nodes and edges, where it gave their ids, and an item of the wrong kind for its place is refused (22G12).
+- **Each branch of a set operation in a `CALL` keeps the kind of its values**: after `CALL { MATCH (n) RETURN collect(n) AS x UNION ALL MATCH ()-[r]->() RETURN collect(r) AS x }` a list of nodes holds nodes and a list of edges edges, for `UNION`, `EXCEPT`, `INTERSECT` and `OTHERWISE` and for maps, paths and plain values too. Every row was read as the last branch returned it, so a list of edges, or of integers, came back as the nodes with those ids.
 - **Nodes and edges of a mixed list sort in openCypher's order**: `WITH x ORDER BY x`, `min(x)` and `max(x)` put nodes, then edges, after maps and before lists, each by id, where they sorted among the numbers by their ids.
 - **`keys()` reads a node or an edge taken from a list**: `WITH collect(n) AS ns RETURN keys(ns[0])`, and `head` and `last`, give its property names, as `properties(ns[0])` gives its properties; it was null.
 - **`min` and `max` of nodes or edges give a node or edge**: `MATCH (n) RETURN max(n)` gives the node with the highest id and `WITH max(r) AS m RETURN m.name` the edge's name, where 0.6.3 returned the id, and read and wrote the node with the edge's id. `max(id(n))` gives the integer.
@@ -229,11 +230,18 @@ Performance and memory release, in progress: this section lists what has landed 
 - **The Python package carries its license**: the source distribution and the wheels include `LICENSE`, listed as `License-File` in their metadata; 0.6.3 only named the license.
 - **The Linux Python wheels name their commit**: `build_info()["commit"]` gives the commit the wheel was built from, as on Windows; it was `None` in the 0.6.3 Linux wheels.
 - **A read of text past the memory limit reads one value, not its whole chunk**: in a database file opened under a memory limit too small to decode a text or mixed column, each read decoded the column's chunk from its start; a point read of one value now takes 119 thousand instructions where it took 28 million (Callgrind, 20,000 rows).
+- **A refused SPARQL delete gives its memory back at once**: its reservation stayed until the transaction ended, so later writes in it could be refused.
+- **RDF exports load back as the same graph**: `RdfStore::to_turtle`, `RdfStore::to_nquads`, Python `to_ntriples` and `to_turtle`, and the terms of RDF change events write an IRI, datatype or graph name holding a space, `>`, a backslash or another character a document cannot hold as a `\u` escape, and a blank-node label the format does not allow under a label of its own. 0.6.3 wrote such terms as stored, so they could not be read back, and Turtle wrote local names such as `ex:a½` that its grammar does not allow.
+- **Turtle names take letters outside ASCII**: `ex:Kraków` and the blank node `_:één` failed to load with a syntax error.
 
 ### Security
 
 - **`compact()` overwrites the file's unused pages** ([#712](https://github.com/GrafeoDB/grafeo/issues/712)): after `compact()` the database file holds no deleted value in pages left over from an earlier checkpoint.
 - **A crafted snapshot or database file cannot exhaust memory**: `import_snapshot` and `restore_snapshot` in every binding refuse a snapshot whose lengths do not match its data with a serialization error, and an open refuses such a database file or WAL with a corruption error, before allocating for them.
+
+### Contributors
+
+- Thanks to [teipsum](https://github.com/teipsum) for inserting and deleting RDF triples by value ([#834](https://github.com/GrafeoDB/grafeo/issues/834), [#844](https://github.com/GrafeoDB/grafeo/pull/844)).
 
 ## [0.6.3] - 2026-11-15
 

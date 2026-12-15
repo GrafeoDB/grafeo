@@ -1,6 +1,5 @@
 //! The session methods that run SPARQL and GraphQL queries on the RDF
-//! store, and those that insert and delete RDF triples by value in the
-//! session's transaction, which only a build with one of those languages has.
+//! store, which only a build with one of those languages has.
 
 use grafeo_common::clock::Instant;
 use grafeo_common::types::Value;
@@ -13,49 +12,6 @@ use super::super::Session;
 use crate::session::SessionInner;
 
 impl SessionInner {
-    /// The RDF view a statement reads at: its transaction's snapshot (built
-    /// at the transaction's first RDF statement and kept with its changes),
-    /// or, outside a transaction, the published epoch, read inside the
-    /// statement's pin (see `in_statement_transaction`), so no entry above
-    /// it is pruned while the statement runs.
-    ///
-    /// # Errors
-    ///
-    /// While the session has a viewing epoch set: RDF data keeps no
-    /// history, so a read at an earlier epoch is refused rather than read
-    /// at the present.
-    ///
-    /// In a transaction, the read at its snapshot comes with the view, to hold while the view
-    /// is read: `GRAFEO-T012` once the snapshot expired.
-    pub(crate) fn rdf_view(
-        &self,
-    ) -> Result<(
-        grafeo_core::graph::rdf::RdfView,
-        Option<crate::transaction::SnapshotRead>,
-    )> {
-        if self.viewing_epoch().is_some() {
-            return Err(grafeo_common::utils::error::QueryError::unsupported(
-                "RDF data keeps no history: a SPARQL or RDF read cannot run at a viewing epoch; \
-                 clear it with set_viewing_epoch(None) first",
-            )
-            .into());
-        }
-        if let Some(changes) = self.changes.lock().clone() {
-            // Before the view: an expired snapshot fails with its own error, never as a view
-            // of an epoch the overlay no longer keeps.
-            let read = match *self.current_transaction.lock() {
-                Some(transaction_id) => self.transaction_manager.read_in(transaction_id)?,
-                None => None,
-            };
-            return Ok((changes.rdf_view(&self.rdf_store)?, read));
-        }
-        let view = self
-            .rdf_store
-            .view_at(self.transaction_manager.current_epoch())
-            .map_err(|error| grafeo_common::utils::error::Error::Internal(error.to_string()))?;
-        Ok((view, None))
-    }
-
     /// Runs `read`, a read of the RDF store outside a query plan (SHACL
     /// validation, GraphQL's name lookup), at one view: in the open
     /// transaction at its snapshot, or in a pinned read at the published epoch.
@@ -320,80 +276,6 @@ impl SessionInner {
         result
     }
 
-    /// Records the insert (`insert`) or the delete of each of `triples` in
-    /// `graph` (`None` for the default graph), as one statement: in the open
-    /// transaction, or in one of its own when none is open. Returns how many
-    /// triples it inserted or deleted, as the transaction sees the graph.
-    ///
-    /// Every triple is checked before any is recorded; a failure records
-    /// nothing of the call, and an open transaction keeps its earlier
-    /// statements and goes on.
-    ///
-    /// # Errors
-    ///
-    /// When a triple is no RDF triple, when the session may not write (see
-    /// `check_writable`), and the errors of a statement and of its commit.
-    pub(crate) fn write_triples(
-        &self,
-        graph: Option<&str>,
-        triples: &[grafeo_core::graph::rdf::Triple],
-        insert: bool,
-    ) -> Result<usize> {
-        if let Some(triple) = triples.iter().find(|triple| !triple.is_valid()) {
-            return Err(grafeo_common::utils::error::Error::InvalidValue(format!(
-                "{triple} is no RDF triple: a subject is an IRI or a blank node, a predicate \
-                 an IRI; nothing was written"
-            )));
-        }
-        self.check_writable()?;
-        self.check_reads_the_present()?;
-        let written = self.in_statement_transaction(true, || {
-            // Held while the writer reads the store (see `rdf_view`).
-            let (_view, _read) = self.rdf_view()?;
-            let writer = self.rdf_writer(false)?.ok_or_else(|| {
-                grafeo_common::utils::error::Error::Internal(
-                    "an RDF write runs in a transaction, and none is open".to_string(),
-                )
-            })?;
-            let mut written = 0;
-            for triple in triples {
-                let changed = if insert {
-                    writer.insert(graph, triple.clone())
-                } else {
-                    writer.delete(graph, triple)
-                }
-                .map_err(crate::query::executor::convert_operator_error)?;
-                written += usize::from(changed);
-            }
-            Ok(written)
-        });
-        // The notice of a commit of its own that crossed the limit: no result shows it (the
-        // call returns a count), as for the direct writes; `tracing` has it.
-        self.limit_notice.lock().take();
-        written
-    }
-
-    /// The writer of the session's open transaction, through which an RDF
-    /// update records its triples and graph operations and a read sees them;
-    /// `None` without one. With `expands_copies` (a transaction the session
-    /// opened, which later statements read), a `COPY`, `MOVE` or `ADD` is
-    /// recorded as what it read.
-    fn rdf_writer(&self, expands_copies: bool) -> Result<Option<crate::transaction::RdfWriter>> {
-        let Some(changes) = self.changes.lock().clone() else {
-            return Ok(None);
-        };
-        let writer = crate::transaction::RdfWriter::new(
-            Arc::clone(&self.rdf_store),
-            changes,
-            Arc::clone(&self.transaction_manager),
-        )?;
-        Ok(Some(if expands_copies {
-            writer.expanding_copies()
-        } else {
-            writer
-        }))
-    }
-
     #[cfg(feature = "shacl")]
     pub(crate) fn validate_shacl(
         &self,
@@ -477,51 +359,6 @@ impl Session {
     #[cfg(feature = "sparql")]
     pub fn execute_sparql(&self, query: &str) -> Result<QueryResult> {
         self.inner()?.execute_sparql(query)
-    }
-
-    /// Inserts `triples` into `graph` (`None` for the default graph, or the
-    /// IRI of a named graph) by value, as one statement: in the open
-    /// transaction, whose later statements read them and whose commit applies
-    /// them, or in a transaction of its own that commits them when none is
-    /// open. Blank nodes keep the labels they are given. Returns how many
-    /// triples are new, as the transaction sees the graph: a triple it already
-    /// holds, or a second copy in `triples`, counts zero.
-    ///
-    /// As with [`execute_sparql`](Self::execute_sparql), the commit logs the
-    /// transaction's writes as one WAL group and reports one change event per
-    /// triple it changed; a rollback, also to a savepoint, drops them.
-    ///
-    /// # Errors
-    ///
-    /// When a triple is no RDF triple (a literal subject, or a predicate that
-    /// is not an IRI), when the session may not write, and when the commit of
-    /// a transaction of its own fails. Nothing of the call is recorded then;
-    /// an open transaction keeps its earlier statements.
-    pub fn insert_triples(
-        &self,
-        graph: Option<&str>,
-        triples: impl IntoIterator<Item = grafeo_core::graph::rdf::Triple>,
-    ) -> Result<usize> {
-        let triples: Vec<grafeo_core::graph::rdf::Triple> = triples.into_iter().collect();
-        self.inner()?.write_triples(graph, &triples, true)
-    }
-
-    /// Deletes `triples` from `graph` (`None` for the default graph, or the
-    /// IRI of a named graph) by value, as
-    /// [`insert_triples`](Self::insert_triples) inserts them: a blank node
-    /// matches the stored one of the same label. Returns how many triples
-    /// were there to delete, as the transaction sees the graph: a missing
-    /// triple, or a second copy in `triples`, counts zero.
-    ///
-    /// # Errors
-    ///
-    /// As for [`insert_triples`](Self::insert_triples).
-    pub fn delete_triples(
-        &self,
-        graph: Option<&str>,
-        triples: &[grafeo_core::graph::rdf::Triple],
-    ) -> Result<usize> {
-        self.inner()?.write_triples(graph, triples, false)
     }
 
     /// Executes a SPARQL query with parameters.

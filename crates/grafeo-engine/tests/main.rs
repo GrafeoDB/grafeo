@@ -387,6 +387,7 @@ mod read_only_writes;
 mod reclaim_off_commit;
 mod recycled_change_sets;
 mod regex_patterns;
+mod registered_procedures;
 mod regression_external;
 mod relationship_uniqueness;
 mod released_formats;

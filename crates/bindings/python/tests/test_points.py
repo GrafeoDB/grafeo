@@ -51,6 +51,12 @@ def test_the_crs_and_srid_may_be_named(keywords, crs, srid):
     assert grafeo.Point(**keywords, srid=srid) == point
 
 
+@pytest.mark.parametrize("system", [{"crs": "wgs-84-3d"}, {"srid": 4979}])
+def test_x_y_z_are_degrees_and_a_height_in_a_wgs84_system(system):
+    point = grafeo.Point(**AMSTERDAM, height=-2)
+    assert grafeo.Point(x=4.9041, y=52.3676, z=-2, **system) == point
+
+
 @pytest.mark.parametrize(("keywords", "crs", "srid"), EACH_SYSTEM)
 def test_the_repr_makes_the_same_point(keywords, crs, srid):
     point = grafeo.Point(**keywords)
@@ -102,7 +108,11 @@ def test_a_point_cannot_be_changed():
         ({"x": 1, "y": math.inf}, "`y`"),
         ({"longitude": 0, "latitude": 90.5}, "latitude 90.5"),
         ({"longitude": 180.5, "latitude": 0}, "longitude 180.5"),
-        ({"x": 1, "y": 2, "crs": "wgs-84"}, "crs gives wgs-84"),
+        ({**AMSTERDAM, "crs": "cartesian"}, "crs gives cartesian"),
+        ({"x": 1, "y": 2, "srid": 4979}, "`z`"),
+        ({"x": 1, "y": 2, "z": 3, "srid": 4326}, "`z`"),
+        ({"x": 180.5, "y": 2, "srid": 4326}, "longitude 180.5"),
+        ({"x": 1, "y": 2, "crs": "cartesian", "srid": 4326}, "wgs-84"),
         ({"x": 1, "y": 2, "crs": "mercator"}, "mercator"),
         ({"x": 1, "y": 2, "srid": 3857}, "3857"),
     ],

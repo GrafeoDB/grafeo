@@ -38,6 +38,15 @@ tests:
         - [cartesian, 7203]
         - [cartesian-3d, 9157]
 
+  - name: x_and_y_are_degrees_in_a_wgs84_system
+    variants:
+      gql: "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 4.9041, y: 52.3676, z: 12, crs: 'wgs-84-3d'})] AS p RETURN p.longitude, p.latitude, p.height, p.srid"
+      cypher: "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 4.9041, y: 52.3676, z: 12, crs: 'wgs-84-3d'})] AS p RETURN p.longitude, p.latitude, p.height, p.srid"
+    expect:
+      rows:
+        - [4.9041, 52.3676, null, 4326]
+        - [4.9041, 52.3676, 12, 4979]
+
   - name: a_component_a_point_lacks_is_null
     variants:
       gql: "UNWIND [point({x: 1.5, y: 2.5})] AS p RETURN p.z, p.height, p.latitude, p.longitude, p.name"

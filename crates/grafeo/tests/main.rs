@@ -16,3 +16,4 @@ mod example_backend;
 mod hybrid_search_from_the_facade;
 mod open_with_default_features;
 mod rdf_profile;
+mod registered_procedures_in_profiles;

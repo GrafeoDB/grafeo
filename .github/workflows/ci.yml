@@ -1797,8 +1797,8 @@ jobs:
           uv pip install --system pytest rdflib
           pytest scripts/tests -q
 
-  # The one check to require on main and release/*: fails when any job it needs failed
-  # or was cancelled. Skipped jobs pass (they skip when an earlier job already failed,
+  # The one check to require on main and release/*: fails when any job it needs did not
+  # succeed (failed, cancelled, or never got a runner). Skipped jobs pass (they skip when an earlier job already failed,
   # which fails this gate through that job). Coverage and benchmarks stay informational.
   ci-gate:
     name: CI Gate
@@ -1843,8 +1843,9 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' | sort
-          failed=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key')
+          # Anything but success or skipped fails the gate, so a job GitHub gave no runner is no pass.
+          failed=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key')
           if [ -n "$failed" ]; then
-            echo "::error::Required jobs failed or were cancelled: $(echo $failed | tr '\n' ' ')"
+            echo "::error::Required jobs did not succeed: $(echo $failed | tr '\n' ' ')"
             exit 1
           fi

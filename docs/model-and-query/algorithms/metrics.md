@@ -25,14 +25,14 @@ print(f"Edges: {db.edge_count}")
 algs = db.algorithms
 ```
 
-## Transitivity (Clustering Coefficient)
+## Average Clustering Coefficient
 
-Global measure of how clustered the graph is.
+The mean of the nodes' local clustering coefficients: a global measure of how clustered the graph is.
 
 ```python
 algs = db.algorithms
-transitivity = algs.transitivity()
-print(f"Transitivity: {transitivity:.4f}")
+clustering = algs.global_clustering_coefficient()
+print(f"Average clustering: {clustering:.4f}")
 ```
 
 ## Triangle Count
@@ -100,5 +100,5 @@ for degree, count in sorted(dist.items()):
 | Metric | Range | Interpretation |
 |--------|-------|----------------|
 | Density | 0-1 | Higher = more connected |
-| Transitivity | 0-1 | Higher = more clustered |
+| Average Clustering | 0-1 | Higher = more clustered |
 | Avg Degree | 0-n | Higher = more edges per node |

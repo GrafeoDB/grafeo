@@ -121,6 +121,33 @@ fn an_unwound_value_is_refused_where_a_node_or_edge_belongs() {
     }
 }
 
+/// An OPTIONAL MATCH runs once per row only from a variable that can hold a
+/// value of any kind; one from a node joins, whatever else the row holds.
+#[test]
+fn an_optional_match_from_a_node_joins_beside_a_mixed_list() {
+    fn operators(node: &grafeo_engine::database::OperatorProfile, names: &mut Vec<String>) {
+        names.push(node.operator.clone());
+        for child in &node.children {
+            operators(child, names);
+        }
+    }
+    let db = people();
+    for (list, start, per_row) in [("[a, 1]", "a", false), ("[a, null]", "x", true)] {
+        let query = format!(
+            "PROFILE MATCH (a:Person) UNWIND {list} AS x \
+             OPTIONAL MATCH ({start})-[:KNOWS]->(b) RETURN count(b) AS c"
+        );
+        let profile = db.execute(&query).unwrap().profile.unwrap();
+        let mut names = Vec::new();
+        operators(&profile.root, &mut names);
+        assert_eq!(
+            names.iter().any(|name| name == "CorrelatedSubplan"),
+            per_row,
+            "{query}: {names:?}"
+        );
+    }
+}
+
 #[test]
 fn a_null_item_matches_nothing() {
     let db = people();

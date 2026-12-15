@@ -116,6 +116,13 @@ impl ValueVector {
         self.len == 0
     }
 
+    /// Returns true if this vector tracks any null entries (when `false`,
+    /// every slot in `0..self.len()` is non-null).
+    #[must_use]
+    pub fn has_validity(&self) -> bool {
+        self.validity.is_some()
+    }
+
     /// Returns true if the value at index is null.
     #[must_use]
     pub fn is_null(&self, index: usize) -> bool {
@@ -361,11 +368,12 @@ impl ValueVector {
         }
     }
 
-    /// Whether a value of the column is a node or edge reference or holds one
-    /// (see [`Value::holds_reference`]), read in place.
+    /// Whether a [kept value](Self::kept_value) of the column is a node or edge
+    /// reference or holds one (see [`Value::holds_reference`]), read in place.
     pub(crate) fn holds_reference(&self) -> bool {
         match &self.data {
             VectorData::Generic(values) => values.iter().any(Value::holds_reference),
+            VectorData::NodeId(_) | VectorData::EdgeId(_) => true,
             _ => false,
         }
     }
@@ -758,6 +766,18 @@ mod tests {
         assert_eq!(vec.get_node_id(0), Some(NodeId::new(3)));
         assert_eq!(vec.get_value(1), Some(Value::String("Amsterdam".into())));
         assert_eq!(vec.get_node_id(1), None, "a string is no node");
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "does not fit"))]
+    fn a_string_between_the_edges_of_an_edge_column_is_no_edge() {
+        let mut vec = ValueVector::with_type(LogicalType::Edge);
+        vec.push_edge_id(EdgeId::new(3));
+        vec.push_value(Value::String("Prague".into()));
+        vec.push_edge_id(EdgeId::new(4));
+        let edges: Vec<_> = (0..vec.len()).map(|row| vec.get_edge_id(row)).collect();
+        assert_eq!(edges, [Some(EdgeId::new(3)), None, Some(EdgeId::new(4))]);
+        assert_eq!(vec.get_value(1), Some(Value::String("Prague".into())));
     }
 
     #[test]

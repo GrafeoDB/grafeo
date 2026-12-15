@@ -25,9 +25,7 @@ use std::sync::Arc;
 
 use grafeo_common::change::{Change, ChangeSet, DataOp, RdfGraphOp};
 use grafeo_common::storage::log_record::RdfGraphTarget;
-#[cfg(any(rdf_language, test))]
-use grafeo_common::utils::error::Result;
-use grafeo_common::utils::error::{Error, TransactionError};
+use grafeo_common::utils::error::{Error, Result, TransactionError};
 use grafeo_common::utils::hash::{FxHashMap, FxHashSet};
 use grafeo_core::execution::operators::{
     OperatorError, RdfPathPendingGraph, RdfPathReadControl, RdfPathReadOverlay,
@@ -673,7 +671,6 @@ pub(crate) struct RdfWriter {
 impl RdfWriter {
     /// This writer, in a transaction later statements read: a `COPY`, `MOVE`
     /// or `ADD` is recorded as what the transaction read.
-    #[cfg(rdf_language)]
     pub(crate) fn expanding_copies(mut self) -> Self {
         self.expands_copies = true;
         self
@@ -688,14 +685,13 @@ impl RdfWriter {
     }
 
     /// The writer of the transaction whose changes are `changes`, reading
-    /// `store` at the transaction's snapshot. Only an RDF query writes
-    /// through one.
+    /// `store` at the transaction's snapshot. An RDF query or a typed triple
+    /// write of the session writes through one.
     ///
     /// # Errors
     ///
     /// When the store has no view at the snapshot any more (see
     /// [`TransactionChanges::rdf_view`]).
-    #[cfg(any(rdf_language, test))]
     pub(crate) fn new(
         store: Arc<RdfStore>,
         changes: Arc<TransactionChanges>,
@@ -1101,9 +1097,9 @@ pub(crate) fn ntriples_terms(
     use grafeo_core::graph::rdf::Term;
 
     (
-        Term::from(&triple.subject).to_string(),
-        Term::from(&triple.predicate).to_string(),
-        Term::from(&triple.object).to_string(),
+        Term::from(&triple.subject).document_form().to_string(),
+        Term::from(&triple.predicate).document_form().to_string(),
+        Term::from(&triple.object).document_form().to_string(),
     )
 }
 

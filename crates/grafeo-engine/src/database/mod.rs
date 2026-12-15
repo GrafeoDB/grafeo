@@ -78,7 +78,7 @@ mod persistence;
 mod processor_claims_tests;
 mod query;
 #[cfg(feature = "triple-store")]
-mod rdf_ops;
+pub(crate) mod rdf_ops;
 #[cfg(feature = "wal")]
 mod schema_replay;
 mod search;
@@ -430,6 +430,27 @@ impl Open {
     #[must_use]
     pub(crate) fn new_in_memory() -> Self {
         Self::with_config(Config::in_memory()).expect("In-memory database creation should not fail")
+    }
+
+    /// Refuses an open whose database holds a stored procedure (`CREATE
+    /// PROCEDURE`) of a name the configuration registers a procedure under
+    /// ([`Config::with_procedure`]): a call could not tell them apart. The
+    /// stored one is renamed or dropped in an open without the registration.
+    fn refuse_stored_procedures_registered(&self) -> Result<()> {
+        match self
+            .config
+            .procedures()
+            .iter()
+            .find(|registered| self.catalog.get_procedure(registered.name()).is_some())
+        {
+            None => Ok(()),
+            Some(registered) => Err(Error::InvalidValue(format!(
+                "the database holds the stored procedure '{name}', and the configuration \
+                 registers the procedure '{name}': open it without the registration, then \
+                 rename or drop the stored one",
+                name = registered.name()
+            ))),
+        }
     }
 
     /// The warnings of an open that just finished (`fallback`: the memory
@@ -1178,6 +1199,10 @@ impl Open {
             reads_a_0_5_database,
         )?;
 
+        // A stored procedure the configuration registers a procedure in
+        // place of fails the open, before it writes anything.
+        db.refuse_stored_procedures_registered()?;
+
         // The cursor follows the stored setting: one missing (removed by
         // hand, or a crash before a toggle's checkpoint wrote the setting)
         // starts at the image's checkpoint, which loses nothing; one left
@@ -1357,6 +1382,7 @@ impl Open {
         db.register_section_consumers();
         #[cfg(feature = "wal")]
         db.open_backend_wal(&store)?;
+        db.refuse_stored_procedures_registered()?;
         Ok(db)
     }
 
@@ -2380,6 +2406,8 @@ impl Open {
             identity: identity.clone(),
             #[cfg(lpg_language)]
             projections: Arc::clone(&self.projections),
+            #[cfg(query_language)]
+            procedures: self.config.procedures().clone(),
         };
 
         // A session on a backend of one's own, or on the built-in store; the

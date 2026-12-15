@@ -14,5 +14,5 @@ mod traits;
 pub use registry::PluginRegistry;
 pub use traits::{
     Algorithm, AlgorithmResult, Domain, ParameterDef, ParameterType, Parameters, Plugin, Prepared,
-    prepare,
+    Ticker, prepare,
 };

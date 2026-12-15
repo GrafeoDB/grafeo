@@ -43,7 +43,7 @@ Basic similarity through the algorithms interface:
 algs = db.algorithms
 
 # Use clustering coefficient as a similarity proxy
-transitivity = algs.transitivity()
+clustering = algs.global_clustering_coefficient()
 ```
 
 ## Use Cases

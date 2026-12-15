@@ -164,6 +164,22 @@ cargo add grafeo --features embed                            # ONNX embeddings (
 
 The default build includes the write-ahead log (since 0.6.4), so a commit survives a crash, as in the Python, Node.js, C, C#, Dart and Go packages. See [Installation](https://docs.grafeo.dev/get-started/install/).
 
+### Python
+
+```bash
+uv add grafeo
+# or with pip
+pip install grafeo
+```
+
+With CLI support:
+
+```bash
+uv add grafeo[cli]
+# or with pip
+pip install grafeo[cli]
+```
+
 ### Node.js / TypeScript
 
 ```bash
@@ -193,23 +209,7 @@ dotnet add package Grafeo
 ```yaml
 # pubspec.yaml
 dependencies:
-  grafeo: ^0.6.3
-```
-
-### Python
-
-```bash
-pip install grafeo
-# or with uv
-uv add grafeo
-```
-
-With CLI support:
-
-```bash
-pip install grafeo[cli]
-# or with uv
-uv add grafeo[cli]
+  grafeo: ^0.6.4
 ```
 
 ## Quick Start

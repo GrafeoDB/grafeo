@@ -11,6 +11,20 @@ use base64::Engine as _;
 
 use grafeo_common::types::rdf::{Literal, Term, UnsupportedTermKind};
 use grafeo_common::types::{Point, PropertyKey, Value};
+use grafeo_engine::memory_usage::MemoryUsage;
+
+/// The memory report as a JSON object, with the `rdf` and `cdc` parts also when they hold
+/// nothing, which the report's own serialization leaves out.
+///
+/// # Errors
+///
+/// An error of the serialization, which the report's plain fields do not raise.
+pub fn memory_usage_to_json(usage: &MemoryUsage) -> serde_json::Result<serde_json::Value> {
+    let mut json = serde_json::to_value(usage)?;
+    json["rdf"] = serde_json::to_value(&usage.rdf)?;
+    json["cdc"] = serde_json::to_value(&usage.cdc)?;
+    Ok(json)
+}
 
 /// Convert a `serde_json::Value` to a Grafeo [`Value`].
 ///
@@ -492,6 +506,19 @@ mod tests {
             json_to_value(&serde_json::json!({"$point": {"latitude": 52, "longitude": 5}})),
             point(Crs::Wgs84, 5.0, 52.0, None)
         );
+        // With a WGS84 system, `x` and `y` are degrees; the tag a point comes
+        // back as has the names of its system.
+        for system in [
+            serde_json::json!({"x": 5, "y": 52, "crs": "wgs-84"}),
+            serde_json::json!({"x": 5, "y": 52, "srid": 4326}),
+        ] {
+            let read = json_to_value(&serde_json::json!({"$point": system}));
+            assert_eq!(read, point(Crs::Wgs84, 5.0, 52.0, None), "{system}");
+            assert_eq!(
+                value_to_json(&read),
+                serde_json::json!({"$point": {"crs": "wgs-84", "longitude": 5.0, "latitude": 52.0}})
+            );
+        }
     }
 
     /// Only the `$point` tag alone, with content that makes a point, is one:
@@ -506,7 +533,8 @@ mod tests {
             serde_json::json!({"$point": {"x": 1.0, "y": null}}),
             serde_json::json!({"$point": {"x": 1.0, "y": 2.0, "note": "a"}}),
             serde_json::json!({"$point": {"x": 1.0, "latitude": 2.0}}),
-            serde_json::json!({"$point": {"crs": "wgs-84", "x": 1.0, "y": 2.0}}),
+            serde_json::json!({"$point": {"crs": "cartesian", "longitude": 1.0, "latitude": 2.0}}),
+            serde_json::json!({"$point": {"crs": "wgs-84", "x": 1.0, "y": 2.0, "z": 3.0}}),
             serde_json::json!({"$point": {"longitude": 4.9, "latitude": 95.0}}),
             serde_json::json!({"$point": [1.0, 2.0]}),
             serde_json::json!({"$point": "1 2"}),
@@ -698,6 +726,16 @@ mod tests {
         let map = json_params_to_map(Some(&params)).unwrap().unwrap();
         assert_eq!(map.get("name"), Some(&Value::String("Alix".into())));
         assert_eq!(map.get("age"), Some(&Value::Int64(30)));
+    }
+
+    /// A report that holds nothing still has its `rdf` and `cdc` parts, every field of them.
+    #[test]
+    fn memory_usage_has_every_part() {
+        let json = memory_usage_to_json(&MemoryUsage::default()).unwrap();
+        assert_eq!(json["rdf"]["snapshot_bytes"], 0);
+        assert_eq!(json["cdc"]["event_count"], 0);
+        assert_eq!(json["store"]["clean_bytes"], 0);
+        assert_eq!(json["spill"]["limit_bytes"], serde_json::Value::Null);
     }
 
     #[test]

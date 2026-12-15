@@ -8,7 +8,7 @@
 //!   Used when property index lookups return a specific set of matching nodes.
 
 use super::{Operator, OperatorResult, Predicate};
-use crate::execution::{DataChunk, SelectionVector};
+use crate::execution::DataChunk;
 use grafeo_common::types::{LogicalType, NodeId};
 
 /// An operator that produces exactly one empty row.
@@ -171,9 +171,7 @@ impl Operator for NodeListOperator {
             self.position = end;
 
             if let Some(predicate) = &self.predicate {
-                let selection = SelectionVector::try_from_predicate(count, |row| {
-                    predicate.evaluate(&chunk, row)
-                })?;
+                let selection = predicate.evaluate_batch(&chunk)?;
                 if selection.is_empty() {
                     continue;
                 }

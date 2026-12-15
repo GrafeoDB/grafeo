@@ -98,7 +98,7 @@ struct State {
     /// leave a change the statement's undo cannot see), and given back when
     /// the transaction ends.
     grant: Option<MemoryGrant>,
-    /// The reservation of what its triple inserts will add to the RDF store
+    /// The reservation of what its triple writes will add to the RDF store
     /// at the commit (C7): taken as each is recorded, refusable, since the
     /// commit cannot fail; the store adopts it at the commit, and a
     /// rollback gives it back.
@@ -111,11 +111,11 @@ struct State {
     rdf_view: Option<grafeo_core::graph::rdf::RdfView>,
 }
 
-/// What a transaction's triple inserts reserved (see `State::rdf`).
+/// What a transaction's triple writes reserved (see `State::rdf`).
 #[cfg(feature = "triple-store")]
 #[derive(Default)]
 struct RdfReservation {
-    /// The bytes the inserts recorded so far estimate.
+    /// The bytes the writes recorded so far estimate.
     bytes: usize,
     /// Their grant, grown to `BufferManager::grant_size` of them.
     grant: Option<MemoryGrant>,
@@ -141,7 +141,7 @@ impl RdfReservation {
         true
     }
 
-    /// Gives back `bytes` of the inserts a statement undo dropped.
+    /// Gives back `bytes` of the writes a statement undo dropped.
     fn release(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_sub(bytes);
     }
@@ -226,7 +226,7 @@ impl TransactionChanges {
     ///
     /// When the overlay is pruned past the snapshot, which the transaction's
     /// pin of it prevents (a broken invariant).
-    #[cfg(any(rdf_language, all(test, feature = "triple-store")))]
+    #[cfg(feature = "triple-store")]
     pub(crate) fn rdf_view(
         &self,
         store: &grafeo_core::graph::rdf::RdfStore,
@@ -537,7 +537,7 @@ impl TransactionChanges {
             Change::Bulk(_) => false,
         }) {
             state.triples = super::rdf::PendingTriples::of(&state.set);
-            // What the dropped inserts reserved goes back (the grant keeps
+            // What the dropped writes reserved goes back (the grant keeps
             // its step until the commit or the rollback).
             let reserved = dropped
                 .iter()
@@ -548,6 +548,10 @@ impl TransactionChanges {
                     } => Some(grafeo_core::graph::rdf::RdfStore::insert_bytes_estimate(
                         &grafeo_core::graph::rdf::Triple::from(&**triple),
                     )),
+                    Change::Data {
+                        op: DataOp::DeleteTriple { .. },
+                        ..
+                    } => Some(grafeo_core::graph::rdf::overlay::OverlayEntry::delete_bytes()),
                     _ => None,
                 })
                 .sum();

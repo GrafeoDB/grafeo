@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
@@ -27,11 +27,11 @@ authors = ["S.T. Grond"]
 
 [workspace.dependencies]
 # Internal crates (default-features = false to allow per-crate control)
-grafeo-common = { path = "crates/grafeo-common", version = "0.6.3" }
-grafeo-core = { path = "crates/grafeo-core", version = "0.6.3", default-features = false }
-grafeo-adapters = { path = "crates/grafeo-adapters", version = "0.6.3", default-features = false }
-grafeo-storage = { path = "crates/grafeo-storage", version = "0.6.3", default-features = false }
-grafeo-engine = { path = "crates/grafeo-engine", version = "0.6.3", default-features = false }
+grafeo-common = { path = "crates/grafeo-common", version = "0.6.4" }
+grafeo-core = { path = "crates/grafeo-core", version = "0.6.4", default-features = false }
+grafeo-adapters = { path = "crates/grafeo-adapters", version = "0.6.4", default-features = false }
+grafeo-storage = { path = "crates/grafeo-storage", version = "0.6.4", default-features = false }
+grafeo-engine = { path = "crates/grafeo-engine", version = "0.6.4", default-features = false }
 
 # Error handling
 thiserror = "2.0"

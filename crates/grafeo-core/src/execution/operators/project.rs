@@ -1739,9 +1739,6 @@ mod tests {
         assert!(child.next().unwrap().is_none());
     }
 
-    /// A property named like a structural key never replaces the node's or
-    /// edge's identity in its map (#254); other properties, those that start
-    /// with `_` too, keep their values.
     /// A property of an edge column, read in one batch: the value of each
     /// edge in row order, a null for a null row, for an edge without the
     /// property and for an edge the view does not see.
@@ -1796,6 +1793,9 @@ mod tests {
         );
     }
 
+    /// A property named like a structural key never replaces the node's or
+    /// edge's identity in its map (#254); other properties, those that start
+    /// with `_` too, keep their values.
     #[test]
     fn entity_maps_keep_their_identity() {
         let map = |value: Value| match value {

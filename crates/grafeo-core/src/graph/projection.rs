@@ -1579,10 +1579,23 @@ mod tests {
     #[test]
     fn edge_property_batch_mixed() {
         let (store, _, edges) = setup_social_graph_with_ids();
+        let key = PropertyKey::from("since");
+
+        // A label filter leaves out edges[1], whose end Amsterdam is a City,
+        // though its type passes and it has a value (since: 2018).
+        let spec = ProjectionSpec::new().with_node_labels(["Person"]);
+        let proj = GraphProjection::new(store.clone(), spec);
+        let results = proj
+            .edge_property_batch(&[edges[0], edges[1], edges[0]], &key, ReadView::latest())
+            .unwrap();
+        assert_eq!(
+            results,
+            vec![Some(Value::Int64(2020)), None, Some(Value::Int64(2020))]
+        );
+
         let spec = ProjectionSpec::new().with_edge_types(["KNOWS"]);
         let proj = GraphProjection::new(store, spec);
 
-        let key = PropertyKey::from("since");
         // edges[0] = KNOWS (since: 2020), edges[1] = LIVES_IN (filtered out)
         let ids = vec![edges[0], edges[1], edges[0]];
         let results = proj

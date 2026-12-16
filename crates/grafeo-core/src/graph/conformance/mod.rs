@@ -1124,6 +1124,13 @@ pub(crate) fn paths_at<S: Store + ?Sized>(
         store.edge_property_batch(&edges, &PropertyKey::new("since"), view),
         "edge_property_batch",
     );
+    if found_single.len() != edges.len() {
+        problems.push(format!(
+            "edge_property_batch gives {} values for {} edges",
+            found_single.len(),
+            edges.len()
+        ));
+    }
     for (index, edge) in edges.iter().enumerate() {
         let expected_since = expected
             .edges

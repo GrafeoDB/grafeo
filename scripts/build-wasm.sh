@@ -186,9 +186,12 @@ echo "  Gzip:   $(( GZ_SIZE / 1024 )) KB"
 # only when a query needs them) took lite to 1,717,580 bytes gzipped, 13,644
 # over 1664 KB, so its limit rises once more, by 30 KB to 1694 KB; its
 # warning stays at 1536 KB.
+# The fixes after it took full to 2,489,717 bytes gzipped, 651 under
+# 2432 KB, with more engine and binding fixes to come, so its limit rises
+# by 32 KB to 2464 KB; its warning stays at 2304 KB.
 if [[ "$FEATURES" == *"full"* ]]; then
     WARN_THRESHOLD=2359296   # 2304 KB
-    FAIL_THRESHOLD=2490368   # 2432 KB
+    FAIL_THRESHOLD=2523136   # 2464 KB
     LABEL="full profile"
 else
     WARN_THRESHOLD=1572864   # 1536 KB

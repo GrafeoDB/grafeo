@@ -1302,8 +1302,8 @@ jobs:
           twine check "$RUNNER_TEMP/datasets-dist/"*
 
   # Node.js tests
-  # Default profile: napi-rs builds grafeo-node with its crate-level default
-  # features, its `embedded` profile.
+  # Full profile: `npm run build` builds grafeo-node with `--features full`, as
+  # the release does, so the tracked index.d.ts must match what it generates.
   node-test:
     name: Node.js Test (${{ matrix.os }}, Node ${{ matrix.node }})
     needs: [node-spec]
@@ -1342,6 +1342,9 @@ jobs:
       - name: Build native module
         working-directory: crates/bindings/node
         run: npm run build
+
+      - name: Check the tracked type definitions match the build
+        run: git diff --exit-code -- crates/bindings/node/index.d.ts
 
       - name: Run tests
         working-directory: crates/bindings/node

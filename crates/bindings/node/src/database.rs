@@ -133,6 +133,7 @@ pub(crate) fn closed_error() -> NodeGrafeoError {
     .into()
 }
 
+/// Your connection to a Grafeo database.
 #[napi(js_name = "GrafeoDB")]
 pub struct JsGrafeoDB {
     inner: SharedDb,

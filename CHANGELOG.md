@@ -203,6 +203,7 @@ Performance and memory release, in progress (this section lists what has landed 
 - **A Python time keeps its nanoseconds**: it comes back as `grafeo.Time` where `datetime.time` cut them to microseconds.
 - **Python takes a `timedelta` as a duration parameter**: it was refused.
 - **A Python date or datetime outside years 1 to 9999 comes back**: as a Grafeo type; it came back as `None`.
+- **The Node.js types declare the language methods again**: `executeCypher`, `executeSql`, `executeGremlin`, `executeGraphql` and `executeSparql` of `GrafeoDB`, `Session` and `Transaction` were missing from the TypeScript declarations of 0.6.2 and 0.6.3, though the methods worked.
 - **A Node.js timestamp keeps its microseconds**: it comes back as `{ $timestamp_us: n }` (a `bigint` before 1685 and after 2255) where a `Date` floored it to milliseconds.
 - **An aggregating RETURN without aliases returns nodes and edges**: `MATCH (n) RETURN n, count(n)` and `RETURN collect(n)` give the nodes, in GQL and Cypher; they gave their ids unless an item had an alias.
 - **`SET x = e` and `SET x += e` copy the properties of a node or relationship `e`**: in GQL and Cypher, also in MERGE's `ON CREATE` and `ON MATCH`; nothing was set.

@@ -675,6 +675,10 @@ impl GraphWriter {
     /// edge to the node), or an error for a node with edges and no `detach`.
     pub fn delete_node(&self, id: NodeId, detach: bool) -> Result<bool, OperatorError> {
         self.claim(WriteClaim::NodeDelete(id))?;
+        if self.deleted_by_this_transaction(id)? {
+            // A statement names a node once per row: the first delete did the work.
+            return Ok(false);
+        }
         let _writing = self.write_in_progress();
         if detach {
             // Every edge the transaction sees: a self-loop is in both lists
@@ -693,6 +697,17 @@ impl GraphWriter {
         let deleted = self.apply_op(DataOp::DeleteNode { id })?;
         self.count(|c| &c.nodes_deleted, usize::from(deleted));
         Ok(deleted)
+    }
+
+    /// Whether this writer's transaction deleted node `id`: its snapshot sees
+    /// the node and the transaction no longer does. Without a transaction,
+    /// never.
+    fn deleted_by_this_transaction(&self, id: NodeId) -> Result<bool, OperatorError> {
+        Ok(self.view.transaction.is_some()
+            && !self.store.is_node_visible(id, self.view)?
+            && self
+                .store
+                .is_node_visible(id, ReadView::committed(self.view.epoch))?)
     }
 
     /// The edges of node `id` that a delete without `DETACH` refuses: the

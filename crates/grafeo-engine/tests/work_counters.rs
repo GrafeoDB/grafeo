@@ -502,3 +502,46 @@ fn profile_does_the_work_of_the_run() {
         }
     }
 }
+
+/// A hub deleted with its relationships: the statement names the hub once per row, and only the
+/// first of those deletes reads the hub's relationships, so the work grows with the relationships,
+/// not with their square (a second delete read them all again, rows times degree).
+#[cfg(all(grafeo_work_counters, feature = "cypher"))]
+#[test]
+fn a_hub_deleted_with_its_relationships_reads_them_a_bounded_number_of_times() {
+    use grafeo_common::work::{Work, take};
+    const DEGREE: u64 = 3_000;
+    for (language, query) in [
+        ("gql", "MATCH (v:Hub)-[k:KNOWS]->(p) DELETE k DELETE v"),
+        ("gql", "MATCH (v:Hub)-[k:KNOWS]->(p) DELETE k, v"),
+        ("cypher", "MATCH (v:Hub)-[k:KNOWS]->(p) DELETE k DELETE v"),
+        ("cypher", "MATCH (v:Hub)-[k:KNOWS]->(p) DELETE k, v"),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute_cypher(&format!(
+            "CREATE (v:Hub {{name: 'Vincent'}}) WITH v UNWIND range(1, {DEGREE}) AS i \
+             CREATE (v)-[:KNOWS]->(:P {{name: 'Jules'}})"
+        ))
+        .unwrap();
+        let _ = take();
+        match language {
+            "gql" => db.execute(query),
+            _ => db.execute_cypher(query),
+        }
+        .unwrap_or_else(|error| panic!("{language}: {query}: {error}"));
+        let work = take();
+        let reads = work.get(Work::VisibilityTest) + work.get(Work::AdjacencyRead);
+        assert!(reads > 0, "{language}: {query}: the delete is counted");
+        assert!(
+            reads <= 100 * DEGREE,
+            "{language}: {query}: {reads} reads for {DEGREE} relationships: {}",
+            work.describe()
+        );
+        let left = db.execute("MATCH (n) RETURN count(n)").unwrap().rows()[0][0].clone();
+        assert_eq!(
+            left,
+            Value::Int64(i64::try_from(DEGREE).unwrap()),
+            "{language}: {query}"
+        );
+    }
+}

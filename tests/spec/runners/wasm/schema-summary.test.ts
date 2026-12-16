@@ -11,14 +11,22 @@ import { join, resolve } from 'path'
 const pkg = resolve(import.meta.dirname, '..', '..', '..', '..', 'crates', 'bindings', 'wasm', 'pkg')
 const available = existsSync(join(pkg, 'grafeo_wasm.js')) && existsSync(join(pkg, 'grafeo_wasm_bg.wasm'))
 
-let Database
+type Wasm = typeof import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
+type Db = InstanceType<Wasm['Database']>
+let Database!: Wasm['Database']
 if (available) {
   const mod = await import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
   mod.initSync({ module: readFileSync(join(pkg, 'grafeo_wasm_bg.wasm')) })
   Database = mod.Database
 }
 
-const named = (entries, name) => entries.find((entry) => entry.name === name)
+/** A label or an edge type of the summary; an edge type also lists its endpoints. */
+interface SchemaEntry {
+  name: string
+  endpoints?: unknown[]
+}
+
+const named = (entries: SchemaEntry[], name: string) => entries.find((entry) => entry.name === name)
 
 describe.skipIf(!available)('schema summary (WASM)', () => {
   it('gives the properties of a label and the label pairs of an edge type', () => {
@@ -50,7 +58,7 @@ describe.skipIf(!available)('schema summary (WASM)', () => {
         { source: 'Person', target: 'Company', count: 2 },
       ],
     })
-    expect(named(lpg.edge_types, 'LINK').endpoints).toEqual([])
+    expect(named(lpg.edge_types, 'LINK')?.endpoints).toEqual([])
     expect(JSON.parse(JSON.stringify(schema))).toEqual(schema)
   })
 })

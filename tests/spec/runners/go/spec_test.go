@@ -792,7 +792,7 @@ func findGtestFiles(dir string) ([]string, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Line-based .gtest parser (ported from Node.js parser.mjs)
+// Line-based .gtest parser (ported from Node.js parser.ts)
 // ---------------------------------------------------------------------------
 
 // parseContext holds the parser state: the lines of the file and the current
@@ -804,7 +804,7 @@ type parseContext struct {
 }
 
 // parseGtestFile reads and parses a .gtest file using a line-based parser
-// (no YAML library). This mirrors the Node.js parser.mjs implementation.
+// (no YAML library). This mirrors the Node.js parser.ts implementation.
 func parseGtestFile(path string) (*GtestFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1387,7 +1387,7 @@ func parseRows(ctx *parseContext) [][]string {
 }
 
 // ---------------------------------------------------------------------------
-// Primitives (ported from Node.js parser.mjs)
+// Primitives (ported from Node.js parser.ts)
 // ---------------------------------------------------------------------------
 
 // parseKV splits a string on the first unquoted colon. Returns [key, value] or

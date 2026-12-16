@@ -16,15 +16,17 @@ import { join, resolve } from 'path'
 const pkg = resolve(import.meta.dirname, '..', '..', '..', '..', 'crates', 'bindings', 'wasm', 'pkg')
 const available = existsSync(join(pkg, 'grafeo_wasm.js')) && existsSync(join(pkg, 'grafeo_wasm_bg.wasm'))
 
-let Database
+type Wasm = typeof import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
+type Db = InstanceType<Wasm['Database']>
+let Database!: Wasm['Database']
 if (available) {
   const mod = await import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
   mod.initSync({ module: readFileSync(join(pkg, 'grafeo_wasm_bg.wasm')) })
   Database = mod.Database
 }
 
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
-const people = (target) => target.execute('MATCH (p:Person) RETURN p.name AS name ORDER BY name').map((row) => row.name)
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms))
+const people = (target: { execute(query: string): Record<string, unknown>[] }) => target.execute('MATCH (p:Person) RETURN p.name AS name ORDER BY name').map((row) => row.name)
 
 function seeded() {
   const db = new Database({ historyRetention: 'forever' })
@@ -56,6 +58,7 @@ describe.skipIf(!available)('time travel (WASM)', () => {
     const beforeGus = new Date()
     await sleep(5)
     db.execute("INSERT (:Person {name: 'Gus'})")
+    // @ts-expect-error: params is optional at run time, but the generated declaration requires it
     expect(db.executeAsOf('MATCH (p:Person) RETURN count(p) AS n', beforeGus)).toEqual([{ n: 1 }])
     expect(db.epochAsOf(new Date(Date.now() + 1000))).toBe(db.currentEpoch())
   })

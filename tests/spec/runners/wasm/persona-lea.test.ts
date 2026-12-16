@@ -15,7 +15,9 @@ import { join, resolve } from 'path'
 const pkg = resolve(import.meta.dirname, '..', '..', '..', '..', 'crates', 'bindings', 'wasm', 'pkg')
 const available = existsSync(join(pkg, 'grafeo_wasm.js')) && existsSync(join(pkg, 'grafeo_wasm_bg.wasm'))
 
-let Database
+type Wasm = typeof import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
+type Db = InstanceType<Wasm['Database']>
+let Database!: Wasm['Database']
 // The checks of what the edge build leaves out run on that build only, the
 // one whose features are exactly GQL: the full and rdf packages (built into
 // the same pkg/) have more languages, and some of those features.
@@ -38,16 +40,17 @@ function notes() {
   return db
 }
 
-function thrown(call) {
+/** The error a call throws: the binding's errors carry a GQLSTATUS. */
+function thrown(call: () => unknown): Error & { gqlStatus?: string } {
   try {
     call()
   } catch (error) {
-    return error
+    return error as Error & { gqlStatus?: string }
   }
   throw new Error('expected the call to throw')
 }
 
-const titles = (db) => db.execute('MATCH (n:Note) RETURN n.title AS t ORDER BY t').map((row) => row.t)
+const titles = (db: Db) => db.execute('MATCH (n:Note) RETURN n.title AS t ORDER BY t').map((row: { t: string }) => row.t)
 
 describe.skipIf(!available)('persona Lea (WASM, edge build)', () => {
   it('finds the nearest note by similarity in a query', () => {
@@ -62,7 +65,7 @@ describe.skipIf(!available)('persona Lea (WASM, edge build)', () => {
       'MATCH (n:Note) WHERE cosine_similarity(n.emb, $q) > 0.5 RETURN n.title AS t ORDER BY t',
       { q: new Float32Array([0, 0.8, 0.6]) },
     )
-    expect(close.map((row) => row.t)).toEqual(['Bikes', 'Canals'])
+    expect(close.map((row: { t: string }) => row.t)).toEqual(['Bikes', 'Canals'])
   })
 
   it('reads an embedding back as a Float32Array', () => {
@@ -150,9 +153,9 @@ describe.skipIf(!available)('persona Lea (WASM, edge build)', () => {
   })
 
   it.each([
-    ['a commit with no transaction', (db) => db.commitTransaction(), 'No active transaction'],
-    ['a closed database', (db) => { db.close(); db.execute('RETURN 1 AS x') }, 'GRAFEO-T007'],
-    ['a snapshot signed with another key', (db) => Database.importSnapshotSigned(db.exportSnapshotSigned(new Uint8Array(32).fill(1)), new Uint8Array(32).fill(2)), 'HMAC'],
+    ['a commit with no transaction', (db: Db) => db.commitTransaction(), 'No active transaction'],
+    ['a closed database', (db: Db) => { db.close(); db.execute('RETURN 1 AS x') }, 'GRAFEO-T007'],
+    ['a snapshot signed with another key', (db: Db) => Database.importSnapshotSigned(db.exportSnapshotSigned(new Uint8Array(32).fill(1)), new Uint8Array(32).fill(2)), 'HMAC'],
   ])('gets a GQLSTATUS for %s', (_what, call, words) => {
     const error = thrown(() => call(notes()))
     expect(error.message).toContain(words)

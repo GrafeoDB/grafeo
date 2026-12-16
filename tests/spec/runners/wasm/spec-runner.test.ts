@@ -14,10 +14,13 @@ import { afterAll, describe, it, expect, vi } from 'vitest'
 vi.setConfig({ testTimeout: 60_000 })
 import { readFileSync, readdirSync, statSync, existsSync } from 'fs'
 import { join, relative, resolve } from 'path'
-import { parseGtestFile, coerceParams, paramValue, configOptions, datasetFile } from '../node/parser.mjs'
-import { assertRowsSorted, assertRowsOrdered, assertRowsWithPrecision, assertHash, describeError, assertGqlStatus, assertTerms , assertValueRows, assertSideEffects, observation} from '../node/comparator.mjs'
-import { SpecFailure, skipCase, runMarkedSync, runProbe, specRoot, summaryLine } from '../node/xfail.mjs'
-import { caseCellType, cellTypeAt, matches as matchCell, parse as parseCell, toNeutral } from '../node/tck_values.mjs'
+import { parseGtestFile, coerceParams, paramValue, configOptions, datasetFile } from '../node/parser.ts'
+import { assertRowsSorted, assertRowsOrdered, assertRowsWithPrecision, assertHash, describeError, assertGqlStatus, assertTerms , assertValueRows, assertSideEffects, observation} from '../node/comparator.ts'
+import { SpecFailure, skipCase, runMarkedSync, runProbe, specRoot, summaryLine } from '../node/xfail.ts'
+import { caseCellType, cellTypeAt, matches as matchCell, parse as parseCell, toNeutral } from '../node/tck_values.ts'
+import type { CaseFile, CaseValue, CellType, CellTypes, ValueCase } from '../node/tck_values.ts'
+import type { TypedResult } from '../node/comparator.ts'
+import type { TestCase } from '../node/parser.ts'
 
 // ---------------------------------------------------------------------------
 // Import WASM bindings. A package that does not load fails the run: it must not
@@ -29,6 +32,18 @@ const { Database, initSync } = await import('../../../../crates/bindings/wasm/pk
 
 // Initialize WASM synchronously from the .wasm file
 initSync({ module: readFileSync(join(wasmPkgPath, 'grafeo_wasm_bg.wasm')) })
+
+type Db = InstanceType<typeof Database>
+type RawResult = ReturnType<Db['executeRaw']>
+
+/** A vitest test context: the runner only skips through it. */
+type Ctx = { skip: () => void }
+
+/** A raw result copied out of the WASM heap, shaped like the Node.js QueryResult. */
+interface WrappedResult extends TypedResult {
+  warnings: { code: string; kind: string; message: string }[]
+  length: number
+}
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -47,28 +62,29 @@ const DATASETS_DIR = join(SPEC_DIR, 'datasets')
  * Wrap a WASM raw result so it looks like the Node.js QueryResult expected
  * by the comparator functions (which call resultToRows internally).
  */
-function wrapRawResult(rawResult) {
+function wrapRawResult(rawResult: RawResult): WrappedResult {
   // Eagerly copy data so the rawResult (which may borrow the WASM Database)
   // can be released before db.free() is called.
   const columns = [...rawResult.columns]
-  const rows = rawResult.rows.map(row => [...row])
-  const warnings = rawResult.warnings.map(w => ({ code: w.code, kind: w.kind, message: w.message }))
-  const cellTypes = structuredClone(rawResult.cellTypes ?? { columns: [], runs: [] })
+  const rows = rawResult.rows.map((row: unknown[]) => [...row])
+  const warnings = rawResult.warnings.map((w: { code: string; kind: string; message: string }) => ({ code: w.code, kind: w.kind, message: w.message }))
+  // The cell types the binding adds to a raw result (`{columns, runs}`)
+  const cellTypes: CellTypes = structuredClone((rawResult as { cellTypes?: CellTypes }).cellTypes ?? { columns: [], runs: [] })
 
   return {
     columns,
     warnings,
     length: rows.length,
     /** The type the cell at `row`, `column` was built with (the result's `cellTypes`). */
-    cellType(row, column) {
+    cellType(row: number, column: number): CellType {
       return cellTypeAt(cellTypes, row, column)
     },
     toArray() {
-      const arr = []
+      const arr: Record<string, unknown>[] = []
       for (const row of rows) {
-        const obj = {}
+        const obj: Record<string, unknown> = {}
         for (let i = 0; i < columns.length; i++) {
-          obj[columns[i]] = row[i]
+          obj[columns[i] as string] = row[i]
         }
         arr.push(obj)
       }
@@ -82,8 +98,8 @@ function wrapRawResult(rawResult) {
 // ---------------------------------------------------------------------------
 
 /** Recursively find all .gtest files. */
-function findGtestFiles(dir) {
-  const results = []
+function findGtestFiles(dir: string): string[] {
+  const results: string[] = []
   if (!existsSync(dir)) return results
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry)
@@ -98,7 +114,7 @@ function findGtestFiles(dir) {
 }
 
 /** Load a dataset, one statement per line: GQL from a `.setup` file, SPARQL Update from a `.ru` file. */
-function loadDataset(db, datasetName) {
+function loadDataset(db: Db, datasetName: string): void {
   const { path, language } = datasetFile(DATASETS_DIR, datasetName)
   const content = readFileSync(path, 'utf-8')
   for (const line of content.split(/\r?\n/)) {
@@ -112,7 +128,7 @@ function loadDataset(db, datasetName) {
  * Map .gtest language keys to the WASM executeWithLanguage dispatch key.
  * Returns null if the language is not recognized.
  */
-function toDispatchKey(language) {
+function toDispatchKey(language: string): string | null {
   switch (language) {
     case 'gql': case '': return 'gql'
     case 'cypher': return 'cypher'
@@ -126,7 +142,7 @@ function toDispatchKey(language) {
 }
 
 /** Execute a query in the specified language, returning a raw result. */
-function executeQueryRaw(db, language, query, params) {
+function executeQueryRaw(db: Db, language: string, query: string, params?: Record<string, unknown>): RawResult {
   const key = toDispatchKey(language)
   if (key === null) throw new Error(`Unsupported language: ${language}`)
   if (params) return db.executeRawWithLanguageAndParams(query, key, params)
@@ -135,7 +151,7 @@ function executeQueryRaw(db, language, query, params) {
 }
 
 /** Execute a query in the specified language (for setup, returns array of objects). */
-function executeQuery(db, language, query, params) {
+function executeQuery(db: Db, language: string, query: string, params?: Record<string, unknown>): unknown {
   const key = toDispatchKey(language)
   if (key === null) throw new Error(`Unsupported language: ${language}`)
   if (params) return db.executeWithLanguageAndParams(query, key, params)
@@ -148,7 +164,7 @@ function executeQuery(db, language, query, params) {
  * with all features the heap runs out after about 3,500 tests: every later
  * test then fails with `RuntimeError: unreachable`.
  */
-function release(db) {
+function release(db: Db): void {
   try {
     db.free()
   } catch (err) {
@@ -157,21 +173,21 @@ function release(db) {
   }
 }
 
-const RUNNER_CAPABILITIES = new Set([])
+const RUNNER_CAPABILITIES = new Set<string>([])
 
 /** Cached set of compiled feature flags, populated on first use. */
-let _features = null
-function getFeatures(db) {
+let _features: Set<string> | null = null
+function getFeatures(db: Db): Set<string> {
   if (!_features) {
     const info = db.info()
     if (!info.features) throw new Error('db.info() lists no features')
-    _features = new Set(info.features)
+    _features = new Set(info.features as string[])
   }
   return _features
 }
 
 /** Check if a language or feature requirement is available. */
-function isAvailable(db, requirement) {
+function isAvailable(db: Db, requirement: string): boolean {
   if (requirement === 'gql' || requirement === '') return true
   const key = requirement.replace(/_/g, '-')
   // Compound language keys: "graphql-rdf" requires both "graphql" and "rdf"
@@ -204,7 +220,7 @@ for (const filePath of gtestFiles) {
   } catch (err) {
     describe(relPath, () => {
       it('should parse without errors', () => {
-        throw new Error(`Parse error: ${err.message}`)
+        throw new Error(`Parse error: ${(err as Error).message}`)
       })
     })
     continue
@@ -217,7 +233,7 @@ for (const filePath of gtestFiles) {
       // Handle rosetta variants
       if (tc.variants && Object.keys(tc.variants).length > 0) {
         for (const [lang, query] of Object.entries(tc.variants)) {
-          it(`${tc.name}_${lang}`, (ctx) => {
+          it(`${tc.name}_${lang}`, (ctx: Ctx) => {
             if (tc.skip || tc.runnerGap?.runners.includes('wasm')) {
               return skipCase(ctx)
             }
@@ -250,7 +266,7 @@ for (const filePath of gtestFiles) {
         continue
       }
 
-      it(tc.name, (ctx) => {
+      it(tc.name, (ctx: Ctx) => {
         // Skip by field
         // A gap of this binding (`runner_gap:`) skips the case here, as `skip:` does
         if (tc.skip || tc.runnerGap?.runners.includes('wasm')) {
@@ -299,16 +315,16 @@ for (const filePath of gtestFiles) {
 }
 
 /** What the graph holds, as the openCypher TCK observes side effects. */
-function observeGraph(db) {
-  const values = (query) => {
+function observeGraph(db: Db) {
+  const values = (query: string) => {
     const result = wrapRawResult(executeQueryRaw(db, 'gql', query))
-    return result.toArray().map((row, i) => [Object.values(row)[0], result.cellType(i, 0)])
+    return result.toArray().map((row, i): [unknown, CellType] => [Object.values(row)[0], result.cellType(i, 0)])
   }
   return observation(values('MATCH (n) RETURN n'), values('MATCH ()-[r]->() RETURN r'))
 }
 
 /** Execute a single test case and assert the expected result. */
-function runTestCase(db, tc, language, setupLanguage) {
+function runTestCase(db: Db, tc: TestCase, language: string, setupLanguage: string): void {
   runProbe(tc)
   // GQL statements first (the TCK's test procedures), then the setup queries in the file's
   // declared language (not the variant language)
@@ -334,34 +350,35 @@ function runTestCase(db, tc, language, setupLanguage) {
   // Error case: execute all-but-last normally, only last should fail
   if (exp.error != null || exp.gqlStatus != null) {
     for (let i = 0; i < queries.length - 1; i++) {
-      executeQuery(db, language, queries[i], params)
+      executeQuery(db, language, queries[i] as string, params)
     }
-    let failure = null
+    let failure: unknown = null
     try {
-      executeQuery(db, language, queries[queries.length - 1], params)
+      executeQuery(db, language, queries[queries.length - 1] as string, params)
     } catch (err) {
       failure = err
     }
     if (failure === null) {
       throw new SpecFailure(`Expected error ${describeError(exp)} but query succeeded`)
     }
-    if (exp.error != null) expect(failure.message || String(failure)).toContain(exp.error)
+    if (exp.error != null) expect((failure as Error).message || String(failure)).toContain(exp.error)
     if (exp.gqlStatus != null) assertGqlStatus(failure, exp.gqlStatus)
-    if (before) assertSideEffects(before, observeGraph(db), exp.sideEffects)
+    if (before) assertSideEffects(before, observeGraph(db), exp.sideEffects as [string, number][])
     return
   }
 
   // Execute all queries, capture last raw result for assertions
-  let rawResult
+  let rawResult: RawResult | undefined
   for (let i = 0; i < queries.length; i++) {
-    rawResult = executeQueryRaw(db, language, queries[i], params)
+    rawResult = executeQueryRaw(db, language, queries[i] as string, params)
   }
 
-  // Wrap eagerly and release the WASM reference to avoid borrow conflicts on db.free()
-  const result = wrapRawResult(rawResult)
+  // Wrap eagerly and release the WASM reference to avoid borrow conflicts on db.free();
+  // `queries` is not empty (checked above), so the loop ran
+  const result = wrapRawResult(rawResult as RawResult)
   rawResult = null
 
-  if (before) assertSideEffects(before, observeGraph(db), exp.sideEffects)
+  if (before) assertSideEffects(before, observeGraph(db), exp.sideEffects as [string, number][])
 
   // The warnings, also when none are expected
   expect(result.warnings.map(w => w.code)).toEqual(exp.warnings)
@@ -422,17 +439,19 @@ function runTestCase(db, tc, language, setupLanguage) {
 // every other runner's, a gap of this binding giving the opposite verdict.
 // ---------------------------------------------------------------------------
 
-const CASE_FILE = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'values_cases.json'), 'utf-8'))
+const CASE_FILE: CaseFile = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'values_cases.json'), 'utf-8'))
 
 /** A neutral value as the WASM binding returns it. */
-function nativeValue(db, actual) {
+function nativeValue(db: Db, actual: CaseValue): unknown {
   if (actual === null || typeof actual === 'boolean') return actual
   if (Array.isArray(actual)) return actual.map((a) => nativeValue(db, a))
-  const [[kind, inner]] = Object.entries(actual)
-  const props = (p) => Object.fromEntries(Object.entries(p).map(([k, v]) => [k, nativeValue(db, v)]))
+  // A case value has one key, its kind; `inner` is that kind's form in values_cases.json
+  const [kind, inner] = Object.entries(actual)[0] as [string, any]
+  const props = (p: Record<string, CaseValue>): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(p).map(([k, v]) => [k, nativeValue(db, v)]))
   switch (kind) {
     case 'int': { const n = BigInt(inner); return n >= -(2n ** 53n) && n <= 2n ** 53n ? Number(n) : n }
-    case 'float': return { NaN, Inf: Infinity, '-Inf': -Infinity }[inner] ?? Number(inner)
+    case 'float': return ({ NaN, Inf: Infinity, '-Inf': -Infinity } as Record<string, number>)[inner] ?? Number(inner)
     case 'string': return inner
     case 'map': return props(inner)
     case 'node': return { _id: inner.id, _labels: inner.labels, ...props(inner.properties) }
@@ -440,18 +459,18 @@ function nativeValue(db, actual) {
       return { _id: inner.id, _type: inner.type, _source: inner.source, _target: inner.target, ...props(inner.properties) }
     case 'path':
       return {
-        nodes: inner.nodes.map((n) => nativeValue(db, { node: n })),
-        edges: inner.relationships.map((r) => nativeValue(db, { relationship: r })),
+        nodes: inner.nodes.map((n: unknown) => nativeValue(db, { node: n })),
+        edges: inner.relationships.map((r: unknown) => nativeValue(db, { relationship: r })),
         _type: 'path',
       }
-    case 'cypher': return wrapRawResult(executeQueryRaw(db, 'cypher', `RETURN ${inner} AS v`)).toArray()[0].v
+    case 'cypher': return (wrapRawResult(executeQueryRaw(db, 'cypher', `RETURN ${inner} AS v`)).toArray()[0] as Record<string, unknown>).v
     default: throw new Error(`unknown neutral kind ${kind}`)
   }
 }
 
 /** The Cypher `toString()` of `value` passed back as a parameter. */
-function toStringOf(db, value) {
-  return wrapRawResult(executeQueryRaw(db, 'cypher', 'RETURN toString($v) AS s', { v: value })).toArray()[0].s
+function toStringOf(db: Db, value: unknown): unknown {
+  return (wrapRawResult(executeQueryRaw(db, 'cypher', 'RETURN toString($v) AS s', { v: value })).toArray()[0] as Record<string, unknown>).s
 }
 
 // A case builds its value, or reads a temporal back, through Cypher: the edge and rdf
@@ -460,7 +479,7 @@ const HAS_CYPHER = (() => {
   const db = new Database()
   try { return isAvailable(db, 'cypher') } finally { release(db) }
 })()
-const needsCypher = (c) => c.dialect === 'tck' || JSON.stringify(c.actual).includes('"cypher"')
+const needsCypher = (c: ValueCase) => c.dialect === 'tck' || JSON.stringify(c.actual).includes('"cypher"')
 
 describe('values_cases.json', () => {
   for (const c of CASE_FILE.cases) {

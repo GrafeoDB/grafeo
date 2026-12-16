@@ -8,6 +8,7 @@ const pkg = resolve(import.meta.dirname, '..', '..', '..', '..', 'crates', 'bind
 const mod = await import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
 mod.initSync({ module: readFileSync(join(pkg, 'grafeo_wasm_bg.wasm')) })
 const { Database } = mod
+type Db = InstanceType<typeof Database>
 
 const before = {
   nodes: ['A', 'B', 'C', 'D', 'V'],
@@ -25,16 +26,16 @@ const after = {
   edges: [{ source: 'C', kind: 'OTHER', slot: 5, target: 'D' }],
 }
 
-function state(db) {
+function state(db: Db) {
   return {
-    nodes: db.execute('MATCH (n:Node) RETURN n.name AS name ORDER BY n.name').map((row) => row.name),
+    nodes: db.execute('MATCH (n:Node) RETURN n.name AS name ORDER BY n.name').map((row: { name: string }) => row.name),
     edges: db.execute(
       'MATCH (a:Node)-[e]->(b:Node) RETURN a.name AS source, type(e) AS kind, e.slot AS slot, b.name AS target ORDER BY e.slot',
     ),
   }
 }
 
-function withFixture(check) {
+function withFixture(check: (db: Db, id: number) => void) {
   const db = new Database()
   try {
     db.execute(

@@ -77,7 +77,7 @@ def command(runner: str) -> Run:
             ROOT / "crates" / "bindings" / "node" / "node_modules" / ".bin" / vitest
         )
         args = [str(binary), "run", "--dir", "tests/spec/runners/node"]
-        return Run(ROOT, [*args, "spec-runner.test.mjs"], {})
+        return Run(ROOT, [*args, "spec-runner.test.ts"], {})
     if runner == "go":
         here = runners / "go"
         env = {"CGO_ENABLED": "1"}

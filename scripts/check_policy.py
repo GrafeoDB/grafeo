@@ -39,7 +39,8 @@ Add `--json` for machine-readable output. Exit code 1 when an error is found.
         build compiles, but those that change how a build runs (cargo tree), so the default
         CLI opens every file the default library writes
     T15 no tracked JavaScript (.js, .mjs, .cjs, .jsx) but the files that must stay JavaScript,
-        and every tracked TypeScript file but a declaration is in tsconfig.json's include
+        and every tracked TypeScript file but a declaration is type-checked: included, and not
+        excluded, by one of the tsconfig files CI checks (TSCONFIGS)
     D1  an added #[allow(...)] states a reason = "..."
     D2  no em or en dashes in added Markdown lines or code comments
     D3  no added references to private planning notes; no internal phase wording in docs
@@ -74,6 +75,7 @@ import argparse
 import ast
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -224,14 +226,15 @@ JAVASCRIPT_KEPT = frozenset(
 )
 # Folders still being converted to TypeScript; each leaves the list once it is converted.
 JAVASCRIPT_CONVERTING = (
-    "tests/spec/runners/node/",
-    "tests/spec/runners/wasm/",
     "crates/bindings/node/__test__/",
     "crates/bindings/node/vitest.config.mjs",
 )
 JAVASCRIPT_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx")
-TYPESCRIPT_SUFFIXES = (".ts", ".mts", ".cts")
+TYPESCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+# The tsconfig files CI type-checks: the root one in the TypeScript job, the WASM runners' in
+# wasm-spec, after the build that writes the declarations they import.
+TSCONFIGS = ("tsconfig.json", "tests/spec/runners/wasm/tsconfig.json")
 
 # A build that must compile an engine feature and report it: without it another cargo output
 # would let every build above pass by reading nothing.
@@ -264,8 +267,8 @@ HINTS = {
     "changes only how a build runs, never what a file holds or a query reads",
     "T15": "write it in TypeScript (`.ts`, run by Node directly); a file that must stay "
     "JavaScript (generated, shipped without a compile step, served to a browser) goes in "
-    "JAVASCRIPT_KEPT with the reason; a TypeScript file goes in tsconfig.json's include, so "
-    "the TypeScript job checks it",
+    "JAVASCRIPT_KEPT with the reason; a TypeScript file goes in the include of a tsconfig in "
+    "TSCONFIGS (and out of its exclude), so CI type-checks it",
     "D1": 'add reason = "..." naming the bound or invariant that makes it safe',
     "D2": "em or en dash; rewrite with a comma, colon or parentheses",
     "D3": "public text must stand on its own; restate the content or link a public issue",
@@ -1787,25 +1790,66 @@ def c_header_findings(root: Path, files: list[str]) -> list[Finding]:
     return findings
 
 
-def tsconfig_include(root: Path) -> list[str]:
-    """The `include` globs of the root tsconfig.json; none without the file."""
-    path = root / "tsconfig.json"
-    if not path.exists():
-        return []
-    return list(json.loads(path.read_text(encoding="utf-8")).get("include", []))
+@dataclass(frozen=True)
+class TsConfig:
+    """A tsconfig's `include` and `exclude` globs, relative to the repository root."""
+
+    include: tuple[str, ...]
+    exclude: tuple[str, ...] = ()
+
+
+def read_tsconfig(root: Path, rel: str) -> TsConfig:
+    """The tsconfig at `rel`: JSON with whole-line `//` comments; its globs are relative to its
+    folder. `extends` is not followed: each config in TSCONFIGS names its own `include`."""
+    text = (root / rel).read_text(encoding="utf-8")
+    data = json.loads(
+        "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("//")
+        )
+    )
+    folder = posixpath.dirname(rel)
+
+    def rooted(globs: list[str]) -> tuple[str, ...]:
+        return tuple(posixpath.normpath(posixpath.join(folder, glob)) for glob in globs)
+
+    return TsConfig(rooted(data.get("include", [])), rooted(data.get("exclude", [])))
+
+
+def read_tsconfigs(root: Path) -> list[TsConfig]:
+    """The TSCONFIGS that exist."""
+    return [read_tsconfig(root, rel) for rel in TSCONFIGS if (root / rel).exists()]
 
 
 def include_pattern(glob: str) -> re.Pattern[str]:
-    """A tsconfig include glob as a regex: `**/` is any number of folders, `*` and `?` stay in one."""
+    """A tsconfig glob as a regex: `**/` is any number of folders, `*` and `?` stay in one, and
+    a last part with no wildcard and no extension is a folder, everything under it (as tsc reads
+    it)."""
+    last = glob.rsplit("/", 1)[-1]
+    if not re.search(r"[*?.]", last):
+        glob = f"{glob}/**/*"
     parts = re.split(r"(\*\*/|\*|\?)", glob)
     tokens = {"**/": "(?:[^/]+/)*", "*": "[^/]*", "?": "[^/]"}
     return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts))
 
 
-def javascript_findings(files: list[str], include: list[str]) -> list[Finding]:
+def javascript_findings(files: list[str], configs: list[TsConfig]) -> list[Finding]:
     """T15: tracked JavaScript outside JAVASCRIPT_KEPT and the folders still converting, and
-    tracked TypeScript (declarations aside) that no tsconfig include glob covers."""
-    patterns = [include_pattern(glob) for glob in include]
+    tracked TypeScript (declarations aside) that no tsconfig includes without excluding it."""
+    compiled = [
+        (
+            [include_pattern(glob) for glob in config.include],
+            [include_pattern(glob) for glob in config.exclude],
+        )
+        for config in configs
+    ]
+
+    def covered(rel: str) -> bool:
+        return any(
+            any(p.fullmatch(rel) for p in include)
+            and not any(p.fullmatch(rel) for p in exclude)
+            for include, exclude in compiled
+        )
+
     findings = []
     for rel in files:
         if rel.endswith(JAVASCRIPT_SUFFIXES):
@@ -1814,13 +1858,13 @@ def javascript_findings(files: list[str], include: list[str]) -> list[Finding]:
         elif rel.endswith(TYPESCRIPT_SUFFIXES) and not rel.endswith(
             DECLARATION_SUFFIXES
         ):
-            if not any(pattern.fullmatch(rel) for pattern in patterns):
+            if not covered(rel):
                 findings.append(
                     finding(
                         "T15",
                         rel,
                         None,
-                        "TypeScript file outside tsconfig.json's include",
+                        "TypeScript file no tsconfig in TSCONFIGS type-checks",
                     )
                 )
     return findings
@@ -1835,7 +1879,7 @@ def tree_findings(root: Path, metadata_arg: str | None) -> list[Finding]:
     findings += binding_profile_cfg_findings(root, files)
     findings += xfail_findings(root, files)
     findings += c_header_findings(root, files)
-    findings += javascript_findings(files, tsconfig_include(root))
+    findings += javascript_findings(files, read_tsconfigs(root))
     if metadata_arg != "none" and (root / "Cargo.toml").exists():
         if metadata_arg:
             metadata = json.loads(Path(metadata_arg).read_text(encoding="utf-8"))

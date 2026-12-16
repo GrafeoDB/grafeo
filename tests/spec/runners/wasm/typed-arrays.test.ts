@@ -13,7 +13,9 @@ import { join, resolve } from 'path'
 const pkg = resolve(import.meta.dirname, '..', '..', '..', '..', 'crates', 'bindings', 'wasm', 'pkg')
 const available = existsSync(join(pkg, 'grafeo_wasm.js')) && existsSync(join(pkg, 'grafeo_wasm_bg.wasm'))
 
-let Database
+type Wasm = typeof import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
+type Db = InstanceType<Wasm['Database']>
+let Database!: Wasm['Database']
 if (available) {
   const mod = await import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
   mod.initSync({ module: readFileSync(join(pkg, 'grafeo_wasm_bg.wasm')) })

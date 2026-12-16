@@ -14,7 +14,9 @@ import { join, resolve } from 'path'
 const pkg = resolve(import.meta.dirname, '..', '..', '..', '..', 'crates', 'bindings', 'wasm', 'pkg')
 const available = existsSync(join(pkg, 'grafeo_wasm.js')) && existsSync(join(pkg, 'grafeo_wasm_bg.wasm'))
 
-let Database
+type Wasm = typeof import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
+type Db = InstanceType<Wasm['Database']>
+let Database!: Wasm['Database']
 if (available) {
   const mod = await import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
   mod.initSync({ module: readFileSync(join(pkg, 'grafeo_wasm_bg.wasm')) })
@@ -23,8 +25,8 @@ if (available) {
 
 const LIMIT = 128
 
-function nested(shape, depth) {
-  let value = 1
+function nested(shape: string, depth: number): unknown {
+  let value: unknown = 1
   for (let i = 0; i < depth; i++) value = shape === 'array' ? [value] : { a: value }
   return value
 }
@@ -49,7 +51,7 @@ describe.skipIf(!available)('parameter depth (WASM)', () => {
           try {
             db.executeWithParams(query, { p: nested(shape, depth) })
           } catch (error) {
-            message = String(error?.message ?? error)
+            message = String((error as Error | undefined)?.message ?? error)
           }
           expect(message, 'the call fails').not.toBeNull()
           expect(message).toContain(String(LIMIT))

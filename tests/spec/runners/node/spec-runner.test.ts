@@ -12,10 +12,13 @@ import { afterAll, describe, it, expect, vi } from 'vitest'
 vi.setConfig({ testTimeout: 60_000 })
 import { readFileSync, readdirSync, statSync, existsSync } from 'fs'
 import { join, relative, resolve } from 'path'
-import { parseGtestFile, coerceParams, paramValue, configOptions, parseConfig, datasetFile } from './parser.mjs'
-import { assertRowsSorted, assertRowsOrdered, assertRowsWithPrecision, assertHash, describeError, assertGqlStatus, assertTerms, assertValues, assertSideEffects, observation } from './comparator.mjs'
-import { SpecFailure, skipCase, runMarked, runProbe, specRoot, summaryLine } from './xfail.mjs'
-import { caseCellType, matches as matchCell, parse as parseCell, toNeutral } from './tck_values.mjs'
+import { parseGtestFile, coerceParams, paramValue, configOptions, parseConfig, datasetFile } from './parser.ts'
+import { assertRowsSorted, assertRowsOrdered, assertRowsWithPrecision, assertHash, describeError, assertGqlStatus, assertTerms, assertValues, assertSideEffects, observation } from './comparator.ts'
+import { SpecFailure, skipCase, runMarked, runProbe, specRoot, summaryLine } from './xfail.ts'
+import { caseCellType, matches as matchCell, parse as parseCell, toNeutral } from './tck_values.ts'
+import type { CaseFile, CaseValue, CellType } from './tck_values.ts'
+import type { TestCase } from './parser.ts'
+import type { GrafeoDB as Database, QueryResult } from '../../../../crates/bindings/node/grafeo.js'
 
 // ---------------------------------------------------------------------------
 // Import GrafeoDB. A binding that does not load fails the run: it must not pass
@@ -23,6 +26,9 @@ import { caseCellType, matches as matchCell, parse as parseCell, toNeutral } fro
 // ---------------------------------------------------------------------------
 
 const { GrafeoDB } = await import('../../../../crates/bindings/node/grafeo.js')
+
+/** A vitest test context: the runner only skips through it. */
+type Ctx = { skip: () => void }
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -38,8 +44,8 @@ const DATASETS_DIR = join(SPEC_DIR, 'datasets')
 // ---------------------------------------------------------------------------
 
 /** Recursively find all .gtest files. */
-function findGtestFiles(dir) {
-  const results = []
+function findGtestFiles(dir: string): string[] {
+  const results: string[] = []
   if (!existsSync(dir)) return results
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry)
@@ -54,7 +60,7 @@ function findGtestFiles(dir) {
 }
 
 /** Load a dataset, one statement per line: GQL from a `.setup` file, SPARQL Update from a `.ru` file. */
-async function loadDataset(db, datasetName) {
+async function loadDataset(db: Database, datasetName: string): Promise<void> {
   const { path, language } = datasetFile(DATASETS_DIR, datasetName)
   const content = readFileSync(path, 'utf-8')
   for (const line of content.split(/\r?\n/)) {
@@ -65,7 +71,12 @@ async function loadDataset(db, datasetName) {
 }
 
 /** Execute a query in the specified language. */
-async function executeQuery(db, language, query, params) {
+async function executeQuery(
+  db: Database,
+  language: string,
+  query: string,
+  params?: Record<string, unknown>,
+): Promise<QueryResult> {
   switch (language) {
     case 'gql':
     case '':
@@ -95,18 +106,18 @@ async function executeQuery(db, language, query, params) {
 const RUNNER_CAPABILITIES = new Set(['int64-safe'])
 
 /** Cached set of compiled feature flags, populated on first use. */
-let _features = null
-function getFeatures(db) {
+let _features: Set<string> | null = null
+function getFeatures(db: Database): Set<string> {
   if (!_features) {
     const info = db.info()
     if (!info.features) throw new Error('db.info() lists no features')
-    _features = new Set(info.features)
+    _features = new Set(info.features as string[])
   }
   return _features
 }
 
 /** Check if a language or feature requirement is available. */
-function isAvailable(db, requirement) {
+function isAvailable(db: Database, requirement: string): boolean {
   if (requirement === 'gql' || requirement === '') return true
   const key = requirement.replace(/_/g, '-')
   // Compound language keys: "graphql-rdf" requires both "graphql" and "rdf"
@@ -176,7 +187,7 @@ for (const filePath of gtestFiles) {
   } catch (err) {
     describe(relPath, () => {
       it('should parse without errors', () => {
-        throw new Error(`Parse error: ${err.message}`)
+        throw new Error(`Parse error: ${(err as Error).message}`)
       })
     })
     continue
@@ -189,11 +200,11 @@ for (const filePath of gtestFiles) {
       // Handle rosetta variants
       if (tc.variants && Object.keys(tc.variants).length > 0) {
         for (const [lang, query] of Object.entries(tc.variants)) {
-          it(`${tc.name}_${lang}`, async (ctx) => {
+          it(`${tc.name}_${lang}`, async (ctx: Ctx) => {
             if (tc.skip || tc.runnerGap?.runners.includes('node')) {
               return skipCase(ctx)
             }
-            const db = GrafeoDB.create(null, configOptions(tc.config))
+            const db: Database = GrafeoDB.create(null, configOptions(tc.config))
             try {
               if (!isAvailable(db, lang)) return skipCase(ctx)
               // Check the file's and the test's requires, as single tests do
@@ -217,7 +228,7 @@ for (const filePath of gtestFiles) {
         continue
       }
 
-      it(tc.name, async (ctx) => {
+      it(tc.name, async (ctx: Ctx) => {
         // Skip by field
         // A gap of this binding (`runner_gap:`) skips the case here, as `skip:` does
         if (tc.skip || tc.runnerGap?.runners.includes('node')) {
@@ -225,7 +236,7 @@ for (const filePath of gtestFiles) {
         }
 
         // The case's settings (`config:`), the defaults without one
-        const db = GrafeoDB.create(null, configOptions(tc.config))
+        const db: Database = GrafeoDB.create(null, configOptions(tc.config))
         try {
           // Check language availability (file-level and per-test)
           if (!isAvailable(db, meta.language)) return skipCase(ctx)
@@ -262,22 +273,22 @@ for (const filePath of gtestFiles) {
 const TEMPORAL_TAGS = ['$date', '$time', '$duration', '$zoned_datetime', '$timestamp_us']
 
 /** Whether the Node binding gave `v` for a temporal: a tag object, or a Date. */
-function isTemporal(v) {
+function isTemporal(v: unknown): boolean {
   if (v instanceof Date) return true
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false
   const keys = Object.keys(v)
-  return keys.length === 1 && TEMPORAL_TAGS.includes(keys[0])
+  return keys.length === 1 && TEMPORAL_TAGS.includes(keys[0] as string)
 }
 
 /** `v` with each temporal in it written as its Cypher `toString()`, the engine's own text. */
-async function temporalsAsText(db, v) {
+async function temporalsAsText(db: Database, v: unknown): Promise<unknown> {
   if (isTemporal(v)) {
     const result = await db.executeCypher('RETURN toString($v) AS s', { v })
-    return result.toArray()[0].s
+    return (result.toArray()[0] as Record<string, unknown>).s
   }
   if (Array.isArray(v)) return Promise.all(v.map((x) => temporalsAsText(db, x)))
   if (v !== null && typeof v === 'object' && !(v instanceof Date)) {
-    const out = {}
+    const out: Record<string, unknown> = {}
     for (const [k, x] of Object.entries(v)) out[k] = await temporalsAsText(db, x)
     return out
   }
@@ -285,16 +296,22 @@ async function temporalsAsText(db, v) {
 }
 
 /** What the graph holds, as the openCypher TCK observes side effects. */
-async function observeGraph(db) {
-  const values = async (query) => {
+async function observeGraph(db: Database) {
+  const values = async (query: string) => {
     const result = await db.execute(query)
-    return result.toArray().map((row, i) => [Object.values(row)[0], result.cellType(i, 0)])
+    return result.toArray().map((row, i): [unknown, CellType] => [Object.values(row)[0], result.cellType(i, 0)])
   }
   return observation(await values('MATCH (n) RETURN n'), await values('MATCH ()-[r]->() RETURN r'))
 }
 
 /** Execute a single test case and assert the expected result. */
-async function runTestCase(db, tc, language, setupLanguage, valuesDialect) {
+async function runTestCase(
+  db: Database,
+  tc: TestCase,
+  language: string,
+  setupLanguage: string,
+  valuesDialect: string,
+): Promise<void> {
   runProbe(tc)
   // GQL statements first (the TCK's test procedures), then the setup queries in the file's
   // declared language (not the variant language)
@@ -320,38 +337,40 @@ async function runTestCase(db, tc, language, setupLanguage, valuesDialect) {
   // Error case: execute all-but-last normally, only last should fail
   if (exp.error != null || exp.gqlStatus != null) {
     for (let i = 0; i < queries.length - 1; i++) {
-      await executeQuery(db, language, queries[i], params)
+      await executeQuery(db, language, queries[i] as string, params)
     }
-    let failure = null
+    let failure: unknown = null
     try {
-      await executeQuery(db, language, queries[queries.length - 1], params)
+      await executeQuery(db, language, queries[queries.length - 1] as string, params)
     } catch (err) {
       failure = err
     }
     if (failure === null) {
       throw new SpecFailure(`Expected error ${describeError(exp)} but query succeeded`)
     }
-    if (exp.error != null) expect(failure.message || String(failure)).toContain(exp.error)
+    if (exp.error != null) expect((failure as Error).message || String(failure)).toContain(exp.error)
     if (exp.gqlStatus != null) assertGqlStatus(failure, exp.gqlStatus)
-    if (before) assertSideEffects(before, await observeGraph(db), exp.sideEffects)
+    if (before) assertSideEffects(before, await observeGraph(db), exp.sideEffects as [string, number][])
     return
   }
 
   // Execute all queries, capture last result
-  let result
+  let result: QueryResult | undefined
   for (let i = 0; i < queries.length; i++) {
     const isLast = i === queries.length - 1
-    result = await executeQuery(db, language, queries[i], params)
+    result = await executeQuery(db, language, queries[i] as string, params)
   }
+  // `queries` is not empty (checked above), so the loop ran
+  result = result as QueryResult
 
-  if (before) assertSideEffects(before, await observeGraph(db), exp.sideEffects)
+  if (before) assertSideEffects(before, await observeGraph(db), exp.sideEffects as [string, number][])
 
   // The warnings, also when none are expected
   expect(result.warnings.map(w => w.code)).toEqual(exp.warnings)
 
   // Typed rows in the TCK's value notation
   if (exp.values != null) {
-    const toText = valuesDialect === 'tck' ? (v) => temporalsAsText(db, v) : async (v) => v
+    const toText = valuesDialect === 'tck' ? (v: unknown) => temporalsAsText(db, v) : async (v: unknown) => v
     await assertValues(result, exp.values, exp.ordered, exp.unorderedLists, toText)
     return
   }
@@ -404,17 +423,19 @@ async function runTestCase(db, tc, language, setupLanguage, valuesDialect) {
 // every other runner's, a gap of this binding giving the opposite verdict.
 // ---------------------------------------------------------------------------
 
-const CASE_FILE = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'values_cases.json'), 'utf-8'))
+const CASE_FILE: CaseFile = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'values_cases.json'), 'utf-8'))
 
 /** A neutral value as the Node binding returns it. */
-async function nativeValue(db, actual) {
+async function nativeValue(db: Database, actual: CaseValue): Promise<unknown> {
   if (actual === null || typeof actual === 'boolean') return actual
   if (Array.isArray(actual)) return Promise.all(actual.map((a) => nativeValue(db, a)))
-  const [[kind, inner]] = Object.entries(actual)
-  const props = async (p) => Object.fromEntries(await Promise.all(Object.entries(p).map(async ([k, v]) => [k, await nativeValue(db, v)])))
+  // A case value has one key, its kind; `inner` is that kind's form in values_cases.json
+  const [kind, inner] = Object.entries(actual)[0] as [string, any]
+  const props = async (p: Record<string, CaseValue>): Promise<Record<string, unknown>> =>
+    Object.fromEntries(await Promise.all(Object.entries(p).map(async ([k, v]) => [k, await nativeValue(db, v)])))
   switch (kind) {
     case 'int': { const n = BigInt(inner); return n >= -(2n ** 53n) && n <= 2n ** 53n ? Number(n) : n }
-    case 'float': return { NaN, Inf: Infinity, '-Inf': -Infinity }[inner] ?? Number(inner)
+    case 'float': return ({ NaN, Inf: Infinity, '-Inf': -Infinity } as Record<string, number>)[inner] ?? Number(inner)
     case 'string': return inner
     case 'map': return props(inner)
     case 'node': return { _id: inner.id, _labels: inner.labels, ...(await props(inner.properties)) }
@@ -422,10 +443,10 @@ async function nativeValue(db, actual) {
       return { _id: inner.id, _type: inner.type, _source: inner.source, _target: inner.target, ...(await props(inner.properties)) }
     case 'path':
       return {
-        nodes: await Promise.all(inner.nodes.map((n) => nativeValue(db, { node: n }))),
-        edges: await Promise.all(inner.relationships.map((r) => nativeValue(db, { relationship: r }))),
+        nodes: await Promise.all(inner.nodes.map((n: unknown) => nativeValue(db, { node: n }))),
+        edges: await Promise.all(inner.relationships.map((r: unknown) => nativeValue(db, { relationship: r }))),
       }
-    case 'cypher': return (await db.executeCypher(`RETURN ${inner} AS v`)).toArray()[0].v
+    case 'cypher': return ((await db.executeCypher(`RETURN ${inner} AS v`)).toArray()[0] as Record<string, unknown>).v
     default: throw new Error(`unknown neutral kind ${kind}`)
   }
 }
@@ -446,7 +467,7 @@ describe('config:', () => {
 describe('values_cases.json', () => {
   for (const c of CASE_FILE.cases) {
     it(`${c.cell} vs ${JSON.stringify(c.actual)}`, async () => {
-      const db = GrafeoDB.create()
+      const db: Database = GrafeoDB.create()
       try {
         let value = await nativeValue(db, c.actual)
         if (c.dialect === 'tck') value = await temporalsAsText(db, value)
@@ -462,7 +483,7 @@ describe('values_cases.json', () => {
   }
   for (const trip of CASE_FILE.round_trips) {
     it(`round trip ${trip.cypher}`, async () => {
-      const db = GrafeoDB.create()
+      const db: Database = GrafeoDB.create()
       try {
         const text = await temporalsAsText(db, await nativeValue(db, { cypher: trip.cypher }))
         expect(text === trip.text).toBe(!('node' in trip.runner_gaps))

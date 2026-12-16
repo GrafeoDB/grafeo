@@ -2465,10 +2465,17 @@ def test_t9_a_gtest_xfail_with_passes_in_still_names_its_spec_and_issue(
 T15_INCLUDE = ["datasets/tools/**/*.ts", "packages/grafeo-datasets-npm/test/**/*.ts"]
 
 
-def t15_found(files: list[str], include: list[str] = T15_INCLUDE) -> list[str]:
+def t15_found(
+    files: list[str],
+    include: list[str] = T15_INCLUDE,
+    configs: list[check_policy.TsConfig] | None = None,
+) -> list[str]:
+    configs = (
+        configs if configs is not None else [check_policy.TsConfig(tuple(include))]
+    )
     return [
         f.path
-        for f in check_policy.javascript_findings(files, include)
+        for f in check_policy.javascript_findings(files, configs)
         if f.rule == "T15"
     ]
 
@@ -2508,6 +2515,7 @@ def test_t15_a_file_that_stays_javascript_is_named_exactly() -> None:
     "path",
     [
         "scripts/tool.ts",
+        "scripts/page.tsx",
         "tests/spec/runners/node/parser.ts",
         "datasets/tool.ts",
         "packages/grafeo-datasets-npm/src/index.mts",
@@ -2536,6 +2544,55 @@ def test_t15_the_repository_has_no_javascript_outside_the_list() -> None:
     files = subprocess.run(
         ["git", "ls-files"], cwd=root, check=True, capture_output=True, text=True
     ).stdout.splitlines()
-    include = check_policy.tsconfig_include(root)
-    assert include, "tsconfig.json includes nothing"
-    assert t15_found(files, include) == []
+    configs = check_policy.read_tsconfigs(root)
+    assert all(config.include for config in configs), configs
+    assert t15_found(files, configs=configs) == []
+
+
+def test_t15_a_tsconfig_reads_past_whole_line_comments(tmp_path: Path) -> None:
+    (tmp_path / "tsconfig.json").write_text(
+        '{\n  "compilerOptions": {\n    // why the setting below is there\n'
+        '    "strict": true\n  },\n  "include": ["a/**/*.ts"],\n  "exclude": ["a/old"]\n}\n',
+        encoding="utf-8",
+    )
+    assert check_policy.read_tsconfig(
+        tmp_path, "tsconfig.json"
+    ) == check_policy.TsConfig(("a/**/*.ts",), ("a/old",))
+
+
+def test_t15_a_nested_tsconfig_globs_from_its_own_folder(tmp_path: Path) -> None:
+    folder = tmp_path / "tests" / "wasm"
+    folder.mkdir(parents=True)
+    (folder / "tsconfig.json").write_text(
+        '{"extends": "../../tsconfig.json", "include": ["*.ts", "../node/*.ts"]}',
+        encoding="utf-8",
+    )
+    assert check_policy.read_tsconfig(
+        tmp_path, "tests/wasm/tsconfig.json"
+    ) == check_policy.TsConfig(("tests/wasm/*.ts", "tests/node/*.ts"))
+
+
+def test_t15_a_file_one_tsconfig_covers_is_covered() -> None:
+    # The root config leaves the WASM runners to their own config, which covers them.
+    configs = [
+        check_policy.TsConfig(("datasets/**/*.ts", "tests/**/*.ts"), ("tests/wasm",)),
+        check_policy.TsConfig(("tests/wasm/*.ts",)),
+    ]
+    files = ["datasets/a.ts", "tests/node/b.ts", "tests/wasm/c.ts"]
+    assert t15_found(files, configs=configs) == []
+
+
+def test_t15_an_excluded_file_no_other_tsconfig_covers_is_a_finding() -> None:
+    configs = [
+        check_policy.TsConfig(("tests/**/*.ts",), ("tests/wasm", "tests/x/*.ts"))
+    ]
+    files = ["tests/node/b.ts", "tests/wasm/c.ts", "tests/x/d.ts"]
+    assert t15_found(files, configs=configs) == ["tests/wasm/c.ts", "tests/x/d.ts"]
+
+
+def test_t15_a_bare_folder_include_covers_the_folder() -> None:
+    configs = [check_policy.TsConfig(("datasets/tools",))]
+    assert t15_found(
+        ["datasets/tools/a.ts", "datasets/tools/lib/b.ts", "datasets/c.ts"],
+        configs=configs,
+    ) == ["datasets/c.ts"]

@@ -178,7 +178,7 @@ jobs:
       - name: Run spec tests
         # The installed vitest: the repository root has no node_modules, so `npx` here
         # would fetch whichever version is newest.
-        run: crates/bindings/node/node_modules/.bin/vitest run tests/spec/runners/node/spec-runner.test.mjs
+        run: crates/bindings/node/node_modules/.bin/vitest run tests/spec/runners/node/spec-runner.test.ts
 
   go-spec:
     name: Go Spec Tests
@@ -294,6 +294,10 @@ jobs:
         run: |
           npm ci
           npx vitest run
+      - name: Type-check the WASM runners
+        run: |
+          npm ci
+          npx tsc -p tests/spec/runners/wasm/tsconfig.json
 
   # The spec tests on the rdf persona (SPARQL, RDF terms), which the edge build
   # above leaves out: without this job no WASM SPARQL case runs in CI. Then the
@@ -1809,7 +1813,9 @@ jobs:
 
   # The repository's TypeScript scripts and tests type-check under the root tsconfig.json
   # (strict, no emit; Node runs the .ts files directly). The dataset tools are installed too,
-  # without their install scripts, for the embedder's types.
+  # without their install scripts, for the embedder's types, and the WASM runner's vitest for
+  # the Node runner's. The WASM runners type-check in wasm-spec, after the build that writes
+  # the declarations they import.
   typescript:
     name: TypeScript
     runs-on: ubuntu-latest
@@ -1822,10 +1828,12 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             datasets/package-lock.json
-      - name: Install TypeScript and the dataset tools
+            tests/spec/runners/wasm/package-lock.json
+      - name: Install TypeScript, the dataset tools and vitest
         run: |
           npm ci
           npm ci --ignore-scripts --prefix datasets
+          npm ci --ignore-scripts --prefix tests/spec/runners/wasm
       - name: Type-check
         run: npx tsc -p tsconfig.json
 

@@ -9,21 +9,23 @@
  */
 
 import { isAbsolute, resolve } from 'path'
+import type { TestCase } from './parser.ts'
 
 /** The repository root: tests/spec/runners/node. */
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..', '..', '..')
 
 /** The failure of a spec case's assertion. */
 export class SpecFailure extends Error {
-  constructor(message) {
+  constructor(message: string) {
     super(message)
     this.name = 'SpecFailure'
   }
 }
 
 /** Whether `err` is a spec case's failure, the only one an `xfail:` absorbs. */
-export function isExpectedFailure(err) {
-  return err instanceof SpecFailure || err?.name === 'AssertionError' || err?.gqlStatus != null
+export function isExpectedFailure(err: unknown): boolean {
+  const e = err as { name?: unknown; gqlStatus?: unknown } | null | undefined
+  return err instanceof SpecFailure || e?.name === 'AssertionError' || e?.gqlStatus != null
 }
 
 /** The run's counts for the `gtest summary` line. */
@@ -34,13 +36,13 @@ export const summary = { skipped: 0, xfailed: 0 }
  * whichever check skips the case (`skip:`, a runner gap, a language or feature the build
  * lacks), so a runner that skips a whole language shows it.
  */
-export function skipCase(ctx) {
+export function skipCase(ctx: { skip: () => void }): void {
   summary.skipped++
   return ctx.skip()
 }
 
 /** The `gtest summary` line. */
-export function summaryLine() {
+export function summaryLine(): string {
   return `gtest summary: skipped=${summary.skipped} xfailed=${summary.xfailed}`
 }
 
@@ -48,7 +50,11 @@ export function summaryLine() {
  * Runs `run`, the case `tc`: as it is without an `xfail:`; with one, a spec failure is the
  * expected failure, a pass an XPASS, and any other error goes on.
  */
-export async function runMarked(tc, run, runner = 'node') {
+export async function runMarked(
+  tc: TestCase,
+  run: () => unknown,
+  runner = 'node',
+): Promise<unknown> {
   // An xfail that names this runner in `passes_in` does not hold here: the case runs
   if (tc.xfail == null || tc.xfail.passesIn?.includes(runner)) return run()
   try {
@@ -65,7 +71,7 @@ export async function runMarked(tc, run, runner = 'node') {
 }
 
 /** `runMarked` for a runner whose cases run synchronously (WASM). */
-export function runMarkedSync(tc, run, runner = 'wasm') {
+export function runMarkedSync(tc: TestCase, run: () => unknown, runner = 'wasm'): unknown {
   if (tc.xfail == null || tc.xfail.passesIn?.includes(runner)) return run()
   try {
     run()
@@ -84,14 +90,14 @@ export function runMarkedSync(tc, run, runner = 'wasm') {
  * The directory whose .gtest files the run reads: the one `GRAFEO_SPEC_ROOT` names (the
  * runner probes), relative to the repository or absolute, else `specDir`.
  */
-export function specRoot(specDir) {
+export function specRoot(specDir: string): string {
   const root = process.env.GRAFEO_SPEC_ROOT
   if (!root) return specDir
   return isAbsolute(root) ? root : resolve(REPO_ROOT, root)
 }
 
 /** A probe of the runner itself: it fails as the runner fails, with its ordinary error. */
-export function runProbe(tc) {
+export function runProbe(tc: TestCase): void {
   if (tc.probe === 'runner_error') {
     throw new TypeError('runner error probe: the runner fails, not the case')
   }

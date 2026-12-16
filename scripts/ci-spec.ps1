@@ -106,7 +106,7 @@ if (Should-Run "node") {
     if ($LASTEXITCODE -eq 0) {
         Push-Location $root
         $vitest = if ($IsLinux -or $IsMacOS) { "vitest" } else { "vitest.cmd" }
-        & (Join-Path $root "crates/bindings/node/node_modules/.bin/$vitest") run --dir tests/spec/runners/node spec-runner.test.mjs 2>&1 | Tee-Object -Variable nodeOut
+        & (Join-Path $root "crates/bindings/node/node_modules/.bin/$vitest") run --dir tests/spec/runners/node spec-runner.test.ts 2>&1 | Tee-Object -Variable nodeOut
         if ($LASTEXITCODE -eq 0) { $passed += "node" } else { $failures += "node" }
         Pop-Location
     } else {

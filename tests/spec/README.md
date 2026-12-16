@@ -257,10 +257,10 @@ cargo test -p grafeo-spec-tests --all-features
 cd tests/spec && pytest runners/python/ -v
 
 # Node.js
-npx vitest run tests/spec/runners/node/spec-runner.test.mjs
+npx vitest run tests/spec/runners/node/spec-runner.test.ts
 
 # WASM (requires wasm-pack build)
-npx vitest run tests/spec/runners/wasm/spec-runner.test.mjs
+npx vitest run tests/spec/runners/wasm/spec-runner.test.ts
 
 # Go (requires libgrafeo_c)
 cd tests/spec/runners/go && go test -count=1 -run TestSpec -v

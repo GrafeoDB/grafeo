@@ -1,5 +1,5 @@
 // Line-based parser for .gtest spec files (no YAML dependency).
-// Ported from the Node.js parser at tests/spec/runners/node/parser.mjs.
+// Ported from the Node.js parser at tests/spec/runners/node/parser.ts.
 
 namespace SpecRunner;
 

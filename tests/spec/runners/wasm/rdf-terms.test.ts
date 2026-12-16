@@ -16,7 +16,10 @@ import { join, resolve } from 'path'
 const pkg = resolve(import.meta.dirname, '..', '..', '..', '..', 'crates', 'bindings', 'wasm', 'pkg')
 const available = existsSync(join(pkg, 'grafeo_wasm.js')) && existsSync(join(pkg, 'grafeo_wasm_bg.wasm'))
 
-let Database
+type Wasm = typeof import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
+// executeSparql exists only in builds with SPARQL; the cases below probe for it first.
+type Db = InstanceType<Wasm['Database']> & { executeSparql?(query: string): any }
+let Database!: Wasm['Database']
 if (available) {
   const mod = await import('../../../../crates/bindings/wasm/pkg/grafeo_wasm.js')
   mod.initSync({ module: readFileSync(join(pkg, 'grafeo_wasm_bg.wasm')) })
@@ -25,15 +28,25 @@ if (available) {
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#'
 const RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
-const namedNode = (value) => ({ termType: 'NamedNode', value })
-const literal = (value, language, datatype) => ({ termType: 'Literal', value, language, datatype: namedNode(datatype) })
+const namedNode = (value: string) => ({ termType: 'NamedNode', value })
+const literal = (value: string, language: string, datatype: string) => ({ termType: 'Literal', value, language, datatype: namedNode(datatype) })
 
-const roundTrip = (db, term) => db.executeWithParams('RETURN $t AS t', { t: term })[0].t
+/** An RDF/JS term as a result gives it, or a map that stayed a map. */
+interface Term {
+  termType?: string
+  value?: string
+  language?: string
+  datatype: Term
+  equals(other?: unknown): boolean
+}
+
+const roundTrip = (db: Db, term: unknown): Term => db.executeWithParams('RETURN $t AS t', { t: term })[0].t
 
 const hasSparql = (() => {
   if (!available) return false
-  const db = new Database()
+  const db: Db = new Database()
   try {
+    if (!db.executeSparql) return false
     db.executeSparql('ASK { ?s ?p ?o }')
     return true
   } catch {
@@ -90,7 +103,8 @@ describe.skipIf(!available)('RDF terms (WASM)', () => {
   it('a parameter takes the terms of other RDF/JS libraries', () => {
     const db = new Database()
     class N3Term {
-      constructor(id) { this.id = id }
+      id: string
+      constructor(id: string) { this.id = id }
       get termType() { return 'NamedNode' }
       get value() { return this.id }
     }
@@ -117,9 +131,9 @@ describe.skipIf(!available)('RDF terms (WASM)', () => {
   })
 
   it.skipIf(!hasSparql)('a SPARQL result holds terms with equals', () => {
-    const db = new Database()
-    db.executeSparql(`INSERT DATA { <http://ex.org/apple> <http://ex.org/label> "Pomme"@fr }`)
-    const [row] = db.executeSparql('SELECT ?s ?o WHERE { ?s <http://ex.org/label> ?o }')
+    const db: Db = new Database()
+    db.executeSparql!(`INSERT DATA { <http://ex.org/apple> <http://ex.org/label> "Pomme"@fr }`)
+    const [row] = db.executeSparql!('SELECT ?s ?o WHERE { ?s <http://ex.org/label> ?o }')
     expect(row.s).toEqual(namedNode('http://ex.org/apple'))
     expect(row.s.equals(namedNode('http://ex.org/apple'))).toBe(true)
     expect(row.o.equals(literal('Pomme', 'FR', RDF_LANG_STRING))).toBe(true)

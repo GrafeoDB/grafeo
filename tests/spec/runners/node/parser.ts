@@ -8,54 +8,94 @@
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 
-/**
- * @typedef {Object} Meta
- * @property {string} language
- * @property {string} model
- * @property {string} section
- * @property {string} title
- * @property {string} dataset
- * @property {string[]} requires
- * @property {string[]} tags
- */
+/** A .gtest file's `meta:` block. */
+export interface Meta {
+  language: string
+  model: string
+  section: string
+  title: string
+  dataset: string
+  requires: string[]
+  tags: string[]
+  /** How `values:` blocks are read: `strict` or `tck`. */
+  valuesDialect: string
+}
 
-/**
- * @typedef {Object} Expect
- * @property {string[][]} rows
- * @property {boolean} ordered
- * @property {number|null} count
- * @property {boolean} empty
- * @property {string|null} error
- * @property {string|null} hash
- * @property {number|null} precision
- * @property {string[]} columns
- * @property {string[]} warnings The codes of the warnings the statement raises,
- *   in the result's order (by code): none without the key, so every test that
- *   runs to a result also checks that it raises no other warning.
- */
+/** The `xfail:` of a case: the spec and the issue it is held against. */
+export interface Xfail {
+  spec: string
+  issue: string
+  /** The runners where the case passes all the same and runs as it is. */
+  passesIn: string[]
+}
 
-/**
- * @typedef {Object} TestCase
- * @property {string} name
- * @property {string|null} query
- * @property {string[]} statements
- * @property {string[]} setup
- * @property {Object<string,string>} params Each value as the file writes it,
- *   quotes included: whether it was quoted decides its type (see `paramValue`).
- * @property {string[]} tags
- * @property {string|null} skip
- * @property {{spec: string, issue: string}|null} xfail The spec and the issue a case expected
- *   to fail is held against (`xfail:`)
- * @property {string|null} probe A runner probe (`probe:`), only under `spec-probes`
- * @property {Expect} expect
- * @property {Object<string,string>} variants
- */
+/** A case's `runner_gap:`: the runners that cannot run it, with its issue and reason. */
+export interface RunnerGap {
+  runners: string[]
+  issue: string
+  reason: string
+}
 
-/**
- * @typedef {Object} GtestFile
- * @property {Meta} meta
- * @property {TestCase[]} tests
- */
+/** A case's `expect:` block. */
+export interface Expect {
+  rows: string[][]
+  ordered: boolean
+  count: number | null
+  empty: boolean
+  error: string | null
+  gqlStatus: string | null
+  hash: string | null
+  precision: number | null
+  columns: string[]
+  terms: string[][]
+  /**
+   * The codes of the warnings the statement raises, in the result's order (by code): none
+   * without the key, so every test that runs to a result also checks that it raises no other
+   * warning.
+   */
+  warnings: string[]
+  values: string | null
+  unorderedLists: boolean
+  sideEffects: [string, number][] | null
+}
+
+/** One case of a .gtest file. */
+export interface TestCase {
+  name: string
+  query: string | null
+  statements: string[]
+  setup: string[]
+  setupGql: string[]
+  /** Each value as the file writes it, quotes included: whether it was quoted decides its type (see `paramValue`). */
+  params: Record<string, string>
+  tags: string[]
+  skip: string | null
+  xfail: Xfail | null
+  runnerGap: RunnerGap | null
+  config: Record<string, number>
+  /** A runner probe (`probe:`), only under `spec-probes`. */
+  probe: string | null
+  language: string | null
+  dataset?: string
+  expect: Expect
+  variants: Record<string, string>
+  requires: string[]
+}
+
+/** A parsed .gtest file. */
+export interface GtestFile {
+  meta: Meta
+  tests: TestCase[]
+}
+
+/** A parameter's value: a string, number, BigInt, boolean or null, or JSON of them. */
+export type ParamValue = string | number | bigint | boolean | null | ParamValue[] | { [key: string]: ParamValue }
+
+/** The lines of a file and the index of the line being read. */
+interface Ctx {
+  lines: string[]
+  idx: number
+}
 
 // The number syntax of the Rust reference runner (crates/grafeo-spec-tests/
 // build.rs): decimal only. `Number` alone would also read `0x1F`, `0b11`,
@@ -78,7 +118,7 @@ const NUMBER_INTEGER_MAX = 2n ** 32n - 1n
  * past the f64 range; a bare `true` or `false` is a boolean; any other
  * bare value is a string.
  */
-export function paramValue(text) {
+export function paramValue(text: string): ParamValue {
   text = text.trim()
   if (isQuoted(text)) return unquote(text)
   if (text.startsWith('[') || text.startsWith('{')) return JSON.parse(text, jsonNumber)
@@ -93,7 +133,7 @@ export function paramValue(text) {
  * A decimal number written as `text`: an integer when it is one, of any
  * width (the binding types it), else a float, which must be finite.
  */
-function numberValue(text) {
+function numberValue(text: string): number | bigint {
   if (DECIMAL_INTEGER.test(text)) {
     const integer = BigInt(text)
     return integer >= NUMBER_INTEGER_MIN && integer <= NUMBER_INTEGER_MAX ? Number(integer) : integer
@@ -108,7 +148,7 @@ function numberValue(text) {
  * a bare one, as `JSON.parse` alone rounds an integer past 2^53 and reads
  * `1e400` as Infinity.
  */
-function jsonNumber(key, value, context) {
+function jsonNumber(_key: string, value: unknown, context?: { source?: string }): unknown {
   if (typeof value !== 'number') return value
   if (context?.source === undefined) {
     throw new Error('a JSON parameter needs JSON.parse source text access (Node.js 22 or later)')
@@ -117,20 +157,20 @@ function jsonNumber(key, value, context) {
 }
 
 /** Type each parameter by `paramValue`; undefined when there are none. */
-export function coerceParams(rawParams) {
+export function coerceParams(rawParams: Record<string, string> | undefined): Record<string, ParamValue> | undefined {
   if (!rawParams || Object.keys(rawParams).length === 0) return undefined
-  const result = {}
+  const result: Record<string, ParamValue> = {}
   for (const [key, text] of Object.entries(rawParams)) {
     result[key] = paramValue(text)
   }
   return result
 }
 
-/** @param {string} filePath @returns {GtestFile} */
-export function parseGtestFile(filePath) {
+/** The cases of the .gtest file at `filePath`. */
+export function parseGtestFile(filePath: string): GtestFile {
   const content = readFileSync(filePath, 'utf-8')
   const lines = content.split(/\r?\n/)
-  const ctx = { lines, idx: 0 }
+  const ctx: Ctx = { lines, idx: 0 }
 
   skipBlankAndComments(ctx)
   const meta = parseMeta(ctx)
@@ -148,7 +188,7 @@ export function parseGtestFile(filePath) {
  * The file of dataset `name` in `datasetsDir` and the language of its lines: `<name>.setup`
  * (GQL) or `<name>.ru` (SPARQL Update). Throws when both exist, or neither.
  */
-export function datasetFile(datasetsDir, name) {
+export function datasetFile(datasetsDir: string, name: string): { path: string; language: string } {
   const setup = join(datasetsDir, `${name}.setup`)
   const update = join(datasetsDir, `${name}.ru`)
   if (existsSync(setup) && existsSync(update)) throw new Error(`Dataset '${name}' is both ${setup} and ${update}`)
@@ -169,9 +209,9 @@ const PROBES = new Set(['runner_error'])
  * issue, a case is never both `skip:` and `xfail:`, and `probe:` is for the runner probes only,
  * in a file under a `spec-probes` directory.
  */
-function checkMarks(tc, filePath) {
+function checkMarks(tc: TestCase, filePath: string) {
   if (tc.xfail != null) {
-    for (const key of ['spec', 'issue']) {
+    for (const key of ['spec', 'issue'] as const) {
       if (!tc.xfail[key]?.trim()) throw new Error(`test '${tc.name}': an xfail names its \`${key}:\``)
     }
   }
@@ -189,12 +229,12 @@ function checkMarks(tc, filePath) {
 }
 
 /** The `spec:` and `issue:` under an `xfail:` at `ctx.lines[ctx.idx]`, checked by `checkMarks`. */
-function parseXfail(ctx) {
-  const indent = (line) => line.length - line.trimStart().length
+function parseXfail(ctx: Ctx): Xfail {
+  const indent = (line: string) => line.length - line.trimStart().length
   const own = indent(ctx.lines[ctx.idx])
   ctx.idx++
   // `passes_in:` names the runners where the case passes all the same and must
-  const xfail = { spec: '', issue: '', passesIn: [] }
+  const xfail: Xfail = { spec: '', issue: '', passesIn: [] }
   while (ctx.idx < ctx.lines.length) {
     const line = ctx.lines[ctx.idx]
     const trimmed = line.trim()
@@ -219,8 +259,8 @@ function parseXfail(ctx) {
 // Meta block
 // ---------------------------------------------------------------------------
 
-function parseMeta(ctx) {
-  const meta = {
+function parseMeta(ctx: Ctx): Meta {
+  const meta: Meta = {
     language: 'gql', model: '', section: '', title: '',
     dataset: 'empty', requires: [], tags: [], valuesDialect: 'strict',
   }
@@ -257,10 +297,10 @@ function parseMeta(ctx) {
 // Tests list
 // ---------------------------------------------------------------------------
 
-function parseTests(ctx) {
+function parseTests(ctx: Ctx): TestCase[] {
   skipBlankAndComments(ctx)
   expectLine(ctx, 'tests:')
-  const tests = []
+  const tests: TestCase[] = []
   while (ctx.idx < ctx.lines.length) {
     skipBlankAndComments(ctx)
     if (ctx.idx >= ctx.lines.length) break
@@ -274,8 +314,8 @@ function parseTests(ctx) {
   return tests
 }
 
-function parseSingleTest(ctx) {
-  const tc = {
+function parseSingleTest(ctx: Ctx): TestCase {
+  const tc: TestCase = {
     name: '', query: null, statements: [], setup: [], setupGql: [],
     params: {}, tags: [], skip: null, xfail: null, runnerGap: null, config: {}, probe: null, language: null,
     expect: makeExpect(), variants: {}, requires: [],
@@ -343,7 +383,7 @@ function parseSingleTest(ctx) {
 // Expect block
 // ---------------------------------------------------------------------------
 
-function makeExpect() {
+function makeExpect(): Expect {
   return {
     rows: [], ordered: false, count: null, empty: false, error: null, gqlStatus: null, hash: null,
     precision: null, columns: [], terms: [], warnings: [],
@@ -358,19 +398,19 @@ export const RUNNERS = ['rust', 'python', 'node', 'wasm', 'go', 'csharp', 'dart'
  * The keys a `config:` may set: Config settings every binding exposes, each with its option
  * name in the JavaScript bindings (Node.js `GrafeoDB.create` and the WASM `Database`).
  */
-export const CONFIG_KEYS = { path_search_budget: 'pathSearchBudget' }
+export const CONFIG_KEYS: Record<string, string> = { path_search_budget: 'pathSearchBudget' }
 
 /**
  * A `config:` value as the file writes it: an inline map of `CONFIG_KEYS` to positive
  * integers (`{path_search_budget: 1048576}`). An unknown or repeated key is refused, never
  * ignored.
  */
-export function parseConfig(text) {
+export function parseConfig(text: string): Record<string, number> {
   const inner = text.trim()
   if (!inner.startsWith('{') || !inner.endsWith('}') || !inner.slice(1, -1).trim()) {
     throw new Error(`config must be an inline map of settings, got '${text}'`)
   }
-  const settings = {}
+  const settings: Record<string, number> = {}
   for (const entry of inner.slice(1, -1).split(',')) {
     const colon = entry.indexOf(':')
     const key = colon < 0 ? '' : entry.slice(0, colon).trim()
@@ -389,7 +429,7 @@ export function parseConfig(text) {
 }
 
 /** The JavaScript binding options of a case's parsed `config:`. */
-export function configOptions(config) {
+export function configOptions(config: Record<string, number>): Record<string, number> {
   return Object.fromEntries(Object.entries(config).map(([key, value]) => [CONFIG_KEYS[key], value]))
 }
 
@@ -400,11 +440,11 @@ export const SIDE_EFFECT_KEYS = [
 ]
 
 /** The `key: value` lines indented under the key at `ctx.lines[ctx.idx]`; leaves `ctx.idx` past them. */
-function parseNested(ctx) {
-  const indent = (line) => line.length - line.trimStart().length
+function parseNested(ctx: Ctx): [string, string][] {
+  const indent = (line: string) => line.length - line.trimStart().length
   const own = indent(ctx.lines[ctx.idx])
   ctx.idx++
-  const pairs = []
+  const pairs: [string, string][] = []
   while (ctx.idx < ctx.lines.length) {
     const line = ctx.lines[ctx.idx]
     const trimmed = line.trim()
@@ -419,8 +459,8 @@ function parseNested(ctx) {
 }
 
 /** A `runner_gap:` at `ctx.lines[ctx.idx]`: its runners, issue and reason, all required. */
-function parseRunnerGap(ctx) {
-  const gap = { runners: [], issue: '', reason: '' }
+function parseRunnerGap(ctx: Ctx): RunnerGap {
+  const gap: RunnerGap = { runners: [], issue: '', reason: '' }
   for (const [key, value] of parseNested(ctx)) {
     if (key === 'runners') gap.runners = parseYamlList(value)
     else if (key === 'issue' || key === 'reason') gap[key] = unquote(value)
@@ -435,21 +475,21 @@ function parseRunnerGap(ctx) {
 }
 
 /** The counts of a `side_effects:` key whose value is `value`: `{}`, or one per line below. */
-function parseSideEffects(ctx, value) {
+function parseSideEffects(ctx: Ctx, value: string): [string, number][] {
   if (value === '{}') { ctx.idx++; return [] }
   if (value) throw new Error(`\`side_effects:\` is \`{}\` or one key per line, not '${value}'`)
   return parseNested(ctx).map(([key, count]) => {
     if (!SIDE_EFFECT_KEYS.includes(key)) throw new Error(`unknown side effect '${key}'`)
     if (!/^-?[0-9]+$/.test(count)) throw new Error(`side effect '${key}' needs a count, not '${count}'`)
-    return [key, parseInt(count, 10)]
+    return [key, parseInt(count, 10)] as [string, number]
   })
 }
 
-function parseExpectBlock(ctx) {
+function parseExpectBlock(ctx: Ctx): Expect {
   const expect = makeExpect()
   // The indent of the expectation's own keys: a line indented less is the
   // test's next key (a `skip:` or `note:` after `expect:`).
-  let childIndent = null
+  let childIndent: number | null = null
   while (ctx.idx < ctx.lines.length) {
     const line = ctx.lines[ctx.idx]
     const trimmed = line.trim()
@@ -492,8 +532,8 @@ function parseExpectBlock(ctx) {
   return expect
 }
 
-function parseRows(ctx) {
-  const rows = []
+function parseRows(ctx: Ctx): string[][] {
+  const rows: string[][] = []
   while (ctx.idx < ctx.lines.length) {
     const trimmed = ctx.lines[ctx.idx].trim()
     if (trimmed.startsWith('#')) { ctx.idx++; continue }
@@ -512,7 +552,7 @@ function parseRows(ctx) {
 // YAML primitives
 // ---------------------------------------------------------------------------
 
-function parseKV(s) {
+function parseKV(s: string): [string, string] | null {
   let inSingle = false, inDouble = false
   for (let i = 0; i < s.length; i++) {
     const c = s[i]
@@ -528,13 +568,13 @@ function parseKV(s) {
 }
 
 /** Whether `s` is written in single or double quotes. */
-function isQuoted(s) {
+function isQuoted(s: string): boolean {
   s = s.trim()
   return s.length >= 2 &&
     ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
 }
 
-function unquote(s) {
+function unquote(s: string): string {
   s = s.trim()
   if (isQuoted(s)) {
     // Only unescape YAML-level escapes (quotes and backslashes).
@@ -545,7 +585,7 @@ function unquote(s) {
   return s
 }
 
-function parseYamlList(s) {
+function parseYamlList(s: string): string[] {
   s = s.trim()
   if (s === '[]' || !s) return []
   if (s.startsWith('[') && s.endsWith(']')) {
@@ -554,11 +594,11 @@ function parseYamlList(s) {
   return [unquote(s)]
 }
 
-function parseInlineList(s) {
+function parseInlineList(s: string): string[] {
   s = s.trim()
   if (!s.startsWith('[') || !s.endsWith(']')) return [unquote(s)]
   const inner = s.slice(1, -1)
-  const items = []
+  const items: string[] = []
   let current = '', depth = 0, inSingle = false, inDouble = false
   for (const c of inner) {
     if (c === "'" && !inDouble && depth === 0) { inSingle = !inSingle; current += c }
@@ -574,8 +614,8 @@ function parseInlineList(s) {
   return items
 }
 
-function parseStringList(ctx) {
-  const items = []
+function parseStringList(ctx: Ctx): string[] {
+  const items: string[] = []
   while (ctx.idx < ctx.lines.length) {
     const trimmed = ctx.lines[ctx.idx].trim()
     if (trimmed.startsWith('#')) { ctx.idx++; continue }
@@ -593,8 +633,8 @@ function parseStringList(ctx) {
   return items
 }
 
-function parseMap(ctx, minIndent) {
-  const map = {}
+function parseMap(ctx: Ctx, minIndent: number): Record<string, string> {
+  const map: Record<string, string> = {}
   while (ctx.idx < ctx.lines.length) {
     const line = ctx.lines[ctx.idx]
     const trimmed = line.trim()
@@ -618,8 +658,8 @@ function parseMap(ctx, minIndent) {
 }
 
 /** Params entries sit at indent 6 or deeper; each value keeps its quotes. */
-function parseParams(ctx) {
-  const params = {}
+function parseParams(ctx: Ctx): Record<string, string> {
+  const params: Record<string, string> = {}
   while (ctx.idx < ctx.lines.length) {
     const line = ctx.lines[ctx.idx]
     const trimmed = line.trim()
@@ -634,11 +674,11 @@ function parseParams(ctx) {
   return params
 }
 
-function parseBlockScalar(ctx) {
+function parseBlockScalar(ctx: Ctx): string {
   ctx.idx++ // skip the "|" line
   if (ctx.idx >= ctx.lines.length) return ''
   const blockIndent = ctx.lines[ctx.idx].length - ctx.lines[ctx.idx].trimStart().length
-  const parts = []
+  const parts: string[] = []
   while (ctx.idx < ctx.lines.length) {
     const line = ctx.lines[ctx.idx]
     const trimmed = line.trim()
@@ -651,7 +691,7 @@ function parseBlockScalar(ctx) {
   return parts.join('\n').trimEnd()
 }
 
-function skipBlankAndComments(ctx) {
+function skipBlankAndComments(ctx: Ctx) {
   while (ctx.idx < ctx.lines.length) {
     const trimmed = ctx.lines[ctx.idx].trim()
     if (!trimmed || trimmed.startsWith('#')) ctx.idx++
@@ -659,7 +699,7 @@ function skipBlankAndComments(ctx) {
   }
 }
 
-function expectLine(ctx, expected) {
+function expectLine(ctx: Ctx, expected: string) {
   skipBlankAndComments(ctx)
   if (ctx.idx >= ctx.lines.length || ctx.lines[ctx.idx].trim() !== expected) {
     throw new Error(`Expected '${expected}' at line ${ctx.idx + 1}, got '${ctx.lines[ctx.idx]?.trim() ?? '<EOF>'}'`)

@@ -6279,6 +6279,33 @@ mod tests {
                             }
                         }
                         assert_eq!(left_out, expected, "{what}");
+                        // What is left out is gone from the lists as well:
+                        // every entry names an edge the table holds.
+                        {
+                            let inner = loaded.inner.read();
+                            for (index, group) in &inner.nodes {
+                                for outgoing in [true, false] {
+                                    if !outgoing && !backward_edges {
+                                        continue;
+                                    }
+                                    let adjacency =
+                                        group.adjacency(outgoing).unwrap_or_else(|error| {
+                                            panic!("{what}: node group {index}: {error:?}")
+                                        });
+                                    for (row, list) in adjacency.sorted_rows() {
+                                        for adjacent in list {
+                                            assert!(
+                                                matches!(inner.edge(adjacent.edge), Ok(Some(_))),
+                                                "{what}: row {row} of node group {index} lists \
+                                                 edge {} (outgoing {outgoing}), which the table \
+                                                 lacks",
+                                                adjacent.edge
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if !left_out.is_empty() {
                             let mut current = chunks.clone();
                             current.version = LPG_SECTION_VERSION;

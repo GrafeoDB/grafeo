@@ -225,13 +225,20 @@ null. Two zoned datetimes compare by their instant in both languages.
 
 ## Temporal Functions and Their Text
 
-Cypher's temporal functions with a dotted name have GQL forms without the dot: `date.truncate('month', d)` truncates
-as `date_trunc('month', d)` does, and also to a millennium, a century, a decade, a week year, a quarter, a week, a
-millisecond or a microsecond, with an optional map of fields to set after. `duration.between(a, b)` and
-`duration.inMonths`, `duration.inDays` and `duration.inSeconds` give the duration between two temporals, and
-`datetime.fromepoch(s, ns)` and `datetime.fromepochmillis(ms)` an instant from the epoch. `date.statement()` reads the
-statement's clock, as `date()` does in both languages, `date.transaction()` the instant the transaction began, and
-`date.realtime()` the clock on each call; `time`, `localtime`, `datetime` and `localdatetime` take the same three.
+Cypher has temporal functions with a dotted name. `date.truncate('month', d)` truncates as `date_trunc('month', d)`
+does, and also to a millennium, a century, a decade, a week year, a quarter, a week, a millisecond or a microsecond,
+with an optional map of fields to set after. `duration.between(a, b)` and `duration.inMonths`, `duration.inDays` and
+`duration.inSeconds` give the duration between two temporals, and `datetime.fromepoch(s, ns)` and
+`datetime.fromepochmillis(ms)` an instant from the epoch. `date.statement()` reads the statement's clock, as `date()`
+does in both languages, `date.transaction()` the instant the transaction began, and `date.realtime()` the clock on each
+call; `time`, `localtime`, `datetime` and `localdatetime` take the same three.
+
+GQL has no dotted function call: it reads `date.truncate` as a property and refuses the `(` after it as a syntax error.
+Two of these have a GQL form. `date_trunc(unit, value)`, also written `truncate`, truncates to a year, a month, a day,
+an hour, a minute or a second, without the other units or a map of fields. `current_date`, `current_time` and
+`current_timestamp` read the statement's clock, as `date()`, `time()` and `datetime()` without an argument do. The
+durations between two temporals, the instants from the epoch, and the transaction and real-time clocks have no GQL
+form.
 
 `toString()` writes a temporal as openCypher does in Cypher, and as ISO 8601 does in GQL: Cypher leaves out seconds
 that are zero and puts the sign on each part of a duration.

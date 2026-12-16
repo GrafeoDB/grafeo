@@ -236,6 +236,13 @@ tests:
       rows:
         - [2024-07-01]
 
+  # GQL has no dotted function call: `date.truncate` reads as a property, and
+  # the `(` after it ends the statement.
+  - name: a_dotted_truncate_is_a_syntax_error
+    query: "RETURN date.truncate('month', date('2020-05-25')) AS d"
+    expect:
+      error: "unexpected '(' after the end of the statement"
+
   # ---------------------------------------------------------------------------
   # Hour/minute/second extraction from DATETIME
   # ---------------------------------------------------------------------------

@@ -6,6 +6,8 @@ import grafeo
 import pytest
 
 COUNT = "MATCH (p:Person) RETURN count(p) AS people"
+# Runs past a microsecond on any machine: a one-row count on a cached plan may not.
+SLOW = "UNWIND range(1, 1000000) AS i RETURN count(i) AS n"
 
 
 def people(query_timeout):
@@ -21,10 +23,10 @@ def count(result):
 def test_a_query_of_a_transaction_stops_at_its_timeout():
     db = people(None)
     with pytest.raises(grafeo.GrafeoError) as on_database:
-        db.execute(COUNT, timeout=1e-6)
+        db.execute(SLOW, timeout=1e-6)
     tx = db.begin_transaction()
     with pytest.raises(grafeo.GrafeoError) as in_transaction:
-        tx.execute(COUNT, timeout=1e-6)
+        tx.execute(SLOW, timeout=1e-6)
     tx.rollback()
     assert type(in_transaction.value) is type(on_database.value)
     assert in_transaction.value.gql_status == on_database.value.gql_status
@@ -37,7 +39,7 @@ def test_a_timeout_is_for_one_query_and_the_next_has_the_databases():
     assert count(tx.execute(COUNT, timeout=math.inf)) == [[1]]
     assert count(tx.execute(COUNT, None, timeout=60)) == [[1]]
     with pytest.raises(grafeo.GrafeoError, match="GRAFEO-Q003"):
-        tx.execute(COUNT)
+        tx.execute(SLOW)
     tx.rollback()
 
 
@@ -45,7 +47,7 @@ def test_a_timeout_of_none_keeps_the_databases():
     db = people(1e-6)
     tx = db.begin_transaction()
     with pytest.raises(grafeo.GrafeoError, match="GRAFEO-Q003"):
-        tx.execute(COUNT, timeout=None)
+        tx.execute(SLOW, timeout=None)
     tx.rollback()
 
 

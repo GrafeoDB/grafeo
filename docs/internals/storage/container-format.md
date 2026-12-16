@@ -185,7 +185,7 @@ block.
 | Value | Name | Version | Description |
 |-------|------|---------|-------------|
 | 1 | `CATALOG` | 2 | Schema definitions, index definitions and index names, as [records](#catalog-records) |
-| 2 | `LPG_STORE` | 4 | Nodes, edges, properties, named graphs, and the nodes' adjacency (version 3 is read to migrate it, see below) |
+| 2 | `LPG_STORE` | 5 | Nodes, edges, properties, named graphs, and the nodes' adjacency (version 4, which 0.6.0 to 0.6.3 write, is read too, and version 3 to migrate it, see below) |
 | 3 | `RDF_STORE` | 4 | RDF triples, named graphs, their term table |
 | 4 | `COMPACT_STORE` | - | Reserved, never written: the columnar base that `compact()` of 0.5.40 to 0.5.44 wrote to a 0.5.x file, which an open folds into the LPG store |
 | 5 | `OVERLAY_DELETIONS` | - | Reserved, never written: the base nodes and edges deleted after that `compact()` (0.5.42 to 0.5.44), as `COMPACT_STORE` |
@@ -201,10 +201,10 @@ block.
 - 10-19: Index sections (derived, can be rebuilt from data)
 - 20+: Acceleration structures
 
-**Versions.** The version is the one 0.6.0 writes (`VECTOR_STORE`: the one
-0.6.4 writes), in the `section_version` byte of every directory entry of the
-section. A reader accepts its section's
-version and refuses any other, naming the section and both versions (for a
+**Versions.** The version is the one 0.6.0 writes (`LPG_STORE` and
+`VECTOR_STORE`: the one 0.6.4 writes), in the `section_version` byte of every
+directory entry of the section. A reader accepts its section's
+version (`LPG_STORE` also 4, and 3 to migrate it) and refuses any other, naming the section and both versions (for a
 derived section that means building it from the data, see below). The one
 exception is a section stored as one raw chunk (see [Chunks](#chunks)), which
 holds 0.5.x bytes and is read by the 0.5.x reader of its section, whatever its

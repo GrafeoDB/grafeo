@@ -265,11 +265,12 @@ The feed is experimental: new in 0.6.4, its calls and the position's token may
 change in a patch release until it is stable.
 
 While change data capture is on, the WAL holds records that 0.6.3 does not
-read. After a clean close, 0.6.3 opens the database, since the closing
-checkpoint holds every commit; it then removes the WAL the feed kept. After a
-crash, or any stop without a clean close, 0.6.3 refuses the WAL: open and close
-the database once with 0.6.4 first. When the WAL is gone at an open (0.6.3
-removed it, or something outside did) while the setting is stored on, the feed
+read, and the database file has the layout of 0.6.4, which 0.6.3 refuses as
+well (see [Upgrading](../get-started/upgrading/0.6.md#064-a-file-064-has-written-needs-064)).
+The way back to 0.6.3 is the copy 0.6.4 kept of the file before it first wrote
+to it, `<name>.grafeo.pre-0.6.4`, which holds no change made since and no feed.
+When the WAL is gone at an open (something outside the database removed it)
+while the setting is stored on, the feed
 starts again at the file's checkpoint, and the commits not yet acknowledged
 before are not in it. The first read then fails with
 [`GRAFEO-S006`](error-codes.md#storage-s), naming the first commit still in the

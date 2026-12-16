@@ -531,8 +531,9 @@ pub enum OpenWarning {
     },
     /// The database holds `used` bytes, past its memory limit of `limit`:
     /// reads work, and writes that need memory fail with `GRAFEO-S001`
-    /// until the limit is raised. An open never refuses (what the file and
-    /// the WAL hold is loaded whole).
+    /// until the limit is raised. An open never refuses; it counts what it
+    /// holds once done (a replayed WAL, a file it read whole), not what it
+    /// left in the file.
     OverMemoryLimit {
         /// The bytes the database holds after the open.
         used: u64,

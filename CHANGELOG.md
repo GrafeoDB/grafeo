@@ -94,6 +94,7 @@ Performance and memory release, in progress (this section lists what has landed 
 - **A document's blank nodes are new nodes on every load, in N-Triples too**: `load_rdf`, `load_rdf_into` and `load_rdf_text`, in Rust and Python, store an N-Triples document's blank nodes under labels of their own, as Turtle loads did, so `_:alix` in two loads or in a load and a stored triple names two nodes. A loaded blank node is found by a query, not by the label written in the document.
 - **SPARQL's `STRLANG()` with a malformed language tag is unbound**: `STRLANG("x", "a b")` gave a literal whose tag no loader reads back (SPARQL 1.1, 17.4.2.11).
 - **Cypher writes temporals as openCypher does**: `toString()` leaves out seconds that are zero, with their fraction (`12:00`, `2024-03-15T10:00+01:00`), and puts the sign on each part of a duration (`PT-1M-0.5S`, `P-1DT-2H`), as java.time and the openCypher TCK write them; it wrote `12:00:00` and `-PT1M0.5S`. GQL and SQL/PGQ are unchanged.
+- **`MEMORY_LIMIT_PASSED` counts what an open holds** ([#713](https://github.com/GrafeoDB/grafeo/issues/713)): an open that leaves a file's data on disk no longer lists the warning, where 0.6.3 listed it for every file larger than the limit; it comes when the open replays a log past the limit or holds more than the limit once done.
 
 ### Performance
 

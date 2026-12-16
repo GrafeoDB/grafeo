@@ -538,6 +538,28 @@ fn a_database_over_its_limit_opens_and_reads() {
     db.close().unwrap();
 }
 
+/// What a clean open holds before it reads a row passes a 1 KiB limit: the bindings' positive
+/// warning cases rest on this, so it is pinned here.
+#[test]
+fn a_clean_open_holds_more_than_one_kib_and_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("amsterdam.grafeo");
+    let db = GrafeoDB::open(&path).unwrap();
+    db.execute("UNWIND range(1, 100) AS i INSERT (:Fill {i: i})")
+        .unwrap();
+    db.close().unwrap();
+    drop(db);
+    let db = GrafeoDB::with_config(Config::persistent(&path).with_memory_limit(1_024)).unwrap();
+    let (used, limit) = over_the_limit_warning(&db).expect("the open passes a 1 KiB limit");
+    assert_eq!(limit, 1_024);
+    assert!(
+        used >= 4_096,
+        "at least one grant floor is held, got {used}"
+    );
+    assert_eq!(count(&db, "Fill"), 100, "reads work under a 1 KiB limit");
+    db.close().unwrap();
+}
+
 /// WAL replay restores committed data whatever the limit: the open succeeds with the warning,
 /// reads work, and the first write that needs memory is refused.
 #[test]

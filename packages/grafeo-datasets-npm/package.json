@@ -70,8 +70,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "prepack": "node ../../datasets/tools/stage.mjs",
-    "test": "node --test \"test/*.test.mjs\""
+    "prepack": "node ../../datasets/tools/stage.ts",
+    "test": "node --test \"test/*.test.ts\""
   },
   "engines": {
     "node": ">=20"

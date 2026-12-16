@@ -1,4 +1,4 @@
-// Usage: node datasets/tools/set-version.mjs <version> [--root <repo root>]
+// Usage: node datasets/tools/set-version.ts <version> [--root <repo root>]
 // Sets the version of every dataset package, editing only the version field.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -7,20 +7,27 @@ import { fileURLToPath } from 'node:url';
 const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/;
 
 /** Replaces the first `"version": "..."` line, keeping the rest of the file as it is. */
-const updateJsonVersion = (text, version) => text.replace(/("version":\s*")[^"]*(")/, `$1${version}$2`);
+const updateJsonVersion = (text: string, version: string): string => text.replace(/("version":\s*")[^"]*(")/, `$1${version}$2`);
 
 /** Replaces the `version = "..."` line and the `grafeo>=` floor of the extra in pyproject.toml. */
-const updatePyproject = (text, version) =>
+const updatePyproject = (text: string, version: string): string =>
   text.replace(/^(version = ")[^"]*(")/m, `$1${version}$2`).replace(/("grafeo>=)[^"]*(")/, `$1${version}$2`);
 
 /** Replaces the `__version__ = "..."` line. */
-const updatePyInit = (text, version) => text.replace(/^(__version__ = ")[^"]*(")/m, `$1${version}$2`);
+const updatePyInit = (text: string, version: string): string => text.replace(/^(__version__ = ")[^"]*(")/m, `$1${version}$2`);
+
+/** A file that carries the version, how to rewrite it, and what it must hold first. */
+interface Target {
+  file: string;
+  update: (text: string, version: string) => string;
+  required: [RegExp, string][];
+}
 
 /**
  * One entry per file that carries the version. Add a package here.
  * `required` lists what must be in the file before it is rewritten, as [pattern, name] pairs.
  */
-export const TARGETS = [
+export const TARGETS: Target[] = [
   {
     file: 'packages/grafeo-datasets-npm/package.json',
     update: updateJsonVersion,
@@ -41,7 +48,7 @@ export const TARGETS = [
   },
 ];
 
-export function setVersion(root, version) {
+export function setVersion(root: string, version: string): void {
   if (!VERSION.test(version)) throw new Error(`Version must be X.Y.Z or X.Y.Z-pre, got "${version}"`);
   // Check every target first, so a failure leaves nothing partly updated.
   const texts = TARGETS.map(({ file, required }) => {
@@ -67,7 +74,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     setVersion(root, version);
   } catch (error) {
-    console.error(error.message);
+    console.error((error as Error).message);
     process.exit(1);
   }
 }

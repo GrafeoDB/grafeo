@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const stage = join(here, '..', 'stage.mjs');
+const stage = join(here, '..', 'stage.ts');
 const derived = join(here, '..', '..', 'silicon-valley', 'derived');
 
 test('stage keeps U+2028 and U+2029 in text intact', async () => {

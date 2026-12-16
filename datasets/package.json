@@ -3,12 +3,12 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18"
   },
   "scripts": {
-    "build": "node tools/build.mjs",
-    "check": "node tools/build.mjs --check",
-    "embed": "node tools/embed.mjs",
+    "build": "node tools/build.ts",
+    "check": "node tools/build.ts --check",
+    "embed": "node tools/embed.ts",
     "test": "node --test"
   },
   "devDependencies": {

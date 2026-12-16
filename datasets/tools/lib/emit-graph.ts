@@ -1,10 +1,10 @@
-import { compareEdges, compareNodes, sortedProps } from './sort.mjs';
+import { compareEdges, compareNodes, sortedProps } from './sort.ts';
+import type { Source } from './model.ts';
 
 /**
  * The graph as the npm package ships it: sorted, `props` always present with sorted keys.
- * @param {import('./validate.mjs').Source} source
  */
-export function emitGraph(source) {
+export function emitGraph(source: Source) {
   return {
     name: source.name,
     nodes: [...source.nodes].sort(compareNodes).map((n) => ({

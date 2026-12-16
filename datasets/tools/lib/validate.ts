@@ -1,18 +1,14 @@
-import { EDGE_DATE_FIELDS, EDGE_TYPES, LABELS, NODE_DATE_FIELDS } from './model.mjs';
+import { EDGE_DATE_FIELDS, EDGE_TYPES, LABELS, NODE_DATE_FIELDS } from './model.ts';
+import type { Source } from './model.ts';
 
-/**
- * @typedef {Record<string, string|number|boolean>} Props
- * @typedef {{key: string, label: string, name: string, description: string, props?: Props}} SourceNode
- * @typedef {{type: string, source: string, target: string, props?: Props}} SourceEdge
- * @typedef {{name: string, nodes: SourceNode[], edges: SourceEdge[]}} Source
- */
+export type { Props, Source, SourceEdge, SourceNode } from './model.ts';
 
 const KEBAB = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const DATE = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/;
 const ABBREVIATIONS = ['inc', 'ltd', 'co', 'corp', 'mr', 'mrs', 'ms', 'dr', 'st', 'vs', 'jr', 'sr', 'etc'];
 
 /** Whether `s` is a real `YYYY-MM` or `YYYY-MM-DD` date. */
-function isValidDate(s) {
+function isValidDate(s: unknown): s is string {
   const m = typeof s === 'string' ? DATE.exec(s) : null;
   if (!m) return false;
   const year = Number(m[1]);
@@ -23,15 +19,15 @@ function isValidDate(s) {
 }
 
 /** C0 controls other than tab, LF and CR, plus DEL, NEL, LS and PS: they break one statement per line. */
-const isBadChar = (ch) => {
-  const c = ch.codePointAt(0);
+const isBadChar = (ch: string): boolean => {
+  const c = ch.codePointAt(0) ?? 0;
   return (c < 32 && c !== 9 && c !== 10 && c !== 13) || c === 127 || c === 133 || c === 8232 || c === 8233;
 };
-const hasBadChar = (s) => [...s].some(isBadChar);
+const hasBadChar = (s: string): boolean => [...s].some(isBadChar);
 
 /** Problems in the string and number values of `values`, a map of field name to value. */
-function checkValues(id, values) {
-  const problems = [];
+function checkValues(id: string, values: Record<string, unknown>): string[] {
+  const problems: string[] = [];
   for (const [field, value] of Object.entries(values)) {
     if (typeof value === 'string' && hasBadChar(value)) {
       problems.push(`${id}: control character in ${field}`);
@@ -43,14 +39,14 @@ function checkValues(id, values) {
 }
 
 /** Compare two valid dates by their first day; a month stands for its first day. */
-export function compareDates(a, b) {
-  const first = (s) => (s.length === 7 ? `${s}-01` : s);
+export function compareDates(a: string, b: string): number {
+  const first = (s: string): string => (s.length === 7 ? `${s}-01` : s);
   const [x, y] = [first(a), first(b)];
   return x < y ? -1 : x > y ? 1 : 0;
 }
 
 /** Number of sentence ends in `text`, not counting known abbreviations. */
-function sentenceCount(text) {
+function sentenceCount(text: string): number {
   let count = 0;
   for (const m of text.matchAll(/[.!?](\s|$)/g)) {
     const word = /([A-Za-z]+)$/.exec(text.slice(0, m.index));
@@ -60,14 +56,10 @@ function sentenceCount(text) {
   return count;
 }
 
-/**
- * Check a source; returns the problems, empty when valid.
- * @param {Source} source
- * @returns {string[]}
- */
-export function validate(source) {
-  const problems = [];
-  const labels = new Map();
+/** Check a source; returns the problems, empty when valid. */
+export function validate(source: Source): string[] {
+  const problems: string[] = [];
+  const labels = new Map<string, string>();
 
   for (const node of source.nodes ?? []) {
     const id = `node "${node.key}"`;
@@ -97,14 +89,14 @@ export function validate(source) {
     const id = `edge ${edge.type} ${edge.source} -> ${edge.target}`;
     const spec = EDGE_TYPES[edge.type];
     if (!spec) problems.push(`${id}: unknown edge type ${edge.type}`);
-    const ends = [
+    const ends: [string, string, string[] | undefined][] = [
       ['source', edge.source, spec?.from],
       ['target', edge.target, spec?.to],
     ];
     for (const [end, key, allowed] of ends) {
       if (!labels.has(key)) {
         problems.push(`${id}: edge end missing: ${key}`);
-      } else if (allowed && !allowed.includes(labels.get(key))) {
+      } else if (allowed && !allowed.includes(labels.get(key) ?? '')) {
         problems.push(
           `${id}: edge end has the wrong label: ${end} ${key} is ${labels.get(key)}, expected ${allowed.join(' or ')}`,
         );
@@ -124,7 +116,7 @@ export function validate(source) {
         datesOk = false;
       }
     }
-    if (datesOk && props.from !== undefined && props.to !== undefined && compareDates(props.from, props.to) > 0) {
+    if (datesOk && typeof props.from === 'string' && typeof props.to === 'string' && compareDates(props.from, props.to) > 0) {
       problems.push(`${id}: from after to: ${props.from} > ${props.to}`);
     }
   }

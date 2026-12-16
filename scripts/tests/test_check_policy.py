@@ -2460,3 +2460,82 @@ def test_t9_a_gtest_xfail_with_passes_in_still_names_its_spec_and_issue(
     assert t9_found(tmp_path, files) == [
         (gtest, t9_line(T9_PASSES_IN, "name: a_lift_without_its_issue", "xfail:"))
     ]
+
+
+T15_INCLUDE = ["datasets/tools/**/*.ts", "packages/grafeo-datasets-npm/test/**/*.ts"]
+
+
+def t15_found(files: list[str], include: list[str] = T15_INCLUDE) -> list[str]:
+    return [
+        f.path
+        for f in check_policy.javascript_findings(files, include)
+        if f.rule == "T15"
+    ]
+
+
+def test_t15_typescript_and_the_files_that_stay_javascript_report_nothing() -> None:
+    files = [
+        "datasets/tools/build.ts",
+        "datasets/tools/lib/model.ts",
+        "packages/grafeo-datasets-npm/test/package.test.ts",
+        "crates/bindings/node/index.js",
+        "crates/bindings/wasm/grafeo_wasm.js",
+        "docs/javascripts/mathjax.js",
+    ]
+    assert t15_found(files) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "datasets/tools/new-tool.mjs",
+        "scripts/helper.js",
+        "crates/bindings/node/lib/util.cjs",
+        "site/app.jsx",
+    ],
+)
+def test_t15_a_new_javascript_file_is_a_finding(path: str) -> None:
+    assert t15_found([path, "datasets/tools/build.ts"]) == [path]
+
+
+def test_t15_a_file_that_stays_javascript_is_named_exactly() -> None:
+    # A neighbour of an allowed file, or the allowed name in another folder, is new JavaScript.
+    files = ["crates/bindings/node/index2.js", "packages/other/bin/grafeo.js"]
+    assert t15_found(files) == files
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "scripts/tool.ts",
+        "tests/spec/runners/node/parser.ts",
+        "datasets/tool.ts",
+        "packages/grafeo-datasets-npm/src/index.mts",
+        "datasets/tools/old.cts",
+    ],
+)
+def test_t15_typescript_outside_the_tsconfig_include_is_a_finding(path: str) -> None:
+    # A converted folder that the type check does not cover would never be type-checked.
+    assert t15_found([path, "datasets/tools/build.ts"]) == [path]
+
+
+def test_t15_a_declaration_file_needs_no_include() -> None:
+    files = ["crates/bindings/node/index.d.ts", "crates/bindings/wasm/grafeo_wasm.d.ts"]
+    assert t15_found(files) == []
+
+
+def test_t15_a_double_star_matches_no_folder_and_a_star_stays_in_one() -> None:
+    include = ["a/**/*.ts", "b/*.ts"]
+    assert t15_found(["a/x.ts", "a/b/c/x.ts", "b/x.ts", "b/c/x.ts"], include) == [
+        "b/c/x.ts"
+    ]
+
+
+def test_t15_the_repository_has_no_javascript_outside_the_list() -> None:
+    root = SCRIPT.parents[1]
+    files = subprocess.run(
+        ["git", "ls-files"], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.splitlines()
+    include = check_policy.tsconfig_include(root)
+    assert include, "tsconfig.json includes nothing"
+    assert t15_found(files, include) == []

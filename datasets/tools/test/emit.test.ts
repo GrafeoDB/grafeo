@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { emitCypher } from '../lib/emit-cypher.mjs';
-import { emitGql } from '../lib/emit-gql.mjs';
-import { emitGraph } from '../lib/emit-graph.mjs';
-import { emitTimeline } from '../lib/emit-timeline.mjs';
+import { emitCypher } from '../lib/emit-cypher.ts';
+import { emitGql } from '../lib/emit-gql.ts';
+import { emitGraph } from '../lib/emit-graph.ts';
+import { emitTimeline } from '../lib/emit-timeline.ts';
+import type { Props, Source } from '../lib/model.ts';
 
-const source = () => ({
+const source = (): Source => ({
   name: 'fixture',
   nodes: [
     { key: 'richard-hendricks', label: 'Person', name: 'Richard Hendricks', description: 'A founder.' },
@@ -26,7 +27,7 @@ test('gql node statement', () => {
 });
 
 test('gql edge statement with a month date', () => {
-  const line = emitGql(source()).find((l) => l.includes('WORKS_AT'));
+  const line = emitGql(source()).find((l) => l.includes('WORKS_AT'))!;
   assert.equal(
     line,
     "MATCH (a:Person {key: 'richard-hendricks'}), (b:Company {key: 'pied-piper'}) INSERT (a)-[:WORKS_AT {role: 'CEO', from: DATE '2014-03-01', from_precision: 'month', to: DATE '2014-03-15'}]->(b)",
@@ -40,12 +41,12 @@ test('month-only date gets a precision property', () => {
 });
 
 test('a day date gets none', () => {
-  const line = emitGql(source()).find((l) => l.includes('WORKS_AT'));
+  const line = emitGql(source()).find((l) => l.includes('WORKS_AT'))!;
   assert.ok(!line.includes('to_precision'));
 });
 
 test('quotes and backslashes are escaped', () => {
-  const line = emitGql(source()).find((l) => l.includes('erlich-bachman') && l.startsWith('INSERT'));
+  const line = emitGql(source()).find((l) => l.includes('erlich-bachman') && l.startsWith('INSERT'))!;
   assert.ok(line.includes(String.raw`description: 'Erlich\'s "palapa" \\ test'`), line);
 });
 
@@ -53,19 +54,19 @@ test('newlines and carriage returns are escaped, numbers and booleans are bare',
   const s = source();
   s.nodes[0].description = 'a\nb\rc';
   s.nodes[0].props = { weissman_score: 5.2, flag: true };
-  const line = emitGql(s).find((l) => l.startsWith('INSERT (:Person {key: \'richard'));
+  const line = emitGql(s).find((l) => l.startsWith('INSERT (:Person {key: \'richard'))!;
   assert.ok(line.includes(String.raw`'a\nb\rc'`));
   assert.ok(line.includes('flag: true, weissman_score: 5.2e0'));
-  const cy = emitCypher(s).find((l) => l.startsWith("CREATE (:Person {key: 'richard"));
+  const cy = emitCypher(s).find((l) => l.startsWith("CREATE (:Person {key: 'richard"))!;
   assert.ok(cy.includes('flag: true, weissman_score: 5.2e0'));
 });
 
 test('a float property is a float literal even when it is a whole number', () => {
   const s = source();
   s.nodes[0].props = { weissman_score: 3, tier: 3 };
-  const line = emitGql(s).find((l) => l.startsWith("INSERT (:Person {key: 'richard"));
+  const line = emitGql(s).find((l) => l.startsWith("INSERT (:Person {key: 'richard"))!;
   assert.ok(line.includes('tier: 3, weissman_score: 3e0'), line);
-  const cy = emitCypher(s).find((l) => l.startsWith("CREATE (:Person {key: 'richard"));
+  const cy = emitCypher(s).find((l) => l.startsWith("CREATE (:Person {key: 'richard"))!;
   assert.ok(cy.includes('tier: 3, weissman_score: 3e0'), cy);
 });
 
@@ -73,8 +74,8 @@ test('cypher uses CREATE and date()', () => {
   const lines = emitCypher(source());
   assert.ok(lines.every((l) => !l.includes('INSERT') && !l.endsWith(';')));
   assert.ok(lines[0].startsWith('CREATE (:'));
-  assert.ok(lines.find((l) => l.includes('WORKS_AT')).includes("from: date('2014-03-01')"));
-  assert.ok(lines.find((l) => l.includes('WORKS_AT')).includes('CREATE (a)-[:WORKS_AT'));
+  assert.ok(lines.find((l) => l.includes('WORKS_AT'))!.includes("from: date('2014-03-01')"));
+  assert.ok(lines.find((l) => l.includes('WORKS_AT'))!.includes('CREATE (a)-[:WORKS_AT'));
 });
 
 test('nodes come before edges', () => {
@@ -128,7 +129,7 @@ test('timeline keeps a fact with only a to date, without from', () => {
 
 test('timeline sorts by from (month by first day), a to-only fact by its to, then subject', () => {
   const s = source();
-  const e = (subject, props) => ({ type: 'WORKS_AT', source: subject, target: 'pied-piper', props });
+  const e = (subject: string, props: Props) => ({ type: 'WORKS_AT', source: subject, target: 'pied-piper', props });
   s.edges = [
     e('zed', { from: '2014-05-01' }),
     e('amy', { from: '2014-05-01' }),
@@ -159,14 +160,14 @@ test('cypher edge statement is exact', () => {
 test('tabs are escaped', () => {
   const s = source();
   s.nodes[0].description = 'a\tb';
-  const line = emitGql(s).find((l) => l.includes("'richard-hendricks', name"));
+  const line = emitGql(s).find((l) => l.includes("'richard-hendricks', name"))!;
   assert.ok(line.includes(String.raw`'a\tb'`), line);
 });
 
 test('to_precision follows a month-only to', () => {
   const s = source();
   s.edges[0].props = { role: 'CEO', from: '2014-03-01', to: '2014-05' };
-  const line = emitGql(s).find((l) => l.includes('WORKS_AT'));
+  const line = emitGql(s).find((l) => l.includes('WORKS_AT'))!;
   assert.ok(line.includes("from: DATE '2014-03-01', to: DATE '2014-05-01', to_precision: 'month'}"), line);
   assert.ok(!line.includes('from_precision'));
 });
@@ -190,7 +191,7 @@ test('graph props are written with sorted keys', () => {
   t.nodes[1].props = { born_as: 'y', title: 'x', founded: '2014-04' };
   t.edges[0].props = { from: '2014-03', role: 'CEO', to: '2014-03-15' };
   assert.equal(JSON.stringify(emitGraph(t)), JSON.stringify(a));
-  assert.deepEqual(Object.keys(a.nodes.find((n) => n.key === 'pied-piper').props), ['born_as', 'founded', 'title']);
+  assert.deepEqual(Object.keys(a.nodes.find((n) => n.key === 'pied-piper')!.props), ['born_as', 'founded', 'title']);
 });
 
 test('an edge end that is not a node throws a clear error', () => {

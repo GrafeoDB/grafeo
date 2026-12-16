@@ -4,8 +4,10 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test } from 'node:test';
-import { f32Literal, floatLiteral, numberLiteral } from '../lib/numbers.mjs';
+import { test, type TestContext } from 'node:test';
+import type { emitGraph } from '../lib/emit-graph.ts';
+import type { Source } from '../lib/model.ts';
+import { f32Literal, floatLiteral, numberLiteral } from '../lib/numbers.ts';
 import {
   DIMENSION,
   DTYPE,
@@ -18,14 +20,15 @@ import {
   reusable,
   sha256,
   vectorProblems,
-} from '../lib/vectors.mjs';
+  type VectorsMeta,
+} from '../lib/vectors.ts';
 
 const datasets = fileURLToPath(new URL('../..', import.meta.url));
 const derived = join(datasets, 'silicon-valley', 'derived');
-const graph = JSON.parse(readFileSync(join(derived, 'graph.json'), 'utf8'));
+const graph = JSON.parse(readFileSync(join(derived, 'graph.json'), 'utf8')) as ReturnType<typeof emitGraph>;
 const queries = JSON.parse(readFileSync(join(datasets, 'tests', 'fixtures', 'vector-queries.json'), 'utf8'));
 const vectors = readVectors(derived);
-const row = (i) => vectors.data.subarray(i * DIMENSION, (i + 1) * DIMENSION);
+const row = (i: number) => vectors.data.subarray(i * DIMENSION, (i + 1) * DIMENSION);
 
 test('vectors.json lists every node once, in graph order', () => {
   assert.deepEqual(vectors.keys, graph.nodes.map((n) => n.key));
@@ -33,7 +36,7 @@ test('vectors.json lists every node once, in graph order', () => {
   assert.equal(vectors.dimension, 384);
   assert.equal(vectors.model, 'Xenova/all-MiniLM-L6-v2');
   assert.equal(vectors.data.length, graph.nodes.length * 384);
-  const meta = JSON.parse(readFileSync(join(derived, 'vectors.json'), 'utf8'));
+  const meta = JSON.parse(readFileSync(join(derived, 'vectors.json'), 'utf8')) as VectorsMeta;
   assert.equal(meta.dtype, 'q8');
   assert.equal(vectors.dtype, 'q8');
   assert.deepEqual(meta.nodes.map((n) => n.offset), graph.nodes.map((_, i) => i * 384));
@@ -78,7 +81,7 @@ test('the vectors GQL has plain statements, embeddings and one index per label',
   const out = emitGqlWithVectors(source, small);
   assert.equal(out.length, 2 + 2 + new Set(source.nodes.map((n) => n.label)).size);
   assert.match(out[2], /^MATCH \(n:\w+ \{key: '[a-z-]+'\}\) SET n\.embedding = vector\(\[-?\d(?:\.\d+)?e-?\d+(?:, -?\d(?:\.\d+)?e-?\d+){383}\]\)$/);
-  assert.match(out.at(-1), /^CREATE VECTOR INDEX sv_\w+_description ON :\w+\(embedding\) DIMENSION 384 METRIC 'cosine'$/);
+  assert.match(out.at(-1)!, /^CREATE VECTOR INDEX sv_\w+_description ON :\w+\(embedding\) DIMENSION 384 METRIC 'cosine'$/);
 });
 
 test('build --check fails when a description changed after embedding', (t) => {
@@ -89,7 +92,7 @@ test('build --check fails when a description changed after embedding', (t) => {
   const source = JSON.parse(readFileSync(path, 'utf8'));
   source.nodes[0].description += ' Changed.';
   writeFileSync(path, JSON.stringify(source));
-  const build = fileURLToPath(new URL('../build.mjs', import.meta.url));
+  const build = fileURLToPath(new URL('../build.ts', import.meta.url));
   const r = spawnSync(process.execPath, [build, '--check', '--source', path, '--out', join(dir, 'derived')], { encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /npm run embed/);
@@ -122,20 +125,20 @@ test('f32 bytes are little-endian', () => {
   assert.deepEqual([...f32Bytes(Float32Array.of(1))], [0, 0, 0x80, 0x3f]);
 });
 
-function tempDerived(t) {
+function tempDerived(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'ds-vec-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   cpSync(join(datasets, 'silicon-valley'), dir, { recursive: true });
   return { dir, out: join(dir, 'derived'), path: join(dir, 'source.json') };
 }
-const readSource = (path) => JSON.parse(readFileSync(path, 'utf8'));
-const editMeta = (out, fn) => {
+const readSource = (path: string): Source => JSON.parse(readFileSync(path, 'utf8'));
+const editMeta = (out: string, fn: (meta: VectorsMeta) => void) => {
   const p = join(out, 'vectors.json');
   const meta = JSON.parse(readFileSync(p, 'utf8'));
   fn(meta);
   writeFileSync(p, JSON.stringify(meta));
 };
-const buildCli = fileURLToPath(new URL('../build.mjs', import.meta.url));
+const buildCli = fileURLToPath(new URL('../build.ts', import.meta.url));
 
 test('a truncated vectors.f32 is rejected, naming npm run embed', (t) => {
   const { out, path } = tempDerived(t);

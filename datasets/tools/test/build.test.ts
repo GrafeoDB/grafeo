@@ -4,11 +4,11 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 
-const build = fileURLToPath(new URL('../build.mjs', import.meta.url));
+const build = fileURLToPath(new URL('../build.ts', import.meta.url));
 
-function run(t, name, setup) {
+function run(t: TestContext, name: string, setup: (path: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'ds-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, name);

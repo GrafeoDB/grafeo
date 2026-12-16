@@ -5,16 +5,16 @@
  */
 
 /** `1.5e-7`, never `1.5e+7`: the shortest digits of `text`, an exponent string from `toExponential`. */
-const tidy = (text) => text.replace('e+', 'e');
+const tidy = (text: string): string => text.replace('e+', 'e');
 
 /** The shortest exponent-form literal that parses back to the same double. */
-export function floatLiteral(x) {
+export function floatLiteral(x: number): string {
   if (!Number.isFinite(x)) throw new Error(`not a finite number: ${x}`);
   return tidy(x.toExponential());
 }
 
 /** The shortest exponent-form literal that parses back to the same float32. */
-export function f32Literal(x) {
+export function f32Literal(x: number): string {
   const f = Math.fround(x);
   if (!Number.isFinite(f)) throw new Error(`not a finite float32: ${x}`);
   for (let digits = 1; digits <= 9; digits++) {
@@ -25,4 +25,4 @@ export function f32Literal(x) {
 }
 
 /** A property number: integers stay plain unless their text has an exponent (1e21 and up); others are floats. */
-export const numberLiteral = (x) => (Number.isInteger(x) && !/e/i.test(String(x)) ? String(x) : floatLiteral(x));
+export const numberLiteral = (x: number): string => (Number.isInteger(x) && !/e/i.test(String(x)) ? String(x) : floatLiteral(x));

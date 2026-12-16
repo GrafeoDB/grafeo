@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { f32Literal } from './lib/numbers.mjs';
+import { f32Literal } from './lib/numbers.ts';
 import {
   DIMENSION,
   DTYPE,
@@ -14,7 +14,16 @@ import {
   readVectors,
   reusable,
   sha256,
-} from './lib/vectors.mjs';
+} from './lib/vectors.ts';
+import type { StoredVectors } from './lib/vectors.ts';
+import type { Tensor as OrtTensor } from 'onnxruntime-web';
+
+/** A query of `vector-queries.json`; `embed` fills in its vector. */
+interface Query {
+  text: string;
+  expect: unknown;
+  vector?: number[];
+}
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values } = parseArgs({
@@ -46,7 +55,7 @@ if (!files.includes('onnx/model_quantized.onnx') || files.some((f) => f.endsWith
   console.error(`Wrong model file: dtype ${DTYPE} resolves to ${files.filter((f) => f.endsWith('.onnx')).join(', ')}, expected onnx/model_quantized.onnx.`);
   process.exit(1);
 }
-const embed = async (text) => {
+const embed = async (text: string): Promise<Float32Array> => {
   const t = await extractor(text, { pooling: 'mean', normalize: true });
   const v = Float32Array.from(t.data);
   if (v.length !== DIMENSION) throw new Error(`expected ${DIMENSION} floats, got ${v.length}`);
@@ -58,7 +67,7 @@ const embed = async (text) => {
  * `text` with onnxruntime-web's WebAssembly backend, on the tokens transformers.js produces, so the stored
  * vectors can be compared with what a browser query gets.
  */
-async function embedInBrowserRuntime(text) {
+async function embedInBrowserRuntime(text: string): Promise<Float32Array> {
   const ort = await import('onnxruntime-web');
   ort.env.wasm.numThreads = 1;
   const session = await ort.InferenceSession.create(readFileSync(join(modelDir, MODEL, 'onnx', 'model_quantized.onnx')), {
@@ -66,16 +75,16 @@ async function embedInBrowserRuntime(text) {
   });
   const tokenizer = await AutoTokenizer.from_pretrained(MODEL);
   const ids = Array.from(tokenizer(text).input_ids.data, BigInt);
-  const tensor = (values) => new ort.Tensor('int64', BigInt64Array.from(values), [1, ids.length]);
+  const tensor = (values: bigint[]): OrtTensor => new ort.Tensor('int64', BigInt64Array.from(values), [1, ids.length]);
   const mask = ids.map(() => 1n);
-  const feeds = { input_ids: tensor(ids), attention_mask: tensor(mask) };
+  const feeds: Record<string, OrtTensor> = { input_ids: tensor(ids), attention_mask: tensor(mask) };
   if (session.inputNames.includes('token_type_ids')) feeds.token_type_ids = tensor(ids.map(() => 0n));
   const output = await session.run(feeds);
-  return meanPoolNormalized(output[session.outputNames[0]].data, mask, DIMENSION);
+  return meanPoolNormalized(output[session.outputNames[0]].data as Float32Array, mask, DIMENSION);
 }
 
 /** Exit when `cosine` is below 0.9999. */
-function selfCheck(name, score, failure) {
+function selfCheck(name: string, score: number, failure: string): void {
   console.log(`${name} (${JSON.stringify(queries[0].text)}): cosine ${score.toFixed(6)} to the committed vector.`);
   if (!(score >= 0.9999)) {
     console.error(`${name} failed: ${failure}`);
@@ -85,7 +94,7 @@ function selfCheck(name, score, failure) {
 
 // A committed reference vector must match a fresh embedding (this catches a wrong model or dtype) and the
 // browser runtime's embedding of the same text (this catches a runtime that drifts from the browser).
-const queries = JSON.parse(readFileSync(values.queries, 'utf8'));
+const queries = JSON.parse(readFileSync(values.queries, 'utf8')) as Query[];
 const reference = queries[0]?.vector;
 if (Array.isArray(reference) && reference.length === DIMENSION) {
   selfCheck(
@@ -102,10 +111,12 @@ if (Array.isArray(reference) && reference.length === DIMENSION) {
   console.log('Reference checks skipped: no committed query vector yet.');
 }
 
-const graph = JSON.parse(readFileSync(join(values.out, 'graph.json'), 'utf8'));
+const graph = JSON.parse(readFileSync(join(values.out, 'graph.json'), 'utf8')) as {
+  nodes: { key: string; description: string }[];
+};
 const nodes = graph.nodes;
 
-let old = null;
+let old: StoredVectors | null = null;
 if (existsSync(join(values.out, 'vectors.json')) && existsSync(join(values.out, 'vectors.f32'))) {
   try {
     old = readVectors(values.out);
@@ -114,7 +125,7 @@ if (existsSync(join(values.out, 'vectors.json')) && existsSync(join(values.out, 
       old = null;
     }
   } catch (err) {
-    console.warn(`Cannot read the stored vectors (${err.message}); embedding every node again.`);
+    console.warn(`Cannot read the stored vectors (${(err as Error).message}); embedding every node again.`);
     old = null;
   }
 }
@@ -124,7 +135,7 @@ let embedded = 0;
 for (const [i, n] of nodes.entries()) {
   const hash = sha256(n.description);
   const j = old ? old.keys.indexOf(n.key) : -1;
-  if (j >= 0 && old.hashes.get(n.key) === hash) {
+  if (old && j >= 0 && old.hashes.get(n.key) === hash) {
     data.set(old.data.subarray(j * DIMENSION, (j + 1) * DIMENSION), i * DIMENSION);
   } else {
     data.set(await embed(n.description), i * DIMENSION);
@@ -168,6 +179,6 @@ for (const q of queries) {
 }
 // Written with shortest float32 literals, one query per object.
 const text = `[\n${queries
-  .map((q) => `  {\n    "text": ${JSON.stringify(q.text)},\n    "expect": ${JSON.stringify(q.expect)},\n    "vector": [${q.vector.map((x) => f32Literal(x)).join(', ')}]\n  }`)
+  .map((q) => `  {\n    "text": ${JSON.stringify(q.text)},\n    "expect": ${JSON.stringify(q.expect)},\n    "vector": [${(q.vector as number[]).map((x) => f32Literal(x)).join(', ')}]\n  }`)
   .join(',\n')}\n]\n`;
 writeFileSync(values.queries, text, 'utf8');

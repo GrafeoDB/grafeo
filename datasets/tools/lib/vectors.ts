@@ -1,19 +1,39 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { emitGql } from './emit-gql.mjs';
-import { f32Literal } from './numbers.mjs';
-import { compareNodes } from './sort.mjs';
+import { emitGql } from './emit-gql.ts';
+import { f32Literal } from './numbers.ts';
+import { compareNodes } from './sort.ts';
+import type { Source } from './model.ts';
 
 export const MODEL = 'Xenova/all-MiniLM-L6-v2';
 export const DTYPE = 'q8';
 export const DIMENSION = 384;
 
+/** Stored vectors, as `readVectors` returns them: row `i` of `data` is the vector of `keys[i]`. */
+export interface StoredVectors {
+  model: string;
+  dtype: string | undefined;
+  dimension: number;
+  offsets?: number[];
+  keys: string[];
+  data: Float32Array;
+  hashes: Map<string, string>;
+}
+
+/** `vectors.json` as `embed` writes it. */
+export interface VectorsMeta {
+  model: string;
+  dtype?: string;
+  dimension: number;
+  nodes: { key: string; offset: number; sha256: string }[];
+}
+
 /** SHA-256 of a description, as lowercase hex. */
-export const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+export const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
 /** Cosine similarity of two equal-length number arrays. */
-export function cosine(a, b) {
+export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
   let dot = 0;
   let na = 0;
   let nb = 0;
@@ -26,19 +46,16 @@ export function cosine(a, b) {
 }
 
 /** Little-endian float32 bytes of a Float32Array, whatever the platform's byte order. */
-export function f32Bytes(data) {
+export function f32Bytes(data: Float32Array): Uint8Array {
   const buf = new Uint8Array(data.length * 4);
   const view = new DataView(buf.buffer);
   data.forEach((x, i) => view.setFloat32(i * 4, x, true));
   return buf;
 }
 
-/**
- * Read `vectors.json` and `vectors.f32` from a derived directory.
- * @returns {{model: string, dtype: string | undefined, dimension: number, keys: string[], data: Float32Array, hashes: Map<string, string>}}
- */
-export function readVectors(dir) {
-  const meta = JSON.parse(readFileSync(join(dir, 'vectors.json'), 'utf8'));
+/** Read `vectors.json` and `vectors.f32` from a derived directory. */
+export function readVectors(dir: string): StoredVectors {
+  const meta = JSON.parse(readFileSync(join(dir, 'vectors.json'), 'utf8')) as VectorsMeta;
   const bytes = readFileSync(join(dir, 'vectors.f32'));
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const data = new Float32Array(bytes.byteLength / 4);
@@ -55,13 +72,17 @@ export function readVectors(dir) {
 }
 
 /** Stored vectors are reused only when they come from this model at this dtype. */
-export const reusable = (stored) => stored.model === MODEL && stored.dtype === DTYPE;
+export const reusable = (stored: { model: string; dtype?: string | undefined }): boolean => stored.model === MODEL && stored.dtype === DTYPE;
 
 /**
  * Mean of the token rows of `hidden` (tokens x `dimension`, row-major) whose `mask` entry is 1, scaled to
  * unit length: the pipeline's `pooling: 'mean', normalize: true`.
  */
-export function meanPoolNormalized(hidden, mask, dimension) {
+export function meanPoolNormalized(
+  hidden: ArrayLike<number>,
+  mask: readonly (number | bigint)[],
+  dimension: number,
+): Float32Array {
   if (hidden.length !== mask.length * dimension) {
     throw new Error(`hidden state holds ${hidden.length} floats, expected ${mask.length} tokens x ${dimension}`);
   }
@@ -77,8 +98,8 @@ export function meanPoolNormalized(hidden, mask, dimension) {
 }
 
 /** Problems between a source and its stored vectors; each names `npm run embed`. */
-export function vectorProblems(source, vectors) {
-  const problems = [];
+export function vectorProblems(source: Source, vectors: StoredVectors): string[] {
+  const problems: string[] = [];
   if (vectors.dimension !== DIMENSION) {
     problems.push(`Stored dimension is ${vectors.dimension}, expected ${DIMENSION}. Run \`npm run embed\`.`);
   }
@@ -107,10 +128,10 @@ export function vectorProblems(source, vectors) {
 /**
  * Plain GQL statements, then one embedding per node, then one vector index per label.
  */
-export function emitGqlWithVectors(source, vectors) {
+export function emitGqlWithVectors(source: Source, vectors: StoredVectors): string[] {
   const index = new Map(vectors.keys.map((k, i) => [k, i]));
   const lines = emitGql(source);
-  const labels = new Set();
+  const labels = new Set<string>();
   for (const n of [...source.nodes].sort(compareNodes)) {
     const i = index.get(n.key);
     if (i === undefined) throw new Error(`no vector for node ${n.key}`);

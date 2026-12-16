@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { EDGE_TYPES } from '../lib/model.mjs';
-import { emitTurtle } from '../lib/emit-turtle.mjs';
+import { EDGE_TYPES, type Props, type Source } from '../lib/model.ts';
+import { emitTurtle } from '../lib/emit-turtle.ts';
 
-const source = () => ({
+const source = (): Source => ({
   name: 'fixture',
   nodes: [
     { key: 'richard-hendricks', label: 'Person', name: 'Richard Hendricks', description: 'A founder.' },
@@ -130,7 +130,7 @@ const QUALIFIED_CASES = [
 
 for (const [type, cls, fromRole, toRole] of QUALIFIED_CASES) {
   test(`${type} becomes ${cls}`, () => {
-    const prop = EDGE_TYPES[type].props.includes('date') ? { date: '2014-04-01' } : { from: '2014-04-01' };
+    const prop: Props = EDGE_TYPES[type].props.includes('date') ? { date: '2014-04-01' } : { from: '2014-04-01' };
     const s = { name: 'x', nodes: [], edges: [{ type, source: 'a-1', target: 'b-2', props: prop }] };
     const text = emitTurtle(s);
     const iri = `svr:${type.toLowerCase().replace(/_/g, '-')}-a-1-b-2-1`;

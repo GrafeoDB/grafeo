@@ -7,12 +7,12 @@ import { fileURLToPath } from 'node:url';
 
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const derived = join(pkgDir, '..', '..', 'datasets', 'silicon-valley', 'derived');
-const stage = join(pkgDir, '..', '..', 'datasets', 'tools', 'stage.mjs');
+const stage = join(pkgDir, '..', '..', 'datasets', 'tools', 'stage.ts');
 const manifest = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
 
 execFileSync(process.execPath, [stage], { cwd: pkgDir });
 
-const load = (sub) => import(`@grafeo-db/datasets${sub}`);
+const load = (sub: string) => import(`@grafeo-db/datasets${sub}`);
 
 test('root has nodes, edges and timeline', async () => {
   const { siliconValley } = await load('');
@@ -85,7 +85,7 @@ test('vectors decode to 384 floats per node and vectorOf finds middle-out', asyn
 });
 
 test('types exist for every export', () => {
-  for (const [name, entry] of Object.entries(manifest.exports)) {
+  for (const [name, entry] of Object.entries(manifest.exports as Record<string, { types: string; default: string }>)) {
     assert.ok(existsSync(join(pkgDir, entry.types)), `${name}: ${entry.types}`);
     assert.ok(existsSync(join(pkgDir, entry.default)), `${name}: ${entry.default}`);
   }
@@ -117,13 +117,13 @@ const expectedFiles = [
   'types/silicon-valley/vectors.d.ts',
 ].sort();
 
-const packedFiles = (extra) => {
+const packedFiles = (extra: string[]): string[] => {
   const out = execFileSync('npm', ['pack', '--dry-run', '--json', ...extra], {
     cwd: pkgDir,
     encoding: 'utf8',
     shell: process.platform === 'win32',
   });
-  return JSON.parse(out.slice(out.search(/^\[$/m))).at(0).files.map((f) => f.path).sort();
+  return JSON.parse(out.slice(out.search(/^\[$/m))).at(0).files.map((f: { path: string }) => f.path).sort();
 };
 
 test('packed files are exactly the expected set', () => {

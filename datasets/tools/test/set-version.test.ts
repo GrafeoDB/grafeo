@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const script = join(here, '..', 'set-version.mjs');
+const script = join(here, '..', 'set-version.ts');
 const repo = join(here, '..', '..', '..');
 const realManifest = join(repo, 'packages', 'grafeo-datasets-npm', 'package.json');
 const PY_FILES = ['pyproject.toml', 'grafeo_datasets/__init__.py'];
@@ -68,7 +68,7 @@ test('set-version without --root sets the version of the tree it sits in', () =>
   // As the release jobs run it: the root is found from the script's own place.
   const root = tempRoot();
   try {
-    const copy = join(root, 'datasets', 'tools', 'set-version.mjs');
+    const copy = join(root, 'datasets', 'tools', 'set-version.ts');
     mkdirSync(dirname(copy), { recursive: true });
     cpSync(script, copy);
     const r = spawnSync(process.execPath, [copy, '0.6.9'], { encoding: 'utf8' });
@@ -86,7 +86,7 @@ test('set-version prints a clean message when --root has no value', () => {
   const r = spawnSync(process.execPath, [script, '0.6.2', '--root'], { encoding: 'utf8' });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /--root needs a directory/);
-  assert.doesNotMatch(r.stderr, /at .*\.mjs/);
+  assert.doesNotMatch(r.stderr, /at .*\.ts/);
 });
 
 test('set-version rewrites the Python version, the grafeo extra and __version__ only', () => {

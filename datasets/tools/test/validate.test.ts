@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { compareDates, validate } from '../lib/validate.mjs';
+import { compareDates, validate, type Source, type SourceNode } from '../lib/validate.ts';
 
-const valid = () => JSON.parse(readFileSync(new URL('./fixtures/valid.json', import.meta.url), 'utf8'));
-const node = (key, label = 'Person', extra = {}) => ({ key, label, name: key, description: 'Fine.', ...extra });
+const valid = (): Source => JSON.parse(readFileSync(new URL('./fixtures/valid.json', import.meta.url), 'utf8'));
+const node = (key: string, label = 'Person', extra = {}) => ({ key, label, name: key, description: 'Fine.', ...extra });
 
 /** Assert that some problem mentions `text`. */
-function expectProblem(source, text) {
+function expectProblem(source: Source, text: string) {
   const problems = validate(source);
   assert.ok(problems.some((p) => p.includes(text)), `expected "${text}" in ${JSON.stringify(problems)}`);
 }
@@ -59,7 +59,7 @@ test('invalid date', () => {
     expectProblem(s, `invalid date in date: ${date}`);
   }
   const s = valid();
-  s.nodes[2].props.founded = 'soon';
+  s.nodes[2].props!.founded = 'soon';
   expectProblem(s, 'invalid date in founded');
 });
 
@@ -83,7 +83,7 @@ test('property not allowed on this edge type', () => {
 
 test('missing description', () => {
   const s = valid();
-  s.nodes.push({ key: 'x', label: 'Person', name: 'X' });
+  s.nodes.push({ key: 'x', label: 'Person', name: 'X' } as SourceNode);
   expectProblem(s, 'missing description');
 });
 
@@ -156,6 +156,6 @@ test('leap days', () => {
   const s = valid();
   s.edges.push({ type: 'FOUNDED', source: 'ann', target: 'acme', props: { date: '2016-02-29' } });
   assert.deepEqual(validate(s), []);
-  s.edges[3].props.date = '2015-02-29';
+  s.edges[3].props!.date = '2015-02-29';
   expectProblem(s, 'invalid date in date: 2015-02-29');
 });

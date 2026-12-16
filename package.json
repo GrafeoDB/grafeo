@@ -1,0 +1,12 @@
+{
+  "name": "grafeo-typecheck",
+  "private": true,
+  "description": "Type-checks the repository's TypeScript scripts and tests (tsc --noEmit); never published.",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "7.0.2"
+  }
+}

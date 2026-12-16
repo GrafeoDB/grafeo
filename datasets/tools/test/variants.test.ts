@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { emitLpgImport, emitRdfImport } from '../lib/emit-import.mjs';
-import { emitOwl, emitRdfs, vocabulary } from '../lib/emit-schema.mjs';
-import { dataTriples, emitTurtle } from '../lib/emit-turtle.mjs';
+import { emitLpgImport, emitRdfImport } from '../lib/emit-import.ts';
+import { emitOwl, emitRdfs, vocabulary } from '../lib/emit-schema.ts';
+import { dataTriples, emitTurtle } from '../lib/emit-turtle.ts';
+import type { Source } from '../lib/model.ts';
 
-const source = () => ({
+const source = (): Source => ({
   name: 'fixture',
   nodes: [
     { key: 'richard-hendricks', label: 'Person', name: 'Richard Hendricks', description: 'A founder.' },
@@ -23,7 +24,7 @@ const source = () => ({
 });
 
 /** The Turtle blocks of one subject in `text`, up to the blank line after it. */
-const blockOf = (text, subject) => {
+const blockOf = (text: string, subject: string) => {
   const start = text.indexOf(`\n${subject}\n`);
   assert.notEqual(start, -1, `no block for ${subject}`);
   return text.slice(start + 1, text.indexOf('\n\n', start + 1));
@@ -65,22 +66,22 @@ test('RDFS states a single domain, OWL a union of several', () => {
 test('the LPG payload links edges by index and tags dates', () => {
   const { nodes, edges } = emitLpgImport(source());
   assert.equal(nodes.length, 5);
-  const works = edges.find((e) => e.type === 'WORKS_AT');
+  const works = edges.find((e) => e.type === 'WORKS_AT')!;
   assert.equal(nodes[works.source].properties.key, 'richard-hendricks');
   assert.equal(nodes[works.target].properties.key, 'pied-piper');
   assert.deepEqual(works.properties, { role: 'CEO', from: { $date: '2014-03-01' }, from_precision: 'month' });
-  const pp = nodes.find((n) => n.properties.key === 'pied-piper');
+  const pp = nodes.find((n) => n.properties.key === 'pied-piper')!;
   assert.deepEqual(pp.labels, ['Company']);
   assert.deepEqual(pp.properties.founded, { $date: '2014-04-01' });
-  assert.equal(nodes.find((n) => n.properties.key === 'middle-out').properties.weissman_score, 5.2);
+  assert.equal(nodes.find((n) => n.properties.key === 'middle-out')!.properties.weissman_score, 5.2);
 });
 
 test('the LPG payload refuses values JSON would change', () => {
   const whole = source();
-  whole.nodes[3].props.weissman_score = 5;
+  whole.nodes[3].props!.weissman_score = 5;
   assert.throws(() => emitLpgImport(whole), /whole/);
   const big = source();
-  big.edges[1].props.amount_usd = 2 ** 53;
+  big.edges[1].props!.amount_usd = 2 ** 53;
   assert.throws(() => emitLpgImport(big), /2\^53/);
 });
 
@@ -88,7 +89,7 @@ test('the RDF payload is the Turtle data with full IRIs and datatypes', () => {
   const { triples } = emitRdfImport(source());
   assert.equal(triples.length, dataTriples(source()).length);
   const sv = 'https://docs.grafeo.dev/datasets/silicon-valley/vocab#';
-  const of = (predicate) => triples.filter((t) => t.predicate === `${sv}${predicate}`).map((t) => t.object);
+  const of = (predicate: string) => triples.filter((t) => t.predicate === `${sv}${predicate}`).map((t) => t.object);
   assert.deepEqual(of('weissmanScore'), [{ value: '5.2e0', datatype: 'http://www.w3.org/2001/XMLSchema#double' }]);
   assert.deepEqual(of('role'), [{ value: 'CEO' }]);
   assert.ok(of('knows').every((o) => typeof o === 'string' && o.startsWith('https://docs.grafeo.dev/')));

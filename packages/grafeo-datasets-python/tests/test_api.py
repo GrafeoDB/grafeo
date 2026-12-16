@@ -1,4 +1,4 @@
-"""Tests for grafeo_datasets.silicon_valley. Run after `node datasets/tools/stage.mjs`."""
+"""Tests for grafeo_datasets.silicon_valley. Run after `node datasets/tools/stage.ts`."""
 
 import importlib.util
 import json

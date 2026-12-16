@@ -1249,15 +1249,15 @@ jobs:
 
       - name: Check the derived files against the source
         if: steps.gate.outputs.run == 'true'
-        run: node datasets/tools/build.mjs --check
+        run: node datasets/tools/build.ts --check
 
       - name: Run the dataset tools tests
         if: steps.gate.outputs.run == 'true'
-        run: node --test "datasets/tools/test/*.test.mjs"
+        run: node --test "datasets/tools/test/*.test.ts"
 
       - name: Stage both packages
         if: steps.gate.outputs.run == 'true'
-        run: node datasets/tools/stage.mjs
+        run: node datasets/tools/stage.ts
 
       - name: Run the npm package tests
         if: steps.gate.outputs.run == 'true'
@@ -1804,6 +1804,28 @@ jobs:
           uv pip install --system pytest rdflib
           pytest scripts/tests -q
 
+  # The repository's TypeScript scripts and tests type-check under the root tsconfig.json
+  # (strict, no emit; Node runs the .ts files directly). The dataset tools are installed too,
+  # without their install scripts, for the embedder's types.
+  typescript:
+    name: TypeScript
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            datasets/package-lock.json
+      - name: Install TypeScript and the dataset tools
+        run: |
+          npm ci
+          npm ci --ignore-scripts --prefix datasets
+      - name: Type-check
+        run: npx tsc -p tsconfig.json
+
   # The one check to require on main and release/*: fails when any job it needs did not
   # succeed (failed, cancelled, or never got a runner). Skipped jobs pass (they skip when an earlier job already failed,
   # which fails this gate through that job). Coverage and benchmarks stay informational.
@@ -1842,6 +1864,7 @@ jobs:
       - msrv
       - typos
       - policy
+      - typescript
       - node-package
     runs-on: ubuntu-latest
     steps:

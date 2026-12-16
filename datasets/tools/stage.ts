@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const arg = (name) => {
+const arg = (name: string): string | undefined => {
   const at = process.argv.indexOf(name);
   return at === -1 ? undefined : process.argv[at + 1];
 };
@@ -35,20 +35,20 @@ const PYTHON_FILES = [
   'vectors.json',
 ];
 
-const read = (name) => readFileSync(join(derived, name));
-const text = (name) => read(name).toString('utf8');
-const json = (name) => JSON.parse(text(name));
+const read = (name: string): Buffer => readFileSync(join(derived, name));
+const text = (name: string): string => read(name).toString('utf8');
+const json = <T>(name: string): T => JSON.parse(text(name)) as T;
 // JSON string literals are valid ES2019, U+2028 and U+2029 included.
-const lit = (value) => JSON.stringify(value);
+const lit = (value: unknown): string => JSON.stringify(value);
 
-const out = (path, body) => {
+const out = (path: string, body: string): void => {
   const file = join(dist, path);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, body.replace(/\r\n/g, '\n'));
 };
 
 /** One text constant, exported whole and as statements (one per line). */
-const statementsModule = (name) =>
+const statementsModule = (name: string): string =>
   `const text = ${lit(text(name))};
 export default text;
 export const statements = text.split('\\n').filter((line) => line.trim() !== '');
@@ -56,7 +56,7 @@ export const statements = text.split('\\n').filter((line) => line.trim() !== '')
 
 rmSync(dist, { recursive: true, force: true });
 
-const graph = json('graph.json');
+const graph = json<{ name: string; nodes: unknown[]; edges: unknown[] }>('graph.json');
 out(
   'index.js',
   `export const siliconValley = ${lit({
@@ -76,7 +76,7 @@ out('silicon-valley/owl.js', `export default ${lit(text('silicon-valley.owl.ttl'
 out('silicon-valley/lpg-import.js', `export default ${lit(json('silicon-valley.lpg.json'))};\n`);
 out('silicon-valley/rdf-import.js', `export default ${lit(json('silicon-valley.rdf.json'))};\n`);
 
-const meta = json('vectors.json');
+const meta = json<{ model: string; dimension: number; nodes: { key: string }[] }>('vectors.json');
 const keys = meta.nodes.map((n) => n.key);
 out(
   'silicon-valley/vectors.js',

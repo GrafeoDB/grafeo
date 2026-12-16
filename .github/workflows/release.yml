@@ -853,10 +853,10 @@ jobs:
         run: npm install -g npm@^11.5.1
 
       - name: Set the version from the tag
-        run: node datasets/tools/set-version.mjs "${GITHUB_REF_NAME#v}"
+        run: node datasets/tools/set-version.ts "${GITHUB_REF_NAME#v}"
 
       - name: Stage the package
-        run: node datasets/tools/stage.mjs
+        run: node datasets/tools/stage.ts
 
       - name: Publish @grafeo-db/datasets
         working-directory: packages/grafeo-datasets-npm
@@ -885,10 +885,10 @@ jobs:
           node-version: '24'
 
       - name: Set the version from the tag
-        run: node datasets/tools/set-version.mjs "${GITHUB_REF_NAME#v}"
+        run: node datasets/tools/set-version.ts "${GITHUB_REF_NAME#v}"
 
       - name: Stage the package
-        run: node datasets/tools/stage.mjs
+        run: node datasets/tools/stage.ts
 
       - name: Build the wheel and source distribution
         working-directory: packages/grafeo-datasets-python

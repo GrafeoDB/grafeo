@@ -1,5 +1,39 @@
 /** The data model shared by the validator and the emitters. */
 
+/** A node's or an edge's properties: plain values only. */
+export type Props = Record<string, string | number | boolean>;
+
+/** A node of `source.json`. */
+export interface SourceNode {
+  key: string;
+  label: string;
+  name: string;
+  description: string;
+  props?: Props;
+}
+
+/** An edge of `source.json`, between two node keys. */
+export interface SourceEdge {
+  type: string;
+  source: string;
+  target: string;
+  props?: Props;
+}
+
+/** The whole of `source.json`. */
+export interface Source {
+  name: string;
+  nodes: SourceNode[];
+  edges: SourceEdge[];
+}
+
+/** What an edge type allows: the labels at each end and its property names. */
+export interface EdgeTypeSpec {
+  from: string[];
+  to: string[];
+  props: string[];
+}
+
 export const LABELS = ['Person', 'Company', 'Product', 'Technology', 'AI', 'Place', 'City', 'Event'];
 
 /** Optional node facts that are dates. */
@@ -11,11 +45,8 @@ export const FLOAT_PROPS = ['weissman_score'];
 /** Edge props that are dates. */
 export const EDGE_DATE_FIELDS = ['from', 'to', 'date'];
 
-/**
- * Edge types: allowed labels at each end and allowed property names.
- * @type {Record<string, {from: string[], to: string[], props: string[]}>}
- */
-export const EDGE_TYPES = {
+/** Edge types: allowed labels at each end and allowed property names. */
+export const EDGE_TYPES: Record<string, EdgeTypeSpec> = {
   KNOWS: { from: ['Person'], to: ['Person'], props: [] },
   RIVAL_OF: { from: ['Person'], to: ['Person'], props: [] },
   MENTORS: { from: ['Person'], to: ['Person'], props: [] },

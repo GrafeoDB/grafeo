@@ -278,6 +278,7 @@ mod memory_leak_detection;
 mod memory_limit_enforcement;
 mod memory_query_limit;
 mod memory_usage_values;
+mod merge_action_reads;
 mod merge_after_write;
 mod merge_claims;
 mod merge_null_entries;

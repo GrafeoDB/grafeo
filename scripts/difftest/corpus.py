@@ -2212,6 +2212,8 @@ for case_id, query in [
 #     MERGE's SET n = {...} replaces the properties (CC7). Cypher reads arrows both ways as
 #     either direction (CC8), refuses CREATE without a type (CC9), and binds IN tighter than
 #     = (CC10). A MERGE of a lone node bound before is refused (CC11; it matched every node).
+#     An ON MATCH or ON CREATE item reads the merged node's own property (CC12, CC13; it
+#     wrote null).
 #     The cases write, in order, on a database of their own (fixture `merges`).
 for case_id, query, languages in [
     ("CC1", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) MERGE (a)-[:S]->(b)-[:T]->(n:N {id: 3}) RETURN n.id AS id", CYPHER),
@@ -2225,6 +2227,8 @@ for case_id, query, languages in [
     ("CC9", "CREATE (a)-[]->(b)", CYPHER),
     ("CC10", "RETURN 1 = 2 IN [false] AS v", CYPHER),
     ("CC11", "MERGE (m) MERGE (m) RETURN count(*) AS c", BOTH),
+    ("CC12", "MERGE (a:Person {name: 'Alix'}) ON MATCH SET a.seen = a.name RETURN a.seen AS s", BOTH),
+    ("CC13", "UNWIND [1] AS i MERGE (n:Y {id: 4}) ON CREATE SET n.copy = n.id RETURN n.copy AS c", BOTH),
 ]:
     case(case_id, query, languages, "merges")
 

@@ -206,6 +206,7 @@ Performance and memory release, in progress (this section lists what has landed 
 - **A Node.js timestamp keeps its microseconds**: it comes back as `{ $timestamp_us: n }` (a `bigint` before 1685 and after 2255) where a `Date` floored it to milliseconds.
 - **An aggregating RETURN without aliases returns nodes and edges**: `MATCH (n) RETURN n, count(n)` and `RETURN collect(n)` give the nodes, in GQL and Cypher; they gave their ids unless an item had an alias.
 - **`SET x = e` and `SET x += e` copy the properties of a node or relationship `e`**: in GQL and Cypher, also in MERGE's `ON CREATE` and `ON MATCH`; nothing was set.
+- **MERGE's `ON MATCH` and `ON CREATE` read the merged node**: an item such as `ON MATCH SET m.seen = m.name` sets the value the merged node holds, in GQL and Cypher, wherever the MERGE stands in the query; it wrote null, and so removed the property.
 - **Quantifiers follow three-valued logic**: `all`, `any`, `none` and `single` over a list with a null item give null where that item could decide them; they counted it as false.
 - **`IN` an empty list is false**: `null IN []` gave null.
 - **A list slice with a null bound is null**: `list[null..2]` and `list[1..null]` gave the list as if the bound were left out.

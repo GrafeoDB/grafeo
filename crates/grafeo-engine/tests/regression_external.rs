@@ -274,8 +274,10 @@ mod merge_action_self_reference {
         // It is refused in GQL and Cypher (#795, openCypher's
         // VariableAlreadyBound), and nothing is written. The planner reads
         // the merged column, the last of the two (`rposition` in
-        // `expression_to_property_source`); with a bound name refused, no
-        // query that is still allowed puts the name there twice.
+        // `expression_to_property_source`); with a bound name refused, only
+        // a MERGE after a leading CALL without YIELD, whose bindings the
+        // translator does not know, still puts the name there twice
+        // (`merge_action_reads::after_a_call_the_action_reads_the_merged_node`).
         for &language in MERGE_LANGUAGES {
             let db = db();
             db.execute("INSERT (:Old {x: 99})").unwrap();

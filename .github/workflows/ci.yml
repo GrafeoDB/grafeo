@@ -1050,6 +1050,8 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
+          # Upload lcov.info only: the CLI's search also picks up test files whose names contain "coverage".
+          disable_search: true
           fail_ci_if_error: false
           verbose: true
 

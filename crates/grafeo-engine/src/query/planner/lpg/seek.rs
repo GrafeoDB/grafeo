@@ -25,6 +25,8 @@ pub(crate) struct SeekChoice<'a> {
     pub value: &'a LogicalExpression,
     /// For `IN`: the value is a list and each element is looked up.
     pub list: bool,
+    /// The conjunct that pins the node.
+    pub conjunct: &'a LogicalExpression,
 }
 
 /// Chooses the seek for a filter over `scan`, if one applies.
@@ -574,18 +576,21 @@ fn seek_of<'a>(
                 key,
                 value: right,
                 list: false,
+                conjunct,
             })
             .or_else(|| {
                 key(right).map(|key| SeekChoice {
                     key,
                     value: left,
                     list: false,
+                    conjunct,
                 })
             }),
         BinaryOp::In => key(left).map(|key| SeekChoice {
             key,
             value: right,
             list: true,
+            conjunct,
         }),
         _ => None,
     }
@@ -765,6 +770,13 @@ impl super::Planner {
         }
 
         let key = expression(seek.value, &columns)?;
+        let kinds = self.key_equal_across_kinds(
+            checks
+                .iter()
+                .map(|(_, predicate)| *predicate)
+                .chain(std::iter::once(&filter.predicate)),
+            |conjunct| std::ptr::eq(conjunct, seek.conjunct),
+        );
         let index_labels = match &seek.key {
             SeekKey::Property(property) => labels.to_read(self.store.as_ref(), property),
             SeekKey::Id => Vec::new(),
@@ -778,7 +790,7 @@ impl super::Planner {
             self.read_view(),
         )
         .with_index_labels(index_labels)
-        .with_equal_across_kinds(self.equal_across_kinds())
+        .with_equal_across_kinds(kinds)
         .with_read_counter(self.read_counter());
         if seek.list {
             rows = rows.with_list_key();

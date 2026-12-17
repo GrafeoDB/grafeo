@@ -22,6 +22,8 @@ grafeo-mcp 0.3 needs Python 3.12 or later and runs on grafeo 0.6 (`grafeo>=0.6.2
 !!! warning "Coming from grafeo-mcp 0.2"
     grafeo 0.6 writes a new file format. The first read-write start migrates a grafeo 0.5.x database in place and keeps the original as `<path>.pre-0.6`; grafeo 0.5 cannot open the migrated database. Stop every process that uses the database and back it up first. The [upgrade steps](https://github.com/GrafeoDB/grafeo-mcp#upgrading-from-grafeo-mcp-02-grafeo-05) are in the README.
 
+    grafeo 0.6.4 also stores the graph in a new layout: a file it has written needs grafeo 0.6.4 or later, so keep every process on 0.6.4 once one has written the file. The first checkpoint keeps the earlier file as `<path>.pre-0.6.4` (see [the 0.6.4 note](../../get-started/upgrading/0.6.md#064-a-file-064-has-written-needs-064)).
+
 ## Quick start
 
 Set `GRAFEO_DB_PATH` to keep your data: without it the database lives in memory and is gone when the client stops the server.

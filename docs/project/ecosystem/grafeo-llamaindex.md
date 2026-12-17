@@ -279,6 +279,8 @@ GraphQL, SPARQL and SQL/PGQ run through `store.client` (`execute_graphql`, `exec
 
 grafeo-llamaindex 0.3 requires grafeo 0.6, which stores databases in a new format. A database written by grafeo-llamaindex 0.2 on grafeo 0.5 migrates on the first read-write open, and the old database is kept next to it as `<path>.pre-0.6`. Back it up first and stop every process that opens it with grafeo 0.5. To go back, delete the migrated file (and the `<path>.wal` directory next to it, if there is one), rename the `.pre-0.6` copy to the original path, and run `uv add "grafeo-llamaindex==0.2.0" "grafeo<0.6"`: grafeo-llamaindex 0.2 does not cap grafeo, so without the second pin it would install grafeo 0.6 and migrate the database again. See [Upgrading to 0.6](../../get-started/upgrading/0.6.md) and the [grafeo-llamaindex README](https://github.com/GrafeoDB/grafeo-llamaindex#upgrading-from-grafeo-05).
 
+grafeo 0.6.4 also stores the graph in a new layout: a file it has written needs grafeo 0.6.4 or later, so keep every process on 0.6.4 once one has written the file. The first checkpoint keeps the earlier file as `<path>.pre-0.6.4` (see [the 0.6.4 note](../../get-started/upgrading/0.6.md#064-a-file-064-has-written-needs-064)).
+
 ## Requirements
 
 - Python 3.12+

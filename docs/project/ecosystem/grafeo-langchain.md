@@ -98,7 +98,7 @@ Generated queries run under the database's query timeout, 30 seconds by default.
 
 ## The Silicon Valley dataset
 
-`grafeo-datasets` ships the Pied Piper story as a graph of 64 nodes and 149 edges (`uv add "grafeo-datasets[grafeo]"`). Load it into a store and ask away:
+`grafeo-datasets` ships the Pied Piper story as a graph of 64 nodes and 153 edges (`uv add "grafeo-datasets[grafeo]"`). Load it into a store and ask away:
 
 ```python
 from grafeo_datasets import silicon_valley

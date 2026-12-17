@@ -81,7 +81,7 @@ All clients share one database. The server has no authentication: on an address 
 
 ## Try it with the demo dataset
 
-The Silicon Valley dataset from [grafeo.ai](https://grafeo.ai) holds Pied Piper's world: 64 nodes (people, companies, products, AIs) and 149 edges, with a MiniLM embedding (384 dimensions) and a cosine vector index for every label. Load it into a file and point the server at it:
+The Silicon Valley dataset from [grafeo.ai](https://grafeo.ai) holds Pied Piper's world: 64 nodes (people, companies, products, AIs) and 153 edges, with a MiniLM embedding (384 dimensions) and a cosine vector index for every label. Load it into a file and point the server at it:
 
 ```bash
 uv run --with "grafeo-datasets[grafeo]" python -c "import grafeo; from grafeo_datasets import silicon_valley; db = grafeo.GrafeoDB('pied-piper.grafeo'); silicon_valley.load(db, vectors=True); db.close()"

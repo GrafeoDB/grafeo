@@ -77,7 +77,7 @@ print(query_engine.query("Does Jian-Yang's fridge talk?"))
 # for example: Yes, Jian-Yang's fridge has a screen and a voice.
 ```
 
-The store keeps 147 relations of the dataset's 149 edges: a relation upsert updates the relation with the same source, label and target, so Richard Hendricks's three `WORKS_AT` edges to Pied Piper, one per role, become one relation that holds the last role.
+The store keeps 149 relations of the dataset's 153 edges: a relation upsert updates the relation with the same source, label and target, so a person's `WORKS_AT` edges to one company, one per role and period (Richard Hendricks's three to Pied Piper, Gavin Belson's two and Jack Barker's two to Hooli), become one relation that holds the last of them.
 
 Use a model alias such as `mistral-small-latest`: `llama-index-llms-mistralai` 0.12 checks model names against a fixed table and rejects dated IDs such as `mistral-small-2603` with `ValueError: Unknown model`. Without `Settings.llm` and `Settings.embed_model`, LlamaIndex falls back to OpenAI's models.
 

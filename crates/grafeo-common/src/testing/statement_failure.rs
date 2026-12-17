@@ -4,6 +4,8 @@
 //! [`maybe_fail_statement`] counts down a **thread-local** counter and returns
 //! [`InjectedFailure`] when it reaches zero. [`maybe_fail_commit`] returns
 //! [`InjectedFailure`] once if a commit trigger is armed.
+//! [`maybe_fail_open_step`] returns it once at the step of a database open a
+//! test armed, so a failed open's error path runs.
 //!
 //! Unlike [`crash`](super::crash) (which panics), injection returns an error
 //! so the session's normal error path runs. This matches how real runtime
@@ -52,6 +54,30 @@ mod inner {
         static STATEMENT_COUNTER: Cell<u64> = const { Cell::new(u64::MAX) };
         static STATEMENT_ENABLED: Cell<bool> = const { Cell::new(false) };
         static COMMIT_TRIGGER: Cell<bool> = const { Cell::new(false) };
+        static OPEN_STEP: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// Returns [`InjectedFailure`] once when an open reaches `step`, the step
+    /// [`enable_open_step_failure`] armed on this thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InjectedFailure`] at the armed step, once.
+    #[inline]
+    pub fn maybe_fail_open_step(step: &'static str) -> Result<(), InjectedFailure> {
+        OPEN_STEP.with(|armed| {
+            if armed.get() == Some(step) {
+                armed.set(None);
+                Err(InjectedFailure)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Arms a one-shot failure of the next open on this thread at `step`.
+    pub fn enable_open_step_failure(step: &'static str) {
+        OPEN_STEP.with(|armed| armed.set(Some(step)));
     }
 
     /// Conditionally return [`InjectedFailure`] when the statement counter
@@ -123,6 +149,7 @@ mod inner {
         STATEMENT_ENABLED.with(|e| e.set(false));
         STATEMENT_COUNTER.with(|c| c.set(u64::MAX));
         COMMIT_TRIGGER.with(|t| t.set(false));
+        OPEN_STEP.with(|armed| armed.set(None));
     }
 }
 
@@ -159,6 +186,20 @@ mod inner {
     pub fn enable_commit_failure_once() {}
 
     /// No-op when injection is disabled.
+    ///
+    /// # Errors
+    ///
+    /// Always returns `Ok(())` when the `testing-statement-injection` feature
+    /// is off; the result type is kept so call sites compile uniformly.
+    #[inline]
+    pub fn maybe_fail_open_step(_step: &'static str) -> Result<(), InjectedFailure> {
+        Ok(())
+    }
+
+    /// No-op when injection is disabled.
+    pub fn enable_open_step_failure(_step: &'static str) {}
+
+    /// No-op when injection is disabled.
     pub fn disable_injection() {}
 }
 
@@ -172,6 +213,18 @@ where
     F: FnOnce() -> T,
 {
     enable_statement_failure_after(fail_after);
+    let result = f();
+    disable_injection();
+    result
+}
+
+/// Run `f` with a one-shot failure of an open at `step` armed. Injection is
+/// automatically disabled after the closure returns.
+pub fn with_open_step_failure<F, T>(step: &'static str, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    enable_open_step_failure(step);
     let result = f();
     disable_injection();
     result

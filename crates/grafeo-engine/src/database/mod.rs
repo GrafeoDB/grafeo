@@ -192,6 +192,11 @@ pub(crate) struct Open {
     pub(super) commit_counter: Arc<AtomicUsize>,
     /// Whether the database is open.
     pub(super) is_open: RwLock<bool>,
+    /// Whether the open completed. A handle dropped before that, by an error of a step after
+    /// it was built, closes nothing: a failed open writes nothing (#846). So a step that starts
+    /// a thread or registers a strong hook comes after `opened = true`, or undoes it on its own
+    /// error path.
+    opened: bool,
     /// The sessions it handed out, which `close()` takes (#712).
     pub(crate) slots: Arc<crate::session::Slots>,
     /// Serializes backups, including their shared WAL cursor.
@@ -426,6 +431,13 @@ impl Open {
     #[must_use]
     pub(crate) fn new_in_memory() -> Self {
         Self::with_config(Config::in_memory()).expect("In-memory database creation should not fail")
+    }
+
+    /// Fails the open after `step` when a test armed it (`testing-statement-injection`), so the
+    /// error path of a step after the handle was built runs.
+    fn injected_open_failure(step: &'static str) -> Result<()> {
+        grafeo_common::testing::statement_failure::maybe_fail_open_step(step)
+            .map_err(|error| Error::Internal(format!("{error} at {step}")))
     }
 
     /// Refuses an open whose database holds a stored procedure (`CREATE
@@ -1120,6 +1132,7 @@ impl Open {
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
             is_open: RwLock::new(true),
+            opened: false,
             slots: Arc::default(),
             #[cfg(feature = "wal")]
             backup_lock: parking_lot::Mutex::new(()),
@@ -1210,6 +1223,7 @@ impl Open {
             // must not bring the sidecar back with its backup cursor.
             flush::sync_parent_dir(&fm.sidecar_wal_path())?;
         }
+        Self::injected_open_failure("open:sidecar_retired")?;
 
         // The WAL continues after the replayed log, or, once the open removed
         // the sidecar, at the log position the file's checkpoint recorded.
@@ -1230,6 +1244,7 @@ impl Open {
                 over_older_image,
             )?;
         }
+        Self::injected_open_failure("open:wal_opened")?;
 
         // Embeddings an older build spilled come back into their columns
         // (#594), before the checkpoint timer could write the store. A 0.5.x
@@ -1244,6 +1259,7 @@ impl Open {
                 .collect::<Vec<_>>(),
             reads_a_0_5_database,
         )?;
+        Self::injected_open_failure("open:legacy_spill_folded")?;
 
         // A stored procedure the configuration registers a procedure in
         // place of fails the open, before it writes anything.
@@ -1263,6 +1279,7 @@ impl Open {
             // Commits raise the mark from here on.
             wal.set_mark(if stored { db.feed_events_end() } else { 0 });
         }
+        Self::injected_open_failure("open:cdc_cursor_followed")?;
 
         // Phase 8a: apply per-section ForceDisk overrides. Each section
         // type configured as ForceDisk triggers a targeted spill of its
@@ -1333,6 +1350,7 @@ impl Open {
                 .set_stored_config(Some(stored_config::record_of(&db.config, path)));
             db.checkpoint_to_file(&fm)?;
         }
+        Self::injected_open_failure("open:checkpointed")?;
 
         db.open_warnings = db.open_warnings_after_open(undetected_memory(budget, detected_memory));
         #[cfg(feature = "grafeo-file")]
@@ -1361,6 +1379,7 @@ impl Open {
             *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
             db.start_checkpoint_timer();
         }
+        db.opened = true;
         Ok(db)
     }
 
@@ -1426,6 +1445,7 @@ impl Open {
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
             is_open: RwLock::new(true),
+            opened: false,
             slots: Arc::default(),
             #[cfg(feature = "wal")]
             backup_lock: parking_lot::Mutex::new(()),
@@ -1477,6 +1497,7 @@ impl Open {
         #[cfg(feature = "wal")]
         db.open_backend_wal(&store)?;
         db.refuse_stored_procedures_registered()?;
+        db.opened = true;
         Ok(db)
     }
 
@@ -1542,6 +1563,7 @@ impl Open {
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
             is_open: RwLock::new(true),
+            opened: false,
             slots: Arc::default(),
             #[cfg(feature = "wal")]
             backup_lock: parking_lot::Mutex::new(()),
@@ -1590,6 +1612,7 @@ impl Open {
         // What it holds besides the store reports to the buffer manager, as
         // on the built-in store.
         db.register_section_consumers();
+        db.opened = true;
         Ok(db)
     }
 
@@ -3940,6 +3963,9 @@ fn not_a_database(path: &std::path::Path) -> Error {
 
 impl Drop for Open {
     fn drop(&mut self) {
+        if !self.opened {
+            return;
+        }
         if let Err(e) = self.close() {
             grafeo_error!("Error closing database: {}", e);
         }

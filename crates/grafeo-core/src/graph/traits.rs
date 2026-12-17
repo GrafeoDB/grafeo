@@ -484,8 +484,11 @@ pub trait GraphStore: Send + Sync {
         view: ReadView,
         out: &mut Vec<Option<Value>>,
     ) -> Result<()> {
+        // The batch read, which a store may override, moved in rather than copied: a store
+        // that reuses `out` overrides this method too. Cleared first, so a failed read leaves it
+        // empty.
         out.clear();
-        out.extend(self.node_property_batch(ids, key, view)?);
+        *out = self.node_property_batch(ids, key, view)?;
         Ok(())
     }
 
@@ -520,8 +523,11 @@ pub trait GraphStore: Send + Sync {
         view: ReadView,
         out: &mut Vec<Option<Value>>,
     ) -> Result<()> {
+        // The batch read, which a store may override, moved in rather than copied: a store
+        // that reuses `out` overrides this method too. Cleared first, so a failed read leaves it
+        // empty.
         out.clear();
-        out.extend(self.edge_property_batch(ids, key, view)?);
+        *out = self.edge_property_batch(ids, key, view)?;
         Ok(())
     }
 

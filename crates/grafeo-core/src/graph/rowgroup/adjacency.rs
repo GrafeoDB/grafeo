@@ -535,6 +535,7 @@ impl Adjacency {
 
     /// Takes edge `edge` out of the row's adjacency.
     pub(super) fn remove(&mut self, row: usize, edge: u64) {
+        grafeo_common::work::count(grafeo_common::work::Work::AdjacencyRead, 1);
         if let Some(list) = self.delta.get_mut(&row)
             && let Some(index) = list.iter().position(|adjacent| adjacent.edge == edge)
         {
@@ -580,6 +581,40 @@ impl Adjacency {
         if self.delta_len < before {
             self.delta_dead = self.delta_dead.saturating_sub(1);
         }
+    }
+
+    /// [`remove_dead`](Self::remove_dead) of the edges `edges` of one row:
+    /// one walk of the row's delta and one of its sorted list, however many
+    /// edges leave it.
+    pub(super) fn remove_dead_from_row(&mut self, row: usize, edges: &[u64]) {
+        if let [edge] = edges {
+            self.remove_dead(row, *edge);
+            return;
+        }
+        grafeo_common::work::count(grafeo_common::work::Work::AdjacencyRead, 1);
+        let mut leaving: FxHashSet<u64> = edges.iter().copied().collect();
+        if let Some(list) = self.delta.get_mut(&row) {
+            let before = list.len();
+            list.retain(|adjacent| !leaving.remove(&adjacent.edge));
+            let taken = before - list.len();
+            self.delta_len -= taken;
+            self.delta_dead = self.delta_dead.saturating_sub(taken);
+            if list.is_empty() {
+                self.delta_bytes = super::sub_count(self.delta_bytes, list_bytes(list));
+                self.delta.remove(&row);
+                self.delta_rows.clear(row);
+            }
+        }
+        if leaving.is_empty() {
+            return;
+        }
+        let listed: Vec<u64> = self
+            .sorted_of(row)
+            .iter()
+            .map(|adjacent| adjacent.edge)
+            .filter(|edge| leaving.contains(edge))
+            .collect();
+        self.removed.extend(listed);
     }
 
     /// Merges once the removed edges are more than half the sorted lists (at
@@ -1274,5 +1309,74 @@ mod tests {
         let sizes: std::collections::BTreeSet<usize> =
             (0..64).map(|_| build().heap_bytes()).collect();
         assert_eq!(sizes.len(), 1, "sizes {sizes:?}");
+    }
+
+    /// The edges of a row taken out in one walk leave the adjacency as their removes one by one
+    /// do, in the delta, the sorted lists and both, for some or all of a row's edges, with edges
+    /// the row does not hold among them, and with one edge.
+    #[test]
+    fn a_rows_edges_taken_out_at_once_leave_what_their_removes_leave() {
+        let rows = 0..3;
+        // The delta only, the sorted lists only, and sorted lists with a delta on top.
+        let layouts: [(&str, u64, u64); 3] =
+            [("delta", 0, 40), ("sorted", 40, 0), ("both", 30, 20)];
+        for (layout, sorted, delta) in layouts {
+            let build = || {
+                let mut adjacency = Adjacency::default();
+                for id in 0..sorted {
+                    adjacency.push(1, edge(1, id, id));
+                    adjacency.push(2, edge(1, id, 1_000 + id));
+                }
+                if sorted > 0 {
+                    adjacency.merge();
+                }
+                for id in sorted..sorted + delta {
+                    adjacency.push(1, edge(1, id, id));
+                    adjacency.push(2, edge(1, id, 1_000 + id));
+                }
+                adjacency.note_dead(1, |_| true);
+                adjacency
+            };
+            let all: Vec<u64> = (0..sorted + delta).collect();
+            let some: Vec<u64> = all.iter().copied().filter(|edge| edge % 3 != 1).collect();
+            let with_strangers: Vec<u64> = some.iter().copied().chain([5_000, 1_001]).collect();
+            for (what, leaving) in [
+                ("all", all.clone()),
+                ("some", some),
+                ("with edges the row does not hold", with_strangers),
+                ("one", vec![all[all.len() / 2]]),
+            ] {
+                let what = format!("{layout}, {what}");
+                let mut one_by_one = build();
+                for edge in &leaving {
+                    one_by_one.remove_dead(1, *edge);
+                }
+                let mut at_once = build();
+                at_once.remove_dead_from_row(1, &leaving);
+                assert_eq!(
+                    lists(&at_once, rows.clone()),
+                    lists(&one_by_one, rows.clone()),
+                    "{what}"
+                );
+                assert_eq!(at_once.delta_len, one_by_one.delta_len, "{what}");
+                assert_eq!(at_once.delta_dead, one_by_one.delta_dead, "{what}");
+                assert_eq!(at_once.delta_bytes, one_by_one.delta_bytes, "{what}");
+                assert_eq!(at_once.removed, one_by_one.removed, "{what}");
+                assert_eq!(at_once.has_delta(1), one_by_one.has_delta(1), "{what}");
+                assert_eq!(at_once.heap_bytes(), one_by_one.heap_bytes(), "{what}");
+                assert_eq!(
+                    at_once.counted_bytes(),
+                    one_by_one.counted_bytes(),
+                    "{what}"
+                );
+                at_once.merge();
+                one_by_one.merge();
+                assert_eq!(
+                    lists(&at_once, rows.clone()),
+                    lists(&one_by_one, rows.clone()),
+                    "{what}: merged"
+                );
+            }
+        }
     }
 }

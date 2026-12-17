@@ -47,7 +47,7 @@ use std::sync::atomic::Ordering;
 
 use grafeo_common::change::Table;
 use grafeo_common::types::EpochId;
-use grafeo_common::utils::hash::FxHashSet;
+use grafeo_common::utils::hash::{FxHashMap, FxHashSet};
 
 use super::account::{LINES, Line, Lines, add_lines};
 use super::updates::VECTORS;
@@ -631,6 +631,9 @@ impl Inner {
         // The adjacencies the edges leave, each merged once at the end when
         // their removed edges are most of their lists.
         let mut touched: FxHashSet<(u64, bool)> = FxHashSet::default();
+        // The edges each row's list loses, so a row is walked once however
+        // many of its edges go.
+        let mut by_row: FxHashMap<(u64, bool, usize), Vec<u64>> = FxHashMap::default();
         for edge in edges {
             let (group, row) = locate(*edge);
             // The reclaimed edge's group is in memory: the reclamation took
@@ -645,19 +648,25 @@ impl Inner {
                     let leaving = &mut group.leaving[usize::from(!outgoing)];
                     *leaving = leaving.saturating_sub(1);
                 }
-                // An adjacency on file keeps the entry until it loads: no
-                // reader sees the edge.
-                if let Some(Ok(adjacency)) = self
-                    .nodes
-                    .get_mut(&index)
-                    .map(|group| group.adjacency_mut(outgoing))
-                {
-                    let held = adjacency.counted_bytes();
-                    adjacency.remove_dead(row, *edge);
-                    self.account
-                        .moved_line(line(outgoing), held, adjacency.counted_bytes());
-                    touched.insert((index, outgoing));
-                }
+                by_row
+                    .entry((index, outgoing, row))
+                    .or_default()
+                    .push(*edge);
+            }
+        }
+        for ((index, outgoing, row), edges) in by_row {
+            // An adjacency on file keeps the entries until it loads: no
+            // reader sees the edges.
+            if let Some(Ok(adjacency)) = self
+                .nodes
+                .get_mut(&index)
+                .map(|group| group.adjacency_mut(outgoing))
+            {
+                let held = adjacency.counted_bytes();
+                adjacency.remove_dead_from_row(row, &edges);
+                self.account
+                    .moved_line(line(outgoing), held, adjacency.counted_bytes());
+                touched.insert((index, outgoing));
             }
         }
         for (index, outgoing) in touched {

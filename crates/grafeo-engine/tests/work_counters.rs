@@ -545,3 +545,49 @@ fn a_hub_deleted_with_its_relationships_reads_them_a_bounded_number_of_times() {
         );
     }
 }
+
+/// The reclamation of a hub's deleted relationships reads the hub's list once, not once per
+/// relationship (each read walked the whole list, so the reclamation cost the square of the
+/// degree): one read for the hub and one for each other end.
+#[cfg(all(grafeo_work_counters, feature = "cypher"))]
+#[test]
+fn the_reclamation_of_a_hubs_relationships_reads_its_list_once() {
+    use grafeo_common::work::{Work, take};
+    const DEGREE: u64 = 3_000;
+    for language in ["gql", "cypher"] {
+        // Limit 0: the delete's own commit reclaims every row it deleted, as 0.6.2 did.
+        let db = GrafeoDB::with_config(grafeo_engine::Config::in_memory().with_reclaim_limit(0))
+            .unwrap();
+        db.execute_cypher(&format!(
+            "CREATE (v:Hub {{name: 'Vincent'}}) WITH v UNWIND range(1, {DEGREE}) AS i \
+             CREATE (v)-[:KNOWS]->(:P {{name: 'Jules'}})"
+        ))
+        .unwrap();
+        let query = "MATCH (v:Hub)-[k:KNOWS]->(p) DELETE k";
+        let _ = take();
+        match language {
+            "gql" => db.execute(query),
+            _ => db.execute_cypher(query),
+        }
+        .unwrap_or_else(|error| panic!("{language}: {error}"));
+        db.gc();
+        let work = take();
+        let reads = work.get(Work::AdjacencyRead);
+        assert!(
+            (DEGREE..=DEGREE + 16).contains(&reads),
+            "{language}: {reads} list reads to reclaim {DEGREE} relationships: {}",
+            work.describe()
+        );
+        let count = |query: &str| db.execute(query).unwrap().rows()[0][0].clone();
+        assert_eq!(
+            count("MATCH ()-[r]->() RETURN count(r)"),
+            Value::Int64(0),
+            "{language}"
+        );
+        assert_eq!(
+            count("MATCH (n) RETURN count(n)"),
+            Value::Int64(i64::try_from(DEGREE + 1).unwrap()),
+            "{language}"
+        );
+    }
+}

@@ -1213,7 +1213,7 @@ mod filter_route_tests {
             name: "property index declines, in-list",
             setup: Setup::Usual,
             language: "sql",
-            query: "SELECT * FROM GRAPH_TABLE (MATCH (s:S) WHERE s.k IN [1, 2] AND s.name = 'Gus' COLUMNS (s.k AS k))",
+            query: "SELECT * FROM GRAPH_TABLE (MATCH (s:S) WHERE s.name = 'Gus' AND s.k IN [1, 3] COLUMNS (s.k AS k))",
             routes: &[
                 "ZoneMapEmpty",
                 "ZoneMapEmpty declined",
@@ -1221,6 +1221,14 @@ mod filter_route_tests {
                 "PropertyIndex declined",
                 "InListIndex",
             ],
+        },
+        // The written `s.k IN [1, 2]` drops the name of another kind first: the index answers.
+        Case {
+            name: "property index after a written check",
+            setup: Setup::Usual,
+            language: "sql",
+            query: "SELECT * FROM GRAPH_TABLE (MATCH (s:S) WHERE s.k IN [1, 2] AND s.name = 'Gus' COLUMNS (s.k AS k))",
+            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "PropertyIndex"],
         },
         Case {
             name: "in-list index",

@@ -905,7 +905,7 @@ fn a_division_stays_behind_an_inline_check_of_another_node() {
     }
 }
 
-// 4. The early guard of a comparison that may raise.
+// 8. The early guard of a comparison that may raise.
 
 /// The routes every guard test runs: the guard is the optimizer's, so the plain plan is the
 /// written statement.
@@ -1074,4 +1074,344 @@ fn the_square_guards_its_comparison_before_the_intersection() {
         "the guard runs before the intersection:\n{plan}"
     );
     assert!(starts_pinned(&plan, "a.id Eq 3", "a"), "{plan}");
+}
+
+// 9. A lookup by key raises only where no written check runs before its equality.
+
+/// Mia knows every person; the odd person, Vincent, has a string `id`, an `n` that leaves
+/// `10 / p.n` at 0 and an `s` of 0, so each check written before the key drops him. Butch is a
+/// member and no person: an index on people leaves him to the column.
+fn keyed(indexed: bool) -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (mia:Hub {n: 3}), \
+                (alix:Person {id: 1, n: 1, s: 1}), (gus:Person {id: 3, n: 1, s: 1}), \
+                (jules:Person {id: 5, n: 3, s: 1}), (vincent:Person {id: 'v', n: 100, s: 0}), (:Member {id: 7, n: 1, s: 1}), \
+                (mia)-[:KNOWS]->(alix), (mia)-[:KNOWS]->(gus), (mia)-[:KNOWS]->(jules), \
+                (mia)-[:KNOWS]->(vincent)",
+    )
+    .unwrap();
+    if indexed {
+        db.execute("CREATE INDEX person_id FOR (p:Person) ON (p.id)")
+            .unwrap();
+    }
+    db
+}
+
+/// One way the planner reads a key.
+struct Lookup {
+    name: &'static str,
+    /// Whether the graph has the index on `id`.
+    indexed: bool,
+    /// The statement, with `{}` for its condition.
+    shape: &'static str,
+    /// The condition the lookup reads.
+    key: &'static str,
+    /// The hint `EXPLAIN` shows for the route (another equality written first may be the key it
+    /// reads).
+    hint: &'static str,
+    /// Whether a key written first raises as the scan does; the read of indexes and remainder
+    /// lets that error disappear.
+    raises_first: bool,
+}
+
+const PEOPLE: &str = "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) WHERE {} COLUMNS (p.n AS n))";
+
+const LOOKUPS: [Lookup; 7] = [
+    Lookup {
+        name: "key column",
+        indexed: false,
+        shape: PEOPLE,
+        key: "p.id = 3",
+        hint: "[key column:",
+        raises_first: true,
+    },
+    Lookup {
+        name: "key column of a list",
+        indexed: false,
+        shape: PEOPLE,
+        key: "p.id IN [3]",
+        hint: "[key column:",
+        raises_first: true,
+    },
+    Lookup {
+        name: "index",
+        indexed: true,
+        shape: PEOPLE,
+        key: "p.id = 3",
+        hint: "[index:",
+        raises_first: true,
+    },
+    Lookup {
+        name: "index of a list",
+        indexed: true,
+        shape: PEOPLE,
+        key: "p.id IN [3]",
+        hint: "[index:",
+        raises_first: true,
+    },
+    Lookup {
+        name: "indexes and remainder",
+        indexed: true,
+        shape: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person|Member) WHERE {} COLUMNS (p.n AS n))",
+        key: "p.id = 3",
+        hint: "[indexes and remainder:",
+        raises_first: false,
+    },
+    Lookup {
+        name: "expand to key",
+        indexed: true,
+        shape: "SELECT * FROM GRAPH_TABLE (MATCH (h:Hub)-[:KNOWS]->(p:Person) WHERE {} \
+                COLUMNS (p.n AS n))",
+        key: "p.id = 3",
+        hint: "[expand to key:",
+        raises_first: true,
+    },
+    Lookup {
+        name: "seek",
+        indexed: true,
+        shape: "SELECT * FROM GRAPH_TABLE (MATCH (h:Hub)-[:KNOWS]->(b:Person), (p:Person) \
+                WHERE {} COLUMNS (p.n AS n, b.n AS b))",
+        key: "p.id = b.n",
+        hint: "[index:",
+        raises_first: true,
+    },
+];
+
+impl Lookup {
+    /// The statement with `condition`, which still reads the key: `EXPLAIN` shows the route.
+    fn statement(&self, db: &GrafeoDB, condition: &str) -> String {
+        let query = self.shape.replace("{}", condition);
+        let plan = explain(&db.session(), Language::Sql, &query);
+        assert!(
+            plan.contains(self.hint),
+            "{} is still chosen: {query}\n{plan}",
+            self.name
+        );
+        query
+    }
+}
+
+/// The checks written beside the key, all on the node the key reads, and whether they drop the
+/// odd person: a division, a comparison, another equality, and a check that holds everywhere.
+const CHECKS_BESIDE_THE_KEY: [(&str, bool); 4] = [
+    ("10 / p.n > 0", true),
+    ("p.s > 0", true),
+    (ANOTHER_EQUALITY, true),
+    ("false IS NOT NULL", false),
+];
+
+const ANOTHER_EQUALITY: &str = "p.s = 1";
+
+/// A written check before the key on the same node runs first in the written plan: where it drops
+/// the odd person, every route answers the written rows, never the key's 22G04; where it keeps
+/// him, a route answers the written error or rows. Each route still reads the key.
+#[test]
+fn a_check_written_before_the_key_runs_before_its_lookup() {
+    for lookup in LOOKUPS {
+        let db = keyed(lookup.indexed);
+        for (check, drops) in CHECKS_BESIDE_THE_KEY {
+            let query = lookup.statement(&db, &format!("{check} AND {}", lookup.key));
+            let written = run(
+                &with_rules(&db, PlannerRules::plain()),
+                Language::Sql,
+                &query,
+            );
+            if drops {
+                assert!(
+                    written.is_ok(),
+                    "{}: the written plan answers: {written:?}",
+                    lookup.name
+                );
+            } else {
+                assert_eq!(
+                    written,
+                    Err(NOT_COMPARABLE.to_string()),
+                    "{}: {query}",
+                    lookup.name
+                );
+            }
+            for (route, session) in [
+                ("all rules", db.session()),
+                ("no early checks", without(&db, PlannerRule::EarlyChecks)),
+            ] {
+                let on = run(&session, Language::Sql, &query);
+                assert!(
+                    no_error_appears(&on, &written),
+                    "{}, {route}: {query}\n  on {on:?}\n  written {written:?}",
+                    lookup.name
+                );
+            }
+        }
+    }
+}
+
+/// With nothing written before it, alone or with a check after it, the key's lookup raises on
+/// the odd person as the scan does, on every route: a check after the key is never taken for
+/// one before it.
+#[test]
+fn a_key_written_first_still_raises_on_every_lookup() {
+    for lookup in LOOKUPS.iter().filter(|lookup| lookup.raises_first) {
+        let db = keyed(lookup.indexed);
+        // Another equality after the key may be the key read instead: an index declines on two
+        // kinds, and an equality outranks a list.
+        let conditions = std::iter::once(lookup.key.to_string()).chain(
+            CHECKS_BESIDE_THE_KEY
+                .iter()
+                .filter(|(check, _)| *check != ANOTHER_EQUALITY)
+                .map(|(check, _)| format!("{} AND {check}", lookup.key)),
+        );
+        for condition in conditions {
+            let query = lookup.statement(&db, &condition);
+            for (route, session) in [
+                ("all rules", db.session()),
+                ("no early checks", without(&db, PlannerRule::EarlyChecks)),
+                ("plain", with_rules(&db, PlannerRules::plain())),
+            ] {
+                assert_eq!(
+                    run(&session, Language::Sql, &query),
+                    Err(NOT_COMPARABLE.to_string()),
+                    "{}, {route}: {query}",
+                    lookup.name
+                );
+            }
+        }
+    }
+}
+
+/// Nine people of mixed kinds (`k` an integer, a float, a string, a boolean or missing; `id` now
+/// and then a string; some also `Member`), who know 27 others at random, drawn from `seed`.
+fn mixed(seed: u64) -> GrafeoDB {
+    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    let mut next = move |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % bound
+    };
+    let db = GrafeoDB::new_in_memory();
+    let size = 9;
+    for i in 0..size {
+        let k = match next(6) {
+            0 => format!(", k: {}", next(5)),
+            1 => format!(", k: {}.0", next(5)),
+            2 => ", k: 'x'".to_string(),
+            3 => ", k: true".to_string(),
+            _ => String::new(),
+        };
+        let n = if next(4) == 0 {
+            String::new()
+        } else {
+            format!(", n: {}", next(5))
+        };
+        let active = format!(", active: {}", next(2));
+        let id = if next(7) == 0 {
+            format!("'s{i}'")
+        } else {
+            i.to_string()
+        };
+        let label = if next(3) == 0 {
+            "Person&Member"
+        } else {
+            "Person"
+        };
+        db.execute(&format!(
+            "INSERT (:{label} {{id: {id}, i: {i}{k}{n}{active}}})"
+        ))
+        .unwrap();
+    }
+    for _ in 0..(size * 3) {
+        let (a, b) = (next(size), next(size));
+        db.execute(&format!(
+            "MATCH (a:Person {{i: {a}}}), (b:Person {{i: {b}}}) INSERT (a)-[:KNOWS]->(b)"
+        ))
+        .unwrap();
+    }
+    db
+}
+
+/// Every pair of checks (and some triples) over one hop, two hops, a pinned hop and a triangle, on
+/// six mixed graphs: the optimized statement raises no error where the written one gives rows,
+/// and gives its rows otherwise, with the early checks on and off.
+#[test]
+fn optimized_statements_raise_no_new_error_on_mixed_graphs() {
+    let patterns: [(&str, &[&str]); 4] = [
+        ("(a:Person)-[:KNOWS]->(b:Person)", &["a", "b"]),
+        ("(a:Person)-[:KNOWS]->(b:Person {active: 1})", &["a", "b"]),
+        (
+            "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)",
+            &["a", "b", "c"],
+        ),
+        (
+            "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a:Person)",
+            &["a", "b", "c"],
+        ),
+    ];
+    let two = [
+        "a.k < b.k",
+        "b.active = 1",
+        "a.k = 1",
+        "b.k = a.k",
+        "b.k <> 2",
+        "a.n < b.n",
+        "b.k IS NOT NULL",
+        "10 / a.n > 0",
+        "a.id = 3",
+    ];
+    let three = [
+        "c.n >= 0",
+        "b.k < c.k",
+        "c.active = 1",
+        "a.k = c.k",
+        "c.k = 'x'",
+        "c.id < b.id",
+    ];
+    let (mut runs, mut bad) = (0, Vec::new());
+    for seed in 1..=6 {
+        let db = mixed(seed);
+        let plain = with_rules(&db, PlannerRules::plain());
+        for (pattern, columns) in patterns {
+            let mut pool: Vec<&str> = two.to_vec();
+            if columns.len() == 3 {
+                pool.extend(three);
+            }
+            let mut conditions = Vec::new();
+            for x in &pool {
+                for y in &pool {
+                    if x != y {
+                        conditions.push(format!("{x} AND {y}"));
+                    }
+                }
+            }
+            for (i, x) in pool.iter().enumerate() {
+                let y = pool[(i * 7 + 3) % pool.len()];
+                let z = pool[(i * 5 + 1) % pool.len()];
+                if x != &y && y != z && x != &z {
+                    conditions.push(format!("{x} AND {y} AND {z}"));
+                }
+            }
+            for condition in conditions {
+                let query = statement(Language::Sql, pattern, &condition, columns);
+                let written = run(&plain, Language::Sql, &query);
+                for (route, session) in [
+                    ("all rules", db.session()),
+                    ("no early checks", without(&db, PlannerRule::EarlyChecks)),
+                ] {
+                    runs += 1;
+                    let on = run(&session, Language::Sql, &query);
+                    if !no_error_appears(&on, &written) {
+                        bad.push(format!(
+                            "seed {seed}, {route}: {query}\n  on {on:?}\n  written {written:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {runs}:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
 }

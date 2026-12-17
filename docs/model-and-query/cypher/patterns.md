@@ -88,3 +88,31 @@ RETURN p.name, pet.name
 A `WHERE` right after an `OPTIONAL MATCH` decides which matches count, also when it reads a variable bound
 before: a row none of whose matches pass it keeps `null`. An `OPTIONAL MATCH` can also start a query (no match
 gives one row of `null`s), and `EXISTS { }` and `COUNT { }` take `OPTIONAL MATCH` clauses.
+
+## Bound Variables
+
+A variable keeps the kind it was bound as, a node, a relationship, a path or a value, for the rest of the query. These are refused, as openCypher refuses them:
+
+```cypher
+// A path's name used as a node, and a list of nodes matched as a node
+MATCH p = (p)-->() RETURN p
+WITH [n] AS users MATCH (users) RETURN users
+
+// A property of a path
+MATCH p = (a)-->(b) RETURN p.name
+
+// A node, a relationship or a path as a condition
+MATCH (n) WHERE n RETURN n
+MATCH (n) WHERE NOT n RETURN n
+
+// size() of a pattern: count it with COUNT { } instead
+MATCH (n) RETURN size((n)-->())
+```
+
+A list of relationships still binds a variable-length relationship: `[rs*]`.
+
+Three forms still run in 0.6, and are refused from 0.7.0:
+
+- a pattern condition that names a new variable: `WHERE (a)-->(b)`;
+- a pattern returned, passed on with `WITH` or set as a value;
+- `MATCH (a) CREATE (a)` of a lone bound node (see [Merge](mutations.md#merge-upsert)).

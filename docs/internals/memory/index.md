@@ -22,6 +22,10 @@ The versions that commits replace stay while an open transaction can still read 
 
 At the limit, a statement that needs more memory than the database can free (by evicting or spilling what it can) fails with `GRAFEO-S001` and changes nothing; reads keep working. A database that holds the limit or more when it opens (a write-ahead log to replay, or a file it had to read whole, such as one last written before 0.6.4) still opens: `open_warnings()` reports `MEMORY_LIMIT_PASSED`, and writes that need memory fail until the limit is raised.
 
+### What memory holds of the file
+
+An open does not read a database file whole: each part of the graph is read by the first query that needs it (see [Persistent Storage](../../operate/persistence/persistent.md)). `memory_usage()` reports the store's part in two figures. `store.clean_bytes` counts the rows, columns, labels and adjacency in memory that the file holds too, so they could be dropped and read back; `store.pinned_bytes` counts those only memory holds: changed since the last checkpoint, or kept for a running reader, and all of them in a database without a file. Indexes, names and the tables of row groups are in neither, so the two do not add up to the total. With a database file, `memory_usage()` takes longer the larger the database is: about 3 µs at 2 million nodes.
+
 Memory is tracked across four regions that share the unified budget:
 
 | Region | Contents |

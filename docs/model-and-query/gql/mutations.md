@@ -246,6 +246,8 @@ ON CREATE SET p.name = person.name, p.created = timestamp()
 ON MATCH SET p.lastSeen = timestamp()
 ```
 
+A node bound earlier in the query cannot be merged again: `MATCH (a) MERGE (a)` and `MERGE (m) MERGE (m)` are refused, with or without labels or properties. Merge a pattern around the bound node instead, as `MERGE (a)-[r:KNOWS]->(b)` does.
+
 When the pattern matches more than one existing node or relationship, `MERGE` binds each of them, one row per
 match, and `ON MATCH` and a later `SET` apply to all of them.
 

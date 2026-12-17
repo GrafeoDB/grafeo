@@ -166,6 +166,8 @@ MERGE (a:Person {id: 1})-[r:KNOWS]->(b:Person {id: 2})
 SET r.weight = 0.5
 ```
 
+A node bound earlier in the query cannot be merged again: `MATCH (a) MERGE (a)` and `MERGE (m) MERGE (m)` are refused, with or without labels or properties, and so is a bound node given labels or properties in a `CREATE`, such as `MATCH (a) CREATE (a:Person)`. Merge a pattern around the bound node instead, as `MERGE (a)-[:KNOWS]->(b)` does. `CREATE` also refuses a variable-length relationship. `MATCH (a) CREATE (a)` of a lone bound node still runs, and is refused from 0.7.0.
+
 When the pattern matches more than one existing node or relationship, `MERGE` binds each of them, one row per
 match, and `ON MATCH` and a later `SET` apply to all of them.
 

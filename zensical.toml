@@ -244,10 +244,11 @@ nav = [
   ] },
   { "Extend" = [
     "extend/index.md",
-    { "Plugins" = "extend/plugins.md" },
+    { "Procedures" = "extend/procedures.md" },
     { "Storage Backends" = "extend/storage-backends.md" },
-    { "Custom Functions" = "extend/custom-functions.md" },
     { "Rust Extensions" = "extend/rust-extensions.md" },
+    { "Plugins" = "extend/plugins.md" },
+    { "Custom Functions" = "extend/custom-functions.md" },
   ] },
   { "Internals" = [
     "internals/index.md",

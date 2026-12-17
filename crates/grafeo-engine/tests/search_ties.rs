@@ -11,6 +11,8 @@
 
 use grafeo_common::types::{NodeId, Value};
 use grafeo_engine::GrafeoDB;
+#[cfg(feature = "hybrid-search")]
+use grafeo_engine::database::HybridSearchOptions;
 
 const DOCS: usize = 200;
 const K: usize = 7;
@@ -61,18 +63,11 @@ fn vector(db: &GrafeoDB) -> Vec<NodeId> {
 
 #[cfg(feature = "hybrid-search")]
 fn hybrid(db: &GrafeoDB, fusion: Option<grafeo_core::index::text::FusionMethod>) -> Vec<NodeId> {
+    let mut options = HybridSearchOptions::new().with_query_vector(&[0.0, 0.0, 1.0]);
+    options.fusion = fusion;
     ids_of(
-        &db.hybrid_search(
-            "Doc",
-            "body",
-            "emb",
-            "canals",
-            Some(&[0.0, 0.0, 1.0]),
-            K,
-            fusion,
-            None,
-        )
-        .unwrap(),
+        &db.hybrid_search_with("Doc", "body", "emb", "canals", K, &options)
+            .unwrap(),
     )
 }
 

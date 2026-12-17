@@ -161,8 +161,15 @@ fn explain_after_prologue(query: &str) -> Option<String> {
 struct SparqlTranslator {
     /// Prefix mappings for IRI resolution.
     prefixes: HashMap<String, String>,
-    /// Base IRI for relative IRI resolution.
+    /// The base IRI, for the `IRI` function: the parser resolved the IRIs of the query.
     base: Option<String>,
+    /// The prefix of the labels of the blank nodes `INSERT DATA` writes, made when the first
+    /// one is.
+    data_blank_prefix: Option<String>,
+    /// The variable that names the solution an expression is evaluated for, while one is
+    /// translated where `BNODE(text)` gives one blank node per text and solution (17.4.2.9),
+    /// and whether one read it.
+    solution: Option<(String, bool)>,
     /// Counter for generating anonymous variables.
     anon_counter: u32,
     /// Stack of active graph contexts (pushed/popped around GRAPH patterns).
@@ -437,6 +444,8 @@ impl SparqlTranslator {
                 .map(|(prefix, namespace)| ((*prefix).to_string(), (*namespace).to_string()))
                 .collect(),
             base: None,
+            data_blank_prefix: None,
+            solution: None,
             anon_counter: 0,
             graph_context_stack: Vec::new(),
             query_id: QUERY_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
@@ -470,6 +479,17 @@ impl SparqlTranslator {
     }
 
     fn translate_select(&mut self, select: &ast::SelectQuery) -> Result<LogicalPlan> {
+        self.translate_solutions(select, true)
+    }
+
+    /// The plan of `select`. `projected` is false for the `SELECT *` a CONSTRUCT reads its
+    /// solutions through: no one wrote it, so it is not held to the projection rule of a query
+    /// that groups, and the template reads the group keys.
+    fn translate_solutions(
+        &mut self,
+        select: &ast::SelectQuery,
+        projected: bool,
+    ) -> Result<LogicalPlan> {
         // FROM / FROM NAMED restrict this query's WHERE clause. A subquery has
         // no dataset clause and is evaluated against its parent's dataset (the
         // query's FROM, or the WITH graph of an update), so an absent clause
@@ -483,12 +503,23 @@ impl SparqlTranslator {
         self.dataset = parent_dataset;
         let mut plan = plan?;
 
-        // Check if projection contains aggregates (handles both explicit GROUP BY and implicit aggregation)
-        let has_aggregates = Self::has_aggregates_in_projection(&select.projection);
-
-        // Apply GROUP BY if present, OR create aggregate for implicit aggregation
-        if has_aggregates || select.solution_modifiers.group_by.is_some() {
-            let (aggregates, _group_exprs) = self.extract_aggregates_for_select(select)?;
+        // Apply GROUP BY if present, OR create aggregate for implicit aggregation: an aggregate
+        // in the SELECT or the ORDER BY, or a HAVING, groups the solutions into one group
+        // (18.2.4.1).
+        let mut order_by = select.solution_modifiers.order_by.clone();
+        let mut projections;
+        if Self::has_aggregates_in_projection(&select.projection)
+            || order_by
+                .iter()
+                .flatten()
+                .any(|condition| Self::contains_aggregate(&condition.expression))
+            || select.solution_modifiers.group_by.is_some()
+            || select.solution_modifiers.having.is_some()
+        {
+            if projected {
+                Self::check_grouped_projection(select, &plan)?;
+            }
+            let mut aggregates = self.extract_aggregates_for_select(select)?;
 
             // Get explicit GROUP BY expressions, or empty vec for whole-dataset aggregation
             let group_by_exprs = if let Some(group_by) = &select.solution_modifiers.group_by {
@@ -518,105 +549,122 @@ impl SparqlTranslator {
                 Vec::new()
             };
 
-            // Translate HAVING: each aggregate in it, wherever it stands (in a
-            // function call too), reads the column of the same aggregate of the
-            // SELECT, or of one computed for the HAVING only
-            let mut aggregates = aggregates;
-            let projected_aggregates = aggregates.len();
-            // A SELECT expression that is neither an aggregate nor a variable
-            // (`SUM(?x) / COUNT(?x)`, `STR(COUNT(?x))`, `STR(?group_key)`) is
-            // computed after the aggregation: each aggregate in it reads its
-            // column, as in HAVING. It was dropped from the result.
-            let mut computed: Vec<(String, LogicalExpression)> = Vec::new();
-            if let ast::Projection::Variables(vars) = &select.projection {
-                for pv in vars {
-                    if self.is_aggregate_expression(&pv.expression)
-                        || matches!(pv.expression, ast::Expression::Variable(_))
-                    {
-                        continue;
-                    }
-                    let Some(name) = pv.alias.clone() else {
-                        continue;
-                    };
-                    let mut expression = pv.expression.clone();
-                    self.take_having_aggregates(&mut expression, &mut aggregates)?;
-                    computed.push((name, self.translate_expression(&expression)?));
-                }
-            }
-            let having_expr = if let Some(having) = &select.solution_modifiers.having {
+            // Each aggregate in the HAVING, a SELECT expression and the ORDER BY, wherever it
+            // stands (in a function call too), reads the column of the same aggregate of the
+            // SELECT, or of one computed for it only.
+            let (solution, grouped) =
+                self.per_solution(LogicalOperator::Empty, |this| match &select.projection {
+                    ast::Projection::Wildcard => Ok(Vec::new()),
+                    ast::Projection::Variables(vars) => vars
+                        .iter()
+                        .map(|pv| {
+                            let mut expression = pv.expression.clone();
+                            this.take_aggregates(&mut expression, &mut aggregates)?;
+                            Ok(Projection {
+                                expression: this.translate_expression(&expression)?,
+                                alias: pv.alias.clone(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>(),
+                })?;
+            projections = grouped;
+            let (having_solution, having_expr) = if let Some(having) =
+                &select.solution_modifiers.having
+            {
                 let mut having = having.clone();
-                self.take_having_aggregates(&mut having, &mut aggregates)?;
-                Some(self.translate_expression(&having)?)
+                self.take_aggregates(&mut having, &mut aggregates)?;
+                let (solution, expression) = self.per_solution(LogicalOperator::Empty, |this| {
+                    this.translate_expression(&having)
+                })?;
+                (solution, Some(expression))
             } else {
-                None
+                (LogicalOperator::Empty, None)
             };
-            let hidden_aggregates = aggregates.len() > projected_aggregates;
+            for condition in order_by.iter_mut().flatten() {
+                self.take_aggregates(&mut condition.expression, &mut aggregates)?;
+            }
 
+            // A HAVING that reads the group's own blank node filters after it is bound.
+            let (having, having_after) = match having_solution {
+                LogicalOperator::Bind(bind) => (None, Some((bind, having_expr))),
+                _ => (having_expr, None),
+            };
             plan = LogicalOperator::Aggregate(AggregateOp {
                 group_by: group_by_exprs,
                 aggregates,
                 input: Box::new(plan),
-                having: having_expr,
+                having,
             });
-            // The aggregates the HAVING or a SELECT expression alone computes
-            // are not results; the SELECT expressions are computed here.
-            if (hidden_aggregates || !computed.is_empty())
-                && let ast::Projection::Variables(vars) = &select.projection
-            {
-                plan = LogicalOperator::Project(ProjectOp {
-                    projections: vars
-                        .iter()
-                        .filter_map(|pv| {
-                            let name = pv.alias.clone().or_else(|| match &pv.expression {
-                                ast::Expression::Variable(name) => Some(name.clone()),
-                                _ => None,
-                            })?;
-                            if let Some((_, expression)) = computed
-                                .iter()
-                                .find(|(computed_name, _)| *computed_name == name)
-                            {
-                                return Some(Projection {
-                                    expression: expression.clone(),
-                                    alias: Some(name),
-                                });
-                            }
-                            Some(Projection {
-                                expression: LogicalExpression::Variable(name),
-                                alias: None,
-                            })
-                        })
-                        .collect(),
+            if let Some((bind, Some(predicate))) = having_after {
+                plan = wrap_filter(
+                    LogicalOperator::Bind(BindOp {
+                        input: Box::new(plan),
+                        ..bind
+                    }),
+                    predicate,
+                );
+            }
+            // The solution the SELECT expressions read is a group's.
+            if let LogicalOperator::Bind(bind) = solution {
+                plan = LogicalOperator::Bind(BindOp {
                     input: Box::new(plan),
-                    pass_through_input: false,
+                    ..bind
                 });
             }
+        } else {
+            let (input, translated) =
+                self.per_solution(plan, |this| this.translate_projection(&select.projection))?;
+            plan = input;
+            projections = translated;
         }
 
         // A trailing VALUES joins the solutions after GROUP BY and HAVING
         // (SPARQL 1.1 sec 18.2.4.3), before the SELECT expressions and the
         // ORDER BY read them.
         if let Some(values) = &select.solution_modifiers.values {
+            // It joins a variable the SELECT computes by its value.
+            for projection in &mut projections {
+                if projection
+                    .alias
+                    .as_ref()
+                    .is_some_and(|alias| values.variables.contains(alias))
+                {
+                    plan = Self::extend(plan, projection);
+                }
+            }
             let data =
                 self.translate_graph_pattern(&ast::GraphPattern::InlineData(values.clone()))?;
             plan = self.join_patterns(plan, data)?;
         }
 
-        let sort_keys = match &select.solution_modifiers.order_by {
-            Some(order_by) => Some(
-                order_by
-                    .iter()
-                    .map(|oc| {
-                        Ok(SortKey {
-                            expression: self.translate_expression(&oc.expression)?,
-                            order: match oc.direction {
-                                ast::SortDirection::Ascending => SortOrder::Ascending,
-                                ast::SortDirection::Descending => SortOrder::Descending,
-                            },
-                            nulls: None,
+        // The SELECT expressions extend the solutions in order (18.2.4.4), so one may read an
+        // alias defined before it. Each is then a column, which the projection reads.
+        if Self::reads_an_earlier_alias(&projections) {
+            for projection in &mut projections {
+                plan = Self::extend(plan, projection);
+            }
+        }
+
+        let sort_keys = match &order_by {
+            Some(order_by) => {
+                let (input, keys) = self.per_solution(plan, |this| {
+                    order_by
+                        .iter()
+                        .map(|oc| {
+                            Ok(SortKey {
+                                expression: this.translate_expression(&oc.expression)?,
+                                order: match oc.direction {
+                                    ast::SortDirection::Ascending => SortOrder::Ascending,
+                                    ast::SortDirection::Descending => SortOrder::Descending,
+                                },
+                                nulls: None,
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            ),
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                plan = input;
+                Some(keys)
+            }
             None => None,
         };
 
@@ -627,43 +675,57 @@ impl SparqlTranslator {
         // a variable the SELECT leaves out: the projection carries it to the
         // sort, and a second one leaves it out after.
         let mut projected_after_sort = None;
-        if !has_aggregates {
-            let mut projections = self.translate_projection(&select.projection)?;
-            if !projections.is_empty() {
-                let names: Vec<String> = projections
-                    .iter()
-                    .map(|projection| {
-                        crate::query::planner::common::output_column_name(
-                            projection.alias.as_deref(),
-                            &projection.expression,
-                        )
+        // `SELECT *` gives the query's variables, never a name the translation adds
+        // (`_:`: a blank node, a path's middle node, a negated set's predicate).
+        let mut star_hides = false;
+        if matches!(select.projection, ast::Projection::Wildcard) {
+            let variables = Self::collect_operator_variables(&plan);
+            star_hides = variables.iter().any(|name| name.starts_with("_:"));
+            if star_hides {
+                projections = variables
+                    .into_iter()
+                    .filter(|name| !name.starts_with("_:"))
+                    .map(|name| Projection {
+                        expression: LogicalExpression::Variable(name),
+                        alias: None,
                     })
                     .collect();
-                let mut read = HashSet::new();
-                for key in sort_keys.iter().flatten() {
-                    collect_expression_variables(&key.expression, &mut read);
-                    // An `EXISTS` reads the whole solution by substitution (18.6), whatever the
-                    // SELECT lists.
-                    if crate::query::plan::has_subquery(&key.expression) {
-                        read.extend(Self::collect_operator_variables(&plan));
-                    }
-                }
-                let mut carried: Vec<&String> =
-                    read.iter().filter(|name| !names.contains(name)).collect();
-                carried.sort();
-                if !carried.is_empty() {
-                    projections.extend(carried.into_iter().map(|name| Projection {
-                        expression: LogicalExpression::Variable(name.clone()),
-                        alias: None,
-                    }));
-                    projected_after_sort = Some(names);
-                }
-                plan = LogicalOperator::Project(ProjectOp {
-                    projections,
-                    input: Box::new(plan),
-                    pass_through_input: false,
-                });
             }
+        }
+        if !projections.is_empty() || star_hides {
+            let names: Vec<String> = projections
+                .iter()
+                .map(|projection| {
+                    crate::query::planner::common::output_column_name(
+                        projection.alias.as_deref(),
+                        &projection.expression,
+                    )
+                })
+                .collect();
+            let mut read = HashSet::new();
+            for key in sort_keys.iter().flatten() {
+                collect_expression_variables(&key.expression, &mut read);
+                // An `EXISTS` reads the whole solution by substitution (18.6), whatever the
+                // SELECT lists.
+                if crate::query::plan::has_subquery(&key.expression) {
+                    read.extend(Self::collect_operator_variables(&plan));
+                }
+            }
+            let mut carried: Vec<&String> =
+                read.iter().filter(|name| !names.contains(name)).collect();
+            carried.sort();
+            if !carried.is_empty() {
+                projections.extend(carried.into_iter().map(|name| Projection {
+                    expression: LogicalExpression::Variable(name.clone()),
+                    alias: None,
+                }));
+                projected_after_sort = Some(names);
+            }
+            plan = LogicalOperator::Project(ProjectOp {
+                projections,
+                input: Box::new(plan),
+                pass_through_input: false,
+            });
         }
 
         // Apply ORDER BY (after projection so aliases are resolvable)
@@ -757,22 +819,17 @@ impl SparqlTranslator {
     }
 
     fn translate_construct(&mut self, construct: &ast::ConstructQuery) -> Result<LogicalPlan> {
-        // Apply dataset restriction from FROM / FROM NAMED clauses
-        self.dataset = self.translate_dataset_clause(&construct.dataset);
-
-        // Evaluate the WHERE pattern to produce variable bindings
-        let mut plan = self.translate_graph_pattern(&construct.where_clause)?;
-
-        // Clear dataset after translating the WHERE clause
-        self.dataset = None;
-
-        // Apply solution modifiers to the WHERE output
-        if let Some(limit) = construct.solution_modifiers.limit {
-            // reason: SPARQL u64 limit fits usize on 64-bit targets
-            #[allow(clippy::cast_possible_truncation)]
-            let limit_n = limit as usize;
-            plan = wrap_limit(plan, limit_n);
-        }
+        // The template reads the solutions of `SELECT *` over the WHERE clause and its solution
+        // modifiers (SPARQL 1.1 section 15): grouped, joined with a trailing VALUES, ordered and
+        // cut as a SELECT's are.
+        let solutions = ast::SelectQuery {
+            modifier: ast::SelectModifier::None,
+            projection: ast::Projection::Wildcard,
+            dataset: construct.dataset.clone(),
+            where_clause: construct.where_clause.clone(),
+            solution_modifiers: construct.solution_modifiers.clone(),
+        };
+        let plan = self.translate_solutions(&solutions, false)?.root;
 
         // Translate template triples: substitute variable bindings from WHERE.
         // Use translate_data_term for subject/object so that blank nodes become
@@ -958,13 +1015,17 @@ impl SparqlTranslator {
     fn translate_data_term(&mut self, term: &ast::TripleTerm) -> Result<TripleComponent> {
         match term {
             ast::TripleTerm::BlankNode(bnode) => {
+                // New nodes for each request (SPARQL 1.1 Update, 3.1.1), also in another
+                // process: a label never starts with `-`, so `[]` is no `_:label`.
+                let prefix = self
+                    .data_blank_prefix
+                    .get_or_insert_with(grafeo_common::types::rdf::BlankNode::fresh_label)
+                    .clone();
                 let label = match bnode {
-                    ast::BlankNode::Labeled(label) => {
-                        format!("q{}_{label}", self.query_id)
-                    }
+                    ast::BlankNode::Labeled(label) => format!("{prefix}_{label}"),
                     ast::BlankNode::Anonymous(_) => {
                         let anon = self.next_anon();
-                        format!("q{}_anon{anon}", self.query_id)
+                        format!("{prefix}-{anon}")
                     }
                 };
                 Ok(TripleComponent::BlankNode(label))
@@ -1126,9 +1187,11 @@ impl SparqlTranslator {
         let mut insert_templates = Vec::new();
         if let Some(insert_quads) = insert_template {
             for quad in insert_quads {
-                let subject = self.translate_triple_term(&quad.triple.subject)?;
+                // A blank node of the template is a new node in each solution (SPARQL 1.1
+                // Update, 3.1.3), as in a CONSTRUCT template: no variable binds it.
+                let subject = self.translate_data_term(&quad.triple.subject)?;
                 let predicate = self.translate_property_path(&quad.triple.predicate)?;
-                let object = self.translate_triple_term(&quad.triple.object)?;
+                let object = self.translate_data_term(&quad.triple.object)?;
                 let graph = quad
                     .graph
                     .as_ref()
@@ -1354,11 +1417,12 @@ impl SparqlTranslator {
                     expression,
                     variable,
                 } => {
-                    let expr = self.translate_expression(expression)?;
+                    let (input, expr) =
+                        self.per_solution(plan, |this| this.translate_expression(expression))?;
                     plan = LogicalOperator::Bind(BindOp {
                         expression: expr,
                         variable: variable.clone(),
-                        input: Box::new(plan),
+                        input: Box::new(input),
                     });
                 }
                 ast::GraphPattern::Optional(inner) => {
@@ -1373,56 +1437,13 @@ impl SparqlTranslator {
                     crate::query::limits::check_partial_plan_depth(&mut inner_plan)?;
                     // Minus(Z, P) is Z; MINUS removes a solution only through
                     // a variable both sides bind.
-                    if self.exists_depth > 0
-                        || (!self.is_unit(&plan)
-                            && self.share_a_pattern_variable(&plan, &inner_plan))
-                    {
+                    let shared = self.shared_pattern_variables(&plan, &inner_plan);
+                    if self.exists_depth > 0 || (!self.is_unit(&plan) && !shared.is_empty()) {
                         plan = LogicalOperator::AntiJoin(AntiJoinOp {
                             left: Box::new(plan),
                             right: Box::new(inner_plan),
+                            shared,
                         });
-                    }
-                }
-                // InlineData with UNDEF entries: translate as a Union of
-                // filtered copies of the base plan.
-                ast::GraphPattern::InlineData(data)
-                    if data
-                        .values
-                        .iter()
-                        .any(|row| row.iter().any(Option::is_none)) =>
-                {
-                    if self.is_unit(&plan) {
-                        let values = self.translate_graph_pattern(
-                            &ast::GraphPattern::InlineData(data.clone()),
-                        )?;
-                        plan = self.join_patterns(plan, values)?;
-                    } else {
-                        let mut branches = Vec::new();
-                        for row in &data.values {
-                            let mut conditions: Vec<LogicalExpression> = Vec::new();
-                            for (var, val) in data.variables.iter().zip(row.iter()) {
-                                if let Some(dv) = val {
-                                    let value = self.data_value_to_value(dv);
-                                    conditions.push(LogicalExpression::Binary {
-                                        left: Box::new(LogicalExpression::Variable(var.clone())),
-                                        op: BinaryOp::Eq,
-                                        right: Box::new(LogicalExpression::Literal(value)),
-                                    });
-                                }
-                            }
-                            if conditions.is_empty() {
-                                branches.push(plan.clone());
-                            } else {
-                                let combined = LogicalExpression::conjunction(conditions)
-                                    .expect("conditions non-empty");
-                                branches.push(wrap_filter(plan.clone(), combined));
-                            }
-                        }
-                        plan = if branches.len() == 1 {
-                            branches.into_iter().next().expect("single branch")
-                        } else {
-                            LogicalOperator::Union(UnionOp { inputs: branches })
-                        };
                     }
                 }
                 _ => {
@@ -1438,15 +1459,17 @@ impl SparqlTranslator {
         // empty group so far is Z, one solution, which the filter keeps or
         // drops as any other.
         for expr in exists_filters {
-            let predicate = self.translate_expression(expr)?;
-            plan = wrap_filter(plan, predicate);
+            let (input, predicate) =
+                self.per_solution(plan, |this| this.translate_expression(expr))?;
+            plan = wrap_filter(input, predicate);
         }
 
-        let filters = filter_exprs
-            .into_iter()
-            .map(|e| self.translate_expression(e))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((plan, filters))
+        self.per_solution(plan, |this| {
+            filter_exprs
+                .into_iter()
+                .map(|e| this.translate_expression(e))
+                .collect::<Result<Vec<_>>>()
+        })
     }
 
     /// `OPTIONAL { P }` after `left`, the group so far, is LeftJoin(left, P,
@@ -1651,19 +1674,25 @@ impl SparqlTranslator {
         }
     }
 
-    /// Whether `left` and `right` share a variable of the pattern. Inside
+    /// The variables of the pattern `left` and `right` share. Inside
     /// `GRAPH ?g`, ?g names the graph the pattern is evaluated in, not a
     /// variable of it (sec 18.6): sharing it alone is sharing none.
-    fn share_a_pattern_variable(&self, left: &LogicalOperator, right: &LogicalOperator) -> bool {
+    fn shared_pattern_variables(
+        &self,
+        left: &LogicalOperator,
+        right: &LogicalOperator,
+    ) -> Vec<String> {
         let right_variables = Self::collect_operator_variables(right);
-        Self::collect_operator_variables(left).iter().any(|name| {
+        let mut shared = Self::collect_operator_variables(left);
+        shared.retain(|name| {
             right_variables.contains(name)
                 && !self
                     .graph_context_stack
                     .iter()
                     .any(|graph| graph.as_variable() == Some(name.as_str()))
                 && !is_hidden_variable(name)
-        })
+        });
+        shared
     }
 
     fn translate_graph_pattern_unbound(
@@ -2055,10 +2084,27 @@ impl SparqlTranslator {
                 arguments,
             } => {
                 let name = self.translate_function_name(function);
-                let args = arguments
+                let mut args = arguments
                     .iter()
                     .map(|a| self.translate_expression(a))
                     .collect::<Result<Vec<_>>>()?;
+                // `BNODE(text)` reads the solution's own blank node, so a text gives one node
+                // per solution (17.4.2.9): its second argument.
+                if name.eq_ignore_ascii_case("BNODE")
+                    && args.len() == 1
+                    && let Some((solution, read)) = &mut self.solution
+                {
+                    *read = true;
+                    args.push(LogicalExpression::Variable(solution.clone()));
+                }
+                // `IRI` resolves its text against the base IRI (17.4.2.8): its second argument.
+                if ["IRI", "URI"]
+                    .iter()
+                    .any(|iri| name.eq_ignore_ascii_case(iri))
+                    && let Some(base) = &self.base
+                {
+                    args.push(LogicalExpression::Literal(Value::from(base.as_str())));
+                }
                 Ok(LogicalExpression::SparqlCall { name, args })
             }
 
@@ -2238,30 +2284,151 @@ impl SparqlTranslator {
         }
     }
 
+    /// Whether a SELECT expression reads an alias defined before it. An `EXISTS` reads the whole
+    /// solution by substitution (18.6).
+    fn reads_an_earlier_alias(projections: &[Projection]) -> bool {
+        let mut defined: HashSet<String> = HashSet::new();
+        projections.iter().any(|projection| {
+            let mut read = HashSet::new();
+            collect_expression_variables(&projection.expression, &mut read);
+            let reads = !read.is_disjoint(&defined)
+                || (!defined.is_empty()
+                    && crate::query::plan::has_subquery(&projection.expression));
+            defined.extend(projection.alias.clone());
+            reads
+        })
+    }
+
+    /// `plan` with the variable `projection` computes as a column (SPARQL's Extend), which the
+    /// projection then reads. An aggregate has its column.
+    fn extend(plan: LogicalOperator, projection: &mut Projection) -> LogicalOperator {
+        let Some(alias) = projection.alias.clone() else {
+            return plan;
+        };
+        if matches!(&projection.expression, LogicalExpression::Variable(name) if *name == alias) {
+            return plan;
+        }
+        let column = LogicalExpression::Variable(alias.clone());
+        LogicalOperator::Bind(BindOp {
+            expression: std::mem::replace(&mut projection.expression, column),
+            variable: alias,
+            input: Box::new(plan),
+        })
+    }
+
+    /// The aggregates the SELECT projects as they are, under their aliases.
     fn extract_aggregates_for_select(
         &mut self,
         select: &ast::SelectQuery,
-    ) -> Result<(Vec<AggregateExpr>, Vec<LogicalExpression>)> {
+    ) -> Result<Vec<AggregateExpr>> {
         let mut aggregates = Vec::new();
-        let mut group_by = Vec::new();
-
         if let ast::Projection::Variables(vars) = &select.projection {
             for pv in vars {
-                if self.is_aggregate_expression(&pv.expression) {
-                    if let Some(agg) = self.extract_aggregate(&pv.expression, &pv.alias)? {
-                        aggregates.push(agg);
-                    }
-                } else {
-                    group_by.push(self.translate_expression(&pv.expression)?);
-                }
+                aggregates.extend(self.extract_aggregate(&pv.expression, &pv.alias)?);
             }
         }
-
-        Ok((aggregates, group_by))
+        Ok(aggregates)
     }
 
-    fn is_aggregate_expression(&self, expr: &ast::Expression) -> bool {
-        matches!(expr, ast::Expression::Aggregate(_))
+    /// A query that groups (a GROUP BY, an aggregate, or a HAVING alone) projects only its group
+    /// keys, aggregates, and expressions over them or over an alias the SELECT defined before
+    /// (SPARQL 1.1, 11.4 and 18.2.4.1): another variable has no one value per group. `SELECT *`
+    /// is refused. The error names the first variable that is not grouped and both fixes.
+    fn check_grouped_projection(select: &ast::SelectQuery, plan: &LogicalOperator) -> Result<()> {
+        let mut grouped: HashSet<&str> = HashSet::new();
+        for condition in select.solution_modifiers.group_by.iter().flatten() {
+            match condition {
+                ast::GroupCondition::Variable(name)
+                | ast::GroupCondition::Expression {
+                    alias: Some(name), ..
+                } => {
+                    grouped.insert(name.as_str());
+                }
+                ast::GroupCondition::Expression { alias: None, .. }
+                | ast::GroupCondition::BuiltInCall(_) => {}
+            }
+        }
+        // A trailing VALUES joins the groups (18.2.4.3): its variables are bound per group.
+        if let Some(values) = &select.solution_modifiers.values {
+            grouped.extend(values.variables.iter().map(String::as_str));
+        }
+        let ungrouped = |variable: &str, lead: &str| {
+            Error::from(QueryError::semantic(format!(
+                "{lead}?{variable}, which is not grouped: a query with GROUP BY, an aggregate or \
+                 HAVING projects only its group keys and aggregates; add ?{variable} to GROUP BY \
+                 or project SAMPLE(?{variable})"
+            )))
+        };
+        let vars = match &select.projection {
+            ast::Projection::Wildcard => {
+                let variables = Self::collect_operator_variables(plan);
+                return match variables
+                    .iter()
+                    .find(|name| !name.starts_with("_:") && !grouped.contains(name.as_str()))
+                {
+                    Some(name) => Err(ungrouped(name, "SELECT * projects ")),
+                    None => Err(Error::from(QueryError::semantic(
+                        "SELECT * is not allowed in a query with GROUP BY, an aggregate or \
+                         HAVING: list the group keys and aggregates to project",
+                    ))),
+                };
+            }
+            ast::Projection::Variables(vars) => vars,
+        };
+        for pv in vars {
+            let mut read = Vec::new();
+            Self::variables_outside_aggregates(&pv.expression, &mut read);
+            if let Some(name) = read.into_iter().find(|name| !grouped.contains(name)) {
+                return Err(ungrouped(name, "the SELECT projects "));
+            }
+            if let Some(alias) = &pv.alias {
+                grouped.insert(alias.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    /// The variables `expr` reads outside its aggregates, in order. An `EXISTS` reads its
+    /// pattern by substitution, not as a projected value.
+    fn variables_outside_aggregates<'e>(expr: &'e ast::Expression, into: &mut Vec<&'e str>) {
+        match expr {
+            ast::Expression::Variable(name) | ast::Expression::Bound(name) => into.push(name),
+            ast::Expression::Binary { left, right, .. } => {
+                Self::variables_outside_aggregates(left, into);
+                Self::variables_outside_aggregates(right, into);
+            }
+            ast::Expression::Unary { operand, .. } => {
+                Self::variables_outside_aggregates(operand, into);
+            }
+            ast::Expression::Bracketed(inner) => Self::variables_outside_aggregates(inner, into),
+            ast::Expression::Conditional {
+                condition,
+                then_expression,
+                else_expression,
+            } => {
+                for part in [condition, then_expression, else_expression] {
+                    Self::variables_outside_aggregates(part, into);
+                }
+            }
+            ast::Expression::FunctionCall { arguments, .. }
+            | ast::Expression::Coalesce(arguments) => {
+                for argument in arguments {
+                    Self::variables_outside_aggregates(argument, into);
+                }
+            }
+            ast::Expression::In { expression, list }
+            | ast::Expression::NotIn { expression, list } => {
+                Self::variables_outside_aggregates(expression, into);
+                for item in list {
+                    Self::variables_outside_aggregates(item, into);
+                }
+            }
+            ast::Expression::Iri(_)
+            | ast::Expression::Literal(_)
+            | ast::Expression::Aggregate(_)
+            | ast::Expression::Exists(_)
+            | ast::Expression::NotExists(_) => {}
+        }
     }
 
     /// Recursively checks if an expression contains any aggregate function.
@@ -2398,11 +2565,11 @@ impl SparqlTranslator {
         }
     }
 
-    /// Replaces each aggregate of a HAVING expression, wherever it stands,
-    /// by a variable that reads its column: the column of the same aggregate
-    /// of `aggregates` (same function, arguments, DISTINCT and separator),
-    /// or of one this adds for the HAVING alone.
-    fn take_having_aggregates(
+    /// Replaces each aggregate of an expression of the HAVING, the SELECT or
+    /// the ORDER BY, wherever it stands, by a variable that reads its column:
+    /// the column of the same aggregate of `aggregates` (same function,
+    /// arguments, DISTINCT and separator), or of one this adds for it alone.
+    fn take_aggregates(
         &mut self,
         expr: &mut ast::Expression,
         aggregates: &mut Vec<AggregateExpr>,
@@ -2441,37 +2608,37 @@ impl SparqlTranslator {
                 *expr = ast::Expression::Variable(alias);
             }
             ast::Expression::Binary { left, right, .. } => {
-                self.take_having_aggregates(left, aggregates)?;
-                self.take_having_aggregates(right, aggregates)?;
+                self.take_aggregates(left, aggregates)?;
+                self.take_aggregates(right, aggregates)?;
             }
             ast::Expression::Unary { operand, .. } => {
-                self.take_having_aggregates(operand, aggregates)?;
+                self.take_aggregates(operand, aggregates)?;
             }
             ast::Expression::FunctionCall { arguments, .. } => {
                 for argument in arguments {
-                    self.take_having_aggregates(argument, aggregates)?;
+                    self.take_aggregates(argument, aggregates)?;
                 }
             }
-            ast::Expression::Bracketed(inner) => self.take_having_aggregates(inner, aggregates)?,
+            ast::Expression::Bracketed(inner) => self.take_aggregates(inner, aggregates)?,
             ast::Expression::Conditional {
                 condition,
                 then_expression,
                 else_expression,
             } => {
-                self.take_having_aggregates(condition, aggregates)?;
-                self.take_having_aggregates(then_expression, aggregates)?;
-                self.take_having_aggregates(else_expression, aggregates)?;
+                self.take_aggregates(condition, aggregates)?;
+                self.take_aggregates(then_expression, aggregates)?;
+                self.take_aggregates(else_expression, aggregates)?;
             }
             ast::Expression::Coalesce(expressions) => {
                 for expression in expressions {
-                    self.take_having_aggregates(expression, aggregates)?;
+                    self.take_aggregates(expression, aggregates)?;
                 }
             }
             ast::Expression::In { expression, list }
             | ast::Expression::NotIn { expression, list } => {
-                self.take_having_aggregates(expression, aggregates)?;
+                self.take_aggregates(expression, aggregates)?;
                 for item in list {
-                    self.take_having_aggregates(item, aggregates)?;
+                    self.take_aggregates(item, aggregates)?;
                 }
             }
             // No aggregate inside: an EXISTS pattern is evaluated per group
@@ -2671,11 +2838,11 @@ impl SparqlTranslator {
             | LogicalOperator::CreateNode(_)
             | LogicalOperator::CreateEdge(_)
             | LogicalOperator::Create(_)
-            | LogicalOperator::DeleteNode(_)
-            | LogicalOperator::DeleteEdge(_)
+            | LogicalOperator::Delete(_)
             | LogicalOperator::SetProperty(_)
             | LogicalOperator::AddLabel(_)
             | LogicalOperator::RemoveLabel(_)
+            | LogicalOperator::Eager(_)
             | LogicalOperator::Return(_)
             | LogicalOperator::Unwind(_)
             | LogicalOperator::MapCollect(_)
@@ -2970,6 +3137,35 @@ impl SparqlTranslator {
             graph,
             input: None,
             dataset: self.dataset.clone(),
+        })
+    }
+
+    /// `translate` run with `BNODE(text)` reading a variable that names the solution, and
+    /// `plan` extended with that variable, a blank node new in each solution, when one read it
+    /// (17.4.2.9: one text gives one node within a solution).
+    fn per_solution<T>(
+        &mut self,
+        plan: LogicalOperator,
+        translate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(LogicalOperator, T)> {
+        let name = format!("_:solution{}", self.next_anon());
+        let outer = self.solution.replace((name, false));
+        let translated = translate(self);
+        let inner = std::mem::replace(&mut self.solution, outer);
+        let translated = translated?;
+        Ok(match inner {
+            Some((variable, true)) => (
+                LogicalOperator::Bind(BindOp {
+                    expression: LogicalExpression::SparqlCall {
+                        name: "BNODE".to_string(),
+                        args: Vec::new(),
+                    },
+                    variable,
+                    input: Box::new(plan),
+                }),
+                translated,
+            ),
+            _ => (plan, translated),
         })
     }
 
@@ -3875,5 +4071,25 @@ mod tests {
             "Property path ? should translate: {:?}",
             result.err()
         );
+    }
+
+    /// The ungrouped-variable check reads `BOUND`'s variable and all three parts
+    /// of `IF`. Through SPARQL text a SELECT expression parses both as function
+    /// calls, which read their arguments anyway, so only the AST reaches these arms.
+    #[test]
+    fn a_grouped_projection_reads_bound_and_every_part_of_if() {
+        let variable = |name: &str| Box::new(ast::Expression::Variable(name.to_string()));
+        let bound = ast::Expression::Bound("vincent".to_string());
+        let mut read = Vec::new();
+        SparqlTranslator::variables_outside_aggregates(&bound, &mut read);
+        assert_eq!(read, ["vincent"]);
+        let conditional = ast::Expression::Conditional {
+            condition: variable("jules"),
+            then_expression: variable("mia"),
+            else_expression: variable("butch"),
+        };
+        let mut read = Vec::new();
+        SparqlTranslator::variables_outside_aggregates(&conditional, &mut read);
+        assert_eq!(read, ["jules", "mia", "butch"]);
     }
 }

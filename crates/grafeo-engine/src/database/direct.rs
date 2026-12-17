@@ -347,10 +347,25 @@ impl Open {
         })
     }
 
+    /// Whether a uniqueness rule may look up an index of `store`, the graph with storage key
+    /// `graph`, that waits for its first use: a write that checks the rule builds it, which takes
+    /// as long as the nodes are many.
+    fn rule_may_build_index(&self, store: &RowGroupStore, graph: Option<&str>) -> bool {
+        let waiting = store.waiting_indexes();
+        if waiting.is_empty() {
+            return false;
+        }
+        let rules = CatalogConstraintValidator::of_graph(&self.catalog, graph);
+        waiting
+            .iter()
+            .any(|(label, key)| rules.looks_up(label.as_deref(), key.as_str()))
+    }
+
     /// Runs one direct call (a batch is one too) on `target`: a single call
     /// while no transaction is open commits at once; otherwise the call is a
-    /// private transaction; on a read-only or external store, an implicit
-    /// transaction of a session.
+    /// private transaction, and so is one that may build an index, which
+    /// must not hold commits off meanwhile; on a read-only or external
+    /// store, an implicit transaction of a session.
     fn write_direct<T: 'static>(
         &self,
         target: DirectTarget<'_>,
@@ -360,7 +375,10 @@ impl Open {
         if let Some((store, graph)) = self.direct_store(target)?
             && self.writes_privately()
         {
-            if !batch && let Some(_gate) = self.transaction_manager.idle_gate() {
+            if !batch
+                && !self.rule_may_build_index(&store, graph.as_deref())
+                && let Some(_gate) = self.transaction_manager.idle_gate()
+            {
                 return self.write_immediate(&store, graph.as_deref(), write);
             }
             return self.write_private(&store, graph.as_deref(), write);
@@ -493,29 +511,51 @@ impl Open {
         // While the database keeps history, the time of the call: its WAL
         // group carries it, and the time index records it once published.
         let at = self.transaction_manager.commit_time();
+        // Whether the call reports to change data capture, read once: its
+        // group carries the clock exactly when it reports events.
+        #[cfg(feature = "cdc")]
+        let capture = self.cdc_active();
 
         #[cfg(feature = "wal")]
-        if let Some(wal) = &self.wal
-            && !changes.is_empty()
-            && let Err(error) = Self::log_immediate(wal, &changes, epoch, at)
-        {
-            self.transaction_manager.poison(&format!(
-                "a direct write at epoch {epoch:?} is applied but not in the WAL: {error}"
-            ));
-            return Err(Error::Transaction(
-                grafeo_common::utils::error::TransactionError::CommitOutcomeUnknown(
-                    error.to_string(),
-                ),
-            ));
-        }
+        let first = match &self.wal {
+            Some(wal) if !changes.is_empty() => {
+                #[cfg(feature = "cdc")]
+                let clock = capture.then(|| self.cdc_log.clock().as_ref());
+                #[cfg(not(feature = "cdc"))]
+                let clock = None;
+                match Self::log_immediate(wal, &changes, epoch, at, clock) {
+                    Ok(first) => first,
+                    Err(error) => {
+                        self.transaction_manager.poison(&format!(
+                            "a direct write at epoch {epoch:?} is applied but not in the WAL: \
+                             {error}"
+                        ));
+                        return Err(Error::Transaction(
+                            grafeo_common::utils::error::TransactionError::CommitOutcomeUnknown(
+                                error.to_string(),
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
         // Reported before the epoch is published, while commits are held
         // off: in epoch order, as a commit reports its changes.
         #[cfg(feature = "cdc")]
-        if self.cdc_active()
-            && let Some(stamps) = self.cdc_log.reserve_for(&changes)
-        {
-            self.cdc_log.record_commit(&changes, epoch, stamps);
+        if capture {
+            #[cfg(not(feature = "wal"))]
+            let first: Option<(
+                grafeo_common::types::HlcTimestamp,
+                Vec<(usize, grafeo_common::storage::log_record::ImageLogged)>,
+            )> = None;
+            let logged = first
+                .as_ref()
+                .map(|(first, refused)| (*first, refused.as_slice()));
+            self.cdc_log.record_commit_at(&changes, epoch, logged);
         }
+        #[cfg(all(feature = "wal", not(feature = "cdc")))]
+        let _ = first;
         // What it replaced, in the ledger before its epoch is published, as a commit's is.
         let replaced = changes.superseded_bytes() as u64;
         self.transaction_manager.add_replaced(replaced);
@@ -533,7 +573,10 @@ impl Open {
     }
 
     /// Writes the WAL group of a direct call that committed at once at
-    /// `epoch`, which wrote `changes`.
+    /// `epoch`, which wrote `changes`. With `clock` (the call reports to
+    /// change data capture) it reserves the call's timestamps under its
+    /// commit hold and writes a clocked group with before-images; the first
+    /// timestamp it reserved.
     ///
     /// # Errors
     ///
@@ -544,20 +587,37 @@ impl Open {
         changes: &grafeo_common::change::ChangeSet,
         epoch: EpochId,
         at: Option<u64>,
-    ) -> Result<()> {
-        let mut group = wal
-            .begin_group(TransactionId::SYSTEM)
-            .map_err(crate::database::wal_log::commit_error)?;
+        clock: Option<&grafeo_common::types::HlcClock>,
+    ) -> Result<
+        Option<(
+            grafeo_common::types::HlcTimestamp,
+            Vec<(usize, grafeo_common::storage::log_record::ImageLogged)>,
+        )>,
+    > {
+        let begun = if changes.holds_point() {
+            wal.begin_point_group(TransactionId::SYSTEM)
+        } else {
+            wal.begin_group(TransactionId::SYSTEM)
+        };
+        let mut group = begun.map_err(crate::database::wal_log::commit_error)?;
+        let first = crate::database::wal_log::reserve_clock(clock, changes);
+        // The image rule's verdicts, once per write, for the log and the events.
+        let refused = if first.is_some() {
+            changes.refused_images()
+        } else {
+            Vec::new()
+        };
         crate::database::wal_log::write_group_at(
             &mut group,
             changes,
             epoch,
             grafeo_common::storage::log_record::Origin::Direct,
             at,
+            first.map(|first| (first, refused.as_slice())),
         )?;
         group
             .finish()
-            .map(|_| ())
+            .map(|_| first.map(|first| (first, refused)))
             .map_err(crate::database::wal_log::commit_error)
     }
 
@@ -638,7 +698,9 @@ impl Open {
         graph: Option<&str>,
         write: impl FnOnce(&GraphWriter) -> std::result::Result<T, OperatorError>,
     ) -> Result<T> {
-        // Only this shell is generic: one copy per kind of call.
+        // Only this shell is generic: one copy per kind of call. Read before it begins: a
+        // rule that came between counts as changed.
+        let rules = self.catalog.rules_generation();
         let (transaction, changes, writer) = self.start_private(store, graph)?;
         // A panic in the call is handled like an error, then raised again:
         // its writes are rolled back first.
@@ -646,7 +708,7 @@ impl Open {
         drop(writer);
         match outcome {
             Ok(Ok(value)) => {
-                self.commit_private(transaction, &changes, store)?;
+                self.commit_private(transaction, &changes, store, rules)?;
                 // Committed: the set, emptied, is the next call's, with its
                 // buffers (as a session's, see `TransactionManager::recycle`).
                 self.transaction_manager.recycle(changes);
@@ -713,12 +775,14 @@ impl Open {
     /// Commits the private transaction `transaction`, which wrote
     /// `changes` in `store`: stamps them with the commit epoch, logs them
     /// as one WAL group, reports them to change data capture, publishes the
-    /// epoch.
+    /// epoch. A rule that came since `rules`, the generation it began at, did
+    /// not check its writes, so they are checked first.
     fn commit_private(
         &self,
         transaction: TransactionId,
         changes: &TransactionChanges,
         store: &Arc<RowGroupStore>,
+        rules: u64,
     ) -> Result<()> {
         let commit = match self.transaction_manager.start_commit(transaction) {
             Ok(commit) => commit,
@@ -728,6 +792,18 @@ impl Open {
             }
         };
         let epoch = commit.epoch();
+        if self.catalog.rules_generation() != rules
+            && let Err(error) = crate::catalog::check_writes_against_rules(
+                &self.catalog,
+                transaction,
+                changes,
+                |_| Arc::clone(store) as Arc<dyn GraphStore>,
+            )
+        {
+            commit.abort();
+            let _ = self.rollback_private(transaction, changes);
+            return Err(error);
+        }
         // A call that changed nothing (a removal of what is not there) is no
         // committed change for the checkpointer, as the WAL records none.
         #[cfg(feature = "grafeo-file")]
@@ -741,6 +817,14 @@ impl Open {
         #[cfg(feature = "testing-statement-injection")]
         grafeo_common::testing::commit_hook::run_during_held_change();
 
+        // Whether the call reports to change data capture, read once, before
+        // its group is written.
+        #[cfg(feature = "cdc")]
+        let capture = self.cdc_active();
+        #[cfg(all(feature = "wal", feature = "cdc"))]
+        let clock = capture.then(|| self.cdc_log.clock().as_ref());
+        #[cfg(all(feature = "wal", not(feature = "cdc")))]
+        let clock = None;
         // The group is in the log before anything of the commit is stamped
         // (#498): one that is not written takes the commit back, and the
         // call is rolled back.
@@ -753,6 +837,7 @@ impl Open {
                 changes,
                 &[],
                 grafeo_common::storage::log_record::Origin::Direct,
+                clock,
             ) {
                 Ok(written) => written,
                 Err(error) => {
@@ -771,7 +856,7 @@ impl Open {
         // written, the sync comes after it, then the ordered publish.
         let publish = commit.written();
         #[cfg(feature = "wal")]
-        if let (Some(wal), Some(logged)) = (&self.wal, logged) {
+        if let (Some(wal), Some(logged)) = (&self.wal, &logged) {
             crate::database::wal_log::sync_commit(wal, logged)?;
         }
 
@@ -785,14 +870,17 @@ impl Open {
                 ))
             })?;
 
-            // Reported in epoch order, before the epoch is published.
+            // Reported in epoch order, before the epoch is published, with
+            // the timestamps reserved with its group.
             #[cfg(feature = "cdc")]
-            if self.cdc_active() {
-                changes.read(|set| {
-                    if let Some(stamps) = self.cdc_log.reserve_for(set) {
-                        self.cdc_log.record_commit(set, epoch, stamps);
-                    }
+            if capture {
+                #[cfg(feature = "wal")]
+                let logged = logged.as_ref().and_then(|logged| {
+                    logged.clock.map(|first| (first, logged.refused.as_slice()))
                 });
+                #[cfg(not(feature = "wal"))]
+                let logged = None;
+                changes.read(|set| self.cdc_log.record_commit_at(set, epoch, logged));
             }
 
             // The database has one epoch: the root store follows every

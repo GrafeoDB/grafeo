@@ -21,7 +21,7 @@ use grafeo_common::clock::Instant;
 use grafeo_common::types::{LogicalType, Value};
 use grafeo_common::utils::error::{Error, QueryError, Result};
 use grafeo_core::execution::operators::Operator;
-use grafeo_core::execution::{DataChunk, deadline};
+use grafeo_core::execution::{DataChunk, deadline, warnings};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use std::sync::Arc;
@@ -150,7 +150,7 @@ impl<'s> ResultStream<'s> {
     /// error it keeps what was raised before it.
     #[must_use]
     pub fn warnings(&self) -> Vec<QueryWarning> {
-        self.warnings.raised().to_query_warnings()
+        self.warnings.to_query_warnings()
     }
     /// Where the statement raises its warnings, for a caller that reads them
     /// while another thread pulls rows: reading it never waits for the
@@ -187,6 +187,7 @@ impl<'s> ResultStream<'s> {
         check_deadline(self.deadline)?;
         // The operators check the deadline in their own loops too.
         let _deadline = deadline::enter(self.deadline);
+        let _warnings = warnings::enter(Arc::clone(&self.warnings));
         let Some(next) = self.operator.next() else {
             return Err(Error::Transaction(
                 grafeo_common::utils::error::TransactionError::DatabaseClosed,
@@ -233,7 +234,7 @@ impl<'s> ResultStream<'s> {
             super::note_column_types(&chunk, &mut result);
             append_chunk(&chunk, &mut result);
         }
-        result.warnings = self.warnings.raised().to_query_warnings();
+        result.warnings = self.warnings.to_query_warnings();
         Ok(result)
     }
 }
@@ -369,7 +370,7 @@ impl OwnedResultStream {
     /// The warnings the statement raised so far (see [`ResultStream::warnings`]).
     #[must_use]
     pub fn warnings(&self) -> Vec<QueryWarning> {
-        self.warnings.raised().to_query_warnings()
+        self.warnings.to_query_warnings()
     }
     /// Where the statement raises its warnings, for a caller that reads them
     /// while another thread pulls rows: reading it never waits for the
@@ -418,6 +419,7 @@ impl OwnedResultStream {
         check_deadline(self.deadline)?;
         // The operators check the deadline in their own loops too.
         let _deadline = deadline::enter(self.deadline);
+        let _warnings = warnings::enter(Arc::clone(&self.warnings));
         let Some(next) = self.operator.next() else {
             return Err(Error::Transaction(
                 grafeo_common::utils::error::TransactionError::DatabaseClosed,
@@ -465,7 +467,7 @@ impl OwnedResultStream {
             super::note_column_types(&chunk, &mut result);
             append_chunk(&chunk, &mut result);
         }
-        result.warnings = self.warnings.raised().to_query_warnings();
+        result.warnings = self.warnings.to_query_warnings();
         Ok(result)
     }
 }

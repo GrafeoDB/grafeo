@@ -9,10 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use grafeo_common::types::{ArcStr, NodeId, PropertyKey, ReadView, Value};
 use parking_lot::RwLock;
 
+use super::super::residency::{Missing, ReadError};
 use super::super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
-use super::IndexSearch;
 use super::key::{SearchKey, search_key};
-use crate::index::text::InvertedIndex;
+use super::slots::{Kind, Slot};
+use super::{EVERY_GROUP, IndexSearch};
+use crate::index::text::{InvertedIndex, TextIndexOptions};
+
+/// About the heap bytes a text index takes per node it holds: its postings, its terms' share and
+/// the document's length. What a build reserves before it reads the first row.
+pub const TEXT_INDEX_BYTES_PER_NODE: usize = 256;
 
 /// A text index of the store, with the label and key it indexes.
 pub(super) struct TextEntry {
@@ -22,9 +28,37 @@ pub(super) struct TextEntry {
     /// The index's heap bytes as the store's writes last left them (see
     /// [`InvertedIndex::counted_bytes`]), read without its lock.
     counted: AtomicUsize,
+    /// Whether it waits for its first use (`slots`): it is empty, and the
+    /// writes leave it so. One being built takes them, and has its slot still.
+    pub(super) waits: bool,
 }
 
 impl TextEntry {
+    /// `index` on `label` and `property`, which the writes keep.
+    fn new(label: &str, property: &str, index: Arc<RwLock<InvertedIndex>>) -> Self {
+        let counted = index.read().counted_bytes();
+        Self {
+            label: ArcStr::from(label),
+            property: PropertyKey::new(property),
+            index,
+            counted: AtomicUsize::new(counted),
+            waits: false,
+        }
+    }
+
+    /// The label and key it indexes.
+    pub(super) fn on(&self) -> (&str, &str) {
+        (self.label.as_str(), self.property.as_str())
+    }
+
+    /// Makes it wait for its first use again, empty. Returns the index it had.
+    pub(super) fn reset(&mut self) -> Arc<RwLock<InvertedIndex>> {
+        let empty = InvertedIndex::with_options(self.index.read().options().clone());
+        self.counted = AtomicUsize::new(empty.counted_bytes());
+        self.waits = true;
+        std::mem::replace(&mut self.index, Arc::new(RwLock::new(empty)))
+    }
+
     /// The index's heap bytes as the writes keep them: one load.
     pub(super) fn counted_bytes(&self) -> usize {
         self.counted.load(Ordering::Relaxed)
@@ -54,27 +88,36 @@ impl Inner {
     /// The text an index of `entry`'s label and key holds for node `raw`:
     /// the node's newest value of the key, when it is a string and the node
     /// has the label now.
-    fn newest_text(&self, raw: u64, entry: &TextEntry) -> Option<ArcStr> {
-        let (group, row) = self.node(raw)?;
-        let label = self.label_id(&entry.label)?;
-        if !group.labels.get(&label).is_some_and(|rows| rows.get(row)) {
-            return None;
+    fn newest_text(&self, raw: u64, entry: &TextEntry) -> Result<Option<ArcStr>, Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(None);
+        };
+        let Some(label) = self.label_id(&entry.label) else {
+            return Ok(None);
+        };
+        if !group.label(label)?.is_some_and(|rows| rows.get(row)) {
+            return Ok(None);
         }
-        match group
-            .columns
-            .get(self.keys.get_id(entry.property.as_str())?, row)?
-        {
-            Value::String(text) => Some(text),
+        let Some(key) = self.keys.get_id(entry.property.as_str()) else {
+            return Ok(None);
+        };
+        Ok(match group.columns.get(key, row)? {
+            Some(Value::String(text)) => Some(text),
             _ => None,
-        }
+        })
     }
 
     /// Brings `entry`'s index in line with node `raw`'s newest state: it
     /// holds the node's text, taken again when `value_changed` or when it
     /// lacks it, or it does not hold the node.
-    fn sync_text_entry(&self, raw: u64, entry: &TextEntry, value_changed: bool) {
+    pub(super) fn sync_text_entry(
+        &self,
+        raw: u64,
+        entry: &TextEntry,
+        value_changed: bool,
+    ) -> Result<(), Missing> {
         let id = NodeId::new(raw);
-        match self.newest_text(raw, entry) {
+        match self.newest_text(raw, entry)? {
             Some(text) => {
                 let mut index = entry.index.write();
                 if value_changed || !index.contains(id) {
@@ -94,10 +137,11 @@ impl Inner {
                 }
             }
         }
+        Ok(())
     }
 
-    /// Brings the text indexes on key `key` (`None`: any) and of label
-    /// `label` (`None`: any) in line with node `raw` (see
+    /// Brings the text indexes the writes keep on key `key` (`None`: any) and
+    /// of label `label` (`None`: any) in line with node `raw` (see
     /// [`sync_text_entry`](Self::sync_text_entry)).
     pub(in crate::graph::rowgroup) fn sync_text(
         &self,
@@ -105,20 +149,21 @@ impl Inner {
         key: Option<&str>,
         label: Option<&str>,
         value_changed: bool,
-    ) {
-        for entry in self.indexes.text.values() {
+    ) -> Result<(), Missing> {
+        for entry in self.indexes.kept_text() {
             if key.is_some_and(|key| key != entry.property.as_str())
                 || label.is_some_and(|label| label != entry.label.as_str())
             {
                 continue;
             }
-            self.sync_text_entry(raw, entry, value_changed);
+            self.sync_text_entry(raw, entry, value_changed)?;
         }
+        Ok(())
     }
 
     /// Takes node `id` out of every text index.
     pub(in crate::graph::rowgroup) fn unindex_text(&self, id: NodeId) {
-        for entry in self.indexes.text.values() {
+        for entry in self.indexes.kept_text() {
             let held = entry.index.read().contains(id);
             if held {
                 let mut index = entry.index.write();
@@ -132,30 +177,42 @@ impl Inner {
     /// the nodes whose versions readers may tell apart: an index built from
     /// what a reader at the current epoch sees lacks what open transactions
     /// wrote and the nodes deleted since an older reader's epoch.
-    fn reconcile_text(&self, entry: &TextEntry) {
+    fn reconcile_text(&self, entry: &TextEntry) -> Result<(), Missing> {
         let key = self.keys.get_id(entry.property.as_str());
         // Only the listed row groups hold stamps or chains (`collect`).
         for (number, group) in self.listed_node_groups() {
             let base = number * ROWS_PER_GROUP;
-            for row in Self::unsettled_rows(group, key) {
+            for row in Self::unsettled_rows(group, key)? {
                 let value_changed =
                     key.is_some_and(|key| group.columns.kept(key, row).next().is_some());
-                self.sync_text_entry(base + row as u64, entry, value_changed);
+                self.sync_text_entry(base + row as u64, entry, value_changed)?;
             }
         }
+        Ok(())
     }
 
     /// Node `raw`'s text of key `key` as `read` sees the node, when the
     /// node has label id `label` at the view.
-    fn text_at(&self, raw: u64, label: u32, key: Option<u32>, read: Read) -> Option<ArcStr> {
-        let (group, row) = self.node(raw)?;
-        if !group.version(row).visible(read) || !group.has_label_at(row, label, read) {
-            return None;
+    fn text_at(
+        &self,
+        raw: u64,
+        label: u32,
+        key: Option<u32>,
+        read: Read,
+    ) -> Result<Option<ArcStr>, Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(None);
+        };
+        if !group.version(row)?.visible(read) || !group.has_label_at(row, label, read)? {
+            return Ok(None);
         }
-        match group.columns.get_at(key?, row, read)? {
-            Value::String(text) => Some(text),
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        Ok(match group.columns.get_at(key, row, read)? {
+            Some(Value::String(text)) => Some(text),
             _ => None,
-        }
+        })
     }
 
     /// The documents of the text index on `label` and `property` that
@@ -172,7 +229,7 @@ impl Inner {
         limit: TextLimit,
         allowed: Option<&HashSet<NodeId>>,
         read: Read,
-    ) -> grafeo_common::utils::error::Result<Vec<(NodeId, f64)>> {
+    ) -> Result<Vec<(NodeId, f64)>, ReadError> {
         let Some(entry) = self.indexes.text.get(&search_key(label, property)) else {
             return Ok(Vec::new());
         };
@@ -186,24 +243,34 @@ impl Inner {
         let key = self.keys.get_id(property);
         let changed = self.changed_rows(key);
         let index = entry.index.read();
+        // The first part on file a visibility test met: the search's answer is then dropped.
+        let met = std::cell::Cell::new(None);
         let mut scores = index
             .scores_until(
                 query,
                 |id| {
                     allowed.is_none_or(|allowed| allowed.contains(&id))
                         && !changed.contains(&id.as_u64())
-                        && self.node_visible(id.as_u64(), read)
+                        && self
+                            .node_visible(id.as_u64(), read)
+                            .unwrap_or_else(|missing| {
+                                met.set(Some(missing));
+                                false
+                            })
                 },
                 &mut ticker,
             )
             .map_err(timeout)?;
+        if let Some(missing) = met.take() {
+            return Err(missing.into());
+        }
         if let Some(label) = self.label_id(label) {
             for raw in changed {
                 ticker.tick().map_err(timeout)?;
                 if allowed.is_some_and(|allowed| !allowed.contains(&NodeId::new(raw))) {
                     continue;
                 }
-                if let Some(text) = self.text_at(raw, label, key, read)
+                if let Some(text) = self.text_at(raw, label, key, read)?
                     && let Some(score) = index.score_text(&text, query)
                 {
                     scores.insert(NodeId::new(raw), score);
@@ -233,73 +300,119 @@ impl Inner {
         property: &str,
         query: &str,
         read: Read,
-    ) -> Option<f64> {
-        let entry = self.indexes.text.get(&search_key(label, property))?;
+    ) -> Result<Option<f64>, Missing> {
+        let Some(entry) = self.indexes.text.get(&search_key(label, property)) else {
+            return Ok(None);
+        };
         let index = entry.index.read();
         let key = self.keys.get_id(property);
-        let Some((group, row)) = self.node(raw) else {
-            return Some(0.0);
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(Some(0.0));
         };
         if !Self::changed(group, row, key) {
-            let seen = group.version(row).visible(read);
-            return Some(if seen {
+            let seen = group.version(row)?.visible(read);
+            return Ok(Some(if seen {
                 index.score_document(NodeId::new(raw), query)
             } else {
                 0.0
-            });
+            }));
         }
-        Some(
-            self.label_id(label)
-                .and_then(|label| self.text_at(raw, label, key, read))
-                .and_then(|text| index.score_text(&text, query))
+        let text = match self.label_id(label) {
+            Some(label) => self.text_at(raw, label, key, read)?,
+            None => None,
+        };
+        Ok(Some(
+            text.and_then(|text| index.score_text(&text, query))
                 .unwrap_or(0.0),
-        )
+        ))
     }
 
-    /// Whether the store has a text index on `label` and `property`.
+    /// Whether the store has a text index on `label` and `property`, built or
+    /// declared.
     pub(in crate::graph::rowgroup) fn has_text_index(&self, label: &str, property: &str) -> bool {
         self.indexes.text.contains_key(&search_key(label, property))
     }
 }
 
 impl RowGroupStore {
+    /// Holds a text index for a label and a property by its definition, whose
+    /// settings are `options`, without reading a row: its first use builds it
+    /// (#713). One on the pair already, built or declared, is kept.
+    pub fn declare_text_index(&self, label: &str, property: &str, options: TextIndexOptions) {
+        let mut inner = self.inner.write();
+        if inner.has_text_index(label, property) {
+            return;
+        }
+        let index = Arc::new(RwLock::new(InvertedIndex::with_options(options)));
+        let mut entry = TextEntry::new(label, property, index);
+        entry.waits = true;
+        inner.counting(Touched::none(), |inner| {
+            let indexes = &mut inner.indexes;
+            indexes.text.insert(SearchKey::new(label, property), entry);
+            let slot = Slot::new(Kind::Text, Some(label), property);
+            indexes.declared.push(slot);
+        });
+        inner.settle();
+        self.note_declared(&inner.indexes);
+    }
+
+    /// Builds the text index on `label` and `property`, if it waits for its
+    /// first use, for a search that is about to read it.
+    ///
+    /// # Errors
+    ///
+    /// As [`require_search`](Self::require_search).
+    #[inline]
+    pub(in crate::graph::rowgroup) fn require_text_index(
+        &self,
+        label: &str,
+        property: &str,
+    ) -> grafeo_common::utils::error::Result<()> {
+        self.require_search(Kind::Text, label, property)
+    }
+
     /// Stores a text index for a label and a property, in place of one on
     /// the same pair (see `LpgStore::add_text_index`). The store keeps it
     /// from then on: the writes give it each node's newest text. It first
     /// brings the index in line with the newest state of the nodes whose
     /// versions readers may tell apart (an index built from what a reader at
     /// the current epoch sees lacks open transactions' writes).
-    pub fn add_text_index(&self, label: &str, property: &str, index: Arc<RwLock<InvertedIndex>>) {
-        let mut inner = self.inner.write();
-        let counted = index.read().counted_bytes();
-        let entry = TextEntry {
-            label: ArcStr::from(label),
-            property: PropertyKey::new(property),
-            counted: AtomicUsize::new(counted),
-            index,
-        };
-        inner.counting(Touched::none(), |inner| {
-            inner.reconcile_text(&entry);
-            inner
-                .indexes
-                .text
-                .insert(SearchKey::new(label, property), entry);
-        });
-        inner.settle();
+    ///
+    /// # Errors
+    ///
+    /// As [`load_index_parts`](Self::load_index_parts): the store takes no index, and keeps
+    /// one on the pair.
+    pub fn add_text_index(
+        &self,
+        label: &str,
+        property: &str,
+        index: Arc<RwLock<InvertedIndex>>,
+    ) -> grafeo_common::utils::error::Result<()> {
+        self.with_index_parts(Some(label), property, EVERY_GROUP, |inner| {
+            let entry = TextEntry::new(label, property, index);
+            inner.reconcile_text(&entry)?;
+            let indexes = &mut inner.indexes;
+            indexes.text.insert(SearchKey::new(label, property), entry);
+            indexes.drop_slot(Kind::Text, Some(label), property);
+            self.note_declared(indexes);
+            Ok(())
+        })
     }
 
     /// The best `search.k` documents of the text index on `label` and
     /// `property` for `query` that `view` sees, best first (equal scores by
     /// ascending node id), among `search`'s allowed nodes only when given:
     /// the database's `text_search`. Scores use the index's statistics of
-    /// now (decision Q5 A). `None` without the index.
+    /// now (decision Q5 A). `None` without the index. The first search after
+    /// an open builds it (#713).
     ///
     /// The store's lock is held for the search, and the index's lock only
     /// inside it, in the order the writes take them.
     ///
     /// # Errors
     ///
-    /// The timeout of a search past the running query's deadline.
+    /// The timeout of a search past the running query's deadline, or the
+    /// error of building the index.
     pub fn text_index_search_at(
         &self,
         label: &str,
@@ -308,22 +421,27 @@ impl RowGroupStore {
         search: IndexSearch<'_>,
         view: ReadView,
     ) -> grafeo_common::utils::error::Result<Option<Vec<(NodeId, f64)>>> {
-        let inner = self.inner.read();
-        if !inner.has_text_index(label, property) {
-            return Ok(None);
-        }
-        Some(inner.text_search_at(
-            label,
-            property,
-            query,
-            TextLimit::Top(search.k),
-            search.allowed,
-            Read::view(view),
-        ))
-        .transpose()
+        self.require_text_index(label, property)?;
+        self.read_or_fail(|inner| {
+            if !inner.has_text_index(label, property) {
+                return Ok(None);
+            }
+            inner
+                .text_search_at(
+                    label,
+                    property,
+                    query,
+                    TextLimit::Top(search.k),
+                    search.allowed,
+                    Read::view(view),
+                )
+                .map(Some)
+        })
     }
 
-    /// Retrieves the text index for a label and a property.
+    /// Retrieves the text index for a label and a property, built now if it
+    /// waits for its first use. `None` without the index, or when that build
+    /// fails (a search gives the error).
     ///
     /// The handle is for reads (searches, lengths, statistics). Write through the store, which
     /// counts what the index holds: an insert or a removal made through the handle leaves the
@@ -334,6 +452,7 @@ impl RowGroupStore {
         label: &str,
         property: &str,
     ) -> Option<Arc<RwLock<InvertedIndex>>> {
+        self.require_text_index(label, property).ok()?;
         self.inner
             .read()
             .indexes
@@ -342,10 +461,22 @@ impl RowGroupStore {
             .map(|entry| Arc::clone(&entry.index))
     }
 
-    /// Removes the text index for a label and a property. Returns `true` if
-    /// the index existed and was removed.
+    /// The settings of the text index on `label` and `property`, built or
+    /// declared.
+    #[must_use]
+    pub fn text_index_options(&self, label: &str, property: &str) -> Option<TextIndexOptions> {
+        let inner = self.inner.read();
+        let entry = inner.indexes.text.get(&search_key(label, property))?;
+        let options = entry.index.read().options().clone();
+        Some(options)
+    }
+
+    /// Removes the text index for a label and a property, built or declared.
+    /// Returns `true` if the index existed and was removed.
     pub fn remove_text_index(&self, label: &str, property: &str) -> bool {
         let mut inner = self.inner.write();
+        inner.indexes.drop_slot(Kind::Text, Some(label), property);
+        self.note_declared(&inner.indexes);
         let removed = inner.counting(Touched::none(), |inner| {
             inner
                 .indexes
@@ -357,10 +488,12 @@ impl RowGroupStore {
         removed
     }
 
-    /// The text indexes of this store as the account counts them: label,
-    /// property, heap bytes and documents, without a walk.
+    /// The text indexes of this store: label, property, heap bytes and
+    /// documents. The bytes are as the account counts them (`counted`), without
+    /// a walk, or by one.
     pub(in crate::graph::rowgroup) fn text_index_figures(
         &self,
+        counted: bool,
     ) -> Vec<(String, String, usize, usize)> {
         self.inner
             .read()
@@ -371,14 +504,19 @@ impl RowGroupStore {
                 (
                     key.label.clone(),
                     key.property.clone(),
-                    entry.counted_bytes(),
+                    if counted {
+                        entry.counted_bytes()
+                    } else {
+                        entry.walk_bytes()
+                    },
                     entry.index.read().len(),
                 )
             })
             .collect()
     }
 
-    /// Returns all text indexes as `(label, property, index)`.
+    /// Returns all text indexes as `(label, property, index)`: one that waits
+    /// for its first use is empty.
     #[must_use]
     pub fn text_index_entries(&self) -> Vec<(String, String, Arc<RwLock<InvertedIndex>>)> {
         self.inner

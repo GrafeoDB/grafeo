@@ -35,6 +35,9 @@ pub(super) struct FlushContext {
     pub transaction_id: u64,
     pub node_count: u64,
     pub edge_count: u64,
+    /// Whether a graph's values may hold a point: the image then needs the
+    /// points format revision.
+    pub holds_points: bool,
 }
 
 #[cfg(feature = "grafeo-file")]
@@ -49,6 +52,11 @@ impl FlushContext {
             last_transaction_id: self.transaction_id,
             node_count: self.node_count,
             edge_count: self.edge_count,
+            format_revision: if self.holds_points {
+                grafeo_storage::file::v3::header::POINTS_FORMAT_REVISION
+            } else {
+                grafeo_storage::file::v3::header::FORMAT_REVISION
+            },
         }
     }
 }
@@ -90,6 +98,9 @@ pub(super) struct FlushResult {
 /// onto the previous image. A failed image write keeps every segment for the
 /// same reason: the new header may have reached the disk, or not.
 ///
+/// Before step 1, the first checkpoint over a file of an older release keeps
+/// a copy of it ([`keep_older_database`]).
+///
 /// Lock order: the file's checkpoint guard, then the commit lock.
 ///
 /// # Errors
@@ -122,13 +133,60 @@ pub(super) fn flush_covering(
     let _checkpoint = fm.checkpoint_guard();
     // Refused before the WAL starts a segment for it.
     fm.check_checkpoint_allowed()?;
+    keep_older_database(fm, sources)?;
+    // The rows deleted below the horizon go before the image, so the file holds none: a
+    // collect and a reclamation with commits still going on, then under the hold again
+    // (`flush_holding`) for those that died in between.
+    collect_for_checkpoint(sources)?;
+    grafeo_common::testing::commit_hook::run_before_checkpoint_hold();
     let commits = sources.transaction_manager.hold_commits()?;
     flush_held(fm, sources, covered_lsn, commits)
 }
 
+/// Keeps a copy of a database an older release wrote before the checkpoint of
+/// `sources` writes its file in the current format (see
+/// [`keep_copy_before_upgrade`](super::migration::keep_copy_before_upgrade)).
+/// Every checkpoint of a database's own file calls it, under the checkpoint
+/// guard and before it holds commits, which need not wait for the copy.
+///
+/// # Errors
+///
+/// The copy cannot be made; the file is as it was.
+#[cfg(feature = "grafeo-file")]
+pub(super) fn keep_older_database(
+    fm: &GrafeoFileManager,
+    sources: &CheckpointSources,
+) -> Result<()> {
+    // The WAL knows since its open, without a read of the image's directory.
+    #[cfg(feature = "wal")]
+    if let Some(wal) = &sources.wal
+        && !wal.over_older_image()
+    {
+        return Ok(());
+    }
+    #[cfg(not(feature = "wal"))]
+    let _ = sources;
+    super::migration::keep_copy_before_upgrade(fm)
+}
+
+/// Collects at the horizon and reclaims every waiting row of every graph, for
+/// a checkpoint's image, once the history that image leaves out is in memory.
+///
+/// # Errors
+///
+/// A part of the file with such history cannot be read.
+#[cfg(feature = "grafeo-file")]
+fn collect_for_checkpoint(sources: &CheckpointSources) -> Result<()> {
+    let horizon = sources.transaction_manager.collect_horizon();
+    sources.store.load_left_history(horizon)?;
+    sources.store.gc_versions_for_checkpoint(horizon);
+    Ok(())
+}
+
 /// Whether `error` is the outcome-unknown error (`GRAFEO-S008`): a
 /// checkpoint failed between its header write and the header's sync, so the
-/// next open finds either image. The caller keeps its new state.
+/// next open finds either image, or its image could not be read back, so the
+/// parts keep the chunks they read. The caller keeps its new state.
 pub(super) fn is_outcome_unknown(error: &grafeo_common::utils::error::Error) -> bool {
     use grafeo_common::utils::error::{Error, StorageError};
 
@@ -184,6 +242,13 @@ fn flush_holding(
     covered_lsn: Option<u64>,
     hold: Hold<'_, '_>,
 ) -> Result<FlushResult> {
+    // Every checkpoint collects first, those whose callers hold commits
+    // already (a configuration change, a restore) as well.
+    collect_for_checkpoint(sources)?;
+    // The changes the image holds. Read before the snapshot: commits are held
+    // off, so none comes between, and a vector index a first use builds
+    // meanwhile, which may miss the snapshot, is left for the next checkpoint.
+    let covered = sources.transaction_manager.change_count();
     let image = match &hold {
         Hold::Release(commits) => sources.snapshot(commits)?,
         Hold::Keep(commits) => sources.snapshot(commits)?,
@@ -194,9 +259,6 @@ fn flush_holding(
     };
     let section_refs: Vec<&dyn Section> = image.sections.iter().map(AsRef::as_ref).collect();
     let held = image.held;
-    // The changes the image holds: commits are held off, so none comes
-    // between the image and this count.
-    let covered = sources.transaction_manager.change_count();
 
     #[cfg(feature = "testing-statement-injection")]
     grafeo_common::testing::commit_hook::run_during_checkpoint();
@@ -306,17 +368,21 @@ fn write_sections(
         grafeo_common::testing::commit_hook::run_during_checkpoint_write();
         maybe_crash("flush:after_snapshot");
     };
+    // Once the new image is active, before the old one's pages go: every
+    // part is read from the new image's chunks from here on (#713).
+    let published = |published: &grafeo_common::storage::PublishedImage<'_>| match &image {
+        Some(image) => image.written_as(published),
+        None => Ok(()),
+    };
     match fm.write_checkpoint_releasing(
         sections,
         held,
         release,
+        published,
         &context.checkpoint_header(checkpoint_lsn),
+        image.is_some_and(|image| image.compacts),
     ) {
-        Ok(_) => {
-            if let Some(image) = image {
-                image.written_as(fm.active_image());
-            }
-        }
+        Ok(_) => {}
         Err(error) => {
             if let Some(image) = image {
                 image.failed();
@@ -337,6 +403,7 @@ fn write_sections(
     #[cfg(feature = "wal")]
     if let (Some((wal, records, retention, cdc_stored_on)), Some((lsn, written))) = (log, covered) {
         records.store(written, Ordering::Release);
+        wal.image_is_current();
 
         maybe_crash("flush:before_remove_segments");
 
@@ -401,6 +468,16 @@ fn release_covered_log(
         .iter()
         .map(|(first_lsn, _)| *first_lsn)
         .collect();
+    // A cursor with no event after it keeps nothing: it moves first.
+    #[cfg(feature = "cdc")]
+    if cdc_stored_on {
+        super::cdc_cursor::move_past_quiet_log(
+            wal,
+            retention,
+            lsn,
+            segment_starts.first().copied(),
+        )?;
+    }
     #[cfg(feature = "cdc")]
     let cdc_cursors = if cdc_stored_on {
         super::cdc_cursor::positions(&listing.others, retention)
@@ -423,9 +500,10 @@ fn release_covered_log(
     #[cfg(feature = "cdc")]
     if cdc_cursors.iter().any(|&cursor| floor.cuts(cursor)) && retention.first_cdc_limited() {
         grafeo_common::grafeo_warn!(
-            "the WAL kept for the change data capture cursor of {} passed the retention \
-             limit of {} bytes, so a checkpoint removed its oldest part (raise the limit \
-             with Config::with_wal_retention_limit)",
+            "the WAL kept for the change data capture feed of {} passed the retention \
+             limit of {} bytes, so a checkpoint removed its oldest part: the feed cannot go \
+             on from its cursor and fails with GRAFEO-S006 naming the first commit still \
+             there (raise the limit with Config::with_wal_retention_limit)",
             wal.dir().display(),
             retention.limit
         );
@@ -583,11 +661,14 @@ fn write_copy_into(
         grafeo_common::testing::commit_hook::run_during_checkpoint_write();
         maybe_crash("copy:after_release");
     };
+    // A copy's chunks are another file's: the store's parts keep theirs.
     fm.write_checkpoint_releasing(
         &section_refs,
         image.held,
         release,
+        |_| Ok(()),
         &image.context.checkpoint_header(checkpoint_lsn),
+        false,
     )?;
     maybe_crash("copy:after_write");
     Ok(CopyWritten {
@@ -627,6 +708,7 @@ impl CheckpointSources {
             transaction_id,
             node_count: nodes as u64,
             edge_count: edges as u64,
+            holds_points: self.store.holds_points(),
         }
     }
 }
@@ -713,6 +795,7 @@ mod tests {
             transaction_id: 1,
             node_count: 0,
             edge_count: 0,
+            holds_points: false,
         };
         run_with(fm, sections, &context)
     }
@@ -738,6 +821,7 @@ mod tests {
             transaction_id: 88,
             node_count: 3,
             edge_count: 319,
+            holds_points: false,
         };
         assert_eq!(run_with(&fm, &[&catalog], &context), 1);
 
@@ -791,5 +875,109 @@ mod tests {
             stored(&fm, SectionType::LpgStore).as_deref(),
             Some(&b"changed"[..])
         );
+    }
+
+    /// The copy kept of an older release's database: its file and what that
+    /// release wrote to the WAL, never a group of this one, whether it ever
+    /// checkpointed or not. It is made once, again after a crash that left
+    /// the WAL alone, and not at all of a database without an older group.
+    #[cfg(feature = "wal")]
+    mod kept {
+        use std::path::{Path, PathBuf};
+
+        use grafeo_common::types::TransactionId;
+        use grafeo_storage::wal::{Wal, WalOptions, segment_file_name};
+
+        use super::*;
+        use crate::database::migration::keep_copy_before_upgrade;
+
+        /// Writes one group to the WAL of `fm`, as an older release or as
+        /// this one over its image, and returns where it starts and ends.
+        fn write(fm: &GrafeoFileManager, start_lsn: u64, by_this_release: bool) -> (u64, u64) {
+            let options = WalOptions {
+                over_older_image: by_this_release,
+                ..WalOptions::new(fm.database_id(), start_lsn)
+            };
+            let wal = Wal::open(fm.sidecar_wal_path(), options).unwrap();
+            let mut group = wal.begin_group(TransactionId::new(3)).unwrap();
+            group.push(b"Amsterdam").unwrap();
+            let end = group.finish().unwrap();
+            (end.start_lsn, end.end_lsn)
+        }
+
+        fn beside(path: &Path, suffix: &str) -> PathBuf {
+            path.with_file_name(format!("db.grafeo{suffix}"))
+        }
+
+        /// The names of the files in `dir`, none when it is missing.
+        fn names(dir: &Path) -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            let mut names: Vec<String> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        #[test]
+        fn an_older_database_is_kept_without_the_groups_of_this_release() {
+            for checkpointed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("db.grafeo");
+                let fm = GrafeoFileManager::create(&path, None).unwrap();
+                if checkpointed {
+                    // Version 1, not the one this release writes.
+                    let store = FixedSection::new(SectionType::LpgStore, b"store", true);
+                    run(&fm, &[&store]);
+                }
+                let (first, end) = write(&fm, 0, false);
+                write(&fm, end, true);
+                let segment = segment_file_name(first);
+                let older = std::fs::read(fm.sidecar_wal_path().join(&segment)).unwrap();
+
+                // A crash cut an earlier copy off before its file.
+                let kept_wal = beside(&path, ".pre-0.6.4.wal");
+                std::fs::create_dir(&kept_wal).unwrap();
+                std::fs::write(kept_wal.join(segment_file_name(88)), b"stale").unwrap();
+
+                keep_copy_before_upgrade(&fm).unwrap();
+                assert_eq!(
+                    names(&kept_wal),
+                    std::slice::from_ref(&segment),
+                    "{checkpointed}"
+                );
+                assert!(std::fs::read(kept_wal.join(&segment)).unwrap() == older);
+                assert_eq!(
+                    names(dir.path()),
+                    [
+                        "db.grafeo",
+                        "db.grafeo.pre-0.6.4",
+                        "db.grafeo.pre-0.6.4.wal",
+                        "db.grafeo.wal"
+                    ]
+                );
+
+                // Made once: a later call replaces nothing.
+                let kept = beside(&path, ".pre-0.6.4");
+                std::fs::write(kept_wal.join(&segment), b"as it is").unwrap();
+                keep_copy_before_upgrade(&fm).unwrap();
+                assert_eq!(std::fs::read(kept_wal.join(&segment)).unwrap(), b"as it is");
+                drop(fm);
+                assert!(std::fs::read(&kept).unwrap() == std::fs::read(&path).unwrap());
+            }
+        }
+
+        #[test]
+        fn a_database_this_release_created_is_not_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db.grafeo");
+            let fm = GrafeoFileManager::create(&path, None).unwrap();
+            keep_copy_before_upgrade(&fm).unwrap();
+            write(&fm, 0, true);
+            keep_copy_before_upgrade(&fm).unwrap();
+            assert_eq!(names(dir.path()), ["db.grafeo", "db.grafeo.wal"]);
+        }
     }
 }

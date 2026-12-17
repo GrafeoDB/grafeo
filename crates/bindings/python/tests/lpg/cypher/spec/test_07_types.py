@@ -1,12 +1,10 @@
 """Cypher spec: Types (openCypher 9 sec 7).
 
 Covers: Integer, Float, String, Boolean, Null, List, Map, Date, Time,
-DateTime, Duration, Path, Node, Relationship. Spatial types (Point) are
-strict xfails until #534 adds them.
+DateTime, Duration, Path, Node, Relationship, Point.
 """
 
 import grafeo
-import pytest
 
 # =============================================================================
 # Scalar Types
@@ -159,41 +157,26 @@ class TestGraphElementTypes:
 
 
 # =============================================================================
-# Spatial Types (MISSING)
+# Spatial Types
 # =============================================================================
 
 
 class TestSpatialTypes:
-    """Point types: not implemented yet (#534)."""
+    """Points of the Cartesian and WGS84 systems."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=grafeo.GrafeoError,
-        reason="spec: #534 (point values and distance); issue: #534",
-    )
     def test_point_2d_cartesian(self, db):
         db.create_node(["N"], {"v": 1})
         result = list(db.execute_cypher("MATCH (n:N) RETURN point({x: 1.0, y: 2.0}) AS r"))
-        assert result[0]["r"] is not None
+        assert result[0]["r"] == grafeo.Point(x=1.0, y=2.0)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=grafeo.GrafeoError,
-        reason="spec: #534 (point values and distance); issue: #534",
-    )
     def test_point_wgs84(self, db):
         db.create_node(["N"], {"v": 1})
         result = list(
             db.execute_cypher("MATCH (n:N) RETURN point({latitude: 52.37, longitude: 4.89}) AS r")
         )
-        assert result[0]["r"] is not None
+        assert result[0]["r"] == grafeo.Point(longitude=4.89, latitude=52.37)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=grafeo.GrafeoError,
-        reason="spec: #534 (point values and distance); issue: #534",
-    )
     def test_point_3d(self, db):
         db.create_node(["N"], {"v": 1})
         result = list(db.execute_cypher("MATCH (n:N) RETURN point({x: 1.0, y: 2.0, z: 3.0}) AS r"))
-        assert result[0]["r"] is not None
+        assert result[0]["r"] == grafeo.Point(x=1.0, y=2.0, z=3.0)

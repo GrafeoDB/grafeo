@@ -76,9 +76,13 @@ fn execute(
 }
 
 fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    on_stack(STACK, work)
+}
+
+fn on_stack<T: Send + 'static>(stack: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .name("statement on a small stack".to_string())
-        .stack_size(STACK)
+        .stack_size(stack)
         .spawn(work)
         .expect("spawn the statement thread")
         .join()
@@ -178,6 +182,13 @@ fn sum_chain(size: usize) -> String {
     )
 }
 
+/// A list join nested in a list item at every level: the planner reads each
+/// side's items once, so the plan takes no time that doubles per level.
+fn joins_inside_lists(size: usize) -> String {
+    let list = nested(size, "[3]", |inner| format!("[1] + [{inner}]"));
+    format!("RETURN {list} AS v")
+}
+
 fn key_chain(size: usize) -> String {
     let map = nested(size, "3", |inner| format!("{{a: {inner}}}"));
     format!("UNWIND [{map}] AS m RETURN m{} AS v", ".a".repeat(size))
@@ -249,6 +260,27 @@ fn unwind_chain(size: usize) -> String {
     format!("{clauses} RETURN count(*) AS c")
 }
 
+/// Each clause reads what the one before it writes, so each reads its rows
+/// whole first.
+fn touching_set_chain(size: usize) -> String {
+    let clauses = joined(size, " ", |i| match i % 2 {
+        0 => "SET n.b = n.a + 1".to_string(),
+        _ => "SET n.a = n.b + 1".to_string(),
+    });
+    format!("MATCH (n:Person) {clauses} RETURN n.a")
+}
+
+/// No clause reads what another writes, and each sets its property through the one variable, so it is
+/// always the last to: they need no step between them. (Through two variables that may be the same node,
+/// one property set twice needs the step.)
+fn apart_set_chain(size: usize) -> String {
+    let clauses = joined(size, " ", |i| match i % 2 {
+        0 => format!("SET n.x = {i}"),
+        _ => format!("SET n.y = {i}"),
+    });
+    format!("MATCH (n:Person) {clauses} RETURN n.x")
+}
+
 fn union_chain(size: usize) -> String {
     joined(size, " UNION ALL ", |i| format!("RETURN {i} AS v"))
 }
@@ -265,6 +297,13 @@ fn gql_insert(size: usize) -> String {
 fn gql_insert_path(size: usize) -> String {
     let hops = joined(size, "", |i| format!("-[:KNOWS]->(:Person {{v: {i}}})"));
     format!("INSERT (:Person {{v: -1}}){hops}")
+}
+
+fn gql_join_chain(size: usize) -> String {
+    format!(
+        "RETURN {} AS v",
+        joined(size, " || ", |i| format!("[{}]", i % 88))
+    )
 }
 
 fn gql_nested_let(size: usize) -> String {
@@ -321,6 +360,12 @@ fn shared_expression_shapes() -> Vec<Shape> {
         ("sum chain", sum_chain, NESTING, NESTING - 2),
         ("key access chain", key_chain, NESTING, NESTING / 2 - 2),
         ("nested lists", nested_lists, NESTING, NESTING - 2),
+        (
+            "joins inside lists",
+            joins_inside_lists,
+            NESTING,
+            NESTING / 2 - 2,
+        ),
         ("nested maps", nested_maps, NESTING, NESTING - 2),
         ("nested CASE", nested_case, NESTING, NESTING / 2 - 2),
         (
@@ -364,6 +409,13 @@ fn shared_clause_shapes() -> Vec<Shape> {
             MAX_PLAN_DEPTH,
             MAX_PLAN_DEPTH - 8,
         ),
+        // The step between two clauses that read each other counts as a level.
+        (
+            "SET chain",
+            touching_set_chain,
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 2 - 8,
+        ),
     ]
 }
 
@@ -371,6 +423,8 @@ fn shared_clause_shapes() -> Vec<Shape> {
 fn gql_expressions_nest_up_to_the_nesting_limit_and_no_deeper() {
     let mut shapes = shared_expression_shapes();
     shapes.push(("nested LET", gql_nested_let, NESTING, NESTING / 2 - 2));
+    // `||` is built from the left, one level per operator, as `+` is.
+    shapes.push(("list join chain", gql_join_chain, NESTING, NESTING - 2));
     shapes.push((
         "parenthesized patterns",
         gql_parenthesized_patterns,
@@ -414,6 +468,77 @@ fn cypher_clauses_nest_up_to_the_plan_depth_limit_and_no_deeper() {
     assert_bounded(Language::Cypher, &shared_clause_shapes());
     // A Cypher UNION is flat: its branches are inputs of one operator.
     assert_eq!(run(Language::Cypher, union_chain(HUGE)), Ok(HUGE));
+}
+
+/// The longest chain of write clauses that each read the one before: each step between two of
+/// them counts as a level, so one clause more than about half the plan depth limit is refused
+/// with the depth error, and the longest accepted statement, its EXPLAIN and its PROFILE run on
+/// the small stack with a row to write.
+#[test]
+fn a_chain_of_touching_write_clauses_runs_on_a_small_stack_up_to_the_depth_limit() {
+    let mut languages = vec![Language::Gql];
+    #[cfg(feature = "cypher")]
+    languages.push(Language::Cypher);
+    for language in languages {
+        let longest = largest_accepted(language, touching_set_chain, MAX_PLAN_DEPTH);
+        assert!(
+            (MAX_PLAN_DEPTH / 2 - 8..=MAX_PLAN_DEPTH / 2).contains(&longest),
+            "{language:?}: {longest} clauses"
+        );
+        let (values, refused) = on_small_stack(move || {
+            let db = GrafeoDB::new_in_memory();
+            db.execute("INSERT (:Person {a: 0, b: 0})").unwrap();
+            let chain = touching_set_chain(longest);
+            let plan = execute(&db, language, &format!("EXPLAIN {chain}")).unwrap();
+            let steps = format!("{plan:?}").matches("Eager").count();
+            assert!(steps >= longest - 1, "{language:?}: {steps} steps");
+            execute(&db, language, &format!("PROFILE {chain}")).unwrap();
+            let values = execute(&db, language, &chain).unwrap();
+            let refused = execute(&db, language, &touching_set_chain(longest + 1))
+                .unwrap_err()
+                .to_string();
+            (values, refused)
+        });
+        // PROFILE runs the statement too, so the chain ran twice.
+        let (mut a, mut b) = (0_i64, 0_i64);
+        for _ in 0..2 {
+            for clause in 0..longest {
+                if clause % 2 == 0 {
+                    b = a + 1;
+                } else {
+                    a = b + 1;
+                }
+            }
+        }
+        assert_eq!(values, [[Value::Int64(a)]], "{language:?}");
+        assert!(
+            names_limit(&refused, MAX_PLAN_DEPTH),
+            "{language:?}, {} clauses: {refused}",
+            longest + 1
+        );
+    }
+}
+
+/// A chain of write clauses without steps between them adds no plan level: 10,000 of them run
+/// on the small stack, write their row, and their plan has no step.
+#[test]
+fn a_chain_of_write_clauses_without_steps_has_no_depth_limit() {
+    let mut languages = vec![Language::Gql];
+    #[cfg(feature = "cypher")]
+    languages.push(Language::Cypher);
+    for language in languages {
+        let (steps, values) = on_small_stack(move || {
+            let db = GrafeoDB::new_in_memory();
+            db.execute("INSERT (:Person {x: 0, y: 0})").unwrap();
+            let chain = apart_set_chain(HUGE);
+            let plan = execute(&db, language, &format!("EXPLAIN {chain}")).unwrap();
+            let steps = format!("{plan:?}").matches("Eager").count();
+            (steps, execute(&db, language, &chain).unwrap())
+        });
+        assert_eq!(steps, 0, "{language:?}");
+        let last_even = i64::try_from((HUGE - 1) / 2 * 2).unwrap();
+        assert_eq!(values, [[Value::Int64(last_even)]], "{language:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -496,6 +621,12 @@ fn sparql_queries_nest_up_to_their_limits_and_no_deeper() {
 }
 
 #[cfg(feature = "gremlin")]
+fn gremlin_has_chain(size: usize) -> String {
+    let steps = joined(size, "", |i| format!(".has('p{i}', {i})"));
+    format!("g.V(){steps}")
+}
+
+#[cfg(feature = "gremlin")]
 #[test]
 fn gremlin_traversals_nest_up_to_their_limits_and_no_deeper() {
     // A nested traversal nests two levels.
@@ -532,10 +663,7 @@ fn gremlin_traversals_nest_up_to_their_limits_and_no_deeper() {
         ),
         (
             "has chain",
-            |size| {
-                let steps = joined(size, "", |i| format!(".has('p{i}', {i})"));
-                format!("g.V(){steps}")
-            },
+            gremlin_has_chain,
             MAX_PLAN_DEPTH,
             MAX_PLAN_DEPTH / 2 - 8,
         ),
@@ -1117,6 +1245,23 @@ fn plan_length(statement: &str) -> usize {
     .root
     .explain_tree()
     .len()
+}
+
+/// The longest chain of Gremlin `has()` steps the plan depth limit accepts
+/// runs on three quarters of [`STACK`], so the rest is left for what a loaded
+/// machine takes of it (the allocator's and the system's slower paths). Every
+/// step is a filter, a level of the optimizer's passes over the plan; at 4.9 KB
+/// a level the chain once took 609 KB of the 640 KiB, and overflowed under load.
+#[cfg(feature = "gremlin")]
+#[test]
+fn the_longest_gremlin_has_chain_leaves_a_quarter_of_the_stack() {
+    let largest = largest_accepted(Language::Gremlin, gremlin_has_chain, MAX_PLAN_DEPTH);
+    let statement = gremlin_has_chain(largest);
+    let rows = on_stack(STACK / 4 * 3, move || {
+        let db = GrafeoDB::new_in_memory();
+        execute(&db, Language::Gremlin, &statement).map(|rows| rows.len())
+    });
+    assert_eq!(rows.map_err(|e| e.to_string()), Ok(0), "size {largest}");
 }
 
 #[cfg(feature = "gremlin")]

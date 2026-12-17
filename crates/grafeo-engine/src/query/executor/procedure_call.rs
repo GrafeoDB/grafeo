@@ -52,6 +52,10 @@ pub struct ProcedureCallOperator {
     /// it counts nothing outside a budgeted statement. Past the query memory
     /// limit or the memory limit the call fails with `GRAFEO-S001`.
     memory: grafeo_core::execution::OperatorMemory,
+    /// Whether the result must have the columns the procedure declares, in
+    /// order, and rows of their width: a procedure registered on the
+    /// database's configuration, whose result is checked rather than trusted.
+    checks_shape: bool,
 }
 
 /// Number of rows per DataChunk.
@@ -80,7 +84,16 @@ impl ProcedureCallOperator {
             output_columns: Vec::new(),
             column_indices: Vec::new(),
             memory: grafeo_core::execution::memory::capture(),
+            checks_shape: false,
         }
+    }
+
+    /// Checks the procedure's result against the columns it declares: a
+    /// result of other columns, or a row of another width, fails the call.
+    #[must_use]
+    pub fn with_shape_check(mut self) -> Self {
+        self.checks_shape = true;
+        self
     }
 
     /// Attaches an LPG store handle so search procedures can reach vector /
@@ -121,6 +134,9 @@ impl ProcedureCallOperator {
         ))?;
         if let Some(sink) = &self.warnings {
             sink.raise_all(result.warnings);
+        }
+        if self.checks_shape {
+            check_shape(self.procedure.name(), &self.canonical_columns, &result)?;
         }
 
         // Use canonical column names if available (same length as result columns),
@@ -223,6 +239,48 @@ impl Operator for ProcedureCallOperator {
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self
     }
+}
+
+/// Checks that `result` of the procedure `name` has the columns it declares,
+/// `columns`, in order, and that each row has a value per column.
+///
+/// # Errors
+///
+/// An execution error naming the procedure, and the columns or the row.
+fn check_shape(
+    name: &str,
+    columns: &[String],
+    result: &AlgorithmResult,
+) -> Result<(), OperatorError> {
+    use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind};
+
+    let refused = |message: String| {
+        OperatorError::from(Error::from(QueryError::new(
+            QueryErrorKind::Execution,
+            message,
+        )))
+    };
+    if result.columns != columns {
+        return Err(refused(format!(
+            "procedure '{name}' returned the columns ({}), where it declares ({})",
+            result.columns.join(", "),
+            columns.join(", ")
+        )));
+    }
+    if let Some((index, row)) = result
+        .rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.len() != columns.len())
+    {
+        return Err(refused(format!(
+            "procedure '{name}' returned a row of {} values (row {}), where it has {} columns",
+            row.len(),
+            index + 1,
+            columns.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Maps a `Value` to its `LogicalType`.

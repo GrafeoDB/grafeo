@@ -13,6 +13,7 @@
 
 use std::path::Path;
 
+use grafeo_common::storage::{ChunkKind, SectionType};
 use grafeo_common::types::Value;
 use grafeo_engine::GrafeoDB;
 
@@ -239,6 +240,108 @@ fn a_damaged_full_backup_is_refused() {
         "it says the file is damaged and names it: {stderr}"
     );
     assert!(!damaged.exists(), "no database written");
+}
+
+/// `grafeo validate` reads the whole file: a flipped byte in a property value fails the command,
+/// which names the file as damaged and never calls it valid, in every output format. The sound file
+/// is valid.
+#[test]
+fn a_damaged_property_is_not_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("repositories.grafeo");
+    let path = file.to_str().unwrap();
+    grafeo(&["init", path]);
+    // The damaged name is neither the first nor the last, so no summary of the column has it.
+    grafeo(&[
+        "query",
+        path,
+        "INSERT (:Repository {name: 'Anton'}), (:Repository {name: 'Middle-Out'}), \
+         (:Repository {name: 'Nucleus'})",
+    ]);
+    let temp = tempfile::tempdir().unwrap();
+    let validate = |format: &str| {
+        crate::grafeo_command(temp.path())
+            .args(["--format", format, "validate", path])
+            .output()
+            .expect("run grafeo")
+    };
+    let formats = ["table", "json", "csv"];
+    for format in formats {
+        assert!(validate(format).status.success(), "{format}: a sound file");
+    }
+
+    let mut bytes = std::fs::read(&file).unwrap();
+    let name = b"Middle-Out";
+    let places: Vec<usize> = (0..bytes.len() - name.len())
+        .filter(|&at| bytes[at..].starts_with(name))
+        .collect();
+    assert!(!places.is_empty(), "the file holds the name as it reads");
+    for at in places {
+        bytes[at] ^= 0x5A;
+    }
+    std::fs::write(&file, bytes).unwrap();
+    for format in formats {
+        let output = validate(format);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{format}: {stdout}{stderr}");
+        assert!(
+            !stdout.contains("is valid") && !stdout.contains("\"valid\": true"),
+            "{format}: {stdout}"
+        );
+        assert!(
+            stderr.contains("GRAFEO-S002") && stderr.contains("repositories.grafeo"),
+            "{format}: {stderr}"
+        );
+    }
+}
+
+/// `grafeo validate` on a file whose counts, value ranges and list lengths are damaged: the data is
+/// whole, so the file is valid, and each output format has the warning, also with `--quiet`.
+#[test]
+fn damaged_statistics_are_a_warning_of_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("repositories.grafeo");
+    let path = file.to_str().unwrap();
+    grafeo(&["init", path]);
+    grafeo(&["query", path, "INSERT (:Repository {name: 'Nucleus'})"]);
+    let db = GrafeoDB::open_read_only(&file).unwrap();
+    #[expect(deprecated, reason = "the chunks are the manager's alone")]
+    let manager = db.file_manager().expect("a database with a file");
+    let streams: Vec<u64> = manager
+        .read_image(|image| {
+            let rows = image
+                .section_source(SectionType::LpgStore)
+                .expect("the section of the rows");
+            let chunks = rows.chunks().iter().enumerate();
+            Ok(chunks
+                .filter(|(_, chunk)| chunk.kind == ChunkKind::Stream)
+                .map(|(at, _)| rows.place(at).expect("a chunk of the file").offset)
+                .collect())
+        })
+        .unwrap();
+    drop(manager);
+    db.close().unwrap();
+    assert_eq!(streams.len(), 3, "the counts, the ranges and the lists");
+    let mut bytes = std::fs::read(&file).unwrap();
+    for offset in streams {
+        bytes[usize::try_from(offset).unwrap()] ^= 0x5A;
+    }
+    std::fs::write(&file, bytes).unwrap();
+
+    for format in ["table", "json", "csv"] {
+        let out = grafeo(&["--format", format, "--quiet", "validate", path]);
+        assert_eq!(
+            out.matches("DAMAGED_STATISTICS").count(),
+            1,
+            "{format}: {out}"
+        );
+        match format {
+            "table" => assert!(out.contains("Database is valid"), "{out}"),
+            "json" => assert!(out.contains("\"valid\": true"), "{out}"),
+            _ => assert!(!out.contains("\nerror,"), "{out}"),
+        }
+    }
 }
 
 /// `--format json` prints each row as an object of JSON values, its keys in

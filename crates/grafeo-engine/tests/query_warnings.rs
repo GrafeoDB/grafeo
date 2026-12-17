@@ -161,11 +161,18 @@ fn every_deprecation_has_a_row_on_the_deprecations_page() {
 
 /// The warnings a statement raises only in a state a [`TRIGGERS`] row cannot set up, each with
 /// the test that raises it there.
-const RAISED_ELSEWHERE: &[(&str, &str)] = &[(
-    // A held snapshot, a snapshot retention limit and commits past it.
-    "01Y02",
-    "session::tests::gql_tests::a_held_snapshot_past_the_limit_is_noticed_once_on_the_crossing_statement",
-)];
+const RAISED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        // A held snapshot, a snapshot retention limit and commits past it.
+        "01Y02",
+        "session::tests::gql_tests::a_held_snapshot_past_the_limit_is_noticed_once_on_the_crossing_statement",
+    ),
+    (
+        // A reopened file with an index, and no memory left to build it.
+        "01Y03",
+        "lazy_indexes::lookups_at_the_limit_answer_without_the_index",
+    ),
+];
 
 /// Each live warning has a trigger in [`TRIGGERS`], which raises it and nothing else, once, or
 /// a test of its own ([`RAISED_ELSEWHERE`]).

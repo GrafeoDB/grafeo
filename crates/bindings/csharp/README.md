@@ -52,7 +52,7 @@ tx.Commit(); // rolls back automatically if not reached
 
 ## Requirements
 
-- .NET 8.0 or later
+- .NET 10 or later
 - `grafeo_c` native library (built from the `grafeo-c` crate)
 
 ## Links

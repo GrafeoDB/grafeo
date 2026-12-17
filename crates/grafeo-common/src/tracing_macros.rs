@@ -1,7 +1,7 @@
 //! Conditional tracing macros.
 //!
 //! When the `tracing` feature is enabled these expand to the corresponding
-//! [`tracing`] crate macros. When disabled they compile to nothing, giving
+//! `tracing` crate macros. When disabled they compile to nothing, giving
 //! zero overhead for profiles like `embedded` and `browser`.
 
 /// Zero-sized span guard returned when tracing is disabled.

@@ -8,7 +8,7 @@ use grafeo_common::types::{EdgeId, EpochId, HashableValue, NodeId, Timestamp, Tr
 use grafeo_common::utils::error::{Error, ExpiredSnapshot, Result, TransactionError};
 use grafeo_common::utils::hash::{FxHashMap, FxHashSet};
 use grafeo_core::execution::operators::WriteInProgress;
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::changes::TransactionChanges;
 use super::history::{History, HistoryImage};
@@ -1019,8 +1019,9 @@ pub struct TransactionManager {
     #[cfg(feature = "grafeo-file")]
     first_commit_armed: AtomicBool,
     /// The committed changes since the open: one per commit with changes
-    /// (a read-only commit, or one that matched nothing, counts none) and
-    /// one per standalone change. Bumped in the publish turn.
+    /// (a read-only commit, or one that matched nothing, counts none), one
+    /// per standalone change, and one per vector index a first use built.
+    /// Bumped in the publish turn.
     #[cfg(feature = "grafeo-file")]
     change_count: AtomicU64,
     /// The `change_count` the last successful checkpoint covered: with
@@ -1028,6 +1029,15 @@ pub struct TransactionManager {
     /// file lacks.
     #[cfg(feature = "grafeo-file")]
     checkpointed_count: AtomicU64,
+    /// The `change_count` the database's last own change made it, when only
+    /// such changes came after the last checkpoint (see
+    /// [`count_own_change`](Self::count_own_change)); 0 before the first.
+    #[cfg(feature = "grafeo-file")]
+    own_changes: AtomicU64,
+    /// Called after each such change: what starts a database's interval
+    /// checkpoints, as no commit does it.
+    #[cfg(feature = "grafeo-file")]
+    own_change_hook: parking_lot::Mutex<Option<FirstCommitHook>>,
     /// Number of currently active transactions (for fast-path conflict skip).
     active_count: AtomicU64,
     /// The open transactions and the claim indexes (see [`Registry`]).
@@ -1040,6 +1050,10 @@ pub struct TransactionManager {
     /// Lock order: the idle gate before the commit lock (such a call takes
     /// both, in that order; `begin` takes only the idle gate).
     idle_gate: Mutex<()>,
+    /// Held shared by each direct read of what a snapshot restore replaces,
+    /// for its call, and exclusive by the restore through its refill (see
+    /// [`hold_direct_read`](Self::hold_direct_read)).
+    replace_gate: RwLock<()>,
     /// Held by a commit from its epoch until it is complete (see
     /// [`CommitGuard`]), by a change outside a commit (a schema statement, a
     /// graph command, a direct call that commits at once) while it runs, by
@@ -1154,6 +1168,9 @@ struct ReadPins {
     /// What runs once a reader ends, its pin or its transaction (see
     /// [`TransactionManager::on_reader_end`]), with no lock held.
     reader_end: std::sync::OnceLock<ReaderEnd>,
+    /// Woken when a change that replaces the stores ends (see
+    /// [`TransactionManager::hold_idle`]): the reads that waited for it pin.
+    replaced_whole: Condvar,
 }
 
 /// The readers by epoch (see [`ReadPins`]), and the ledger the snapshot
@@ -1172,6 +1189,12 @@ struct Readers {
     /// commit (`PinnedEpoch::committable` above 0): the horizon the
     /// committed-claims index trims to; `None` with none.
     committable_from: Option<u64>,
+    /// The pinned reads outside a transaction (each [`ReadPin`]), which a
+    /// change that replaces the stores whole waits for no one of.
+    reads: usize,
+    /// A change that replaces the stores whole is in progress (see
+    /// [`TransactionManager::hold_idle`]): a read waits to pin until it ends.
+    replacing: bool,
 }
 
 #[cfg(test)]
@@ -1230,6 +1253,11 @@ impl ReadPins {
     /// that can still commit too.
     fn hold_published(&self, published: &AtomicU64, committable: bool) -> EpochId {
         let mut readers = self.epochs.lock();
+        // A transaction begins behind the idle gate the replacing change holds.
+        if !committable {
+            self.wait_for_replacement(&mut readers);
+            readers.reads += 1;
+        }
         let epoch = published.load(Ordering::Acquire);
         let replaced = readers.replaced;
         match readers.pinned.back_mut() {
@@ -1301,9 +1329,24 @@ impl ReadPins {
         }
     }
 
+    /// Waits, with the lock held, while a change that replaces the stores
+    /// whole is in progress: the read then pins the replaced stores.
+    fn wait_for_replacement(&self, readers: &mut MutexGuard<'_, Readers>) {
+        while readers.replacing {
+            self.replaced_whole.wait(readers);
+        }
+    }
+
     /// Releases one reader at `epoch`.
     fn release(&self, epoch: EpochId) {
         Self::release_in(&mut self.epochs.lock(), epoch);
+    }
+
+    /// Releases the pinned read at `epoch` (a [`ReadPin`]).
+    fn release_read(&self, epoch: EpochId) {
+        let mut readers = self.epochs.lock();
+        Self::release_in(&mut readers, epoch);
+        readers.reads -= 1;
     }
 
     /// Releases one reader at `epoch`, with the lock held.
@@ -1615,6 +1658,7 @@ impl ReadPin {
     pub(crate) fn again(&self) -> ReadPin {
         let mut readers = self.pins.epochs.lock();
         ReadPins::hold_at(&mut readers, self.epoch.as_u64());
+        readers.reads += 1;
         ReadPin {
             pins: Arc::clone(&self.pins),
             epoch: self.epoch,
@@ -1632,9 +1676,67 @@ impl std::fmt::Debug for ReadPin {
 
 impl Drop for ReadPin {
     fn drop(&mut self) {
-        self.pins.release(self.epoch);
+        self.pins.release_read(self.epoch);
         self.pins.reader_ended();
     }
+}
+
+/// A direct read held for its call (see
+/// [`TransactionManager::hold_direct_read`]).
+pub(crate) struct DirectRead<'a> {
+    _gate: RwLockReadGuard<'a, ()>,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The direct reads this thread holds: at most one.
+    static DIRECT_READ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+impl Drop for DirectRead<'_> {
+    fn drop(&mut self) {
+        DIRECT_READ_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+/// Every other piece of work held off for a change that replaces the stores
+/// whole (see [`TransactionManager::hold_idle`]). Its drop lets the reads
+/// that waited pin, and the transactions that waited begin.
+#[must_use = "other work is held off only while the guard lives"]
+pub(crate) struct IdleHold<'a> {
+    reads: &'a ReadPins,
+    _gate: MutexGuard<'a, ()>,
+}
+
+impl Drop for IdleHold<'_> {
+    fn drop(&mut self) {
+        self.reads.epochs.lock().replacing = false;
+        self.reads.replaced_whole.notify_all();
+    }
+}
+
+/// Refuses `doing` while `transactions` or `reads` are open (`GRAFEO-T004`),
+/// with what is open: "cannot restore a snapshot while 2 transactions and 1
+/// read are open: end them first". Both counts of a change that replaces the
+/// stores whole go through it (see [`TransactionManager::hold_idle`]).
+fn refuse_open_work(doing: &str, transactions: usize, reads: usize) -> Result<()> {
+    if transactions == 0 && reads == 0 {
+        return Ok(());
+    }
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let open: Vec<String> = [(transactions, "transaction"), (reads, "read")]
+        .into_iter()
+        .filter(|&(n, _)| n > 0)
+        .map(|(n, what)| count(n, what))
+        .collect();
+    let one = transactions + reads == 1;
+    Err(Error::Transaction(TransactionError::InvalidState(format!(
+        "cannot {doing} while {} {} open: end {} first",
+        open.join(" and "),
+        if one { "is" } else { "are" },
+        if one { "it" } else { "them" }
+    ))))
 }
 
 /// Commits held off (see [`TransactionManager::hold_commits`]): while this
@@ -2028,10 +2130,17 @@ impl TransactionManager {
         false
     }
 
-    /// Clears the first-commit hook.
-    pub(crate) fn clear_first_commit_hook(&self) {
+    /// Sets what [`count_own_change`](Self::count_own_change) calls each
+    /// time, under the rules of a first-commit hook.
+    pub(crate) fn set_own_change_hook(&self, hook: FirstCommitHook) {
+        *self.own_change_hook.lock() = Some(hook);
+    }
+
+    /// Clears the first-commit hook and the own-change hook.
+    pub(crate) fn clear_interval_hooks(&self) {
         *self.first_commit_hook.lock() = None;
         self.first_commit_armed.store(false, Ordering::Release);
+        *self.own_change_hook.lock() = None;
     }
 
     /// Whether a change was committed after the last successful checkpoint
@@ -2041,8 +2150,37 @@ impl TransactionManager {
         self.change_count.load(Ordering::Acquire) > self.checkpointed_count.load(Ordering::Acquire)
     }
 
-    /// The committed changes counted so far: what a checkpoint taken now
-    /// covers, read while it holds commits off.
+    /// Counts a change the database made itself, which the next checkpoint
+    /// saves, and calls the own-change hook: a vector index a first use built
+    /// from the rows because the file did not give it (#711), once it is in
+    /// its store, or what a completed open repaired in what it loaded. Taken
+    /// in the publish turn, as a commit counts its change.
+    pub(crate) fn count_own_change(&self) {
+        {
+            let _turn = self.publish_turn.lock();
+            let only_own = !self.changed_since_checkpoint() || self.only_own_changes();
+            let count = self.change_count.fetch_add(1, Ordering::AcqRel) + 1;
+            if only_own {
+                self.own_changes.store(count, Ordering::Release);
+            }
+        }
+        let hook = self.own_change_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Whether every change no checkpoint covers is the database's own: there
+    /// is one, and no commit with changes is among them.
+    pub(crate) fn only_own_changes(&self) -> bool {
+        let count = self.change_count.load(Ordering::Acquire);
+        count == self.own_changes.load(Ordering::Acquire)
+            && count > self.checkpointed_count.load(Ordering::Acquire)
+    }
+
+    /// The changes counted so far: what a checkpoint taken now covers, read
+    /// while it holds commits off and before it takes its snapshot (an index
+    /// build counts itself without waiting for the hold).
     pub(crate) fn change_count(&self) -> u64 {
         self.change_count.load(Ordering::Acquire)
     }
@@ -2109,9 +2247,14 @@ impl TransactionManager {
             change_count: AtomicU64::new(0),
             #[cfg(feature = "grafeo-file")]
             checkpointed_count: AtomicU64::new(0),
+            #[cfg(feature = "grafeo-file")]
+            own_changes: AtomicU64::new(0),
+            #[cfg(feature = "grafeo-file")]
+            own_change_hook: parking_lot::Mutex::new(None),
             active_count: AtomicU64::new(0),
             transactions: RwLock::new(registry),
             idle_gate: Mutex::new(()),
+            replace_gate: RwLock::new(()),
             commit_lock: Mutex::new(()),
             write_freeze: RwLock::new(()),
             poisoned: AtomicBool::new(false),
@@ -2133,8 +2276,7 @@ impl TransactionManager {
     /// Sets the work that runs once a reader ends (a read pin drops, a
     /// transaction aborts or publishes), with no lock of the manager held:
     /// what was kept for older readers may go then. Set once; later calls
-    /// keep the first.
-    #[cfg(feature = "triple-store")]
+    /// keep the first, so one call takes every store's work.
     pub(crate) fn on_reader_end(&self, work: impl Fn() + Send + Sync + 'static) {
         let _ = self.reads.reader_end.set(ReaderEnd(Box::new(work)));
     }
@@ -2258,6 +2400,88 @@ impl TransactionManager {
         // Acquire pairs with the release of a commit's completion: the call
         // sees everything the last commit wrote.
         (self.active_count.load(Ordering::Acquire) == 0).then_some(gate)
+    }
+
+    /// Holds every other piece of work off for a change that replaces the
+    /// stores whole (a snapshot restore), while the returned guard lives:
+    /// no transaction can begin and no read can pin, and each waits until
+    /// the guard drops, then sees the replaced stores whole. Taken before
+    /// commits are held (lock order: the idle gate, the transactions, the
+    /// readers, as in `begin`).
+    ///
+    /// # Errors
+    ///
+    /// [`TransactionError::InvalidState`] (`GRAFEO-T004`) while any other
+    /// work is open: a transaction (read-only too) or a pinned read (a
+    /// running query, a stream, an iterator, a snapshot or a view), the
+    /// caller's own included, which `doing` names ("restore a snapshot").
+    /// Nothing waits for it: the open work reads the stores it started on.
+    pub(crate) fn hold_idle(&self, doing: &str) -> Result<IdleHold<'_>> {
+        let gate = self.idle_gate.lock();
+        let transactions = self.transactions.read().open.len();
+        let mut readers = self.reads.epochs.lock();
+        // An early exit: open work refuses before reads are held off.
+        refuse_open_work(doing, transactions, readers.reads)?;
+        readers.replacing = true;
+        Ok(IdleHold {
+            reads: &self.reads,
+            _gate: gate,
+        })
+    }
+
+    /// Counts the pinned reads again once the change that holds `_idle` holds
+    /// `_commits` too. A copy pins with commits held (see
+    /// [`pin_checkpoint_at`](Self::pin_checkpoint_at)) and goes on reading
+    /// after it lets them go, so one that took commits between the count of
+    /// [`hold_idle`](Self::hold_idle) and the change's own hold may still be
+    /// reading. With both held the count is final: no transaction begins, a
+    /// read waits to pin, and a copy needs commits.
+    ///
+    /// # Errors
+    ///
+    /// As [`hold_idle`](Self::hold_idle), while such a read is open.
+    pub(crate) fn check_still_idle(
+        &self,
+        _idle: &IdleHold<'_>,
+        _commits: &CommitsHeld<'_>,
+        doing: &str,
+    ) -> Result<()> {
+        // The idle gate is held: no transaction is open.
+        refuse_open_work(doing, 0, self.reads.epochs.lock().reads)
+    }
+
+    /// Holds a direct read of what a change that replaces the stores whole
+    /// replaces (`get_node`, `list_graphs`, ...) for its call: the change
+    /// waits for it, and it waits for the change, then reads the replaced
+    /// stores whole. A direct read ends within its call, so it is waited for,
+    /// not counted as open work. A direct read never holds another on the same
+    /// thread: the gate prefers a waiting writer, so a nested read would wait
+    /// behind the restore that waits for the outer one. Debug builds check it.
+    pub(crate) fn hold_direct_read(&self) -> DirectRead<'_> {
+        #[cfg(debug_assertions)]
+        DIRECT_READ_DEPTH.with(|depth| {
+            debug_assert_eq!(
+                depth.get(),
+                0,
+                "a direct read inside a direct read: the replace gate is not reentrant"
+            );
+            depth.set(depth.get() + 1);
+        });
+        DirectRead {
+            _gate: self.replace_gate.read(),
+        }
+    }
+
+    /// Holds the direct reads off for the refill of a change that holds
+    /// `_idle` and `_commits` and passed its final count (see
+    /// [`check_still_idle`](Self::check_still_idle)): waits for the direct
+    /// reads in progress, and the new ones wait until the guard drops.
+    pub(crate) fn hold_replacement(
+        &self,
+        _idle: &IdleHold<'_>,
+        _commits: &CommitsHeld<'_>,
+    ) -> RwLockWriteGuard<'_, ()> {
+        self.replace_gate.write()
     }
 
     /// Begins a private transaction: one without a session, for a direct
@@ -3240,6 +3464,21 @@ impl TransactionManager {
         self.commit_refusal.lock().get_or_insert(refusal);
     }
 
+    /// Fails, as a commit does, after a restore whose checkpoint failed: the
+    /// stores hold a state the next open may not find, so no backup chain
+    /// starts from it.
+    #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+    pub(crate) fn check_no_failed_restore(&self) -> Result<()> {
+        let failed = matches!(
+            &*self.commit_refusal.lock(),
+            Some(CommitRefusal::FailedRestore(_))
+        );
+        if failed {
+            return self.check_commits_allowed();
+        }
+        Ok(())
+    }
+
     /// Fails when commits are refused (see
     /// [`refuse_commits`](Self::refuse_commits)).
     fn check_commits_allowed(&self) -> Result<()> {
@@ -3256,8 +3495,8 @@ impl TransactionManager {
             }
             Some(CommitRefusal::FailedRestore(Some(cause))) => Err(Error::from(
                 grafeo_common::utils::error::StorageError::CheckpointOutcomeUnknown(format!(
-                    "a restore whose checkpoint outcome is unknown takes no commits ({cause}): \
-                     reopen the database"
+                    "after a restore whose checkpoint outcome is unknown ({cause}) the database \
+                     takes no commits and no full backups: reopen the database"
                 )),
             )),
         }
@@ -3797,11 +4036,36 @@ impl TransactionManager {
     /// it under, so a read pinned here is never collected past.
     pub(crate) fn pin_read_at(&self, epoch: EpochId) -> Result<ReadPin> {
         let mut readers = self.reads.epochs.lock();
+        self.reads.wait_for_replacement(&mut readers);
+        self.pin_at_in(&mut readers, epoch)
+    }
+
+    /// Pins the read of a checkpoint or a copy at `epoch`, as [`pin_read_at`](Self::pin_read_at),
+    /// with commits held: it never waits for a change that replaces the stores whole (see
+    /// [`hold_idle`](Self::hold_idle)). Such a change replaces them only while it holds commits
+    /// itself, so with commits held none is halfway, and the restore's own checkpoint pins here.
+    ///
+    /// # Errors
+    ///
+    /// As [`pin_read_at`](Self::pin_read_at).
+    #[cfg(feature = "grafeo-file")]
+    pub(crate) fn pin_checkpoint_at(
+        &self,
+        epoch: EpochId,
+        _commits: &CommitsHeld<'_>,
+    ) -> Result<ReadPin> {
+        self.pin_at_in(&mut self.reads.epochs.lock(), epoch)
+    }
+
+    /// Pins a read at `epoch` (see [`pin_read_at`](Self::pin_read_at)), with the readers' lock
+    /// held.
+    fn pin_at_in(&self, readers: &mut Readers, epoch: EpochId) -> Result<ReadPin> {
         if epoch < self.history.floor() {
             return Err(self.history.before_floor(epoch));
         }
         let epoch = self.readable_epoch(epoch);
-        ReadPins::hold_at(&mut readers, epoch.as_u64());
+        ReadPins::hold_at(readers, epoch.as_u64());
+        readers.reads += 1;
         Ok(ReadPin {
             pins: Arc::clone(&self.reads),
             epoch,
@@ -3932,22 +4196,12 @@ impl TransactionManager {
             .restart(EpochId::new(self.published_epoch.load(Ordering::Acquire)));
     }
 
-    /// The epoch a checkpoint writes history from, while the database keeps it: the collect
-    /// horizon now (the later of the window's starts by time and by bytes, never past an open
-    /// reader), which the floor moves to first, so the time index the checkpoint writes starts
-    /// where the history it writes does. `None` while history is off.
-    pub(crate) fn history_checkpoint_floor(&self) -> Option<EpochId> {
-        self.history.is_on().then(|| {
-            // The floor moves to the horizon when it is later: the later of the two.
-            let horizon = self.collect_horizon();
-            horizon.max(self.history.floor())
-        })
-    }
-
-    /// [`history_checkpoint_floor`](Self::history_checkpoint_floor) with a read pinned there,
-    /// under the one lock the floor moves under, so no collect passes it before the image is
-    /// read (`None` while history is off). The pin's epoch is where the history starts.
-    #[cfg(feature = "grafeo-file")]
+    /// The epoch a checkpoint or a copy writes history from, while the database keeps it, with
+    /// a read pinned there: the collect horizon now (the later of the window's starts by time
+    /// and by bytes, never past an open reader), which the floor moves to first, so the time
+    /// index the image holds starts where its history does. Both under the one lock the floor
+    /// moves under, so no collect passes it while the pin lives, which the caller holds until
+    /// the image is written. `None` while history is off.
     pub(crate) fn pin_history_checkpoint(&self) -> Option<ReadPin> {
         if !self.history.is_on() {
             return None;
@@ -3955,6 +4209,7 @@ impl TransactionManager {
         let mut readers = self.reads.epochs.lock();
         let floor = self.collect_horizon_in(&readers).max(self.history.floor());
         ReadPins::hold_at(&mut readers, floor.as_u64());
+        readers.reads += 1;
         Some(ReadPin {
             pins: Arc::clone(&self.reads),
             epoch: floor,
@@ -4083,6 +4338,31 @@ mod claim_trim_tests;
 mod tests {
     use super::*;
 
+    /// A direct read inside a direct read on one thread fails the debug check:
+    /// the replace gate prefers a waiting writer, so it would hang a restore.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a direct read inside a direct read")]
+    fn a_nested_direct_read_fails_the_debug_check() {
+        let mgr = TransactionManager::new();
+        let _outer = mgr.hold_direct_read();
+        let _inner = mgr.hold_direct_read();
+    }
+
+    /// Direct reads one after another on one thread, and side by side on two,
+    /// pass the debug check.
+    #[test]
+    fn direct_reads_in_turn_and_on_two_threads_pass() {
+        let mgr = Arc::new(TransactionManager::new());
+        drop(mgr.hold_direct_read());
+        let held = mgr.hold_direct_read();
+        let other = Arc::clone(&mgr);
+        std::thread::spawn(move || drop(other.hold_direct_read()))
+            .join()
+            .unwrap();
+        drop(held);
+    }
+
     /// Commits a transaction of its own that replaced `rdf` bytes of RDF state.
     fn commit_replacing(mgr: &TransactionManager, rdf: u64) {
         let writer = mgr.begin();
@@ -4100,6 +4380,56 @@ mod tests {
             }
             other => panic!("expected the snapshot to expire, got {other:?}"),
         }
+    }
+
+    /// The database's own changes are told from commits: alone they are the only
+    /// change, a commit before or after them ends that, and a checkpoint that covers them all
+    /// starts over. One that missed the last leaves it to the next.
+    #[cfg(feature = "grafeo-file")]
+    #[test]
+    fn own_changes_are_told_from_commits() {
+        let mgr = TransactionManager::new();
+        let state = || (mgr.changed_since_checkpoint(), mgr.only_own_changes());
+        assert_eq!(state(), (false, false), "no change");
+        mgr.count_own_change();
+        mgr.count_own_change();
+        assert_eq!(state(), (true, true), "two own changes");
+        let covered = mgr.change_count();
+        mgr.count_own_change();
+        mgr.checkpointed(covered);
+        assert_eq!(state(), (true, true), "the one the checkpoint missed");
+
+        commit_replacing(&mgr, 1);
+        assert_eq!(state(), (true, false), "a commit after them");
+        mgr.count_own_change();
+        assert_eq!(state(), (true, false), "one after a commit");
+        mgr.checkpointed(mgr.change_count());
+        assert_eq!(state(), (false, false), "all covered");
+        mgr.count_own_change();
+        assert_eq!(state(), (true, true), "one after the checkpoint");
+    }
+
+    /// Every own change runs its hook, outside the publish turn (it takes the turn
+    /// itself here), until the interval's hooks are cleared; a commit does not run it.
+    #[cfg(feature = "grafeo-file")]
+    #[test]
+    fn every_own_change_runs_the_hook_until_it_is_cleared() {
+        let mgr = Arc::new(TransactionManager::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        let (manager, counted) = (Arc::downgrade(&mgr), Arc::clone(&runs));
+        mgr.set_own_change_hook(Arc::new(move || {
+            let manager = manager.upgrade().unwrap();
+            drop(manager.publish_turn.try_lock().expect("the turn is over"));
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        mgr.count_own_change();
+        mgr.count_own_change();
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "one each");
+        commit_replacing(&mgr, 1);
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "none for a commit");
+        mgr.clear_interval_hooks();
+        mgr.count_own_change();
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "none once cleared");
     }
 
     /// An open transaction's snapshot expires once the commits since it began replaced more
@@ -4134,8 +4464,6 @@ mod tests {
     #[test]
     fn an_expiry_waits_for_the_read_in_progress() {
         let mgr = TransactionManager::new();
-        // The reader-end work (pruning the RDF overlay) exists with the triple store.
-        #[cfg(feature = "triple-store")]
         let ended = {
             let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counted = Arc::clone(&ended);
@@ -4151,11 +4479,9 @@ mod tests {
         commit_replacing(&mgr, 2000);
         assert_eq!(mgr.read_horizon(), at, "the read in progress holds it");
         expired(mgr.read_in(reader));
-        #[cfg(feature = "triple-store")]
         let before = ended.load(Ordering::Relaxed);
         drop(read);
         assert_eq!(mgr.read_horizon(), mgr.current_epoch());
-        #[cfg(feature = "triple-store")]
         assert_eq!(
             ended.load(Ordering::Relaxed),
             before + 1,

@@ -49,7 +49,7 @@ mod store;
 /// module keeps the `term` paths the rest of the RDF model uses.
 mod term {
     pub use grafeo_common::types::rdf::{
-        BlankNode, Iri, Literal, Term, TermParseError, unescape_iri,
+        BlankNode, Iri, Literal, Term, TermParseError, resolve_iri, unescape_iri,
     };
 
     #[cfg(test)]

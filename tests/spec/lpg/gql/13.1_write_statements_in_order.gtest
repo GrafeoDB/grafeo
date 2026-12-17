@@ -1,0 +1,91 @@
+# A GQL data-modifying statement finishes for every row before the next starts
+#
+# ISO/IEC 39075:2024 13.1: each INSERT, SET, REMOVE and DELETE is a statement
+# whose working table is the whole outcome of the one before it. A second
+# INSERT whose properties count what the first one created therefore sees all
+# of the first INSERT's nodes, on every row.
+#
+# The Cypher twin is ../cypher/clause_at_a_time_writes.gtest.
+
+meta:
+  language: gql
+  model: lpg
+  section: "13.1"
+  title: Write statements in order
+  dataset: empty
+  requires: [gql]
+
+tests:
+
+  - name: a_second_insert_counts_every_node_the_first_one_made
+    setup:
+      - "INSERT (:H)"
+      - |
+        MATCH (h:H) FOR i IN [1, 2]
+        INSERT (h)-[:R]->(:A)
+        INSERT (:B {n: COUNT { (h)-->(:A) }})
+    query: "MATCH (b:B) RETURN b.n AS n ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [2]
+
+  - name: a_later_clause_reads_what_the_earlier_one_wrote
+    setup:
+      - "INSERT (:H {x: 0})"
+      - |
+        FOR k IN [1, 2]
+        MATCH (h:H)
+        SET h.x = k
+        INSERT (:B {n: h.x})
+    query: "MATCH (b:B) RETURN b.n AS n ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [2]
+
+  - name: an_earlier_clause_does_not_read_what_a_later_one_writes
+    setup:
+      - "INSERT (:H {x: 0})"
+      - |
+        FOR k IN [1, 2]
+        MATCH (h:H)
+        INSERT (:B {n: h.x})
+        SET h.x = k
+    query: "MATCH (b:B) RETURN b.n AS n ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [0]
+        - [0]
+
+  - name: the_later_of_two_clauses_that_set_one_property_wins
+    setup:
+      - "INSERT (x:N), (y:N), (x)-[:K]->(y), (y)-[:K]->(x)"
+      - |
+        MATCH (a:N)-[:K]->(b:N)
+        SET a.v = 1
+        SET b.v = 2
+    query: "MATCH (a:N) RETURN a.v AS v"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [2]
+
+  - name: a_delete_runs_after_the_edges_of_every_row_are_made
+    setup:
+      - "INSERT (:H)"
+      - |
+        FOR k IN [1, 2]
+        MATCH (h:H)
+        INSERT (h)-[:R]->(:A {k: k})
+        DETACH DELETE h
+    query: "MATCH (n) RETURN labels(n) AS l, n.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - ["[A]", 1]
+        - ["[A]", 2]

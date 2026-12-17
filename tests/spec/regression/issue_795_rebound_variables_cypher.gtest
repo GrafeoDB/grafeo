@@ -1,0 +1,274 @@
+# A variable bound once keeps its kind (#795): a path variable is not a node,
+# an edge or a value, a list or a map is no node or edge, a node, an edge or a
+# path is no condition, a MERGE does not make a bound node again, and a CREATE
+# or MERGE does not give a bound node labels or properties. The openCypher TCK
+# (Match1, Match2, Match6, Create1, Create2, Merge1, Merge5, MatchWhere1,
+# Pattern1, List6) checks the refusals; these cases check that the forms
+# around them still run. Three forms the TCK refuses still run until 0.7.0, as
+# in 0.6.3: CREATE of a lone bound node, a pattern predicate that names a new
+# variable, and a pattern used as a value (but not as the argument of size()).
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: Rebound variables
+  dataset: empty
+
+tests:
+
+  - name: a_bound_node_ends_a_created_relationship
+    setup:
+      - "CREATE (:P {name: 'Alix'})"
+    query: "MATCH (a:P) CREATE (a)-[:KNOWS]->(b:P {name: 'Gus'}) RETURN b.name AS b"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: a_bound_node_ends_a_merged_relationship
+    setup:
+      - "CREATE (:P {name: 'Alix'})"
+    query: "MATCH (a:P) MERGE (a)-[:KNOWS]->(b:Q) RETURN count(b) AS b"
+    expect:
+      rows:
+        - [1]
+
+  - name: a_node_named_earlier_in_a_create_ends_a_later_pattern
+    query: "CREATE (a:P {name: 'Alix'}), (a)-[:KNOWS]->(b:P {name: 'Gus'}) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: a_bound_node_with_a_property_map_is_refused_in_create
+    setup:
+      - "CREATE (:P {name: 'Alix'})"
+    query: "MATCH (a:P) CREATE (a {age: 30})-[:KNOWS]->(:P)"
+    expect:
+      error: "Variable 'a' is already bound"
+
+  - name: a_path_passes_through_with
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH p = (:P)-->(:P) WITH p RETURN length(p) AS hops, [x IN nodes(p) | x.name] AS names"
+    expect:
+      rows:
+        - [1, "[Alix, Gus]"]
+
+  - name: a_path_variable_is_no_node
+    setup:
+      - "CREATE (:P)-[:KNOWS]->(:P)"
+    query: "MATCH p = ()-->() MATCH (p) RETURN p"
+    expect:
+      error: "Variable 'p' is a path, so it cannot also be a node"
+
+  - name: a_path_has_no_property
+    setup:
+      - "CREATE (:P)-[:KNOWS]->(:P)"
+    query: "MATCH p = ()-->() RETURN p.name AS name"
+    expect:
+      error: "Variable 'p' is a path, which has no property 'name'"
+
+  - name: exists_may_bind_new_variables
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH (n:P) WHERE EXISTS { MATCH (n)-[r]->(m) } RETURN n.name AS n"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_pattern_predicate_reads_a_list_predicate_variable
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})-[:KNOWS]->(:P {name: 'Vincent'})"
+    query: "MATCH p = (a:P)-->()-->(c:P) WHERE all(x IN nodes(p)[0..2] WHERE (x)-->()) RETURN a.name AS a"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_pattern_predicate_is_a_condition_in_a_projection
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH (n:P) RETURN n.name AS n, exists((n)-->()) AS out, NOT (n)<--() AS first, CASE WHEN (n)-->() THEN 1 ELSE 0 END AS k ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, true, true, 1]
+        - [Gus, false, false, 0]
+
+  - name: a_pattern_comprehension_binds_its_own_variables
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH (n:P {name: 'Alix'}) RETURN [(n)-[r]->(m) | m.name] AS names"
+    expect:
+      rows:
+        - ["[Gus]"]
+
+  - name: a_returned_pattern_is_its_truth_value
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH (n:P) RETURN n.name AS n, (n)-->() AS out ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, true]
+        - [Gus, false]
+
+  - name: a_pattern_passed_on_by_with_is_its_truth_value
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH (n:P) WITH n, (n)<--() AS reached RETURN n.name AS n, reached ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, false]
+        - [Gus, true]
+
+  - name: the_size_of_a_pattern_is_refused
+    setup:
+      - "CREATE (:P)"
+    query: "MATCH (n:P) RETURN size((n)-->()) AS s"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_a_where_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P) WHERE size((n)-->()) > 1 RETURN n.name AS name"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_a_with_where_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P) WITH n WHERE size((n)-->()) > 1 RETURN n.name AS name"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_an_order_by_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P) RETURN n.name AS name ORDER BY size((n)-->())"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_on_match_set_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MERGE (n:P {name: 'Alix'}) ON MATCH SET n.c = size((n)-->())"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_on_create_set_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MERGE (n:Q) ON CREATE SET n.c = size((n)-->())"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_a_created_property_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P {name: 'Alix'}) CREATE (:Q {c: size((n)-->())})"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_an_unwind_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P) UNWIND size((n)-->()) AS x RETURN x"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_a_relationship_where_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P)-[r WHERE size((n)-->()) > 1]->(m) RETURN m.name AS name"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_a_foreach_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P {name: 'Alix'}) FOREACH (x IN [size((n)-->())] | SET n.c = x)"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_a_foreach_body_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "MATCH (n:P {name: 'Alix'}) FOREACH (x IN [1] | SET n.c = size((n)-->()))"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: the_size_of_a_pattern_in_a_subquery_is_refused
+    setup:
+      - "CREATE (a:P {name: 'Alix'})-[:R]->(:P), (a)-[:R]->(:P)"
+    query: "CALL { MATCH (n:P) RETURN size((n)-->()) AS s } RETURN s"
+    expect:
+      error: "A pattern is a condition, not a value"
+
+  - name: a_pattern_predicate_may_name_a_new_variable
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH (n:P) WHERE (n)-[r]->(m) RETURN n.name AS n"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: creating_a_lone_bound_node_makes_nothing
+    setup:
+      - "CREATE (:P {name: 'Alix'})"
+    query: "MATCH (a:P) CREATE (a) RETURN a.name AS a"
+    expect:
+      rows:
+        - [Alix]
+      side_effects: {}
+
+  - name: merging_a_lone_bound_node_is_refused
+    setup:
+      - "CREATE (:P {name: 'Alix'})"
+    query: "MATCH (a:P) MERGE (a)"
+    expect:
+      error: "Variable 'a' is already bound"
+
+  - name: a_bound_node_with_a_label_is_refused_in_create
+    setup:
+      - "CREATE (:P {name: 'Alix'})"
+    query: "MATCH (a:P) CREATE (a:Q)"
+    expect:
+      error: "Variable 'a' is already bound"
+
+  - name: a_negated_node_is_no_condition
+    setup:
+      - "CREATE (:P)"
+    query: "MATCH (n:P) WHERE NOT n RETURN n"
+    expect:
+      error: "Variable 'n' is a node, which is not a condition"
+
+  - name: a_node_beside_and_is_no_condition
+    setup:
+      - "CREATE (:P {x: 1})"
+    query: "MATCH (n:P) WHERE n AND n.x = 1 RETURN n"
+    expect:
+      error: "Variable 'n' is a node, which is not a condition"
+
+  - name: merging_a_node_merged_before_is_refused
+    setup:
+      - "CREATE (:Q), (:Q)"
+    query: "MERGE (m) MERGE (m)"
+    expect:
+      error: "Variable 'm' is already bound"
+
+  - name: merging_a_node_merged_with_properties_before_is_refused
+    setup:
+      - "CREATE (:Q), (:Q)"
+    query: "MERGE (m:P {k: 1}) MERGE (m)"
+    expect:
+      error: "Variable 'm' is already bound"
+
+  - name: a_name_after_a_call_without_yield_is_merged_as_unbound
+    setup:
+      - "CREATE (:A {name: 'Alix'}), (:B {name: 'Gus'})"
+    query: "CALL db.labels() MERGE (m) RETURN count(*) AS c"
+    expect:
+      rows:
+        - [4]
+      side_effects: {}

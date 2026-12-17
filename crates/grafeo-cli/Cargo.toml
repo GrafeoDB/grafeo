@@ -42,7 +42,7 @@ tracing-subscriber.workspace = true
 
 [features]
 # The default build opens every file the `grafeo` crate's default build writes (#763).
-default = ["gql", "jsonl-import", "ai", "algos"]
+default = ["gql", "jsonl-import", "ai", "algos", "spatial"]
 lpg = []  # Deprecated: the LPG store is always built, so this enables nothing. Removed in 0.7.0.
 gql = ["grafeo-engine/gql"]
 cypher = ["grafeo-engine/cypher"]
@@ -53,6 +53,7 @@ sql-pgq = ["grafeo-engine/sql-pgq"]
 triple-store = ["grafeo-engine/triple-store", "grafeo-engine/regex"]
 rdf = ["triple-store"]  # Deprecated: use triple-store
 algos = ["grafeo-engine/algos"]
+spatial = ["grafeo-engine/spatial"]  # Point functions: point(), distance(), withinBBox()
 vector-index = ["grafeo-engine/vector-index"]
 text-index = ["grafeo-engine/text-index"]
 hybrid-search = ["grafeo-engine/hybrid-search"]
@@ -63,8 +64,8 @@ languages = ["gql", "cypher", "sparql", "gremlin", "graphql", "sql-pgq"]
 ai = ["vector-index", "text-index", "hybrid-search", "cdc"]
 storage = ["grafeo-engine/storage"]
 # Named profiles
-embedded = ["gql", "ai", "algos", "jsonl-import", "grafeo-engine/parallel", "grafeo-engine/regex"]
-full = ["languages", "ai", "algos", "triple-store", "jsonl-import"]
+embedded = ["gql", "ai", "algos", "spatial", "jsonl-import", "grafeo-engine/parallel", "grafeo-engine/regex"]
+full = ["languages", "ai", "algos", "spatial", "triple-store", "jsonl-import"]
 
 [dev-dependencies]
 tempfile = "3.27"

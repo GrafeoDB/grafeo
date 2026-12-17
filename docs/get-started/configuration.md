@@ -140,15 +140,6 @@ either way.
 | `path_expansion_limit` | `int` | 100 million | All (see [Query limits](#query-limits)) | Most path expansions of one statement |
 | `path_search_budget` | `int` | a quarter of the memory limit, at most 256 MiB | All (see [Query limits](#query-limits)) | Most bytes one path search holds |
 
-## Environment Variables
-
-Grafeo can also be configured via environment variables:
-
-| Variable | Description |
-|----------|-------------|
-| `GRAFEO_MEMORY_LIMIT` | Maximum memory in bytes |
-| `GRAFEO_LOG_LEVEL` | Logging level (error, warn, info, debug, trace) |
-
 ## Performance Tuning (Rust)
 
 Advanced tuning is available via the Rust `Config` builder. Python and Node.js

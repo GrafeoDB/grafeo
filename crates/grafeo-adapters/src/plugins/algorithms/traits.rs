@@ -14,42 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use super::super::{AlgorithmResult, Domain, ParameterDef, Parameters, Prepared, prepare};
 
-/// The check of the running query's deadline an algorithm makes in its work loops: a
-/// [`deadline::Ticker`](grafeo_core::execution::deadline::Ticker), whose timeout is the query
-/// timeout error, so a procedure past its deadline fails as any statement does. One serves a
-/// whole run; a helper called once per pass of a loop takes the run's by reference.
-#[derive(Debug, Clone, Default)]
-pub struct Ticker(grafeo_core::execution::deadline::Ticker);
-
-impl Ticker {
-    /// A ticker of this thread's deadline, the running query's.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(grafeo_core::execution::deadline::Ticker::new())
-    }
-
-    /// A worker thread's ticker of the deadline its caller handed over (see
-    /// [`deadline::handoff`](grafeo_core::execution::deadline::handoff)).
-    #[cfg(feature = "parallel")]
-    #[must_use]
-    pub fn with_handoff(handoff: grafeo_core::execution::deadline::Handoff) -> Self {
-        Self(grafeo_core::execution::deadline::Ticker::with_handoff(
-            handoff,
-        ))
-    }
-
-    /// Counts a unit of work, reading the clock on the first and every 1,024th.
-    ///
-    /// # Errors
-    ///
-    /// The query timeout once the deadline has passed.
-    #[inline]
-    pub fn tick(&mut self) -> Result<()> {
-        self.0
-            .tick()
-            .map_err(|_| Error::from(QueryError::timeout()))
-    }
-}
+pub use crate::plugins::Ticker;
 
 /// The error of edge `id`'s `property`, holding `value`: a value that is no number (an invalid
 /// value type, 22G12), or with `outside` a number outside the weight's domain (an invalid

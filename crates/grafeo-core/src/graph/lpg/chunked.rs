@@ -1,6 +1,6 @@
 //! The reader of the LPG section in chunks of version 3, which
 //! 0.6.0-beta.1 wrote. This release writes the row-group store's section
-//! (version 4) and reads version 3 to migrate it into a root, every row
+//! (version 5) and reads version 3 to migrate it into a root, every row
 //! through [`LoadTarget`]; no build writes version 3 any more.
 //!
 //! Per graph in id order (graph 0 is the default graph, then the named graphs
@@ -1342,6 +1342,7 @@ mod tests {
         let edges = |store: &RowGroupStore| -> Vec<_> {
             let mut edges: Vec<_> = store
                 .all_edges()
+                .map(Result::unwrap)
                 .map(|edge| {
                     (
                         edge.id,

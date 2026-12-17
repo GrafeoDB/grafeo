@@ -1108,7 +1108,7 @@ mod tests {
             // old and pending values the lookups at a view must recheck.
             let indexed = seed % 2 == 0;
             if indexed {
-                store.create_property_index("city");
+                store.create_property_index("city").unwrap();
             }
 
             let mut rng = Rng::new(seed);
@@ -1314,6 +1314,7 @@ mod tests {
                     for city in CITIES {
                         let held = store
                             .property_index_entries("city", &Value::from(city))
+                            .unwrap()
                             .expect("the index")
                             .contains(id);
                         assert_eq!(

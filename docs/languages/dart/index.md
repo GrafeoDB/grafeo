@@ -14,14 +14,14 @@ Add the package from [pub.dev](https://pub.dev/packages/grafeo):
 ```yaml
 # pubspec.yaml
 dependencies:
-  grafeo: ^0.6.2
+  grafeo: ^0.6.4
 ```
 
 ```bash
 dart pub get
 ```
 
-The package requires the `grafeo_c` shared library at runtime. Place `libgrafeo_c.so` (Linux), `libgrafeo_c.dylib` (macOS) or `grafeo_c.dll` (Windows) in a location visible to your application. You can also pass a custom path via the `libraryPath` parameter on factory constructors. Every GitHub release has the library for each desktop platform, in a `default` and an `all` features variant (see [prebuilt libraries](../c/index.md#prebuilt-libraries)).
+The package requires the `grafeo_c` shared library at runtime. Place `libgrafeo_c.so` (Linux), `libgrafeo_c.dylib` (macOS) or `grafeo_c.dll` (Windows) in a location visible to your application. You can also pass a custom path via the `libraryPath` parameter on factory constructors. Every GitHub release has the library for each desktop platform, in a `default` and an `all` features variant (see [prebuilt libraries](../c/index.md#prebuilt-libraries)). A deeply nested statement needs a thread stack of at least 640 KiB (see [thread stack size](../c/index.md#thread-stack-size)).
 
 ## Quick Start
 
@@ -130,7 +130,7 @@ static String version({String? libraryPath})
 ```
 
 ```dart
-print(GrafeoDB.version()); // "0.6.2"
+print(GrafeoDB.version()); // "0.6.4"
 ```
 
 ### Query Execution
@@ -552,6 +552,8 @@ for (final id in ids) {
 
 Create an HNSW vector index on nodes with the given label.
 
+A node whose property holds no vector (a string such as `'pending'`, a number, a map, null) is left out of the index and of search results; a list with an element that is not a number is refused. See [What the Index Takes](../../model-and-query/search/hnsw-index.md#what-the-index-takes).
+
 ```dart
 void createVectorIndex(
   String label,
@@ -929,6 +931,22 @@ final opens = row['opens'] as GrafeoTime; // 12:30:00+02:00, offset 2:00:00
 db.executeWithParams(r'RETURN $t IS TYPED TIME AS typed', {'t': opens}); // true
 ```
 
+### GrafeoPoint
+
+A point (experimental, new in 0.6.4) comes back as a `GrafeoPoint` with its
+`crs`, `x`, `y` and `z` (null in two dimensions); passed as a parameter it is
+the same point. `GrafeoPoint.wgs84(longitude, latitude)` makes one in degrees,
+with an optional height in metres, where `x` is the longitude and `y` the
+latitude. `GrafeoPoint.cartesian(x, y)`, with an optional `z`, makes one on a
+plane. A coordinate that is not finite or out of range throws an
+`ArgumentError`.
+
+```dart
+final amsterdam = GrafeoPoint.wgs84(4.9041, 52.3676);
+db.executeWithParams(
+    r"INSERT (:City {name: 'Amsterdam', at: $at})", {'at': amsterdam});
+```
+
 ### RdfTerm
 
 An RDF term from a SPARQL result: its `type` (`RdfTermType.iri`, `blankNode`
@@ -1083,6 +1101,7 @@ enum GrafeoStatus {
 | `Duration`, `GrafeoDuration` | Duration | A `Duration` is one of its microseconds; every duration comes back as a `GrafeoDuration` |
 | `List` | List | Elements converted recursively |
 | `Map<String, dynamic>` | Map | Keys must be strings |
+| `GrafeoPoint` | Point | Comes back as a `GrafeoPoint` |
 | `Uint8List` | Bytes | Encoded as base64 |
 | `Float32List` | Vector | For embeddings and similarity search |
 | `Float64List` | Vector | Converted to list of doubles |

@@ -1,0 +1,10 @@
+{
+  // Type-checked in CI's wasm-spec job, after the build that writes pkg/grafeo_wasm.d.ts, the
+  // declarations these runners import; the root tsconfig leaves this folder out.
+  "extends": "../../../../tsconfig.json",
+  "compilerOptions": {
+    // WebAssembly.RuntimeError and the generated loader's types come from the DOM library
+    "lib": ["es2023", "dom"]
+  },
+  "include": ["*.ts", "../node/*.ts"]
+}

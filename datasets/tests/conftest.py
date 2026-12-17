@@ -18,7 +18,7 @@ except ImportError as err:
 
 TESTS = Path(__file__).resolve().parent
 DATASETS = TESTS.parent
-BUILD = DATASETS / "tools" / "build.mjs"
+BUILD = DATASETS / "tools" / "build.ts"
 
 
 @pytest.fixture

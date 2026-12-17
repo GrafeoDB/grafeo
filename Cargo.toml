@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
@@ -27,11 +27,11 @@ authors = ["S.T. Grond"]
 
 [workspace.dependencies]
 # Internal crates (default-features = false to allow per-crate control)
-grafeo-common = { path = "crates/grafeo-common", version = "0.6.3" }
-grafeo-core = { path = "crates/grafeo-core", version = "0.6.3", default-features = false }
-grafeo-adapters = { path = "crates/grafeo-adapters", version = "0.6.3", default-features = false }
-grafeo-storage = { path = "crates/grafeo-storage", version = "0.6.3", default-features = false }
-grafeo-engine = { path = "crates/grafeo-engine", version = "0.6.3", default-features = false }
+grafeo-common = { path = "crates/grafeo-common", version = "0.6.4" }
+grafeo-core = { path = "crates/grafeo-core", version = "0.6.4", default-features = false }
+grafeo-adapters = { path = "crates/grafeo-adapters", version = "0.6.4", default-features = false }
+grafeo-storage = { path = "crates/grafeo-storage", version = "0.6.4", default-features = false }
+grafeo-engine = { path = "crates/grafeo-engine", version = "0.6.4", default-features = false }
 
 # Error handling
 thiserror = "2.0"
@@ -49,14 +49,14 @@ crossbeam = "0.8"
 rayon = "1"
 # The memory a process may use (grafeo_common::memory::system): the physical memory and the
 # job object's limits on Windows, `hw.memsize` on macOS
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 libc = "0.2"
 
 # Data structures
 hashbrown = { version = "0.17", features = ["serde"] }
 smallvec = "1.16.5"
 bumpalo = "3.20.4"
-indexmap = "2"
+indexmap = "2.14.2"
 dashmap = "6"
 arcstr = { version = "1", features = ["serde"] }
 
@@ -113,12 +113,12 @@ criterion = { package = "codspeed-criterion-compat", version = "6" }
 tempfile = "3"
 
 # Allocators (platform-optimized)
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 mimalloc = "0.1"
 
 # Vector index support
 ordered-float = "5"
-rand = "0.10.3"
+rand = "0.10.5"
 
 [workspace.lints.cargo]
 # A dependency no target of its crate uses fails the build.

@@ -360,9 +360,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #1
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #1"
-      issue: "#795"
     query: |
       MATCH (p)-[]-()
       MATCH p = ()-[]-()
@@ -374,9 +371,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #2
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #2"
-      issue: "#795"
     query: |
       MATCH (p)-[]->()
       MATCH p = ()-[]-()
@@ -388,9 +382,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #3
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #3"
-      issue: "#795"
     query: |
       MATCH (p)<-[]-()
       MATCH p = ()-[]-()
@@ -402,9 +393,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #4
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #4"
-      issue: "#795"
     query: |
       MATCH ()-[]-(p)
       MATCH p = ()-[]-()
@@ -416,9 +404,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #5
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #5"
-      issue: "#795"
     query: |
       MATCH ()-[]->(p)
       MATCH p = ()-[]-()
@@ -430,9 +415,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #6
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #6"
-      issue: "#795"
     query: |
       MATCH ()<-[]-(p)
       MATCH p = ()-[]-()
@@ -444,9 +426,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #7
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #7"
-      issue: "#795"
     query: |
       MATCH (p)-[]-(), ()
       MATCH p = ()-[]-()
@@ -458,9 +437,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #8
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #8"
-      issue: "#795"
     query: |
       MATCH ()-[]-(p), ()
       MATCH p = ()-[]-()
@@ -472,9 +448,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #9
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #9"
-      issue: "#795"
     query: |
       MATCH (p)-[]-()-[]-()
       MATCH p = ()-[]-()
@@ -486,9 +459,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #10
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #10"
-      issue: "#795"
     query: |
       MATCH ()-[]-(p)-[]-()
       MATCH p = ()-[]-()
@@ -500,9 +470,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #11
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #11"
-      issue: "#795"
     query: |
       MATCH ()-[]-()-[]-(p)
       MATCH p = ()-[]-()
@@ -514,9 +481,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #12
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #12"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-(p)-[]->(b), (t), (t)-[*]-(b)
       MATCH p = ()-[]-()
@@ -528,9 +492,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #13
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #13"
-      issue: "#795"
     query: |
       MATCH (a)-[r*]-(s)-[]-(b), (p), (t)-[]-(b)
       MATCH p = ()-[]-()
@@ -542,9 +503,6 @@ tests:
   # [21] Fail when a node has the same variable in a preceding MATCH #14
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s21_fail_when_a_node_has_the_same_variable_in_a_preceding_match_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [21] Fail when a node has the same variable in a preceding MATCH #14"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-(p)<-[*]-(b), (t), (t)-[]-(b)
       MATCH p = ()-[]-()
@@ -556,9 +514,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #1
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #1"
-      issue: "#795"
     query: |
       MATCH ()-[p]-()
       MATCH p = ()-[]-()
@@ -570,9 +525,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #2
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #2"
-      issue: "#795"
     query: |
       MATCH ()-[p]->()
       MATCH p = ()-[]-()
@@ -584,9 +536,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #3
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #3"
-      issue: "#795"
     query: |
       MATCH ()<-[p]-()
       MATCH p = ()-[]-()
@@ -598,9 +547,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #4
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #4"
-      issue: "#795"
     query: |
       MATCH ()-[p*]-()
       MATCH p = ()-[]-()
@@ -612,9 +558,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #5
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #5"
-      issue: "#795"
     query: |
       MATCH ()-[p*]->()
       MATCH p = ()-[]-()
@@ -626,9 +569,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #6
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #6"
-      issue: "#795"
     query: |
       MATCH ()<-[p*]-()
       MATCH p = ()-[]-()
@@ -640,9 +580,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #7
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #7"
-      issue: "#795"
     query: |
       MATCH ()-[p]-(), ()
       MATCH p = ()-[]-()
@@ -654,9 +591,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #8
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #8"
-      issue: "#795"
     query: |
       MATCH ()-[p*]-(), ()
       MATCH p = ()-[]-()
@@ -668,9 +602,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #9
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #9"
-      issue: "#795"
     query: |
       MATCH ()-[p]-()-[]-()
       MATCH p = ()-[]-()
@@ -682,9 +613,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #10
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #10"
-      issue: "#795"
     query: |
       MATCH ()-[p*]-()-[]-()
       MATCH p = ()-[]-()
@@ -696,9 +624,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #11
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #11"
-      issue: "#795"
     query: |
       MATCH ()-[]-()-[p]-()
       MATCH p = ()-[]-()
@@ -710,9 +635,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #12
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #12"
-      issue: "#795"
     query: |
       MATCH ()-[]-()-[p*]-()
       MATCH p = ()-[]-()
@@ -724,9 +646,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #13
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #13"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-()-[]->(b), (t), (t)-[p*]-(b)
       MATCH p = ()-[]-()
@@ -738,9 +657,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #14
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #14"
-      issue: "#795"
     query: |
       MATCH (a)-[r*]-(s)-[p]-(b), (t), (t)-[]-(b)
       MATCH p = ()-[]-()
@@ -752,9 +668,6 @@ tests:
   # [22] Fail when a relationship has the same variable in a preceding MATCH #15
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s22_fail_when_a_relationship_has_the_same_variable_in_a_preceding_match_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [22] Fail when a relationship has the same variable in a preceding MATCH #15"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-(s)<-[p]-(b), (t), (t)-[]-(b)
       MATCH p = ()-[]-()
@@ -766,9 +679,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #1
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #1"
-      issue: "#795"
     query: |
       MATCH p = (p)-[]-()
       RETURN p
@@ -779,9 +689,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #2
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #2"
-      issue: "#795"
     query: |
       MATCH p = (p)-[]->()
       RETURN p
@@ -792,9 +699,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #3
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #3"
-      issue: "#795"
     query: |
       MATCH p = (p)<-[]-()
       RETURN p
@@ -805,9 +709,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #4
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #4"
-      issue: "#795"
     query: |
       MATCH p = ()-[]-(p)
       RETURN p
@@ -818,9 +719,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #5
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #5"
-      issue: "#795"
     query: |
       MATCH p = ()-[]->(p)
       RETURN p
@@ -831,9 +729,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #6
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #6"
-      issue: "#795"
     query: |
       MATCH p = ()<-[]-(p)
       RETURN p
@@ -844,9 +739,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #7
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #7"
-      issue: "#795"
     query: |
       MATCH (p)-[]-(), p = ()-[]-()
       RETURN p
@@ -857,9 +749,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #8
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #8"
-      issue: "#795"
     query: |
       MATCH (p)-[]->(), p = ()-[]-()
       RETURN p
@@ -870,9 +759,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #9
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #9"
-      issue: "#795"
     query: |
       MATCH (p)<-[]-(), p = ()-[]-()
       RETURN p
@@ -883,9 +769,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #10
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #10"
-      issue: "#795"
     query: |
       MATCH ()-[]-(p), p = ()-[]-()
       RETURN p
@@ -896,9 +779,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #11
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #11"
-      issue: "#795"
     query: |
       MATCH ()-[]->(p), p = ()-[]-()
       RETURN p
@@ -909,9 +789,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #12
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #12"
-      issue: "#795"
     query: |
       MATCH ()<-[]-(p), p = ()-[]-()
       RETURN p
@@ -922,9 +799,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #13
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #13"
-      issue: "#795"
     query: |
       MATCH (p)-[]-(), (), p = ()-[]-()
       RETURN p
@@ -935,9 +809,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #14
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #14"
-      issue: "#795"
     query: |
       MATCH ()-[p]-(), (), p = ()-[]-()
       RETURN p
@@ -948,9 +819,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #15
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #15"
-      issue: "#795"
     query: |
       MATCH ()-[]-(p), (), p = ()-[]-()
       RETURN p
@@ -961,9 +829,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #16
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_16
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #16"
-      issue: "#795"
     query: |
       MATCH (p)-[]-()-[]-(), p = ()-[]-()
       RETURN p
@@ -974,9 +839,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #17
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_17
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #17"
-      issue: "#795"
     query: |
       MATCH ()-[]-(p)-[]-(), p = ()-[]-()
       RETURN p
@@ -987,9 +849,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #18
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_18
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #18"
-      issue: "#795"
     query: |
       MATCH ()-[]-()-[]-(p), p = ()-[]-()
       RETURN p
@@ -1000,9 +859,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #19
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_19
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #19"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-(p)-[]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
       RETURN p
@@ -1013,9 +869,6 @@ tests:
   # [23] Fail when a node has the same variable in the same pattern #20
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s23_fail_when_a_node_has_the_same_variable_in_the_same_pattern_20
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [23] Fail when a node has the same variable in the same pattern #20"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-(p)<-[*]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
       RETURN p
@@ -1026,9 +879,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #1
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #1"
-      issue: "#795"
     query: |
       MATCH p = ()-[p]-()
       RETURN p
@@ -1039,9 +889,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #2
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #2"
-      issue: "#795"
     query: |
       MATCH p = ()-[p]->()
       RETURN p
@@ -1052,9 +899,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #3
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #3"
-      issue: "#795"
     query: |
       MATCH p = ()<-[p]-()
       RETURN p
@@ -1065,9 +909,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #4
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #4"
-      issue: "#795"
     query: |
       MATCH p = ()-[p*]-()
       RETURN p
@@ -1078,9 +919,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #5
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #5"
-      issue: "#795"
     query: |
       MATCH p = ()-[p*]->()
       RETURN p
@@ -1091,9 +929,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #6
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #6"
-      issue: "#795"
     query: |
       MATCH p = ()<-[p*]-()
       RETURN p
@@ -1104,9 +939,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #7
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #7"
-      issue: "#795"
     query: |
       MATCH ()-[p]-(), p = ()-[]-()
       RETURN p
@@ -1117,9 +949,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #8
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #8"
-      issue: "#795"
     query: |
       MATCH ()-[p]->(), p = ()-[]-()
       RETURN p
@@ -1130,9 +959,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #9
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #9"
-      issue: "#795"
     query: |
       MATCH ()<-[p]-(), p = ()-[]-()
       RETURN p
@@ -1143,9 +969,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #10
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #10"
-      issue: "#795"
     query: |
       MATCH ()-[p*]-(), p = ()-[]-()
       RETURN p
@@ -1156,9 +979,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #11
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #11"
-      issue: "#795"
     query: |
       MATCH ()-[p*]->(), p = ()-[]-()
       RETURN p
@@ -1169,9 +989,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #12
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #12"
-      issue: "#795"
     query: |
       MATCH ()<-[p*]-(), p = ()-[]-()
       RETURN p
@@ -1182,9 +999,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #13
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #13"
-      issue: "#795"
     query: |
       MATCH ()-[p]-(), (), p = ()-[]-()
       RETURN p
@@ -1195,9 +1009,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #14
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #14"
-      issue: "#795"
     query: |
       MATCH ()-[p*]-(), (), p = ()-[]-()
       RETURN p
@@ -1208,9 +1019,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #15
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #15"
-      issue: "#795"
     query: |
       MATCH ()-[p]-()-[]-(), p = ()-[]-()
       RETURN p
@@ -1221,9 +1029,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #16
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_16
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #16"
-      issue: "#795"
     query: |
       MATCH ()-[p*]-()-[]-(), p = ()-[]-()
       RETURN p
@@ -1234,9 +1039,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #17
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_17
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #17"
-      issue: "#795"
     query: |
       MATCH ()-[]-()-[p]-(), p = ()-[]-()
       RETURN p
@@ -1247,9 +1049,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #18
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_18
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #18"
-      issue: "#795"
     query: |
       MATCH ()-[]-()-[p*]-(), p = ()-[]-()
       RETURN p
@@ -1260,9 +1059,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #19
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_19
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #19"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-(s)-[p]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
       RETURN p
@@ -1273,9 +1069,6 @@ tests:
   # [24] Fail when a relationship has the same variable in the same pattern #20
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s24_fail_when_a_relationship_has_the_same_variable_in_the_same_pattern_20
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [24] Fail when a relationship has the same variable in the same pattern #20"
-      issue: "#795"
     query: |
       MATCH (a)-[r]-(s)<-[p*]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
       RETURN p
@@ -1286,9 +1079,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #1
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #1"
-      issue: "#795"
     query: |
       WITH true AS p
       MATCH p = ()-[]-()
@@ -1300,9 +1090,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #2
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #2"
-      issue: "#795"
     query: |
       WITH 123 AS p
       MATCH p = ()-[]-()
@@ -1314,9 +1101,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #3
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #3"
-      issue: "#795"
     query: |
       WITH 123.4 AS p
       MATCH p = ()-[]-()
@@ -1328,9 +1112,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #4
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #4"
-      issue: "#795"
     query: |
       WITH 'foo' AS p
       MATCH p = ()-[]-()
@@ -1342,9 +1123,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #5
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #5"
-      issue: "#795"
     query: |
       WITH [] AS p
       MATCH p = ()-[]-()
@@ -1356,9 +1134,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #6
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #6"
-      issue: "#795"
     query: |
       WITH [10] AS p
       MATCH p = ()-[]-()
@@ -1370,9 +1145,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #7
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #7"
-      issue: "#795"
     query: |
       WITH {x: 1} AS p
       MATCH p = ()-[]-()
@@ -1384,9 +1156,6 @@ tests:
   # [25] Fail when matching a path variable bound to a value #8
   # TCK: SyntaxError at compile time: VariableAlreadyBound
   - name: s25_fail_when_matching_a_path_variable_bound_to_a_value_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Match6: [25] Fail when matching a path variable bound to a value #8"
-      issue: "#795"
     query: |
       WITH {x: []} AS p
       MATCH p = ()-[]-()

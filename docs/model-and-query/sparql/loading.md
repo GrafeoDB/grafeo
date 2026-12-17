@@ -56,6 +56,12 @@ puts them.
     )?;
     ```
 
+A document's blank nodes are new nodes on every load, in Turtle and in N-Triples: `_:alix` in two loads,
+or in a load and an earlier `INSERT DATA`, names two nodes, as RDF scopes a label to its document. The
+loader stores them under labels of its own, so a loaded blank node is found by a query, not by its label.
+Load a document in one call when its blank nodes must stay one node each: a document split over two
+loads, or an export loaded again into the same database, adds its blank-node triples a second time.
+
 The store-level parsers below load an `RdfStore` directly, without the WAL.
 
 ## Turtle
@@ -157,6 +163,12 @@ graphs:
 ```rust
 let nquads_string = store.to_nquads()?;
 ```
+
+Both exports load back as the same graph. An IRI, a datatype or a graph name with a character an IRI in a
+document cannot hold as it is (a space, a control character, `<`, `>`, `"`, `{`, `}`, `|`, `^`, a backtick, a
+backslash) has it written as a `\u` escape, which the loaders decode. A blank node label that the format does not
+allow (Turtle ends a label at a `:`) is written under a label of its own that starts with `_·`; labels belong to
+their document, so the graph is the same.
 
 ## Custom Sinks
 

@@ -20,6 +20,12 @@
 //! it. EXPLAIN marks the clauses [`reads_after_the_write`] picks with
 //! [`MARKER`] (see [`clauses_after_a_write`]).
 //!
+//! Two write clauses in a row finish one after the other too (#808), but most
+//! cannot see each other, and then their rows go through both one at a time.
+//! Where a clause ends only the translator knows, as one `SET` may be several
+//! operators, so it puts an [`Eager`](LogicalOperator::Eager) between two
+//! clauses that touch what the other reads or writes ([`Touched`]).
+//!
 //! The right side of a join and a subquery read the store, not the rows of
 //! the write, so they see the write only if they read the store when they
 //! run: the planner looks nothing up for them while planning (see
@@ -27,10 +33,16 @@
 
 use grafeo_core::execution::operators::Operator;
 
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+use std::collections::{HashMap, HashSet};
+
 use super::Result;
 use crate::query::plan::{
-    AggregateOp, ApplyOp, LogicalExpression, LogicalOperator, ProjectOp, ReturnOp, SortOp, UnwindOp,
+    AggregateOp, ApplyOp, DeleteOp, LogicalExpression, LogicalOperator, ProjectOp, ReturnOp,
+    SortOp, UnwindOp,
 };
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+use crate::query::plan::{BuiltinFunction, Callee, CreateElement};
 
 /// What EXPLAIN adds to a clause the planner reads after a write (see
 /// [`reads_after_the_write`]).
@@ -53,13 +65,12 @@ pub(crate) fn writes_pending(op: &LogicalOperator) -> bool {
         LogicalOperator::CreateNode(_)
         | LogicalOperator::CreateEdge(_)
         | LogicalOperator::Create(_)
-        | LogicalOperator::DeleteNode(_)
-        | LogicalOperator::DeleteEdge(_)
         | LogicalOperator::SetProperty(_)
         | LogicalOperator::AddLabel(_)
         | LogicalOperator::RemoveLabel(_)
         | LogicalOperator::Merge(_)
         | LogicalOperator::MergeRelationship(_) => true,
+        LogicalOperator::Delete(delete) => !deletes_at_the_end(delete),
         LogicalOperator::Return(ret) => !return_reads(ret) && writes_pending(&ret.input),
         LogicalOperator::Project(project) => {
             !projection_reads(project) && writes_pending(&project.input)
@@ -75,6 +86,7 @@ pub(crate) fn writes_pending(op: &LogicalOperator) -> bool {
         LogicalOperator::Aggregate(_)
         | LogicalOperator::Sort(_)
         | LogicalOperator::Limit(_)
+        | LogicalOperator::Eager(_)
         | LogicalOperator::NodeScan(_)
         | LogicalOperator::LeftJoin(_)
         | LogicalOperator::Join(_) => false,
@@ -83,12 +95,26 @@ pub(crate) fn writes_pending(op: &LogicalOperator) -> bool {
     }
 }
 
+/// Whether `delete` reads all of its rows before it deletes anything. A node
+/// is refused for an edge the clause leaves, and that is known only once
+/// every row has named what it deletes (ISO/IEC 39075 13.5). It deletes row
+/// by row where no edge it names can be one of a node it names: with
+/// `DETACH`, and when its variables are all nodes or all edges.
+pub(crate) fn deletes_at_the_end(delete: &DeleteOp) -> bool {
+    let mut kinds = delete
+        .variables
+        .iter()
+        .map(|variable| super::filter::binding_kind(&delete.input, variable));
+    let first = kinds.next().flatten();
+    !delete.detach && (first.is_none() || kinds.any(|kind| kind != first))
+}
+
 /// Whether the rows of `op`, the input of a write, come from one pass over
 /// the store, each row read before the write could change what it reads
 /// (#677): row-local operators (a filter, a projection, an `UNWIND`, `SKIP`,
-/// `LIMIT`) over one scan that starts the statement, a file or no input; an
-/// aggregate, a sort or a distinct, which read their whole input before
-/// their first row; and another write, whose own input is read whole first
+/// `LIMIT`, `DISTINCT`) over one scan that starts the statement, a file or no
+/// input; an aggregate or a sort, which read their whole input before their
+/// first row; and another write, whose own input is read whole first
 /// when it is not one pass. A join, an expand, a scan or a lookup per input
 /// row, a subquery in an expression, a `MERGE` and anything else read the
 /// store again after the write's first rows, and would see them: a
@@ -120,14 +146,14 @@ pub(crate) fn read_in_one_pass(op: &LogicalOperator) -> bool {
         }
         LogicalOperator::Skip(skip) => read_in_one_pass(&skip.input),
         LogicalOperator::Limit(limit) => read_in_one_pass(&limit.input),
+        LogicalOperator::Distinct(distinct) => read_in_one_pass(&distinct.input),
         LogicalOperator::Aggregate(_)
         | LogicalOperator::Sort(_)
-        | LogicalOperator::Distinct(_)
+        | LogicalOperator::Eager(_)
         | LogicalOperator::CreateNode(_)
         | LogicalOperator::CreateEdge(_)
         | LogicalOperator::Create(_)
-        | LogicalOperator::DeleteNode(_)
-        | LogicalOperator::DeleteEdge(_)
+        | LogicalOperator::Delete(_)
         | LogicalOperator::SetProperty(_)
         | LogicalOperator::AddLabel(_)
         | LogicalOperator::RemoveLabel(_) => true,
@@ -300,6 +326,352 @@ pub(crate) fn reads_the_graph(expression: &LogicalExpression) -> bool {
     }
 }
 
+/// The entities a property is set on or labels change on, by variable: `None`
+/// for one whose name stands for another entity in the clauses above.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+type Entities<'a> = HashSet<Option<&'a str>>;
+
+/// What write clauses read and write. Two that [touch](Self::meets) give
+/// another result row by row than one after the other.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+#[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a fact of its own that one rule of `meets` reads"
+)]
+pub(crate) struct Touched<'a> {
+    /// The properties read, whatever they are read from.
+    reads: HashSet<&'a str>,
+    /// Whether any property may be read.
+    reads_every_property: bool,
+    /// Whether nodes, edges or labels are looked at.
+    reads_structure: bool,
+    /// The properties set, with the entities: `None` for every property.
+    sets: HashMap<Option<&'a str>, Entities<'a>>,
+    /// Whether the properties set depend on the row (`SET a += m`).
+    sets_differ_by_row: bool,
+    /// The nodes whose labels change.
+    labels: Entities<'a>,
+    /// Whether nodes, edges or labels are made or changed.
+    writes_structure: bool,
+    /// Whether nodes or edges are deleted.
+    deletes: bool,
+}
+
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+impl<'a> Touched<'a> {
+    /// What the operators of one write clause touch.
+    pub(crate) fn of_clause(operators: impl IntoIterator<Item = &'a LogicalOperator>) -> Self {
+        let mut touched = Self::default();
+        for op in operators {
+            touched.add(op, Some);
+        }
+        touched
+    }
+
+    /// What a `CREATE` of `elements` touches.
+    #[cfg(feature = "cypher")]
+    pub(crate) fn of_create(elements: &'a [CreateElement]) -> Self {
+        let mut touched = Self::default();
+        touched.add_create(elements);
+        touched
+    }
+
+    /// Whether this, what a clause touches, meets a write that still runs when
+    /// `input`, its input, gives its first rows ([`writes_pending`]). An input
+    /// that is not one pass ([`read_in_one_pass`]) is read whole before the
+    /// clause by the planner, so nothing runs then.
+    pub(crate) fn meets_pending(&self, input: &LogicalOperator) -> bool {
+        self.meets(&Touched::of_pending(input))
+    }
+
+    /// What the writes touch that still run when `op` gives its first rows.
+    fn of_pending(mut op: &'a LogicalOperator) -> Self {
+        let mut touched = Self::default();
+        // The variables that stand for the same entity down here as above
+        // `op`, once a projection left some out.
+        let mut kept: Option<HashSet<&str>> = None;
+        while writes_pending(op) && read_in_one_pass(op) {
+            match op {
+                // They drop rows, so a write above is no longer the last one to
+                // reach an entity, whatever its variable.
+                LogicalOperator::Filter(_)
+                | LogicalOperator::Skip(_)
+                | LogicalOperator::Distinct(_)
+                | LogicalOperator::Unwind(_) => kept = Some(HashSet::new()),
+                LogicalOperator::Project(project) if project.pass_through_input => {}
+                LogicalOperator::Project(project) => {
+                    kept = Some(
+                        project
+                            .projections
+                            .iter()
+                            .filter_map(|projection| match &projection.expression {
+                                LogicalExpression::Variable(name)
+                                    if projection
+                                        .alias
+                                        .as_ref()
+                                        .is_none_or(|alias| alias == name) =>
+                                {
+                                    Some(name.as_str())
+                                }
+                                _ => None,
+                            })
+                            .filter(|name| kept.as_ref().is_none_or(|kept| kept.contains(name)))
+                            .collect(),
+                    );
+                }
+                write => touched.add(write, |name| {
+                    kept.as_ref()
+                        .is_none_or(|kept| kept.contains(name))
+                        .then_some(name)
+                }),
+            }
+            let Some(input) = op.children().first().copied() else {
+                break;
+            };
+            op = input;
+        }
+        touched
+    }
+
+    /// Whether this touches `earlier`: one reads what the other writes, one
+    /// deletes and the other writes, or both set a property or change labels,
+    /// unless this one is always the last to: through the same variable, and
+    /// the same properties in each row.
+    fn meets(&self, earlier: &Self) -> bool {
+        let elsewhere = |one: &Entities<'_>, two: &Entities<'_>| {
+            one.iter()
+                .any(|entity| two.iter().any(|other| entity.is_none() || other != entity))
+        };
+        let sets_the_same = self.sets.iter().any(|(property, entities)| match property {
+            None => earlier
+                .sets
+                .values()
+                .any(|others| elsewhere(entities, others)),
+            property => [earlier.sets.get(property), earlier.sets.get(&None)]
+                .into_iter()
+                .flatten()
+                .any(|others| elsewhere(entities, others)),
+        });
+        (self.deletes && earlier.writes())
+            || (earlier.deletes && self.writes())
+            || self.reads_what_is_written(earlier)
+            || earlier.reads_what_is_written(self)
+            || sets_the_same
+            || (self.sets_differ_by_row && !earlier.sets.is_empty())
+            || elsewhere(&self.labels, &earlier.labels)
+    }
+
+    fn writes(&self) -> bool {
+        self.writes_structure || self.deletes || !self.sets.is_empty()
+    }
+
+    fn reads_what_is_written(&self, other: &Self) -> bool {
+        (self.reads_structure && other.writes_structure)
+            || other.sets.keys().any(|property| {
+                self.reads_every_property
+                    || match property {
+                        Some(property) => self.reads.contains(property),
+                        None => !self.reads.is_empty(),
+                    }
+            })
+    }
+
+    /// Adds what `op`, an operator of a write clause, touches; `entity` gives
+    /// what its variables stand for above.
+    fn add(&mut self, op: &'a LogicalOperator, entity: impl Fn(&'a str) -> Option<&'a str>) {
+        match op {
+            LogicalOperator::Create(create) => self.add_create(&create.elements),
+            LogicalOperator::CreateNode(create) => self.add_created(&create.properties),
+            LogicalOperator::CreateEdge(create) => self.add_created(&create.properties),
+            LogicalOperator::SetProperty(set) => {
+                let entity = entity(&set.variable);
+                self.sets_differ_by_row |= !set.replace
+                    && set.properties.iter().any(|(property, value)| {
+                        property == "*"
+                            && !matches!(
+                                value,
+                                LogicalExpression::Map(_) | LogicalExpression::Parameter(_)
+                            )
+                    });
+                let mut sets = |property: Option<&'a str>| {
+                    self.sets.entry(property).or_default().insert(entity);
+                };
+                // `SET a = m` also takes the properties away that `m` lacks.
+                if set.replace {
+                    sets(None);
+                }
+                for (property, value) in &set.properties {
+                    match value {
+                        _ if property != "*" => sets(Some(property)),
+                        LogicalExpression::Map(entries) => {
+                            for (key, _) in entries {
+                                sets(Some(key));
+                            }
+                        }
+                        _ => sets(None),
+                    }
+                }
+                for (property, value) in &set.properties {
+                    // `SET a = b` reads every property of `b`.
+                    self.add_read(value, property == "*");
+                }
+            }
+            LogicalOperator::AddLabel(add) => {
+                self.writes_structure = true;
+                self.labels.insert(entity(&add.variable));
+            }
+            LogicalOperator::RemoveLabel(remove) => {
+                self.writes_structure = true;
+                self.labels.insert(entity(&remove.variable));
+            }
+            // The expression whose value a `DELETE` deletes.
+            LogicalOperator::Project(project) => {
+                for projection in &project.projections {
+                    self.add_read(&projection.expression, false);
+                }
+            }
+            // A `DELETE`, which touches every write; so does what is not
+            // looked into here.
+            _ => self.deletes = true,
+        }
+    }
+
+    fn add_create(&mut self, elements: &'a [CreateElement]) {
+        for element in elements {
+            self.add_created(element.properties());
+        }
+    }
+
+    /// A node or edge made with `properties`. They are no write of a
+    /// property: no other row holds the node or edge yet.
+    fn add_created(&mut self, properties: &'a [(String, LogicalExpression)]) {
+        self.writes_structure = true;
+        for (_, value) in properties {
+            self.add_read(value, false);
+        }
+    }
+
+    /// Adds what evaluating `expression` may read: each property by its name,
+    /// whatever it is read from. A node or edge as a value is its ID, unless
+    /// it is `looked_into`: handed to a function or a `SET a = b`, which may
+    /// read all of it.
+    fn add_read(&mut self, expression: &'a LogicalExpression, looked_into: bool) {
+        match expression {
+            LogicalExpression::Literal(_)
+            | LogicalExpression::Parameter(_)
+            | LogicalExpression::Id(_)
+            | LogicalExpression::Type(_) => {}
+            LogicalExpression::Variable(_) => {
+                if looked_into {
+                    self.add_every_read();
+                }
+            }
+            LogicalExpression::Property { property, .. } => {
+                self.reads.insert(property);
+            }
+            LogicalExpression::MapAccess { base, key } => {
+                self.reads.insert(key);
+                self.add_read(base, looked_into);
+            }
+            LogicalExpression::Binary { left, right, .. } => {
+                self.add_read(left, looked_into);
+                self.add_read(right, looked_into);
+            }
+            LogicalExpression::Unary { operand, .. } => self.add_read(operand, looked_into),
+            LogicalExpression::List(items) => {
+                for item in items {
+                    self.add_read(item, looked_into);
+                }
+            }
+            LogicalExpression::Map(entries) => {
+                for (_, value) in entries {
+                    self.add_read(value, looked_into);
+                }
+            }
+            LogicalExpression::SliceAccess { base, start, end } => {
+                for part in [Some(base), start.as_ref(), end.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.add_read(part, looked_into);
+                }
+            }
+            LogicalExpression::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => {
+                for part in operand.iter().chain(else_clause) {
+                    self.add_read(part, looked_into);
+                }
+                for (when, then) in when_clauses {
+                    self.add_read(when, looked_into);
+                    self.add_read(then, looked_into);
+                }
+            }
+            LogicalExpression::ListComprehension {
+                list_expr,
+                filter_expr,
+                map_expr,
+                ..
+            } => {
+                for part in [list_expr, map_expr].into_iter().chain(filter_expr) {
+                    self.add_read(part, looked_into);
+                }
+            }
+            LogicalExpression::ListPredicate {
+                list_expr,
+                predicate,
+                ..
+            } => {
+                self.add_read(list_expr, looked_into);
+                self.add_read(predicate, looked_into);
+            }
+            LogicalExpression::Reduce {
+                initial,
+                list,
+                expression,
+                ..
+            } => {
+                for part in [initial, list, expression] {
+                    self.add_read(part, looked_into);
+                }
+            }
+            LogicalExpression::FunctionCall { callee, args, .. } => match callee {
+                Callee::Builtin(
+                    BuiltinFunction::Id | BuiltinFunction::ElementId | BuiltinFunction::Type,
+                ) => {
+                    for argument in args {
+                        self.add_read(argument, false);
+                    }
+                }
+                // They read an index, which any write may change.
+                Callee::Builtin(BuiltinFunction::TextScore | BuiltinFunction::TextMatch)
+                | Callee::Aggregate(_) => self.add_every_read(),
+                Callee::Builtin(_) => {
+                    for argument in args {
+                        self.add_read(argument, true);
+                    }
+                }
+            },
+            LogicalExpression::Labels(_)
+            | LogicalExpression::IndexAccess { .. }
+            | LogicalExpression::MapProjection { .. }
+            | LogicalExpression::SparqlCall { .. }
+            | LogicalExpression::ExistsSubquery(_)
+            | LogicalExpression::CountSubquery(_)
+            | LogicalExpression::ValueSubquery(_)
+            | LogicalExpression::PatternComprehension { .. } => self.add_every_read(),
+        }
+    }
+
+    fn add_every_read(&mut self) {
+        self.reads_every_property = true;
+        self.reads_structure = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,7 +699,6 @@ mod tests {
             variable: "h".to_string(),
             properties: vec![("c".to_string(), variable("i"))],
             replace: false,
-            is_edge: false,
             input: Box::new(LogicalOperator::CreateNode(CreateNodeOp {
                 variable: "h".to_string(),
                 labels: vec!["Hub".to_string()],
@@ -489,6 +860,59 @@ mod tests {
             !writes_pending(&count_star(set())),
             "an aggregate reads its whole input first"
         );
+    }
+
+    /// A `DELETE` that may name a node and one of its edges reads its rows
+    /// first, so nothing above it is read after it; one that cannot passes
+    /// its rows on as it deletes them.
+    #[test]
+    fn a_delete_of_a_node_and_an_edge_is_done_before_its_first_row() {
+        let one_edge = |quantified, min_hops| {
+            LogicalOperator::Expand(ExpandOp {
+                from_variable: "a".to_string(),
+                to_variable: "b".to_string(),
+                edge_variable: Some("r".to_string()),
+                direction: ExpandDirection::Outgoing,
+                edge_types: Vec::new(),
+                min_hops,
+                max_hops: Some(1),
+                input: Box::new(scan("a")),
+                path_alias: None,
+                path_mode: PathMode::Walk,
+                quantified,
+            })
+        };
+        let matched = || one_edge(false, 1);
+        for (variables, detach, input, at_the_end) in [
+            (vec!["a"], false, matched(), false),
+            (vec!["a", "b"], false, matched(), false),
+            (vec!["r"], false, matched(), false),
+            (vec!["r", "r"], false, matched(), false),
+            (vec!["a", "r"], false, matched(), true),
+            (vec!["r", "b"], false, matched(), true),
+            (vec!["a", "r"], true, matched(), false),
+            // An edge list and an edge that may be null are not one edge.
+            (vec!["r"], false, one_edge(true, 1), true),
+            (vec!["r"], false, one_edge(false, 0), true),
+            // What a `WITH` or a write passes on can be either.
+            (
+                vec!["h"],
+                false,
+                project(vec![variable("h")], scan("h")),
+                true,
+            ),
+            (vec!["h"], false, set(), true),
+        ] {
+            let what = format!("DELETE {variables:?}, detach {detach}");
+            let delete = DeleteOp {
+                variables: variables.into_iter().map(String::from).collect(),
+                detach,
+                input: Box::new(input),
+            };
+            assert_eq!(deletes_at_the_end(&delete), at_the_end, "{what}");
+            let delete = LogicalOperator::Delete(delete);
+            assert_eq!(writes_pending(&delete), !at_the_end, "{what}");
+        }
     }
 
     /// A `LIMIT` and a `MERGE` read after a write whatever they read: one

@@ -68,6 +68,19 @@ MATCH (p:Person {name: 'Alix'})
 SET p += {city: 'NYC', active: true}
 ```
 
+A property holds a value, never a node, a relationship or a path, nor a list or a map with one in it. Writing one (`SET p.friend = q`, `CREATE (:Team {members: collect(q)})`) raises an invalid value type error (`22G12`), and the statement writes nothing. Create a relationship to point at a node, or store ids:
+
+```cypher
+// Store the id of a node
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q:Person {name: 'Gus'})
+SET p.friendId = id(q)
+
+// Store the ids of a list of nodes
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q)
+WITH p, collect(q) AS friends
+SET p.friendIds = [x IN friends | id(x)]
+```
+
 ## Removing Properties
 
 ```cypher
@@ -90,7 +103,14 @@ DELETE p
 // Delete node and all its relationships
 MATCH (p:Person {name: 'Alix'})
 DETACH DELETE p
+
+// The relationships may go in the same DELETE, in any order
+MATCH (p:Person {name: 'Alix'})-[r]-()
+DELETE p, r
 ```
+
+The check comes at the end of the `DELETE` clause (since 0.6.4): a node is refused only for a relationship that no row
+of the clause names.
 
 ## Deleting Relationships
 
@@ -154,7 +174,8 @@ Two transactions that MERGE the same pattern do not both create it: the second f
 ## FOREACH
 
 Iterate over a list and execute mutations for each element. `FOREACH` passes each row on once, unchanged; its
-variable and what its updates bind are not visible after it:
+variable and what its updates bind are not visible after it. With several clauses inside, all of them run for one
+element before the next, so a clause reads what the elements before its own wrote:
 
 ```cypher
 // Create nodes from a list
@@ -291,8 +312,7 @@ CREATE INDEX FOR (n:Document) ON (n.embedding) USING VECTOR {dimensions: 384, me
 CREATE INDEX FOR (n:Article) ON (n.content) USING TEXT
 CREATE INDEX FOR (n:Article) ON (n.content) USING TEXT {k1: 1.2, b: 0.75}
 
-// Create B-tree index for range lookups
-CREATE INDEX FOR (p:Person) ON (p.age) USING BTREE
+// USING BTREE is refused: an ordered index for range lookups is not available yet
 
 // Create constraint (named Person_email_unique)
 CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email IS UNIQUE

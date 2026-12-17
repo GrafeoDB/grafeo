@@ -20,3 +20,6 @@ GCounter
 OnCounter
 Decimal
 RdfTerm
+NodeRef
+EdgeRef
+Point

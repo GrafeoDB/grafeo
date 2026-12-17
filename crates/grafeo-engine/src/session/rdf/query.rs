@@ -12,53 +12,10 @@ use super::super::Session;
 use crate::session::SessionInner;
 
 impl SessionInner {
-    /// The RDF view a statement reads at: its transaction's snapshot (built
-    /// at the transaction's first RDF statement and kept with its changes),
-    /// or, outside a transaction, the published epoch, read inside the
-    /// statement's pin (see `in_statement_transaction`), so no entry above
-    /// it is pruned while the statement runs.
-    ///
-    /// # Errors
-    ///
-    /// While the session has a viewing epoch set: RDF data keeps no
-    /// history, so a read at an earlier epoch is refused rather than read
-    /// at the present.
-    ///
-    /// In a transaction, the read at its snapshot comes with the view, to hold while the view
-    /// is read: `GRAFEO-T012` once the snapshot expired.
-    pub(crate) fn rdf_view(
-        &self,
-    ) -> Result<(
-        grafeo_core::graph::rdf::RdfView,
-        Option<crate::transaction::SnapshotRead>,
-    )> {
-        if self.viewing_epoch().is_some() {
-            return Err(grafeo_common::utils::error::QueryError::unsupported(
-                "RDF data keeps no history: a SPARQL or RDF read cannot run at a viewing epoch; \
-                 clear it with set_viewing_epoch(None) first",
-            )
-            .into());
-        }
-        if let Some(changes) = self.changes.lock().clone() {
-            // Before the view: an expired snapshot fails with its own error, never as a view
-            // of an epoch the overlay no longer keeps.
-            let read = match *self.current_transaction.lock() {
-                Some(transaction_id) => self.transaction_manager.read_in(transaction_id)?,
-                None => None,
-            };
-            return Ok((changes.rdf_view(&self.rdf_store)?, read));
-        }
-        let view = self
-            .rdf_store
-            .view_at(self.transaction_manager.current_epoch())
-            .map_err(|error| grafeo_common::utils::error::Error::Internal(error.to_string()))?;
-        Ok((view, None))
-    }
-
     /// Runs `read`, a read of the RDF store outside a query plan (SHACL
-    /// validation), at one view: in the open transaction at its snapshot, or
-    /// in a pinned read at the published epoch.
-    #[cfg(feature = "shacl")]
+    /// validation, GraphQL's name lookup), at one view: in the open
+    /// transaction at its snapshot, or in a pinned read at the published epoch.
+    #[cfg(any(feature = "shacl", feature = "graphql"))]
     pub(crate) fn with_rdf_view<T>(
         &self,
         read: impl FnOnce(&grafeo_core::graph::rdf::RdfView) -> Result<T>,
@@ -106,16 +63,20 @@ impl SessionInner {
     fn execute_graphql_rdf_untimed(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{optimizer::Optimizer, translators::graphql_rdf};
 
-        let mut logical_plan = self.translated(graphql_rdf::translate(
-            query,
-            "http://example.org/",
-            &self.plan_options.parse_limits,
-        )?)?;
-        crate::query::processor::substitute_with_defaults(&mut logical_plan, None)?;
-        let active = self.active_store();
-        let optimizer = Optimizer::from_graph_store(&*active);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
-        self.run_rdf_plan(&optimized_plan, "graphql")
+        // One view for the names and the run: a commit between cannot give a field another meaning.
+        self.with_rdf_view(|view| {
+            let mut logical_plan = self.translated(graphql_rdf::translate(
+                query,
+                &graphql_rdf::StoreNames::new(&self.rdf_store, view),
+                &self.plan_options.parse_limits,
+            )?)?;
+            grafeo_common::testing::commit_hook::run_after_graphql_names();
+            crate::query::processor::substitute_with_defaults(&mut logical_plan, None)?;
+            let active = self.active_store();
+            let optimizer = Optimizer::from_graph_store(&*active);
+            let optimized_plan = optimizer.optimize(logical_plan)?;
+            self.run_rdf_plan_at(&optimized_plan, "graphql", Some(view.clone()))
+        })
     }
 
     #[cfg(feature = "graphql")]
@@ -138,20 +99,22 @@ impl SessionInner {
             optimizer::Optimizer, processor::substitute_with_defaults, translators::graphql_rdf,
         };
 
-        // Parse and translate the query to a logical plan
-        let mut logical_plan = self.translated(graphql_rdf::translate(
-            query,
-            "http://example.org/",
-            &self.plan_options.parse_limits,
-        )?)?;
+        // One view for the names and the run (see `execute_graphql_rdf_untimed`)
+        self.with_rdf_view(|view| {
+            let mut logical_plan = self.translated(graphql_rdf::translate(
+                query,
+                &graphql_rdf::StoreNames::new(&self.rdf_store, view),
+                &self.plan_options.parse_limits,
+            )?)?;
+            grafeo_common::testing::commit_hook::run_after_graphql_names();
 
-        // The query's own defaults, then the parameters given
-        substitute_with_defaults(&mut logical_plan, Some(&params))?;
+            // The query's own defaults, then the parameters given
+            substitute_with_defaults(&mut logical_plan, Some(&params))?;
 
-        // Optimize the plan
-        let optimizer = Optimizer::for_rdf_plan(&self.rdf_store, &logical_plan);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
-        self.run_rdf_plan(&optimized_plan, "graphql")
+            let optimizer = Optimizer::for_rdf_plan(&self.rdf_store, &logical_plan);
+            let optimized_plan = optimizer.optimize(logical_plan)?;
+            self.run_rdf_plan_at(&optimized_plan, "graphql", Some(view.clone()))
+        })
     }
 
     #[cfg(feature = "sparql")]
@@ -220,6 +183,17 @@ impl SessionInner {
         optimized_plan: &crate::query::plan::LogicalPlan,
         language: &'static str,
     ) -> Result<QueryResult> {
+        self.run_rdf_plan_at(optimized_plan, language, None)
+    }
+
+    /// [`run_rdf_plan`](Self::run_rdf_plan) reading at `view` when given (a GraphQL query's,
+    /// taken where it resolved its names, inside the read that holds it), else at the session's.
+    fn run_rdf_plan_at(
+        &self,
+        optimized_plan: &crate::query::plan::LogicalPlan,
+        language: &'static str,
+        view: Option<grafeo_core::graph::rdf::RdfView>,
+    ) -> Result<QueryResult> {
         let start_time = Instant::now();
         // In a transaction the session opened, later statements read what a
         // `COPY`, `MOVE` or `ADD` wrote; a statement's own transaction
@@ -255,7 +229,10 @@ impl SessionInner {
             // is planned.
             let _memory = self.enter_statement_memory();
             // Held while the statement runs (see `rdf_view`).
-            let (view, _read) = self.rdf_view()?;
+            let (view, _read) = match view {
+                Some(view) => (view, None),
+                None => self.rdf_view()?,
+            };
             let planner = self
                 .make_rdf_planner(deadline, view, expands_copies)?
                 .with_query_values(language == "graphql");
@@ -275,7 +252,7 @@ impl SessionInner {
                     total_time_ms,
                     &grafeo_common::work::take(),
                 )
-                .with_warnings(planner.warnings().raised()));
+                .with_warnings(&planner.warnings()));
             }
             let mut physical_plan = planner.plan(optimized_plan)?;
             let executor = self
@@ -297,27 +274,6 @@ impl SessionInner {
         let _ = language;
 
         result
-    }
-
-    /// The writer of the session's open transaction, through which an RDF
-    /// update records its triples and graph operations and a read sees them;
-    /// `None` without one. With `expands_copies` (a transaction the session
-    /// opened, which later statements read), a `COPY`, `MOVE` or `ADD` is
-    /// recorded as what it read.
-    fn rdf_writer(&self, expands_copies: bool) -> Result<Option<crate::transaction::RdfWriter>> {
-        let Some(changes) = self.changes.lock().clone() else {
-            return Ok(None);
-        };
-        let writer = crate::transaction::RdfWriter::new(
-            Arc::clone(&self.rdf_store),
-            changes,
-            Arc::clone(&self.transaction_manager),
-        )?;
-        Ok(Some(if expands_copies {
-            writer.expanding_copies()
-        } else {
-            writer
-        }))
     }
 
     #[cfg(feature = "shacl")]

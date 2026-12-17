@@ -5,18 +5,23 @@
 //! file ([`CheckpointSources`](super::sections::CheckpointSources)): the
 //! catalog section, which reads the root's named graphs and index
 //! definitions, and
-//! the LPG section of version 4, written at the checkpoint's epoch as a
+//! the LPG section of version 5, written at the checkpoint's epoch as a
 //! reader at it sees each row, so it holds the committed state without a
 //! committed copy or the open transactions' change sets. An open reads the
-//! sections back into a root ([`load_row_group_sections`]), builds every
-//! graph's indexes from the rows ([`restore_row_group_indexes`]) and moves
-//! the root, its named graphs and the transaction manager to one epoch
-//! ([`continue_row_group_epochs`]).
+//! sections back into a root ([`load_row_group_sections`]), restores every
+//! graph's indexes from their saved sections or puts them by their
+//! definitions, for their first use to build ([`restore_row_group_indexes`]),
+//! and moves the root, its named graphs and the transaction manager to one
+//! epoch ([`continue_row_group_epochs`]).
 //!
-//! No vector or text index section is written: the row-group store's text
-//! and vector indexes hold each node's newest text and vector, open
-//! transactions' included, so the load builds them from the rows at the
-//! checkpoint's epoch instead. A property index is built from the rows too.
+//! A checkpoint also saves the vector indexes, in the `VectorStore` section
+//! (version 4, written after the LPG section from the same snapshot), and the
+//! first use after an open restores each one from it, taking the nodes it
+//! lists again from the rows (#711, #713). No text index section is written:
+//! the row-group store's text
+//! index holds each node's newest text, open transactions' included, so its
+//! first use after the load builds it from the rows instead. A property
+//! index is built from the rows too.
 //!
 //! A database that keeps history (H2c) checkpoints it from its history
 //! floor: the LPG section's `History` chunks and the `TIME_INDEX` section.
@@ -26,16 +31,41 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "grafeo-file")]
+use grafeo_common::memory::buffer::BufferManager;
 use grafeo_common::storage::{ImageSource, Section, SectionType};
 use grafeo_common::types::EpochId;
 use grafeo_common::utils::error::Result;
 use grafeo_core::graph::rowgroup::RowGroupStore;
-use grafeo_core::graph::rowgroup::section::RowGroupStoreSection;
+use grafeo_core::graph::rowgroup::section::{DamagedStreams, LeftOut, RowGroupStoreSection};
 
 use super::catalog_section::GraphIndexes;
+use super::sections::LoadedSections;
+use crate::admin::OpenWarning;
 use crate::catalog::Catalog;
 use crate::config::Config;
 use crate::transaction::{HistoryImage, TransactionManager};
+
+#[cfg(feature = "vector-index")]
+mod saved_indexes;
+/// Without vector indexes no index section is read: every index waits for its first use.
+#[cfg(not(feature = "vector-index"))]
+mod saved_indexes {
+    /// No saved index section.
+    pub(in crate::database) struct SavedIndexes<'a>(std::marker::PhantomData<&'a ()>);
+
+    impl SavedIndexes<'_> {
+        /// No saved index section is read in this build.
+        pub(in crate::database) fn read(
+            _image: &dyn grafeo_common::storage::ImageSource,
+            _file: Option<&std::path::Path>,
+            _lpg_epoch: Option<u64>,
+        ) -> Self {
+            Self(std::marker::PhantomData)
+        }
+    }
+}
+use saved_indexes::SavedIndexes;
 
 /// The row-group root a database with `config` builds: one that keeps each
 /// node's incoming edges, or with `backward_edges` off keeps none, reads
@@ -51,11 +81,12 @@ pub(super) fn row_group_root(config: &Config) -> Arc<RowGroupStore> {
 /// `catalog` (for [`load_sections`](super::sections::load_sections)): the
 /// catalog first (with its refusal of data this
 /// build cannot read, for the image of the database file `file`), then the
-/// LPG section into the root and its named graphs (version 4, or migrated
+/// LPG section into the root and its named graphs (version 4 or 5, or migrated
 /// from version 3 or 0.5.x, see `RowGroupStoreSection::read_from`), the RDF
 /// triples, the compacted base of a 0.5.x file folded into the root (whose
-/// LPG section holds the base's overlay), and every graph's indexes, built
-/// from the rows.
+/// LPG section holds the base's overlay), and every graph's indexes (see
+/// [`restore_row_group_indexes`]). Returns the history the image holds, for
+/// [`restore_row_group_history`].
 ///
 /// # Errors
 ///
@@ -68,15 +99,37 @@ pub(super) fn load_row_group_sections(
     root: &Arc<RowGroupStore>,
     catalog: &Arc<Catalog>,
     #[cfg(feature = "triple-store")] rdf_store: &Arc<grafeo_core::graph::rdf::RdfStore>,
-) -> Result<Option<HistoryImage>> {
+) -> Result<LoadedSections> {
     let (indexes, catalog_epoch) = super::sections::read_catalog(image, file, root, catalog)?;
     let history = super::time_index_section::read_history(image)?;
+    // The epoch the LPG section was written at, which a saved index is tied to.
+    let mut lpg_epoch = None;
+    let mut repairs = Vec::new();
     if let Some(source) = image.section_source(SectionType::LpgStore) {
-        RowGroupStoreSection::new(Arc::clone(root)).read_from(&*source)?;
+        let mut section = RowGroupStoreSection::new(Arc::clone(root));
+        if let Some(history) = &history {
+            section = section.with_history_from(EpochId::new(history.floor));
+        }
+        section.read_from(&*source)?;
+        let left_out = section.left_out();
+        if !left_out.is_empty() {
+            let LeftOut {
+                edges,
+                entries,
+                restored,
+            } = left_out;
+            repairs.push(OpenWarning::DeletedEdgesLeftOut {
+                edges,
+                entries,
+                restored,
+            });
+        }
+        repairs.extend(section.damaged_streams().iter().map(damaged_statistics));
+        lpg_epoch = Some(root.current_epoch().as_u64());
     }
     #[cfg(feature = "triple-store")]
     super::sections::load_triples(image, rdf_store)?;
-    // Before the indexes: they are built from all the data.
+    // Before the indexes: a saved one takes the nodes it lists from the rows.
     #[cfg(feature = "grafeo-file")]
     super::sections::fold_compacted_base(image, &**root)?;
     #[cfg(not(feature = "grafeo-file"))]
@@ -87,8 +140,42 @@ pub(super) fn load_row_group_sections(
         ));
     }
     root.sync_epoch(EpochId::new(catalog_epoch));
-    restore_row_group_indexes(root, indexes);
-    Ok(history)
+    let saved = SavedIndexes::read(image, file, lpg_epoch);
+    restore_row_group_indexes(root, indexes, &saved);
+    Ok(LoadedSections { history, repairs })
+}
+
+/// The warning of a graph whose counts or value ranges are damaged.
+fn damaged_statistics(damaged: &DamagedStreams) -> OpenWarning {
+    OpenWarning::DamagedStatistics {
+        graph: damaged.graph.clone(),
+        reason: damaged.error.to_string(),
+    }
+}
+
+/// Reads and checks all graph data of `image`, the active image of a database
+/// file, and keeps none of it; what it holds meanwhile is counted in `memory`.
+/// Returns a warning for each graph whose counts or value ranges are damaged,
+/// as an open does.
+///
+/// # Errors
+///
+/// The first damage found.
+#[cfg(feature = "grafeo-file")]
+pub(super) fn check_image(
+    image: &dyn ImageSource,
+    memory: &Arc<BufferManager>,
+) -> Result<Vec<OpenWarning>> {
+    let Some(source) = image.section_source(SectionType::LpgStore) else {
+        return Ok(Vec::new());
+    };
+    let history = super::time_index_section::read_history(image)?;
+    let damaged = grafeo_core::graph::rowgroup::section::check_lpg_section(
+        &*source,
+        history.map(|history| EpochId::new(history.floor)),
+        Some(memory),
+    )?;
+    Ok(damaged.iter().map(damaged_statistics).collect())
 }
 
 /// Makes `image`, the active image of the database file `root` and its named
@@ -119,14 +206,24 @@ pub(super) fn restore_row_group_history(
     root.set_history_floor(transaction_manager.history_floor());
 }
 
-/// Builds the indexes `graphs` defines (the catalog's) in `root` and its
-/// named graphs from their rows: property indexes, and vector and text
-/// indexes with the parameters and options their definitions hold. A graph
-/// the root does not hold is skipped, as `restore_indexes` skips it. An
-/// index that cannot be built is left out with a warning, as
-/// `GrafeoDB::finish_load` leaves it: the data is intact, and creating the
-/// index builds it again.
-pub(super) fn restore_row_group_indexes(root: &Arc<RowGroupStore>, graphs: Vec<GraphIndexes>) {
+/// Puts the indexes `graphs` defines (the catalog's) in `root` and its
+/// named graphs by their definitions: the first use of each builds it from
+/// the rows (#713). A vector index that `saved` holds with its definition is
+/// restored from it instead, its listed nodes taken again from the rows
+/// (#711). A graph the root does not hold is skipped, as `restore_indexes`
+/// skips it.
+#[cfg_attr(
+    not(feature = "vector-index"),
+    expect(
+        unused_variables,
+        reason = "only a vector index is restored from a saved section"
+    )
+)]
+fn restore_row_group_indexes(
+    root: &Arc<RowGroupStore>,
+    graphs: Vec<GraphIndexes>,
+    saved: &SavedIndexes<'_>,
+) {
     for graph in graphs {
         let target = match &graph.graph {
             None => Arc::clone(root),
@@ -135,53 +232,12 @@ pub(super) fn restore_row_group_indexes(root: &Arc<RowGroupStore>, graphs: Vec<G
                 None => continue,
             },
         };
-        for property in &graph.property {
-            target.create_property_index(property);
-        }
-        for (label, property) in &graph.on_label {
-            target.create_label_index(label, property);
-        }
         #[cfg(feature = "vector-index")]
         for def in &graph.vector {
-            let quantization = def.quantization.and_then(super::index::quantization_name);
-            match super::index::vector_index_from_data(
-                &*target,
-                &def.label,
-                &def.property,
-                Some(def.dimensions),
-                Some(def.metric.name()),
-                Some(def.m),
-                Some(def.ef_construction),
-                quantization,
-            ) {
-                Ok(index) => target.add_vector_index(&def.label, &def.property, Arc::new(index)),
-                Err(err) => grafeo_common::grafeo_warn!(
-                    "vector index :{}({}) not rebuilt: {err}",
-                    def.label,
-                    def.property
-                ),
-            }
+            saved.restore_vector_index(&target, def);
         }
-        #[cfg(feature = "text-index")]
-        for def in &graph.text {
-            match super::index::text_index_from_data(
-                &*target,
-                &def.label,
-                &def.property,
-                &def.options,
-            ) {
-                Ok(index) => target.add_text_index(
-                    &def.label,
-                    &def.property,
-                    Arc::new(parking_lot::RwLock::new(index)),
-                ),
-                Err(err) => grafeo_common::grafeo_warn!(
-                    "text index :{}({}) not rebuilt: {err}",
-                    def.label,
-                    def.property
-                ),
-            }
-        }
+        // Keeps the ones restored.
+        super::index::declare_indexes(&*target, &graph);
     }
 }
 
@@ -194,14 +250,14 @@ pub(super) fn restore_row_group_indexes(root: &Arc<RowGroupStore>, graphs: Vec<G
 /// No reader runs before the open ends, so the versions the load and the
 /// replay of a WAL stamped are collected at the collect horizon: that epoch
 /// for a database without history, so a replayed or migrated database
-/// costs what one loaded from a section of version 4 does and what the
+/// costs what one loaded from a row-group section does and what the
 /// replay deleted is gone; the start of the retention window for one that
 /// keeps history, whose history then reaches back as before the reopen.
 /// The history goes on from that epoch.
 pub(super) fn continue_row_group_epochs(
     root: &RowGroupStore,
     transaction_manager: &TransactionManager,
-) {
+) -> Result<()> {
     let graphs: Vec<Arc<RowGroupStore>> = root
         .graph_names()
         .iter()
@@ -219,10 +275,11 @@ pub(super) fn continue_row_group_epochs(
     // What the load restored and the replay kept, counted before the collect below, so a limit
     // smaller than the history the file holds drops its oldest part at the open.
     if transaction_manager.history_counts_bytes() {
-        transaction_manager.count_kept_history(root.kept_superseded());
+        transaction_manager.count_kept_history(root.kept_superseded()?);
     }
     root.gc_versions(transaction_manager.collect_horizon());
     transaction_manager.anchor_history();
+    Ok(())
 }
 
 #[cfg(test)]

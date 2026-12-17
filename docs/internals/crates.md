@@ -87,7 +87,7 @@ Core data structures and execution engine.
 |--------|---------|
 | `graph/rowgroup/` | The row-group store: LPG nodes, edges and properties as row groups of columns |
 | `graph/lpg/` | The LPG types (`Node`, `Edge`) and the readers of the LPG sections of earlier releases |
-| `index/` | Hash, B-tree, adjacency indexes |
+| `index/` | Hash, adjacency, trie, zone map, ring, text and vector indexes |
 | `execution/` | DataChunk, operators, pipelines |
 
 ```rust
@@ -192,7 +192,7 @@ The following bindings live under `crates/bindings/` but are **not** Rust worksp
 
 ### grafeo-csharp
 
-C# / .NET 8 bindings via source-generated P/Invoke. Located at `crates/bindings/csharp`.
+C# / .NET 10 bindings via source-generated P/Invoke. Located at `crates/bindings/csharp`.
 
 Wraps grafeo-c with a .NET-native API including `GrafeoDB`, typed CRUD, transactions, vector search and `SafeHandle`-based resource management.
 

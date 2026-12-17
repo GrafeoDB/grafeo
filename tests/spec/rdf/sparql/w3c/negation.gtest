@@ -436,9 +436,6 @@ tests:
 
   # Subtraction with MINUS from a fully bound minuend
   - name: full_minuend
-    xfail:
-      spec: "W3C SPARQL 1.1 negation/full-minuend"
-      issue: fix in 0.6.4
     setup:
       - |
         INSERT DATA {
@@ -479,9 +476,6 @@ tests:
 
   # Subtraction with MINUS from a partially bound minuend
   - name: partial_minuend
-    xfail:
-      spec: "W3C SPARQL 1.1 negation/partial-minuend"
-      issue: fix in 0.6.4
     setup:
       - |
         INSERT DATA {

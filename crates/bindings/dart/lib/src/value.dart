@@ -3,7 +3,8 @@
 /// Follows the `grafeo-bindings-common` markers: `$timestamp_us` (a UTC
 /// [DateTime]), `$zoned_datetime` ([GrafeoZonedDateTime]), `$date`
 /// ([GrafeoDate]), `$time` ([GrafeoTime]), `$duration` ([GrafeoDuration]),
-/// `$decimal` ([GrafeoDecimal]) and `$term` ([RdfTerm]).
+/// `$decimal` ([GrafeoDecimal]), `$point` ([GrafeoPoint]) and `$term`
+/// ([RdfTerm]).
 library;
 
 import 'dart:convert';
@@ -81,6 +82,7 @@ dynamic _encodeValue(dynamic value) {
     String s => s,
     GrafeoDecimal d => {r'$decimal': d.text},
     RdfTerm t => t.toJson(),
+    GrafeoPoint p => p.toJson(),
     DateTime dt => {r'$timestamp_us': dt.toUtc().microsecondsSinceEpoch},
     GrafeoZonedDateTime z => {r'$zoned_datetime': z.text},
     GrafeoDate d => {r'$date': d.text},
@@ -187,6 +189,9 @@ dynamic _decodeMap(Map m) {
   // An RDF term: the `$term` tag as the map's only key
   final term = RdfTerm.fromJson(m);
   if (term != null) return term;
+  // A point: the `$point` tag as the map's only key
+  final point = GrafeoPoint.fromJson(m);
+  if (point != null) return point;
   // Bytes: the `$bytes` tag, standard base64, as the map's only key
   if (m.length == 1 && m[r'$bytes'] is String) {
     // Canonical standard base64 only, as the engine reads it: a text it kept

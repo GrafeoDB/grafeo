@@ -73,7 +73,7 @@ impl super::Planner {
             }
         };
         for column in &columns {
-            self.scalar_columns.borrow_mut().insert(column.clone());
+            self.set_column_entity(column, None);
         }
         let operator = LoadCallOperator::new(load, self.graph_writer()?, yielded);
         Ok((Box::new(operator), columns))

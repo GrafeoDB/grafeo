@@ -3,7 +3,7 @@
 //! a load (the tier on disk).
 
 use bytes::Bytes;
-use grafeo_common::change::DataOp;
+use grafeo_common::change::{DataOp, Table};
 use grafeo_common::storage::{ChunkCaps, ChunkKind, ChunkMeta, SectionSink, SectionSource};
 use grafeo_common::types::{ArcStr, EpochId, PropertyKey, ReadView, Value};
 use grafeo_common::utils::error::{Error, Result};
@@ -180,7 +180,12 @@ fn replay_keeps_what_it_replaces_only_in_a_store_that_keeps_history() {
                 "without history replay keeps nothing for earlier readers"
             );
             assert_eq!(store.update_nodes(), 0);
-            assert!(store.listed_vectors().is_empty(), "and lists nothing");
+            assert_eq!(
+                store.listed_vectors(),
+                [(Table::Nodes, 0), (Table::Edges, 0)],
+                "and lists what it left a stale bound in: Gus had the least age, his edge the \
+                 least since"
+            );
         }
     }
 }
@@ -260,7 +265,9 @@ fn the_history_calls_list_each_commit_with_what_it_wrote() {
         unreachable!("four commits")
     };
     assert_eq!(
-        store.node_property_history_for_key(people.gus, "age"),
+        store
+            .node_property_history_for_key(people.gus, "age")
+            .unwrap(),
         [
             (created, Value::Int64(3)),
             (labelled, Value::Int64(40)),
@@ -268,23 +275,27 @@ fn the_history_calls_list_each_commit_with_what_it_wrote() {
             (again, Value::Int64(41)),
         ]
     );
-    let all = store.node_property_history(people.gus);
+    let all = store.node_property_history(people.gus).unwrap();
     let keys: Vec<&str> = all.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(keys, ["age", "name"]);
     assert_eq!(all[1].1, [(created, Value::from("Gus"))]);
     assert_eq!(
-        store.edge_property_history(people.alix_gus),
+        store.edge_property_history(people.alix_gus).unwrap(),
         [(
             PropertyKey::new("since"),
             vec![(created, Value::Int64(1988)), (removed, Value::Int64(2020))]
         )]
     );
     assert_eq!(
-        store.get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), labelled),
+        store
+            .get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), labelled)
+            .unwrap(),
         Some(Value::Int64(40))
     );
     assert_eq!(
-        store.get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), removed),
+        store
+            .get_node_property_at_epoch(people.gus, &PropertyKey::new("age"), removed)
+            .unwrap(),
         None
     );
 
@@ -338,12 +349,16 @@ fn the_history_calls_list_each_commit_with_what_it_wrote() {
 
     store.collect(removed);
     assert_eq!(
-        store.node_property_history_for_key(people.gus, "age"),
+        store
+            .node_property_history_for_key(people.gus, "age")
+            .unwrap(),
         [(again, Value::Int64(41))],
         "from the floor: the age was removed there"
     );
     assert_eq!(
-        store.node_property_history_for_key(people.alix, "age"),
+        store
+            .node_property_history_for_key(people.alix, "age")
+            .unwrap(),
         [(removed, Value::Int64(19))],
         "a value older than the floor starts at it"
     );
@@ -480,7 +495,8 @@ fn a_checkpoint_with_history_reads_alike_at_every_epoch_of_its_window() {
 }
 
 /// The history a load restores is listed for the collect: a collect at the
-/// section's epoch leaves the store with the memory of one loaded without
+/// section's epoch, then `compress()`, which thaws the cold column holding
+/// Mia's values, leaves the store with the memory of one loaded without
 /// history.
 #[test]
 fn a_loaded_history_collects_to_the_memory_of_a_load_without_it() {
@@ -492,9 +508,15 @@ fn a_loaded_history_collects_to_the_memory_of_a_load_without_it() {
     assert_eq!(without.update_nodes(), 0);
     with.collect(with.current_epoch());
     without.collect(without.current_epoch());
+    // A reclamation never thaws: deleted Mia's values sit in a cold column,
+    // so her row is parked.
+    assert_eq!(with.waiting_rows(), (1, 0), "Mia is parked");
     assert_eq!(with.listed_vectors(), without.listed_vectors());
     assert_eq!(with.update_nodes(), 0);
     assert_eq!(committed(&with), committed(&without));
+    // A read leaves the column cold; compress() thaws it and clears her row.
+    with.compress().unwrap();
+    assert_eq!(with.waiting_rows(), (0, 0));
     assert_eq!(with.version_bytes(), without.version_bytes());
 }
 
@@ -726,7 +748,7 @@ fn a_text_search_in_the_window_finds_what_existed_then() {
 
     let index = || Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default())));
     let (store, [alix, gus], [created, rewritten]) =
-        rewritten_docs(|store| store.add_text_index("Doc", "body", index()));
+        rewritten_docs(|store| store.add_text_index("Doc", "body", index()).unwrap());
     let found = |store: &RowGroupStore, at: EpochId| -> Vec<grafeo_common::types::NodeId> {
         let mut found: Vec<_> = store
             .text_search("Doc", "body", "graph", 10, ReadView::committed(at))
@@ -753,7 +775,7 @@ fn a_text_search_in_the_window_finds_what_existed_then() {
             }
         }
     }
-    loaded.add_text_index("Doc", "body", built);
+    loaded.add_text_index("Doc", "body", built).unwrap();
     assert_eq!(found(&loaded, created), [alix], "after the load");
     assert_eq!(found(&loaded, rewritten), [gus]);
 
@@ -778,7 +800,7 @@ fn a_vector_search_in_the_window_finds_the_vectors_of_then() {
         ))))
     };
     let (store, [alix, gus], [created, rewritten]) =
-        rewritten_docs(|store| store.add_vector_index("Doc", "embedding", index()));
+        rewritten_docs(|store| store.add_vector_index("Doc", "embedding", index()).unwrap());
     let nearest = |store: &RowGroupStore, at: EpochId| {
         store
             .vector_search(
@@ -796,7 +818,9 @@ fn a_vector_search_in_the_window_finds_the_vectors_of_then() {
     assert_eq!(nearest(&store, created), Some(alix));
     assert_eq!(nearest(&store, rewritten), Some(gus));
     let loaded = loaded(&written(&store, Some(created), ChunkCaps::current()));
-    loaded.add_vector_index("Doc", "embedding", index());
+    loaded
+        .add_vector_index("Doc", "embedding", index())
+        .unwrap();
     assert_eq!(nearest(&loaded, created), Some(alix), "after the load");
     assert_eq!(nearest(&loaded, rewritten), Some(gus));
 }
@@ -808,7 +832,7 @@ fn a_vector_search_in_the_window_finds_the_vectors_of_then() {
 #[test]
 fn a_property_lookup_in_the_window_finds_the_values_of_then() {
     let (store, people, epochs) = gus_ages();
-    store.create_property_index("age");
+    store.create_property_index("age").unwrap();
     let found = |store: &RowGroupStore, age: i64, at: EpochId| {
         store
             .find_nodes_by_property("age", &Value::Int64(age), ReadView::committed(at))
@@ -818,7 +842,7 @@ fn a_property_lookup_in_the_window_finds_the_values_of_then() {
         &store,
         &loaded(&written(&store, Some(epochs[0]), ChunkCaps::current())),
     ] {
-        store.create_property_index("age");
+        store.create_property_index("age").unwrap();
         assert_eq!(found(store, 3, epochs[0]), [people.gus], "Gus was 3");
         assert_eq!(found(store, 40, epochs[1]), [people.gus]);
         assert_eq!(found(store, 40, epochs[2]), [], "his age removed");

@@ -50,6 +50,11 @@ db.execute("MATCH (n) RETURN count(n)", timeout=math.inf)  # this query: no limi
 `query_timeout=None` or `math.inf` runs queries without a limit. A `timeout` of `None` (the default) keeps the
 database's, and a timeout that is not a positive number raises `ValueError`.
 
+A transaction's `execute` takes the same `timeout`, for one query of the transaction.
+
+The first query that uses an index after the database opens also builds or loads that index, which a timeout does not
+stop. With a large index it can fail with `GRAFEO-Q003` once; run again, it answers through the index.
+
 ## Threads
 
 Long-running calls release the GIL while Rust works: queries, commits,

@@ -413,12 +413,12 @@ fn chunks_to_rows(chunks: Vec<DataChunk>) -> Vec<Vec<Value>> {
 
     for chunk in chunks {
         let num_columns = chunk.num_columns();
-        for i in 0..chunk.len() {
+        for i in chunk.selected_indices() {
             let mut row = Vec::with_capacity(num_columns);
             for col_idx in 0..num_columns {
                 let val = chunk
                     .column(col_idx)
-                    .and_then(|c| c.get(i))
+                    .and_then(|c| c.kept_value(i))
                     .unwrap_or(Value::Null);
                 row.push(val);
             }
@@ -573,6 +573,50 @@ mod tests {
                 Value::Null,
                 Value::Null,
             ]
+        );
+    }
+
+    /// Sorted runs that hold nodes by their ids and by their references merge
+    /// in one order, each row still its node.
+    #[test]
+    fn merged_runs_of_node_ids_and_references_keep_their_nodes() {
+        use grafeo_common::types::{LogicalType, NodeId};
+
+        let run = |kind: LogicalType, ids: [u64; 2]| {
+            let mut column = ValueVector::with_type(kind);
+            for id in ids {
+                column.push_node_id(NodeId::new(id));
+            }
+            vec![DataChunk::new(vec![column])]
+        };
+        let merged = merge_sorted_chunks(
+            vec![
+                run(LogicalType::Node, [1, 4]),
+                run(LogicalType::Any, [2, 3]),
+            ],
+            &[SortKey::ascending(0)],
+            1024,
+        );
+        assert_eq!(merged.len(), 1);
+        let nodes: Vec<_> = (0..4)
+            .map(|row| merged[0].column(0).unwrap().get_node_id(row))
+            .collect();
+        assert_eq!(nodes, [1, 2, 3, 4].map(|id| Some(NodeId::new(id))));
+    }
+
+    /// A run whose chunk selects some of its rows gives those rows, wherever
+    /// they are in the chunk.
+    #[test]
+    fn merged_runs_hold_the_selected_rows() {
+        use crate::execution::SelectionVector;
+
+        let values: Vec<Value> = (0..6).map(Value::Int64).collect();
+        let mut chunk = DataChunk::new(vec![ValueVector::from_values(&values)]);
+        chunk.set_selection(SelectionVector::from_predicate(6, |row| row % 2 == 1));
+        let merged = merge_sorted_chunks(vec![vec![chunk]], &[SortKey::ascending(0)], 1024);
+        assert_eq!(
+            chunks_to_rows(merged),
+            [1, 3, 5].map(|value| vec![Value::Int64(value)])
         );
     }
 

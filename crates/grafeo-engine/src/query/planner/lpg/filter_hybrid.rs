@@ -16,6 +16,8 @@ use super::{FilterOp, HashJoinOperator, PhysicalJoinType};
 use super::{NodeScanOp, filter::FilterRoute};
 #[cfg(feature = "text-index")]
 use crate::query::plan::{BuiltinFunction, Callee};
+#[cfg(all(feature = "vector-index", feature = "text-index"))]
+use grafeo_common::types::LogicalType;
 
 // ============================================================================
 // Text predicate extraction and pushdown
@@ -221,7 +223,7 @@ impl super::Planner {
             .enumerate()
             .map(|(i, name)| (name.clone(), i))
             .collect();
-        let filter_expr = self.convert_expression(remaining)?;
+        let filter_expr = self.convert_predicate(remaining)?;
         let predicate = ExpressionPredicate::new(
             filter_expr,
             variable_columns,
@@ -441,7 +443,9 @@ impl super::Planner {
         }
 
         let join_name = join_op.name();
-        let proj_schema = self.derive_schema_from_columns(&output_cols);
+        let mut proj_schema = self.derive_schema_from_columns(&output_cols);
+        // The variable's column holds node ids, coalesced from either side.
+        proj_schema[0] = LogicalType::Node;
         let mut proj_op: Box<dyn Operator> = Box::new(super::ProjectOperator::new(
             join_op,
             proj_exprs,

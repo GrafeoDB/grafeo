@@ -1,0 +1,1174 @@
+# Temporal constructors with a map of fields (#847): the range of each field
+#
+# `date`, `local_time`, `zoned_time`, `local_datetime` and `zoned_datetime` built
+# from a map keep every field given and never carry one into another. A year
+# is limited by what the type holds (a date holds more years than a datetime),
+# a month is 1 to 12, a day 1 to the last day of its month, an hour 0 to 23, a
+# minute and a second 0 to 59. The sub-second fields add up to the fraction
+# (millisecond * 1,000,000 + microsecond * 1,000 + nanosecond), and the finest
+# coarser one given sets each range: a millisecond is 0 to 999; a microsecond
+# 0 to 999 after a millisecond, else 0 to 999,999; a nanosecond 0 to 999 after
+# a microsecond, 0 to 999,999 after a millisecond, else 0 to 999,999,999. A
+# value outside its range is the data exception 22008 (datetime field
+# overflow), whose message names the field, the value given and the range
+# ("millisecond 1000 is outside 0 to 999"); with several out of range the
+# first of year, month, day, hour, minute, second and the sub-second fields is
+# named.
+#
+# A datetime and a local datetime hold microseconds until #806, so their
+# cases that keep a nanosecond wait for it; their other cases do not.
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Temporal constructor fields
+  dataset: empty
+
+tests:
+
+  - name: date_keeps_the_year_9999
+    query: "RETURN CAST(date({year: 9999, month: 5, day: 25}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["9999-05-25"]
+
+  - name: date_keeps_the_year_minus_9999
+    query: "RETURN CAST(date({year: -9999, month: 5, day: 25}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["-9999-05-25"]
+
+  - name: date_refuses_a_year_outside_every_type
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 1000000000, month: 5, day: 25}) AS STRING) AS t"
+    expect:
+      error: "year 1000000000"
+      gql_status: "22008"
+
+  # never cast into range
+  - name: date_refuses_a_year_past_32_bits
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 5000000000, month: 5, day: 25}) AS STRING) AS t"
+    expect:
+      error: "year 5000000000"
+      gql_status: "22008"
+
+  # month up to 12
+  - name: date_keeps_the_month_top
+    query: "RETURN CAST(date({year: 2020, month: 12, day: 25}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-12-25"]
+
+  - name: date_refuses_a_month_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 2020, month: 13, day: 25}) AS STRING) AS t"
+    expect:
+      error: "month 13"
+      gql_status: "22008"
+
+  # day up to 31
+  - name: date_keeps_the_day_top
+    query: "RETURN CAST(date({year: 2020, month: 5, day: 31}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-31"]
+
+  - name: date_refuses_a_day_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 2020, month: 5, day: 32}) AS STRING) AS t"
+    expect:
+      error: "day 32"
+      gql_status: "22008"
+
+  # hour up to 23
+  - name: localtime_keeps_the_hour_top
+    query: "RETURN CAST(local_time({hour: 23}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["23:00:00"]
+
+  - name: localtime_refuses_a_hour_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 24}) AS STRING) AS t"
+    expect:
+      error: "hour 24"
+      gql_status: "22008"
+
+  # minute up to 59
+  - name: localtime_keeps_the_minute_top
+    query: "RETURN CAST(local_time({hour: 12, minute: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:59:00"]
+
+  - name: localtime_refuses_a_minute_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, minute: 60}) AS STRING) AS t"
+    expect:
+      error: "minute 60"
+      gql_status: "22008"
+
+  # second up to 59
+  - name: localtime_keeps_the_second_top
+    query: "RETURN CAST(local_time({hour: 12, second: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:59"]
+
+  - name: localtime_refuses_a_second_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, second: 60}) AS STRING) AS t"
+    expect:
+      error: "second 60"
+      gql_status: "22008"
+
+  # millisecond up to 999
+  - name: localtime_keeps_the_ms_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.999"]
+
+  # never carried into the next field
+  - name: localtime_refuses_a_ms_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "millisecond 1000"
+      gql_status: "22008"
+
+  # microsecond up to 999999
+  - name: localtime_keeps_the_us_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, microsecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.999999"]
+
+  # never carried into the next field
+  - name: localtime_refuses_a_us_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, microsecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000000"
+      gql_status: "22008"
+
+  # microsecond up to 999
+  - name: localtime_keeps_the_us_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, microsecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005999"]
+
+  - name: localtime_refuses_a_us_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, microsecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999999
+  - name: localtime_keeps_the_ns_top
+    query: "RETURN CAST(local_time({hour: 12, nanosecond: 999999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.999999999"]
+
+  - name: localtime_refuses_a_ns_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, nanosecond: 1000000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999
+  - name: localtime_keeps_the_ns_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, nanosecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005999999"]
+
+  # never carried into the next field
+  - name: localtime_refuses_a_ns_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, nanosecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: localtime_keeps_the_ns_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.000007999"]
+
+  - name: localtime_refuses_a_ns_past_its_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: localtime_keeps_the_ns_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005007999"]
+
+  - name: localtime_refuses_a_ns_past_its_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  - name: localtime_adds_a_nanosecond_to_a_millisecond
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, nanosecond: 1}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005000001"]
+
+  # hour up to 23
+  - name: time_keeps_the_hour_top
+    query: "RETURN CAST(zoned_time({hour: 23}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["23:00:00Z"]
+
+  - name: time_refuses_a_hour_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 24}) AS STRING) AS t"
+    expect:
+      error: "hour 24"
+      gql_status: "22008"
+
+  # minute up to 59
+  - name: time_keeps_the_minute_top
+    query: "RETURN CAST(zoned_time({hour: 12, minute: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:59:00Z"]
+
+  - name: time_refuses_a_minute_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, minute: 60}) AS STRING) AS t"
+    expect:
+      error: "minute 60"
+      gql_status: "22008"
+
+  # second up to 59
+  - name: time_keeps_the_second_top
+    query: "RETURN CAST(zoned_time({hour: 12, second: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:59Z"]
+
+  - name: time_refuses_a_second_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, second: 60}) AS STRING) AS t"
+    expect:
+      error: "second 60"
+      gql_status: "22008"
+
+  # millisecond up to 999
+  - name: time_keeps_the_ms_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.999Z"]
+
+  # never carried into the next field
+  - name: time_refuses_a_ms_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "millisecond 1000"
+      gql_status: "22008"
+
+  # microsecond up to 999999
+  - name: time_keeps_the_us_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, microsecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.999999Z"]
+
+  # never carried into the next field
+  - name: time_refuses_a_us_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, microsecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000000"
+      gql_status: "22008"
+
+  # microsecond up to 999
+  - name: time_keeps_the_us_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 5, microsecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005999Z"]
+
+  - name: time_refuses_a_us_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 5, microsecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999999
+  - name: time_keeps_the_ns_top
+    query: "RETURN CAST(zoned_time({hour: 12, nanosecond: 999999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.999999999Z"]
+
+  - name: time_refuses_a_ns_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, nanosecond: 1000000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999
+  - name: time_keeps_the_ns_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 5, nanosecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005999999Z"]
+
+  # never carried into the next field
+  - name: time_refuses_a_ns_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 5, nanosecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: time_keeps_the_ns_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.000007999Z"]
+
+  - name: time_refuses_a_ns_past_its_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: time_keeps_the_ns_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005007999Z"]
+
+  - name: time_refuses_a_ns_past_its_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  - name: time_adds_a_nanosecond_to_a_millisecond
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_time({hour: 12, millisecond: 5, nanosecond: 1}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005000001Z"]
+
+  - name: localdatetime_keeps_the_year_9999
+    query: "RETURN CAST(local_datetime({year: 9999, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["9999-05-25T12:00:00"]
+
+  - name: localdatetime_keeps_the_year_minus_9999
+    query: "RETURN CAST(local_datetime({year: -9999, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["-9999-05-25T12:00:00"]
+
+  - name: localdatetime_refuses_a_year_outside_every_type
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 1000000000, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "year 1000000000"
+      gql_status: "22008"
+
+  # never cast into range
+  - name: localdatetime_refuses_a_year_past_32_bits
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 5000000000, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "year 5000000000"
+      gql_status: "22008"
+
+  # month up to 12
+  - name: localdatetime_keeps_the_month_top
+    query: "RETURN CAST(local_datetime({year: 2020, month: 12, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-12-25T12:00:00"]
+
+  - name: localdatetime_refuses_a_month_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 13, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "month 13"
+      gql_status: "22008"
+
+  # day up to 31
+  - name: localdatetime_keeps_the_day_top
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 31, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-31T12:00:00"]
+
+  - name: localdatetime_refuses_a_day_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 32, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "day 32"
+      gql_status: "22008"
+
+  # hour up to 23
+  - name: localdatetime_keeps_the_hour_top
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 23}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T23:00:00"]
+
+  - name: localdatetime_refuses_a_hour_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 24}) AS STRING) AS t"
+    expect:
+      error: "hour 24"
+      gql_status: "22008"
+
+  # minute up to 59
+  - name: localdatetime_keeps_the_minute_top
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, minute: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:59:00"]
+
+  - name: localdatetime_refuses_a_minute_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, minute: 60}) AS STRING) AS t"
+    expect:
+      error: "minute 60"
+      gql_status: "22008"
+
+  # second up to 59
+  - name: localdatetime_keeps_the_second_top
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, second: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:59"]
+
+  - name: localdatetime_refuses_a_second_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, second: 60}) AS STRING) AS t"
+    expect:
+      error: "second 60"
+      gql_status: "22008"
+
+  # millisecond up to 999
+  - name: localdatetime_keeps_the_ms_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.999"]
+
+  # never carried into the next field
+  - name: localdatetime_refuses_a_ms_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "millisecond 1000"
+      gql_status: "22008"
+
+  # microsecond up to 999999
+  - name: localdatetime_keeps_the_us_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.999999"]
+
+  # never carried into the next field
+  - name: localdatetime_refuses_a_us_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000000"
+      gql_status: "22008"
+
+  # microsecond up to 999
+  - name: localdatetime_keeps_the_us_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005999"]
+
+  - name: localdatetime_refuses_a_us_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999999
+  - name: localdatetime_keeps_the_ns_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, nanosecond: 999999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.999999999"]
+
+  - name: localdatetime_refuses_a_ns_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, nanosecond: 1000000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999
+  - name: localdatetime_keeps_the_ns_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005999999"]
+
+  # never carried into the next field
+  - name: localdatetime_refuses_a_ns_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: localdatetime_keeps_the_ns_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.000007999"]
+
+  - name: localdatetime_refuses_a_ns_past_its_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: localdatetime_keeps_the_ns_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005007999"]
+
+  - name: localdatetime_refuses_a_ns_past_its_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  - name: localdatetime_adds_a_nanosecond_to_a_millisecond
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 1}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005000001"]
+
+  - name: datetime_keeps_the_year_9999
+    query: "RETURN CAST(zoned_datetime({year: 9999, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["9999-05-25T12:00:00Z"]
+
+  - name: datetime_keeps_the_year_minus_9999
+    query: "RETURN CAST(zoned_datetime({year: -9999, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["-9999-05-25T12:00:00Z"]
+
+  - name: datetime_refuses_a_year_outside_every_type
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 1000000000, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "year 1000000000"
+      gql_status: "22008"
+
+  # never cast into range
+  - name: datetime_refuses_a_year_past_32_bits
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 5000000000, month: 5, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "year 5000000000"
+      gql_status: "22008"
+
+  # month up to 12
+  - name: datetime_keeps_the_month_top
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 12, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-12-25T12:00:00Z"]
+
+  - name: datetime_refuses_a_month_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 13, day: 25, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "month 13"
+      gql_status: "22008"
+
+  # day up to 31
+  - name: datetime_keeps_the_day_top
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 31, hour: 12}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-31T12:00:00Z"]
+
+  - name: datetime_refuses_a_day_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 32, hour: 12}) AS STRING) AS t"
+    expect:
+      error: "day 32"
+      gql_status: "22008"
+
+  # hour up to 23
+  - name: datetime_keeps_the_hour_top
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 23}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T23:00:00Z"]
+
+  - name: datetime_refuses_a_hour_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 24}) AS STRING) AS t"
+    expect:
+      error: "hour 24"
+      gql_status: "22008"
+
+  # minute up to 59
+  - name: datetime_keeps_the_minute_top
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, minute: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:59:00Z"]
+
+  - name: datetime_refuses_a_minute_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, minute: 60}) AS STRING) AS t"
+    expect:
+      error: "minute 60"
+      gql_status: "22008"
+
+  # second up to 59
+  - name: datetime_keeps_the_second_top
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, second: 59}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:59Z"]
+
+  - name: datetime_refuses_a_second_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, second: 60}) AS STRING) AS t"
+    expect:
+      error: "second 60"
+      gql_status: "22008"
+
+  # millisecond up to 999
+  - name: datetime_keeps_the_ms_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.999Z"]
+
+  # never carried into the next field
+  - name: datetime_refuses_a_ms_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "millisecond 1000"
+      gql_status: "22008"
+
+  # microsecond up to 999999
+  - name: datetime_keeps_the_us_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.999999Z"]
+
+  # never carried into the next field
+  - name: datetime_refuses_a_us_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000000"
+      gql_status: "22008"
+
+  # microsecond up to 999
+  - name: datetime_keeps_the_us_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005999Z"]
+
+  - name: datetime_refuses_a_us_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "microsecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999999
+  - name: datetime_keeps_the_ns_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, nanosecond: 999999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.999999999Z"]
+
+  - name: datetime_refuses_a_ns_past_its_top
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, nanosecond: 1000000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999999
+  - name: datetime_keeps_the_ns_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 999999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005999999Z"]
+
+  # never carried into the next field
+  - name: datetime_refuses_a_ns_past_its_top_after_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 1000000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: datetime_keeps_the_ns_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.000007999Z"]
+
+  - name: datetime_refuses_a_ns_past_its_top_after_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  # nanosecond up to 999
+  - name: datetime_keeps_the_ns_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 7, nanosecond: 999}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005007999Z"]
+
+  - name: datetime_refuses_a_ns_past_its_top_after_ms_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "nanosecond 1000"
+      gql_status: "22008"
+
+  - name: datetime_adds_a_nanosecond_to_a_millisecond
+    xfail:
+      spec: "ISO/IEC 39075 temporal types: a datetime holds nanoseconds"
+      issue: "#806"
+    query: "RETURN CAST(zoned_datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 1}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-05-25T12:00:00.005000001Z"]
+
+  - name: localtime_with_ms_sets_the_value
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005"]
+
+  - name: localtime_with_us_sets_the_value
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, microsecond: 7}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.000007"]
+
+  - name: localtime_with_ns_sets_the_value
+    query: "RETURN CAST(local_time({hour: 12, nanosecond: 1}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.000000001"]
+
+  - name: localtime_with_ms_us_sets_the_value
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, microsecond: 7}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005007"]
+
+  - name: localtime_with_us_ns_sets_the_value
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, microsecond: 7, nanosecond: 1}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.000007001"]
+
+  - name: localtime_with_ms_us_ns_sets_the_value
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["12:00:00.005007001"]
+
+  - name: localtime_refuses_a_negative_hour
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: -1}) AS STRING) AS t"
+    expect:
+      error: "hour -1"
+      gql_status: "22008"
+
+  - name: localtime_refuses_a_negative_minute
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, minute: -1}) AS STRING) AS t"
+    expect:
+      error: "minute -1"
+      gql_status: "22008"
+
+  - name: localtime_refuses_a_negative_second
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, second: -1}) AS STRING) AS t"
+    expect:
+      error: "second -1"
+      gql_status: "22008"
+
+  - name: localtime_refuses_a_negative_ms
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: -1}) AS STRING) AS t"
+    expect:
+      error: "millisecond -1"
+      gql_status: "22008"
+
+  - name: localtime_refuses_a_negative_us
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, microsecond: -1}) AS STRING) AS t"
+    expect:
+      error: "microsecond -1"
+      gql_status: "22008"
+
+  - name: localtime_refuses_a_negative_ns
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, nanosecond: -1}) AS STRING) AS t"
+    expect:
+      error: "nanosecond -1"
+      gql_status: "22008"
+
+  - name: date_refuses_a_month_of_0
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 2020, month: 0, day: 25}) AS STRING) AS t"
+    expect:
+      error: "month 0"
+      gql_status: "22008"
+
+  - name: date_refuses_a_day_of_0
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 2020, month: 5, day: 0}) AS STRING) AS t"
+    expect:
+      error: "day 0"
+      gql_status: "22008"
+
+  - name: date_keeps_a_leap_day
+    query: "RETURN CAST(date({year: 2020, month: 2, day: 29}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["2020-02-29"]
+
+  - name: date_refuses_a_leap_day_in_a_common_year
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 2021, month: 2, day: 29}) AS STRING) AS t"
+    expect:
+      error: "day 29"
+      gql_status: "22008"
+
+  - name: date_refuses_a_day_31_in_april
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 2020, month: 4, day: 31}) AS STRING) AS t"
+    expect:
+      error: "day 31"
+      gql_status: "22008"
+
+  - name: date_names_the_month_before_the_day
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(date({year: 2020, month: 13, day: 32}) AS STRING) AS t"
+    expect:
+      error: "month 13"
+      gql_status: "22008"
+
+  - name: localtime_names_the_hour_before_the_minute
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 24, minute: 60}) AS STRING) AS t"
+    expect:
+      error: "hour 24"
+      gql_status: "22008"
+
+  - name: localtime_names_the_second_before_a_sub_second_field
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, second: 60, millisecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "second 60"
+      gql_status: "22008"
+
+  - name: localtime_names_the_millisecond_before_the_microsecond
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_time({hour: 12, millisecond: 1000, microsecond: 1000}) AS STRING) AS t"
+    expect:
+      error: "millisecond 1000"
+      gql_status: "22008"
+
+  - name: localdatetime_names_a_date_field_before_a_time_field
+    xfail:
+      spec: "ISO/IEC 39075 temporal constructors: a field outside its range is a datetime field overflow (22008)"
+      issue: "fix in 0.6.4"
+    query: "RETURN CAST(local_datetime({year: 2020, month: 5, day: 32, hour: 24}) AS STRING) AS t"
+    expect:
+      error: "day 32"
+      gql_status: "22008"

@@ -33,6 +33,8 @@
 //!   ([`Term::lexical_text`](grafeo_common::types::rdf::Term::lexical_text)),
 //!   so `"025"^^xsd:integer` is `025`, exact.
 //!
+//! A path, a counter and a point are their GQL text.
+//!
 //! Nulls are null at every level. Values of different types in one column
 //! (or one list) are written as their GQL text in a `Utf8` column, except
 //! integers and floats together, which are `Float64`; vectors of different
@@ -111,7 +113,7 @@ fn value_type(value: &Value) -> Option<DataType> {
                 value_type(value).unwrap_or(DataType::Null),
             )
         })),
-        // Paths and counters have no Arrow form: their text
+        // Paths, counters and points have no Arrow form: their text
         _ => DataType::Utf8,
     })
 }

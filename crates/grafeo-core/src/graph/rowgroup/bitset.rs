@@ -1,5 +1,27 @@
 //! A growable set of rows, one bit per row of a row group.
 
+#[cfg(test)]
+thread_local! {
+    /// The words and rows this thread read of sets (see [`take_reads`]).
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The words this thread read of sets, and the rows it was given from them,
+/// since the last call: a test's measure of work, the same on every machine.
+#[cfg(test)]
+pub(super) fn take_reads() -> usize {
+    READS.take()
+}
+
+/// Counts `reads` words or rows read, in tests alone.
+#[inline]
+fn note_reads(reads: usize) {
+    #[cfg(test)]
+    READS.set(READS.get() + reads);
+    #[cfg(not(test))]
+    let _ = reads;
+}
+
 /// The rows of a row group that have something: a label, a value, a true
 /// boolean. Grows to the highest row set; rows past its end are unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -31,19 +53,6 @@ impl Bitset {
         }
     }
 
-    /// Sets the rows of `bits` in word `index`, rows `[64 * index, 64 *
-    /// (index + 1))`: what [`set`](Self::set) of each does, the bitset
-    /// growing alike (not at all for no rows).
-    pub(super) fn set_word(&mut self, index: usize, bits: u64) {
-        if bits == 0 {
-            return;
-        }
-        if index >= self.words.len() {
-            self.words.resize(index + 1, 0);
-        }
-        self.words[index] |= bits;
-    }
-
     /// Sets `row` to `value`.
     pub(super) fn put(&mut self, row: usize, value: bool) {
         if value {
@@ -63,16 +72,21 @@ impl Bitset {
 
     /// Whether no row is set.
     pub(super) fn is_empty(&self) -> bool {
-        self.words.iter().all(|word| *word == 0)
+        self.words.iter().all(|word| {
+            note_reads(1);
+            *word == 0
+        })
     }
 
     /// The word of rows `[64 * index, 64 * (index + 1))`, one bit per row.
     pub(super) fn word(&self, index: usize) -> u64 {
+        note_reads(1);
         self.words.get(index).copied().unwrap_or(0)
     }
 
     /// The words, rows `[64 * i, 64 * (i + 1))` in word `i`.
     pub(super) fn words(&self) -> &[u64] {
+        note_reads(self.words.len());
         &self.words
     }
 
@@ -84,6 +98,7 @@ impl Bitset {
         let (first, last) = (rows.start / 64, (rows.end - 1) / 64);
         let mut count = 0;
         for (index, word) in self.words.iter().enumerate().take(last + 1).skip(first) {
+            note_reads(1);
             let mut bits = *word;
             if index == first {
                 bits &= u64::MAX << (rows.start % 64);
@@ -103,6 +118,7 @@ impl Bitset {
         let mut ranks = ranks.iter().copied().peekable();
         let mut before = 0_u64;
         for (index, word) in self.words.iter().enumerate() {
+            note_reads(1);
             let set = u64::from(word.count_ones());
             while let Some(&rank) = ranks.peek() {
                 if rank >= before + set {
@@ -127,11 +143,13 @@ impl Bitset {
     /// The rows set, ascending.
     pub(super) fn rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.words.iter().enumerate().flat_map(|(index, word)| {
+            note_reads(1);
             let mut bits = *word;
             std::iter::from_fn(move || {
                 if bits == 0 {
                     return None;
                 }
+                note_reads(1);
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 Some(index * 64 + bit)

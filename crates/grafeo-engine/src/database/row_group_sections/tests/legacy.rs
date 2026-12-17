@@ -2,7 +2,7 @@
 //! (#412 P5): every database a released Grafeo wrote opens into the
 //! row-group store, the engine's own read-only open of each fixture being
 //! the reference, and checkpoints to
-//! version 4 holding the same; snapshots export, import and restore; a graph
+//! version 5 holding the same; snapshots export, import and restore; a graph
 //! copy holds what a reader at its epoch sees; embeddings a 0.5.x build
 //! spilled come back.
 
@@ -17,8 +17,7 @@ use grafeo_storage::file::detect::{OnDisk, detect};
 
 use super::super::super::catalog_section::CatalogStore;
 use super::super::super::persistence::row_groups::{self, Parts};
-use super::super::super::sections::LoadedSections;
-use super::super::{continue_row_group_epochs, load_row_group_sections, restore_row_group_indexes};
+use super::super::{continue_row_group_epochs, load_row_group_sections};
 use super::{
     Database, EdgeView, NodeView, assert_holds, committed_of, images, open_writes, travels,
 };
@@ -78,10 +77,9 @@ fn parts(database: &Database) -> Parts<'_> {
 /// A database on a row-group root holding the 0.5.x database at `path`,
 /// read as the engine's read-only open reads it (its file
 /// and sidecar WAL, or the WAL of its directory, through the same
-/// functions), with every index built and the epochs continued.
+/// functions), with the epochs continued.
 fn read_0_5(path: &Path) -> Result<Database> {
     let database = Database::new();
-    let mut loaded = LoadedSections::default();
     if detect(path)? == OnDisk::WalDirectory {
         crate::database::Open::load_legacy_directory(
             path,
@@ -89,7 +87,6 @@ fn read_0_5(path: &Path) -> Result<Database> {
             &database.catalog,
             #[cfg(feature = "triple-store")]
             &database.rdf_store,
-            loaded.unbuilt_mut(),
             false,
         )?;
     } else {
@@ -99,12 +96,10 @@ fn read_0_5(path: &Path) -> Result<Database> {
             &database.catalog,
             #[cfg(feature = "triple-store")]
             &database.rdf_store,
-            &mut loaded,
             false,
         )?;
     }
-    restore_row_group_indexes(&database.root, std::mem::take(loaded.unbuilt_mut()));
-    continue_row_group_epochs(&database.root, &database.transaction_manager);
+    continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
     Ok(database)
 }
 
@@ -126,12 +121,12 @@ fn read_0_6(path: &Path) -> Result<Database> {
             #[cfg(feature = "triple-store")]
             &database.rdf_store,
         )
-        .map(|history| assert_eq!(history, None, "a fixture keeps no history"))
+        .map(|loaded| assert_eq!(loaded.history, None, "a fixture keeps no history"))
     })?;
     database
         .root
         .sync_epoch(EpochId::new(fm.active_header().epoch));
-    continue_row_group_epochs(&database.root, &database.transaction_manager);
+    continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
     Ok(database)
 }
 
@@ -296,7 +291,7 @@ fn both_read(
 
 /// Asserts what `read` loads of the database at `path` matches the engine's
 /// read-only open of it, leaves every byte under `dir` as it was, and that
-/// a checkpoint of it (the migration's write, version 4) reopens with the
+/// a checkpoint of it (the migration's write, version 5) reopens with the
 /// same, its versions costing what a loaded root's do.
 fn assert_migrates(dir: &Path, path: &Path, read: fn(&Path) -> Result<Database>, what: &str) {
     let before = bytes_under(dir);
@@ -437,7 +432,7 @@ fn snapshot_fixtures_import_into_row_groups() {
         else {
             continue;
         };
-        continue_row_group_epochs(&database.root, &database.transaction_manager);
+        continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
         assert_same_database(&db, &database, relative);
     }
 }
@@ -462,7 +457,7 @@ fn a_snapshot_export_during_open_writes_round_trips() {
 
     let imported = Database::new();
     row_groups::restore(&parts(&imported), &data, "import").unwrap();
-    continue_row_group_epochs(&imported.root, &imported.transaction_manager);
+    continue_row_group_epochs(&imported.root, &imported.transaction_manager).unwrap();
     assert_holds(&imported, &committed, "the import");
     assert!(
         imported.transaction_manager.current_epoch() >= database.root.current_epoch(),

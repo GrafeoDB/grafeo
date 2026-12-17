@@ -124,6 +124,21 @@ results = db.hybrid_search(
 )
 ```
 
+## Recall of the Vector Search
+
+`ef` sets the beam width of the vector half, as for `vector_search()`: a higher value finds more of the true nearest neighbours and takes longer. Without it the index's default applies. The text half is exact and has no beam.
+
+```python
+results = db.hybrid_search(
+    "Doc", "content", "embedding",
+    "graph databases", k=10,
+    query_vector=query_vec,
+    ef=200,
+)
+```
+
+In Node.js `ef` is the last argument of `hybridSearch()`; in Rust it is `HybridSearchOptions::with_ef`.
+
 ## Filters
 
 `filters` restricts both sources to the nodes whose properties match, with the same filters as `vector_search()`: equality on a value and the `$`-operators (`$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$nin`, `$contains`). Both the text and the vector search apply them before fusion, so the search still returns up to `k` matching nodes, where filtering the fused results afterwards would return fewer. BM25 scores keep the statistics of the whole index, so a filter narrows the results without changing how a node scores.

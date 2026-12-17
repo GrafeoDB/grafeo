@@ -1130,8 +1130,9 @@ impl CardinalityEstimator {
         right: &LogicalExpression,
     ) -> f64 {
         match op {
-            // Equality - try histogram-based estimation
-            BinaryOp::Eq => {
+            // Equality, also of the two ends that close a pattern - try
+            // histogram-based estimation
+            BinaryOp::Eq | BinaryOp::SameElement => {
                 if let Some(selectivity) = self.try_equality_selectivity(left, right) {
                     return selectivity;
                 }

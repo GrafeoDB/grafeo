@@ -126,11 +126,12 @@ impl Path {
 /// The paths of each pair of endpoints, each list sorted by length, then by path.
 type Partitions = BTreeMap<(String, String), Vec<Path>>;
 
-/// The paths `MATCH p = <prefix> <pattern>` binds, in the order of the rows.
+/// The paths `MATCH whole = <prefix> <pattern>` binds, in the order of the rows. The path
+/// variable is a name no pattern here takes for a node (`(p:Post)`): a path variable is no node.
 fn paths(db: &GrafeoDB, prefix: &str, pattern: &str) -> Vec<Path> {
     let query = format!(
-        "MATCH p = {prefix} {pattern} \
-         RETURN [n IN nodes(p) | n.name] AS nodes, [e IN edges(p) | e.k] AS edges"
+        "MATCH whole = {prefix} {pattern} \
+         RETURN [n IN nodes(whole) | n.name] AS nodes, [e IN edges(whole) | e.k] AS edges"
     );
     let result = db
         .execute(&query)
@@ -1710,8 +1711,8 @@ fn the_plan_passes_reach_every_edge_pattern() {
 
 /// A questioned edge pattern (`->?`, zero or one edge) in a selective path pattern is not
 /// supported: the search read it as exactly one edge and left out the paths without
-/// it, for one edge pattern and for several. The unselected match still reads it as an
-/// optional hop.
+/// it, for one edge pattern and for several. The unselected match gives both, with the edge
+/// and without (ISO/IEC 39075:2024 22.3 GR 3 d) iii)).
 #[test]
 fn a_questioned_edge_in_a_selective_pattern_is_not_supported() {
     let db = chain();
@@ -1740,7 +1741,11 @@ fn a_questioned_edge_in_a_selective_pattern_is_not_supported() {
     assert_rows(
         &db,
         "MATCH (a {name: 'Gus'})-[:S]->(b)-[:S]->?(c) RETURN b.name, c.name",
-        &[&["Jules", "null"], &["Vincent", "Jules"]],
+        &[
+            &["Jules", "Jules"],
+            &["Vincent", "Jules"],
+            &["Vincent", "Vincent"],
+        ],
     );
 }
 

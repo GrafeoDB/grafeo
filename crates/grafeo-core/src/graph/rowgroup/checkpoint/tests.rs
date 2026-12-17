@@ -2,29 +2,96 @@
 //! reuses of the image it follows, what it writes again, and that the image
 //! it writes reads back as the store's committed state at its epoch.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use parking_lot::Mutex;
+
 use grafeo_common::change::DataOp;
 use grafeo_common::storage::{
-    ChunkCaps, ChunkKind, ChunkMeta, ChunkNamespace, ImageId, SectionSink, SectionSource,
+    ChunkCaps, ChunkFetch, ChunkKind, ChunkMeta, ChunkNamespace, ChunkPlace, ImageId,
+    PublishedImage, SectionSink, SectionSource, SectionType,
 };
 use grafeo_common::types::{ArcStr, EdgeId, EpochId, NodeId, PropertyKey, Value};
-use grafeo_common::utils::error::Result;
+use grafeo_common::utils::error::{Error, Result};
 
-use super::CheckpointSnapshot;
+use super::{CheckpointSnapshot, Marks};
 use crate::graph::apply::{GraphBackend, Writer};
 use crate::graph::conformance::{
     Reader, Rng, Tx, committed, image, labels, next_epoch, people, properties, random_write,
 };
-use crate::graph::rowgroup::RowGroupStore;
-use crate::graph::rowgroup::section::{LPG_SECTION_VERSION, write_lpg_snapshot};
+use crate::graph::rowgroup::section::{LPG_SECTION_VERSION, assert_streams, write_lpg_snapshot};
+use crate::graph::rowgroup::{ROWS_PER_GROUP, RowGroupStore};
+
+/// The chunks of every image that follows another, each once, a chunk's place
+/// its index: the database file of a store that leaves its parts there.
+#[derive(Default)]
+struct File(Mutex<Vec<Bytes>>);
+
+impl File {
+    /// Stores `bytes`; where.
+    fn store(&self, bytes: &[u8]) -> ChunkPlace {
+        let mut chunks = self.0.lock();
+        chunks.push(Bytes::copy_from_slice(bytes));
+        ChunkPlace {
+            offset: chunks.len() as u64 - 1,
+            length: bytes.len() as u64,
+            crc: 0,
+        }
+    }
+}
+
+impl ChunkFetch for File {
+    fn fetch(&self, _: SectionType, _: &ChunkMeta, place: ChunkPlace) -> Result<Bytes> {
+        Ok(self.0.lock()[usize::try_from(place.offset).unwrap()].clone())
+    }
+
+    fn in_file(&self, error: Error) -> Error {
+        error
+    }
+}
 
 /// An image's LPG section in memory.
 #[derive(Default, Clone)]
-struct Written {
-    metas: Vec<ChunkMeta>,
-    bytes: Vec<Bytes>,
+pub(in crate::graph::rowgroup) struct Written {
+    pub(in crate::graph::rowgroup) metas: Vec<ChunkMeta>,
+    pub(in crate::graph::rowgroup) bytes: Vec<Bytes>,
+    /// The chunks fetched.
+    pub(in crate::graph::rowgroup) fetched: Arc<Mutex<Vec<ChunkMeta>>>,
+    /// Where each chunk is in `file`.
+    places: Vec<ChunkPlace>,
+    file: Arc<File>,
+}
+
+impl Written {
+    /// The image of the chunks `metas` with `bytes`, in a file of its own.
+    pub(in crate::graph::rowgroup) fn of(metas: Vec<ChunkMeta>, bytes: Vec<Bytes>) -> Self {
+        let file = Arc::<File>::default();
+        Self {
+            places: bytes.iter().map(|bytes| file.store(bytes)).collect(),
+            metas,
+            bytes,
+            fetched: Arc::default(),
+            file,
+        }
+    }
+
+    /// The file the chunks are in.
+    pub(in crate::graph::rowgroup) fn files(&self) -> Arc<dyn ChunkFetch> {
+        Arc::clone(&self.file) as Arc<dyn ChunkFetch>
+    }
+
+    /// The number of chunks of rows, which a checkpoint may reuse.
+    fn data_chunks(&self) -> usize {
+        self.metas.iter().filter(|meta| is_data(meta)).count()
+    }
+}
+
+/// Whether `meta` is a chunk of rows: not the metadata nor a piece of a
+/// stream, which every checkpoint writes.
+fn is_data(meta: &ChunkMeta) -> bool {
+    !matches!(meta.kind, ChunkKind::Meta | ChunkKind::Stream)
 }
 
 impl SectionSource for Written {
@@ -33,6 +100,7 @@ impl SectionSource for Written {
     }
 
     fn fetch(&self, index: usize) -> Result<Bytes> {
+        self.fetched.lock().push(self.metas[index]);
         Ok(self.bytes[index].clone())
     }
 
@@ -43,14 +111,18 @@ impl SectionSource for Written {
     fn section_version(&self) -> u8 {
         LPG_SECTION_VERSION
     }
+
+    fn place(&self, index: usize) -> Option<ChunkPlace> {
+        self.places.get(index).copied()
+    }
 }
 
 /// A sink that writes a new image following `previous`, as the file's
 /// checkpoint writer does: a reused chunk is the previous image's, as it is.
-struct Following<'p> {
+pub(in crate::graph::rowgroup) struct Following<'p> {
     previous: Option<(ImageId, &'p Written)>,
-    image: Written,
-    /// The chunks written, the metadata chunk included.
+    pub(in crate::graph::rowgroup) image: Written,
+    /// The chunks written, the streams and the metadata chunk included.
     written: Vec<ChunkMeta>,
     reused: usize,
 }
@@ -59,6 +131,7 @@ impl SectionSink for Following<'_> {
     fn write_chunk(&mut self, meta: ChunkMeta, bytes: &[u8]) -> Result<()> {
         self.image.metas.push(meta);
         self.image.bytes.push(Bytes::copy_from_slice(bytes));
+        self.image.places.push(self.image.file.store(bytes));
         self.written.push(meta);
         Ok(())
     }
@@ -72,12 +145,13 @@ impl SectionSink for Following<'_> {
         let (_, previous) = self.previous.expect("a sink that follows an image");
         self.image.metas.push(previous.metas[index]);
         self.image.bytes.push(previous.bytes[index].clone());
+        self.image.places.push(previous.places[index]);
         self.reused += 1;
         Ok(())
     }
 }
 
-fn image_id(iteration: u64) -> ImageId {
+pub(in crate::graph::rowgroup) fn image_id(iteration: u64) -> ImageId {
     ImageId {
         database_id: 88,
         iteration,
@@ -96,7 +170,7 @@ fn checkpoint<'p>(
 
 /// [`checkpoint`] with chunks of `caps`, and the history from
 /// `history_from`.
-fn checkpoint_with<'p>(
+pub(in crate::graph::rowgroup) fn checkpoint_with<'p>(
     root: &Arc<RowGroupStore>,
     previous: Option<(ImageId, &'p Written)>,
     iteration: u64,
@@ -106,27 +180,86 @@ fn checkpoint_with<'p>(
     let snapshot = CheckpointSnapshot::take(root, root.current_epoch(), history_from);
     let mut sink = Following {
         previous,
-        image: Written::default(),
+        image: Written {
+            file: previous.map_or_else(Arc::default, |(_, image)| Arc::clone(&image.file)),
+            ..Written::default()
+        },
         written: Vec::new(),
         reused: 0,
     };
     write_lpg_snapshot(&snapshot, caps, &mut sink).unwrap();
-    snapshot.written_as(image_id(iteration));
+    if root.files().is_some() {
+        let Written { metas, places, .. } = &sink.image;
+        let chunks = |_| metas.iter().copied().zip(places.iter().copied()).collect();
+        snapshot
+            .written_as(&PublishedImage {
+                image: image_id(iteration),
+                chunks: &chunks,
+            })
+            .unwrap();
+    } else {
+        snapshot
+            .written_as(&published(image_id(iteration)))
+            .unwrap();
+    }
     sink
 }
 
-/// A root loaded from `written`.
+/// An image published without chunk places (a sink in memory): no part
+/// gets chunks.
+pub(in crate::graph::rowgroup) fn published(
+    image: grafeo_common::storage::ImageId,
+) -> grafeo_common::storage::PublishedImage<'static> {
+    fn no_chunks(
+        _: grafeo_common::storage::SectionType,
+    ) -> Vec<(
+        grafeo_common::storage::ChunkMeta,
+        grafeo_common::storage::ChunkPlace,
+    )> {
+        Vec::new()
+    }
+    grafeo_common::storage::PublishedImage {
+        image,
+        chunks: &no_chunks,
+    }
+}
+
+/// A root loaded from `written`, whose streams say what its chunks hold.
 fn loaded(written: &Written) -> RowGroupStore {
+    assert_streams(written, "a checkpoint's image");
     let store = RowGroupStore::new();
     store.read_section(written).unwrap();
     store
 }
 
-/// The data chunks written (the metadata chunk left out).
+/// `store`, empty, opened from `written` with its history from `history_from`:
+/// its parts stay in the image's file, unless its row groups do not lie in the
+/// store's.
+fn opened(
+    store: RowGroupStore,
+    written: &Written,
+    caps: ChunkCaps,
+    history_from: Option<EpochId>,
+) -> RowGroupStore {
+    store.attach_files(written.files());
+    let before = written.fetched.lock().len();
+    store.read_section_from(written, history_from).unwrap();
+    if ROWS_PER_GROUP.is_multiple_of(u64::from(caps.max_rows)) {
+        let fetched = written.fetched.lock();
+        let data: Vec<_> = fetched[before..]
+            .iter()
+            .filter(|meta| is_data(meta))
+            .collect();
+        assert!(data.is_empty(), "the open reads no rows: {data:?}");
+    }
+    store
+}
+
+/// The data chunks written (the streams and the metadata chunk left out).
 fn data(sink: &Following<'_>) -> Vec<ChunkMeta> {
     sink.written
         .iter()
-        .filter(|meta| meta.kind != ChunkKind::Meta)
+        .filter(|meta| is_data(meta))
         .copied()
         .collect()
 }
@@ -177,7 +310,8 @@ fn people_in_two_groups() -> (Arc<RowGroupStore>, NodeId, NodeId) {
 }
 
 /// A checkpoint of a store none of whose rows changed since the image it
-/// follows writes its metadata chunk alone, and the image reads back.
+/// follows writes its streams and its metadata chunk alone, and the image
+/// reads back.
 #[test]
 fn an_unchanged_store_is_its_previous_image() {
     let (root, _, _) = people_in_two_groups();
@@ -189,8 +323,58 @@ fn an_unchanged_store_is_its_previous_image() {
         Vec::<ChunkMeta>::new(),
         "no data chunk written"
     );
-    assert_eq!(second.reused, first.image.metas.len() - 1);
+    assert_eq!(second.reused, first.image.data_chunks());
+    assert_eq!(second.image.metas, first.image.metas);
+    assert_eq!(second.image.bytes, first.image.bytes);
     assert_eq!(committed(&loaded(&second.image)), committed(&*root));
+}
+
+/// A checkpoint takes the counts and bounds of what it reuses from the
+/// image's streams: it fetches no chunk of rows.
+#[test]
+fn a_checkpoint_fetches_no_reused_chunk() {
+    let (root, vincent, _) = people_in_two_groups();
+    let first = checkpoint(&root, None, 1);
+    immediately(
+        &root,
+        &DataOp::SetNodeProperty {
+            id: vincent,
+            key: PropertyKey::new("age"),
+            value: Value::Int64(41),
+        },
+    );
+    let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+    assert!(second.reused > 0);
+    let fetched = first.image.fetched.lock().clone();
+    assert_ne!(fetched, [], "the streams of the image before");
+    assert!(!fetched.iter().any(is_data), "{fetched:?}");
+    assert_streams(&second.image, "after one value set");
+}
+
+/// A graph whose zones or list lengths do not read in the image a checkpoint
+/// follows is written whole, with streams that read; the checkpoint after it
+/// reuses its chunks again.
+#[test]
+fn damaged_zones_or_lengths_make_the_next_checkpoint_write_the_graph_whole() {
+    // The zones and the list lengths are the last streams, before the metadata
+    // chunk.
+    for before_the_end in [3, 2] {
+        let (root, _, _) = people_in_two_groups();
+        let mut first = checkpoint(&root, None, 1).image;
+        let at = first.metas.len() - before_the_end;
+        assert_eq!(first.metas[at].kind, ChunkKind::Stream);
+        let mut bytes = first.bytes[at].to_vec();
+        bytes[0] ^= 0xFF;
+        first.bytes[at] = Bytes::from(bytes);
+
+        let second = checkpoint(&root, Some((image_id(1), &first)), 2);
+        assert_eq!(second.reused, 0);
+        assert_eq!(data(&second).len(), first.data_chunks());
+        assert_eq!(committed(&loaded(&second.image)), committed(&*root));
+
+        let third = checkpoint(&root, Some((image_id(2), &second.image)), 3);
+        assert_eq!(third.reused, second.image.data_chunks());
+    }
 }
 
 /// One value set in the second node row group writes that column's chunk
@@ -217,6 +401,71 @@ fn a_value_set_writes_its_column_of_its_row_group_alone() {
         "the age column of the second group"
     );
     assert_eq!(committed(&loaded(&second.image)), committed(&*root));
+}
+
+/// A checkpoint after a delete parks a row (its values only in compressed
+/// columns, #660) writes the row's group without them: no chunk of the
+/// image holds the deleted value, a load reads the row nowhere, and the
+/// next checkpoint, which reuses that group, keeps it out.
+#[test]
+fn a_parked_row_is_in_no_image_a_later_checkpoint_writes() {
+    use grafeo_common::types::ReadView;
+
+    use crate::graph::traits::GraphStore;
+
+    let (root, _, jules) = people_in_two_groups();
+    // Rows like Vincent's, enough that compress() encodes the group's columns.
+    for raw in 65_538..65_794 {
+        immediately(
+            &root,
+            &DataOp::CreateNode {
+                id: NodeId::new(raw),
+                labels: labels(&["Person"]),
+                properties: properties(&[
+                    ("name", Value::from("Vincent")),
+                    ("age", Value::Int64(40)),
+                ]),
+            },
+        );
+    }
+    root.compress().unwrap();
+    let first = checkpoint(&root, None, 1);
+    let holds = |image: &Written| {
+        image
+            .bytes
+            .iter()
+            .any(|bytes| bytes.windows(5).any(|window| window == b"Jules"))
+    };
+    assert!(holds(&first.image), "the first image holds Jules's name");
+
+    immediately(&root, &DataOp::DeleteNode { id: jules });
+    root.collect(root.current_epoch());
+    assert_eq!(root.parked_rows(), 1, "Jules is parked");
+
+    let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+    assert!(!holds(&second.image), "no chunk holds the deleted name");
+    let reloaded = loaded(&second.image);
+    assert_eq!(committed(&reloaded), committed(&*root));
+    assert!(reloaded.node(jules, ReadView::latest()).unwrap().is_none());
+    assert_eq!(
+        reloaded
+            .node_property(jules, "name", ReadView::latest())
+            .unwrap(),
+        None
+    );
+
+    let third = checkpoint(&root, Some((image_id(2), &second.image)), 3);
+    assert!(third.reused > 0, "the third image reuses the second");
+    assert!(
+        !holds(&third.image),
+        "a reused chunk brings no deleted name back"
+    );
+    assert!(
+        loaded(&third.image)
+            .node(jules, ReadView::latest())
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A label added in the second group writes that label's chunk; a node
@@ -331,7 +580,7 @@ fn a_commit_after_the_snapshot_waits_for_the_next_checkpoint() {
         reused: 0,
     };
     write_lpg_snapshot(&snapshot, ChunkCaps::DEFAULT, &mut sink).unwrap();
-    snapshot.written_as(image_id(2));
+    snapshot.written_as(&published(image_id(2))).unwrap();
     assert_eq!(data(&sink), Vec::<ChunkMeta>::new(), "nothing changed by E");
     assert_eq!(
         committed(&loaded(&sink.image)),
@@ -341,6 +590,75 @@ fn a_commit_after_the_snapshot_waits_for_the_next_checkpoint() {
     let third = checkpoint(&root, Some((image_id(2), &sink.image)), 3);
     assert!(!data(&third).is_empty(), "the commit is written now");
     assert_eq!(committed(&loaded(&third.image)), committed(&*root));
+}
+
+/// A reclamation between a checkpoint's snapshot and its publish (#660)
+/// marks what it takes out. The snapshot keeps history from before a
+/// delete, so its image holds the deleted node and its name (and its edge,
+/// in both ends' groups); the horizon then passes the delete and a
+/// reclamation takes them out of memory before the publish. The next
+/// checkpoint, with the same history, writes those groups again: no image
+/// after it holds the node's name, it loads (its lists name only edges it
+/// holds), and it reads as a full image at every epoch of the history.
+/// Jules has no edge, so only his own group's mark covers him; Vincent's
+/// edge to Alix leaves a list in another group.
+#[test]
+fn a_reclamation_between_the_snapshot_and_the_publish_is_written_by_the_next_checkpoint() {
+    use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
+
+    for (deleted, rows) in [("Jules", 1), ("Vincent", 2)] {
+        let (root, vincent, jules) = people_in_two_groups();
+        root.set_reclaim_limit(usize::MAX);
+        let node = if deleted == "Jules" { jules } else { vincent };
+        let holds = |image: &Written| {
+            image.bytes.iter().any(|bytes| {
+                bytes
+                    .windows(deleted.len())
+                    .any(|window| window == deleted.as_bytes())
+            })
+        };
+        let start = root.current_epoch();
+        let history_from = Some(start);
+        let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, history_from);
+        let mut tx = Tx::begin(&*root, 34);
+        tx.detach_delete(node).unwrap();
+        tx.commit().unwrap();
+
+        let snapshot = CheckpointSnapshot::take(&root, root.current_epoch(), history_from);
+        let mut sink = Following {
+            previous: Some((image_id(1), &first.image)),
+            image: Written::default(),
+            written: Vec::new(),
+            reused: 0,
+        };
+        write_lpg_snapshot(&snapshot, ChunkCaps::DEFAULT, &mut sink).unwrap();
+        assert!(holds(&sink.image), "{deleted}: the history holds the name");
+        root.collect(root.current_epoch());
+        let reclaimed = root.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        assert_eq!(reclaimed.rows, rows, "{deleted}: {reclaimed:?}");
+        snapshot.written_as(&published(image_id(2))).unwrap();
+
+        let next = |previous: Option<(ImageId, &Written)>, iteration| {
+            checkpoint_with(&root, previous, iteration, ChunkCaps::DEFAULT, history_from).image
+        };
+        let third = next(Some((image_id(2), &sink.image)), 3);
+        assert!(
+            !holds(&third),
+            "{deleted}: no chunk holds the reclaimed name"
+        );
+        // A load checks every list against the edge table.
+        let reloaded = loaded(&third);
+        let full = loaded(&next(None, 4));
+        let window = start.as_u64()..=root.current_epoch().as_u64();
+        for epoch in window {
+            let at = Reader::At(EpochId::new(epoch));
+            assert_eq!(
+                image(&reloaded, at),
+                image(&full, at),
+                "{deleted}: the image reads as a full one at epoch {epoch}"
+            );
+        }
+    }
 }
 
 /// A transaction's writes mark at its commit: one applied before the
@@ -357,6 +675,57 @@ fn a_transaction_committed_after_the_snapshot_is_marked_for_the_next() {
     let third = checkpoint(&root, Some((image_id(2), &second.image)), 3);
     assert_eq!(data(&third).len(), 1, "the age chunk of the second group");
     assert_eq!(committed(&loaded(&third.image)), committed(&*root));
+}
+
+/// A group whose rows changed after the snapshot names none of the image's
+/// chunks for its versions once the image is written: they hold its rows
+/// before the change. A group whose rows did not change names its own.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_group_whose_rows_changed_after_the_snapshot_names_no_versions_chunk() {
+    let (root, vincent, jules) = people_in_two_groups();
+    let first = checkpoint(&root, None, 1);
+    let named = |table: &str, group: u64, part: &str| {
+        root.part_refs()
+            .iter()
+            .any(|refs| refs.table == table && refs.group == group && refs.part == part)
+    };
+    let snapshot = CheckpointSnapshot::take(&root, root.current_epoch(), None);
+    let mut tx = Tx::begin(&*root, 33);
+    tx.delete_node(jules).unwrap();
+    tx.create_edge(vincent, vincent, "KNOWS", &[]).unwrap();
+    tx.commit().unwrap();
+    let mut sink = Following {
+        previous: Some((image_id(1), &first.image)),
+        image: Written::default(),
+        written: Vec::new(),
+        reused: 0,
+    };
+    write_lpg_snapshot(&snapshot, ChunkCaps::DEFAULT, &mut sink).unwrap();
+    // The image's chunks at places of their own, so the remap can name them.
+    let chunks = |_: grafeo_common::storage::SectionType| {
+        (0_u64..)
+            .zip(&sink.image.metas)
+            .map(|(offset, meta)| {
+                let place = grafeo_common::storage::ChunkPlace {
+                    offset,
+                    length: 1,
+                    crc: 0,
+                };
+                (*meta, place)
+            })
+            .collect()
+    };
+    snapshot
+        .written_as(&grafeo_common::storage::PublishedImage {
+            image: image_id(2),
+            chunks: &chunks,
+        })
+        .unwrap();
+    assert!(named("nodes", 0, "versions"), "unchanged rows");
+    assert!(!named("nodes", 1, "versions"), "a node deleted");
+    assert!(!named("edges", 0, "versions"), "an edge created");
+    assert!(!named("edges", 0, "ends"), "an edge created");
 }
 
 /// A rolled-back write marks nothing, and its image is the previous one.
@@ -463,6 +832,8 @@ fn seeded_writes_between_incremental_checkpoints_read_back_at_every_cap() {
                 );
                 let what = format!("seed {seed}, caps {caps:?}, transaction {transaction}");
                 assert_eq!(committed(&loaded(&next.image)), committed(&*root), "{what}");
+                let opened = opened(RowGroupStore::new(), &next.image, caps, None);
+                assert_eq!(committed(&opened), committed(&*root), "{what}, opened");
                 reused += usize::from(next.reused > 0);
                 partial += usize::from(
                     next.reused > 0
@@ -538,13 +909,506 @@ fn seeded_history_checkpoints_read_alike_at_every_epoch_of_the_window() {
         let loaded = loaded(&current);
         for at in from.as_u64()..=root.current_epoch().as_u64() {
             let reader = Reader::At(EpochId::new(at));
+            let want = image(&*root, reader);
+            assert_eq!(image(&loaded, reader), want, "seed {seed}, epoch {at}");
+            // The first read of an open of its own.
+            let opened = opened(RowGroupStore::new(), &current, caps, Some(from));
             assert_eq!(
-                image(&loaded, reader),
-                image(&*root, reader),
-                "seed {seed}, epoch {at}"
+                image(&opened, reader),
+                want,
+                "seed {seed}, epoch {at}, opened"
             );
         }
     }
+}
+
+/// An edge deleted inside the history, between nodes of two row groups: once
+/// the history starts after the delete, a checkpoint writes every group that
+/// holds the edge, whichever of them a write changed, and the next one writes
+/// none of them again. Alike in a store opened after the delete, whose groups
+/// are in the file until a write or the checkpoint reads them.
+#[test]
+fn a_delete_that_left_the_history_leaves_every_group_that_holds_it() {
+    for (collected, reopened) in [(false, false), (true, false), (false, true), (true, true)] {
+        for write in ["nothing", "its start", "its end", "an edge"] {
+            let (mut root, vincent, _) = people_in_two_groups();
+            root.set_keeps_history(true);
+            let before = root.current_epoch();
+            let edges = committed(&*root).edges;
+            let (deleted, _) = edges.last_key_value().expect("Vincent knows Alix");
+            let (other, _) = edges.first_key_value().expect("an edge between people");
+            let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, Some(before));
+            let id = EdgeId::new(*deleted);
+            let mut tx = Tx::begin(&*root, 88);
+            tx.delete_edge(id).unwrap();
+            tx.commit().unwrap();
+            let second = checkpoint_with(
+                &root,
+                Some((image_id(1), &first.image)),
+                2,
+                ChunkCaps::DEFAULT,
+                Some(before),
+            );
+            if reopened {
+                let (image, caps) = (&second.image, ChunkCaps::DEFAULT);
+                root = Arc::new(opened(RowGroupStore::new(), image, caps, Some(before)));
+                root.set_keeps_history(true);
+                root.set_checkpoint_baseline(image_id(2));
+            }
+            let mut tx = Tx::begin(&*root, 89);
+            match write {
+                "its start" => tx.set_node(vincent, "age", Value::Int64(44)).unwrap(),
+                "its end" => tx
+                    .set_node(NodeId::new(0), "age", Value::Int64(19))
+                    .unwrap(),
+                "an edge" => tx
+                    .set_edge(EdgeId::new(*other), "since", Value::Int64(1994))
+                    .unwrap(),
+                _ => {}
+            }
+            tx.commit().unwrap();
+            let from = root.current_epoch();
+            if collected {
+                root.load_for_collect(from).unwrap();
+                root.collect(from);
+            }
+            root.load_left_history(from).unwrap();
+            let third = checkpoint_with(
+                &root,
+                Some((image_id(2), &second.image)),
+                3,
+                ChunkCaps::DEFAULT,
+                Some(from),
+            );
+            let what = format!("{write} written, collected {collected}, reopened {reopened}");
+            assert_eq!(
+                committed(&loaded(&third.image)),
+                committed(&*root),
+                "{what}"
+            );
+            let fourth = checkpoint_with(
+                &root,
+                Some((image_id(3), &third.image)),
+                4,
+                ChunkCaps::DEFAULT,
+                Some(from),
+            );
+            assert_eq!(data(&fourth), Vec::<ChunkMeta>::new(), "{what}: once");
+        }
+    }
+}
+
+/// History turned on while a reader older than the last image is open starts at
+/// that reader. The image holds neither the edge deleted since nor the value
+/// replaced, so the next one writes every chunk, whatever a write changed, and
+/// reads alike from the reader on. The one after it writes what changed only.
+#[test]
+fn a_history_that_starts_before_the_image_writes_every_chunk() {
+    for write in ["nothing", "its start", "its end", "an edge"] {
+        let (root, vincent, jules) = people_in_two_groups();
+        root.set_keeps_history(true);
+        let reader = root.current_epoch();
+        let edges = committed(&*root).edges;
+        let (deleted, _) = edges.last_key_value().expect("Vincent knows Alix");
+        let (other, _) = edges.first_key_value().expect("an edge between people");
+        let mut tx = Tx::begin(&*root, 88);
+        tx.delete_edge(EdgeId::new(*deleted)).unwrap();
+        tx.set_node(jules, "age", Value::Int64(41)).unwrap();
+        tx.commit().unwrap();
+        let without = checkpoint(&root, None, 1);
+        let mut tx = Tx::begin(&*root, 89);
+        match write {
+            "its start" => tx.set_node(vincent, "age", Value::Int64(44)).unwrap(),
+            "its end" => tx
+                .set_node(NodeId::new(0), "age", Value::Int64(19))
+                .unwrap(),
+            "an edge" => tx
+                .set_edge(EdgeId::new(*other), "since", Value::Int64(1994))
+                .unwrap(),
+            _ => {}
+        }
+        tx.commit().unwrap();
+
+        let with = checkpoint_with(
+            &root,
+            Some((image_id(1), &without.image)),
+            2,
+            ChunkCaps::DEFAULT,
+            Some(reader),
+        );
+        let loaded = loaded(&with.image);
+        for at in reader.as_u64()..=root.current_epoch().as_u64() {
+            let at = Reader::At(EpochId::new(at));
+            assert_eq!(image(&loaded, at), image(&*root, at), "{write}, {at:?}");
+        }
+        let after = checkpoint_with(
+            &root,
+            Some((image_id(2), &with.image)),
+            3,
+            ChunkCaps::DEFAULT,
+            Some(reader),
+        );
+        assert_eq!(data(&after), Vec::<ChunkMeta>::new(), "{write}: once");
+        let mut tx = Tx::begin(&*root, 90);
+        tx.set_node(vincent, "age", Value::Int64(88)).unwrap();
+        tx.commit().unwrap();
+        let changed = checkpoint_with(
+            &root,
+            Some((image_id(3), &after.image)),
+            4,
+            ChunkCaps::DEFAULT,
+            Some(reader),
+        );
+        assert!(
+            0 < changed.reused && changed.reused < after.reused,
+            "{write}: {} chunks reused of {}",
+            changed.reused,
+            after.reused
+        );
+    }
+}
+
+/// A node deleted within the history, in a file opened since, whose group no read loaded: what a
+/// collect needs is loaded for it, so the node goes at the collect once the history passed the
+/// delete.
+#[test]
+fn a_node_deleted_before_the_open_goes_at_the_collect() {
+    let (root, _, jules) = people_in_two_groups();
+    root.set_keeps_history(true);
+    let before = root.current_epoch();
+    assert!(root.delete_node(jules));
+    let deleted = root.current_epoch();
+    assert!(deleted > before, "the delete is in the history");
+    let caps = ChunkCaps::DEFAULT;
+    let first = checkpoint_with(&root, None, 1, caps, Some(before));
+
+    let store = opened(RowGroupStore::new(), &first.image, caps, Some(before));
+    store.set_keeps_history(true);
+    store.load_for_collect(deleted).unwrap();
+    assert_eq!(store.collect(deleted), 1, "Jules goes");
+    assert!(
+        !store.inner.read().nodes[&1]
+            .versions()
+            .unwrap()
+            .is_stamped(1),
+        "no stamp of the delete is left"
+    );
+    assert_eq!(store.listed_vectors(), []);
+    assert_eq!(committed(&store), committed(&*root));
+}
+
+/// No sample the planner takes loads a part, whichever parts are in memory, and once every part
+/// is, they say what those of a store that never left memory do.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_planners_sample_loads_no_part() {
+    use crate::graph::Direction;
+    use crate::graph::rowgroup::part_load::Room;
+    use crate::graph::traits::GraphStore;
+
+    let (root, _, _) = people_in_two_groups();
+    let caps = ChunkCaps::DEFAULT;
+    let first = checkpoint_with(&root, None, 1, caps, None);
+    let samples = |store: &RowGroupStore| {
+        let mut found = Vec::new();
+        for direction in [Direction::Outgoing, Direction::Incoming, Direction::Both] {
+            found.push(store.sampled_degree("Person", "KNOWS", direction));
+            found.push(store.sampled_max_degree("Person", "KNOWS", direction));
+            let mut reads = u64::MAX;
+            found.push(store.far_walk_back_within("Person", &["KNOWS"], direction, &mut reads));
+            for start in [None, Some("Person")] {
+                for types in [&["KNOWS"][..], &[]] {
+                    found.push(
+                        store.sampled_reached_degree(start, types, direction, types, direction),
+                    );
+                }
+            }
+        }
+        found
+    };
+    for newest_first in [false, true] {
+        let store = opened(RowGroupStore::new(), &first.image, caps, None);
+        loop {
+            let on_file = store.inner.read().every_missing();
+            let found = samples(&store);
+            let after = store.inner.read().every_missing();
+            assert_eq!(format!("{after:?}"), format!("{on_file:?}"));
+            let next = if newest_first {
+                on_file.last()
+            } else {
+                on_file.first()
+            };
+            let Some(next) = next else {
+                assert_eq!(found, samples(&root));
+                assert!(found.iter().any(Option::is_some), "{found:?}");
+                break;
+            };
+            store.load(*next, Room::Forced).unwrap();
+        }
+    }
+}
+
+/// A batch read of a key whose column only the file holds loads its chunk and
+/// reads what a store that never left memory reads, for nodes and edges.
+#[test]
+fn a_batch_read_of_a_column_on_file_reads_its_values() {
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+
+    let root = Arc::new(RowGroupStore::new());
+    let people = people(&*root).unwrap();
+    let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, None);
+    let nodes = [people.alix, people.gus, people.mia];
+    let edges = [people.alix_gus, people.gus_mia];
+    let (name, since) = (PropertyKey::from("name"), PropertyKey::from("since"));
+    let view = ReadView::latest();
+    let expected = (
+        root.node_property_batch(&nodes, &name, view).unwrap(),
+        root.edge_property_batch(&edges, &since, view).unwrap(),
+    );
+    assert!(
+        expected.0.iter().chain(&expected.1).all(Option::is_some),
+        "{expected:?}"
+    );
+    let store = opened(RowGroupStore::new(), &first.image, ChunkCaps::DEFAULT, None);
+    let read = (
+        store.node_property_batch(&nodes, &name, view).unwrap(),
+        store.edge_property_batch(&edges, &since, view).unwrap(),
+    );
+    assert_eq!(read, expected);
+}
+
+/// A collect marks the edges it takes out, not one that waits in a vector with
+/// a later delete: the checkpoint marks that one, in every group that holds it.
+#[test]
+fn a_collect_marks_no_edge_that_waits() {
+    let (root, vincent, jules) = people_in_two_groups();
+    root.set_keeps_history(true);
+    let first = root.reserve_edge_ids(2).unwrap().start;
+    for id in [first, first + 1] {
+        immediately(
+            &root,
+            &DataOp::CreateEdge {
+                id: EdgeId::new(id),
+                src: vincent,
+                dst: jules,
+                edge_type: ArcStr::from("KNOWS"),
+                properties: properties(&[]),
+            },
+        );
+    }
+    let before = root.current_epoch();
+    let mut deletes = [first, first + 1].map(|id| {
+        let mut tx = Tx::begin(&*root, 88 + id);
+        tx.delete_edge(EdgeId::new(id)).unwrap();
+        tx.commit().unwrap();
+        root.current_epoch()
+    });
+    deletes.sort_unstable();
+    let held = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, Some(before));
+    let marked = || {
+        let inner = root.inner.read();
+        let edges = inner
+            .edges
+            .values()
+            .any(|group| !group.marks.lpg_unchanged());
+        edges
+            || inner
+                .nodes
+                .values()
+                .any(|group| !group.marks.lpg_unchanged())
+    };
+
+    root.collect(deletes[0]);
+    assert!(!marked(), "both deletes wait in one vector");
+    let next = checkpoint_with(
+        &root,
+        Some((image_id(1), &held.image)),
+        2,
+        ChunkCaps::DEFAULT,
+        Some(deletes[0]),
+    );
+    assert_eq!(committed(&loaded(&next.image)), committed(&*root));
+
+    root.collect(deletes[1]);
+    assert!(marked(), "the second delete left the history and the store");
+    let last = checkpoint_with(
+        &root,
+        Some((image_id(2), &next.image)),
+        3,
+        ChunkCaps::DEFAULT,
+        Some(deletes[1]),
+    );
+    assert_eq!(committed(&loaded(&last.image)), committed(&*root));
+}
+
+/// The same seeded writes in two stores, one collected by its list and one by
+/// every vector, at or before the history's start (an older reader holds the
+/// collect back): each checkpoint takes the same marks from both, whether the
+/// collect marked an edge or left it to the snapshot.
+#[test]
+fn a_collect_by_list_and_one_of_every_vector_leave_the_same_marks() {
+    let taken = |seed: u64, every_vector: bool| {
+        let root = Arc::new(RowGroupStore::with_backward_edges(!seed.is_multiple_of(3)));
+        root.set_keeps_history(true);
+        people(&*root).unwrap();
+        let mut from = root.current_epoch().as_u64();
+        root.take_checkpoint_marks(root.current_epoch(), Some(EpochId::new(from)));
+        let mut rng = Rng::new(seed);
+        let mut collected = 0;
+        let mut marks = Vec::new();
+        for transaction in 0..24_u64 {
+            if transaction % 6 == 3 {
+                root.reserve_node_ids(65_536).unwrap();
+                root.reserve_edge_ids(65_536).unwrap();
+            }
+            let mut tx = Tx::begin(&*root, 100 + transaction);
+            for _ in 0..=rng.below(3) {
+                random_write(&mut tx, &mut rng).unwrap();
+            }
+            tx.commit().unwrap();
+            let mut up_to = |start: u64, end: u64| {
+                start + u64::try_from(rng.below(usize::try_from(end - start).unwrap() + 1)).unwrap()
+            };
+            let start = up_to(from, root.current_epoch().as_u64());
+            let horizon = EpochId::new(up_to(from, start));
+            from = start;
+            collected += if every_vector {
+                root.collect_all(horizon)
+            } else {
+                root.collect(horizon)
+            };
+            let at = root.take_checkpoint_marks(root.current_epoch(), Some(EpochId::new(from)));
+            // What the collects settled is the index sections' matter.
+            let lpg = |groups: &BTreeMap<u64, Marks>| {
+                let written = groups.iter().filter(|(_, marks)| !marks.lpg_unchanged());
+                written
+                    .map(|(group, marks)| {
+                        let settled = false;
+                        (
+                            *group,
+                            format!(
+                                "{:?}",
+                                Marks {
+                                    settled,
+                                    ..marks.clone()
+                                }
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            marks.push((lpg(&at.nodes), lpg(&at.edges)));
+        }
+        (collected, marks)
+    };
+    let mut rows = 0;
+    for seed in 1..=60 {
+        let (by_list, listed) = taken(seed, false);
+        let (_, every) = taken(seed, true);
+        rows += by_list;
+        for (transaction, (listed, every)) in listed.iter().zip(&every).enumerate() {
+            assert_eq!(listed, every, "seed {seed}, transaction {transaction}");
+        }
+    }
+    assert!(rows >= 100, "{rows} rows taken out");
+}
+
+/// Seeded writes over several row groups, with a history whose start stays,
+/// moves, or goes with the history itself, collected at that start or not (a
+/// reader before it), in a store that goes on or one read back: each
+/// checkpoint's image reads back, at every epoch its history answers.
+#[test]
+fn seeded_checkpoints_read_back_whatever_leaves_the_history() {
+    let mut reused = 0;
+    for seed in 1..=60_u64 {
+        let backward = seed % 3 != 0;
+        let empty = || RowGroupStore::with_backward_edges(backward);
+        let mut root = Arc::new(empty());
+        root.set_keeps_history(true);
+        people(&*root).unwrap();
+        let mut from = root.current_epoch().as_u64();
+        let mut rng = Rng::new(seed);
+        let caps = ChunkCaps::DEFAULT;
+        let mut current = checkpoint_with(&root, None, 1, caps, Some(EpochId::new(from))).image;
+        for transaction in 0..24_u64 {
+            if transaction % 6 == 3 {
+                // The next nodes, or the next edges, in a row group of their own.
+                if rng.below(2) == 0 {
+                    root.reserve_node_ids(65_536).unwrap();
+                } else {
+                    root.reserve_edge_ids(65_536).unwrap();
+                }
+            }
+            let mut tx = Tx::begin(&*root, 100 + transaction);
+            for _ in 0..=rng.below(3) {
+                random_write(&mut tx, &mut rng).unwrap();
+            }
+            tx.commit().unwrap();
+            let at = root.current_epoch().as_u64();
+            let history = rng.below(5) > 0;
+            from = match rng.below(3) {
+                _ if !history => at,
+                0 => from,
+                1 => at,
+                _ => {
+                    from + u64::try_from(rng.below(usize::try_from(at - from).unwrap() + 1))
+                        .unwrap()
+                }
+            };
+            match rng.below(4) {
+                0 => {}
+                1 => _ = root.collect_all(EpochId::new(from)),
+                _ => _ = root.collect(EpochId::new(from)),
+            }
+            let iteration = transaction + 1;
+            let next = checkpoint_with(
+                &root,
+                Some((image_id(iteration), &current)),
+                iteration + 1,
+                caps,
+                history.then(|| EpochId::new(from)),
+            );
+            reused += usize::from(next.reused > 0);
+            current = next.image;
+            let what = format!("seed {seed}, transaction {transaction}, from {from} of {at}");
+            let mut reread = empty();
+            reread
+                .read_section(&current)
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            let open = || opened(empty(), &current, caps, history.then(|| EpochId::new(from)));
+            let lazy = open();
+            for epoch in from..=at {
+                let reader = Reader::At(EpochId::new(epoch));
+                let want = image(&*root, reader);
+                assert_eq!(image(&reread, reader), want, "{what}, read at {epoch}");
+                assert_eq!(
+                    image(&lazy, reader),
+                    want,
+                    "{what}, opened, read at {epoch}"
+                );
+            }
+            assert_eq!(lazy.account_mismatches(), [], "{what}, opened, the account");
+            #[cfg(feature = "testing-residency")]
+            {
+                lazy.drop_every_part();
+                assert_eq!(lazy.account_mismatches(), [], "{what}, dropped");
+                let reader = Reader::At(EpochId::new(from));
+                assert_eq!(image(&lazy, reader), image(&*root, reader), "{what}, again");
+                assert_eq!(lazy.account_mismatches(), [], "{what}, loaded again");
+            }
+            if rng.below(4) == 0 {
+                // Read back whole, or opened with everything in the file.
+                if rng.below(2) == 0 {
+                    reread = open();
+                }
+                reread.set_keeps_history(true);
+                reread.set_checkpoint_baseline(image_id(iteration + 1));
+                root = Arc::new(reread);
+            }
+        }
+    }
+    assert!(reused >= 900, "{reused} checkpoints reused chunks");
 }
 
 /// With caps whose row count does not divide the store's row groups, a file
@@ -596,4 +1460,99 @@ fn a_file_row_group_across_two_store_row_groups_is_written_once() {
             "{ids:?}: the unchanged groups are reused"
         );
     }
+}
+
+/// A collect that settles a node group marks it settled for the index
+/// sections, and the LPG section still reuses the group: its state at the
+/// next epoch is the one written. A collect that settles nothing marks
+/// nothing. With history kept, a group the LPG does not reuse is written
+/// anew, so that case shows the reuse.
+#[test]
+fn a_collect_marks_the_groups_it_settles_and_the_lpg_reuses_them() {
+    for (walk_all, with_history) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (root, vincent, _) = people_in_two_groups();
+        // History from before the change, so the window holds its old value.
+        let history_from = with_history.then(|| root.current_epoch());
+        let mut tx = Tx::begin(&*root, 33);
+        tx.set_node(vincent, "age", Value::Int64(61)).unwrap();
+        tx.commit().unwrap();
+        let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, history_from);
+        let collect = |root: &RowGroupStore| {
+            if walk_all {
+                root.collect_all(root.current_epoch())
+            } else {
+                root.collect(root.current_epoch())
+            }
+        };
+        collect(&root);
+        let marks = root.take_checkpoint_marks(root.current_epoch(), history_from);
+        let second = marks.nodes.get(&1).expect("the second group is marked");
+        assert!(second.settled, "walk_all {walk_all}: settled");
+        assert!(
+            second.lpg_unchanged(),
+            "walk_all {walk_all}: nothing else changed"
+        );
+        root.inner.write().nodes.get_mut(&1).unwrap().marks = second.clone();
+        let next = checkpoint_with(
+            &root,
+            Some((image_id(1), &first.image)),
+            2,
+            ChunkCaps::DEFAULT,
+            history_from,
+        );
+        assert_eq!(
+            data(&next),
+            Vec::<ChunkMeta>::new(),
+            "walk_all {walk_all}, history {with_history}: the LPG reuses it"
+        );
+        assert_eq!(committed(&loaded(&next.image)), committed(&*root));
+
+        collect(&root);
+        assert!(
+            root.take_checkpoint_marks(root.current_epoch(), history_from)
+                .nodes
+                .is_empty(),
+            "walk_all {walk_all}: a collect that settles nothing marks nothing"
+        );
+    }
+}
+
+/// A publish that would leave a part on file with no chunk to read refuses (#713): the image
+/// lacks that part's chunks, so `written_as` names the part, and the part keeps the chunks it
+/// is read from.
+#[test]
+fn a_publish_without_an_on_file_parts_chunks_keeps_its_refs() {
+    use grafeo_common::storage::section::ChunkPlace;
+
+    use crate::graph::rowgroup::residency::{ChunkRef, ChunkRefs};
+
+    let (root, _, _) = people_in_two_groups();
+    let snapshot = CheckpointSnapshot::take(&root, root.current_epoch(), None);
+    let refs: ChunkRefs = smallvec::smallvec![ChunkRef {
+        meta: ChunkMeta::meta(),
+        place: ChunkPlace {
+            offset: 4096,
+            length: 8,
+            crc: 1,
+        },
+    }];
+    {
+        let mut inner = root.inner.write();
+        let versions = &mut inner.nodes.get_mut(&0).unwrap().versions;
+        versions.set_refs(refs.clone());
+        assert!(versions.evict().is_some(), "the versions go to the file");
+    }
+    // `published` holds no chunk at all: the image lacks every part's.
+    let error = snapshot
+        .written_as(&published(image_id(2)))
+        .expect_err("the publish refuses");
+    assert!(
+        error.contains("the versions of node row group 0"),
+        "names the part: {error}"
+    );
+    assert_eq!(
+        root.inner.read().nodes[&0].versions.refs(),
+        &refs,
+        "the part keeps its chunks"
+    );
 }

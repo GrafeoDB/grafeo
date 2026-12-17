@@ -713,51 +713,31 @@ fn setup_questioned_edge() -> GrafeoDB {
     db
 }
 
+/// Zero or one edge, both (ISO/IEC 39075:2024 22.3 GR 3 d) iii)): every person
+/// alone, and Alix with Gus.
 #[test]
 fn test_questioned_edge_preserves_source_rows() {
     let db = setup_questioned_edge();
     let session = db.session();
 
-    // ->? means optional edge: source rows without matching edges are preserved
     let result = session
         .execute("MATCH (a:Person)-[:KNOWS]->?(b:Person) RETURN a.name, b.name")
         .unwrap();
 
-    // All 3 persons should appear (Alix with match, Gus and Vincent without)
-    assert_eq!(
-        result.row_count(),
-        3,
-        "Questioned edge should preserve all source rows"
-    );
-
-    let names: Vec<&str> = result
+    let mut names: Vec<(&str, &str)> = result
         .rows()
         .iter()
-        .map(|r| r[0].as_str().unwrap_or("NULL"))
+        .map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap()))
         .collect();
-    assert!(names.contains(&"Alix"));
-    assert!(names.contains(&"Gus"));
-    assert!(names.contains(&"Vincent"));
-}
-
-#[test]
-fn test_questioned_edge_null_when_no_match() {
-    let db = setup_questioned_edge();
-    let session = db.session();
-
-    let result = session
-        .execute("MATCH (a:Person)-[:KNOWS]->?(b:Person) RETURN a.name, b.name")
-        .unwrap();
-
-    // Vincent's b.name should be NULL
-    let vincent_row = result
-        .rows()
-        .iter()
-        .find(|r| r[0].as_str() == Some("Vincent"))
-        .unwrap();
-    assert!(
-        vincent_row[1].is_null(),
-        "Vincent's target should be NULL (no KNOWS edge)"
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            ("Alix", "Alix"),
+            ("Alix", "Gus"),
+            ("Gus", "Gus"),
+            ("Vincent", "Vincent"),
+        ]
     );
 }
 
@@ -785,29 +765,15 @@ fn test_questioned_edge_with_target_label_filter() {
         .execute("MATCH (a:Person)-[:KNOWS]->?(b:Person) RETURN a.name, b.name")
         .unwrap();
 
-    // Alix matches Gus via KNOWS; Gus has no KNOWS edges -> NULL
-    assert_eq!(result.row_count(), 2, "Two Person nodes should appear");
-
-    let alix_row = result
+    // The label holds for the target of both matches, with the edge and
+    // without (22.3 GR 3 d) iii)): Amsterdam is in no row
+    let mut names: Vec<(&str, &str)> = result
         .rows()
         .iter()
-        .find(|r| r[0].as_str() == Some("Alix"))
-        .unwrap();
-    assert_eq!(
-        alix_row[1].as_str(),
-        Some("Gus"),
-        "Alix's target should be Gus (KNOWS edge to Person)"
-    );
-
-    let gus_row = result
-        .rows()
-        .iter()
-        .find(|r| r[0].as_str() == Some("Gus"))
-        .unwrap();
-    assert!(
-        gus_row[1].is_null(),
-        "Gus's target should be NULL (no outgoing KNOWS)"
-    );
+        .map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap()))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, [("Alix", "Alix"), ("Alix", "Gus"), ("Gus", "Gus")]);
 }
 
 #[test]
@@ -831,19 +797,27 @@ fn test_questioned_edge_combined_with_optional_match() {
         )
         .unwrap();
 
-    // All persons appear (questioned edge preserves rows), OPTIONAL MATCH adds city
-    assert_eq!(
-        result.row_count(),
-        3,
-        "All persons should appear with both questioned edge and optional match"
-    );
-
-    // Alix should have both a friend and a city
-    let alix_row = result
+    // Each match of the questioned edge (22.3 GR 3 d) iii)) keeps its row in
+    // the OPTIONAL MATCH, which adds the city to Alix's two
+    let mut names: Vec<(&str, &str, Option<&str>)> = result
         .rows()
         .iter()
-        .find(|r| r[0].as_str() == Some("Alix"))
-        .unwrap();
-    assert_eq!(alix_row[1].as_str(), Some("Gus"));
-    assert_eq!(alix_row[2].as_str(), Some("Amsterdam"));
+        .map(|r| {
+            (
+                r[0].as_str().unwrap(),
+                r[1].as_str().unwrap(),
+                r[2].as_str(),
+            )
+        })
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            ("Alix", "Alix", Some("Amsterdam")),
+            ("Alix", "Gus", Some("Amsterdam")),
+            ("Gus", "Gus", None),
+            ("Vincent", "Vincent", None),
+        ]
+    );
 }

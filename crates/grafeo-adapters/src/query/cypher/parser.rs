@@ -875,7 +875,7 @@ impl<'a> Parser<'a> {
         if self.current.kind == TokenKind::Dot {
             // n.prop = value
             self.advance();
-            let property = self.expect_identifier()?;
+            let property = self.expect_schema_name()?;
             self.expect(TokenKind::Eq)?;
             let value = self.parse_expression()?;
             Ok(SetItem::Property {
@@ -904,7 +904,7 @@ impl<'a> Parser<'a> {
             let mut labels = Vec::new();
             while self.current.kind == TokenKind::Colon {
                 self.advance();
-                labels.push(self.expect_identifier()?);
+                labels.push(self.expect_schema_name()?);
             }
             Ok(SetItem::Labels { variable, labels })
         } else {
@@ -930,14 +930,14 @@ impl<'a> Parser<'a> {
         if self.current.kind == TokenKind::Dot {
             // n.prop
             self.advance();
-            let property = self.expect_identifier()?;
+            let property = self.expect_schema_name()?;
             Ok(RemoveItem::Property { variable, property })
         } else if self.current.kind == TokenKind::Colon {
             // n:Label1:Label2
             let mut labels = Vec::new();
             while self.current.kind == TokenKind::Colon {
                 self.advance();
-                labels.push(self.expect_identifier()?);
+                labels.push(self.expect_schema_name()?);
             }
             Ok(RemoveItem::Labels { variable, labels })
         } else {
@@ -1013,7 +1013,7 @@ impl<'a> Parser<'a> {
     fn parse_pattern(&mut self) -> Result<Pattern> {
         // Check for named path: p = (...)
         // Allow contextual keywords to be used as path variable names
-        if self.can_be_identifier() && self.peek_kind() == TokenKind::Eq {
+        if self.can_be_schema_name() && self.peek_kind() == TokenKind::Eq {
             let name = self.expect_identifier()?;
             self.expect(TokenKind::Eq)?;
 
@@ -1107,10 +1107,8 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen)?;
 
         // Variable can be an identifier or a contextual keyword like 'end'
-        let variable = if self.can_be_identifier() && self.current.kind != TokenKind::Colon {
-            let name = self.get_identifier_text();
-            self.advance();
-            Some(name)
+        let variable = if self.can_be_schema_name() {
+            Some(self.expect_identifier()?)
         } else {
             None
         };
@@ -1118,10 +1116,11 @@ impl<'a> Parser<'a> {
         let mut labels = Vec::new();
         while self.current.kind == TokenKind::Colon {
             self.advance();
-            labels.push(self.expect_identifier()?);
+            labels.push(self.expect_schema_name()?);
         }
 
-        let properties = if self.current.kind == TokenKind::LBrace {
+        let has_property_map = self.current.kind == TokenKind::LBrace;
+        let properties = if has_property_map {
             self.parse_property_map()?
         } else {
             Vec::new()
@@ -1133,6 +1132,7 @@ impl<'a> Parser<'a> {
             variable,
             labels,
             properties,
+            has_property_map,
             span: None,
         })
     }
@@ -1211,17 +1211,17 @@ impl<'a> Parser<'a> {
 
                 // Parse optional variable name - could be followed by : for type
                 // Allow contextual keywords like 'end' to be used as variable names
-                let var = if self.can_be_identifier() {
-                    // Check if this is a variable (followed by :, ], {, *, or WHERE)
-                    let is_variable = self.peek_kind() == TokenKind::Colon
-                        || self.peek_kind() == TokenKind::RBracket
-                        || self.peek_kind() == TokenKind::LBrace
-                        || self.peek_kind() == TokenKind::Star
-                        || self.peek_kind() == TokenKind::Where;
+                let var = if self.can_be_schema_name() {
+                    // Check if this is a variable (followed by :, ], {, *, or WHERE);
+                    // `WHERE {` starts an inline condition.
+                    let next = self.peek_kind();
+                    let is_variable = matches!(
+                        next,
+                        TokenKind::Colon | TokenKind::RBracket | TokenKind::Star | TokenKind::Where
+                    ) || (next == TokenKind::LBrace
+                        && self.current.kind != TokenKind::Where);
                     if is_variable {
-                        let name = self.get_identifier_text();
-                        self.advance();
-                        Some(name)
+                        Some(self.expect_identifier()?)
                     } else {
                         None
                     }
@@ -1306,20 +1306,20 @@ impl<'a> Parser<'a> {
             return Ok(types);
         }
         self.advance();
-        types.push(self.expect_identifier()?);
+        types.push(self.expect_schema_name()?);
         while self.current.kind == TokenKind::Pipe {
             self.advance();
             if self.current.kind == TokenKind::Colon {
                 self.advance();
             }
-            types.push(self.expect_identifier()?);
+            types.push(self.expect_schema_name()?);
         }
         if self.current.kind == TokenKind::Colon {
             let colon = self.current.span;
             self.advance();
             self.definite_error = true;
             let first = types.last().map_or("A", String::as_str);
-            let second = if self.can_be_identifier() {
+            let second = if self.can_be_schema_name() {
                 self.get_identifier_text()
             } else {
                 "B".to_string()
@@ -1381,7 +1381,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_property_pair(&mut self) -> Result<(String, Expression)> {
-        let key = self.expect_identifier()?;
+        let key = self.expect_schema_name()?;
         self.expect(TokenKind::Colon)?;
         let value = self.parse_expression()?;
         Ok((key, value))
@@ -1715,8 +1715,21 @@ impl<'a> Parser<'a> {
             match self.current.kind {
                 TokenKind::Dot => {
                     self.advance();
-                    let property = self.expect_identifier()?;
+                    let property = self.expect_schema_name()?;
                     self.link_chain()?;
+                    // `name.name(` is a call in a namespace of functions
+                    // (`point.distance(a, b)`): Cypher has no methods. Its
+                    // arguments nest one level deeper, as any call's.
+                    if self.current.kind == TokenKind::LParen
+                        && let Expression::Variable(namespace) = &expr
+                    {
+                        let name = format!("{namespace}.{property}");
+                        self.enter_nesting()?;
+                        let call = self.parse_function_call(name);
+                        self.exit_nesting();
+                        expr = call?;
+                        continue;
+                    }
                     expr = Expression::PropertyAccess {
                         base: Box::new(expr),
                         property,
@@ -1773,7 +1786,7 @@ impl<'a> Parser<'a> {
                     let mut combined: Option<Expression> = None;
                     while self.current.kind == TokenKind::Colon {
                         self.advance();
-                        let label = self.expect_identifier()?;
+                        let label = self.expect_schema_name()?;
                         self.link_chain()?;
                         let check = Expression::FunctionCall {
                             name: "hasLabel".to_string(),
@@ -1803,7 +1816,8 @@ impl<'a> Parser<'a> {
 
     /// Parses `( ... )` at the start of an expression. A pattern with a
     /// relationship, `(d)-[:T]->()`, is a pattern predicate: true when it has
-    /// a match, like EXISTS { MATCH (d)-[:T]->() }. Anything else in
+    /// a match, like EXISTS { MATCH (d)-[:T]->() } (see
+    /// [`Expression::PatternPredicate`]). Anything else in
     /// parentheses, including a lone `(n)`, is an expression, which nests one
     /// level deeper.
     fn parse_parenthesized_expression(&mut self) -> Result<Expression> {
@@ -1816,13 +1830,7 @@ impl<'a> Parser<'a> {
         self.definite_error = false;
         match self.parse_pattern() {
             Ok(pattern @ Pattern::Path(_)) => {
-                return Ok(Expression::Exists(Box::new(Query {
-                    clauses: vec![Clause::Match(MatchClause {
-                        patterns: vec![pattern],
-                        span: None,
-                    })],
-                    span: None,
-                })));
+                return Ok(Expression::PatternPredicate(Box::new(pattern)));
             }
             Err(error) if self.definite_error => return Err(error),
             _ => {}
@@ -1956,17 +1964,10 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrace)?;
         let mut pairs = Vec::new();
         if self.current.kind != TokenKind::RBrace {
-            let key = self.expect_identifier()?;
-            self.expect(TokenKind::Colon)?;
-            let value = self.parse_expression()?;
-            pairs.push((key, value));
-
+            pairs.push(self.parse_property_pair()?);
             while self.current.kind == TokenKind::Comma {
                 self.advance();
-                let key = self.expect_identifier()?;
-                self.expect(TokenKind::Colon)?;
-                let value = self.parse_expression()?;
-                pairs.push((key, value));
+                pairs.push(self.parse_property_pair()?);
             }
         }
         self.expect(TokenKind::RBrace)?;
@@ -2133,29 +2134,27 @@ impl<'a> Parser<'a> {
                         self.previous.clone(),
                     );
                     self.advance(); // consume (
-                    if self.can_be_identifier() {
-                        let accumulator = self.get_identifier_text();
-                        self.advance();
-                        if self.current.kind == TokenKind::Eq {
-                            self.advance(); // consume =
-                            let initial = self.parse_expression()?;
-                            if self.current.kind == TokenKind::Comma {
-                                self.advance(); // consume ,
-                                let variable = self.get_identifier_text();
-                                self.advance();
-                                self.expect(TokenKind::In)?;
-                                let list = self.parse_expression()?;
-                                self.expect(TokenKind::Pipe)?;
-                                let expression = self.parse_expression()?;
-                                self.expect(TokenKind::RParen)?;
-                                return Ok(Expression::Reduce {
-                                    accumulator,
-                                    initial: Box::new(initial),
-                                    variable,
-                                    list: Box::new(list),
-                                    expression: Box::new(expression),
-                                });
-                            }
+                    if self.can_be_schema_name() && self.peek_kind() == TokenKind::Eq {
+                        let accumulator = self.expect_identifier()?;
+                        self.advance(); // consume =
+                        let initial = self.parse_expression()?;
+                        if self.current.kind == TokenKind::Comma {
+                            self.advance(); // consume ,
+                            // Any word, as up to 0.6.3: the `IN` after it ends the name.
+                            let variable = self.get_identifier_text();
+                            self.advance();
+                            self.expect(TokenKind::In)?;
+                            let list = self.parse_expression()?;
+                            self.expect(TokenKind::Pipe)?;
+                            let expression = self.parse_expression()?;
+                            self.expect(TokenKind::RParen)?;
+                            return Ok(Expression::Reduce {
+                                accumulator,
+                                initial: Box::new(initial),
+                                variable,
+                                list: Box::new(list),
+                                expression: Box::new(expression),
+                            });
                         }
                     }
                     // Not valid reduce syntax, restore and fall through
@@ -2179,14 +2178,14 @@ impl<'a> Parser<'a> {
                                 if self.current.kind == TokenKind::Star {
                                     self.advance();
                                     entries.push(MapProjectionEntry::AllProperties);
-                                } else if self.can_be_identifier() {
+                                } else if self.can_be_schema_name() {
                                     let prop = self.get_identifier_text();
                                     self.advance();
                                     entries.push(MapProjectionEntry::PropertySelector(prop));
                                 } else {
                                     break;
                                 }
-                            } else if self.can_be_identifier() {
+                            } else if self.can_be_schema_name() {
                                 let key = self.get_identifier_text();
                                 self.advance();
                                 self.expect(TokenKind::Colon)?;
@@ -2238,6 +2237,9 @@ impl<'a> Parser<'a> {
                 } else {
                     self.parse_aggregate_function("count")
                 }
+            }
+            _ if self.can_be_schema_name() => {
+                Err(self.error(&format!("Expected expression: {}", self.reserved_word())))
             }
             _ => Err(self.error("Expected expression")),
         }
@@ -2351,9 +2353,21 @@ impl<'a> Parser<'a> {
             let text = self.get_identifier_text();
             self.advance();
             Ok(text)
+        } else if self.can_be_schema_name() {
+            Err(self.error(&self.reserved_word()))
         } else {
             Err(self.error("Expected identifier"))
         }
+    }
+
+    /// What an error says of the current token, a reserved word where a
+    /// variable, an alias or a parameter's name belongs (openCypher's
+    /// `SymbolicName`).
+    fn reserved_word(&self) -> String {
+        format!(
+            "`{}` is a reserved word; write it in backticks to use it as a name",
+            self.current.text
+        )
     }
 
     /// Check if the current token can be used as an identifier.
@@ -2383,6 +2397,29 @@ impl<'a> Parser<'a> {
                 | TokenKind::Skip
                 | TokenKind::Limit
         )
+    }
+
+    /// Parses a schema name: a label, a relationship type, a property key or a
+    /// map key. openCypher's `SchemaName` takes a reserved word as it takes a
+    /// name.
+    fn expect_schema_name(&mut self) -> Result<String> {
+        if self.can_be_schema_name() {
+            let text = self.get_identifier_text();
+            self.advance();
+            Ok(text)
+        } else {
+            Err(self.error("Expected identifier"))
+        }
+    }
+
+    /// Whether the current token is a schema name: a quoted name or a word,
+    /// as every keyword is and no other token.
+    fn can_be_schema_name(&self) -> bool {
+        self.current.kind == TokenKind::QuotedIdentifier
+            || self
+                .current
+                .text
+                .starts_with(|first: char| first.is_alphabetic() || first == '_')
     }
 
     /// Get the text of the current token as an identifier: a quoted one
@@ -2507,7 +2544,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen)?;
         let _var = self.expect_identifier()?;
         self.expect(TokenKind::Colon)?;
-        let label = self.expect_identifier()?;
+        let label = self.expect_schema_name()?;
         self.expect(TokenKind::RParen)?;
 
         self.expect_contextual("ON")?;
@@ -2516,7 +2553,7 @@ impl<'a> Parser<'a> {
         loop {
             let _prop_var = self.expect_identifier()?;
             self.expect(TokenKind::Dot)?;
-            properties.push(self.expect_identifier()?);
+            properties.push(self.expect_schema_name()?);
             if self.current.kind != TokenKind::Comma {
                 break;
             }
@@ -2569,7 +2606,7 @@ impl<'a> Parser<'a> {
             self.advance();
             while self.current.kind != TokenKind::RBrace {
                 let name = self
-                    .expect_identifier()
+                    .expect_schema_name()
                     .map_err(|_| self.error("Expected option name"))?;
                 self.expect(TokenKind::Colon)?;
                 let value = index_option_value(self.parse_expression()?);
@@ -2597,7 +2634,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen)?;
         let var = self.expect_identifier()?;
         self.expect(TokenKind::Colon)?;
-        let label = self.expect_identifier()?;
+        let label = self.expect_schema_name()?;
         self.expect(TokenKind::RParen)?;
 
         self.expect_contextual("REQUIRE")?;
@@ -2618,7 +2655,7 @@ impl<'a> Parser<'a> {
                 self.advance(); // skip var
                 self.advance(); // skip dot
             }
-            properties.push(self.expect_identifier()?);
+            properties.push(self.expect_schema_name()?);
             if self.current.kind != TokenKind::Comma {
                 break;
             }
@@ -2876,7 +2913,7 @@ impl<'a> Parser<'a> {
 
         // Parse the node label: :Label
         self.expect(TokenKind::Colon)?;
-        let label = self.expect_identifier()?;
+        let label = self.expect_schema_name()?;
 
         // Parse optional properties: { prop TYPE [NOT NULL], ... }
         let properties = if self.current.kind == TokenKind::LBrace {
@@ -2943,7 +2980,7 @@ impl<'a> Parser<'a> {
         // Parse edge type: [:TYPE { props }]
         self.expect(TokenKind::LBracket)?;
         self.expect(TokenKind::Colon)?;
-        let edge_label = self.expect_identifier()?;
+        let edge_label = self.expect_schema_name()?;
 
         let edge_props = if self.current.kind == TokenKind::LBrace {
             self.parse_inline_property_defs()?
@@ -2963,7 +3000,7 @@ impl<'a> Parser<'a> {
         // Parse target node: (:Label)
         self.expect(TokenKind::LParen)?;
         self.expect(TokenKind::Colon)?;
-        let target_label = self.expect_identifier()?;
+        let target_label = self.expect_schema_name()?;
         self.expect(TokenKind::RParen)?;
 
         let (src_types, tgt_types) = if is_outgoing {
@@ -3060,7 +3097,7 @@ impl<'a> Parser<'a> {
         let mut props = Vec::new();
 
         while self.current.kind != TokenKind::RBrace && self.current.kind != TokenKind::Eof {
-            let prop_name = self.expect_identifier()?;
+            let prop_name = self.expect_schema_name()?;
 
             // Support both `prop TYPE` and `prop :: TYPE` syntax
             if self.current.kind == TokenKind::Colon && self.peek_kind() == TokenKind::Colon {
@@ -3182,6 +3219,289 @@ mod tests {
             "Expected parse error for: {}",
             query
         );
+    }
+
+    // ==================== Schema names ====================
+
+    /// openCypher 9's `ReservedWord`s, and the words this parser keeps besides.
+    const RESERVED: [&str; 55] = [
+        "ALL",
+        "ASC",
+        "ASCENDING",
+        "BY",
+        "CREATE",
+        "DELETE",
+        "DESC",
+        "DESCENDING",
+        "DETACH",
+        "EXISTS",
+        "LIMIT",
+        "MATCH",
+        "MERGE",
+        "ON",
+        "OPTIONAL",
+        "ORDER",
+        "REMOVE",
+        "RETURN",
+        "SET",
+        "SKIP",
+        "WHERE",
+        "WITH",
+        "UNION",
+        "UNWIND",
+        "AND",
+        "AS",
+        "CONTAINS",
+        "DISTINCT",
+        "ENDS",
+        "IN",
+        "IS",
+        "NOT",
+        "OR",
+        "STARTS",
+        "XOR",
+        "FALSE",
+        "TRUE",
+        "NULL",
+        "CONSTRAINT",
+        "DO",
+        "FOR",
+        "REQUIRE",
+        "UNIQUE",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "END",
+        "MANDATORY",
+        "SCALAR",
+        "OF",
+        "ADD",
+        "DROP",
+        "CALL",
+        "YIELD",
+    ];
+
+    /// Every place openCypher takes a `SchemaName`, and those of the DDL: a
+    /// label, a relationship type, a property key or a map key, as `@`.
+    const SCHEMA_NAMES: [&str; 26] = [
+        "MATCH (n:@) RETURN n",
+        "MATCH (n:Person:@ {age: 19}) RETURN n",
+        "MATCH (:@)-[:KNOWS]->(:@) RETURN 1",
+        "CREATE (a)-[:@]->(a)",
+        "MATCH (a)-[r:@|KNOWS|:@*1..3]->(b) RETURN r",
+        "CREATE (:Person {@: 1, name: 'Alix', @: 2})",
+        "MATCH ()-[r:KNOWS {@: 1}]->() RETURN r",
+        "MERGE (n:@ {@: 1}) ON CREATE SET n.@ = 1 ON MATCH SET n:@ RETURN n",
+        "MATCH (n) SET n.@ = 1, n:Person:@, n += {@: 2}, n = {@: 3}",
+        "MATCH (n) REMOVE n.@, n:@:Person",
+        "MATCH (n) WHERE n:@ AND n.@ = 1 OR n:Person:@ RETURN n.@ AS x ORDER BY n.@ DESC",
+        "MATCH (n) RETURN CASE WHEN n:@ THEN n.@ ELSE n.@ END",
+        "MATCH (n) RETURN n.@.@ + n.@[0], count(n.@)",
+        "MATCH (n) RETURN [m IN collect(n) WHERE m.@ > 1 | m.@]",
+        "MATCH (n) RETURN [(n)-[:@]->(m:@) WHERE m.@ = 1 | m.@]",
+        "MATCH (n) WHERE EXISTS { MATCH (n)-[:@]->(:@) } RETURN n",
+        "MATCH (n) WHERE (n)-[:@]->(:@) RETURN n",
+        "MATCH p = shortestPath((a:@)-[:@*]->(b:@)) RETURN p",
+        "RETURN {@: 1, name: 2, @: {@: 3}} AS map",
+        "MATCH (n) RETURN n {.@, .name, .@, @: 1, city: n.@, .*}",
+        "UNWIND [{@: 1}] AS row RETURN row.@",
+        "CREATE INDEX FOR (n:@) ON (n.@, n.name, n.@)",
+        "CREATE CONSTRAINT one FOR (n:@) REQUIRE n.@ IS UNIQUE",
+        "CREATE CONSTRAINT two FOR (n:@) REQUIRE (n.@, n.name) IS NODE KEY",
+        "ALTER CURRENT GRAPH TYPE SET {(:@ {@ STRING NOT NULL, name :: STRING, @ :: INT64})}",
+        "ALTER CURRENT GRAPH TYPE SET {(:@)-[:@ {@ STRING}]->(:@)}",
+    ];
+
+    /// The reserved words no variable, alias or parameter may be. The others
+    /// may, which is more than openCypher allows.
+    const NO_VARIABLE: [&str; 28] = [
+        "MATCH", "OPTIONAL", "CREATE", "MERGE", "DELETE", "DETACH", "SET", "REMOVE", "RETURN",
+        "WHERE", "WITH", "UNION", "UNWIND", "AND", "AS", "DISTINCT", "IN", "IS", "NOT", "OR",
+        "XOR", "FALSE", "TRUE", "NULL", "CASE", "WHEN", "THEN", "ELSE",
+    ];
+
+    /// Every place of a variable, an alias or a parameter's name, as `@`.
+    const VARIABLES: [&str; 17] = [
+        "MATCH (@) RETURN 1",
+        "MATCH (@:Person {age: 19}) RETURN 1",
+        "CREATE (:Person)-[:KNOWS]->(@ {age: 19})",
+        "MATCH ()-[@]->() RETURN 1",
+        "MATCH ()-[@:KNOWS]->() RETURN 1",
+        "MATCH ()<-[@:KNOWS*1..2 {since: 1}]-() RETURN 1",
+        "MATCH ()-[@ WHERE 1 = 1]->() RETURN 1",
+        "MATCH @ = ()-->() RETURN 1",
+        "RETURN 1 AS @",
+        "WITH 1 AS @ RETURN 1",
+        "UNWIND [1] AS @ RETURN 1",
+        "MATCH (n) SET @.age = 1",
+        "MATCH (n) SET @:Person",
+        "MATCH (n) REMOVE @.age",
+        "MATCH (n) FOREACH (@ IN [1] | SET n.age = 1)",
+        "CALL db.labels() YIELD label AS @ RETURN 1",
+        "RETURN $@",
+    ];
+
+    /// Every place of a variable an expression reads or names; `NOT`, `CASE`
+    /// and the literals start an expression of their own there.
+    const READ_VARIABLES: [&str; 7] = [
+        "RETURN @",
+        "MATCH (n) WHERE @.age = 1 RETURN 1",
+        "MATCH (n) DELETE @",
+        "RETURN [@ IN [1] | 1]",
+        "RETURN any(@ IN [1] WHERE 1 = 1)",
+        "RETURN reduce(@ = 0, x IN [1] | 1)",
+        "MATCH (n) RETURN 1 ORDER BY @",
+    ];
+
+    /// `word` in upper, lower and mixed case.
+    fn spellings(word: &str) -> [String; 3] {
+        let lower = word.to_lowercase();
+        let mixed = format!("{}{}", &word[..1], &lower[1..]);
+        [word.to_string(), lower, mixed]
+    }
+
+    /// A reserved word that is no variable is refused as one, with an error
+    /// that names it as written and says what to do; in backticks it is one.
+    #[test]
+    fn a_reserved_word_as_a_variable_says_to_quote_it() {
+        for word in NO_VARIABLE {
+            let starts_an_expression = ["NOT", "CASE", "FALSE", "TRUE", "NULL"].contains(&word);
+            for spelled in spellings(word) {
+                for query in VARIABLES
+                    .iter()
+                    .chain(READ_VARIABLES.iter().filter(|_| !starts_an_expression))
+                {
+                    // The keyword, at the start of a RETURN or of a function's argument.
+                    if word == "DISTINCT" && (*query == "RETURN @" || query.contains("any(@")) {
+                        continue;
+                    }
+                    let refused = query.replace('@', &spelled);
+                    let error = Parser::new(&refused).parse().unwrap_err().to_string();
+                    assert!(
+                        error.contains(&format!(
+                            "`{spelled}` is a reserved word; write it in backticks to use it as a \
+                             name"
+                        )),
+                        "{refused}: {error}"
+                    );
+                    parse_ok(&query.replace('@', &format!("`{spelled}`")));
+                }
+            }
+        }
+    }
+
+    /// The reserved words taken as variables up to 0.6.3 still are.
+    #[test]
+    fn the_other_reserved_words_stay_variables() {
+        let kept: Vec<&str> = RESERVED
+            .into_iter()
+            .filter(|word| !NO_VARIABLE.contains(word))
+            .collect();
+        assert_eq!(kept.len(), 27, "the 25 of openCypher, CALL and YIELD");
+        for word in kept {
+            for spelled in spellings(word) {
+                for query in VARIABLES {
+                    parse_ok(&query.replace('@', &spelled));
+                }
+            }
+        }
+    }
+
+    /// The element of a reduce may be any word, as up to 0.6.3; its body names a
+    /// word that is no variable in backticks.
+    #[test]
+    fn the_element_of_a_reduce_is_any_word() {
+        for word in RESERVED {
+            for spelled in spellings(word) {
+                let plain = "q".repeat(word.len());
+                let query = "RETURN reduce(a = 0, @ IN [1, 2] | a + `@`)";
+                assert_eq!(
+                    format!("{:?}", parse_ok(&query.replace('@', &spelled))),
+                    format!("{:?}", parse_ok(&query.replace('@', &plain)))
+                        .replace(&plain, &spelled),
+                    "{spelled}"
+                );
+            }
+        }
+    }
+
+    /// The keywords of a CASE around names that are the same words.
+    #[test]
+    fn a_case_reads_reserved_words_as_names_where_names_belong() {
+        let plain = parse_ok("MATCH (n) RETURN CASE WHEN n:Abcd THEN n.abcd ELSE n.abc END");
+        let words = parse_ok("MATCH (n) RETURN CASE WHEN n:THEN THEN n.then ELSE n.end END");
+        assert_eq!(
+            format!("{words:?}"),
+            format!("{plain:?}")
+                .replace("Abcd", "THEN")
+                .replace("abcd", "then")
+                .replace("abc", "end")
+        );
+    }
+
+    /// A condition inside a relationship's brackets stays one, without a
+    /// variable before it too.
+    #[test]
+    fn an_inline_where_is_no_variable() {
+        parse_ok("MATCH ()-[WHERE 1 = 1]->() RETURN 1");
+        parse_ok("MATCH ()-[WHERE {a: 1}.a = 1]->() RETURN 1");
+        parse_ok("MATCH ()-[:KNOWS WHERE 1 = 1]->() RETURN 1");
+    }
+
+    /// A reserved word parses in every one of these places as a plain name of
+    /// its length does, spelled as written.
+    #[test]
+    fn a_reserved_word_is_a_name_in_every_schema_name_position() {
+        for word in RESERVED {
+            for word in spellings(word) {
+                let plain = "Q".repeat(word.len());
+                for query in SCHEMA_NAMES {
+                    let expected = format!("{:?}", parse_ok(&query.replace('@', &plain)));
+                    let query = query.replace('@', &word);
+                    assert_eq!(
+                        format!("{:?}", parse_ok(&query)),
+                        expected.replace(&plain, &word),
+                        "{query}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The error that names the two ways to write a second type names it as
+    /// written, a reserved word too.
+    #[test]
+    fn a_second_relationship_type_is_named_when_it_is_a_reserved_word() {
+        let error = Parser::new("MATCH ()-[:WHEN:THEN]->() RETURN 1")
+            .parse()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(":`WHEN:THEN`") && error.contains(":WHEN|THEN"),
+            "{error}"
+        );
+    }
+
+    /// No name follows: an error, and a word where the grammar wants a
+    /// keyword stays one.
+    #[test]
+    fn a_missing_schema_name_is_an_error() {
+        for query in [
+            "MATCH (n:) RETURN n",
+            "MATCH (n:1) RETURN n",
+            "MATCH (n:'Person') RETURN n",
+            "MATCH ()-[:]->() RETURN 1",
+            "MATCH (n) RETURN n.",
+            "MATCH (n) RETURN n.1a",
+            "RETURN {: 1}",
+            "RETURN {$a: 1}",
+            "MATCH (n) SET n. = 1",
+            "MATCH (n) REMOVE n.",
+            "MATCH (n:WHERE WHERE) RETURN n",
+        ] {
+            parse_err(query);
+        }
     }
 
     // ==================== MATCH Clause Tests ====================
@@ -4081,6 +4401,63 @@ mod tests {
         {
             assert!(*distinct);
         }
+    }
+
+    /// The expression of `RETURN`'s one item.
+    fn returned(query: &str) -> Expression {
+        let Statement::Query(Query { mut clauses, .. }) = parse_ok(query) else {
+            panic!("{query} is no query");
+        };
+        let Some(Clause::Return(ReturnClause {
+            items: ReturnItems::Explicit(mut items),
+            ..
+        })) = clauses.pop()
+        else {
+            panic!("{query} returns no items");
+        };
+        items.pop().expect(query).expression
+    }
+
+    #[test]
+    fn a_dotted_name_before_parentheses_is_a_call() {
+        for (query, expected, count) in [
+            ("RETURN point.distance(a, b)", "point.distance", 2),
+            ("RETURN point . withinBBox (p, a, b)", "point.withinBBox", 3),
+            ("RETURN `point`.`distance`()", "point.distance", 0),
+        ] {
+            let call = returned(query);
+            let Expression::FunctionCall { name, args, .. } = &call else {
+                panic!("{query}: {call:?}");
+            };
+            assert_eq!((name.as_str(), args.len()), (expected, count), "{query}");
+        }
+        // What follows reads the call's value; without parentheses a dotted
+        // name is a property.
+        assert!(matches!(
+            returned("RETURN point.of(a).x"),
+            Expression::PropertyAccess { base, property }
+                if property == "x" && matches!(*base, Expression::FunctionCall { .. })
+        ));
+        assert!(matches!(
+            returned("RETURN point.distance"),
+            Expression::PropertyAccess { base, .. } if matches!(*base, Expression::Variable(_))
+        ));
+        // One namespace, and only of a name.
+        for query in [
+            "RETURN n.loc.distance(a)",
+            "RETURN f(a).distance(b)",
+            "RETURN [a].distance(b)",
+        ] {
+            assert!(Parser::new(query).parse().is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn nested_dotted_calls_hit_the_nesting_limit() {
+        let nested =
+            |depth: usize| format!("RETURN {}1{}", "point.of(".repeat(depth), ")".repeat(depth));
+        assert!(Parser::new(&nested(20)).parse().is_ok());
+        assert!(Parser::new(&nested(20_000)).parse().is_err());
     }
 
     #[test]

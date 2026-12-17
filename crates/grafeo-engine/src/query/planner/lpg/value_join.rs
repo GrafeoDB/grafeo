@@ -102,8 +102,7 @@ pub(crate) fn writes_per_row(op: &LogicalOperator) -> bool {
         LogicalOperator::CreateNode(_)
         | LogicalOperator::CreateEdge(_)
         | LogicalOperator::Create(_)
-        | LogicalOperator::DeleteNode(_)
-        | LogicalOperator::DeleteEdge(_)
+        | LogicalOperator::Delete(_)
         | LogicalOperator::SetProperty(_)
         | LogicalOperator::AddLabel(_)
         | LogicalOperator::RemoveLabel(_) => op.children().into_iter().any(writes_per_row),
@@ -439,7 +438,7 @@ impl super::Planner {
         columns: &[String],
     ) -> Result<ExpressionPredicate> {
         Ok(ExpressionPredicate::new(
-            self.convert_expression(&predicate)?,
+            self.convert_predicate(&predicate)?,
             variable_columns(columns),
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),

@@ -17,13 +17,21 @@ pub trait FilterPredicate: Send + Sync {
     /// [`Predicate::evaluate`](crate::execution::operators::Predicate::evaluate)).
     fn evaluate(&self, chunk: &DataChunk, row: usize) -> Result<bool, OperatorError>;
 
-    /// Evaluate predicate for all rows, returning a selection vector.
+    /// Evaluate predicate for the chunk's selected rows, returning those
+    /// that pass.
     ///
     /// # Errors
     ///
     /// The first error of [`evaluate`](Self::evaluate).
     fn evaluate_batch(&self, chunk: &DataChunk) -> Result<SelectionVector, OperatorError> {
-        SelectionVector::try_from_predicate(chunk.len(), |i| self.evaluate(chunk, i))
+        // Grown from empty: a filter that keeps few rows holds few indices.
+        let mut selection = SelectionVector::new_empty();
+        for row in chunk.selected_indices() {
+            if self.evaluate(chunk, row)? {
+                selection.push(row);
+            }
+        }
+        Ok(selection)
     }
 }
 

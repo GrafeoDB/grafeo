@@ -145,8 +145,14 @@ fn a_hop_back_to_a_bound_node_looks_it_up() {
         );
         assert!(!explain(&without, query).contains("expand into"), "{query}");
         assert!(!explain(&plain, query).contains("expand into"), "{query}");
-        // The check stays: it answers for a row whose target is no node.
-        assert!(explain(&usual, query).contains(" Eq "), "{query}");
+        // The check stays: it answers for a row whose target is no node. A pattern's
+        // own check is typed, an equality the query writes stays one.
+        let plan = explain(&usual, query);
+        assert!(
+            plan.contains(" SameElement ") || plan.contains(" Eq "),
+            "{query}
+{plan}"
+        );
     }
 }
 

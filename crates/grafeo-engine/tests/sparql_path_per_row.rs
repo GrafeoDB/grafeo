@@ -370,7 +370,6 @@ fn named_graphs() -> GrafeoDB {
 /// FROM over two graphs is their merge, a set of triples: `e:s e:id "s"`,
 /// in both, is one triple, so the pair (s, c) is one solution.
 #[test]
-#[ignore = "FROM over two graphs returns a triple that is in both twice (0.6.0 too)"]
 fn from_two_graphs_counts_a_triple_in_both_once() {
     let db = named_graphs();
     let execute = |q: &str| db.execute_sparql(q);
@@ -390,6 +389,31 @@ fn from_two_graphs_counts_a_triple_in_both_once() {
         .unwrap(),
         ["s c"]
     );
+}
+
+/// The same for triples the transaction has not committed, in one of the graphs or in both.
+#[test]
+fn from_two_graphs_counts_a_pending_triple_in_both_once() {
+    let db = GrafeoDB::with_config(Config::in_memory().with_graph_model(GraphModel::Rdf)).unwrap();
+    let triple = |name: &str| format!("<http://e/{name}> <http://e/knows> <http://e/jules>");
+    let insert = |session: &grafeo_engine::session::Session, graph: &str, name: &str| {
+        session
+            .execute_sparql(&format!(
+                "INSERT DATA {{ GRAPH <http://e/{graph}> {{ {} }} }}",
+                triple(name)
+            ))
+            .unwrap();
+    };
+    let mut session = db.session();
+    insert(&session, "g1", "mia");
+    session.begin_transaction().unwrap();
+    insert(&session, "g2", "mia");
+    insert(&session, "g1", "vincent");
+    insert(&session, "g2", "vincent");
+    let rows = session
+        .execute_sparql("SELECT ?s FROM <http://e/g1> FROM <http://e/g2> WHERE { ?s ?p ?o }")
+        .unwrap();
+    assert_eq!(rows.row_count(), 2, "{:?}", rows.rows());
 }
 
 /// `?` (ZeroOrOnePath, SPARQL 1.1 sec 18.5): the zero-length pairs of every

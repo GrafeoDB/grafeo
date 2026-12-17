@@ -64,14 +64,14 @@ Per the standard, minimum conformance requires:
 | DROP GRAPH | Supported | With IF EXISTS |
 | CREATE GRAPH TYPE | Supported | Open/closed, node/edge type lists |
 | DROP GRAPH TYPE | Supported | With IF EXISTS |
-| CREATE NODE TYPE | Supported | With property definitions |
-| DROP NODE TYPE | Supported | |
-| CREATE EDGE TYPE | Supported | With property definitions |
-| DROP EDGE TYPE | Supported | |
-| ALTER NODE/EDGE/GRAPH TYPE | Supported | ADD/DROP property, ADD/DROP type |
-| CREATE INDEX | Supported | Property, text, vector, B-tree |
+| CREATE NODE TYPE | Supported | Extension: in ISO GQL node types live inside a graph type. With property definitions |
+| DROP NODE TYPE | Supported | Extension, as CREATE NODE TYPE |
+| CREATE EDGE TYPE | Supported | Extension: in ISO GQL edge types live inside a graph type. With property definitions |
+| DROP EDGE TYPE | Supported | Extension, as CREATE EDGE TYPE |
+| ALTER NODE/EDGE/GRAPH TYPE | Supported | Extension: ISO GQL has no ALTER statements. ADD/DROP property, ADD/DROP type |
+| CREATE INDEX | Supported | Extension: ISO GQL has no index statements. Property, text, vector; `USING BTREE` is refused until ordered indexes are available |
 | CREATE CONSTRAINT | Supported | Extension: ISO GQL has no constraint statements. UNIQUE, NOT NULL, NODE KEY, EXISTS (see [Constraints](schema.md#constraints)) |
-| CREATE PROCEDURE | Supported | Params, returns, GQL body |
+| CREATE PROCEDURE | Supported | Extension: ISO GQL has no statement that defines a procedure. Params, returns, GQL body |
 
 ### Session Management (Section 7)
 
@@ -169,7 +169,7 @@ Per the standard, minimum conformance requires:
 | Feature | Status | Notes |
 |---------|--------|-------|
 | DIFFERENT EDGES | Supported | |
-| REPEATABLE ELEMENTS | Supported | |
+| REPEATABLE ELEMENTS | Supported | The default in GQL and SQL/PGQ (ISO leaves the default to the implementation, ID086); Cypher matches each relationship at most once in a MATCH |
 | KEEP clause (per-pattern) | Supported | |
 
 ### Quantifiers (Section 16.11)
@@ -181,7 +181,7 @@ Per the standard, minimum conformance requires:
 | `{n}` fixed | Supported | Normalized to `{n,n}` |
 | `*` (0 or more) | Supported | Normalized to `{0,}` |
 | `+` (1 or more) | Supported | Normalized to `{1,}` |
-| `?` questioned | Supported | 0 or 1 hop |
+| `?` questioned | Supported | Zero or one edge, both |
 | Parenthesized quantified `((a)-[e]->(b)){2,5}` | Supported | A pattern of more than one edge needs an upper bound of at most 16 repetitions |
 | An unbounded quantifier without a mode or selector | Refused (`42001`), as section 16.4, syntax rule 14 requires | Needs `TRAIL`, `ACYCLIC`, `SIMPLE`, a selector or `DIFFERENT EDGES` (see [patterns](patterns.md#unbounded-quantifiers-need-a-mode-or-a-selector)) |
 

@@ -53,6 +53,15 @@ fn constant_in_list(list: &LogicalExpression) -> Option<(Arc<[Value]>, Option<In
 }
 
 impl super::Planner {
+    /// The condition of a filter. The node or edge it reads stays in it, so
+    /// no RETURN has to look for that reference (see [`Self::references`]).
+    pub(super) fn convert_predicate(&self, expr: &LogicalExpression) -> Result<FilterExpression> {
+        let references = self.references.get();
+        let predicate = self.convert_expression(expr);
+        self.references.set(references);
+        predicate
+    }
+
     /// Converts a logical expression to a filter expression.
     ///
     /// # Errors
@@ -64,7 +73,13 @@ impl super::Planner {
     pub(super) fn convert_expression(&self, expr: &LogicalExpression) -> Result<FilterExpression> {
         match expr {
             LogicalExpression::Literal(v) => Ok(FilterExpression::Literal(v.clone())),
-            LogicalExpression::Variable(name) => Ok(FilterExpression::Variable(name.clone())),
+            LogicalExpression::Variable(name) => {
+                // The evaluator gives a node or an edge as its reference.
+                if !self.scalar_columns.borrow().contains(name) {
+                    self.references.set(true);
+                }
+                Ok(FilterExpression::Variable(name.clone()))
+            }
             LogicalExpression::Property { variable, property } => Ok(FilterExpression::Property {
                 variable: variable.clone(),
                 property: property.clone(),
@@ -74,14 +89,12 @@ impl super::Planner {
                 // the query gives must be one.
                 check_pattern_match(*op, right)?;
                 let left_expr = self.convert_expression(left)?;
-                let right_expr = self.convert_expression(right)?;
                 let filter_op = convert_binary_op(*op)?;
                 if *op == BinaryOp::In
                     && let Some((items, set)) = constant_in_list(right)
                 {
                     return Ok(FilterExpression::InConstantList {
                         needle: Box::new(left_expr),
-                        list: Box::new(right_expr),
                         items,
                         set: set.map(Arc::new),
                     });
@@ -89,7 +102,7 @@ impl super::Planner {
                 Ok(FilterExpression::Binary {
                     left: Box::new(left_expr),
                     op: filter_op,
-                    right: Box::new(right_expr),
+                    right: Box::new(self.convert_expression(right)?),
                 })
             }
             LogicalExpression::Unary { op, operand } => {

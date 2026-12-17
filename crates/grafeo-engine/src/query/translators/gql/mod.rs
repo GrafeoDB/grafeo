@@ -11,7 +11,7 @@ mod sort;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    CallImports, GeneratedNames, build_left_join_with_predicates, call_imports,
+    CallImports, GeneratedNames, add_write_clause, build_left_join_with_predicates, call_imports,
     check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, expand_subquery_return_star,
     flatten_and_conjuncts, has_all_labels, is_aggregate_function, is_binary_set_function,
@@ -20,13 +20,13 @@ use super::common::{
 };
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
-    CallProcedureOp, Callee, CountExpr, CreateElement, CreateOp, DeleteNodeOp, EntityKind,
+    CallProcedureOp, Callee, CountExpr, CreateElement, CreateOp, DeleteOp, DistinctOp, EntityKind,
     ExceptOp, ExpandDirection, ExpandOp, HorizontalAggregateOp, IntersectOp, JoinCondition, JoinOp,
-    JoinType, LeftJoinOp, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator,
-    LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, NullsOrdering, OtherwiseOp,
-    ParameterScanOp, PathMode, ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem,
-    ReturnOp, SetPropertyOp, ShortestPathCondition, ShortestPathOp, ShortestPathStep, SortKey,
-    SortOrder, UnaryOp, UnionOp, UnwindOp,
+    JoinType, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator, LogicalPlan,
+    MapProjectionEntry, MergeOp, NodeScanOp, NullsOrdering, OtherwiseOp, ParameterScanOp, PathMode,
+    ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem, ReturnOp, SetPropertyOp,
+    ShortestPathCondition, ShortestPathOp, ShortestPathStep, SortKey, SortOrder, UnaryOp, UnionOp,
+    UnwindOp,
 };
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
@@ -596,8 +596,7 @@ impl GraphPatternTranslator {
     ) -> Result<LogicalOperator> {
         let mut plan = self.0.translate_match(first)?;
         for clause in optional {
-            let right = self.0.translate_match(clause)?;
-            plan = optional_join(plan, right, None);
+            plan = self.0.translate_optional_match(clause, plan)?;
         }
         Ok(plan)
     }
@@ -816,20 +815,13 @@ impl GqlTranslator {
                             // OPTIONAL MATCH as the first clause: left join with
                             // an implicit unit table so unmatched patterns produce
                             // a single row of NULLs instead of zero rows.
-                            let match_plan = self.translate_match(match_clause)?;
-                            plan = optional_join(
-                                LogicalOperator::Empty,
-                                match_plan,
-                                self.call_scope.borrow().as_ref(),
-                            );
+                            plan = self.translate_optional_match(match_clause, plan)?;
                         } else if matches!(plan, LogicalOperator::Empty) {
                             // No prior input: standard MATCH
                             plan = self.translate_match(match_clause)?;
                         } else if match_clause.optional {
                             // OPTIONAL MATCH: left join (prior vars on left, match on right)
-                            let match_plan = self.translate_match(match_clause)?;
-                            plan =
-                                optional_join(plan, match_plan, self.call_scope.borrow().as_ref());
+                            plan = self.translate_optional_match(match_clause, plan)?;
                         } else {
                             // Non-optional MATCH after prior clauses (UNWIND, etc.)
                             // Pass current plan as input so the MATCH's NodeScan creates
@@ -860,43 +852,21 @@ impl GqlTranslator {
                         });
                     }
                     ast::QueryClause::Create(create_clause) => {
-                        plan = self.translate_insert(&create_clause.patterns, plan)?;
+                        plan = add_write_clause(plan, |plan| {
+                            self.translate_insert(&create_clause.patterns, plan)
+                        })?;
                     }
                     ast::QueryClause::Delete(delete_clause) => {
-                        plan = self.translate_delete_targets(
-                            &delete_clause.targets,
-                            delete_clause.detach,
-                            plan,
-                        )?;
+                        plan = add_write_clause(plan, |plan| {
+                            self.translate_delete_targets(
+                                &delete_clause.targets,
+                                delete_clause.detach,
+                                plan,
+                            )
+                        })?;
                     }
                     ast::QueryClause::Set(set_clause) => {
-                        for assignment in &set_clause.assignments {
-                            let value = self.translate_expression(&assignment.value)?;
-                            plan = push_set_property(
-                                plan,
-                                &assignment.variable,
-                                assignment.property.clone(),
-                                value,
-                                false,
-                            );
-                        }
-                        for map_assign in &set_clause.map_assignments {
-                            let value = self.translate_expression(&map_assign.map_expr)?;
-                            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                                variable: map_assign.variable.clone(),
-                                properties: vec![("*".to_string(), value)],
-                                replace: map_assign.replace,
-                                is_edge: false,
-                                input: Box::new(plan),
-                            });
-                        }
-                        for label_op in &set_clause.label_operations {
-                            plan = LogicalOperator::AddLabel(AddLabelOp {
-                                variable: label_op.variable.clone(),
-                                labels: label_op.labels.clone(),
-                                input: Box::new(plan),
-                            });
-                        }
+                        plan = add_write_clause(plan, |plan| self.apply_set(plan, set_clause))?;
                     }
                     ast::QueryClause::Merge(merge_clause) => {
                         plan = self.translate_merge(merge_clause, plan)?;
@@ -919,7 +889,9 @@ impl GqlTranslator {
                         }
                     }
                     ast::QueryClause::Remove(remove_clause) => {
-                        plan = Self::apply_remove(plan, remove_clause);
+                        plan = add_write_clause(plan, |plan| {
+                            Ok(Self::apply_remove(plan, remove_clause))
+                        })?;
                     }
                     ast::QueryClause::With(with_clause) => {
                         plan = self.apply_with(plan, with_clause)?;
@@ -989,17 +961,13 @@ impl GqlTranslator {
         } else {
             // Legacy path: process MATCH, then UNWIND, then MERGE separately
             for match_clause in &query.match_clauses {
+                if match_clause.optional {
+                    plan = self.translate_optional_match(match_clause, plan)?;
+                    continue;
+                }
                 let match_plan = self.translate_match(match_clause)?;
-                if matches!(plan, LogicalOperator::Empty) && match_clause.optional {
-                    plan = optional_join(
-                        LogicalOperator::Empty,
-                        match_plan,
-                        self.call_scope.borrow().as_ref(),
-                    );
-                } else if matches!(plan, LogicalOperator::Empty) {
+                if matches!(plan, LogicalOperator::Empty) {
                     plan = match_plan;
-                } else if match_clause.optional {
-                    plan = optional_join(plan, match_plan, self.call_scope.borrow().as_ref());
                 } else {
                     plan = LogicalOperator::Join(JoinOp {
                         left: Box::new(plan),
@@ -1037,33 +1005,7 @@ impl GqlTranslator {
         // When ordered_clauses is used, these are already processed above.
         if query.ordered_clauses.is_empty() {
             for set_clause in &query.set_clauses {
-                for assignment in &set_clause.assignments {
-                    let value = self.translate_expression(&assignment.value)?;
-                    plan = push_set_property(
-                        plan,
-                        &assignment.variable,
-                        assignment.property.clone(),
-                        value,
-                        false,
-                    );
-                }
-                for map_assign in &set_clause.map_assignments {
-                    let value = self.translate_expression(&map_assign.map_expr)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: map_assign.variable.clone(),
-                        properties: vec![("*".to_string(), value)],
-                        replace: map_assign.replace,
-                        is_edge: false,
-                        input: Box::new(plan),
-                    });
-                }
-                for label_op in &set_clause.label_operations {
-                    plan = LogicalOperator::AddLabel(AddLabelOp {
-                        variable: label_op.variable.clone(),
-                        labels: label_op.labels.clone(),
-                        input: Box::new(plan),
-                    });
-                }
+                plan = self.apply_set(plan, set_clause)?;
             }
 
             for create_clause in &query.create_clauses {
@@ -1444,25 +1386,55 @@ impl GqlTranslator {
         Ok(scalar(values_name, LogicalExpression::List(values), body))
     }
 
-    /// Extracts all named variables from a GQL AST pattern.
+    /// The variables a pattern names.
     fn pattern_variables(pattern: &ast::Pattern) -> HashSet<String> {
-        let mut vars = HashSet::new();
+        let mut names = HashSet::new();
+        Self::each_pattern_variable(pattern, &mut |name, _| {
+            names.insert(name.clone());
+        });
+        names
+    }
+
+    /// The variables a pattern names, in its order, one it names twice twice.
+    fn ordered_pattern_variables(pattern: &ast::Pattern) -> Vec<String> {
+        let mut names = Vec::new();
+        Self::each_pattern_variable(pattern, &mut |name, _| names.push(name.clone()));
+        names
+    }
+
+    /// The variables a pattern names, in its order, each with what it names:
+    /// a node, an edge or (`None`) a path.
+    fn pattern_variable_kinds(pattern: &ast::Pattern) -> Vec<(String, Option<EntityKind>)> {
+        let mut kinds = Vec::new();
+        Self::each_pattern_variable(pattern, &mut |name, kind| {
+            kinds.push((name.clone(), kind));
+        });
+        kinds
+    }
+
+    /// Calls `found` with each variable a pattern names, in its order, and what
+    /// it names: a node, an edge or (`None`) a path.
+    fn each_pattern_variable(
+        pattern: &ast::Pattern,
+        found: &mut impl FnMut(&String, Option<EntityKind>),
+    ) {
+        const NODE: Option<EntityKind> = Some(EntityKind::Node);
         match pattern {
             ast::Pattern::Node(node) => {
-                if let Some(v) = &node.variable {
-                    vars.insert(v.clone());
+                if let Some(name) = &node.variable {
+                    found(name, NODE);
                 }
             }
             ast::Pattern::Path(path) => {
-                if let Some(v) = &path.source.variable {
-                    vars.insert(v.clone());
+                if let Some(name) = &path.source.variable {
+                    found(name, NODE);
                 }
                 for edge in &path.edges {
-                    if let Some(v) = &edge.variable {
-                        vars.insert(v.clone());
+                    if let Some(name) = &edge.variable {
+                        found(name, Some(EntityKind::Edge));
                     }
-                    if let Some(v) = &edge.target.variable {
-                        vars.insert(v.clone());
+                    if let Some(name) = &edge.target.variable {
+                        found(name, NODE);
                     }
                 }
             }
@@ -1472,19 +1444,69 @@ impl GqlTranslator {
                 anchors,
                 ..
             } => {
-                if let Some(v) = subpath_var {
-                    vars.insert(v.clone());
+                if let Some(name) = subpath_var {
+                    found(name, None);
                 }
-                vars.extend(anchors.variables().cloned());
-                vars.extend(Self::pattern_variables(pattern));
+                for name in anchors.variables() {
+                    found(name, NODE);
+                }
+                Self::each_pattern_variable(pattern, found);
             }
             ast::Pattern::Union(patterns) | ast::Pattern::MultisetUnion(patterns) => {
-                for p in patterns {
-                    vars.extend(Self::pattern_variables(p));
+                for side in patterns {
+                    Self::each_pattern_variable(side, found);
                 }
             }
         }
-        vars
+    }
+
+    /// Refuses a name that is a node on one side of a pattern union and an
+    /// edge on another, as two parts of one pattern do (ISO/IEC 39075:2024
+    /// 16.4).
+    fn check_one_kind_per_name(sides: &[ast::Pattern]) -> Result<()> {
+        let mut kinds: HashMap<String, EntityKind> = HashMap::new();
+        for (name, kind) in sides.iter().flat_map(Self::pattern_variable_kinds) {
+            let Some(kind) = kind else { continue };
+            let conflict = match (*kinds.entry(name.clone()).or_insert(kind), kind) {
+                (EntityKind::Node, EntityKind::Edge) => "is a node, so it cannot also be an edge",
+                (EntityKind::Edge, EntityKind::Node) => "is an edge, so it cannot also be a node",
+                _ => continue,
+            };
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!("Variable '{name}' {conflict}"),
+            )));
+        }
+        Ok(())
+    }
+
+    /// The variables that are lists outside the pattern, one item for each
+    /// repetition (group variables, ISO/IEC 39075:2024 16.7).
+    fn list_variables(pattern: &ast::Pattern) -> HashSet<String> {
+        match pattern {
+            ast::Pattern::Node(_) => HashSet::new(),
+            ast::Pattern::Path(path) => path
+                .edges
+                .iter()
+                .filter(|edge| edge.min_hops.is_some() || edge.max_hops.is_some())
+                .filter_map(|edge| edge.variable.clone())
+                .collect(),
+            ast::Pattern::Quantified {
+                pattern, anchors, ..
+            } => match pattern.as_ref() {
+                ast::Pattern::Path(path) if path.edges.len() == 1 => {
+                    path.edges[0].variable.iter().cloned().collect()
+                }
+                ast::Pattern::Path(path) => Segment::of(path)
+                    .group_variables(anchors)
+                    .into_iter()
+                    .collect(),
+                once => Self::list_variables(once),
+            },
+            ast::Pattern::Union(patterns) | ast::Pattern::MultisetUnion(patterns) => {
+                patterns.iter().flat_map(Self::list_variables).collect()
+            }
+        }
     }
 
     /// The variable of the node a pattern starts from, if it names one.
@@ -1754,6 +1776,40 @@ impl GqlTranslator {
         })
     }
 
+    /// Applies a SET clause to `plan`: its assignments, then its labels.
+    fn apply_set(
+        &self,
+        mut plan: LogicalOperator,
+        set_clause: &ast::SetClause,
+    ) -> Result<LogicalOperator> {
+        for assignment in &set_clause.assignments {
+            let value = self.translate_expression(&assignment.value)?;
+            plan = push_set_property(
+                plan,
+                &assignment.variable,
+                assignment.property.clone(),
+                value,
+            );
+        }
+        for map_assign in &set_clause.map_assignments {
+            let value = self.translate_expression(&map_assign.map_expr)?;
+            plan = LogicalOperator::SetProperty(SetPropertyOp {
+                variable: map_assign.variable.clone(),
+                properties: vec![("*".to_string(), value)],
+                replace: map_assign.replace,
+                input: Box::new(plan),
+            });
+        }
+        for label_op in &set_clause.label_operations {
+            plan = LogicalOperator::AddLabel(AddLabelOp {
+                variable: label_op.variable.clone(),
+                labels: label_op.labels.clone(),
+                input: Box::new(plan),
+            });
+        }
+        Ok(plan)
+    }
+
     /// Applies a REMOVE clause to `plan`: its label removals, then its
     /// property removals.
     fn apply_remove(
@@ -1767,7 +1823,6 @@ impl GqlTranslator {
                 variable: variable.clone(),
                 properties: vec![(property.clone(), LogicalExpression::Literal(Value::Null))],
                 replace: false,
-                is_edge: false,
                 input: Box::new(plan),
             });
         }
@@ -2128,13 +2183,73 @@ impl GqlTranslator {
         self.translate_match_with_input(match_clause, None)
     }
 
+    /// Translates an OPTIONAL MATCH on the rows of `rows`: each with its
+    /// matches, or once with nulls for the names the clause binds. A clause
+    /// with a union of path patterns runs for each row, as `OPTIONAL CALL
+    /// { MATCH ... RETURN ... }` (ISO/IEC 39075:2024 14.4): its sides need not
+    /// all bind the names of the row, which a join would compare.
+    fn translate_optional_match(
+        &self,
+        clause: &ast::MatchClause,
+        rows: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        fn holds_union(pattern: &ast::Pattern) -> bool {
+            match pattern {
+                ast::Pattern::Node(_) | ast::Pattern::Path(_) => false,
+                ast::Pattern::Quantified { pattern, .. } => holds_union(pattern),
+                ast::Pattern::Union(_) | ast::Pattern::MultisetUnion(_) => true,
+            }
+        }
+        if !clause
+            .patterns
+            .iter()
+            .any(|part| holds_union(&part.pattern))
+        {
+            let matches = self.translate_match(clause)?;
+            return Ok(optional_join(
+                rows,
+                matches,
+                self.call_scope.borrow().as_ref(),
+            ));
+        }
+        let plan = self.for_each_row(Some(rows), |start, bound| {
+            let plan = self.translate_match_with_input(clause, start.cloned())?;
+            let holds = plan.bound_variables(self.call_scope.borrow().as_ref());
+            let mut names: Vec<String> = Vec::new();
+            for name in clause.patterns.iter().flat_map(|part| {
+                part.alias
+                    .iter()
+                    .cloned()
+                    .chain(Self::ordered_pattern_variables(&part.pattern))
+            }) {
+                if !bound.contains(&name)
+                    && !names.contains(&name)
+                    && holds.as_ref().is_none_or(|holds| holds.contains(&name))
+                {
+                    names.push(name);
+                }
+            }
+            Ok((plan, names))
+        })?;
+        match plan {
+            LogicalOperator::Apply(mut apply) => {
+                apply.optional = true;
+                Ok(LogicalOperator::Apply(apply))
+            }
+            _ => Err(Error::Internal(
+                "a pattern over the rows before it translates to an Apply".to_string(),
+            )),
+        }
+    }
+
     /// Applies the WHERE or FILTER of the statement to `plan`.
     ///
     /// After an OPTIONAL MATCH (`after_optional_match`) a WHERE is part of
     /// its graph pattern (ISO/IEC 39075:2024 16.4): it decides which matches
     /// count and keeps every row of the clauses before it, so its conjuncts go
     /// into the optional side or the join condition (see
-    /// [`build_left_join_with_predicates`]). A FILTER, and a WHERE after any
+    /// [`build_left_join_with_predicates`]), or into the subquery of one with
+    /// a union (see [`Self::translate_optional_match`]). A FILTER, and a WHERE after any
     /// other clause, filters the rows, also those of a MATCH whose questioned
     /// edge (`->?`) is a left join of its own.
     fn apply_statement_where(
@@ -2144,18 +2259,24 @@ impl GqlTranslator {
         after_optional_match: bool,
     ) -> Result<LogicalOperator> {
         let predicate = self.translate_expression(&where_clause.expression)?;
-        let of_optional_match = after_optional_match && !where_clause.filter;
-        Ok(
-            if of_optional_match && let LogicalOperator::LeftJoin(left_join) = plan {
-                build_left_join_with_predicates(
-                    left_join,
-                    Some(predicate),
-                    self.call_scope.borrow().as_ref(),
-                )
-            } else {
-                wrap_filter(plan, predicate)
-            },
-        )
+        if !after_optional_match || where_clause.filter {
+            return Ok(wrap_filter(plan, predicate));
+        }
+        Ok(match plan {
+            LogicalOperator::LeftJoin(left_join) => build_left_join_with_predicates(
+                left_join,
+                Some(predicate),
+                self.call_scope.borrow().as_ref(),
+            ),
+            LogicalOperator::Apply(mut apply) => {
+                if let LogicalOperator::Return(ret) = apply.subplan.as_mut() {
+                    let matches = std::mem::replace(ret.input.as_mut(), LogicalOperator::Empty);
+                    *ret.input = wrap_filter(matches, predicate);
+                }
+                LogicalOperator::Apply(apply)
+            }
+            plan => wrap_filter(plan, predicate),
+        })
     }
 
     /// Translates a selective path pattern (a path search prefix other than
@@ -2524,11 +2645,6 @@ impl GqlTranslator {
                 Self::MAX_UNROLLED_REPETITIONS
             )));
         }
-        if min == 0 && path_alias.is_some() {
-            return Err(unsupported(
-                "with a path variable needs at least one repetition, as in {1,3}".to_string(),
-            ));
-        }
         let segment = Segment::of(path);
         let condition = segment
             .conditions(where_clause)
@@ -2552,27 +2668,10 @@ impl GqlTranslator {
             .variable
             .get_or_insert_with(|| self.names.next("_rep_"))
             .clone();
-        // The inner variables bound outside as lists: all but the first and
-        // the last node's, which name single nodes.
-        let groups: Vec<String> = segment
-            .variables()
-            .into_iter()
-            .filter(|name| *name != first_name && *name != last_name)
-            .collect();
-        // A union lines its inputs up by position: every chain keeps the
+        let groups = segment.group_variables(anchors);
+        // A union lines its inputs up by position: every chain gives the
         // same columns, in one order.
-        let mut columns: Vec<String> = match &input {
-            Some(input) => {
-                let mut bound: Vec<String> = input
-                    .bound_variables(None)
-                    .ok_or_else(|| unsupported("is not supported after this clause".to_string()))?
-                    .into_iter()
-                    .collect();
-                bound.sort();
-                bound
-            }
-            None => Vec::new(),
-        };
+        let mut columns: Vec<String> = Vec::new();
         for name in [
             Some(first_name.as_str()),
             Some(last_name.as_str()),
@@ -2586,68 +2685,278 @@ impl GqlTranslator {
             }
         }
 
-        let mut branches = Vec::new();
-        for count in min..=max {
-            let (plan, repetitions) = if count == 0 {
-                let node = ast::Pattern::Node(joined_node(&first, &last));
-                let plan =
-                    self.translate_pattern_with_alias(&node, input.clone(), None, path_mode)?;
-                (plan, Vec::new())
-            } else {
-                let (chain, repetitions) = self.unrolled_chain(&segment, count, &first, &last);
-                let mut plan = self.translate_path_pattern_with_alias(
-                    &chain,
-                    input.clone(),
-                    path_alias,
-                    path_mode,
-                )?;
-                if let Some(condition) = &condition {
-                    for names in &repetitions {
-                        plan = wrap_filter(plan, bound_as(names.clone(), condition.clone()));
+        self.for_each_row(input, |start, bound| {
+            let mut branches = Vec::new();
+            for count in min..=max {
+                let (plan, repetitions) = if count == 0 {
+                    let node = ast::Pattern::Node(joined_node(&first, &last));
+                    let mut plan = self.translate_pattern_with_alias(
+                        &node,
+                        start.cloned(),
+                        path_alias,
+                        path_mode,
+                    )?;
+                    // A last node the row binds must be that one node.
+                    if last_name != first_name && bound.contains(&last_name) {
+                        plan = wrap_filter(
+                            plan,
+                            LogicalExpression::Binary {
+                                left: Box::new(LogicalExpression::Variable(first_name.clone())),
+                                op: BinaryOp::SameElement,
+                                right: Box::new(LogicalExpression::Variable(last_name.clone())),
+                            },
+                        );
                     }
-                }
-                (plan, repetitions)
-            };
-            let mut projections: Vec<Projection> = columns
-                .iter()
-                .map(|column| {
-                    // No repetition: the last node is the first.
-                    let source = if count == 0 && *column == last_name {
-                        &first_name
-                    } else {
-                        column
-                    };
-                    Projection {
-                        expression: LogicalExpression::Variable(source.clone()),
-                        alias: Some(column.clone()),
+                    (plan, Vec::new())
+                } else {
+                    let (chain, repetitions) = self.unrolled_chain(&segment, count, &first, &last);
+                    let mut plan = self.translate_path_pattern_with_alias(
+                        &chain,
+                        start.cloned(),
+                        path_alias,
+                        path_mode,
+                    )?;
+                    if let Some(condition) = &condition {
+                        for names in &repetitions {
+                            plan = wrap_filter(plan, bound_as(names.clone(), condition.clone()));
+                        }
                     }
-                })
-                .collect();
-            for group in &groups {
-                let values = repetitions
+                    (plan, repetitions)
+                };
+                let mut projections: Vec<Projection> = columns
                     .iter()
-                    .filter_map(|names| {
-                        names
-                            .iter()
-                            .find(|(name, _)| name == group)
-                            .map(|(_, column)| LogicalExpression::Variable(column.clone()))
+                    .filter(|column| !bound.contains(*column))
+                    .map(|column| {
+                        // No repetition: the last node is the first.
+                        let source = if count == 0 && *column == last_name {
+                            &first_name
+                        } else {
+                            column
+                        };
+                        Projection {
+                            expression: LogicalExpression::Variable(source.clone()),
+                            alias: Some(column.clone()),
+                        }
                     })
                     .collect();
-                projections.push(Projection {
-                    expression: LogicalExpression::List(values),
-                    alias: Some(group.clone()),
-                });
+                for group in groups.iter().filter(|group| !bound.contains(*group)) {
+                    let values = repetitions
+                        .iter()
+                        .filter_map(|names| {
+                            names
+                                .iter()
+                                .find(|(name, _)| name == group)
+                                .map(|(_, column)| LogicalExpression::Variable(column.clone()))
+                        })
+                        .collect();
+                    projections.push(Projection {
+                        expression: LogicalExpression::List(values),
+                        alias: Some(group.clone()),
+                    });
+                }
+                branches.push(LogicalOperator::Project(ProjectOp {
+                    projections,
+                    input: Box::new(plan),
+                    pass_through_input: false,
+                }));
             }
-            branches.push(LogicalOperator::Project(ProjectOp {
-                projections,
+            let plan = if branches.len() == 1 {
+                branches.remove(0)
+            } else {
+                LogicalOperator::Union(UnionOp { inputs: branches })
+            };
+            let returned = columns
+                .iter()
+                .chain(&groups)
+                .filter(|name| !bound.contains(*name));
+            Ok((plan, returned.cloned().collect()))
+        })
+    }
+
+    /// The rows `build` gives for each row of `input` (once, without one),
+    /// with the columns it names, none of which the input binds. The input is
+    /// planned once, so a write in it runs once, however often `build` uses
+    /// the rows it gets: the row's variables, which it gets too.
+    fn for_each_row(
+        &self,
+        input: Option<LogicalOperator>,
+        build: impl FnOnce(
+            Option<&LogicalOperator>,
+            &HashSet<String>,
+        ) -> Result<(LogicalOperator, Vec<String>)>,
+    ) -> Result<LogicalOperator> {
+        let returned = |columns: Vec<String>| -> Vec<(LogicalExpression, String)> {
+            if columns.is_empty() {
+                // The rows still count.
+                let one = LogicalExpression::Literal(Value::Int64(1));
+                return vec![(one, self.anonymous_name())];
+            }
+            columns
+                .into_iter()
+                .map(|name| (LogicalExpression::Variable(name.clone()), name))
+                .collect()
+        };
+        let Some(input) = input else {
+            let (plan, columns) = self.with_paths_of(build(None, &HashSet::new())?);
+            let given = plan.bound_variables(None);
+            if !columns.is_empty() && given == Some(columns.iter().cloned().collect()) {
+                return Ok(plan);
+            }
+            return Ok(LogicalOperator::Project(ProjectOp {
+                projections: returned(columns)
+                    .into_iter()
+                    .map(|(expression, name)| Projection {
+                        expression,
+                        alias: Some(name),
+                    })
+                    .collect(),
                 input: Box::new(plan),
                 pass_through_input: false,
             }));
+        };
+        let bound = input
+            .bound_variables(self.call_scope.borrow().as_ref())
+            .ok_or_else(|| {
+                Error::from(QueryError::unsupported(
+                    "a union of path patterns or a quantified path pattern of more than one edge \
+                     cannot tell which variables the rows before it bind here; name them in a \
+                     RETURN ... NEXT or a WITH before it",
+                ))
+            })?;
+        let imports: Vec<String> = if bound.is_empty() {
+            Vec::new()
+        } else {
+            vec!["*".to_string()]
+        };
+        let row = (!bound.is_empty()).then(|| {
+            LogicalOperator::ParameterScan(ParameterScanOp {
+                columns: imports.clone(),
+            })
+        });
+        let enclosing = self.call_scope.replace(Some(bound.clone()));
+        let built = build(row.as_ref(), &bound);
+        self.call_scope.replace(enclosing);
+        let (plan, columns) = self.with_paths_of(built?);
+        Ok(LogicalOperator::Apply(ApplyOp {
+            input: Box::new(input),
+            subplan: Box::new(LogicalOperator::Return(ReturnOp {
+                items: returned(columns)
+                    .into_iter()
+                    .map(|(expression, name)| ReturnItem {
+                        expression,
+                        alias: Some(name),
+                    })
+                    .collect(),
+                distinct: false,
+                input: Box::new(plan),
+            })),
+            shared_variables: imports,
+            optional: false,
+            unit: false,
+        }))
+    }
+
+    /// The rows and columns of `built`, where the path of a quantified edge
+    /// is forgotten that is not one of the columns any more.
+    fn with_paths_of(
+        &self,
+        built: (LogicalOperator, Vec<String>),
+    ) -> (LogicalOperator, Vec<String>) {
+        for (name, path) in self.group_list_variables.borrow_mut().iter_mut() {
+            if built.1.contains(name) {
+                path.take_if(|path| !built.1.contains(path));
+            }
         }
-        if branches.len() == 1 {
-            return Ok(branches.remove(0));
-        }
-        Ok(LogicalOperator::Union(UnionOp { inputs: branches }))
+        built
+    }
+
+    /// A union of path patterns: the matches of every side for each row of
+    /// `input`, combined by name, null for a name a side does not bind. A name
+    /// that is a list on one side is one on every side (ISO/IEC 39075:2024
+    /// 16.7). With `set` (`|`) the matches of one row are a set (16.4): of
+    /// those that are the same path, every node and edge in order, with the
+    /// same names, one is kept. `|+|` keeps all.
+    fn translate_pattern_union(
+        &self,
+        sides: &[ast::Pattern],
+        set: bool,
+        input: Option<LogicalOperator>,
+        path_alias: Option<&str>,
+        path_mode: PathMode,
+    ) -> Result<LogicalOperator> {
+        Self::check_one_kind_per_name(sides)?;
+        let path = path_alias
+            .map(String::from)
+            .or_else(|| set.then(|| self.names.next("_union_path_")));
+        self.for_each_row(input, |start, bound| {
+            let mut names: Vec<String> = Vec::new();
+            let mut plans = Vec::with_capacity(sides.len());
+            for side in sides {
+                let plan = self.translate_pattern_with_alias(
+                    side,
+                    start.cloned(),
+                    path.as_deref(),
+                    path_mode,
+                )?;
+                // An inner node of a repeated pattern has a name there only.
+                let holds = plan.bound_variables(self.call_scope.borrow().as_ref());
+                let mut binds = Self::ordered_pattern_variables(side);
+                binds.retain(|name| {
+                    !bound.contains(name)
+                        && self.names.spelled(name)
+                        && holds.as_ref().is_none_or(|holds| holds.contains(name))
+                });
+                for name in &binds {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+                plans.push((plan, binds, Self::list_variables(side)));
+            }
+            let is_list = |name: &String| plans.iter().any(|(_, _, lists)| lists.contains(name));
+            let lists: HashSet<String> =
+                names.iter().filter(|name| is_list(name)).cloned().collect();
+            let inputs = plans
+                .into_iter()
+                .map(|(plan, binds, own_lists)| {
+                    let projections = names
+                        .iter()
+                        .map(|name| {
+                            let value = LogicalExpression::Variable(name.clone());
+                            let expression = if !binds.contains(name) {
+                                LogicalExpression::Literal(Value::Null)
+                            } else if lists.contains(name) && !own_lists.contains(name) {
+                                LogicalExpression::List(vec![value])
+                            } else {
+                                value
+                            };
+                            Projection {
+                                expression,
+                                alias: Some(name.clone()),
+                            }
+                        })
+                        .chain(path.iter().map(|path| Projection {
+                            expression: LogicalExpression::Variable(path.clone()),
+                            alias: Some(path.clone()),
+                        }))
+                        .collect();
+                    LogicalOperator::Project(ProjectOp {
+                        projections,
+                        input: Box::new(plan),
+                        pass_through_input: false,
+                    })
+                })
+                .collect();
+            let mut plan = LogicalOperator::Union(UnionOp { inputs });
+            if set {
+                plan = LogicalOperator::Distinct(DistinctOp {
+                    input: Box::new(plan),
+                    columns: None,
+                });
+            }
+            names.extend(path_alias.map(String::from));
+            Ok((plan, names))
+        })
     }
 
     /// The path of `segment` repeated `count` times (at least once) from
@@ -2789,7 +3098,19 @@ impl GqlTranslator {
         path_mode: PathMode,
     ) -> Result<LogicalOperator> {
         match pattern {
-            ast::Pattern::Node(node) => self.translate_node_pattern(node, input),
+            ast::Pattern::Node(node) => {
+                let Some(alias) = path_alias else {
+                    return self.translate_node_pattern(node, input);
+                };
+                // A node is a path without edges.
+                let mut node = node.clone();
+                let name = node
+                    .variable
+                    .get_or_insert_with(|| self.anonymous_name())
+                    .clone();
+                let plan = self.translate_node_pattern(&node, input)?;
+                Ok(super::common::bind_whole_path(plan, alias, &name, &[]))
+            }
             ast::Pattern::Path(path) => {
                 self.translate_path_pattern_with_alias(path, input, path_alias, path_mode)
             }
@@ -2810,14 +3131,15 @@ impl GqlTranslator {
                     ast::PathMode::Acyclic => PathMode::Acyclic,
                 });
 
-                // G048: subpath_var takes precedence as path alias for the
-                // quantified pattern. Fall back to outer path_alias if not set.
+                // G048: the pattern's own path variable. An outer one, too, is
+                // the same path, copied below.
                 let effective_alias = subpath_var.as_deref().or(path_alias);
+                let copied_to = path_alias.filter(|_| subpath_var.is_some());
 
                 // Quantified path pattern: repeat the inner pattern min..max times.
                 // For now, translate as a variable-length expansion if the inner
                 // pattern is a simple single-edge path.
-                match pattern.as_ref() {
+                let plan = match pattern.as_ref() {
                     ast::Pattern::Path(path) if path.edges.len() == 1 => self
                         .translate_quantified_edge(
                             path,
@@ -2854,27 +3176,24 @@ impl GqlTranslator {
                     _ => Err(Error::from(QueryError::unsupported(
                         "a quantifier on a union or a lone node pattern is not supported yet",
                     ))),
-                }
+                }?;
+                Ok(match (copied_to, subpath_var) {
+                    (Some(outer), Some(inner)) => LogicalOperator::Project(ProjectOp {
+                        projections: vec![Projection {
+                            expression: LogicalExpression::Variable(inner.clone()),
+                            alias: Some(outer.to_string()),
+                        }],
+                        input: Box::new(plan),
+                        pass_through_input: true,
+                    }),
+                    _ => plan,
+                })
             }
-            ast::Pattern::Union(patterns) => {
-                // Union of alternative patterns: UNION ALL of each translated pattern
-                let inputs: Vec<LogicalOperator> = patterns
-                    .iter()
-                    .map(|p| {
-                        self.translate_pattern_with_alias(p, input.clone(), path_alias, path_mode)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(LogicalOperator::Union(UnionOp { inputs }))
+            ast::Pattern::Union(sides) => {
+                self.translate_pattern_union(sides, true, input, path_alias, path_mode)
             }
-            ast::Pattern::MultisetUnion(patterns) => {
-                // G030: Multiset (bag) union preserves duplicates
-                let inputs: Vec<LogicalOperator> = patterns
-                    .iter()
-                    .map(|p| {
-                        self.translate_pattern_with_alias(p, input.clone(), path_alias, path_mode)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(LogicalOperator::Union(UnionOp { inputs }))
+            ast::Pattern::MultisetUnion(sides) => {
+                self.translate_pattern_union(sides, false, input, path_alias, path_mode)
             }
         }
     }
@@ -2890,15 +3209,13 @@ impl GqlTranslator {
         dm: &ast::DataModificationStatement,
         input: LogicalOperator,
     ) -> Result<LogicalPlan> {
-        let plan = match dm {
+        let plan = add_write_clause(input, |input| match dm {
             ast::DataModificationStatement::Insert(insert) => {
-                self.translate_insert(&insert.patterns, input)?
+                self.translate_insert(&insert.patterns, input)
             }
-            ast::DataModificationStatement::Delete(delete) => {
-                self.translate_delete(delete, input)?
-            }
-            ast::DataModificationStatement::Set(set) => self.translate_set(set, input)?,
-        };
+            ast::DataModificationStatement::Delete(delete) => self.translate_delete(delete, input),
+            ast::DataModificationStatement::Set(set) => self.translate_set(set, input),
+        })?;
         Ok(LogicalPlan::new(no_result(plan)))
     }
 
@@ -2920,47 +3237,42 @@ impl GqlTranslator {
         self.translate_delete_targets(&delete.targets, delete.detach, input)
     }
 
-    /// Translates a list of delete targets into a chain of delete operators.
-    /// For `DeleteTarget::Variable`, emits a `DeleteNodeOp` directly.
-    /// For `DeleteTarget::Expression` (GD04), projects the expression into a
-    /// synthetic variable then deletes that variable.
+    /// Translates a list of delete targets into one delete operator. The
+    /// targets that are expressions (GD04) are projected below it into
+    /// synthetic variables, so each is evaluated before anything is deleted.
     fn translate_delete_targets(
         &self,
         targets: &[ast::DeleteTarget],
         detach: bool,
         mut plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
+        let mut variables = Vec::with_capacity(targets.len());
+        let mut projections = Vec::new();
         for (i, target) in targets.iter().enumerate() {
             match target {
-                ast::DeleteTarget::Variable(name) => {
-                    plan = LogicalOperator::DeleteNode(DeleteNodeOp {
-                        variable: name.clone(),
-                        detach,
-                        input: Box::new(plan),
-                    });
-                }
+                ast::DeleteTarget::Variable(name) => variables.push(name.clone()),
                 ast::DeleteTarget::Expression(expr) => {
-                    // GD04: evaluate the expression, bind to a synthetic variable,
-                    // then delete that variable.
                     let synthetic_var = format!("__delete_expr_{i}");
-                    let logical_expr = self.translate_expression(expr)?;
-                    plan = LogicalOperator::Project(ProjectOp {
-                        projections: vec![Projection {
-                            expression: logical_expr,
-                            alias: Some(synthetic_var.clone()),
-                        }],
-                        input: Box::new(plan),
-                        pass_through_input: true,
+                    projections.push(Projection {
+                        expression: self.translate_expression(expr)?,
+                        alias: Some(synthetic_var.clone()),
                     });
-                    plan = LogicalOperator::DeleteNode(DeleteNodeOp {
-                        variable: synthetic_var,
-                        detach,
-                        input: Box::new(plan),
-                    });
+                    variables.push(synthetic_var);
                 }
             }
         }
-        Ok(plan)
+        if !projections.is_empty() {
+            plan = LogicalOperator::Project(ProjectOp {
+                projections,
+                input: Box::new(plan),
+                pass_through_input: true,
+            });
+        }
+        Ok(LogicalOperator::Delete(DeleteOp {
+            variables,
+            detach,
+            input: Box::new(plan),
+        }))
     }
 
     /// Translates a lone SET on the rows of `input`, whose variables its
@@ -2994,7 +3306,6 @@ impl GqlTranslator {
             variable: var.clone(),
             properties,
             replace: false,
-            is_edge: false,
             input: Box::new(input),
         }))
     }
@@ -3103,11 +3414,7 @@ impl GqlTranslator {
             // Each MATCH goes on from the ones before it, as in the outer
             // query, so a variable in two clauses is the same node or edge.
             plan = if match_clause.optional {
-                optional_join(
-                    plan,
-                    self.translate_match(match_clause)?,
-                    self.call_scope.borrow().as_ref(),
-                )
+                self.translate_optional_match(match_clause, plan)?
             } else if matches!(plan, LogicalOperator::Empty) {
                 self.translate_match(match_clause)?
             } else {
@@ -3312,6 +3619,24 @@ impl Segment {
             .into_iter()
             .chain(&self.element_conditions)
             .collect()
+    }
+
+    /// The variables bound outside as lists: all but those of the first and
+    /// the last node, each joined with its anchor, which name single nodes.
+    fn group_variables(&self, anchors: &ast::QuantifiedAnchors) -> Vec<String> {
+        let single = [
+            (&anchors.source, &self.source),
+            (&anchors.target, &self.target),
+        ]
+        .map(|(anchor, node)| {
+            anchor
+                .as_ref()
+                .and_then(|anchor| anchor.variable.as_ref())
+                .or(node.variable.as_ref())
+        });
+        let mut names = self.variables();
+        names.retain(|name| !single.contains(&Some(name)));
+        names
     }
 
     /// The variables the segment names, in pattern order, each once.
@@ -3805,10 +4130,10 @@ mod tests {
             panic!("Expected Return, got {:?}", plan.root);
         };
         assert!(ret.items.is_empty(), "no columns: {ret:?}");
-        if let LogicalOperator::DeleteNode(del) = ret.input.as_ref() {
-            assert_eq!(del.variable, "n");
+        if let LogicalOperator::Delete(del) = ret.input.as_ref() {
+            assert_eq!(del.variables, ["n"]);
         } else {
-            panic!("Expected DeleteNode operator");
+            panic!("Expected Delete operator");
         }
     }
 

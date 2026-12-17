@@ -1,0 +1,191 @@
+# A node, an edge or a path beside a string in a concatenation
+#
+# ISO/IEC 39075 joins character strings, byte strings, lists and paths with `||`. A node, an
+# edge or a path has no text form, so `||` of one with a string is a wrong kind (22G12), as
+# `[a] || a` and GQL's `+` of a node and a string are; 0.6.3 joined the node's id to the
+# text. A null beside the entity gives null, as a null beside a string does. openCypher's
+# `+` of a node and a string raises too. A node taken from a path, or through CASE or
+# coalesce, is a node too; a record that is no node raises as any value but a string does.
+
+meta:
+  model: lpg
+  section: rosetta
+  title: Entities beside a string
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: a_node_before_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN n || 'x' AS v"
+    expect:
+      error: "no concatenation of a node and a string"
+      gql_status: "22G12"
+
+  - name: a_string_before_a_node_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN 'x' || n AS v"
+    expect:
+      error: "no concatenation of a node and a string"
+      gql_status: "22G12"
+
+  - name: an_edge_before_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH ()-[r:KNOWS]->() RETURN r || 'x' AS v"
+    expect:
+      error: "no concatenation of an edge and a string"
+      gql_status: "22G12"
+
+  - name: a_string_before_an_edge_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH ()-[r:KNOWS]->() RETURN 'x' || r AS v"
+    expect:
+      error: "no concatenation of an edge and a string"
+      gql_status: "22G12"
+
+  - name: a_node_taken_from_a_path_beside_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH p = ()-[:KNOWS]->() RETURN nodes(p)[0] || 'x' AS v"
+    expect:
+      error: "no concatenation of a node and a string"
+      gql_status: "22G12"
+
+  - name: a_string_beside_a_node_taken_from_a_path_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH p = ()-[:KNOWS]->() RETURN 'x' || nodes(p)[1] AS v"
+    expect:
+      error: "no concatenation of a node and a string"
+      gql_status: "22G12"
+
+  - name: a_string_beside_an_edge_taken_from_a_path_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH p = ()-[:KNOWS]->() RETURN 'x' || edges(p)[0] AS v"
+    expect:
+      error: "no concatenation of an edge and a string"
+      gql_status: "22G12"
+
+  - name: a_record_beside_a_string_is_refused
+    variants:
+      gql: "RETURN {name: 'Alix'} || 'x' AS v"
+    expect:
+      error: "no concatenation of"
+      gql_status: "22G12"
+
+  - name: the_deprecated_gql_plus_of_a_node_and_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN 'x' + n AS v"
+    expect:
+      error: "no sum of a node and a string"
+      gql_status: "22G12"
+
+  - name: the_deprecated_gql_plus_of_an_edge_and_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH ()-[r:KNOWS]->() RETURN r + 'x' AS v"
+    expect:
+      error: "no sum of an edge and a string"
+      gql_status: "22G12"
+
+  - name: a_path_beside_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH p = ()-[:KNOWS]->() RETURN p || 'x' AS v"
+    expect:
+      error: "no concatenation of"
+      gql_status: "22G12"
+
+  - name: a_null_beside_a_node_gives_null_as_beside_a_string
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN n || null AS a, null || n AS b, 'x' || null AS c"
+    expect:
+      rows:
+        - [null, null, null]
+
+  - name: cypher_plus_of_a_node_and_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      cypher: "MATCH (n:P) RETURN n + 'x' AS v"
+    expect:
+      error: "no sum of a node and a string"
+      gql_status: "22G12"
+
+  # ---------------------------------------------------------------------------
+  # A node taken through CASE or coalesce is refused as the node it is, in GQL's `||` and
+  # `+` and in Cypher's `+`.
+  # ---------------------------------------------------------------------------
+
+  - name: a_node_from_a_case_before_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN CASE WHEN true THEN n END || 'x' AS v"
+    expect:
+      error: "no concatenation of a node and a string"
+      gql_status: "22G12"
+
+  - name: a_node_from_coalesce_before_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN coalesce(n, 1) || 'x' AS v"
+    expect:
+      error: "no concatenation of a node and a string"
+      gql_status: "22G12"
+
+  - name: the_deprecated_gql_plus_of_a_node_from_a_case_and_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN CASE WHEN true THEN n END + 'x' AS v"
+    expect:
+      error: "no sum of a node and a string"
+      gql_status: "22G12"
+
+  - name: the_deprecated_gql_plus_of_a_node_from_coalesce_and_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      gql: "MATCH (n:P) RETURN coalesce(n, 1) + 'x' AS v"
+    expect:
+      error: "no sum of a node and a string"
+      gql_status: "22G12"
+
+  - name: cypher_plus_of_a_node_from_a_case_and_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      cypher: "MATCH (n:P) RETURN CASE WHEN true THEN n END + 'x' AS v"
+    expect:
+      error: "no sum of a node and a string"
+      gql_status: "22G12"
+
+  - name: cypher_plus_of_a_node_from_coalesce_and_a_string_is_refused
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    variants:
+      cypher: "MATCH (n:P) RETURN coalesce(n, 1) + 'x' AS v"
+    expect:
+      error: "no sum of a node and a string"
+      gql_status: "22G12"

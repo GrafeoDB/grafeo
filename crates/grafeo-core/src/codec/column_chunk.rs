@@ -53,9 +53,12 @@
 //!
 //! A cut maximum is raised so it stays an upper bound: every string that
 //! starts with the cut bytes is below it (UTF-8 holds no `0xFF` byte, so the
-//! last byte can always be raised). Other chunks have no zone map. The
-//! decoder refuses a zone map other than the one the values give, so a
-//! reader can trust it.
+//! last byte can always be raised). Other chunks have no zone map in their
+//! header. The decoder refuses a zone map other than the one the values give,
+//! so a reader can trust it. A `Values` chunk whose values order against each
+//! other has one in the zone stream only: its least and greatest value, as
+//! they are, in the value codec, when the two take no more bytes than a
+//! string zone map can.
 
 use std::cmp::Ordering;
 use std::fmt::Display;
@@ -74,7 +77,7 @@ use super::{BitPackedInts, BitVector, DictionaryBuilder, DictionaryEncoding};
 // Point views read one row of an encoded chunk: only the row-group store
 // reads them.
 mod point;
-pub(crate) use point::{DictView, PointView, bits_among};
+pub(crate) use point::{DictView, LazyPointView, PointView, bits_among};
 
 /// The most bytes of each bound of a [`StringZoneMap`]: longer strings are
 /// cut to this many.
@@ -473,6 +476,71 @@ fn decode_chunk(
 ///
 /// Returns corruption when the header or the zone map cannot be read.
 pub fn read_zone_map(bytes: &[u8], codec: u8, row_count: u32) -> Result<Option<ZoneMap>> {
+    Ok(zone_map_at(bytes, codec, row_count)?.map(|(zone_map, _)| zone_map.into_owned()))
+}
+
+/// The bytes of the zone map a chunk holds after its header, as a section's
+/// zone stream keeps them beside the chunk; empty for a chunk without one.
+///
+/// # Errors
+///
+/// As [`read_zone_map`].
+pub(crate) fn zone_map_bytes(bytes: &[u8], codec: u8, row_count: u32) -> Result<&[u8]> {
+    Ok(zone_map_at(bytes, codec, row_count)?.map_or(&bytes[..0], |(_, at)| &bytes[at]))
+}
+
+/// The zone map [`zone_map_bytes`] gave of a chunk of `codec`: of the kind
+/// that codec's values have, to its last byte.
+///
+/// # Errors
+///
+/// Returns corruption for bytes that are no zone map of such a chunk.
+pub(crate) fn decode_zone_map(bytes: &[u8], codec: u8) -> Result<ZoneMap> {
+    let codec =
+        ChunkCodec::from_byte(codec).ok_or_else(|| corrupt(0, format!("unknown codec {codec}")))?;
+    let mut pos = 0;
+    let zone_map = read_zone_map_body(codec, bytes, &mut pos)
+        .map_err(|error| corrupt(0, format!("zone map: {error}")))?
+        .into_owned();
+    let of_codec = matches!(
+        (&zone_map, codec),
+        (ZoneMap::Strings(_), ChunkCodec::Dict)
+            | (
+                ZoneMap::Values(Value::Int64(_), Value::Int64(_)),
+                ChunkCodec::BitPacked | ChunkCodec::RawI64,
+            )
+            | (
+                ZoneMap::Values(Value::Float64(_), Value::Float64(_)),
+                ChunkCodec::Float64
+            )
+            | (
+                ZoneMap::Values(Value::Bool(_), Value::Bool(_)),
+                ChunkCodec::Bitmap
+            )
+            | (
+                ZoneMap::Values(Value::Decimal(_), Value::Decimal(_)),
+                ChunkCodec::Decimal64
+            )
+            | (ZoneMap::Values(_, _), ChunkCodec::Values)
+    );
+    if !of_codec || pos != bytes.len() {
+        return Err(corrupt(
+            pos,
+            format!(
+                "{zone_map:?} in {} bytes is no zone map of a {codec:?} chunk",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(zone_map)
+}
+
+/// The zone map of a chunk and where in `bytes` it is, `None` without one.
+fn zone_map_at(
+    bytes: &[u8],
+    codec: u8,
+    row_count: u32,
+) -> Result<Option<(ZoneMapRef<'_>, std::ops::Range<usize>)>> {
     let ChunkHeader {
         codec,
         flags,
@@ -487,9 +555,9 @@ pub fn read_zone_map(bytes: &[u8], codec: u8, row_count: u32) -> Result<Option<Z
         pos += presence_words(row_count) * 8;
     }
     let start = pos;
-    read_zone_map_body(codec, bytes, &mut pos)
-        .map(|zone_map| Some(zone_map.into_owned()))
-        .map_err(|error| corrupt(start, format!("zone map: {error}")))
+    let zone_map = read_zone_map_body(codec, bytes, &mut pos)
+        .map_err(|error| corrupt(start, format!("zone map: {error}")))?;
+    Ok(Some((zone_map, start..pos)))
 }
 
 /// What a chunk's header says, once [`checked_header`] has checked it.
@@ -1180,6 +1248,16 @@ fn zone_map<'v>(
     })
 }
 
+/// The bytes of the zone map of a `Values` chunk whose least and greatest
+/// values are `min` and `max`, which only the zone stream keeps: `None` when
+/// a value does not encode or the two take more than `ZONE_MAP_MAX_LEN`
+/// bytes.
+pub(crate) fn values_zone_map(min: Value, max: Value) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_zone_map(&ZoneMap::Values(min, max), &mut out).ok()?;
+    (out.len() <= ZONE_MAP_MAX_LEN).then_some(out)
+}
+
 /// Appends `zone_map` in its layout (see the module docs).
 ///
 /// # Errors
@@ -1830,6 +1908,88 @@ mod tests {
         );
         assert_eq!(zone(vec![Value::Date(Date::from_days(3))]), None);
         assert_eq!(zone(vec![vector(&[3.0, 19.0])]), None);
+    }
+
+    /// The bytes a section keeps beside a chunk are the zone map in its
+    /// header, none for a chunk without one, and read back as it without the
+    /// chunk; for a chunk of another codec, cut short or with bytes after them
+    /// they are refused.
+    #[test]
+    fn a_zone_map_reads_back_from_its_bytes_alone() {
+        let decimal = |mantissa| Value::Decimal(Decimal::new(mantissa, 2).unwrap());
+        let columns = [
+            vec![Value::Int64(19), Value::Int64(88)],
+            vec![Value::Int64(-3), Value::Int64(88)],
+            vec![Value::Float64(f64::NAN), Value::Float64(1.88)],
+            vec![Value::Bool(true), Value::Bool(false)],
+            vec![Value::from("Berlin"), Value::from("x".repeat(65))],
+            vec![decimal(-388), decimal(1_999)],
+        ];
+        for values in columns {
+            // Dense, and with a presence bitmap before the zone map.
+            for row_count in [2, 200] {
+                let rows = dense(values.clone());
+                let (codec, bytes) = encode_column_chunk(row_count, &rows, None).unwrap();
+                let codec = codec.to_byte();
+                let kept = zone_map_bytes(&bytes, codec, row_count).unwrap();
+                let held = read_zone_map(&bytes, codec, row_count).unwrap();
+                assert!(held.is_some() && !kept.is_empty(), "{values:?}");
+                assert_eq!(decode_zone_map(kept, codec).ok(), held, "{values:?}");
+                assert!(kept.len() <= ZONE_MAP_MAX_LEN, "{values:?}");
+                assert!(decode_zone_map(&kept[..kept.len() - 1], codec).is_err());
+                assert!(decode_zone_map(&[kept, &[0]].concat(), codec).is_err());
+                for other in (0..=9).filter(|other| *other != codec) {
+                    // Both integer codecs have the same bounds, and a chunk of
+                    // any values (in the zone stream) has any two values.
+                    let integers = [codec, other].iter().all(|codec| [1, 5].contains(codec));
+                    let any_values = other == ChunkCodec::Values.to_byte()
+                        && matches!(held, Some(ZoneMap::Values(..)));
+                    assert_eq!(
+                        decode_zone_map(kept, other).is_ok(),
+                        integers || any_values,
+                        "{values:?} as codec {other}"
+                    );
+                }
+            }
+        }
+        for values in [
+            vec![Value::Float64(f64::NAN)],
+            vec![vector(&[3.0, 19.0])],
+            vec![Value::from("Gus"), Value::Int64(19)],
+        ] {
+            let rows = dense(values);
+            let row_count = row_count_of(&rows);
+            let (codec, bytes) = encode_column_chunk(row_count, &rows, None).unwrap();
+            assert!(
+                zone_map_bytes(&bytes, codec.to_byte(), row_count)
+                    .unwrap()
+                    .is_empty(),
+                "{rows:?}"
+            );
+        }
+    }
+
+    /// A chunk of any values keeps its range only while the two values fit
+    /// a zone map: a long string extreme leaves it without one.
+    #[test]
+    fn a_range_of_any_values_is_kept_only_while_it_fits() {
+        let short = values_zone_map(Value::Int64(19), Value::from("Berlin")).unwrap();
+        assert!(short.len() <= ZONE_MAP_MAX_LEN);
+        assert_eq!(
+            decode_zone_map(&short, ChunkCodec::Values.to_byte()).ok(),
+            Some(ZoneMap::Values(Value::Int64(19), Value::from("Berlin")))
+        );
+        let fits = "x".repeat(ZONE_MAP_MAX_LEN / 2);
+        let long = "x".repeat(ZONE_MAP_MAX_LEN);
+        assert!(values_zone_map(Value::Int64(19), Value::from(fits.as_str())).is_some());
+        assert_eq!(
+            values_zone_map(Value::Int64(19), Value::from(long.as_str())),
+            None
+        );
+        assert_eq!(
+            values_zone_map(Value::from(long.as_str()), Value::from(long.as_str())),
+            None
+        );
     }
 
     /// A string zone map cuts on bytes, also inside a character: the cut

@@ -7,7 +7,8 @@ use std::fmt;
 /// A complete SPARQL query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
-    /// Base IRI declaration.
+    /// The base IRI, which the `IRI` function resolves a relative one
+    /// against; the parser did so for the IRIs written in the query.
     pub base: Option<Iri>,
     /// Prefix declarations.
     pub prefixes: Vec<PrefixDeclaration>,

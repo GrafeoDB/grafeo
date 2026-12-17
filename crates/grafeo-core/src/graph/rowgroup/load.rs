@@ -11,10 +11,10 @@
 //! does not have): those are checked first and change nothing, as they do
 //! in `LpgStore`. [`load_finish`](LoadTarget::load_finish) collapses the
 //! version info of the rows the load stamped, so a migrated graph costs what
-//! one read from a section of version 4 does.
+//! one read from a section of the row-group store does.
 //!
 //! The dictionaries of a section of version 3 are restored id for id, as the
-//! section of version 4 restores them; the store keeps no history, so the
+//! row-group store's section restores them; the store keeps no history, so the
 //! older versions a file or a snapshot holds are dropped (time travel keeps
 //! retained versions from H2c on).
 
@@ -61,6 +61,11 @@ impl RowGroupStore {
     /// open in the store.
     pub fn clear(&self) {
         let mut inner = self.inner.write();
+        // Its waiting rows leave the shared ledger with it (`reclaim`).
+        if !self.is_dropped() {
+            self.leave_ledger(&inner);
+        }
+        self.has_waiting.store(false, Ordering::Release);
         let labels = std::mem::take(&mut inner.labels);
         let edge_types = std::mem::take(&mut inner.edge_types);
         let keys = std::mem::take(&mut inner.keys);
@@ -76,6 +81,7 @@ impl RowGroupStore {
         };
         // The store keeps its account and its grants, counted again.
         inner.recount();
+        self.note_declared(&inner.indexes);
         self.next_node_id.store(0, Ordering::Release);
         self.next_edge_id.store(0, Ordering::Release);
     }
@@ -101,21 +107,28 @@ impl RowGroupStore {
     ) -> Result<usize> {
         let mut filled = 0;
         for (id, value) in values {
-            let fills = {
-                let now = self.now();
-                let inner = self.inner.read();
+            let now = self.now();
+            let fills = self.read_with(|inner| {
                 let Some(label) = inner.label_id(label) else {
-                    return Ok(filled);
+                    return Ok(None);
                 };
-                inner.node(id.as_u64()).is_some_and(|(group, row)| {
-                    group.version(row).visible(now)
-                        && group.has_label_at(row, label, now)
+                let Some((group, row)) = inner.node(id.as_u64())? else {
+                    return Ok(Some(false));
+                };
+                Ok(Some(
+                    group.version(row)?.visible(now)
+                        && group.has_label_at(row, label, now)?
                         && inner
                             .keys
                             .get_id(key.as_str())
-                            .and_then(|key| group.columns.get(key, row))
-                            .is_none()
-                })
+                            .map(|key| group.columns.get(key, row))
+                            .transpose()?
+                            .flatten()
+                            .is_none(),
+                ))
+            })?;
+            let Some(fills) = fills else {
+                return Ok(filled);
             };
             if fills {
                 self.replay(&DataOp::SetNodeProperty {
@@ -130,13 +143,12 @@ impl RowGroupStore {
     }
 
     /// Whether the store holds `entity` now.
-    fn holds(&self, entity: Entity) -> bool {
+    fn holds(&self, entity: Entity) -> Result<bool> {
         let now = self.now();
-        let inner = self.inner.read();
-        match entity {
+        self.read_with(|inner| match entity {
             Entity::Node(id) => inner.node_visible(id.as_u64(), now),
             Entity::Edge(id) => inner.edge_visible(id.as_u64(), now),
-        }
+        })
     }
 }
 
@@ -160,10 +172,7 @@ impl LoadTarget for RowGroupStore {
     /// between nodes of the default graph included), and `LpgStore`, which
     /// keeps it, shows it to no query either.
     fn load_edge(&self, id: EdgeId, src: NodeId, dst: NodeId, edge_type: &str) -> Result<bool> {
-        if [src, dst]
-            .into_iter()
-            .any(|end| !self.holds(Entity::Node(end)))
-        {
+        if !self.holds(Entity::Node(src))? || !self.holds(Entity::Node(dst))? {
             return Ok(false);
         }
         self.replay(&DataOp::CreateEdge {
@@ -183,7 +192,7 @@ impl LoadTarget for RowGroupStore {
         value: Value,
         _epoch: Option<EpochId>,
     ) -> Result<()> {
-        if !self.holds(entity) {
+        if !self.holds(entity)? {
             return Ok(());
         }
         let key = PropertyKey::new(key);
@@ -197,13 +206,13 @@ impl LoadTarget for RowGroupStore {
 
     fn load_remove_value(&self, entity: Entity, key: &str) -> Result<()> {
         let property = PropertyKey::new(key);
-        let has = {
-            let (now, inner) = (self.now(), self.inner.read());
-            match entity {
-                Entity::Node(id) => inner.node_value_at(id.as_u64(), key, now).is_some(),
-                Entity::Edge(id) => inner.edge_value_at(id.as_u64(), key, now).is_some(),
-            }
-        };
+        let now = self.now();
+        let has = self.read_with(|inner| {
+            Ok(match entity {
+                Entity::Node(id) => inner.node_value_at(id.as_u64(), key, now)?.is_some(),
+                Entity::Edge(id) => inner.edge_value_at(id.as_u64(), key, now)?.is_some(),
+            })
+        })?;
         if !has {
             return Ok(());
         }
@@ -214,7 +223,7 @@ impl LoadTarget for RowGroupStore {
     }
 
     fn load_delete(&self, entity: Entity) -> Result<bool> {
-        if !self.holds(entity) {
+        if !self.holds(entity)? {
             return Ok(false);
         }
         self.replay(&match entity {
@@ -225,18 +234,21 @@ impl LoadTarget for RowGroupStore {
     }
 
     fn load_label(&self, id: NodeId, label: &str, add: bool) -> Result<bool> {
-        let has = {
-            let now = self.now();
-            let inner = self.inner.read();
-            let Some((group, row)) = inner.node(id.as_u64()) else {
-                return Ok(false);
+        let now = self.now();
+        let has = self.read_with(|inner| {
+            let Some((group, row)) = inner.node(id.as_u64())? else {
+                return Ok(None);
             };
-            if !group.version(row).visible(now) {
-                return Ok(false);
+            if !group.version(row)?.visible(now) {
+                return Ok(None);
             }
-            inner
-                .label_id(label)
-                .is_some_and(|label| group.has_label_at(row, label, now))
+            Ok(Some(match inner.label_id(label) {
+                Some(label) => group.has_label_at(row, label, now)?,
+                None => false,
+            }))
+        })?;
+        let Some(has) = has else {
+            return Ok(false);
         };
         if has == add {
             return Ok(false);
@@ -256,7 +268,11 @@ impl LoadTarget for RowGroupStore {
             return false;
         };
         let used = inner.nodes.values().any(|group| {
-            group.labels.get(&id).is_some_and(|rows| !rows.is_empty())
+            // A part on file holds rows, or it would have no chunks.
+            group
+                .labels
+                .get(&id)
+                .is_some_and(|part| part.get().is_none_or(|rows| !rows.is_empty()))
                 // Kept label sets of older readers may name it: none
                 // after a load, which keeps nothing.
                 || !group.label_updates.is_empty()
@@ -439,7 +455,7 @@ mod tests {
             assert_eq!(inner.edge_types.get_id("VISITED"), Some(1));
         }
 
-        // The checkpoint of the migrated root (version 4) holds the same.
+        // The checkpoint of the migrated root (version 5) holds the same.
         let checkpoint = image_of(&RowGroupStoreSection::new(Arc::clone(&root)));
         let reopened = migrate(&checkpoint);
         assert_migrated(&beta, alix, &reopened);
@@ -620,7 +636,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        store.create_property_index("name");
+        store.create_property_index("name").unwrap();
         store.clear();
         assert_eq!(
             (

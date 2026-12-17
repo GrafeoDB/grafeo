@@ -34,7 +34,11 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
     ) -> grafeo_common::utils::error::Result<std::sync::Arc<Self>>;
 
     /// Creates the property index on `key`, built from the data.
-    fn create_property_index(&self, key: &str);
+    ///
+    /// # Errors
+    ///
+    /// The error of reading a part on file: no index is created.
+    fn create_property_index(&self, key: &str) -> grafeo_common::utils::error::Result<()>;
 
     /// The buffer manager its memory comes from, once a database attached
     /// it: an index build reserves its estimate there first.
@@ -46,22 +50,62 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
     /// estimate).
     fn nodes_held(&self) -> usize;
 
+    /// Whether its values, or those of its named graphs, may hold a point:
+    /// a group that logs them goes into a segment flagged for points.
+    #[cfg(all(feature = "wal", feature = "gql"))]
+    fn holds_points(&self) -> bool;
+
     /// Drops the property index on `key`; `false` when there is none.
     fn drop_property_index(&self, key: &str) -> bool;
 
     /// Creates the property index on `key` of `label`, built from the data.
-    fn create_label_index(&self, label: &str, key: &str);
+    ///
+    /// # Errors
+    ///
+    /// As [`create_property_index`](Self::create_property_index).
+    fn create_label_index(&self, label: &str, key: &str)
+    -> grafeo_common::utils::error::Result<()>;
+
+    /// Reads the parts on file an index on `key` of `label` (`None`: of every node) is created
+    /// from, so creating it after its log record cannot fail on them.
+    ///
+    /// # Errors
+    ///
+    /// The error of reading a part.
+    fn load_index_parts(
+        &self,
+        label: Option<&str>,
+        key: &str,
+    ) -> grafeo_common::utils::error::Result<()>;
+
+    /// Holds the property index on `key` of `label` (`None`: of every label) by its definition,
+    /// for its first use to build: what an open does.
+    fn declare_index(&self, label: Option<&str>, key: &str);
 
     /// Drops the property index on `key` of `label`; `false` when there is none.
     fn drop_label_index(&self, label: &str, key: &str) -> bool;
 
     /// Installs `index` as the vector index on `label:property`.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_property_index`](Self::create_property_index).
     #[cfg(feature = "vector-index")]
     fn add_vector_index(
         &self,
         label: &str,
         property: &str,
         index: std::sync::Arc<grafeo_core::index::vector::VectorIndexKind>,
+    ) -> grafeo_common::utils::error::Result<()>;
+
+    /// Holds the vector index on `label:property` by its definition, for its first use to build in
+    /// `index`, one without a vector: what an open does. An index there already is kept.
+    #[cfg(feature = "vector-index")]
+    fn declare_vector_index(
+        &self,
+        label: &str,
+        property: &str,
+        index: grafeo_core::index::vector::VectorIndexKind,
     );
 
     /// Removes the vector index on `label:property`; `false` when there is
@@ -69,13 +113,13 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
     #[cfg(feature = "vector-index")]
     fn remove_vector_index(&self, label: &str, property: &str) -> bool;
 
-    /// The vector index on `label:property`.
+    /// The quantization of the vector index on `label:property`, built or declared.
     #[cfg(all(feature = "grafeo-file", feature = "vector-index"))]
-    fn get_vector_index(
+    fn vector_index_quantization(
         &self,
         label: &str,
         property: &str,
-    ) -> Option<std::sync::Arc<grafeo_core::index::vector::VectorIndexKind>>;
+    ) -> Option<grafeo_core::index::vector::QuantizationType>;
 
     /// Fills values of `key` an older build spilled (#594) into the nodes
     /// of `label` that have none; returns how many it filled (see
@@ -93,12 +137,26 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
     ) -> grafeo_common::utils::error::Result<usize>;
 
     /// Installs `index` as the text index on `label:property`.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_property_index`](Self::create_property_index).
     #[cfg(feature = "text-index")]
     fn add_text_index(
         &self,
         label: &str,
         property: &str,
         index: std::sync::Arc<parking_lot::RwLock<grafeo_core::index::text::InvertedIndex>>,
+    ) -> grafeo_common::utils::error::Result<()>;
+
+    /// Holds the text index on `label:property` by its definition, for its first use to build: what
+    /// an open does. An index there already is kept.
+    #[cfg(feature = "text-index")]
+    fn declare_text_index(
+        &self,
+        label: &str,
+        property: &str,
+        options: grafeo_core::index::text::TextIndexOptions,
     );
 
     /// Removes the text index on `label:property`; `false` when there is
@@ -118,9 +176,13 @@ pub(crate) trait RootStore: CatalogStore + LoadTarget + GraphBackend {
 
     /// The create ops of every node, then every edge, a reader at `epoch`
     /// sees, with their ids, labels and values at `epoch`: what a graph copy
-    /// logs and applies.
+    /// logs and applies. An item is the error of a read the store cannot
+    /// do.
     #[cfg(feature = "gql")]
-    fn copied(&self, epoch: EpochId) -> Box<dyn Iterator<Item = DataOp> + '_>;
+    fn copied(
+        &self,
+        epoch: EpochId,
+    ) -> Box<dyn Iterator<Item = grafeo_common::utils::error::Result<DataOp>> + '_>;
 
     /// Loads the sections of `image`, the image of the database file `file`
     /// (`None` for a copy in memory), into `store`, `catalog` and the RDF
@@ -158,16 +220,32 @@ macro_rules! root_store_indexes {
             Ok(Self::graph_or_create(self, name)?)
         }
 
-        fn create_property_index(&self, key: &str) {
-            Self::create_property_index(self, key);
+        fn create_property_index(&self, key: &str) -> grafeo_common::utils::error::Result<()> {
+            Self::create_property_index(self, key)
         }
 
         fn drop_property_index(&self, key: &str) -> bool {
             Self::drop_property_index(self, key)
         }
 
-        fn create_label_index(&self, label: &str, key: &str) {
-            Self::create_label_index(self, label, key);
+        fn create_label_index(
+            &self,
+            label: &str,
+            key: &str,
+        ) -> grafeo_common::utils::error::Result<()> {
+            Self::create_label_index(self, label, key)
+        }
+
+        fn load_index_parts(
+            &self,
+            label: Option<&str>,
+            key: &str,
+        ) -> grafeo_common::utils::error::Result<()> {
+            Self::load_index_parts(self, label, key)
+        }
+
+        fn declare_index(&self, label: Option<&str>, key: &str) {
+            Self::declare_index(self, label, key);
         }
 
         fn drop_label_index(&self, label: &str, key: &str) -> bool {
@@ -180,8 +258,18 @@ macro_rules! root_store_indexes {
             label: &str,
             property: &str,
             index: std::sync::Arc<grafeo_core::index::vector::VectorIndexKind>,
+        ) -> grafeo_common::utils::error::Result<()> {
+            Self::add_vector_index(self, label, property, index)
+        }
+
+        #[cfg(feature = "vector-index")]
+        fn declare_vector_index(
+            &self,
+            label: &str,
+            property: &str,
+            index: grafeo_core::index::vector::VectorIndexKind,
         ) {
-            Self::add_vector_index(self, label, property, index);
+            Self::declare_vector_index(self, label, property, index);
         }
 
         #[cfg(feature = "vector-index")]
@@ -190,12 +278,12 @@ macro_rules! root_store_indexes {
         }
 
         #[cfg(all(feature = "grafeo-file", feature = "vector-index"))]
-        fn get_vector_index(
+        fn vector_index_quantization(
             &self,
             label: &str,
             property: &str,
-        ) -> Option<std::sync::Arc<grafeo_core::index::vector::VectorIndexKind>> {
-            Self::get_vector_index(self, label, property)
+        ) -> Option<grafeo_core::index::vector::QuantizationType> {
+            Self::vector_index_quantization(self, label, property)
         }
 
         #[cfg(all(feature = "grafeo-file", feature = "vector-index"))]
@@ -214,8 +302,18 @@ macro_rules! root_store_indexes {
             label: &str,
             property: &str,
             index: std::sync::Arc<parking_lot::RwLock<grafeo_core::index::text::InvertedIndex>>,
+        ) -> grafeo_common::utils::error::Result<()> {
+            Self::add_text_index(self, label, property, index)
+        }
+
+        #[cfg(feature = "text-index")]
+        fn declare_text_index(
+            &self,
+            label: &str,
+            property: &str,
+            options: grafeo_core::index::text::TextIndexOptions,
         ) {
-            Self::add_text_index(self, label, property, index);
+            Self::declare_text_index(self, label, property, options);
         }
 
         #[cfg(feature = "text-index")]
@@ -243,9 +341,14 @@ impl RootStore for RowGroupStore {
         self.nodes_counted()
     }
 
+    #[cfg(all(feature = "wal", feature = "gql"))]
+    fn holds_points(&self) -> bool {
+        Self::holds_points(self)
+    }
+
     /// Loads the sections into the root (see
-    /// `row_group_sections::load_row_group_sections`), which builds the
-    /// catalog's indexes from the rows: nothing is left for after the load.
+    /// `row_group_sections::load_row_group_sections`), which also puts the
+    /// catalog's indexes in it.
     #[cfg(feature = "grafeo-file")]
     fn load_image(
         store: &std::sync::Arc<Self>,
@@ -256,15 +359,14 @@ impl RootStore for RowGroupStore {
             grafeo_core::graph::rdf::RdfStore,
         >,
     ) -> grafeo_common::utils::error::Result<super::sections::LoadedSections> {
-        let history = super::row_group_sections::load_row_group_sections(
+        super::row_group_sections::load_row_group_sections(
             image,
             file,
             store,
             catalog,
             #[cfg(feature = "triple-store")]
             rdf_store,
-        )?;
-        Ok(super::sections::LoadedSections::with_history(history))
+        )
     }
 
     /// Each replayed commit gets an epoch of its own, as a commit of the
@@ -275,18 +377,25 @@ impl RootStore for RowGroupStore {
     }
 
     #[cfg(feature = "gql")]
-    fn copied(&self, epoch: EpochId) -> Box<dyn Iterator<Item = DataOp> + '_> {
-        let nodes = self.nodes_at(epoch).map(|node| DataOp::CreateNode {
-            id: node.id,
-            labels: node.labels,
-            properties: node.properties.into_iter().collect(),
+    fn copied(
+        &self,
+        epoch: EpochId,
+    ) -> Box<dyn Iterator<Item = grafeo_common::utils::error::Result<DataOp>> + '_> {
+        let nodes = self.nodes_at(epoch).map(|node| {
+            node.map(|node| DataOp::CreateNode {
+                id: node.id,
+                labels: node.labels,
+                properties: node.properties.into_iter().collect(),
+            })
         });
-        let edges = self.edges_at(epoch).map(|edge| DataOp::CreateEdge {
-            id: edge.id,
-            src: edge.src,
-            dst: edge.dst,
-            edge_type: edge.edge_type,
-            properties: edge.properties.into_iter().collect(),
+        let edges = self.edges_at(epoch).map(|edge| {
+            edge.map(|edge| DataOp::CreateEdge {
+                id: edge.id,
+                src: edge.src,
+                dst: edge.dst,
+                edge_type: edge.edge_type,
+                properties: edge.properties.into_iter().collect(),
+            })
         });
         Box::new(nodes.chain(edges))
     }

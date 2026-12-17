@@ -33,22 +33,21 @@ use super::catalog_records::{
     constraint_definition, edge_type_definition, graph_indexes, graph_type_definition, index_name,
     node_type_definition, procedure_definition, record_name,
 };
-use super::catalog_section::GraphIndexes;
 use super::root_store::RootStore;
 use crate::catalog::{Catalog, CatalogError};
 use crate::transaction::{BuiltIndex, CommitsHeld, StandaloneChange, TransactionManager};
 
 /// Who applies an op.
-pub(crate) enum Applying<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Applying {
     /// A statement or call, whose checks passed and whose change was logged:
     /// an op that does not apply is a broken invariant.
     Live,
     /// Replay of a logged op, which can meet what the database image holds
     /// already (a crash between writing a checkpoint and trimming the WAL)
     /// or miss what a later op of the WAL removed: an op that finds its
-    /// entry there (or gone, for a drop) changes nothing. The vector and
-    /// text indexes it puts are kept in `unbuilt`, built from the data once
-    /// the whole WAL is replayed. A snapshot's catalog applies the same way.
+    /// entry there (or gone, for a drop) changes nothing. An index it puts
+    /// waits for its first use to build it.
     #[cfg_attr(
         not(feature = "wal"),
         expect(
@@ -56,24 +55,18 @@ pub(crate) enum Applying<'a> {
             reason = "only WAL replay applies this way, and it is not built"
         )
     )]
-    Replay {
-        /// The indexes left to build once the database is built.
-        unbuilt: &'a mut Vec<GraphIndexes>,
-    },
+    Replay,
     /// The catalog of a snapshot, one whole set applied to an empty catalog
     /// (an import, a restore): no record repeats or misses another, so one
-    /// that does not apply is damage, as for a live op. Its vector and text
-    /// indexes are kept in `unbuilt`, as on replay.
-    Snapshot {
-        /// The indexes left to build once the database is built.
-        unbuilt: &'a mut Vec<GraphIndexes>,
-    },
+    /// that does not apply is damage, as for a live op. Its indexes wait for
+    /// their first use, as on replay.
+    Snapshot,
 }
 
-impl Applying<'_> {
+impl Applying {
     /// `outcome` of a catalog call for `op`: a repeat is no error on replay.
     fn catalog(
-        &self,
+        self,
         op: &StandaloneOp,
         outcome: std::result::Result<(), CatalogError>,
     ) -> Result<()> {
@@ -89,8 +82,8 @@ impl Applying<'_> {
 
     /// Whether `error` is one replay meets for an op whose effect is there
     /// already, or whose entry a later op removed (see [`Applying::Replay`]).
-    fn tolerates(&self, error: &CatalogError) -> bool {
-        matches!(self, Self::Replay { .. })
+    fn tolerates(self, error: &CatalogError) -> bool {
+        matches!(self, Self::Replay)
             && matches!(
                 error,
                 CatalogError::TypeAlreadyExists(_)
@@ -106,22 +99,13 @@ impl Applying<'_> {
 
     /// Fails a live op or a snapshot's that found nothing to change (`what`
     /// says what it missed); replay goes on.
-    fn missing(&self, op: &StandaloneOp, what: &str) -> Result<()> {
+    fn missing(self, op: &StandaloneOp, what: &str) -> Result<()> {
         match self {
-            Self::Live | Self::Snapshot { .. } => Err(not_applied(op, what)),
-            Self::Replay { .. } => {
+            Self::Live | Self::Snapshot => Err(not_applied(op, what)),
+            Self::Replay => {
                 grafeo_common::grafeo_debug!("WAL replay skipped {}: {what}", describe(op));
                 Ok(())
             }
-        }
-    }
-
-    /// The indexes left to build once the database is built: none live,
-    /// where every index is built as it is put.
-    fn unbuilt(&mut self) -> Option<&mut Vec<GraphIndexes>> {
-        match self {
-            Self::Live => None,
-            Self::Replay { unbuilt } | Self::Snapshot { unbuilt } => Some(unbuilt),
         }
     }
 }
@@ -248,7 +232,7 @@ pub(crate) fn apply_to_catalog(op: &StandaloneOp, catalog: &Catalog) -> Result<(
             None,
             None,
             catalog,
-            &mut Applying::Live,
+            Applying::Live,
         ),
     }
 }
@@ -431,10 +415,11 @@ fn label_index_claim(graph: Option<&String>, label: &str, key: &str) -> String {
 ///
 /// # Errors
 ///
-/// The error of writing the group: nothing is applied then. An op that does
-/// not apply after the group was logged is a broken invariant: the error
-/// comes back and the database is poisoned (no commit until it is reopened,
-/// whose replay applies the group).
+/// The error of writing the group, or of reading a part on file an index is
+/// created from: nothing is applied then. An op that does not apply after the
+/// group was logged is a broken invariant: the error comes back and the
+/// database is poisoned (no commit until it is reopened, whose replay applies
+/// the group).
 pub(crate) fn commit<S: RootStore>(
     change: StandaloneChange,
     _held: &CommitsHeld<'_>,
@@ -469,23 +454,23 @@ pub(crate) fn commit<S: RootStore>(
         },
         change.take_reserved(),
     );
+    if let Some(store) = store {
+        for op in change.ops() {
+            load_index_parts(op, store)?;
+        }
+    }
     #[cfg(feature = "wal")]
     if let Some(wal) = wal {
         log(wal, &change, manager)?;
     }
     for (op, built) in change.into_ops() {
-        if let Err(error) = apply(&op, built, store, catalog, &mut Applying::Live) {
+        if let Err(error) = apply(&op, built, store, catalog, Applying::Live) {
             manager.poison(&format!("a logged change did not apply: {error}"));
             return Err(error);
         }
     }
     Ok(())
 }
-
-/// About the heap bytes an index takes per node it holds, for a property
-/// index the build of which runs at the apply: its value, the node's id and
-/// the map's slot.
-const PROPERTY_INDEX_BYTES_PER_NODE: usize = 64;
 
 /// A grant of what the property index builds of `change` take, from the
 /// nodes of their graph (they build at the apply; a vector or text index
@@ -501,7 +486,7 @@ fn reserve_index_builds<S: RootStore>(
     store: &Arc<S>,
 ) -> Result<Option<grafeo_common::memory::buffer::MemoryGrant>> {
     use grafeo_common::memory::buffer::MemoryRegion;
-    use grafeo_common::utils::error::LimitBound;
+    use grafeo_core::graph::rowgroup::PROPERTY_INDEX_BYTES_PER_NODE;
 
     let Some(manager) = store.memory_manager_of() else {
         return Ok(None);
@@ -529,11 +514,39 @@ fn reserve_index_builds<S: RootStore>(
     if bytes == 0 {
         return Ok(None);
     }
-    let mut grant = manager.empty_grant(MemoryRegion::IndexBuffers);
-    if grant.try_grow(bytes) || (manager.make_room(bytes) && grant.try_grow(bytes)) {
-        Ok(Some(grant))
-    } else {
-        Err(manager.refusal(LimitBound::MemoryLimit, bytes).into())
+    Ok(Some(manager.reserve(bytes, MemoryRegion::IndexBuffers)?))
+}
+
+/// Reads the parts on file that the index `op` puts is created from, ahead of logging it: a
+/// part that cannot be read refuses the index, where the apply after the log would poison the
+/// database. An op that puts no index, or puts it on a graph the same change creates, reads
+/// none.
+///
+/// # Errors
+///
+/// The error of reading a part.
+pub(crate) fn load_index_parts<S: RootStore>(op: &StandaloneOp, store: &Arc<S>) -> Result<()> {
+    let (graph, label, key) = match op {
+        StandaloneOp::PutCatalog(CatalogRecord::Index(record)) => {
+            let (label, key) = match &record.index {
+                IndexKindRecord::Property { key } => (None, key),
+                IndexKindRecord::Vector {
+                    label, property, ..
+                }
+                | IndexKindRecord::Text {
+                    label, property, ..
+                } => (Some(label.as_str()), property),
+            };
+            (&record.graph, label, key)
+        }
+        StandaloneOp::PutCatalog(CatalogRecord::LabelIndex(record)) => {
+            (&record.graph, Some(record.label.as_str()), &record.key)
+        }
+        _ => return Ok(()),
+    };
+    match graph_store(store, graph.as_deref()) {
+        Some(target) => target.load_index_parts(label, key),
+        None => Ok(()),
     }
 }
 
@@ -602,7 +615,7 @@ pub(crate) fn commit_copy<S: RootStore>(
         log_copy(wal, &change, manager, epoch, (source, dest))?;
     }
     for (op, built) in change.into_ops() {
-        if let Err(error) = apply(&op, built, Some(store), catalog, &mut Applying::Live) {
+        if let Err(error) = apply(&op, built, Some(store), catalog, Applying::Live) {
             manager.poison(&format!("a logged change did not apply: {error}"));
             return Err(error);
         }
@@ -613,7 +626,12 @@ pub(crate) fn commit_copy<S: RootStore>(
         return Err(Error::Internal(message));
     };
     for op in source.copied(epoch) {
-        if let Err(error) = target.apply(&op, Writer::Replay { epoch }) {
+        let applied = op.and_then(|op| {
+            target
+                .apply(&op, Writer::Replay { epoch })
+                .map_err(|error| Error::Internal(error.to_string()))
+        });
+        if let Err(error) = applied {
             let message = format!("a logged copy into {dest} did not apply: {error}");
             manager.poison(&message);
             return Err(Error::Internal(message));
@@ -643,9 +661,12 @@ fn log_copy<S: RootStore>(
 
     use super::wal_log::{commit_error, write_copy};
 
-    let mut group = wal
-        .begin_group(TransactionId::SYSTEM)
-        .map_err(commit_error)?;
+    let begun = if source.holds_points() {
+        wal.begin_point_group(TransactionId::SYSTEM)
+    } else {
+        wal.begin_group(TransactionId::SYSTEM)
+    };
+    let mut group = begun.map_err(commit_error)?;
     write_copy(&mut group, change, epoch, dest, source.copied(epoch))?;
     match group.finish() {
         Ok(_) => Ok(()),
@@ -733,7 +754,7 @@ pub(crate) fn apply<S: RootStore>(
     built: Option<BuiltIndex>,
     store: Option<&Arc<S>>,
     catalog: &Catalog,
-    applying: &mut Applying<'_>,
+    applying: Applying,
 ) -> Result<()> {
     match op {
         StandaloneOp::CreateGraph { name } => {
@@ -744,9 +765,6 @@ pub(crate) fn apply<S: RootStore>(
             }
         }
         StandaloneOp::DropGraph { name } => {
-            if let Some(unbuilt) = applying.unbuilt() {
-                unbuilt.retain(|graph| graph.graph.as_deref() != Some(name.as_str()));
-            }
             if built_in(store, op)?.drop_graph(name) {
                 // The graph's type goes with it.
                 catalog.unbind_graph(name);
@@ -780,9 +798,11 @@ pub(crate) fn apply<S: RootStore>(
 }
 
 /// Whether `record` holds rules writes must meet: an open transaction's commit then checks
-/// its writes again.
+/// its writes again. A vector index fixes the size of its vectors; the other indexes take
+/// any value.
 fn holds_rules(record: &CatalogRecord) -> bool {
     match record {
+        CatalogRecord::Index(record) => matches!(record.index, IndexKindRecord::Vector { .. }),
         CatalogRecord::NodeType(_)
         | CatalogRecord::EdgeType(_)
         | CatalogRecord::GraphType(_)
@@ -791,14 +811,14 @@ fn holds_rules(record: &CatalogRecord) -> bool {
         CatalogRecord::StoredConfig(_)
         | CatalogRecord::CdcConfig(_)
         | CatalogRecord::Schema(_)
-        | CatalogRecord::Index(_)
         | CatalogRecord::LabelIndex(_)
         | CatalogRecord::IndexName(_)
         | CatalogRecord::Procedure(_) => false,
     }
 }
 
-/// [`holds_rules`] of a record `key` names.
+/// Whether the drop of the record `key` names changes the rules writes must meet. A dropped
+/// index takes a rule away, so no write breaks one for it.
 fn key_of_rules(key: &CatalogKey) -> bool {
     match key {
         CatalogKey::NodeType(_)
@@ -883,7 +903,7 @@ pub(crate) fn commit_rdf(
 pub(crate) fn apply_rdf(
     op: &StandaloneOp,
     rdf: &grafeo_core::graph::rdf::RdfStore,
-    applying: &Applying<'_>,
+    applying: Applying,
 ) -> Result<()> {
     use grafeo_core::graph::rdf::{ApplyMode, CommitChange};
 
@@ -913,7 +933,7 @@ fn put<S: RootStore>(
     built: Option<BuiltIndex>,
     store: Option<&Arc<S>>,
     catalog: &Catalog,
-    applying: &mut Applying<'_>,
+    applying: Applying,
 ) -> Result<()> {
     match record {
         CatalogRecord::StoredConfig(config) => {
@@ -970,8 +990,7 @@ fn put<S: RootStore>(
         CatalogRecord::LabelIndex(record) => {
             match graph_store(built_in(store, op)?, record.graph.as_deref()) {
                 Some(target) => {
-                    target.create_label_index(&record.label, &record.key);
-                    Ok(())
+                    put_property_index(&*target, Some(&record.label), &record.key, applying)
                 }
                 None => applying.missing(op, "the graph does not exist"),
             }
@@ -1018,37 +1037,49 @@ fn graph_store<S: RootStore>(store: &Arc<S>, graph: Option<&str>) -> Option<Arc<
     }
 }
 
+/// Puts the property index on `key` of `label` (`None`: of every label) in
+/// `target`: built from the data for a statement, by its definition on a
+/// replay or from a snapshot, for its first use to build (#713).
+fn put_property_index<S: RootStore>(
+    target: &S,
+    label: Option<&str>,
+    key: &str,
+    applying: Applying,
+) -> Result<()> {
+    match (applying, label) {
+        (Applying::Live, None) => target.create_property_index(key),
+        (Applying::Live, Some(label)) => target.create_label_index(label, key),
+        (Applying::Replay | Applying::Snapshot, _) => {
+            target.declare_index(label, key);
+            Ok(())
+        }
+    }
+}
+
 /// Applies the put of an index record (see [`apply`]): installs the index a
-/// statement built, or a property index, which is built from the data at
-/// once. Replay keeps a vector or text index for the build after the replay
-/// instead, in place of an index of the same key the image held.
+/// statement built, or a property index (see [`put_property_index`]). Replay
+/// and a snapshot put a vector or text index by its definition instead, for
+/// its first use to build, in place of an index of the same key the image
+/// held.
 fn put_index<S: RootStore>(
     op: &StandaloneOp,
     record: &IndexRecord,
     built: Option<BuiltIndex>,
     store: &Arc<S>,
-    applying: &mut Applying<'_>,
+    applying: Applying,
 ) -> Result<()> {
     let Some(target) = graph_store(store, record.graph.as_deref()) else {
         return applying.missing(op, "the graph does not exist");
     };
     if let IndexKindRecord::Property { key } = &record.index {
-        target.create_property_index(key);
-        return Ok(());
+        return put_property_index(&*target, None, key, applying);
     }
     match (applying, built) {
-        (Applying::Replay { unbuilt } | Applying::Snapshot { unbuilt }, _) => {
-            let key = index_key(&record.index);
-            remove_index(&*target, &key);
-            forget_unbuilt(unbuilt, record.graph.as_deref(), &key);
-            let mut indexes = graph_indexes(vec![record.clone()])?;
-            match unbuilt.iter_mut().find(|graph| graph.graph == record.graph) {
-                Some(graph) => {
-                    let indexes = indexes.remove(0);
-                    graph.vector.extend(indexes.vector);
-                    graph.text.extend(indexes.text);
-                }
-                None => unbuilt.append(&mut indexes),
+        (Applying::Replay | Applying::Snapshot, _) => {
+            let indexes = graph_indexes(vec![record.clone()])?;
+            remove_index(&*target, &index_key(&record.index));
+            for indexes in &indexes {
+                super::index::declare_indexes(&*target, indexes);
             }
             Ok(())
         }
@@ -1084,8 +1115,7 @@ fn install<S: RootStore>(target: &S, kind: &IndexKindRecord, index: BuiltIndex) 
                     "a vector index built for {kind:?}"
                 )));
             };
-            target.add_vector_index(label, property, Arc::new(index));
-            Ok(())
+            target.add_vector_index(label, property, Arc::new(index))
         }
         #[cfg(feature = "text-index")]
         BuiltIndex::Text(index) => {
@@ -1095,8 +1125,7 @@ fn install<S: RootStore>(target: &S, kind: &IndexKindRecord, index: BuiltIndex) 
             else {
                 return Err(Error::Internal(format!("a text index built for {kind:?}")));
             };
-            target.add_text_index(label, property, Arc::new(parking_lot::RwLock::new(index)));
-            Ok(())
+            target.add_text_index(label, property, Arc::new(parking_lot::RwLock::new(index)))
         }
     }
 }
@@ -1133,33 +1162,13 @@ fn remove_index<S: RootStore>(target: &S, key: &IndexKeyRecord) -> bool {
     }
 }
 
-/// Removes the vector or text index `key` names in the graph `graph` from
-/// the indexes left to build.
-fn forget_unbuilt(unbuilt: &mut Vec<GraphIndexes>, graph: Option<&str>, key: &IndexKeyRecord) {
-    for indexes in unbuilt
-        .iter_mut()
-        .filter(|indexes| indexes.graph.as_deref() == graph)
-    {
-        match key {
-            IndexKeyRecord::Property { .. } => {}
-            IndexKeyRecord::Vector { label, property } => indexes
-                .vector
-                .retain(|def| (&def.label, &def.property) != (label, property)),
-            IndexKeyRecord::Text { label, property } => indexes
-                .text
-                .retain(|def| (&def.label, &def.property) != (label, property)),
-        }
-    }
-    unbuilt.retain(|indexes| !indexes.is_empty());
-}
-
 /// Applies the drop of the entry `key` names (see [`apply`]).
 fn drop_entry<S: RootStore>(
     op: &StandaloneOp,
     key: &CatalogKey,
     store: Option<&Arc<S>>,
     catalog: &Catalog,
-    applying: &mut Applying<'_>,
+    applying: Applying,
 ) -> Result<()> {
     match key {
         CatalogKey::StoredConfig => {
@@ -1201,9 +1210,6 @@ fn drop_entry<S: RootStore>(
             applying.catalog(op, outcome)
         }
         CatalogKey::Index { graph, index } => {
-            if let Some(unbuilt) = applying.unbuilt() {
-                forget_unbuilt(unbuilt, graph.as_deref(), index);
-            }
             match graph_store(built_in(store, op)?, graph.as_deref()) {
                 Some(target) if remove_index(&*target, index) => Ok(()),
                 Some(_) => applying.missing(op, "there is no such index"),
@@ -1234,8 +1240,7 @@ fn drop_entry<S: RootStore>(
 
 /// Replays the standalone op the WAL record `record` holds (a framed WAL v2
 /// log record): applies it as the statement that logged it did (see
-/// [`Applying::Replay`]), the vector and text indexes it puts kept in
-/// `unbuilt`. `wal` names the WAL in errors.
+/// [`Applying::Replay`]). `wal` names the WAL in errors.
 ///
 /// # Errors
 ///
@@ -1250,7 +1255,6 @@ pub(crate) fn replay<S: RootStore>(
     store: &Arc<S>,
     #[cfg(feature = "triple-store")] rdf: &grafeo_core::graph::rdf::RdfStore,
     catalog: &Catalog,
-    unbuilt: &mut Vec<GraphIndexes>,
 ) -> Result<()> {
     use grafeo_common::storage::{LogRecord, read_log_records};
     use grafeo_common::utils::error::StorageError;
@@ -1275,7 +1279,7 @@ pub(crate) fn replay<S: RootStore>(
         let applied = if matches!(op, StandaloneOp::RdfGraph(_)) {
             #[cfg(feature = "triple-store")]
             {
-                apply_rdf(&op, rdf, &Applying::Replay { unbuilt })
+                apply_rdf(&op, rdf, Applying::Replay)
             }
             // This build cannot replay it: the next checkpoint would write
             // the file without its change, and remove the WAL.
@@ -1287,13 +1291,7 @@ pub(crate) fn replay<S: RootStore>(
                 ));
             }
         } else {
-            apply(
-                &op,
-                None,
-                Some(store),
-                catalog,
-                &mut Applying::Replay { unbuilt },
-            )
+            apply(&op, None, Some(store), catalog, Applying::Replay)
         };
         applied.map_err(|error| failed(error.to_string()))?;
     }

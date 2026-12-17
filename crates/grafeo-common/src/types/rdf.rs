@@ -300,12 +300,163 @@ impl Term {
         ))
     }
 
+    /// The term as an N-Triples, N-Quads or Turtle document writes it, so that a reader gives
+    /// it back: an IRI or a datatype with [`escape_iri`], a blank node label with
+    /// [`ntriples_label`]. A language tag has no escape: one that is no tag ([`is_language_tag`])
+    /// is written as it is.
+    #[must_use]
+    pub fn document_form(&self) -> DocumentForm<'_> {
+        DocumentForm(self)
+    }
+
     /// Converts this term to its N-Triples string representation.
     ///
     /// Round-trips with [`from_ntriples`](Self::from_ntriples).
     pub fn to_ntriples(&self) -> String {
         self.to_string()
     }
+}
+
+/// A term as a document writes it (see [`Term::document_form`]).
+pub struct DocumentForm<'a>(&'a Term);
+
+impl fmt::Display for DocumentForm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Term::Iri(iri) => write!(f, "<{}>", escape_iri(iri.as_str())),
+            Term::BlankNode(node) => write!(f, "_:{}", ntriples_label(node.id())),
+            Term::Literal(literal) => {
+                write_lexical_form(f, literal.value())?;
+                if let Some(language) = literal.language() {
+                    write!(f, "@{language}")
+                } else if literal.datatype() == Literal::XSD_STRING {
+                    Ok(())
+                } else {
+                    write!(f, "^^<{}>", escape_iri(literal.datatype()))
+                }
+            }
+        }
+    }
+}
+
+/// `iri` as a document writes it between `<` and `>`: each character that an IRI in N-Triples,
+/// N-Quads and Turtle may not hold as it is (a space or a control character, `<`, `>`, `"`,
+/// `{`, `}`, `|`, `^`, a backtick, a backslash) as a `\u` escape, which their readers decode,
+/// so every IRI is read back as it is.
+#[must_use]
+pub fn escape_iri(iri: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    let escaped =
+        |c: char| c <= ' ' || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\');
+    if !iri.contains(escaped) {
+        return std::borrow::Cow::Borrowed(iri);
+    }
+    let mut written = String::with_capacity(iri.len() + 10);
+    for c in iri.chars() {
+        if escaped(c) {
+            let _ = write!(written, "\\u{:04X}", u32::from(c));
+        } else {
+            written.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(written)
+}
+
+/// Whether `tag` is a language tag as N-Triples and Turtle write one (`LANGTAG`): letters,
+/// then parts of letters and digits after a `-` (`en`, `en-GB`, `sgn-BE-fr`).
+#[must_use]
+pub fn is_language_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    parts
+        .next()
+        .is_some_and(|first| !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphabetic()))
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The label an N-Triples or N-Quads document writes for the blank node labelled `label`: the
+/// label as it is when N-Triples allows it, otherwise a substitute (see [`turtle_label`]).
+#[must_use]
+pub fn ntriples_label(label: &str) -> std::borrow::Cow<'_, str> {
+    document_label(label, true)
+}
+
+/// The label a Turtle document writes for the blank node labelled `label`: the label as it is
+/// when Turtle allows it (as N-Triples, without `:`), otherwise a substitute: `_\u{b7}`, then the
+/// label with each character a label may not hold, and each `.`, `:` and `\u{b7}`, written as
+/// `\u{b7}`, its code point in hex and `\u{b7}`. A label that starts with `_\u{b7}` is
+/// substituted too, so two labels are never written as one. Labels belong to their document,
+/// so the graph a reader gets is the same.
+#[must_use]
+pub fn turtle_label(label: &str) -> std::borrow::Cow<'_, str> {
+    document_label(label, false)
+}
+
+/// Whether `name` is the local part of a Turtle prefixed name as it is, without escapes or `%`
+/// codes: the grammar of an N-Triples blank node label, which takes `:` anywhere.
+#[must_use]
+pub fn is_turtle_local_name(name: &str) -> bool {
+    has_label_grammar(name, true)
+}
+
+/// Whether `c` may start a SPARQL variable or blank node label: a letter of the name grammar or
+/// `_`; a variable and a label may also start with a digit.
+#[must_use]
+pub fn is_name_start_char(c: char) -> bool {
+    is_label_start(c, false)
+}
+
+/// Whether `c` may follow the first character of a SPARQL or Turtle name: a start character, a
+/// digit, `-`, `\u{b7}` or a combining mark of the name grammar. A variable takes all but `-`.
+#[must_use]
+pub fn is_name_char(c: char) -> bool {
+    is_label_char(c, false)
+}
+
+/// Whether `label` follows the blank node label grammar of N-Triples (`colon`) or Turtle.
+fn has_label_grammar(label: &str, colon: bool) -> bool {
+    label
+        .chars()
+        .next()
+        .is_some_and(|c| is_label_start(c, colon) || c.is_ascii_digit())
+        && !label.ends_with('.')
+        && label.chars().all(|c| is_label_char(c, colon) || c == '.')
+}
+
+fn document_label(label: &str, colon: bool) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    const MARK: char = '\u{b7}';
+    if has_label_grammar(label, colon) && !label.starts_with("_\u{b7}") {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    let mut written = String::from("_\u{b7}");
+    for c in label.chars() {
+        if c != MARK && c != ':' && is_label_char(c, false) {
+            written.push(c);
+        } else {
+            let _ = write!(written, "{MARK}{:x}{MARK}", u32::from(c));
+        }
+    }
+    std::borrow::Cow::Owned(written)
+}
+
+/// A character that may start a blank node label, besides a digit, in N-Triples (`colon`),
+/// which takes `:`, or in Turtle, which does not.
+fn is_label_start(c: char, colon: bool) -> bool {
+    c == '_'
+        || (colon && c == ':')
+        || c.is_ascii_alphabetic()
+        || matches!(u32::from(c),
+            0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x2FF | 0x370..=0x37D | 0x37F..=0x1FFF
+            | 0x200C..=0x200D | 0x2070..=0x218F | 0x2C00..=0x2FEF | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF | 0xFDF0..=0xFFFD | 0x10000..=0xEFFFF)
+}
+
+/// A character that may follow the first of a blank node label in N-Triples (`colon`) or Turtle.
+fn is_label_char(c: char, colon: bool) -> bool {
+    is_label_start(c, colon)
+        || c == '-'
+        || c.is_ascii_digit()
+        || matches!(u32::from(c), 0xB7 | 0x300..=0x36F | 0x203F..=0x2040)
 }
 
 /// Reads the value of the literal that starts `s` (with its opening quote):
@@ -405,6 +556,116 @@ pub fn unescape_iri(text: &str) -> Result<std::borrow::Cow<'_, str>, TermParseEr
         iri.push(decoded);
     }
     Ok(std::borrow::Cow::Owned(iri))
+}
+
+/// The IRI that `reference`, an IRI as a document or a query writes it, stands for under the
+/// base IRI `base`: the reference resolution of RFC 3986, section 5.2, without normalization, as
+/// Turtle and SPARQL define it. An absolute IRI is returned as it is, and so is a relative one
+/// when `base` itself is not absolute.
+///
+/// ```
+/// use grafeo_common::types::rdf::resolve_iri;
+///
+/// let base = "http://example.org/people/alix";
+/// assert_eq!(resolve_iri(base, "gus"), "http://example.org/people/gus");
+/// assert_eq!(resolve_iri(base, "../cities"), "http://example.org/cities");
+/// assert_eq!(resolve_iri(base, "#name"), "http://example.org/people/alix#name");
+/// assert_eq!(resolve_iri(base, "https://grafeo.dev/"), "https://grafeo.dev/");
+/// ```
+#[must_use]
+pub fn resolve_iri<'a>(base: &str, reference: &'a str) -> std::borrow::Cow<'a, str> {
+    let (None, Some(scheme)) = (scheme_of(reference), scheme_of(base)) else {
+        return std::borrow::Cow::Borrowed(reference);
+    };
+    let (base_authority, base_path, base_query, _) = iri_parts(&base[scheme.len() + 1..]);
+    let (authority, path, query, fragment) = iri_parts(reference);
+    let (authority, path, query) = if authority.is_some() {
+        (authority, without_dot_segments(path), query)
+    } else if path.is_empty() {
+        (base_authority, base_path.to_string(), query.or(base_query))
+    } else {
+        let merged = if path.starts_with('/') {
+            path.to_string()
+        } else if base_authority.is_some() && base_path.is_empty() {
+            format!("/{path}")
+        } else {
+            let directory = base_path.rfind('/').map_or(0, |slash| slash + 1);
+            format!("{}{path}", &base_path[..directory])
+        };
+        (base_authority, without_dot_segments(&merged), query)
+    };
+    let mut iri = format!("{scheme}:");
+    for (mark, part) in [
+        ("//", authority),
+        ("", Some(path.as_str())),
+        ("?", query),
+        ("#", fragment),
+    ] {
+        if let Some(part) = part {
+            iri.push_str(mark);
+            iri.push_str(part);
+        }
+    }
+    std::borrow::Cow::Owned(iri)
+}
+
+/// The scheme of `iri` (`http`), if it has one: it is then absolute.
+fn scheme_of(iri: &str) -> Option<&str> {
+    let end = iri.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))?;
+    (iri[end..].starts_with(':') && iri.starts_with(|c: char| c.is_ascii_alphabetic()))
+        .then(|| &iri[..end])
+}
+
+/// The authority, path, query and fragment of `iri`, which has no scheme.
+fn iri_parts(iri: &str) -> (Option<&str>, &str, Option<&str>, Option<&str>) {
+    let (rest, fragment) = part_after(iri, '#');
+    let (rest, query) = part_after(rest, '?');
+    match rest.strip_prefix("//") {
+        Some(rest) => {
+            let end = rest.find('/').unwrap_or(rest.len());
+            (Some(&rest[..end]), &rest[end..], query, fragment)
+        }
+        None => (None, rest, query, fragment),
+    }
+}
+
+/// `text` up to the first `mark`, and what follows it if it has one.
+fn part_after(text: &str, mark: char) -> (&str, Option<&str>) {
+    match text.split_once(mark) {
+        Some((before, after)) => (before, Some(after)),
+        None => (text, None),
+    }
+}
+
+/// `path` without its `.` and `..` segments (RFC 3986, section 5.2.4).
+fn without_dot_segments(path: &str) -> String {
+    let mut input = path;
+    let mut output = String::with_capacity(path.len());
+    while !input.is_empty() {
+        if let Some(rest) = input
+            .strip_prefix("../")
+            .or_else(|| input.strip_prefix("./"))
+        {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") || input == "/.." {
+            input = if input.len() > 3 { &input[3..] } else { "/" };
+            output.truncate(output.rfind('/').unwrap_or(0));
+        } else if matches!(input, "." | "..") {
+            input = "";
+        } else {
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..]
+                .find('/')
+                .map_or(input.len(), |slash| start + slash);
+            output.push_str(&input[..end]);
+            input = &input[end..];
+        }
+    }
+    output
 }
 
 /// How many characters of a refused string a [`TermParseError`] shows.
@@ -530,6 +791,22 @@ impl BlankNode {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// A label that no other blank node has, made for one that a load or a query creates:
+    /// `g`, 16 hex digits of a number drawn once per process (with the process id mixed in, so
+    /// two processes forked after the draw differ), and a counter in hex. Only letters and
+    /// digits, so a label made from it with `_` or `-` and more text is new too.
+    #[must_use]
+    pub fn fresh_label() -> String {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static RUN: OnceLock<u64> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let run = *RUN.get_or_init(crate::utils::random::next_u64);
+        #[cfg(not(target_arch = "wasm32"))]
+        let run = run ^ u64::from(std::process::id());
+        format!("g{run:016x}{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -874,21 +1151,25 @@ fn datetime_value(text: &str) -> Option<crate::types::Value> {
     Some(Value::Timestamp(Timestamp::from_date_time(date, time)))
 }
 
+/// `value` as a literal's quoted lexical form, with its escapes.
+fn write_lexical_form(f: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
+    write!(f, "\"")?;
+    for ch in value.chars() {
+        match ch {
+            '"' => write!(f, "\\\"")?,
+            '\\' => write!(f, "\\\\")?,
+            '\n' => write!(f, "\\n")?,
+            '\r' => write!(f, "\\r")?,
+            '\t' => write!(f, "\\t")?,
+            _ => write!(f, "{ch}")?,
+        }
+    }
+    write!(f, "\"")
+}
+
 impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Escape special characters in the value
-        write!(f, "\"")?;
-        for ch in self.value.chars() {
-            match ch {
-                '"' => write!(f, "\\\"")?,
-                '\\' => write!(f, "\\\\")?,
-                '\n' => write!(f, "\\n")?,
-                '\r' => write!(f, "\\r")?,
-                '\t' => write!(f, "\\t")?,
-                _ => write!(f, "{}", ch)?,
-            }
-        }
-        write!(f, "\"")?;
+        write_lexical_form(f, &self.value)?;
 
         if let Some(ref lang) = self.language {
             write!(f, "@{}", lang)
@@ -987,6 +1268,119 @@ pub mod testing {
 mod tests {
     use super::testing::{escaped, unusual_terms};
     use super::*;
+
+    /// Two labels give two document labels: the mark is escaped too, so a label that holds the
+    /// escape of another (`a\u{b7}3a\u{b7}b` beside `a:b`) stays apart from it on a reload.
+    #[test]
+    fn a_label_holding_an_escape_stays_apart_from_the_escaped_label() {
+        for colon in [false, true] {
+            let escaped = document_label("a:b c", colon);
+            let holding = document_label("a\u{b7}3a\u{b7}b c", colon);
+            assert_eq!(
+                holding, "_\u{b7}a\u{b7}b7\u{b7}3a\u{b7}b7\u{b7}b\u{b7}20\u{b7}c",
+                "colon {colon}"
+            );
+            assert_ne!(escaped, holding, "colon {colon}");
+        }
+    }
+
+    #[test]
+    fn a_document_writes_every_iri_with_its_escapes() {
+        for (iri, written) in [
+            ("http://ex.org/a", "http://ex.org/a"),
+            ("Krak\u{f3}w", "Krak\u{f3}w"),
+            ("a>b", "a\\u003Eb"),
+            ("a b", "a\\u0020b"),
+            ("a\\b", "a\\u005Cb"),
+            ("a\nb\u{7f}", "a\\u000Ab\u{7f}"),
+            (
+                "<\"{}|^`",
+                "\\u003C\\u0022\\u007B\\u007D\\u007C\\u005E\\u0060",
+            ),
+        ] {
+            assert_eq!(escape_iri(iri), written, "{iri:?}");
+            assert_eq!(
+                Term::iri(iri).document_form().to_string(),
+                format!("<{written}>")
+            );
+            assert_eq!(
+                Term::typed_literal("1", iri).document_form().to_string(),
+                format!("\"1\"^^<{written}>")
+            );
+            assert_eq!(unescape_iri(written).unwrap(), iri, "read back");
+        }
+        assert_eq!(
+            Term::lang_literal("a\"b", "en").document_form().to_string(),
+            "\"a\\\"b\"@en"
+        );
+    }
+
+    #[test]
+    fn a_document_writes_a_label_it_cannot_hold_under_one_of_its_own() {
+        for label in [
+            "b0",
+            "0",
+            "_a",
+            "a-b",
+            "a.b",
+            "\u{e9}\u{e9}n",
+            "a\u{b7}b",
+            "a\u{300}",
+        ] {
+            assert_eq!(ntriples_label(label), label);
+            assert_eq!(turtle_label(label), label);
+        }
+        assert_eq!(ntriples_label("a:b"), "a:b");
+        assert_eq!(turtle_label("a:b"), "_\u{b7}a\u{b7}3a\u{b7}b");
+        let odd = [
+            "", "-a", ".a", "a.", "a b", "a\u{a0}b", "a<b", "a>b", "a\"b", "a\\b", "\u{d7}", ":a",
+            "\u{b7}a", "_\u{b7}a", "_\u{b7}",
+        ];
+        let mut written = std::collections::HashSet::new();
+        for label in odd.iter().chain(&["a:b", "b0", "_a", "a\u{b7}3a\u{b7}b"]) {
+            for form in [ntriples_label(label), turtle_label(label)] {
+                assert!(
+                    form.chars().all(|c| is_label_char(c, true) || c == '.')
+                        && !form.ends_with('.')
+                        && form.chars().next().is_some_and(|c| is_label_start(c, true)),
+                    "{label:?} is written {form:?}"
+                );
+            }
+            assert!(
+                written.insert(turtle_label(label)),
+                "{label:?}: two labels as one"
+            );
+        }
+        for label in odd {
+            assert!(turtle_label(label).starts_with("_\u{b7}"), "{label:?}");
+            // N-Triples labels may hold a colon anywhere, Turtle labels nowhere.
+            let kept = label.starts_with(':');
+            assert_eq!(ntriples_label(label) == *label, kept, "{label:?}");
+        }
+        assert_eq!(ntriples_label("a:b"), "a:b");
+    }
+
+    #[test]
+    fn a_language_tag_has_letters_then_parts_of_letters_and_digits() {
+        for tag in ["en", "en-GB", "sgn-BE-fr", "x-1"] {
+            assert!(is_language_tag(tag), "{tag:?}");
+        }
+        for tag in ["", "1en", "en-", "-en", "en--GB", "en GB", "e.n", "\u{e9}"] {
+            assert!(!is_language_tag(tag), "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn a_fresh_label_is_new_and_written_as_it_is() {
+        let labels: std::collections::HashSet<String> =
+            (0..10_000).map(|_| BlankNode::fresh_label()).collect();
+        assert_eq!(labels.len(), 10_000);
+        for label in &labels {
+            assert!(label.bytes().all(|b| b.is_ascii_alphanumeric()), "{label}");
+            assert_eq!(ntriples_label(label), *label);
+            assert_eq!(turtle_label(label), *label);
+        }
+    }
 
     #[test]
     fn an_unsupported_term_kind_is_an_error_that_names_the_term() {
@@ -1192,6 +1586,89 @@ mod tests {
                 unescape_iri(&text).unwrap_err().to_string(),
                 format!("not an N-Triples term ({}): {text:?}", escaped(reason)),
                 "{text}"
+            );
+        }
+    }
+
+    /// The examples of RFC 3986, section 5.4, and what they leave out: a base without a path,
+    /// with a fragment or without an authority, text that is not ASCII, and no base to resolve
+    /// against.
+    #[test]
+    fn a_relative_iri_resolves_as_rfc_3986_does() {
+        for (reference, iri) in [
+            ("g:h", "g:h"),
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("//g", "http://g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q#s"),
+            ("g#s", "http://a/b/c/g#s"),
+            ("g?y#s", "http://a/b/c/g?y#s"),
+            (";x", "http://a/b/c/;x"),
+            ("g;x", "http://a/b/c/g;x"),
+            ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../", "http://a/"),
+            ("../../g", "http://a/g"),
+            ("../../../g", "http://a/g"),
+            ("../../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("/../g", "http://a/g"),
+            ("g.", "http://a/b/c/g."),
+            (".g", "http://a/b/c/.g"),
+            ("g..", "http://a/b/c/g.."),
+            ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"),
+            ("./g/.", "http://a/b/c/g/"),
+            ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"),
+            ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+            ("g?y/./x", "http://a/b/c/g?y/./x"),
+            ("g?y/../x", "http://a/b/c/g?y/../x"),
+            ("g#s/./x", "http://a/b/c/g#s/./x"),
+            ("g#s/../x", "http://a/b/c/g#s/../x"),
+            ("http:g", "http:g"),
+            // An absolute IRI is the one written, its dot segments too.
+            ("http://b/../c", "http://b/../c"),
+            ("g/h:i", "http://a/b/c/g/h:i"),
+            ("Kraków", "http://a/b/c/Kraków"),
+            ("//Kraków/é/..", "http://Kraków/"),
+        ] {
+            assert_eq!(
+                resolve_iri("http://a/b/c/d;p?q", reference),
+                iri,
+                "{reference}"
+            );
+        }
+        for (base, reference, iri) in [
+            ("http://a", "g", "http://a/g"),
+            ("http://a", "", "http://a"),
+            ("http://a?q", "g", "http://a/g"),
+            ("http://a/b#old", "#new", "http://a/b#new"),
+            ("http://a/b#old", "", "http://a/b"),
+            ("http://a/b?c/d", "g", "http://a/g"),
+            ("urn:people:alix", "#name", "urn:people:alix#name"),
+            ("urn:people/alix", "gus", "urn:people/gus"),
+            ("urn:people", "gus", "urn:gus"),
+            ("file:///tmp/people.ttl", "cities", "file:///tmp/cities"),
+            ("people/alix", "gus", "gus"),
+            ("", "gus", "gus"),
+            ("1http://a/", "gus", "gus"),
+        ] {
+            assert_eq!(
+                resolve_iri(base, reference),
+                iri,
+                "{reference} under {base}"
             );
         }
     }

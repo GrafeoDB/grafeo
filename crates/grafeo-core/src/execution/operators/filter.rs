@@ -4,6 +4,7 @@ use super::functions::{BuiltinFunction, FunctionGroup};
 use super::project::{
     field_type, holds_entities, item_type_at, list_type, reversed_type, slice_type, struct_type,
 };
+use super::temporal;
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::DEFAULT_CHUNK_SIZE;
 use crate::execution::{ChunkZoneHints, DataChunk, SelectionVector, ValueVector};
@@ -27,6 +28,9 @@ use regex_lite as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[cfg(feature = "spatial")]
+mod spatial;
+
 /// Extracts a required integer field from a temporal constructor map.
 ///
 /// Returns `Some(value)` when the key is present and holds a valid integer
@@ -37,15 +41,25 @@ use std::sync::Arc;
 /// The LOCAL DATETIME a text names: a date (at midnight) or a date and a
 /// time; a time with an offset gives its instant.
 fn local_datetime_of_text(text: &str) -> Option<grafeo_common::types::Timestamp> {
-    use grafeo_common::types::{Date, Time, Timestamp};
+    use grafeo_common::types::{Date, Time};
     if let Some(date) = Date::parse(text) {
-        return Some(date.to_timestamp());
+        return timestamp_of(date, Time::default());
     }
     let (date, time) = text.split_once('T')?;
-    Some(Timestamp::from_date_time(
-        Date::parse(date)?,
-        Time::parse(time)?,
-    ))
+    timestamp_of(Date::parse(date)?, Time::parse(time)?)
+}
+
+/// A date and a time as a timestamp, which counts microseconds in an `i64`:
+/// `None` for a date more than about 292,000 years from 1970.
+fn timestamp_of(
+    date: grafeo_common::types::Date,
+    time: grafeo_common::types::Time,
+) -> Option<grafeo_common::types::Timestamp> {
+    // The days of `i64::MAX` microseconds, less one for the time of day and
+    // its offset.
+    const MAX_DAYS: i64 = i64::MAX / 86_400_000_000 - 1;
+    (i64::from(date.as_days()).abs() <= MAX_DAYS)
+        .then(|| grafeo_common::types::Timestamp::from_date_time(date, time))
 }
 
 /// The LOCAL DATETIME a map names: `{epochMillis: n}` and `{epochSeconds: n,
@@ -75,7 +89,7 @@ fn local_datetime_of_map(
     let nanosecond = u32::try_from(map_int_or(m, "nanosecond", 0)?).ok()?;
     let date = Date::from_ymd(year, month, day)?;
     let time = Time::from_hms_nano(hour, minute, second, nanosecond)?;
-    Some(Timestamp::from_date_time(date, time))
+    timestamp_of(date, time)
 }
 
 /// The ZONED DATETIME a map names: as [`local_datetime_of_map`], in the
@@ -180,6 +194,33 @@ pub trait Predicate: Send + Sync {
     /// An error of the evaluation that fails the query, such as an integer
     /// overflow or a division by zero.
     fn evaluate(&self, chunk: &DataChunk, row: usize) -> Result<bool, OperatorError>;
+
+    /// Evaluates the predicate over every selected row of `chunk`, returning
+    /// the selection vector of rows that pass.
+    ///
+    /// Predicates that read entity properties from a store override this to
+    /// read each property once per chunk in a batch instead of once per row.
+    ///
+    /// # Errors
+    ///
+    /// The first error of evaluating the chunk's rows or reading a batch from
+    /// the store.
+    fn evaluate_batch(&self, chunk: &DataChunk) -> Result<SelectionVector, OperatorError> {
+        if let Some(existing) = chunk.selection() {
+            let mut sel = SelectionVector::new_empty();
+            for pos in 0..existing.len() {
+                if let Some(row) = existing.get(pos)
+                    && self.evaluate(chunk, row)?
+                {
+                    sel.push(row);
+                }
+            }
+            Ok(sel)
+        } else {
+            let count = chunk.total_row_count();
+            SelectionVector::try_from_predicate(count, |row| self.evaluate(chunk, row))
+        }
+    }
 
     /// Returns `false` if zone map proves no rows in this chunk can match.
     ///
@@ -350,6 +391,317 @@ pub struct ExpressionPredicate {
     /// The first error of an evaluation (see [`ErrorSlot`]), shared with the
     /// list scopes the evaluator creates.
     errors: Arc<ErrorSlot>,
+    /// Precomputed unconditional `(column_index, property_key)` reads for each
+    /// top-level `AND` conjunct of `expression`, used by [`Predicate::evaluate_batch`]
+    /// to read node and edge properties in one batch per chunk. Empty when the
+    /// expression has no unconditional property reads.
+    batch_plan: smallvec::SmallVec<[smallvec::SmallVec<[(usize, PropertyKey); 2]>; 2]>,
+    /// Reusable scratch buffers for [`Predicate::evaluate_batch`], cleared
+    /// between chunks so no values linger and dropped with the predicate.
+    batch_scratch: parking_lot::Mutex<BatchScratch>,
+}
+
+/// Reusable chunk buffers owned by one [`ExpressionPredicate`].
+#[derive(Default)]
+struct BatchScratch {
+    free_values: Vec<Vec<Option<Value>>>,
+    free_rows: Vec<Vec<usize>>,
+    node_ids: Vec<NodeId>,
+    edge_ids: Vec<grafeo_common::types::EdgeId>,
+    selected_rows: Vec<usize>,
+    active: Vec<(usize, bool)>,
+    next_active: Vec<(usize, bool)>,
+    row_scratch: Vec<usize>,
+}
+
+impl BatchScratch {
+    fn take_values(&mut self) -> Vec<Option<Value>> {
+        let mut buf = self.free_values.pop().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    fn take_rows(&mut self) -> Vec<usize> {
+        let mut buf = self.free_rows.pop().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    fn recycle(&mut self, mut cache: BatchPropertyCache) {
+        for (_, _, cached) in cache.columns.drain(..) {
+            match cached {
+                CachedColumn::Dense(mut values) => {
+                    values.clear();
+                    self.free_values.push(values);
+                }
+                CachedColumn::Sparse {
+                    mut rows,
+                    mut values,
+                } => {
+                    rows.clear();
+                    values.clear();
+                    self.free_rows.push(rows);
+                    self.free_values.push(values);
+                }
+            }
+        }
+    }
+}
+
+/// Property values pre-read for one `(column, property)` of the active chunk.
+enum CachedColumn {
+    /// Values indexed directly by `row` (`0..chunk.total_row_count()`).
+    Dense(Vec<Option<Value>>),
+    /// Values for a sorted subset of rows (`rows.len() == values.len()`).
+    Sparse {
+        rows: Vec<usize>,
+        values: Vec<Option<Value>>,
+    },
+}
+
+impl CachedColumn {
+    fn get(&self, row: usize) -> Option<Value> {
+        match self {
+            Self::Dense(values) => values.get(row).cloned().flatten(),
+            Self::Sparse { rows, values } => rows
+                .binary_search(&row)
+                .ok()
+                .and_then(|idx| values[idx].clone()),
+        }
+    }
+}
+
+/// Per-chunk property cache active during [`ExpressionPredicate::evaluate_batch`].
+///
+/// Keyed by the outer chunk's address (`chunk_tag`) so inner list/quantifier
+/// scopes evaluating on their own single-row chunk never read outer cached values.
+struct BatchPropertyCache {
+    chunk_tag: usize,
+    columns: smallvec::SmallVec<[(usize, PropertyKey, CachedColumn); 4]>,
+}
+
+impl BatchPropertyCache {
+    fn new(chunk: &DataChunk) -> Self {
+        Self {
+            chunk_tag: std::ptr::from_ref(chunk) as usize,
+            columns: smallvec::SmallVec::new(),
+        }
+    }
+
+    fn contains(&self, col_idx: usize, key: &PropertyKey) -> bool {
+        self.columns
+            .iter()
+            .any(|(col, prop, _)| *col == col_idx && prop == key)
+    }
+
+    fn get(&self, col_idx: usize, property: &str, row: usize) -> BatchLookup {
+        self.columns
+            .iter()
+            .find(|(col, prop, _)| *col == col_idx && prop.as_str() == property)
+            .map_or(BatchLookup::Miss, |(_, _, cached)| {
+                BatchLookup::Hit(cached.get(row))
+            })
+    }
+}
+
+thread_local! {
+    static ACTIVE_BATCH_CACHE: std::cell::RefCell<Option<BatchPropertyCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs `cache` on the current thread and restores any previous cache on
+/// drop (safe across panics and nested evaluations).
+struct BatchCacheGuard {
+    previous: Option<BatchPropertyCache>,
+}
+
+impl BatchCacheGuard {
+    fn enter(cache: BatchPropertyCache) -> Self {
+        let previous = ACTIVE_BATCH_CACHE.with(|slot| slot.borrow_mut().replace(cache));
+        Self { previous }
+    }
+
+    fn into_cache(mut self) -> BatchPropertyCache {
+        let prev = self.previous.take();
+        let current =
+            ACTIVE_BATCH_CACHE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev));
+        std::mem::forget(self);
+        current.expect("batch cache present while guard is live")
+    }
+}
+
+impl Drop for BatchCacheGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_BATCH_CACHE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Outcome of looking up a property in the active chunk's batch cache.
+enum BatchLookup {
+    /// The property was pre-read for this chunk (`None` means absent/invisible).
+    Hit(Option<Value>),
+    /// No batch cache is active for this chunk or property; fall back per row.
+    Miss,
+}
+
+/// Looks up a pre-read property value in the active chunk's batch cache.
+fn lookup_batched_property(
+    chunk: &DataChunk,
+    col_idx: usize,
+    property: &str,
+    row: usize,
+) -> BatchLookup {
+    let tag = std::ptr::from_ref(chunk) as usize;
+    ACTIVE_BATCH_CACHE.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(cache) = borrow.as_ref() else {
+            return BatchLookup::Miss;
+        };
+        if cache.chunk_tag != tag {
+            return BatchLookup::Miss;
+        }
+        cache.get(col_idx, property, row)
+    })
+}
+
+/// Flattens top-level `AND` conjuncts in left-to-right evaluation order.
+fn flatten_and_conjuncts<'a>(
+    expr: &'a FilterExpression,
+    out: &mut smallvec::SmallVec<[&'a FilterExpression; 4]>,
+) {
+    if let FilterExpression::Binary {
+        left,
+        op: BinaryFilterOp::And,
+        right,
+    } = expr
+    {
+        flatten_and_conjuncts(left, out);
+        flatten_and_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Collects `(column_index, PropertyKey)` reads that `expr` evaluates
+/// unconditionally in the outer chunk (never crossing short-circuited RHS
+/// branches of `AND`/`OR`, `CASE` result arms, `COALESCE` fallback arms, or
+/// inner list/quantifier scopes).
+fn collect_unconditional_properties(
+    expr: &FilterExpression,
+    variable_columns: &FxHashMap<String, usize>,
+    out: &mut smallvec::SmallVec<[(usize, PropertyKey); 2]>,
+) {
+    match expr {
+        FilterExpression::Property { variable, property } => {
+            if let Some(&col_idx) = variable_columns.get(variable)
+                && !out
+                    .iter()
+                    .any(|(col, key)| *col == col_idx && key.as_str() == property)
+            {
+                out.push((col_idx, PropertyKey::new(property)));
+            }
+        }
+        FilterExpression::Binary { left, op, right } => {
+            collect_unconditional_properties(left, variable_columns, out);
+            if !matches!(op, BinaryFilterOp::And | BinaryFilterOp::Or) {
+                collect_unconditional_properties(right, variable_columns, out);
+            }
+        }
+        FilterExpression::Unary { operand, .. } => {
+            collect_unconditional_properties(operand, variable_columns, out);
+        }
+        FilterExpression::InConstantList { needle, .. } => {
+            collect_unconditional_properties(needle, variable_columns, out);
+        }
+        FilterExpression::FunctionCall { function, args } => {
+            if *function == BuiltinFunction::Coalesce {
+                if let Some(first) = args.first() {
+                    collect_unconditional_properties(first, variable_columns, out);
+                }
+            } else {
+                for arg in args {
+                    collect_unconditional_properties(arg, variable_columns, out);
+                }
+            }
+        }
+        FilterExpression::List(items) => {
+            for item in items {
+                collect_unconditional_properties(item, variable_columns, out);
+            }
+        }
+        FilterExpression::Map(pairs) => {
+            for (_, val) in pairs {
+                collect_unconditional_properties(val, variable_columns, out);
+            }
+        }
+        FilterExpression::IndexAccess { base, index } => {
+            collect_unconditional_properties(base, variable_columns, out);
+            collect_unconditional_properties(index, variable_columns, out);
+        }
+        FilterExpression::SliceAccess { base, start, end } => {
+            collect_unconditional_properties(base, variable_columns, out);
+            if let Some(start) = start {
+                collect_unconditional_properties(start, variable_columns, out);
+            }
+            if let Some(end) = end {
+                collect_unconditional_properties(end, variable_columns, out);
+            }
+        }
+        FilterExpression::Case {
+            operand,
+            when_clauses,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                collect_unconditional_properties(operand, variable_columns, out);
+            }
+            if let Some((first_cond, _)) = when_clauses.first() {
+                collect_unconditional_properties(first_cond, variable_columns, out);
+            }
+        }
+        FilterExpression::ListComprehension { list_expr, .. }
+        | FilterExpression::ListPredicate { list_expr, .. } => {
+            collect_unconditional_properties(list_expr, variable_columns, out);
+        }
+        FilterExpression::Reduce { initial, list, .. } => {
+            collect_unconditional_properties(initial, variable_columns, out);
+            collect_unconditional_properties(list, variable_columns, out);
+        }
+        FilterExpression::Literal(_)
+        | FilterExpression::Variable(_)
+        | FilterExpression::SparqlCall { .. }
+        | FilterExpression::Id(_)
+        | FilterExpression::Labels(_)
+        | FilterExpression::LabelMask(_)
+        | FilterExpression::LabelsOfMask(_)
+        | FilterExpression::Type(_)
+        | FilterExpression::ExistsSubquery { .. }
+        | FilterExpression::CountSubquery { .. } => {}
+    }
+}
+
+fn build_batch_plan(
+    expression: &FilterExpression,
+    variable_columns: &FxHashMap<String, usize>,
+) -> smallvec::SmallVec<[smallvec::SmallVec<[(usize, PropertyKey); 2]>; 2]> {
+    let mut conjuncts = smallvec::SmallVec::new();
+    flatten_and_conjuncts(expression, &mut conjuncts);
+    let mut plan: smallvec::SmallVec<[smallvec::SmallVec<[(usize, PropertyKey); 2]>; 2]> =
+        conjuncts
+            .into_iter()
+            .map(|conjunct| {
+                let mut props = smallvec::SmallVec::new();
+                collect_unconditional_properties(conjunct, variable_columns, &mut props);
+                props
+            })
+            .collect();
+    if plan.iter().all(smallvec::SmallVec::is_empty) {
+        plan.clear();
+    }
+    plan
 }
 
 /// Where an evaluation records the error that fails the query: evaluation
@@ -395,6 +747,7 @@ fn binary_text(left: &Value, op: BinaryFilterOp, right: &Value) -> String {
         BinaryFilterOp::Mul => "*",
         BinaryFilterOp::Div => "/",
         BinaryFilterOp::Mod => "%",
+        BinaryFilterOp::Concat => "||",
         other => return format!("{other:?}({left}, {right})"),
     };
     format!("{left} {symbol} {right}")
@@ -406,20 +759,6 @@ fn joined(first: &[Value], second: &[Value]) -> Value {
     items.extend_from_slice(first);
     items.extend_from_slice(second);
     Value::List(items.into())
-}
-
-/// Which part of an expression a row's value came from (see
-/// [`ExpressionPredicate::eval_choosing`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChosenPart {
-    /// Part `.0`: a CASE result (the ELSE after the WHEN clauses), a
-    /// `coalesce` argument, or an item of a list taken by its index.
-    Part(usize),
-    /// A list `+`: its first `.0` items come from the left side, the rest
-    /// from the right.
-    Joined(usize),
-    /// No part: a null, or an expression of another form.
-    None,
 }
 
 /// The position `index` names in a list of `len` items (a negative index
@@ -439,7 +778,7 @@ fn list_position(len: usize, index: i64) -> Option<usize> {
 /// duration: invalid value type (22G12, see [`wrong_kinds`]).
 fn sign_of_a_non_number(sign: char, value: &Value) -> OperatorError {
     OperatorError::wrong_kind(format!(
-        "unary {sign} takes a number or a duration, got a {} value: {sign}{value}",
+        "unary {sign} takes a number or a duration, not a value of type {}: {sign}{value}",
         value.type_name()
     ))
 }
@@ -464,7 +803,12 @@ fn value_text(value: &Value) -> String {
 }
 
 fn wrong_kinds(left: &Value, op: BinaryFilterOp, right: &Value) -> OperatorError {
-    OperatorError::wrong_kind(format!(
+    OperatorError::wrong_kind(wrong_kinds_text(left, op, right))
+}
+
+/// The message of [`wrong_kinds`].
+fn wrong_kinds_text(left: &Value, op: BinaryFilterOp, right: &Value) -> String {
+    format!(
         "no {} of {} and {}: {}",
         match op {
             BinaryFilterOp::Add => "sum",
@@ -478,7 +822,7 @@ fn wrong_kinds(left: &Value, op: BinaryFilterOp, right: &Value) -> OperatorError
         left.type_name(),
         right.type_name(),
         binary_text(left, op, right)
-    ))
+    )
 }
 
 /// The error of a list or a string indexed by something other than an integer: invalid value
@@ -528,72 +872,17 @@ fn number_of_text(text: &str) -> Option<Value> {
     text.parse::<f64>().ok().map(Value::Float64)
 }
 
-/// What a comparison operand is, as far as the evaluator can tell (see
-/// `ExpressionPredicate::operand_kind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OperandKind {
-    Node,
-    Edge,
-    Value,
-    Unknown,
-}
-
-impl OperandKind {
-    /// A node or an edge by its shape, unknown otherwise.
-    fn of_shape(shape: &LogicalType) -> Self {
-        match shape {
-            LogicalType::Node => Self::Node,
-            LogicalType::Edge => Self::Edge,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// A node or an edge by the type of item `position` of a list of type `list`, read without
-    /// building that type (see `item_type_at`), unknown otherwise.
-    fn of_item(list: &LogicalType, position: usize) -> Self {
-        match list {
-            LogicalType::Tuple(items) => items.get(position).map_or(Self::Unknown, Self::of_shape),
-            LogicalType::List(item) => Self::of_shape(item),
-            _ => Self::Unknown,
-        }
-    }
-
-    /// Whether two operands are known to be of kinds a comparison keeps
-    /// apart: an entity and a value, or a node and an edge.
-    fn apart_from(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Unknown, _) | (_, Self::Unknown) => false,
-            (a, b) => a != b,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Node => "a node",
-            Self::Edge => "an edge",
-            Self::Value | Self::Unknown => "a value",
-        }
-    }
-}
-
-/// The error of a comparison between a node or an edge and a value of
-/// another kind, in GQL (22G04).
-fn not_comparable(
-    left: &Value,
-    left_kind: OperandKind,
-    right: &Value,
-    right_kind: OperandKind,
-) -> OperatorError {
-    let describe = |value: &Value, kind: OperandKind| match kind {
-        OperandKind::Value | OperandKind::Unknown => {
-            format!("{} of type {} ({value})", kind.name(), value.type_name())
-        }
-        entity => entity.name().to_string(),
+/// The error of a comparison between two values of two kinds (22G04).
+fn not_comparable(left: &Value, right: &Value) -> OperatorError {
+    let describe = |value: &Value| match value {
+        Value::NodeRef(_) => "a node".to_string(),
+        Value::EdgeRef(_) => "an edge".to_string(),
+        _ => format!("a value of type {} ({value})", value.type_name()),
     };
     OperatorError::values_not_comparable(format!(
         "{} cannot be compared with {}",
-        describe(left, left_kind),
-        describe(right, right_kind)
+        describe(left),
+        describe(right)
     ))
 }
 
@@ -708,27 +997,52 @@ impl Default for LazyValue {
 /// and `zoned` forms), so every row of one statement sees one time and two
 /// clock calls agree: ISO GQL and SQL fix the current datetime for a
 /// statement, and openCypher's `timestamp()` "returns the same value during
-/// one entire query". `rand()` is drawn per call.
+/// one entire query". `rand()` is drawn per call. It also keeps the instant
+/// the statement's transaction started, which openCypher's `transaction`
+/// clocks (`date.transaction()`) read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StatementClock(grafeo_common::types::Timestamp);
+pub struct StatementClock {
+    statement: grafeo_common::types::Timestamp,
+    transaction: grafeo_common::types::Timestamp,
+}
 
 impl StatementClock {
-    /// The clock of a statement that starts now.
+    /// The clock of a statement that starts now, in a transaction of its own.
     #[must_use]
     pub fn now() -> Self {
-        Self(grafeo_common::types::Timestamp::now())
+        Self::at(grafeo_common::types::Timestamp::now())
     }
 
-    /// The clock of a statement that started at `instant`.
+    /// The clock of a statement that started at `instant`, in a transaction
+    /// of its own.
     #[must_use]
     pub const fn at(instant: grafeo_common::types::Timestamp) -> Self {
-        Self(instant)
+        Self {
+            statement: instant,
+            transaction: instant,
+        }
+    }
+
+    /// The clock of the statement in a transaction that started at
+    /// `started`.
+    #[must_use]
+    pub const fn in_transaction(self, started: grafeo_common::types::Timestamp) -> Self {
+        Self {
+            statement: self.statement,
+            transaction: started,
+        }
     }
 
     /// The instant the statement started.
     #[must_use]
     pub const fn instant(self) -> grafeo_common::types::Timestamp {
-        self.0
+        self.statement
+    }
+
+    /// The instant the statement's transaction started.
+    #[must_use]
+    pub const fn transaction_instant(self) -> grafeo_common::types::Timestamp {
+        self.transaction
     }
 }
 
@@ -782,8 +1096,6 @@ pub enum FilterExpression {
     InConstantList {
         /// What the list is searched for.
         needle: Box<FilterExpression>,
-        /// The list as written, which types its items.
-        list: Box<FilterExpression>,
         /// The list's items.
         items: Arc<[Value]>,
         /// The list's items as a set, when it is long enough.
@@ -1017,6 +1329,10 @@ pub enum BinaryFilterOp {
     Like,
     /// String concatenation (||).
     Concat,
+    /// The node or edge a pattern meets (the left variable) is the one a variable bound before
+    /// (the right) holds: a value, or an element of the other kind, is refused (22G12), and a
+    /// null meets nothing.
+    SameElement,
 }
 
 /// Unary operators for filter expressions.
@@ -1055,15 +1371,19 @@ impl ExpressionPredicate {
         store: Arc<dyn GraphStore>,
         view: ReadView,
     ) -> Self {
+        // Looked up for each variable of each row: a fast hash.
+        let variable_columns: FxHashMap<String, usize> = variable_columns.into_iter().collect();
+        let batch_plan = build_batch_plan(&expression, &variable_columns);
         Self {
             expression,
-            // Looked up for each variable of each row: a fast hash.
-            variable_columns: variable_columns.into_iter().collect(),
+            variable_columns,
             store,
             view,
             session_context: SessionContext::default(),
             patterns: Arc::default(),
             errors: Arc::default(),
+            batch_plan,
+            batch_scratch: parking_lot::Mutex::new(BatchScratch::default()),
         }
     }
 
@@ -1215,6 +1535,81 @@ impl ExpressionPredicate {
         }
     }
 
+    /// Whether the row holds, for the pattern variable `name`, anything but a
+    /// node (an edge, for `edge`) or a null: a reference of the other kind or
+    /// a value, which is recorded as an operand of the wrong kind (22G12) by
+    /// the check of [`node_at`](super::node_at) and [`edge_at`](super::edge_at).
+    fn refused_reference(&self, name: &str, edge: bool, chunk: &DataChunk, row: usize) -> bool {
+        let Some(column) = self
+            .variable_columns
+            .get(name)
+            .and_then(|&index| chunk.column(index))
+        else {
+            return false;
+        };
+        let checked = if edge {
+            super::edge_at(column, row).map(|_| ())
+        } else {
+            super::node_at(column, row).map(|_| ())
+        };
+        match checked {
+            Ok(()) => false,
+            Err(error) => {
+                self.errors.record(error);
+                true
+            }
+        }
+    }
+
+    /// Whether the element `fresh` a pattern met is the one `bound` holds (see
+    /// [`BinaryFilterOp::SameElement`]): `bound` is read as an element of the kind of `fresh`.
+    fn same_element_again(
+        &self,
+        fresh: &FilterExpression,
+        bound: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        let column = |variable: &FilterExpression| match variable {
+            FilterExpression::Variable(name) => chunk.column(*self.variable_columns.get(name)?),
+            _ => None,
+        };
+        let (fresh, bound) = (column(fresh)?, column(bound)?);
+        let same = if super::id_kind(fresh) == Some(super::IdKind::Edge) {
+            super::edge_at(bound, row).map(|id| Some(id? == fresh.get_edge_id(row)?))
+        } else {
+            super::node_at(bound, row).map(|id| Some(id? == fresh.get_node_id(row)?))
+        };
+        match same {
+            Ok(same) => Some(same.map_or(Value::Null, Value::Bool)),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// The element the SAME or ALL_DIFFERENT argument `arg` holds in the row:
+    /// its id and whether it is an edge; `None` for anything but a variable
+    /// holding a node or an edge.
+    fn element_at(
+        &self,
+        arg: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<(u64, bool)> {
+        let FilterExpression::Variable(var) = arg else {
+            return None;
+        };
+        let column = chunk.column(*self.variable_columns.get(var)?)?;
+        Some(match column.data_type() {
+            LogicalType::Node => (column.get_node_id(row)?.0, false),
+            LogicalType::Edge => (column.get_edge_id(row)?.0, true),
+            _ => match column.get_value(row)? {
+                Value::NodeRef(id) => (id.0, false),
+                Value::EdgeRef(id) => (id.0, true),
+                _ => return None,
+            },
+        })
+    }
+
     /// The nodes this query sees, its transaction's own included.
     fn visible_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.seen(self.store.node_ids(self.view), Vec::new())
@@ -1237,9 +1632,22 @@ impl ExpressionPredicate {
         row: usize,
         limit: usize,
     ) -> usize {
+        if [(pattern.start, false), (pattern.end, false)]
+            .into_iter()
+            // A variable-length pattern binds its edge variable to a list.
+            .chain(
+                pattern
+                    .edge
+                    .filter(|_| !matches!(pattern.hops, Hops::Path(_)))
+                    .map(|edge| (edge, true)),
+            )
+            .any(|(name, edge)| self.refused_reference(name, edge, chunk, row))
+        {
+            return 0;
+        }
         let (start, end) = match (
-            self.bound(pattern.start, chunk, row, ValueVector::get_node_id),
-            self.bound(pattern.end, chunk, row, ValueVector::get_node_id),
+            self.bound(pattern.start, chunk, row, checked_node),
+            self.bound(pattern.end, chunk, row, checked_node),
         ) {
             (Bound::Null, _) | (_, Bound::Null) => return 0,
             (start, end) => (start.node(), end.node()),
@@ -1247,9 +1655,10 @@ impl ExpressionPredicate {
         if let Hops::Path(max_hops) = pattern.hops {
             return usize::from(self.path_exists(pattern, chunk, row, start, end, max_hops));
         }
-        match pattern.edge.map_or(Bound::No, |name| {
-            self.bound(name, chunk, row, ValueVector::get_edge_id)
-        }) {
+        match pattern
+            .edge
+            .map_or(Bound::No, |name| self.bound(name, chunk, row, checked_edge))
+        {
             Bound::Null => return 0,
             Bound::To(edge) => {
                 return self
@@ -1495,8 +1904,27 @@ impl ExpressionPredicate {
         }
     }
 
+    /// What `expr` yields at `row` holds, as [`shape`](Self::shape) says it, or
+    /// for a value whose type is lost (an item of a list in a column of any
+    /// value) the references in it.
+    fn shape_of_value(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> LogicalType {
+        match self.shape(expr, chunk, row) {
+            LogicalType::Any => self
+                .eval_expr(expr, chunk, row)
+                .map_or(LogicalType::Any, |value| {
+                    super::project::reference_shape(&value)
+                }),
+            known => known,
+        }
+    }
+
     /// The ID `expr` yields at `row` when it yields a `kind` (a node or an
-    /// edge) by its [`shape`](Self::shape).
+    /// edge), see [`shape_of_value`](Self::shape_of_value).
     fn entity_id(
         &self,
         expr: &FilterExpression,
@@ -1504,11 +1932,13 @@ impl ExpressionPredicate {
         chunk: &DataChunk,
         row: usize,
     ) -> Option<u64> {
-        if self.shape(expr, chunk, row) != *kind {
+        if self.shape_of_value(expr, chunk, row) != *kind {
             return None;
         }
         match self.eval_expr(expr, chunk, row)? {
             Value::Int64(id) => u64::try_from(id).ok(),
+            Value::NodeRef(id) => Some(id.as_u64()),
+            Value::EdgeRef(id) => Some(id.as_u64()),
             _ => None,
         }
     }
@@ -1523,104 +1953,6 @@ impl ExpressionPredicate {
     pub fn eval_at(&self, chunk: &DataChunk, row: usize) -> Result<Option<Value>, OperatorError> {
         let value = self.eval_expr(&self.expression, chunk, row);
         self.errors.take().map_or(Ok(value), Err)
-    }
-
-    /// [`eval_at`](Self::eval_at), and which part of the expression the
-    /// value came from when it is a CASE, a `coalesce`, an index or a `+`
-    /// (see [`ChosenPart`]); each part is evaluated once, as `eval_at` does.
-    ///
-    /// # Errors
-    ///
-    /// As [`eval_at`](Self::eval_at).
-    pub fn eval_choosing(
-        &self,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Result<(Option<Value>, ChosenPart), OperatorError> {
-        let chosen = self.eval_choosing_expr(&self.expression, chunk, row);
-        self.errors.take().map_or(Ok(chosen), Err)
-    }
-
-    fn eval_choosing_expr(
-        &self,
-        expr: &FilterExpression,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> (Option<Value>, ChosenPart) {
-        match expr {
-            FilterExpression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => match self.case_part(operand.as_deref(), when_clauses, chunk, row) {
-                Some(index) => (
-                    self.eval_expr(&when_clauses[index].1, chunk, row),
-                    ChosenPart::Part(index),
-                ),
-                None => match else_clause {
-                    Some(else_expr) => (
-                        self.eval_expr(else_expr, chunk, row),
-                        ChosenPart::Part(when_clauses.len()),
-                    ),
-                    None => (Some(Value::Null), ChosenPart::None),
-                },
-            },
-            FilterExpression::FunctionCall {
-                function: BuiltinFunction::Coalesce,
-                args,
-            } => match self.coalesce_part(args, chunk, row) {
-                Some((value, index)) => (Some(value), ChosenPart::Part(index)),
-                None => (Some(Value::Null), ChosenPart::None),
-            },
-            FilterExpression::IndexAccess { base, index } => {
-                // As the ordinary arm: no index is read without a base.
-                let Some(base_val) = self.eval_expr(base, chunk, row) else {
-                    return (None, ChosenPart::None);
-                };
-                let Some(index_val) = self.eval_expr(index, chunk, row) else {
-                    return (None, ChosenPart::None);
-                };
-                let part = match (&base_val, &index_val) {
-                    (Value::List(items), Value::Int64(i)) => {
-                        list_position(items.len(), *i).map_or(ChosenPart::None, ChosenPart::Part)
-                    }
-                    _ => ChosenPart::None,
-                };
-                (
-                    self.index_access(base, &base_val, &index_val, chunk, row),
-                    part,
-                )
-            }
-            FilterExpression::Binary {
-                left,
-                op: BinaryFilterOp::Add,
-                right,
-            } => {
-                // As the binary arm reads a `+`: a missing value is a null.
-                let left_val = self.eval_expr(left, chunk, row).unwrap_or(Value::Null);
-                let right_val = self.eval_expr(right, chunk, row).unwrap_or(Value::Null);
-                let left_items = match &left_val {
-                    Value::List(items) => items.len(),
-                    _ => 1,
-                };
-                let value = self.binary_values(
-                    left,
-                    &left_val,
-                    BinaryFilterOp::Add,
-                    right,
-                    &right_val,
-                    chunk,
-                    row,
-                );
-                let part = if matches!(value, Some(Value::List(_))) {
-                    ChosenPart::Joined(left_items)
-                } else {
-                    ChosenPart::None
-                };
-                (value, part)
-            }
-            other => (self.eval_expr(other, chunk, row), ChosenPart::None),
-        }
     }
 
     /// Records `error`, which fails the query (see [`ErrorSlot`]), and gives
@@ -1640,10 +1972,15 @@ impl ExpressionPredicate {
             FilterExpression::Literal(v) => Some(v.clone()),
             FilterExpression::Variable(name) => {
                 let col_idx = *self.variable_columns.get(name)?;
-                chunk.column(col_idx)?.get_value(row)
+                chunk.column(col_idx)?.kept_value(row)
             }
             FilterExpression::Property { variable, property } => {
                 let col_idx = *self.variable_columns.get(variable)?;
+                if let BatchLookup::Hit(cached) =
+                    lookup_batched_property(chunk, col_idx, property, row)
+                {
+                    return cached;
+                }
                 let col = chunk.column(col_idx)?;
                 // Try as node first, then as edge: an entity not visible to
                 // the read lets the next interpretation try.
@@ -1664,23 +2001,23 @@ impl ExpressionPredicate {
                 match col.get_value(row)? {
                     // A key of a map value (e.g. from UNWIND with map elements)
                     Value::Map(map) => map.get(&PropertyKey::new(property)).cloned(),
-                    // A component of a temporal value (`d.month`)
-                    value => value.temporal_component(property),
+                    // A component of a temporal value or a point (`d.month`, `p.x`)
+                    value => value.component(property),
                 }
             }
-            FilterExpression::InConstantList {
-                needle,
-                list,
-                items,
-                set,
-            } => self.eval_in_constant_list(needle, list, items, set.as_deref(), chunk, row),
+            FilterExpression::InConstantList { needle, items, set } => {
+                self.eval_in_constant_list(needle, items, set.as_deref(), chunk, row)
+            }
             FilterExpression::Binary { left, op, right } => {
+                if *op == BinaryFilterOp::SameElement {
+                    return self.same_element_again(left, right, chunk, row);
+                }
                 // For IN operator, right side is a list that we evaluate specially
                 if *op == BinaryFilterOp::In {
                     // A needle with no value is a null, which `IN []` still
                     // answers with false.
                     let left_val = self.eval_expr(left, chunk, row).unwrap_or(Value::Null);
-                    return self.eval_in_operator(left, &left_val, right, chunk, row);
+                    return self.eval_in_operator(&left_val, right, chunk, row);
                 }
                 // For logical operators (AND/OR/XOR), treat missing values as
                 // NULL so three-valued logic works correctly. Without this,
@@ -1714,7 +2051,7 @@ impl ExpressionPredicate {
                         self.eval_expr(right, chunk, row)?,
                     )
                 };
-                self.binary_values(left, &left_val, *op, right, &right_val, chunk, row)
+                self.binary_values(&left_val, *op, &right_val)
             }
             FilterExpression::Unary { op, operand } => {
                 let val = self.eval_expr(operand, chunk, row);
@@ -1989,9 +2326,8 @@ impl ExpressionPredicate {
 
     /// The properties of the node or edge the variable's column holds at
     /// `row`, taken from the entity the store resolves (no copy). An edge
-    /// column holds edges and a node column nodes; an untyped column holding
-    /// raw IDs holds a node when one has the ID, otherwise an edge. `None` for
-    /// a value that is neither.
+    /// column holds edges and a node column nodes, and in a column of any value
+    /// a reference says which it is. `None` for a value that is neither.
     fn element_properties(
         &self,
         variable: &str,
@@ -2005,6 +2341,23 @@ impl ExpressionPredicate {
             LogicalType::Edge => edge(),
             LogicalType::Node => node(),
             _ => node().or_else(edge),
+        }
+    }
+
+    /// The properties of the node or edge `expr` yields at `row`: of a
+    /// variable, or one an expression yields (`l[0]`, `m.x`, as `id` reads it).
+    fn properties_of(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<PropertyMap> {
+        match expr {
+            FilterExpression::Variable(variable) => self.element_properties(variable, chunk, row),
+            _ => self
+                .node_of(expr, chunk, row)
+                .map(|node| node.properties)
+                .or_else(|| self.edge_of(expr, chunk, row).map(|edge| edge.properties)),
         }
     }
 
@@ -2118,14 +2471,12 @@ impl ExpressionPredicate {
                 if self.session_context.language == StatementLanguage::SqlPgq
                     && super::value_utils::of_two_kinds(left, right) =>
             {
-                self.fail(not_comparable(
-                    left,
-                    OperandKind::Value,
-                    right,
-                    OperandKind::Value,
-                ))
+                self.fail(not_comparable(left, right))
             }
-            BinaryFilterOp::Eq => Some(self.equals(left, right).map_or(Value::Null, Value::Bool)),
+            // `same_element_again` reads the columns' kinds; two values alone compare as `=`.
+            BinaryFilterOp::Eq | BinaryFilterOp::SameElement => {
+                Some(self.equals(left, right).map_or(Value::Null, Value::Bool))
+            }
             BinaryFilterOp::Ne => Some(
                 self.equals(left, right)
                     .map_or(Value::Null, |equal| Value::Bool(!equal)),
@@ -2189,13 +2540,17 @@ impl ExpressionPredicate {
                         };
                         Some(Value::String(joined.into()))
                     }
-                    // A path is no text in openCypher either, on either side (a node and an edge,
-                    // which evaluate to their ids, are refused where their shape is known, see
-                    // `entity_beside_a_string`).
-                    (Value::String(_), Value::Path { .. })
-                    | (Value::Path { .. }, Value::String(_)) => {
-                        self.fail(wrong_kinds(left, op, right))
-                    }
+                    // A path is no text in openCypher either, on either side, and neither is a
+                    // node or an edge reference (a node and an edge, which evaluate to their ids,
+                    // are refused where their shape is known, see `entity_beside_a_string`).
+                    (
+                        Value::String(_),
+                        Value::Path { .. } | Value::NodeRef(_) | Value::EdgeRef(_),
+                    )
+                    | (
+                        Value::Path { .. } | Value::NodeRef(_) | Value::EdgeRef(_),
+                        Value::String(_),
+                    ) => self.fail(wrong_kinds(left, op, right)),
                     (Value::String(a), other) => {
                         let b = match other {
                             Value::Bool(b) => b.to_string(),
@@ -2424,7 +2779,9 @@ impl ExpressionPredicate {
                 }
             }
             // `||` joins strings, and lists as ISO GQL's list value concatenation: null
-            // elements and nested lists stay elements, and a null operand gives null.
+            // elements and nested lists stay elements, and a null operand gives null. Any
+            // other operand is a wrong kind (a node and an edge, which evaluate to their
+            // ids, are named where their shape is known, see `entity_beside_a_string`).
             BinaryFilterOp::Concat => match (left, right) {
                 (Value::List(a), Value::List(b)) => Some(joined(a, b)),
                 (Value::String(a), Value::String(b)) => {
@@ -2433,22 +2790,8 @@ impl ExpressionPredicate {
                     s.push_str(b);
                     Some(Value::String(s.into()))
                 }
-                (Value::String(a), other) => {
-                    let b = value_to_string(other)?;
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(a);
-                    s.push_str(&b);
-                    Some(Value::String(s.into()))
-                }
-                (other, Value::String(b)) => {
-                    let a = value_to_string(other)?;
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(&a);
-                    s.push_str(b);
-                    Some(Value::String(s.into()))
-                }
                 (Value::Null, _) | (_, Value::Null) => Some(Value::Null),
-                _ => self.fail(wrong_kinds(left, BinaryFilterOp::Concat, right)),
+                _ => self.fail(self.concatenation_of_wrong_kinds(left, right)),
             },
         }
     }
@@ -2654,15 +2997,12 @@ impl ExpressionPredicate {
         }
     }
 
-    /// `needle IN list` of the constant `items`: through their `set`, for an integer, float, string
-    /// or boolean that is not known to be a node or an edge, which evaluates to its id and meets
-    /// only items of its kind. The walk answers without a set and for any other needle, by its
-    /// rules for it.
+    /// `needle IN items` of the constant `items`: through their `set`, for an integer, float,
+    /// string or boolean. The walk answers without a set and for any other needle.
     #[inline(never)]
     fn eval_in_constant_list(
         &self,
         needle: &FilterExpression,
-        list: &FilterExpression,
         items: &[Value],
         set: Option<&super::InSet>,
         chunk: &DataChunk,
@@ -2675,15 +3015,11 @@ impl ExpressionPredicate {
             return Some(Value::Bool(false));
         }
         let Some(set) = set else {
-            return self.walk_in_list(needle, &left, list, items, chunk, row);
+            return self.walk_in_list(&left, items);
         };
         let answers = match &left {
             Value::Null => return Some(Value::Null),
-            Value::Float64(_) | Value::String(_) | Value::Bool(_) => true,
-            Value::Int64(_) => !matches!(
-                self.operand_kind(needle, chunk, row),
-                OperandKind::Node | OperandKind::Edge
-            ),
+            Value::Int64(_) | Value::Float64(_) | Value::String(_) | Value::Bool(_) => true,
             _ => false,
         };
         if answers
@@ -2694,12 +3030,12 @@ impl ExpressionPredicate {
         {
             // SQL/PGQ compares the needle with every item, and one of another kind is not
             // comparable (22G04): the walk finds it and raises.
-            return self.walk_in_list(needle, &left, list, items, chunk, row);
+            return self.walk_in_list(&left, items);
         }
         if answers {
             Some(set.answer(&left, |item| self.equals(&left, item) == Some(true)))
         } else {
-            self.walk_in_list(needle, &left, list, items, chunk, row)
+            self.walk_in_list(&left, items)
         }
     }
 
@@ -2710,28 +3046,19 @@ impl ExpressionPredicate {
     /// - Otherwise yields `true` on first match, `false` if none match.
     fn eval_in_operator(
         &self,
-        needle: &FilterExpression,
         left: &Value,
         right: &FilterExpression,
         chunk: &DataChunk,
         row: usize,
     ) -> Option<Value> {
         match self.eval_expr(right, chunk, row)? {
-            Value::List(items) => self.walk_in_list(needle, left, right, &items, chunk, row),
+            Value::List(items) => self.walk_in_list(left, &items),
             _ => None,
         }
     }
 
-    /// `left IN items`, `items` being the value of `right`, item by item.
-    fn walk_in_list(
-        &self,
-        needle: &FilterExpression,
-        left: &Value,
-        right: &FilterExpression,
-        items: &[Value],
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<Value> {
+    /// `left IN items`, item by item.
+    fn walk_in_list(&self, left: &Value, items: &[Value]) -> Option<Value> {
         // Three-valued IN: NULL IN (...) is UNKNOWN, except for an empty
         // list, which no value is in.
         if items.is_empty() {
@@ -2740,47 +3067,20 @@ impl ExpressionPredicate {
         if left.is_null() {
             return Some(Value::Null);
         }
-        // A node or an edge meets only items of its own kind (see
-        // `compare_across_kinds`), item by item as the list's shape types
-        // them. A needle of no known kind is apart from nothing, so no item's
-        // kind is read; only a list value's shape types its items.
-        let needle_kind = self.operand_kind(needle, chunk, row);
-        let list_shape = match (needle_kind, right) {
-            (OperandKind::Unknown, _) | (_, FilterExpression::List(_)) => LogicalType::Any,
-            _ => self.shape(right, chunk, row),
-        };
         // SQL/PGQ compares the needle with every item (`= ANY`), so an item of another kind raises
         // wherever it stands; a match found before it waits for the end of the list.
         let compares_every_item = self.session_context.language == StatementLanguage::SqlPgq;
         let mut has_null = false;
         let mut found = false;
-        for (position, item) in items.iter().enumerate() {
+        for item in items {
             if item.is_null() {
                 has_null = true;
                 continue;
             }
-            // An item of a list written in the query has the kind of
-            // its expression; one of a list value, its shape's
-            let item_kind = match (needle_kind, right) {
-                (OperandKind::Unknown, _) => OperandKind::Unknown,
-                (_, FilterExpression::List(expressions)) => expressions
-                    .get(position)
-                    .map_or(OperandKind::Unknown, |expression| {
-                        self.operand_kind(expression, chunk, row)
-                    }),
-                _ => OperandKind::of_item(&list_shape, position),
-            };
             // SQL/PGQ's `IN` is `= ANY` (ISO/IEC 9075-2 8.4): an item of another kind is not
             // comparable with the needle (22G04), as for `=`.
-            if self.session_context.language == StatementLanguage::SqlPgq
-                && (needle_kind.apart_from(item_kind)
-                    || super::value_utils::of_two_kinds(left, item))
-            {
-                return self.fail(not_comparable(left, needle_kind, item, item_kind));
-            }
-            // An item of the other kind is not equal to it, in GQL and Cypher.
-            if needle_kind.apart_from(item_kind) {
-                continue;
+            if compares_every_item && super::value_utils::of_two_kinds(left, item) {
+                return self.fail(not_comparable(left, item));
             }
             match self.equals(left, item) {
                 Some(true) if compares_every_item => found = true,
@@ -2815,6 +3115,11 @@ impl ExpressionPredicate {
             FunctionGroup::Path => self.eval_path_fn(function, args, chunk, row),
             FunctionGroup::Vector => self.eval_vector_fn(function, args, chunk, row),
             FunctionGroup::Text => self.eval_text_fn(function, args, chunk, row),
+            #[cfg(feature = "spatial")]
+            FunctionGroup::Spatial => self.eval_spatial_fn(function, args, chunk, row),
+            // The planner refuses the call: `function_support` names the feature.
+            #[cfg(not(feature = "spatial"))]
+            FunctionGroup::Spatial => None,
             FunctionGroup::Session => self.eval_session_fn(function, args, chunk, row),
         }
     }
@@ -2859,10 +3164,7 @@ impl ExpressionPredicate {
                 if let FilterExpression::Variable(var) = &args[0] {
                     let col_idx = *self.variable_columns.get(var)?;
                     let col = chunk.column(col_idx)?;
-                    // Resolve ambiguity between node/edge by verifying against the
-                    // store. VectorData::Generic stores raw Int64 values that both
-                    // get_node_id and get_edge_id accept, so we must check which
-                    // entity actually exists.
+                    // Null for an element the read does not see.
                     if let Some(edge_id) = col.get_edge_id(row)
                         && self.resolve_edge(edge_id).is_some()
                     {
@@ -2904,14 +3206,14 @@ impl ExpressionPredicate {
                     return None;
                 }
                 let edge = self.edge_of(&args[0], chunk, row)?;
-                i64::try_from(edge.src.as_u64()).ok().map(Value::Int64)
+                Some(Value::NodeRef(edge.src))
             }
             BuiltinFunction::EndNode => {
                 if args.len() != 1 {
                     return None;
                 }
                 let edge = self.edge_of(&args[0], chunk, row)?;
-                i64::try_from(edge.dst.as_u64()).ok().map(Value::Int64)
+                Some(Value::NodeRef(edge.dst))
             }
             BuiltinFunction::PropertyExists => {
                 // property_exists(entity, key) - checks if a property key exists on an entity
@@ -3045,6 +3347,16 @@ impl ExpressionPredicate {
                 }
                 match self.eval_expr(&args[0], chunk, row)? {
                     Value::Null => Some(Value::Null),
+                    // A node or an edge has no text (openCypher's toString takes a value).
+                    value if value.holds_reference() => self.fail(OperatorError::wrong_kind(
+                        format!("toString takes no {}", value.type_name()),
+                    )),
+                    // openCypher writes a temporal as java.time does.
+                    value if self.follows_opencypher() => Some(Value::String(
+                        temporal::opencypher_text(&value)
+                            .unwrap_or_else(|| value_text(&value))
+                            .into(),
+                    )),
                     value => Some(Value::String(value_text(&value).into())),
                 }
             }
@@ -3187,7 +3499,7 @@ impl ExpressionPredicate {
                     return None;
                 };
                 let value_type = ValueType::from_name(&type_name)?;
-                let shape = self.shape(&args[0], chunk, row);
+                let shape = self.shape_of_value(&args[0], chunk, row);
                 let matches = match (&value_type, &shape) {
                     (ValueType::Property(PropertyDataType::Node), _) => shape == LogicalType::Node,
                     (ValueType::Property(PropertyDataType::Edge), _) => shape == LogicalType::Edge,
@@ -3241,8 +3553,10 @@ impl ExpressionPredicate {
                 }
             }
             BuiltinFunction::Coalesce => Some(
-                self.coalesce_part(args, chunk, row)
-                    .map_or(Value::Null, |(value, _)| value),
+                args.iter()
+                    .filter_map(|arg| self.eval_expr(arg, chunk, row))
+                    .find(|value| !value.is_null())
+                    .unwrap_or(Value::Null),
             ),
             BuiltinFunction::Exists => {
                 if args.len() != 1 {
@@ -3257,12 +3571,10 @@ impl ExpressionPredicate {
                 if args.len() != 1 {
                     return None;
                 }
-                // keys(n) or keys(r) on a node or edge variable: the property
+                // keys(n) or keys(r) on a node or an edge: the property
                 // keys from the store, sorted (as `properties` and map keys
                 // are), so their order does not depend on how they are stored
-                if let FilterExpression::Variable(var) = &args[0]
-                    && let Some(properties) = self.element_properties(var, chunk, row)
-                {
+                if let Some(properties) = self.properties_of(&args[0], chunk, row) {
                     let mut keys: Vec<Value> = properties
                         .into_iter()
                         .map(|(k, _)| Value::String(k.as_str().into()))
@@ -3287,19 +3599,7 @@ impl ExpressionPredicate {
                 let [argument] = args else {
                     return None;
                 };
-                // The properties of a node or an edge, of a variable or one an
-                // expression yields (`l[0]`, `m.x`, as `id` reads it).
-                let properties = match argument {
-                    FilterExpression::Variable(var) => self.element_properties(var, chunk, row),
-                    _ => self
-                        .node_of(argument, chunk, row)
-                        .map(|node| node.properties)
-                        .or_else(|| {
-                            self.edge_of(argument, chunk, row)
-                                .map(|edge| edge.properties)
-                        }),
-                };
-                if let Some(properties) = properties {
+                if let Some(properties) = self.properties_of(argument, chunk, row) {
                     let map: std::collections::BTreeMap<PropertyKey, Value> =
                         properties.into_iter().collect();
                     return Some(Value::Map(Arc::new(map)));
@@ -3432,24 +3732,12 @@ impl ExpressionPredicate {
                         _ => Some(Value::Bool(true)),
                     };
                 }
-                // Multi-argument: compare element IDs
-                let mut ids: Vec<u64> = Vec::with_capacity(args.len());
-                for arg in args {
-                    let FilterExpression::Variable(var) = arg else {
-                        return None;
-                    };
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    if let Some(nid) = col.get_node_id(row) {
-                        ids.push(nid.0);
-                    } else {
-                        ids.push(col.get_edge_id(row)?.0);
-                    }
-                }
-                let length = ids.len();
-                ids.sort_unstable();
-                ids.dedup();
-                Some(Value::Bool(ids.len() == length))
+                // Multi-argument: no two arguments are the same element.
+                let elements = args
+                    .iter()
+                    .map(|arg| self.element_at(arg, chunk, row))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::Bool(every_pair(&elements, |a, b| a != b)))
             }
             BuiltinFunction::Same => {
                 // SAME - ISO GQL predicate (G114)
@@ -3475,26 +3763,12 @@ impl ExpressionPredicate {
                         _ => Some(Value::Bool(true)),
                     };
                 }
-                // Multi-argument: compare element IDs
-                let mut first_id: Option<u64> = None;
-                for arg in args {
-                    let FilterExpression::Variable(var) = arg else {
-                        return None;
-                    };
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    let current_id = if let Some(nid) = col.get_node_id(row) {
-                        nid.0
-                    } else {
-                        col.get_edge_id(row)?.0
-                    };
-                    match first_id {
-                        None => first_id = Some(current_id),
-                        Some(fid) if fid != current_id => return Some(Value::Bool(false)),
-                        _ => {}
-                    }
-                }
-                Some(Value::Bool(true))
+                // Multi-argument: every two arguments are one element.
+                let elements = args
+                    .iter()
+                    .map(|arg| self.element_at(arg, chunk, row))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::Bool(every_pair(&elements, |a, b| a == b)))
             }
             BuiltinFunction::Range => {
                 if args.len() < 2 || args.len() > 3 {
@@ -3552,6 +3826,15 @@ impl ExpressionPredicate {
                 let list_val = self.eval_expr(&args[0], chunk, row)?;
                 let sep_val = self.eval_expr(&args[1], chunk, row)?;
                 match (list_val, sep_val) {
+                    // A node or an edge has no text, as for toString.
+                    (Value::List(ref items), Value::String(_))
+                        if let Some(item) = items.iter().find(|item| item.holds_reference()) =>
+                    {
+                        self.fail(OperatorError::wrong_kind(format!(
+                            "string_join takes no {}",
+                            item.type_name()
+                        )))
+                    }
                     (Value::List(items), Value::String(sep)) => {
                         let sep_str: &str = &sep;
                         let joined: String = items
@@ -4328,6 +4611,120 @@ impl ExpressionPredicate {
                     _ => None,
                 }
             }
+            BuiltinFunction::TruncateDate
+            | BuiltinFunction::TruncateTime
+            | BuiltinFunction::TruncateLocalTime
+            | BuiltinFunction::TruncateDatetime
+            | BuiltinFunction::TruncateLocalDatetime => {
+                let kind = match function {
+                    BuiltinFunction::TruncateDate => temporal::Kind::Date,
+                    BuiltinFunction::TruncateTime => temporal::Kind::Time,
+                    BuiltinFunction::TruncateLocalTime => temporal::Kind::LocalTime,
+                    BuiltinFunction::TruncateDatetime => temporal::Kind::Datetime,
+                    _ => temporal::Kind::LocalDatetime,
+                };
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.eval_expr(arg, chunk, row)?);
+                }
+                if values.iter().any(Value::is_null) {
+                    return Some(Value::Null);
+                }
+                let (Value::String(unit), Some(value)) = (&values[0], values.get(1)) else {
+                    return None;
+                };
+                let overrides = match values.get(2) {
+                    None => &BTreeMap::new(),
+                    Some(Value::Map(overrides)) => overrides.as_ref(),
+                    Some(_) => return None,
+                };
+                temporal::truncate(kind, unit, value, overrides)
+            }
+            BuiltinFunction::DurationBetween
+            | BuiltinFunction::DurationInMonths
+            | BuiltinFunction::DurationInDays
+            | BuiltinFunction::DurationInSeconds => {
+                let measure = match function {
+                    BuiltinFunction::DurationBetween => temporal::Measure::Duration,
+                    BuiltinFunction::DurationInMonths => temporal::Measure::Months,
+                    BuiltinFunction::DurationInDays => temporal::Measure::Days,
+                    _ => temporal::Measure::Seconds,
+                };
+                let from = self.eval_expr(args.first()?, chunk, row)?;
+                let to = self.eval_expr(args.get(1)?, chunk, row)?;
+                if from.is_null() || to.is_null() {
+                    return Some(Value::Null);
+                }
+                temporal::between(measure, &from, &to)
+            }
+            BuiltinFunction::DatetimeFromEpoch => {
+                let seconds = self.eval_expr(args.first()?, chunk, row)?;
+                let nanoseconds = self.eval_expr(args.get(1)?, chunk, row)?;
+                match (seconds, nanoseconds) {
+                    (Value::Null, _) | (_, Value::Null) => Some(Value::Null),
+                    (Value::Int64(seconds), Value::Int64(nanoseconds)) => {
+                        temporal::from_epoch(seconds, nanoseconds)
+                    }
+                    _ => None,
+                }
+            }
+            BuiltinFunction::DatetimeFromEpochMillis => {
+                match self.eval_expr(args.first()?, chunk, row)? {
+                    Value::Null => Some(Value::Null),
+                    Value::Int64(millis) => temporal::from_epoch(
+                        millis.div_euclid(1_000),
+                        millis.rem_euclid(1_000) * 1_000_000,
+                    ),
+                    _ => None,
+                }
+            }
+            BuiltinFunction::DateTransaction
+            | BuiltinFunction::DateStatement
+            | BuiltinFunction::DateRealtime
+            | BuiltinFunction::TimeTransaction
+            | BuiltinFunction::TimeStatement
+            | BuiltinFunction::TimeRealtime
+            | BuiltinFunction::LocalTimeTransaction
+            | BuiltinFunction::LocalTimeStatement
+            | BuiltinFunction::LocalTimeRealtime
+            | BuiltinFunction::DatetimeTransaction
+            | BuiltinFunction::DatetimeStatement
+            | BuiltinFunction::DatetimeRealtime
+            | BuiltinFunction::LocalDatetimeTransaction
+            | BuiltinFunction::LocalDatetimeStatement
+            | BuiltinFunction::LocalDatetimeRealtime => {
+                use BuiltinFunction as F;
+                let kind = match function {
+                    F::DateTransaction | F::DateStatement | F::DateRealtime => temporal::Kind::Date,
+                    F::TimeTransaction | F::TimeStatement | F::TimeRealtime => temporal::Kind::Time,
+                    F::LocalTimeTransaction | F::LocalTimeStatement | F::LocalTimeRealtime => {
+                        temporal::Kind::LocalTime
+                    }
+                    F::DatetimeTransaction | F::DatetimeStatement | F::DatetimeRealtime => {
+                        temporal::Kind::Datetime
+                    }
+                    _ => temporal::Kind::LocalDatetime,
+                };
+                let clock = self.session_context.statement_clock;
+                let instant = match function {
+                    F::DateTransaction
+                    | F::TimeTransaction
+                    | F::LocalTimeTransaction
+                    | F::DatetimeTransaction
+                    | F::LocalDatetimeTransaction => clock.transaction_instant(),
+                    F::DateStatement
+                    | F::TimeStatement
+                    | F::LocalTimeStatement
+                    | F::DatetimeStatement
+                    | F::LocalDatetimeStatement => clock.instant(),
+                    _ => grafeo_common::types::Timestamp::now(),
+                };
+                let zone = match args.first() {
+                    Some(arg) => Some(self.eval_expr(arg, chunk, row)?),
+                    None => None,
+                };
+                temporal::clock(kind, instant, zone.as_ref())
+            }
             _ => None,
         }
     }
@@ -4399,28 +4796,7 @@ impl ExpressionPredicate {
                 }
                 let val = self.eval_expr(&args[0], chunk, row)?;
                 match val {
-                    Value::Path { nodes, .. } => {
-                        // Resolve Int64 node IDs to property maps for property access
-                        let resolved: Vec<Value> = nodes
-                            .iter()
-                            .map(|n| {
-                                if let Value::Int64(id) = n {
-                                    // reason: ID encoding: i64 <-> u64 round-trip
-                                    #[allow(clippy::cast_sign_loss)]
-                                    let node_id = NodeId(*id as u64);
-                                    if let Some(node) = self.resolve_node(node_id) {
-                                        // The same record a returned node is.
-                                        super::project::node_to_map(&node)
-                                    } else {
-                                        n.clone()
-                                    }
-                                } else {
-                                    n.clone()
-                                }
-                            })
-                            .collect();
-                        Some(Value::List(resolved.into()))
-                    }
+                    Value::Path { nodes, .. } => Some(Value::List(nodes)),
                     Value::Map(map) => map.get(&PropertyKey::from("nodes")).cloned(),
                     Value::List(items) => {
                         // Legacy: alternating node, edge, node, edge, ...
@@ -4769,39 +5145,30 @@ impl ExpressionPredicate {
         }
     }
 
-    /// `left op right` of the evaluated operands, for an operator other than
-    /// `IN`, AND, OR and XOR: a node or edge beside a string under `+`, and
-    /// operands of kinds kept apart, are not compared as their ids.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "both operands as expressions (for their kind) and as values, as the binary arm has them"
-    )]
-    fn binary_values(
-        &self,
-        left: &FilterExpression,
-        left_val: &Value,
-        op: BinaryFilterOp,
-        right: &FilterExpression,
-        right_val: &Value,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<Value> {
-        if op == BinaryFilterOp::Add
-            && let Some(entity) =
-                self.entity_beside_a_string(left, left_val, right, right_val, chunk, row)
-        {
-            return self.fail(OperatorError::wrong_kind(format!(
-                "no sum of {} and a string: {}",
-                entity.name(),
-                binary_text(left_val, op, right_val)
-            )));
+    /// `left op right` of two values, for an operator other than `IN`, AND, OR
+    /// and XOR.
+    fn binary_values(&self, left: &Value, op: BinaryFilterOp, right: &Value) -> Option<Value> {
+        match op {
+            BinaryFilterOp::Add | BinaryFilterOp::Concat => {
+                let entity = match (left, right) {
+                    (Value::String(_), Value::NodeRef(_))
+                    | (Value::NodeRef(_), Value::String(_)) => "a node",
+                    (Value::String(_), Value::EdgeRef(_))
+                    | (Value::EdgeRef(_), Value::String(_)) => "an edge",
+                    _ => return self.eval_binary_op(left, op, right),
+                };
+                let joined = if op == BinaryFilterOp::Add {
+                    "sum"
+                } else {
+                    "concatenation"
+                };
+                self.fail(OperatorError::wrong_kind(format!(
+                    "no {joined} of {entity} and a string: {}",
+                    binary_text(left, op, right)
+                )))
+            }
+            _ => self.eval_binary_op(left, op, right),
         }
-        if let Some((left_kind, right_kind)) =
-            self.kinds_apart(left, left_val, op, right, right_val, chunk, row)
-        {
-            return self.compare_across_kinds(left_val, left_kind, op, right_val, right_kind);
-        }
-        self.eval_binary_op(left_val, op, right_val)
     }
 
     /// `base[index]` of the evaluated `base_val` and `index_val`; `base` is
@@ -4834,15 +5201,25 @@ impl ExpressionPredicate {
                 let prop_key = PropertyKey::new(key.as_str());
                 m.get(&prop_key).cloned()
             }
-            // A component of a temporal property (`n.born.month`).
+            // A component of a temporal property or a point (`n.born.month`,
+            // `n.loc.x`).
             (
                 Value::Date(_)
                 | Value::Time(_)
                 | Value::Timestamp(_)
                 | Value::ZonedDatetime(_)
-                | Value::Duration(_),
+                | Value::Duration(_)
+                | Value::Point(_),
                 Value::String(key),
-            ) => base_val.temporal_component(key),
+            ) => base_val.component(key),
+            // A node or edge reference (an item of a list whose items differ
+            // in kind) says its kind itself.
+            (Value::NodeRef(id), Value::String(key)) => self
+                .resolve_node(*id)
+                .and_then(|node| node.get_property(key.as_str()).cloned()),
+            (Value::EdgeRef(id), Value::String(key)) => self
+                .resolve_edge(*id)
+                .and_then(|edge| edge.get_property(key.as_str()).cloned()),
             (_, Value::String(key)) => {
                 // Node/edge bracket access: n['name'] looks up a property
                 // via the store when the base variable refers to a node or edge.
@@ -4924,21 +5301,6 @@ impl ExpressionPredicate {
         }
     }
 
-    /// The first argument of a `coalesce` that is not null, and its
-    /// position; `None` when every argument is null.
-    fn coalesce_part(
-        &self,
-        args: &[FilterExpression],
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<(Value, usize)> {
-        args.iter().enumerate().find_map(|(index, arg)| {
-            self.eval_expr(arg, chunk, row)
-                .filter(|value| !value.is_null())
-                .map(|value| (value, index))
-        })
-    }
-
     fn eval_unary_op(&self, op: UnaryFilterOp, val: Option<Value>) -> Option<Value> {
         match op {
             UnaryFilterOp::Not => {
@@ -4973,140 +5335,38 @@ impl ExpressionPredicate {
         }
     }
 
-    /// The kinds of the operands of `=`, `<>`, `<`, `<=`, `>` and `>=` when
-    /// they are known to be kept apart (see `OperandKind::apart_from`): a node
-    /// or an edge, which evaluate to their ids, against a value or an entity
-    /// of the other kind. `None` when the comparison runs on the values.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "both operands as expressions (for their kind) and as values, as the binary arm has them"
-    )]
-    fn kinds_apart(
-        &self,
-        left: &FilterExpression,
-        left_val: &Value,
-        op: BinaryFilterOp,
-        right: &FilterExpression,
-        right_val: &Value,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<(OperandKind, OperandKind)> {
-        let comparison = matches!(
-            op,
-            BinaryFilterOp::Eq
-                | BinaryFilterOp::Ne
-                | BinaryFilterOp::Lt
-                | BinaryFilterOp::Le
-                | BinaryFilterOp::Gt
-                | BinaryFilterOp::Ge
-        );
-        // An entity evaluates to its id, an integer: only then can the kinds differ
-        if !comparison
-            || left_val.is_null()
-            || right_val.is_null()
-            || !(matches!(left_val, Value::Int64(_)) || matches!(right_val, Value::Int64(_)))
-        {
-            return None;
-        }
-        let left_kind = self.operand_kind(left, chunk, row);
-        let right_kind = self.operand_kind(right, chunk, row);
-        left_kind
-            .apart_from(right_kind)
-            .then_some((left_kind, right_kind))
-    }
-
-    /// The kind of the node or edge that a `+` adds to a string, on either side: it evaluates to
-    /// its id, an integer, which `+` would write as text, so only its shape tells it apart; `None`
-    /// for any other operands.
-    fn entity_beside_a_string(
-        &self,
-        left: &FilterExpression,
-        left_val: &Value,
-        right: &FilterExpression,
-        right_val: &Value,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<OperandKind> {
-        let beside = match (left_val, right_val) {
-            (Value::String(_), Value::Int64(_)) => right,
-            (Value::Int64(_), Value::String(_)) => left,
-            _ => return None,
+    /// The error of `||` of operands it does not join (only strings, and a list with a list):
+    /// invalid value type (22G12). A string beside a value a cast writes as text (a number, a
+    /// boolean, a temporal value or a duration) names the cast that keeps its text:
+    /// `CAST(x AS STRING)`, in SQL/PGQ `CAST(x AS VARCHAR)`.
+    fn concatenation_of_wrong_kinds(&self, left: &Value, right: &Value) -> OperatorError {
+        let text = wrong_kinds_text(left, BinaryFilterOp::Concat, right);
+        let castable = match (left, right) {
+            (Value::String(_), other) | (other, Value::String(_)) => matches!(
+                other,
+                Value::Int64(_)
+                    | Value::Float64(_)
+                    | Value::Decimal(_)
+                    | Value::Bool(_)
+                    | Value::Date(_)
+                    | Value::Time(_)
+                    | Value::Timestamp(_)
+                    | Value::ZonedDatetime(_)
+                    | Value::Duration(_)
+            ),
+            _ => false,
         };
-        let kind = self.operand_kind(beside, chunk, row);
-        matches!(kind, OperandKind::Node | OperandKind::Edge).then_some(kind)
-    }
-
-    /// A comparison between operands of kinds kept apart: `=` is false and
-    /// `<>` true in GQL and Cypher (ISO/IEC 39075 19.3 General Rule 2 a i
-    /// with universal comparison, and openCypher). SQL/PGQ's comparands must
-    /// be comparable, for `=` and `<>` too (ISO/IEC 9075-2 8.2 Syntax Rule 3),
-    /// so there every operator fails as not comparable (22G04), as a
-    /// comparison of two values of different kinds does. The ordering
-    /// operators are null in Cypher, and in GQL still fail as not comparable
-    /// until a value can hold a node or an edge. A null never gets here: a
-    /// comparison with one is unknown.
-    fn compare_across_kinds(
-        &self,
-        left: &Value,
-        left_kind: OperandKind,
-        op: BinaryFilterOp,
-        right: &Value,
-        right_kind: OperandKind,
-    ) -> Option<Value> {
-        match op {
-            _ if self.session_context.language == StatementLanguage::SqlPgq => {
-                self.fail(not_comparable(left, left_kind, right, right_kind))
-            }
-            BinaryFilterOp::Eq => Some(Value::Bool(false)),
-            BinaryFilterOp::Ne => Some(Value::Bool(true)),
-            _ if self.follows_opencypher() => None,
-            _ => self.fail(not_comparable(left, left_kind, right, right_kind)),
+        if !castable {
+            return OperatorError::wrong_kind(text);
         }
-    }
-
-    /// What a comparison operand is: a node or an edge by its shape (they
-    /// evaluate to their ids), a value by the form of its expression (a
-    /// literal, a property, arithmetic, a sign, or a function that gives a
-    /// value, such as `id()`), and otherwise unknown: a column whose type is
-    /// lost (after `collect()`, a list value) may hold either.
-    fn operand_kind(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> OperandKind {
-        if matches!(expr, FilterExpression::Literal(value) if !value.is_null()) {
-            return OperandKind::Value;
-        }
-        match OperandKind::of_shape(&self.shape(expr, chunk, row)) {
-            OperandKind::Unknown => {}
-            entity => return entity,
-        }
-        match expr {
-            FilterExpression::Literal(value) if !value.is_null() => OperandKind::Value,
-            FilterExpression::Property { .. } => OperandKind::Value,
-            FilterExpression::Binary {
-                op:
-                    BinaryFilterOp::Add
-                    | BinaryFilterOp::Sub
-                    | BinaryFilterOp::Mul
-                    | BinaryFilterOp::Div
-                    | BinaryFilterOp::Mod
-                    | BinaryFilterOp::Concat,
-                ..
-            } => OperandKind::Value,
-            FilterExpression::Unary {
-                op: UnaryFilterOp::Neg | UnaryFilterOp::Pos,
-                ..
-            } => OperandKind::Value,
-            FilterExpression::FunctionCall {
-                function:
-                    BuiltinFunction::Id
-                    | BuiltinFunction::ElementId
-                    | BuiltinFunction::Type
-                    | BuiltinFunction::Size
-                    | BuiltinFunction::ToString
-                    | BuiltinFunction::ToInteger
-                    | BuiltinFunction::ToFloat,
-                ..
-            } => OperandKind::Value,
-            _ => OperandKind::Unknown,
-        }
+        let string = if self.session_context.language == StatementLanguage::SqlPgq {
+            "VARCHAR"
+        } else {
+            "STRING"
+        };
+        OperatorError::wrong_kind(format!(
+            "{text}; write CAST(x AS {string}) to join its text"
+        ))
     }
 
     /// Whether one operand is a NaN float and the other a number.
@@ -5222,6 +5482,9 @@ impl ExpressionPredicate {
                 left.compare_decimal(right).map(|o| o as i32)
             }
             (Value::Int64(a), Value::Int64(b)) => Some(a.cmp(b) as i32),
+            // Two nodes, or two edges, by id, as the ids of two plain columns compare.
+            (Value::NodeRef(a), Value::NodeRef(b)) => Some(a.cmp(b) as i32),
+            (Value::EdgeRef(a), Value::EdgeRef(b)) => Some(a.cmp(b) as i32),
             // False is below true (ISO/IEC 39075 19.3).
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b) as i32),
             // NaN is neither less nor greater than anything (IEEE).
@@ -5260,12 +5523,7 @@ impl ExpressionPredicate {
         if self.session_context.language == StatementLanguage::SqlPgq
             && super::value_utils::of_two_kinds(left, right)
         {
-            self.fail(not_comparable(
-                left,
-                OperandKind::Value,
-                right,
-                OperandKind::Value,
-            ));
+            self.fail(not_comparable(left, right));
             return None;
         }
         super::value_utils::order_beyond_kind(left, right, self.across_kinds())
@@ -5314,6 +5572,17 @@ enum Hops {
     Path(Option<u32>),
 }
 
+/// The node `column` holds at `row`, once [`refused_reference`](ExpressionPredicate::refused_reference)
+/// let the row through.
+fn checked_node(column: &ValueVector, row: usize) -> Option<NodeId> {
+    super::node_at(column, row).ok().flatten()
+}
+
+/// The edge `column` holds at `row`, as [`checked_node`].
+fn checked_edge(column: &ValueVector, row: usize) -> Option<EdgeId> {
+    super::edge_at(column, row).ok().flatten()
+}
+
 /// What a row binds a variable of a subquery pattern to.
 enum Bound<T> {
     /// The row has no such variable: the pattern binds it.
@@ -5332,6 +5601,14 @@ impl Bound<NodeId> {
             Self::No | Self::Null => None,
         }
     }
+}
+
+/// Whether `test` holds for every two of `elements`.
+fn every_pair<T: Copy>(elements: &[T], test: impl Fn(T, T) -> bool) -> bool {
+    elements
+        .iter()
+        .enumerate()
+        .all(|(i, &a)| elements[i + 1..].iter().all(|&b| test(a, b)))
 }
 
 /// The decimal `toDecimal` and a cast to `DECIMAL` make of `value`: an
@@ -5361,10 +5638,9 @@ fn edge_id_list(column: &ValueVector, row: usize) -> Option<Vec<EdgeId>> {
     };
     items
         .iter()
-        .map(|item| {
-            item.as_int64()
-                .and_then(|id| u64::try_from(id).ok())
-                .map(EdgeId::new)
+        .map(|item| match item {
+            Value::EdgeRef(id) => Some(*id),
+            _ => None,
         })
         .collect()
 }
@@ -5424,6 +5700,8 @@ impl ItemScope {
                 session_context: outer.session_context.clone(),
                 patterns: Arc::clone(&outer.patterns),
                 errors: Arc::clone(&outer.errors),
+                batch_plan: smallvec::SmallVec::new(),
+                batch_scratch: parking_lot::Mutex::new(BatchScratch::default()),
             },
             chunk: DataChunk::new(columns),
             first,
@@ -5434,38 +5712,24 @@ impl ItemScope {
     /// which holds what `shape` says (a node, an edge, a map with nodes in
     /// it, ...; `Any` for a plain value).
     fn bind(&mut self, index: usize, value: &Value, shape: &LogicalType) {
-        let entity = match value {
-            Value::Int64(id) => u64::try_from(*id).ok(),
-            Value::Map(map) => match map.get(&PropertyKey::new("_id")) {
-                Some(Value::Int64(id)) => u64::try_from(*id).ok(),
-                _ => None,
-            },
-            _ => None,
+        let id = match value {
+            Value::Map(map) => map.get(&PropertyKey::new("_id")),
+            value => Some(value),
         };
-        let column = match (shape, entity) {
-            (LogicalType::Edge, Some(id)) => {
-                let mut column = ValueVector::with_capacity(LogicalType::Edge, 1);
-                column.push_edge_id(EdgeId::new(id));
-                column
-            }
-            (LogicalType::Node, Some(id)) => {
-                let mut column = ValueVector::with_capacity(LogicalType::Node, 1);
-                column.push_node_id(NodeId::new(id));
-                column
+        let (kind, value) = match (value, shape, id) {
+            // A reference says itself what it is.
+            (Value::NodeRef(_), ..) => (LogicalType::Node, value),
+            (Value::EdgeRef(_), ..) => (LogicalType::Edge, value),
+            (_, LogicalType::Node | LogicalType::Edge, Some(id @ Value::Int64(0..))) => {
+                (shape.clone(), id)
             }
             // A value with nodes or edges inside keeps its type, so a key or
             // item read from it is one (`[x IN xs | x.msg.name]`).
-            (shape, _) if holds_entities(shape) && !shape.is_graph_element() => {
-                let mut column = ValueVector::with_capacity(shape.clone(), 1);
-                column.push_value(value.clone());
-                column
-            }
-            _ => {
-                let mut column = ValueVector::with_capacity(LogicalType::Any, 1);
-                column.push_value(value.clone());
-                column
-            }
+            _ if holds_entities(shape) && !shape.is_graph_element() => (shape.clone(), value),
+            _ => (LogicalType::Any, value),
         };
+        let mut column = ValueVector::with_capacity(kind, 1);
+        column.push_value(value.clone());
         if let Some(slot) = self.chunk.column_mut(self.first + index) {
             *slot = column;
         }
@@ -5476,10 +5740,424 @@ impl ItemScope {
     }
 }
 
+impl ExpressionPredicate {
+    /// Pre-reads each `(col_idx, key)` of `props` not yet in `cache` for the
+    /// active rows (`None` means every row `0..chunk.total_row_count()`),
+    /// reusing buffers from `scratch`.
+    fn prefetch_properties(
+        &self,
+        chunk: &DataChunk,
+        props: &[(usize, PropertyKey)],
+        active_rows: Option<&[usize]>,
+        scratch: &mut BatchScratch,
+        cache: &mut BatchPropertyCache,
+    ) -> Result<(), OperatorError> {
+        let total = chunk.total_row_count();
+        for (col_idx, key) in props {
+            if cache.contains(*col_idx, key) {
+                continue;
+            }
+            let Some(col) = chunk.column(*col_idx) else {
+                continue;
+            };
+            if let Some(slice) = col.as_node_id_slice() {
+                if active_rows.is_none() && !col.has_validity() && slice.len() >= total {
+                    let mut values = scratch.take_values();
+                    if let Err(err) = self.store.node_property_batch_into(
+                        &slice[..total],
+                        key,
+                        self.view,
+                        &mut values,
+                    ) {
+                        values.clear();
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache
+                        .columns
+                        .push((*col_idx, key.clone(), CachedColumn::Dense(values)));
+                } else {
+                    let mut rows = scratch.take_rows();
+                    scratch.node_ids.clear();
+                    match active_rows {
+                        Some(active) => {
+                            rows.reserve(active.len());
+                            let mut sorted_unique = true;
+                            let mut prev: Option<usize> = None;
+                            for &row in active {
+                                if prev.is_some_and(|p| row <= p) {
+                                    sorted_unique = false;
+                                }
+                                prev = Some(row);
+                                rows.push(row);
+                            }
+                            if !sorted_unique {
+                                rows.sort_unstable();
+                                rows.dedup();
+                            }
+                            scratch.node_ids.reserve(rows.len());
+                            let mut write = 0;
+                            for read in 0..rows.len() {
+                                let row = rows[read];
+                                if !col.is_null(row)
+                                    && let Some(&id) = slice.get(row)
+                                {
+                                    rows[write] = row;
+                                    write += 1;
+                                    scratch.node_ids.push(id);
+                                }
+                            }
+                            rows.truncate(write);
+                        }
+                        None => {
+                            rows.reserve(total);
+                            scratch.node_ids.reserve(total);
+                            for (row, &id) in slice.iter().enumerate().take(total) {
+                                if !col.is_null(row) {
+                                    rows.push(row);
+                                    scratch.node_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                    let mut values = scratch.take_values();
+                    if !scratch.node_ids.is_empty()
+                        && let Err(err) = self.store.node_property_batch_into(
+                            &scratch.node_ids,
+                            key,
+                            self.view,
+                            &mut values,
+                        )
+                    {
+                        rows.clear();
+                        values.clear();
+                        scratch.free_rows.push(rows);
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache.columns.push((
+                        *col_idx,
+                        key.clone(),
+                        CachedColumn::Sparse { rows, values },
+                    ));
+                }
+            } else if let Some(slice) = col.as_edge_id_slice() {
+                if active_rows.is_none() && !col.has_validity() && slice.len() >= total {
+                    let mut values = scratch.take_values();
+                    if let Err(err) = self.store.edge_property_batch_into(
+                        &slice[..total],
+                        key,
+                        self.view,
+                        &mut values,
+                    ) {
+                        values.clear();
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache
+                        .columns
+                        .push((*col_idx, key.clone(), CachedColumn::Dense(values)));
+                } else {
+                    let mut rows = scratch.take_rows();
+                    scratch.edge_ids.clear();
+                    match active_rows {
+                        Some(active) => {
+                            rows.reserve(active.len());
+                            let mut sorted_unique = true;
+                            let mut prev: Option<usize> = None;
+                            for &row in active {
+                                if prev.is_some_and(|p| row <= p) {
+                                    sorted_unique = false;
+                                }
+                                prev = Some(row);
+                                rows.push(row);
+                            }
+                            if !sorted_unique {
+                                rows.sort_unstable();
+                                rows.dedup();
+                            }
+                            scratch.edge_ids.reserve(rows.len());
+                            let mut write = 0;
+                            for read in 0..rows.len() {
+                                let row = rows[read];
+                                if !col.is_null(row)
+                                    && let Some(&id) = slice.get(row)
+                                {
+                                    rows[write] = row;
+                                    write += 1;
+                                    scratch.edge_ids.push(id);
+                                }
+                            }
+                            rows.truncate(write);
+                        }
+                        None => {
+                            rows.reserve(total);
+                            scratch.edge_ids.reserve(total);
+                            for (row, &id) in slice.iter().enumerate().take(total) {
+                                if !col.is_null(row) {
+                                    rows.push(row);
+                                    scratch.edge_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                    let mut values = scratch.take_values();
+                    if !scratch.edge_ids.is_empty()
+                        && let Err(err) = self.store.edge_property_batch_into(
+                            &scratch.edge_ids,
+                            key,
+                            self.view,
+                            &mut values,
+                        )
+                    {
+                        rows.clear();
+                        values.clear();
+                        scratch.free_rows.push(rows);
+                        scratch.free_values.push(values);
+                        return Err(OperatorError::from(err));
+                    }
+                    cache.columns.push((
+                        *col_idx,
+                        key.clone(),
+                        CachedColumn::Sparse { rows, values },
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Predicate for ExpressionPredicate {
     fn evaluate(&self, chunk: &DataChunk, row: usize) -> Result<bool, OperatorError> {
         let passes = matches!(self.eval(chunk, row), Some(Value::Bool(true)));
         self.errors.take().map_or(Ok(passes), Err)
+    }
+
+    fn evaluate_batch(&self, chunk: &DataChunk) -> Result<SelectionVector, OperatorError> {
+        let row_count = chunk.row_count();
+        if row_count == 0 {
+            return Ok(SelectionVector::new_empty());
+        }
+        // Single-row chunks and predicates with no unconditional entity
+        // property reads avoid any batch setup overhead.
+        if row_count == 1 || self.batch_plan.is_empty() {
+            return if let Some(existing) = chunk.selection() {
+                let mut sel = SelectionVector::new_empty();
+                for pos in 0..existing.len() {
+                    if let Some(row) = existing.get(pos)
+                        && self.evaluate(chunk, row)?
+                    {
+                        sel.push(row);
+                    }
+                }
+                Ok(sel)
+            } else {
+                SelectionVector::try_from_predicate(chunk.total_row_count(), |row| {
+                    self.evaluate(chunk, row)
+                })
+            };
+        }
+
+        let mut scratch = self.batch_scratch.lock();
+        let mut conjuncts = smallvec::SmallVec::new();
+        flatten_and_conjuncts(&self.expression, &mut conjuncts);
+        let mut cache = BatchPropertyCache::new(chunk);
+
+        // Fast path: single conjunct (no top-level AND).
+        if conjuncts.len() == 1 {
+            let has_selection = if let Some(existing) = chunk.selection() {
+                scratch.selected_rows.clear();
+                scratch.selected_rows.reserve(existing.len());
+                for pos in 0..existing.len() {
+                    if let Some(row) = existing.get(pos) {
+                        scratch.selected_rows.push(row);
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            let active_slice = if has_selection {
+                Some(std::mem::take(&mut scratch.selected_rows))
+            } else {
+                None
+            };
+            let prefetch_result = self.prefetch_properties(
+                chunk,
+                &self.batch_plan[0],
+                active_slice.as_deref(),
+                &mut scratch,
+                &mut cache,
+            );
+            if let Err(err) = prefetch_result {
+                if let Some(rows) = active_slice {
+                    scratch.selected_rows = rows;
+                }
+                scratch.recycle(cache);
+                return Err(err);
+            }
+            let guard = BatchCacheGuard::enter(cache);
+            let mut sel = SelectionVector::new_empty();
+            let mut eval_err = None;
+            match &active_slice {
+                Some(rows) => {
+                    for &row in rows {
+                        let passes = matches!(
+                            self.eval_expr(conjuncts[0], chunk, row),
+                            Some(Value::Bool(true))
+                        );
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if passes {
+                            sel.push(row);
+                        }
+                    }
+                }
+                None => {
+                    for row in 0..chunk.total_row_count() {
+                        let passes = matches!(
+                            self.eval_expr(conjuncts[0], chunk, row),
+                            Some(Value::Bool(true))
+                        );
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if passes {
+                            sel.push(row);
+                        }
+                    }
+                }
+            }
+            if let Some(rows) = active_slice {
+                scratch.selected_rows = rows;
+            }
+            scratch.recycle(guard.into_cache());
+            return eval_err.map_or(Ok(sel), Err);
+        }
+
+        // Multi-conjunct top-level AND: evaluate left-to-right, dropping rows
+        // that evaluate to `false` (short-circuit) before prefetching later
+        // conjuncts' properties, while keeping rows that evaluated to NULL with
+        // `can_pass = false` so any error in a later conjunct still surfaces.
+        let mut active_buf = std::mem::take(&mut scratch.active);
+        let mut next_buf = std::mem::take(&mut scratch.next_active);
+        let mut row_buf = std::mem::take(&mut scratch.row_scratch);
+        active_buf.clear();
+        let mut use_active = false;
+        if let Some(existing) = chunk.selection() {
+            active_buf.reserve(existing.len());
+            for pos in 0..existing.len() {
+                if let Some(row) = existing.get(pos) {
+                    active_buf.push((row, true));
+                }
+            }
+            use_active = true;
+        }
+
+        let last = conjuncts.len() - 1;
+        let mut result: Result<SelectionVector, OperatorError> = Ok(SelectionVector::new_empty());
+        for (idx, conjunct) in conjuncts.iter().enumerate() {
+            let active_slice = if use_active {
+                row_buf.clear();
+                row_buf.reserve(active_buf.len());
+                row_buf.extend(active_buf.iter().map(|&(r, _)| r));
+                Some(row_buf.as_slice())
+            } else {
+                None
+            };
+            if let Err(err) = self.prefetch_properties(
+                chunk,
+                &self.batch_plan[idx],
+                active_slice,
+                &mut scratch,
+                &mut cache,
+            ) {
+                result = Err(err);
+                break;
+            }
+            let guard = BatchCacheGuard::enter(cache);
+            if idx == last {
+                let mut sel = SelectionVector::new_empty();
+                let mut eval_err = None;
+                if use_active {
+                    for &(row, can_pass) in &active_buf {
+                        let val = self.eval_expr(conjunct, chunk, row);
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if can_pass && matches!(val, Some(Value::Bool(true))) {
+                            sel.push(row);
+                        }
+                    }
+                } else {
+                    for row in 0..chunk.total_row_count() {
+                        let val = self.eval_expr(conjunct, chunk, row);
+                        if let Some(err) = self.errors.take() {
+                            eval_err = Some(err);
+                            break;
+                        }
+                        if matches!(val, Some(Value::Bool(true))) {
+                            sel.push(row);
+                        }
+                    }
+                }
+                cache = guard.into_cache();
+                result = eval_err.map_or(Ok(sel), Err);
+                break;
+            }
+
+            next_buf.clear();
+            let mut eval_err = None;
+            if use_active {
+                for &(row, can_pass) in &active_buf {
+                    let val = self.eval_expr(conjunct, chunk, row);
+                    if let Some(err) = self.errors.take() {
+                        eval_err = Some(err);
+                        break;
+                    }
+                    match val.and_then(|v| v.as_bool()) {
+                        Some(false) => {}
+                        Some(true) => next_buf.push((row, can_pass)),
+                        None => next_buf.push((row, false)),
+                    }
+                }
+            } else {
+                for row in 0..chunk.total_row_count() {
+                    let val = self.eval_expr(conjunct, chunk, row);
+                    if let Some(err) = self.errors.take() {
+                        eval_err = Some(err);
+                        break;
+                    }
+                    match val.and_then(|v| v.as_bool()) {
+                        Some(false) => {}
+                        Some(true) => next_buf.push((row, true)),
+                        None => next_buf.push((row, false)),
+                    }
+                }
+            }
+            cache = guard.into_cache();
+            if let Some(err) = eval_err {
+                result = Err(err);
+                break;
+            }
+            if next_buf.is_empty() {
+                result = Ok(SelectionVector::new_empty());
+                break;
+            }
+            std::mem::swap(&mut active_buf, &mut next_buf);
+            use_active = true;
+        }
+
+        scratch.active = active_buf;
+        scratch.next_active = next_buf;
+        scratch.row_scratch = row_buf;
+        scratch.recycle(cache);
+        result
     }
 }
 
@@ -5521,22 +6199,7 @@ impl Operator for FilterOperator {
 
             // Apply predicate to create selection vector, respecting any
             // existing selection from child operators (stacked filters).
-            let selection = if let Some(existing) = chunk.selection() {
-                let mut sel = SelectionVector::new_empty();
-                for pos in 0..existing.len() {
-                    if let Some(row) = existing.get(pos)
-                        && self.predicate.evaluate(&chunk, row)?
-                    {
-                        sel.push(row);
-                    }
-                }
-                sel
-            } else {
-                let count = chunk.total_row_count();
-                SelectionVector::try_from_predicate(count, |row| {
-                    self.predicate.evaluate(&chunk, row)
-                })?
-            };
+            let selection = self.predicate.evaluate_batch(&chunk)?;
 
             // If nothing passes, skip to next chunk
             if selection.is_empty() {
@@ -5570,21 +6233,10 @@ fn regex_escape_char(ch: char, out: &mut String) {
     out.push(ch);
 }
 
-/// Converts a `Value` to its string representation for concatenation.
-fn value_to_string(val: &Value) -> Option<String> {
-    match val {
-        Value::Int64(i) => Some(i.to_string()),
-        Value::Float64(f) => Some(super::value_utils::float_text(*f)),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::String(s) => Some(s.to_string()),
-        Value::Null => None,
-        _ => Some(format!("{val}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RowGroupStore;
     use crate::execution::chunk::DataChunkBuilder;
     use grafeo_common::types::LogicalType;
 
@@ -7890,24 +8542,221 @@ mod tests {
         assert_eq!(result, Some(Value::String("hello world".into())));
     }
 
+    /// `||` joins strings, and a list with a list: a string beside a value of any other kind
+    /// raises 22G12 on either side, in GQL and SQL/PGQ alike, and names the cast that keeps the
+    /// text of a number, a boolean, a temporal value or a duration (`CAST(x AS VARCHAR)` in
+    /// SQL/PGQ), no cast for the rest; a null beside a string gives null.
     #[test]
-    fn test_eval_concat_string_with_int() {
-        let result = eval_literal_expr(binary(
-            Value::String("count: ".into()),
-            BinaryFilterOp::Concat,
-            Value::Int64(42),
-        ));
-        assert_eq!(result, Some(Value::String("count: 42".into())));
+    fn test_eval_concat_of_a_string_and_another_kind_raises() {
+        use grafeo_common::types::{Date, Decimal, Duration, Time, Timestamp, ZonedDatetime};
+        use std::collections::BTreeMap;
+        let eval = |language: StatementLanguage, left: Value, right: Value| {
+            let store: Arc<dyn GraphStore> = Arc::new(crate::graph::rowgroup::RowGroupStore::new());
+            let pred = ExpressionPredicate::new(
+                binary(left, BinaryFilterOp::Concat, right),
+                HashMap::new(),
+                store,
+                ReadView::latest(),
+            )
+            .with_session_context(SessionContext {
+                language,
+                ..SessionContext::default()
+            });
+            let chunk = DataChunkBuilder::new(&[LogicalType::Int64]).finish();
+            pred.eval_at(&chunk, 0)
+        };
+        let text = || Value::String("Alix".into());
+        let counts = || Arc::new(std::collections::HashMap::from([("a".to_string(), 1_u64)]));
+        // Each kind, and whether a cast writes it as text.
+        let kinds = [
+            (Value::Int64(30), true),
+            (Value::Float64(1.5), true),
+            (Value::Decimal(Decimal::parse("1.50").unwrap()), true),
+            (Value::Bool(true), true),
+            (Value::Date(Date::from_ymd(2026, 11, 29).unwrap()), true),
+            (Value::Time(Time::from_hms(10, 0, 0).unwrap()), true),
+            (Value::Timestamp(Timestamp::from_secs(0)), true),
+            (
+                Value::ZonedDatetime(ZonedDatetime::parse("2026-11-29T10:00:00+01:00").unwrap()),
+                true,
+            ),
+            (Value::Duration(Duration::from_days(1)), true),
+            (
+                Value::Map(Arc::new(BTreeMap::from([(
+                    PropertyKey::from("name"),
+                    text(),
+                )]))),
+                false,
+            ),
+            (Value::List(Arc::from([text()])), false),
+            (Value::Bytes(Arc::from(&[0_u8][..])), false),
+            (Value::Vector(Arc::from([1.0_f32])), false),
+            (
+                Value::Path {
+                    nodes: Arc::from([Value::Int64(1)]),
+                    edges: Arc::from([]),
+                },
+                false,
+            ),
+            (Value::GCounter(counts()), false),
+            (
+                Value::OnCounter {
+                    pos: counts(),
+                    neg: counts(),
+                },
+                false,
+            ),
+        ];
+        for (language, cast) in [
+            (
+                StatementLanguage::Gql,
+                "write CAST(x AS STRING) to join its text",
+            ),
+            (
+                StatementLanguage::SqlPgq,
+                "write CAST(x AS VARCHAR) to join its text",
+            ),
+        ] {
+            for (kind, castable) in &kinds {
+                for (left, right) in [(text(), kind.clone()), (kind.clone(), text())] {
+                    let error = eval(language, left.clone(), right.clone())
+                        .expect_err("no concatenation of a string and another kind");
+                    let OperatorError::Wrapped(inner) = &error else {
+                        panic!("{left:?} || {right:?}: a query error, not {error:?}");
+                    };
+                    assert_eq!(
+                        grafeo_common::utils::gqlstatus::GqlStatus::from(inner.as_ref()).as_str(),
+                        "22G12",
+                        "{left:?} || {right:?}: {error}"
+                    );
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("no concatenation of"),
+                        "{left:?} || {right:?}: {message}"
+                    );
+                    assert_eq!(
+                        message.contains(cast),
+                        *castable,
+                        "{language:?} {left:?} || {right:?}: {message}"
+                    );
+                    assert_eq!(
+                        message.contains("CAST("),
+                        *castable,
+                        "{language:?} {left:?} || {right:?}: {message}"
+                    );
+                }
+            }
+            for (left, right) in [(text(), Value::Null), (Value::Null, text())] {
+                assert_eq!(eval(language, left, right).unwrap(), Some(Value::Null));
+            }
+            assert_eq!(
+                eval(language, text(), Value::String(" Gus".into())).unwrap(),
+                Some(Value::String("Alix Gus".into()))
+            );
+        }
     }
 
+    /// A node or edge reference compares as the node or edge of a plain column does: two of one
+    /// kind by id, a node and an edge not equal, and `<` across kinds by the order across kinds in
+    /// GQL, null in Cypher and not comparable (22G04) in SQL/PGQ, which raises that for `=` and
+    /// `<>` too.
     #[test]
-    fn test_eval_concat_int_with_string() {
-        let result = eval_literal_expr(binary(
-            Value::Int64(42),
-            BinaryFilterOp::Concat,
-            Value::String(" items".into()),
-        ));
-        assert_eq!(result, Some(Value::String("42 items".into())));
+    fn a_reference_compares_as_its_node_or_edge() {
+        use grafeo_common::types::{EdgeId, NodeId};
+        let node = |id| Value::NodeRef(NodeId::new(id));
+        let edge = |id| Value::EdgeRef(EdgeId::new(id));
+        let yes = Ok(Some(Value::Bool(true)));
+        let no = Ok(Some(Value::Bool(false)));
+        let raises = Err("22G04".to_string());
+        let null = Ok(None);
+        for (left, right, less, equal) in [
+            (node(0), node(1), &yes, &no),
+            (node(1), node(1), &no, &yes),
+            (node(1), node(0), &no, &no),
+            (edge(0), edge(1), &yes, &no),
+        ] {
+            for language in [
+                StatementLanguage::Gql,
+                StatementLanguage::Cypher,
+                StatementLanguage::SqlPgq,
+            ] {
+                let eval = |op| eval_in(language, left.clone(), op, right.clone());
+                let label = format!("{language:?}: {left:?} and {right:?}");
+                assert_eq!(&eval(BinaryFilterOp::Lt), less, "{label}");
+                assert_eq!(&eval(BinaryFilterOp::Eq), equal, "{label}");
+            }
+        }
+        for (left, right) in [
+            (node(1), edge(1)),
+            (edge(1), node(1)),
+            (node(1), Value::Int64(1)),
+            (Value::String("a".into()), edge(1)),
+        ] {
+            for (language, less, equal, not_equal) in [
+                (StatementLanguage::Cypher, &null, &no, &yes),
+                (StatementLanguage::SqlPgq, &raises, &raises, &raises),
+            ] {
+                let eval = |op| eval_in(language, left.clone(), op, right.clone());
+                let label = format!("{language:?}: {left:?} and {right:?}");
+                for op in [
+                    BinaryFilterOp::Lt,
+                    BinaryFilterOp::Le,
+                    BinaryFilterOp::Gt,
+                    BinaryFilterOp::Ge,
+                ] {
+                    assert_eq!(&eval(op), less, "{label}: {op:?}");
+                }
+                assert_eq!(&eval(BinaryFilterOp::Eq), equal, "{label}");
+                assert_eq!(&eval(BinaryFilterOp::Ne), not_equal, "{label}");
+            }
+            // GQL: by the order across kinds, whatever the ids are
+            let less = super::super::value_utils::compare_values_total(&left, &right).is_lt();
+            for (op, holds) in [
+                (BinaryFilterOp::Lt, less),
+                (BinaryFilterOp::Le, less),
+                (BinaryFilterOp::Gt, !less),
+                (BinaryFilterOp::Ge, !less),
+                (BinaryFilterOp::Eq, false),
+                (BinaryFilterOp::Ne, true),
+            ] {
+                assert_eq!(
+                    eval_in(StatementLanguage::Gql, left.clone(), op, right.clone()),
+                    Ok(Some(Value::Bool(holds))),
+                    "{left:?} {op:?} {right:?}"
+                );
+            }
+        }
+    }
+
+    /// `left op right` of two literals in `language`, or the GQLSTATUS of its error; `None` for
+    /// null, which an evaluator writes either way.
+    fn eval_in(
+        language: StatementLanguage,
+        left: Value,
+        op: BinaryFilterOp,
+        right: Value,
+    ) -> Result<Option<Value>, String> {
+        let store: Arc<dyn GraphStore> = Arc::new(crate::graph::rowgroup::RowGroupStore::new());
+        let pred = ExpressionPredicate::new(
+            binary(left, op, right),
+            HashMap::new(),
+            store,
+            ReadView::latest(),
+        )
+        .with_session_context(SessionContext {
+            language,
+            ..SessionContext::default()
+        });
+        let chunk = DataChunkBuilder::new(&[LogicalType::Int64]).finish();
+        match pred.eval_at(&chunk, 0) {
+            Ok(value) => Ok(value.filter(|value| !value.is_null())),
+            Err(OperatorError::Wrapped(inner)) => Err(
+                grafeo_common::utils::gqlstatus::GqlStatus::from(inner.as_ref())
+                    .as_str()
+                    .to_string(),
+            ),
+            Err(error) => panic!("a query error, not {error:?}"),
+        }
     }
 
     #[test]
@@ -8379,6 +9228,608 @@ mod tests {
         // A range shorter than a chunk is made before any check.
         assert_eq!(range(&[1, 3]).unwrap(), ints(&[1, 2, 3]));
     }
+    /// Spy `GraphStore` wrapper that counts per-row vs batched property reads
+    /// and can inject a store error for one property key.
+    struct CountingPropertyStore {
+        inner: Arc<RowGroupStore>,
+        node_point_reads: std::sync::atomic::AtomicUsize,
+        node_batch_calls: std::sync::atomic::AtomicUsize,
+        edge_point_reads: std::sync::atomic::AtomicUsize,
+        edge_batch_calls: std::sync::atomic::AtomicUsize,
+        fail_property: Option<&'static str>,
+    }
+
+    impl CountingPropertyStore {
+        fn new(inner: Arc<RowGroupStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                node_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                node_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                edge_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                edge_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_property: None,
+            })
+        }
+
+        fn failing_on(inner: Arc<RowGroupStore>, property: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                node_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                node_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                edge_point_reads: std::sync::atomic::AtomicUsize::new(0),
+                edge_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_property: Some(property),
+            })
+        }
+    }
+
+    impl GraphStore for CountingPropertyStore {
+        fn node(
+            &self,
+            id: NodeId,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<crate::graph::lpg::Node>> {
+            self.inner.node(id, view)
+        }
+
+        fn edge(
+            &self,
+            id: grafeo_common::types::EdgeId,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<crate::graph::lpg::Edge>> {
+            self.inner.edge(id, view)
+        }
+        fn edges(
+            &self,
+            node: grafeo_common::types::NodeId,
+            direction: crate::graph::Direction,
+            types: &[grafeo_common::types::ArcStr],
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<(grafeo_common::types::NodeId, grafeo_common::types::EdgeId)>>
+        {
+            self.inner.edges(node, direction, types, view)
+        }
+        fn has_backward_adjacency(&self) -> bool {
+            self.inner.has_backward_adjacency()
+        }
+        fn node_ids(
+            &self,
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<grafeo_common::types::NodeId>> {
+            self.inner.node_ids(view)
+        }
+        fn all_labels(&self) -> grafeo_common::Result<Vec<String>> {
+            self.inner.all_labels()
+        }
+        fn all_edge_types(&self) -> grafeo_common::Result<Vec<String>> {
+            self.inner.all_edge_types()
+        }
+        fn all_property_keys(&self) -> grafeo_common::Result<Vec<String>> {
+            self.inner.all_property_keys()
+        }
+        fn statistics(&self) -> Arc<crate::statistics::Statistics> {
+            self.inner.statistics()
+        }
+        fn committed_epoch(&self) -> grafeo_common::types::EpochId {
+            self.inner.committed_epoch()
+        }
+
+        fn node_property(
+            &self,
+            id: NodeId,
+            key: &str,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<Value>> {
+            self.node_point_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected node point failure".into(),
+                ));
+            }
+            self.inner.node_property(id, key, view)
+        }
+
+        fn node_property_batch(
+            &self,
+            ids: &[NodeId],
+            key: &PropertyKey,
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<Option<Value>>> {
+            let mut out = Vec::with_capacity(ids.len());
+            self.node_property_batch_into(ids, key, view, &mut out)?;
+            Ok(out)
+        }
+
+        fn node_property_batch_into(
+            &self,
+            ids: &[NodeId],
+            key: &PropertyKey,
+            view: ReadView,
+            out: &mut Vec<Option<Value>>,
+        ) -> grafeo_common::Result<()> {
+            self.node_batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key.as_str()) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected node batch failure".into(),
+                ));
+            }
+            self.inner.node_property_batch_into(ids, key, view, out)
+        }
+
+        fn edge_property(
+            &self,
+            id: grafeo_common::types::EdgeId,
+            key: &str,
+            view: ReadView,
+        ) -> grafeo_common::Result<Option<Value>> {
+            self.edge_point_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected edge point failure".into(),
+                ));
+            }
+            self.inner.edge_property(id, key, view)
+        }
+
+        fn edge_property_batch(
+            &self,
+            ids: &[grafeo_common::types::EdgeId],
+            key: &PropertyKey,
+            view: ReadView,
+        ) -> grafeo_common::Result<Vec<Option<Value>>> {
+            let mut out = Vec::with_capacity(ids.len());
+            self.edge_property_batch_into(ids, key, view, &mut out)?;
+            Ok(out)
+        }
+
+        fn edge_property_batch_into(
+            &self,
+            ids: &[grafeo_common::types::EdgeId],
+            key: &PropertyKey,
+            view: ReadView,
+            out: &mut Vec<Option<Value>>,
+        ) -> grafeo_common::Result<()> {
+            self.edge_batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_property == Some(key.as_str()) {
+                return Err(grafeo_common::Error::Internal(
+                    "injected edge batch failure".into(),
+                ));
+            }
+            self.inner.edge_property_batch_into(ids, key, view, out)
+        }
+    }
+
+    #[test]
+    fn batch_filter_reads_node_properties_once_per_chunk() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n0 = inner.create_node(&["Person"]);
+        let n1 = inner.create_node(&["Person"]);
+        let n2 = inner.create_node(&["Person"]);
+        let n3 = inner.create_node(&["Person"]);
+        inner.set_node_property(n0, "age", Value::Int64(15));
+        inner.set_node_property(n1, "age", Value::Int64(25));
+        inner.set_node_property(n2, "age", Value::Int64(40));
+        // n3 has no age property
+
+        let spy = CountingPropertyStore::new(inner);
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Node]);
+        for node in [Some(n0), Some(n1), None, Some(n2), Some(n3)] {
+            let col = builder.column_mut(0).unwrap();
+            match node {
+                Some(id) => col.push_node_id(id),
+                None => col.push_value(Value::Null),
+            }
+            builder.advance_row();
+        }
+        let chunk = builder.finish();
+
+        // Repeated property across two AND conjuncts: n.age >= 20 AND n.age <= 40.
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Ge,
+                right: Box::new(FilterExpression::Literal(Value::Int64(20))),
+            }),
+            op: BinaryFilterOp::And,
+            right: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Le,
+                right: Box::new(FilterExpression::Literal(Value::Int64(40))),
+            }),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+
+        let pred = ExpressionPredicate::new(
+            expr,
+            vars,
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![chunk],
+                position: 0,
+            }),
+            Box::new(pred),
+        );
+        let out = filter.next().unwrap().expect("filtered chunk");
+        let kept: Vec<NodeId> = out
+            .selected_indices()
+            .filter_map(|row| out.column(0).unwrap().get_node_id(row))
+            .collect();
+        assert_eq!(kept, vec![n1, n2]);
+        assert_eq!(spy.node_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.node_point_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn batch_filter_reads_edge_properties_once_per_chunk() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let a = inner.create_node(&["Person"]);
+        let b = inner.create_node(&["Person"]);
+        let e0 = inner.create_edge(a, b, "KNOWS");
+        let e1 = inner.create_edge(b, a, "KNOWS");
+        let e2 = inner.create_edge(a, b, "KNOWS");
+        inner.set_edge_property(e0, "weight", Value::Int64(3));
+        inner.set_edge_property(e1, "weight", Value::Int64(10));
+        // e2 has no weight property
+
+        let spy = CountingPropertyStore::new(inner);
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Edge]);
+        for edge in [Some(e0), None, Some(e1), Some(e2)] {
+            let col = builder.column_mut(0).unwrap();
+            match edge {
+                Some(id) => col.push_edge_id(id),
+                None => col.push_value(Value::Null),
+            }
+            builder.advance_row();
+        }
+        let chunk = builder.finish();
+
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Property {
+                variable: "r".to_string(),
+                property: "weight".to_string(),
+            }),
+            op: BinaryFilterOp::Gt,
+            right: Box::new(FilterExpression::Literal(Value::Int64(5))),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("r".to_string(), 0);
+
+        let pred = ExpressionPredicate::new(
+            expr,
+            vars,
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![chunk],
+                position: 0,
+            }),
+            Box::new(pred),
+        );
+        let out = filter.next().unwrap().expect("filtered chunk");
+        let kept: Vec<grafeo_common::types::EdgeId> = out
+            .selected_indices()
+            .filter_map(|row| out.column(0).unwrap().get_edge_id(row))
+            .collect();
+        assert_eq!(kept, vec![e1]);
+        assert_eq!(spy.edge_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.edge_point_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn batch_filter_surfaces_store_error_once() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n0 = inner.create_node(&["Person"]);
+        let n1 = inner.create_node(&["Person"]);
+        let n2 = inner.create_node(&["Person"]);
+        let e0 = inner.create_edge(n0, n1, "KNOWS");
+        let e1 = inner.create_edge(n1, n2, "KNOWS");
+
+        // Node batch error surfaces once without falling back to per-row reads.
+        let spy_node = CountingPropertyStore::failing_on(Arc::clone(&inner), "age");
+        let mut nb = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [n0, n1, n2] {
+            nb.column_mut(0).unwrap().push_node_id(id);
+            nb.advance_row();
+        }
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+        let pred_node = ExpressionPredicate::new(
+            FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(10))),
+            },
+            vars.clone(),
+            Arc::clone(&spy_node) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter_node = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![nb.finish()],
+                position: 0,
+            }),
+            Box::new(pred_node),
+        );
+        let err = filter_node.next().unwrap_err();
+        assert!(err.to_string().contains("injected node batch failure"));
+        assert_eq!(spy_node.node_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy_node.node_point_reads.load(Ordering::SeqCst), 0);
+
+        // Edge batch error surfaces once without falling back to per-row reads.
+        let spy_edge = CountingPropertyStore::failing_on(inner, "weight");
+        let mut eb = DataChunkBuilder::new(&[LogicalType::Edge]);
+        for id in [e0, e1] {
+            eb.column_mut(0).unwrap().push_edge_id(id);
+            eb.advance_row();
+        }
+        let pred_edge = ExpressionPredicate::new(
+            FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "weight".to_string(),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(0))),
+            },
+            vars,
+            Arc::clone(&spy_edge) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let mut filter_edge = FilterOperator::new(
+            Box::new(MockScanOperator {
+                chunks: vec![eb.finish()],
+                position: 0,
+            }),
+            Box::new(pred_edge),
+        );
+        let err = filter_edge.next().unwrap_err();
+        assert!(err.to_string().contains("injected edge batch failure"));
+        assert_eq!(spy_edge.edge_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy_edge.edge_point_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn batch_filter_matches_per_row_across_views() {
+        use crate::graph::conformance::Tx;
+
+        let store = Arc::new(RowGroupStore::new());
+        let mut tx1 = Tx::begin(store.as_ref(), 10);
+        let a = tx1
+            .create_node(&["Person"], &[("age", Value::Int64(20))])
+            .unwrap();
+        let b = tx1
+            .create_node(&["Person"], &[("age", Value::Int64(40))])
+            .unwrap();
+        let epoch1 = tx1.commit().unwrap();
+
+        let mut tx2 = Tx::begin(store.as_ref(), 11);
+        tx2.set_node(a, "age", Value::Int64(50)).unwrap();
+        tx2.delete_node(b).unwrap();
+        let epoch2 = tx2.commit().unwrap();
+
+        let mut tx3 = Tx::begin(store.as_ref(), 12);
+        tx3.set_node(a, "age", Value::Int64(10)).unwrap();
+        let c = tx3
+            .create_node(&["Person"], &[("age", Value::Int64(35))])
+            .unwrap();
+        let views = [
+            ReadView::committed(epoch1),
+            ReadView::committed(epoch2),
+            ReadView::latest(),
+            ReadView::transaction(tx3.id, tx3.snapshot),
+        ];
+
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [a, b, c] {
+            builder.column_mut(0).unwrap().push_node_id(id);
+            builder.advance_row();
+        }
+        let chunk = builder.finish();
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Property {
+                variable: "n".to_string(),
+                property: "age".to_string(),
+            }),
+            op: BinaryFilterOp::Ge,
+            right: Box::new(FilterExpression::Literal(Value::Int64(30))),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+
+        let expected = [vec![1usize], vec![0], vec![0], vec![2]];
+        for (view, want) in views.into_iter().zip(expected) {
+            let pred = ExpressionPredicate::new(
+                expr.clone(),
+                vars.clone(),
+                Arc::clone(&store) as Arc<dyn GraphStore>,
+                view,
+            );
+            let batched: Vec<usize> = pred.evaluate_batch(&chunk).unwrap().iter().collect();
+            let per_row: Vec<usize> = (0..chunk.total_row_count())
+                .filter(|&row| pred.evaluate(&chunk, row).unwrap())
+                .collect();
+            assert_eq!(batched, per_row, "batch and per-row must match at {view:?}");
+            assert_eq!(batched, want, "expected matching rows at {view:?}");
+        }
+    }
+
+    #[test]
+    fn batch_filter_preserves_and_short_circuit_3vl_and_unsorted_selection() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n_false = inner.create_node(&["Row"]);
+        let n_pass = inner.create_node(&["Row"]);
+        let n_null = inner.create_node(&["Row"]);
+        inner.set_node_property(n_false, "flag", Value::Bool(false));
+        inner.set_node_property(n_false, "denom", Value::Int64(0));
+        inner.set_node_property(n_pass, "flag", Value::Bool(true));
+        inner.set_node_property(n_pass, "denom", Value::Int64(2));
+        // n_null has no `flag` (NULL) and denom = 0: NULL AND (10 / 0 > 1) must still error.
+        inner.set_node_property(n_null, "denom", Value::Int64(0));
+
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "flag".to_string(),
+                }),
+                op: BinaryFilterOp::Eq,
+                right: Box::new(FilterExpression::Literal(Value::Bool(true))),
+            }),
+            op: BinaryFilterOp::And,
+            right: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Binary {
+                    left: Box::new(FilterExpression::Literal(Value::Int64(10))),
+                    op: BinaryFilterOp::Div,
+                    right: Box::new(FilterExpression::Property {
+                        variable: "n".to_string(),
+                        property: "denom".to_string(),
+                    }),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(1))),
+            }),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+
+        // 1. false AND (10 / 0 > 1) short-circuits safely and preserves unsorted/duplicate selection order.
+        let spy = CountingPropertyStore::new(Arc::clone(&inner));
+        let mut b1 = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [n_false, n_pass, n_false] {
+            b1.column_mut(0).unwrap().push_node_id(id);
+            b1.advance_row();
+        }
+        let mut c1 = b1.finish();
+        let mut sel = SelectionVector::new_empty();
+        sel.push(2);
+        sel.push(1);
+        sel.push(0);
+        sel.push(1);
+        c1.set_selection(sel);
+
+        let pred = ExpressionPredicate::new(
+            expr.clone(),
+            vars.clone(),
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let out = pred.evaluate_batch(&c1).unwrap();
+        assert_eq!(out.iter().collect::<Vec<_>>(), vec![1, 1]);
+        assert_eq!(spy.node_batch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(spy.node_point_reads.load(Ordering::SeqCst), 0);
+
+        // 2. NULL AND (10 / 0 > 1) still evaluates RHS and surfaces DivisionByZero.
+        let mut b2 = DataChunkBuilder::new(&[LogicalType::Node]);
+        for id in [n_pass, n_null] {
+            b2.column_mut(0).unwrap().push_node_id(id);
+            b2.advance_row();
+        }
+        let c2 = b2.finish();
+        let pred_err =
+            ExpressionPredicate::new(expr, vars, inner as Arc<dyn GraphStore>, ReadView::latest());
+        assert!(pred_err.evaluate_batch(&c2).is_err());
+    }
+
+    #[test]
+    fn batch_filter_inner_list_predicate_isolated_from_outer_cache() {
+        use std::sync::atomic::Ordering;
+
+        let inner = Arc::new(RowGroupStore::new());
+        let n0 = inner.create_node(&["Person"]);
+        let n1 = inner.create_node(&["Person"]);
+        inner.set_node_property(n0, "age", Value::Int64(50));
+        inner.set_node_property(n1, "age", Value::Int64(60));
+
+        let spy = CountingPropertyStore::new(inner);
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Node, LogicalType::Any]);
+        let mut small_map = BTreeMap::new();
+        small_map.insert(PropertyKey::new("age"), Value::Int64(5));
+        let mut large_map = BTreeMap::new();
+        large_map.insert(PropertyKey::new("age"), Value::Int64(99));
+
+        builder.column_mut(0).unwrap().push_node_id(n0);
+        builder
+            .column_mut(1)
+            .unwrap()
+            .push_value(Value::List(vec![Value::Map(Arc::new(small_map))].into()));
+        builder.advance_row();
+
+        builder.column_mut(0).unwrap().push_node_id(n1);
+        builder
+            .column_mut(1)
+            .unwrap()
+            .push_value(Value::List(vec![Value::Map(Arc::new(large_map))].into()));
+        builder.advance_row();
+        let chunk = builder.finish();
+
+        // Outer `x` is a Node (age 50/60); inner `ANY(x IN items WHERE x.age < 10)`
+        // shadows `x` with a Map element and must not read outer cached values.
+        let expr = FilterExpression::Binary {
+            left: Box::new(FilterExpression::Binary {
+                left: Box::new(FilterExpression::Property {
+                    variable: "x".to_string(),
+                    property: "age".to_string(),
+                }),
+                op: BinaryFilterOp::Gt,
+                right: Box::new(FilterExpression::Literal(Value::Int64(20))),
+            }),
+            op: BinaryFilterOp::And,
+            right: Box::new(FilterExpression::ListPredicate {
+                kind: ListPredicateKind::Any,
+                variable: "x".to_string(),
+                list_expr: Box::new(FilterExpression::Variable("items".to_string())),
+                predicate: Box::new(FilterExpression::Binary {
+                    left: Box::new(FilterExpression::Property {
+                        variable: "x".to_string(),
+                        property: "age".to_string(),
+                    }),
+                    op: BinaryFilterOp::Lt,
+                    right: Box::new(FilterExpression::Literal(Value::Int64(10))),
+                }),
+            }),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("x".to_string(), 0);
+        vars.insert("items".to_string(), 1);
+
+        let pred = ExpressionPredicate::new(
+            expr,
+            vars,
+            Arc::clone(&spy) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let out = pred.evaluate_batch(&chunk).unwrap();
+        assert_eq!(out.iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(spy.node_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.node_point_reads.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[cfg(all(test, feature = "text-index"))]
@@ -8414,7 +9865,9 @@ mod text_fn_tests {
         let mut index = InvertedIndex::new(BM25Config::default());
         index.insert(n1, "rust graph database engine");
         index.insert(n2, "python web framework");
-        store.add_text_index("Article", "body", Arc::new(RwLock::new(index)));
+        store
+            .add_text_index("Article", "body", Arc::new(RwLock::new(index)))
+            .unwrap();
 
         (store, n1, n2)
     }
@@ -8508,6 +9961,48 @@ mod text_fn_tests {
         );
     }
 
+    /// The variable of a comprehension, list predicate or `reduce` is a node or
+    /// edge column for a node or an edge, whatever the list's type says, and a
+    /// general column for every other item, an integer that is an id included.
+    #[test]
+    fn an_item_is_bound_by_its_own_kind() {
+        let evaluator = ExpressionPredicate::new(
+            FilterExpression::Literal(Value::Null),
+            HashMap::new(),
+            Arc::new(RowGroupStore::new()) as Arc<dyn GraphStore>,
+            ReadView::latest(),
+        );
+        let variable = "x".to_string();
+        let mut scope = ItemScope::new(&evaluator, &[&variable], &DataChunk::empty(), 0);
+        let node = Value::NodeRef(NodeId::new(7));
+        let edge = Value::EdgeRef(EdgeId::new(7));
+        let mut check = |item: &Value, list_item: &LogicalType, column: &LogicalType| {
+            scope.bind(0, item, list_item);
+            let bound = scope.chunk.column(scope.first).unwrap();
+            assert_eq!(bound.data_type(), column, "{item:?} of a {list_item:?}");
+            assert_eq!(
+                scope.eval(&FilterExpression::Variable(variable.clone())),
+                Some(item.clone()),
+                "{item:?} of a {list_item:?}"
+            );
+        };
+        check(&node, &LogicalType::Node, &LogicalType::Node);
+        check(&Value::Null, &LogicalType::Node, &LogicalType::Any);
+        check(&edge, &LogicalType::Edge, &LogicalType::Edge);
+        // A mixed list, whose type says nothing of its items, in both orders:
+        // a node and an edge of one id, and that id as an integer.
+        let mixed = [
+            (&node, LogicalType::Node),
+            (&edge, LogicalType::Edge),
+            (&Value::Int64(7), LogicalType::Any),
+            (&Value::Null, LogicalType::Any),
+            (&Value::from("Alix"), LogicalType::Any),
+        ];
+        for (item, column) in mixed.iter().chain(mixed.iter().rev()) {
+            check(item, &LogicalType::Any, column);
+        }
+    }
+
     #[test]
     fn element_functions_read_the_entity_the_column_holds() {
         let store = Arc::new(RowGroupStore::new());
@@ -8559,9 +10054,11 @@ mod text_fn_tests {
         );
         assert_eq!(map.len(), 1);
 
+        // An integer in a column not typed as edges is a value, never the id
+        // of edge 2: it has no keys.
         let mut untyped = ValueVector::with_capacity(LogicalType::Any, 1);
         untyped.push_value(Value::Int64(i64::try_from(third.as_u64()).unwrap()));
-        assert_eq!(eval(untyped, "keys"), keys(&["w"]));
+        assert_eq!(eval(untyped, "keys"), None);
 
         let mut node = ValueVector::with_capacity(LogicalType::Node, 1);
         node.push_node_id(alix);

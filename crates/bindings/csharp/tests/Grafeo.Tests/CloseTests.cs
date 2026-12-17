@@ -130,10 +130,38 @@ public sealed class CloseTests : IDisposable
 
         view.Dispose();
         stream.Dispose();
-        transaction.Dispose();
         graph.Dispose();
 
+        // The transaction stays alive on purpose: Dispose revoked it, so it holds nothing, and
+        // the file reopens while it is held, with nothing it wrote.
+        var held = Assert.ThrowsAny<GrafeoException>(() => transaction.Execute(query));
+        Assert.Contains("GRAFEO-T007", held.Message);
+        using (var reopened = GrafeoDB.Open(Path.Combine(_dir, "amsterdam.grafeo")))
+            Assert.Equal(2, reopened.NodeCount); // the transaction open across Dispose left nothing
+        transaction.Dispose();
+    }
+
+    /// <summary>Opens the database and a stream on it, reads one row, and lets go of both
+    /// without disposing either.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void OpenAndAbandon()
+    {
+        var db = OpenPersistent();
+        var stream = db.ExecuteStream("MATCH (p:Person) RETURN p.name");
+        Assert.NotNull(stream.Next());
+    }
+
+    [Fact]
+    public void FinalizersFreeAStreamAndItsDatabaseThatWereNeverDisposed()
+    {
+        OpenAndAbandon();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+
+        // The database's file is free again only once nothing holds the store.
         using var reopened = GrafeoDB.Open(Path.Combine(_dir, "amsterdam.grafeo"));
-        Assert.Equal(2, reopened.NodeCount); // the transaction open across Dispose left nothing
+        Assert.Equal(2, reopened.NodeCount);
     }
 }

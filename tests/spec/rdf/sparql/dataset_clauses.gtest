@@ -326,6 +326,47 @@ tests:
       rows:
         - [Butch]
 
+  - name: from_two_graphs_holds_a_triple_of_both_once
+    # The default graph is the merge of the graphs, a set of triples (13.2).
+    setup:
+      - |
+        INSERT DATA {
+          GRAPH <http://ex.org/amsterdam> {
+            <http://ex.org/alix> <http://ex.org/knows> <http://ex.org/gus>, <http://ex.org/mia> .
+            <http://ex.org/gus> <http://ex.org/name> "Gus" .
+          }
+          GRAPH <http://ex.org/berlin> {
+            <http://ex.org/alix> <http://ex.org/knows> <http://ex.org/gus> .
+            <http://ex.org/gus> <http://ex.org/name> "Gus", "Gustav" .
+          }
+        }
+    query: |
+      SELECT ?friend (COUNT(*) AS ?rows) (COUNT(?name) AS ?names)
+      FROM <http://ex.org/amsterdam>
+      FROM <http://ex.org/berlin>
+      WHERE {
+        <http://ex.org/alix> <http://ex.org/knows> ?friend
+        OPTIONAL { ?friend <http://ex.org/name> ?name }
+      }
+      GROUP BY ?friend
+    expect:
+      rows:
+        - ["http://ex.org/gus", 2, 2]
+        - ["http://ex.org/mia", 1, 0]
+
+  - name: count_over_two_graphs_counts_a_triple_of_both_once
+    setup:
+      - |
+        INSERT DATA {
+          GRAPH <http://ex.org/amsterdam> { <http://ex.org/alix> a <http://ex.org/Person> . <http://ex.org/gus> a <http://ex.org/Person> }
+          GRAPH <http://ex.org/berlin> { <http://ex.org/alix> a <http://ex.org/Person> . <http://ex.org/mia> a <http://ex.org/Person> }
+        }
+    query: |
+      SELECT (COUNT(*) AS ?n) FROM <http://ex.org/amsterdam> FROM <http://ex.org/berlin> WHERE { ?s ?p ?o }
+    expect:
+      rows:
+        - [3]
+
   - name: from_named_graph_variable_binds_iri
     setup:
       - |

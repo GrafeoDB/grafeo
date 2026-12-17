@@ -23,6 +23,7 @@ use std::sync::Arc;
 use grafeo_common::types::{NodeId, PropertyKey, Value};
 use grafeo_common::utils::error::{Error, ErrorCode};
 use grafeo_engine::GrafeoDB;
+use grafeo_engine::database::HybridSearchOptions;
 
 const TEXT: &str = "canals";
 /// Closest to Gus: the vector index ranks Gus, Vincent, Alix, Jules, Mia.
@@ -210,17 +211,10 @@ fn searches() -> Vec<(
                 })
         }),
         ("hybrid", |db, k, filters| {
-            db.hybrid_search(
-                "Doc",
-                "text",
-                "emb",
-                TEXT,
-                Some(&VECTOR[..]),
-                k,
-                None,
-                filters,
-            )
-            .map(|hits| named(db, hits))
+            let mut options = HybridSearchOptions::new().with_query_vector(&VECTOR);
+            options.filters = filters;
+            db.hybrid_search_with("Doc", "text", "emb", TEXT, k, &options)
+                .map(|hits| named(db, hits))
         }),
     ]
 }

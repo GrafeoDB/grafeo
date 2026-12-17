@@ -33,6 +33,9 @@ function Should-Run($name) {
     return $wanted -contains $name
 }
 
+# Cargo builds where CARGO_TARGET_DIR says (every worktree sets it), else in the repo's target
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+
 # Determine library extension and cargo output name
 $libExt = "dll"
 $libPrefix = ""
@@ -103,7 +106,7 @@ if (Should-Run "node") {
     if ($LASTEXITCODE -eq 0) {
         Push-Location $root
         $vitest = if ($IsLinux -or $IsMacOS) { "vitest" } else { "vitest.cmd" }
-        & (Join-Path $root "crates/bindings/node/node_modules/.bin/$vitest") run --dir tests/spec/runners/node spec-runner.test.mjs 2>&1 | Tee-Object -Variable nodeOut
+        & (Join-Path $root "crates/bindings/node/node_modules/.bin/$vitest") run --dir tests/spec/runners/node spec-runner.test.ts 2>&1 | Tee-Object -Variable nodeOut
         if ($LASTEXITCODE -eq 0) { $passed += "node" } else { $failures += "node" }
         Pop-Location
     } else {
@@ -116,7 +119,7 @@ if (Should-Run "node") {
 if (Should-Run "go") {
     Write-Header "Go Spec Tests"
     if (Build-NativeLib) {
-        $libSrc = Join-Path $root "target\release\$libName"
+        $libSrc = Join-Path $targetDir "release\$libName"
         $goDest = Join-Path $root "tests\spec\runners\go"
         Copy-Item $libSrc $goDest -Force
         Push-Location $goDest
@@ -143,7 +146,7 @@ if (Should-Run "go") {
 if (Should-Run "csharp") {
     Write-Header "C# Spec Tests"
     if (Build-NativeLib) {
-        $libSrc = Join-Path $root "target\release\$libName"
+        $libSrc = Join-Path $targetDir "release\$libName"
         $csDest = Join-Path $root "tests\spec\runners\csharp"
         Copy-Item $libSrc $csDest -Force
         Push-Location $csDest
@@ -170,7 +173,7 @@ if (Should-Run "csharp") {
 if (Should-Run "dart") {
     Write-Header "Dart Spec Tests"
     if (Build-NativeLib) {
-        $libSrc = Join-Path $root "target\release\$libName"
+        $libSrc = Join-Path $targetDir "release\$libName"
         $dartLib = Join-Path $root "crates\bindings\dart"
         $dartRunner = Join-Path $root "tests\spec\runners\dart"
         Copy-Item $libSrc $dartLib -Force

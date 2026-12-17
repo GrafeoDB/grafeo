@@ -17,7 +17,6 @@ mod always_bound;
 #[cfg(any(feature = "sparql", feature = "triple-store"))]
 pub(crate) use always_bound::always_bound;
 
-#[cfg(any(feature = "sparql", feature = "triple-store"))]
 pub(crate) mod subqueries;
 
 #[cfg(any(
@@ -316,11 +315,8 @@ pub enum LogicalOperator {
     /// clause, all in one operator.
     Create(CreateOp),
 
-    /// Delete a node.
-    DeleteNode(DeleteNodeOp),
-
-    /// Delete an edge.
-    DeleteEdge(DeleteEdgeOp),
+    /// Delete nodes and edges.
+    Delete(DeleteOp),
 
     /// Set properties on a node or edge.
     SetProperty(SetPropertyOp),
@@ -330,6 +326,11 @@ pub enum LogicalOperator {
 
     /// Remove labels from a node.
     RemoveLabel(RemoveLabelOp),
+
+    /// Read every row of the input before the first one goes on: between two
+    /// write clauses that touch each other, so that the first is done for
+    /// every row before the second starts.
+    Eager(EagerOp),
 
     /// Return results (terminal operator).
     Return(ReturnOp),
@@ -658,11 +659,11 @@ impl LogicalOperator {
             | Self::Skip(_)
             | Self::Sort(_)
             | Self::Distinct(_)
+            | Self::Eager(_)
             | Self::Create(_)
             | Self::CreateNode(_)
             | Self::CreateEdge(_)
-            | Self::DeleteNode(_)
-            | Self::DeleteEdge(_)
+            | Self::Delete(_)
             | Self::SetProperty(_)
             | Self::AddLabel(_)
             | Self::RemoveLabel(_)
@@ -786,8 +787,8 @@ impl LogicalOperator {
             | Self::Limit(_)
             | Self::Skip(_)
             | Self::Distinct(_)
-            | Self::DeleteNode(_)
-            | Self::DeleteEdge(_)
+            | Self::Eager(_)
+            | Self::Delete(_)
             | Self::AddLabel(_)
             | Self::RemoveLabel(_)
             | Self::InNamedGraph(_)
@@ -829,8 +830,7 @@ impl LogicalOperator {
             Self::CreateNode(_)
             | Self::CreateEdge(_)
             | Self::Create(_)
-            | Self::DeleteNode(_)
-            | Self::DeleteEdge(_)
+            | Self::Delete(_)
             | Self::SetProperty(_)
             | Self::AddLabel(_)
             | Self::RemoveLabel(_)
@@ -858,6 +858,7 @@ impl LogicalOperator {
             Self::Skip(op) => op.input.has_mutations(),
             Self::Sort(op) => op.input.has_mutations(),
             Self::Distinct(op) => op.input.has_mutations(),
+            Self::Eager(op) => op.input.has_mutations(),
             Self::Unwind(op) => op.input.has_mutations(),
             Self::Bind(op) => op.input.has_mutations(),
             Self::MapCollect(op) => op.input.has_mutations(),
@@ -929,6 +930,7 @@ impl LogicalOperator {
             Self::Skip(op) => vec![&*op.input],
             Self::Sort(op) => vec![&*op.input],
             Self::Distinct(op) => vec![&*op.input],
+            Self::Eager(op) => vec![&*op.input],
             Self::Return(op) => vec![&*op.input],
             Self::Unwind(op) => vec![&*op.input],
             Self::Bind(op) => vec![&*op.input],
@@ -938,8 +940,7 @@ impl LogicalOperator {
             Self::Merge(op) => vec![&*op.input],
             Self::MergeRelationship(op) => vec![&*op.input],
             Self::CreateEdge(op) => vec![&*op.input],
-            Self::DeleteNode(op) => vec![&*op.input],
-            Self::DeleteEdge(op) => vec![&*op.input],
+            Self::Delete(op) => vec![&*op.input],
             Self::SetProperty(op) => vec![&*op.input],
             Self::AddLabel(op) => vec![&*op.input],
             Self::RemoveLabel(op) => vec![&*op.input],
@@ -1066,6 +1067,10 @@ impl LogicalOperator {
                 op.input = Box::new(f(*op.input));
                 Self::Distinct(op)
             }
+            Self::Eager(mut op) => {
+                op.input = Box::new(f(*op.input));
+                Self::Eager(op)
+            }
             Self::Return(mut op) => {
                 op.input = Box::new(f(*op.input));
                 Self::Return(op)
@@ -1102,13 +1107,9 @@ impl LogicalOperator {
                 op.input = Box::new(f(*op.input));
                 Self::CreateEdge(op)
             }
-            Self::DeleteNode(mut op) => {
+            Self::Delete(mut op) => {
                 op.input = Box::new(f(*op.input));
-                Self::DeleteNode(op)
-            }
-            Self::DeleteEdge(mut op) => {
-                op.input = Box::new(f(*op.input));
-                Self::DeleteEdge(op)
+                Self::Delete(op)
             }
             Self::SetProperty(mut op) => {
                 op.input = Box::new(f(*op.input));
@@ -1297,7 +1298,7 @@ impl LogicalOperator {
                     .collect();
                 keys.join(", ")
             }
-            Self::Distinct(_) => String::new(),
+            Self::Distinct(_) | Self::Eager(_) => String::new(),
             Self::Return(op) => {
                 let items: Vec<String> = op
                     .items
@@ -1336,8 +1337,7 @@ impl LogicalOperator {
                 )
             }
             Self::Create(op) => op.describe(),
-            Self::DeleteNode(op) => op.variable.clone(),
-            Self::DeleteEdge(op) => op.variable.clone(),
+            Self::Delete(op) => op.variables.join(", "),
             Self::SetProperty(op) => op.variable.clone(),
             Self::AddLabel(op) => {
                 let labels = op.labels.join(":");
@@ -1475,6 +1475,7 @@ impl LogicalOperator {
             Self::Skip(skip) => return skip.input.bound_variables(imports),
             Self::Sort(sort) => return sort.input.bound_variables(imports),
             Self::Distinct(distinct) => return distinct.input.bound_variables(imports),
+            Self::Eager(eager) => return eager.input.bound_variables(imports),
             Self::Project(project) => {
                 if project.pass_through_input {
                     bound = project.input.bound_variables(imports)?;
@@ -1510,8 +1511,9 @@ impl LogicalOperator {
                 bound.insert(bind.variable.clone());
             }
             Self::Join(join) => {
-                bound = join.left.bound_variables(imports)?;
-                bound.extend(join.right.bound_variables(imports)?);
+                for side in join.passed_on() {
+                    bound.extend(side.bound_variables(imports)?);
+                }
             }
             Self::LeftJoin(join) => {
                 bound = join.left.bound_variables(imports)?;
@@ -1572,8 +1574,7 @@ impl LogicalOperator {
                 bound = merge.input.bound_variables(imports)?;
                 bound.insert(merge.variable.clone());
             }
-            Self::DeleteNode(op) => return op.input.bound_variables(imports),
-            Self::DeleteEdge(op) => return op.input.bound_variables(imports),
+            Self::Delete(op) => return op.input.bound_variables(imports),
             Self::SetProperty(op) => return op.input.bound_variables(imports),
             Self::AddLabel(op) => return op.input.bound_variables(imports),
             Self::RemoveLabel(op) => return op.input.bound_variables(imports),
@@ -1920,6 +1921,10 @@ impl LogicalOperator {
                 let _ = writeln!(out, "{indent}Distinct");
                 op.input.fmt_tree(out, depth + 1);
             }
+            Self::Eager(op) => {
+                let _ = writeln!(out, "{indent}Eager");
+                op.input.fmt_tree(out, depth + 1);
+            }
             Self::Return(op) => {
                 let items: Vec<String> = op
                     .items
@@ -2144,12 +2149,8 @@ impl LogicalOperator {
                     input.fmt_tree(out, depth + 1);
                 }
             }
-            Self::DeleteNode(op) => {
-                let _ = writeln!(out, "{indent}DeleteNode ({var})", var = op.variable);
-                op.input.fmt_tree(out, depth + 1);
-            }
-            Self::DeleteEdge(op) => {
-                let _ = writeln!(out, "{indent}DeleteEdge ({var})", var = op.variable);
+            Self::Delete(op) => {
+                let _ = writeln!(out, "{indent}Delete ({})", op.variables.join(", "));
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::SetProperty(op) => {
@@ -2440,9 +2441,13 @@ fn binding_strength(op: BinaryOp) -> u8 {
         BinaryOp::Or => 1,
         BinaryOp::Xor => 2,
         BinaryOp::And => 3,
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            4
-        }
+        BinaryOp::Eq
+        | BinaryOp::Ne
+        | BinaryOp::Lt
+        | BinaryOp::Le
+        | BinaryOp::Gt
+        | BinaryOp::Ge
+        | BinaryOp::SameElement => 4,
         BinaryOp::Add | BinaryOp::Sub => 6,
         BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 7,
         _ => 5,
@@ -2534,6 +2539,14 @@ impl ExpandOp {
     pub fn is_variable_length(&self) -> bool {
         self.quantified || self.min_hops != 1 || self.max_hops != Some(1)
     }
+
+    /// Whether the edge variable binds one edge, or null for a path without
+    /// one (GQL's questioned edge, `->?`), and not the list of the path's
+    /// edges.
+    #[must_use]
+    pub fn binds_one_edge(&self) -> bool {
+        !self.quantified && self.max_hops == Some(1)
+    }
 }
 
 /// Direction for edge expansion.
@@ -2559,6 +2572,17 @@ pub struct JoinOp {
     pub join_type: JoinType,
     /// Join conditions.
     pub conditions: Vec<JoinCondition>,
+}
+
+impl JoinOp {
+    /// The sides whose columns the joined rows hold: not the right side of a
+    /// semi- or anti-join, which only says whether a left row stays (an
+    /// `EXISTS`), so a name bound there is another variable than the same name
+    /// outside.
+    pub(crate) fn passed_on(&self) -> impl Iterator<Item = &LogicalOperator> {
+        let right = !matches!(self.join_type, JoinType::Semi | JoinType::Anti);
+        std::iter::once(self.left.as_ref()).chain(right.then_some(self.right.as_ref()))
+    }
 }
 
 /// Join type.
@@ -3205,6 +3229,13 @@ pub enum NullsOrdering {
     Last,
 }
 
+/// Read every row of the input before the first one goes on.
+#[derive(Debug, Clone)]
+pub struct EagerOp {
+    /// Input operator.
+    pub input: Box<LogicalOperator>,
+}
+
 /// Remove duplicate results.
 #[derive(Debug, Clone)]
 pub struct DistinctOp {
@@ -3378,22 +3409,16 @@ pub struct CreateEdgeOp {
     pub input: Box<LogicalOperator>,
 }
 
-/// Delete a node.
+/// A `DELETE` clause: deletes the nodes and edges its items name, all of them
+/// by the end of the clause (ISO/IEC 39075 13.5).
 #[derive(Debug, Clone)]
-pub struct DeleteNodeOp {
-    /// Variable of the node to delete.
-    pub variable: String,
-    /// Whether to detach (delete connected edges) before deleting.
+pub struct DeleteOp {
+    /// The variables of the items, in the order the clause names them; an
+    /// item that is an expression is computed below, into a variable.
+    pub variables: Vec<String>,
+    /// Whether a node's edges are deleted with it (`DETACH`); without, a
+    /// node with an edge the clause leaves is an error.
     pub detach: bool,
-    /// Input operator.
-    pub input: Box<LogicalOperator>,
-}
-
-/// Delete an edge.
-#[derive(Debug, Clone)]
-pub struct DeleteEdgeOp {
-    /// Variable of the edge to delete.
-    pub variable: String,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }
@@ -3407,8 +3432,6 @@ pub struct SetPropertyOp {
     pub properties: Vec<(String, LogicalExpression)>,
     /// Whether to replace all properties (vs. merge).
     pub replace: bool,
-    /// Whether the target variable is an edge (vs. node).
-    pub is_edge: bool,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }
@@ -3800,6 +3823,10 @@ pub struct AntiJoinOp {
     pub left: Box<LogicalOperator>,
     /// Right input (patterns to exclude).
     pub right: Box<LogicalOperator>,
+    /// The variables of the pattern both sides may bind (SPARQL): a right
+    /// row removes a left row only when both bind one of them. Not the
+    /// variable of a `GRAPH ?g` around the MINUS, which names their graph.
+    pub shared: Vec<String>,
 }
 
 /// Bind a variable to an expression.
@@ -5056,6 +5083,11 @@ pub enum BinaryOp {
     Regex,
     /// Power/exponentiation (^).
     Pow,
+    /// The node or edge a pattern meets (the left variable) is the one a variable
+    /// bound before (the right) holds: a planner check, no language writes it. A
+    /// value, or an element of the other kind, is refused (22G12), where `=` would
+    /// find them apart or read an integer as an id; a null matches nothing.
+    SameElement,
 }
 
 /// Unary operator.
@@ -5627,8 +5659,8 @@ mod tests {
         });
         assert!(op.has_mutations());
 
-        let delete = LogicalOperator::DeleteNode(DeleteNodeOp {
-            variable: "vincent".into(),
+        let delete = LogicalOperator::Delete(DeleteOp {
+            variables: vec!["vincent".into()],
             detach: true,
             input: leaf_node_scan("vincent"),
         });
@@ -5638,7 +5670,6 @@ mod tests {
             variable: "mia".into(),
             properties: vec![("city".into(), LogicalExpression::Literal(Value::Null))],
             replace: false,
-            is_edge: false,
             input: leaf_node_scan("mia"),
         });
         assert!(set_prop.has_mutations());
@@ -5676,7 +5707,6 @@ mod tests {
             variable: "mia".into(),
             properties: vec![("city".into(), LogicalExpression::Literal(Value::Null))],
             replace: false,
-            is_edge: false,
             input: leaf_node_scan("mia"),
         }));
         let scan = LogicalOperator::NodeScan(NodeScanOp {
@@ -5695,7 +5725,6 @@ mod tests {
                 variable: "butch".into(),
                 properties: vec![],
                 replace: false,
-                is_edge: false,
                 input: leaf_node_scan("butch"),
             })
         };
@@ -5864,6 +5893,7 @@ mod tests {
         let anti_join = LogicalOperator::AntiJoin(AntiJoinOp {
             left: Box::new(read()),
             right: Box::new(mutating()),
+            shared: Vec::new(),
         });
         assert!(anti_join.has_mutations());
 
@@ -6278,6 +6308,7 @@ mod tests {
         let aj = LogicalOperator::AntiJoin(AntiJoinOp {
             left: leaf_empty(),
             right: leaf_empty(),
+            shared: Vec::new(),
         });
         assert_eq!(aj.display_label(), "");
 
@@ -6378,24 +6409,17 @@ mod tests {
         });
         assert_eq!(cedge_without.display_label(), "[?:KNOWS]");
 
-        let dnode = LogicalOperator::DeleteNode(DeleteNodeOp {
-            variable: "hans".into(),
+        let delete = LogicalOperator::Delete(DeleteOp {
+            variables: vec!["hans".into(), "r".into()],
             detach: false,
             input: leaf_empty(),
         });
-        assert_eq!(dnode.display_label(), "hans");
-
-        let dedge = LogicalOperator::DeleteEdge(DeleteEdgeOp {
-            variable: "r".into(),
-            input: leaf_empty(),
-        });
-        assert_eq!(dedge.display_label(), "r");
+        assert_eq!(delete.display_label(), "hans, r");
 
         let set_prop = LogicalOperator::SetProperty(SetPropertyOp {
             variable: "beatrix".into(),
             properties: vec![],
             replace: false,
-            is_edge: false,
             input: leaf_empty(),
         });
         assert_eq!(set_prop.display_label(), "beatrix");
@@ -6724,6 +6748,7 @@ mod tests {
         let anti = LogicalOperator::AntiJoin(AntiJoinOp {
             left: leaf_empty(),
             right: leaf_empty(),
+            shared: Vec::new(),
         });
         assert!(anti.explain_tree().contains("AntiJoin"));
 
@@ -6901,24 +6926,17 @@ mod tests {
         });
         assert!(cedge_anon.explain_tree().contains("[?:KNOWS]"));
 
-        let dnode = LogicalOperator::DeleteNode(DeleteNodeOp {
-            variable: "butch".into(),
+        let delete = LogicalOperator::Delete(DeleteOp {
+            variables: vec!["butch".into(), "r".into()],
             detach: true,
             input: leaf_empty(),
         });
-        assert!(dnode.explain_tree().contains("DeleteNode (butch)"));
-
-        let dedge = LogicalOperator::DeleteEdge(DeleteEdgeOp {
-            variable: "r".into(),
-            input: leaf_empty(),
-        });
-        assert!(dedge.explain_tree().contains("DeleteEdge (r)"));
+        assert!(delete.explain_tree().contains("Delete (butch, r)"));
 
         let set_prop = LogicalOperator::SetProperty(SetPropertyOp {
             variable: "n".into(),
             properties: vec![("name".into(), var("x")), ("age".into(), var("y"))],
             replace: false,
-            is_edge: false,
             input: leaf_empty(),
         });
         let s = set_prop.explain_tree();
@@ -7233,7 +7251,7 @@ mod catalogue {
     catalogue!(
         logical_operator_name,
         LOGICAL_OPERATOR_NAMES,
-        LogicalOperator: NodeScan, EdgeScan, Expand, Filter, Project, Join, Aggregate, Limit, Skip, Sort, Distinct, CreateNode, CreateEdge, Create, DeleteNode, DeleteEdge, SetProperty, AddLabel, RemoveLabel, Return, Empty, TripleScan, PropertyPath, NamedGraphs, RowValues, InNamedGraph, Union, LeftJoin, AntiJoin, MarkJoin, Construct, Bind, Unwind, MapCollect, Merge, MergeRelationship, ShortestPath, InsertTriple, DeleteTriple, Modify, ClearGraph, CreateGraph, DropGraph, LoadGraph, CopyGraph, MoveGraph, AddGraph, HorizontalAggregate, VectorScan, VectorJoin, TextScan, Except, Intersect, Otherwise, Apply, ParameterScan, DelimScan, CreatePropertyGraph, DropPropertyGraph, MultiWayJoin, CallProcedure, LoadData
+        LogicalOperator: NodeScan, EdgeScan, Expand, Filter, Project, Join, Aggregate, Limit, Skip, Sort, Distinct, CreateNode, CreateEdge, Create, Delete, SetProperty, AddLabel, RemoveLabel, Return, Empty, TripleScan, PropertyPath, NamedGraphs, RowValues, InNamedGraph, Union, LeftJoin, AntiJoin, MarkJoin, Construct, Bind, Unwind, MapCollect, Merge, MergeRelationship, ShortestPath, InsertTriple, DeleteTriple, Modify, ClearGraph, CreateGraph, DropGraph, LoadGraph, CopyGraph, MoveGraph, AddGraph, HorizontalAggregate, VectorScan, VectorJoin, TextScan, Except, Intersect, Otherwise, Apply, ParameterScan, DelimScan, CreatePropertyGraph, DropPropertyGraph, MultiWayJoin, CallProcedure, LoadData, Eager
     );
 
     catalogue!(
@@ -7245,7 +7263,7 @@ mod catalogue {
     catalogue!(
         binary_op_name,
         BINARY_OP_NAMES,
-        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow
+        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow, SameElement
     );
 
     catalogue!(

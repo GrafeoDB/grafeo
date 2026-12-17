@@ -89,7 +89,7 @@ db.create_node(["Test"], {})  # does not affect the file
 Execute a GQL query.
 
 ```python
-def execute(self, query: str, params: Optional[Dict] = None) -> QueryResult
+def execute(self, query: str, params: Optional[Dict] = None, *, timeout: Optional[float] = None) -> QueryResult
 ```
 
 ### execute_cypher()
@@ -863,7 +863,9 @@ def hybrid_search(
     fusion: Optional[str] = None,          # "rrf" (default) or "weighted"
     weights: Optional[List[float]] = None, # [text_weight, vector_weight]
     rrf_k: Optional[int] = None,
-    filters: Optional[Dict[str, Any]] = None
+    filters: Optional[Dict[str, Any]] = None,
+    *,
+    ef: Optional[int] = None               # beam width of the vector search
 ) -> List[Tuple[int, float]]
 ```
 
@@ -936,6 +938,8 @@ node_ids = db.find_nodes_by_property("email", "alix@example.com")
 ### create_vector_index()
 
 Create an HNSW vector similarity index on a node property.
+
+A node whose property holds no vector (a string such as `'pending'`, a number, a map, null) is left out of the index and of search results; a list with an element that is not a number is refused. See [What the Index Takes](../../../model-and-query/search/hnsw-index.md#what-the-index-takes).
 
 ```python
 def create_vector_index(
@@ -1211,7 +1215,7 @@ Returns a hierarchical memory usage breakdown. Walks all internal structures (st
 def memory_usage(self) -> Dict[str, Any]
 ```
 
-Returns a dict with keys: `total_bytes`, `store`, `indexes`, `mvcc`, `caches`, `string_pool`, `buffer_manager`. Each sub-key is itself a dict with a detailed breakdown.
+Returns a dict with the keys `total_bytes`, `limit_bytes` (the memory limit), `query_limit_bytes` (what one statement may hold) and `reclaim_limit_bytes` (what deleted rows may hold before a commit reclaims them), and a dict with a detailed breakdown for each of `store`, `indexes`, `mvcc`, `caches`, `string_pool`, `buffer_manager`, `rdf`, `cdc` and `spill`.
 
 ```python
 usage = db.memory_usage()
@@ -1244,7 +1248,7 @@ schema["edge_types"][0]["endpoints"]
 
 ### validate()
 
-Validate database integrity. Returns a list of error dicts (empty list means valid). Each error dict has keys: `code`, `message`, `context`.
+Validate database integrity. Reads and checks all graph data of the database file, also what no query has read since the open; damage there raises `GrafeoCorruptionError` (`GRAFEO-S002`). Returns a list of error dicts (empty list means valid). Each error dict has keys: `code`, `message`, `context`.
 
 ```python
 def validate(self) -> List[Dict[str, str]]

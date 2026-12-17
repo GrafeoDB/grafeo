@@ -26,8 +26,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use grafeo_common::change::{DataModel, DataOp, StandaloneOp};
+use grafeo_common::storage::log_record::GroupBegin;
 use grafeo_common::storage::{LogRecord, read_log_records};
-use grafeo_common::types::EpochId;
+use grafeo_common::types::{EpochId, HlcTimestamp};
 use grafeo_common::utils::error::{Error, Result, StorageError};
 use grafeo_core::graph::apply::{CHUNK_ROWS, GraphBackend, Writer};
 #[cfg(feature = "triple-store")]
@@ -35,7 +36,6 @@ use grafeo_core::graph::rdf::RdfStore;
 use grafeo_core::graph::rowgroup::RowGroupStore;
 use grafeo_storage::wal::{ScanEnd, ScanOptions, WalScan};
 
-use super::catalog_section::GraphIndexes;
 use super::root_store::RootStore;
 use super::standalone::{self, Applying};
 use crate::catalog::Catalog;
@@ -48,6 +48,21 @@ pub(crate) struct Replayed {
     pub(crate) end: ScanEnd,
     /// How many groups were applied.
     pub(crate) groups: u64,
+    /// The last timestamp the replayed groups reserved for change events
+    /// (a clocked group's first, plus one per data record after the first):
+    /// the change log's clock starts past it.
+    #[cfg_attr(
+        not(feature = "cdc"),
+        expect(dead_code, reason = "only change data capture reads the clock")
+    )]
+    pub(crate) clock: Option<HlcTimestamp>,
+}
+
+/// The last timestamp a group with `begin` reserved for its `writes` data
+/// records; `None` for a group without a clock or without writes.
+fn last_reserved(begin: &GroupBegin, writes: u64) -> Option<HlcTimestamp> {
+    let steps = writes.checked_sub(1)?;
+    begin.clock.map(|first| first.plus(steps))
 }
 
 /// The stores and the catalog a replay applies groups to.
@@ -59,9 +74,6 @@ pub(crate) struct Targets<'a, S: RootStore = RowGroupStore> {
     pub(crate) rdf: &'a RdfStore,
     /// The catalog.
     pub(crate) catalog: &'a Catalog,
-    /// The vector and text indexes the replayed index records put, built
-    /// once the data is loaded.
-    pub(crate) unbuilt: &'a mut Vec<GraphIndexes>,
     /// The transaction manager whose history records each group's time;
     /// `None` records nothing.
     pub(crate) history: Option<&'a crate::transaction::TransactionManager>,
@@ -81,10 +93,11 @@ pub(crate) struct Targets<'a, S: RootStore = RowGroupStore> {
 pub(crate) fn replay<S: RootStore>(
     dir: &Path,
     options: ScanOptions,
-    targets: &mut Targets<'_, S>,
+    targets: &Targets<'_, S>,
 ) -> Result<Replayed> {
     let mut scan = WalScan::open(dir, options).map_err(Error::from)?;
     let mut groups = 0;
+    let mut clock = None;
     while let Some(mut group) = scan.next_group().map_err(Error::from)? {
         let start = group.start_lsn();
         let failed = |reason: String| {
@@ -107,7 +120,12 @@ pub(crate) fn replay<S: RootStore>(
         };
         let mut rdf = RdfGroup::default();
         let mut creates = Creates::default();
+        let mut writes = 0;
         for record in records {
+            writes += u64::from(matches!(
+                record,
+                LogRecord::Data { .. } | LogRecord::DataWithBefore { .. }
+            ));
             let record = match record {
                 LogRecord::Data { graph, op } if creates.takes(&op) => {
                     if let Some((graph, ops)) = creates.push(graph, op) {
@@ -129,6 +147,7 @@ pub(crate) fn replay<S: RootStore>(
             apply_creates(graph.as_deref(), &ops, begin.epoch, targets)
                 .map_err(|error| failed(error.to_string()))?;
         }
+        clock = clock.max(last_reserved(&begin, writes));
         rdf.apply(targets)
             .map_err(|error| failed(error.to_string()))?;
         targets.store.sync_epoch(begin.epoch);
@@ -138,7 +157,7 @@ pub(crate) fn replay<S: RootStore>(
         groups += 1;
     }
     let end = scan.finish().map_err(Error::from)?;
-    Ok(Replayed { end, groups })
+    Ok(Replayed { end, groups, clock })
 }
 
 /// The consecutive creates of one kind (nodes or edges) for one graph that
@@ -208,13 +227,17 @@ fn apply_creates<S: RootStore>(
 fn apply_record<S: RootStore>(
     record: LogRecord,
     epoch: EpochId,
-    targets: &mut Targets<'_, S>,
+    targets: &Targets<'_, S>,
     rdf: &mut RdfGroup,
 ) -> Result<()> {
     match record {
         LogRecord::GroupBegin(_) => Err(Error::Internal(
             "a second GroupBegin inside a group".to_string(),
         )),
+        // The image is for change data capture: replay applies the write.
+        LogRecord::DataWithBefore { graph, op, .. } => {
+            apply_record(LogRecord::Data { graph, op }, epoch, targets, rdf)
+        }
         LogRecord::Data { graph, op } if op.model() == DataModel::Rdf => {
             rdf.records.push(RdfRecord::Triple(graph, op));
             Ok(())
@@ -325,15 +348,13 @@ impl RdfGroup {
 
 /// Applies a logged standalone op, other than an RDF graph operation, as the
 /// statement that logged it did.
-fn apply_standalone<S: RootStore>(op: &StandaloneOp, targets: &mut Targets<'_, S>) -> Result<()> {
+fn apply_standalone<S: RootStore>(op: &StandaloneOp, targets: &Targets<'_, S>) -> Result<()> {
     standalone::apply(
         op,
         None,
         Some(targets.store),
         targets.catalog,
-        &mut Applying::Replay {
-            unbuilt: targets.unbuilt,
-        },
+        Applying::Replay,
     )
 }
 
@@ -346,6 +367,12 @@ pub(crate) struct BackendReplayed {
     /// The epoch of the last group the log holds, applied or skipped as
     /// durable already: the database goes on above it.
     pub(crate) last_epoch: EpochId,
+    /// As [`Replayed::clock`].
+    #[cfg_attr(
+        not(feature = "cdc"),
+        expect(dead_code, reason = "only change data capture reads the clock")
+    )]
+    pub(crate) clock: Option<HlcTimestamp>,
 }
 
 /// Replays the WAL in `dir` of a database on a backend of one's own
@@ -370,7 +397,7 @@ pub(crate) fn replay_into_backend(
 ) -> Result<BackendReplayed> {
     let mut scan = WalScan::open(dir, options).map_err(Error::from)?;
     let mut last_epoch = EpochId::INITIAL;
-    let mut unbuilt = Vec::new();
+    let mut clock = None;
     while let Some(mut group) = scan.next_group().map_err(Error::from)? {
         let start = group.start_lsn();
         let failed = |reason: String| {
@@ -394,9 +421,16 @@ pub(crate) fn replay_into_backend(
         let new = begin.epoch > durable;
         let mut creates = Creates::default();
         let writer = Writer::Replay { epoch: begin.epoch };
+        let mut writes = 0;
         for record in records {
+            // The image is for change data capture: replay applies the write.
+            let record = match record {
+                LogRecord::DataWithBefore { graph, op, .. } => LogRecord::Data { graph, op },
+                record => record,
+            };
             let record = match record {
                 LogRecord::Data { graph: None, op } if creates.takes(&op) => {
+                    writes += 1;
                     if let Some((_, ops)) = creates.push(None, op)
                         && new
                     {
@@ -417,22 +451,17 @@ pub(crate) fn replay_into_backend(
             }
             match record {
                 LogRecord::Data { graph: None, op } if op.model() != DataModel::Rdf => {
+                    writes += 1;
                     if new {
                         backend
                             .apply(&op, writer)
                             .map_err(|error| failed(error.to_string()))?;
                     }
                 }
-                LogRecord::Standalone(op) => standalone::apply::<RowGroupStore>(
-                    &op,
-                    None,
-                    None,
-                    catalog,
-                    &mut Applying::Replay {
-                        unbuilt: &mut unbuilt,
-                    },
-                )
-                .map_err(|error| failed(error.to_string()))?,
+                LogRecord::Standalone(op) => {
+                    standalone::apply::<RowGroupStore>(&op, None, None, catalog, Applying::Replay)
+                        .map_err(|error| failed(error.to_string()))?;
+                }
                 other => {
                     return Err(failed(format!(
                         "a database on a backend of its own logs no {}",
@@ -449,20 +478,26 @@ pub(crate) fn replay_into_backend(
                 .map_err(|error| failed(error.to_string()))?;
         }
         last_epoch = last_epoch.max(begin.epoch);
+        clock = clock.max(last_reserved(&begin, writes));
         if let Some(manager) = history {
             manager.record_commit_time(begin.epoch, begin.timestamp_ms, 0);
         }
     }
     let end = scan.finish().map_err(Error::from)?;
-    Ok(BackendReplayed { end, last_epoch })
+    Ok(BackendReplayed {
+        end,
+        last_epoch,
+        clock,
+    })
 }
 
 /// How an error names a record a database on a backend of its own does not
 /// log.
 fn describe_record(record: &LogRecord) -> &'static str {
     match record {
-        LogRecord::Data { graph: Some(_), .. } => "write to a named graph",
-        LogRecord::Data { .. } => "RDF record",
+        LogRecord::Data { graph: Some(_), .. }
+        | LogRecord::DataWithBefore { graph: Some(_), .. } => "write to a named graph",
+        LogRecord::Data { .. } | LogRecord::DataWithBefore { .. } => "RDF record",
         LogRecord::GroupBegin(_) => "second GroupBegin inside a group",
         LogRecord::Standalone(_) => "standalone record",
     }
@@ -552,16 +587,14 @@ mod tests {
     ) -> grafeo_common::utils::error::Result<Replayed> {
         #[cfg(feature = "triple-store")]
         let rdf = grafeo_core::graph::rdf::RdfStore::new();
-        let mut unbuilt = Vec::new();
         replay(
             dir,
             ScanOptions::new(DATABASE, from_lsn),
-            &mut Targets {
+            &Targets {
                 store,
                 #[cfg(feature = "triple-store")]
                 rdf: &rdf,
                 catalog,
-                unbuilt: &mut unbuilt,
                 history: None,
             },
         )
@@ -774,15 +807,13 @@ mod tests {
         }
         let store = Arc::new(RowGroupStore::new());
         let rdf = RdfStore::new();
-        let mut unbuilt = Vec::new();
         replay(
             dir.path(),
             ScanOptions::new(DATABASE, 0),
-            &mut Targets {
+            &Targets {
                 store: &store,
                 rdf: &rdf,
                 catalog: &Catalog::new(),
-                unbuilt: &mut unbuilt,
                 history: None,
             },
         )
@@ -928,15 +959,13 @@ mod tests {
             }
             let store = Arc::new(RowGroupStore::new());
             let rdf = RdfStore::new();
-            let mut unbuilt = Vec::new();
             let replayed = replay(
                 dir.path(),
                 ScanOptions::new(DATABASE, 0),
-                &mut Targets {
+                &Targets {
                     store: &store,
                     rdf: &rdf,
                     catalog: &Catalog::new(),
-                    unbuilt: &mut unbuilt,
                     history: None,
                 },
             )

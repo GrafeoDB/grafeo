@@ -16,13 +16,14 @@ use std::fs::File;
 use grafeo_common::storage::{
     ChunkIdentities, ChunkMeta, ImageId, SectionSink, SectionSource, SectionType,
 };
+use grafeo_common::testing::crash::maybe_fail;
 use grafeo_common::utils::error::{Error, Result};
 
 use super::alloc::{PageAllocator, PageRun};
 use super::cipher::{ChunkCipher, ENCRYPTION_OVERHEAD, chunk_aad_for};
 use super::directory::{DirectoryEntry, ENTRY_SIZE, encode_blocks_raw};
 use super::header::{BlockRef, PAGE_SIZE};
-use super::reader::{ImageReader, SectionChunks};
+use super::reader::{ImageReader, SectionChunks, read_at};
 
 /// What a checkpoint wrote: the chunks it stored and the bytes they take,
 /// and the chunks it took over from the image it follows, which cost no
@@ -40,9 +41,10 @@ pub struct CheckpointStats {
     pub chunks_reused: usize,
     /// The bytes those chunks are stored in.
     pub bytes_reused: u64,
-    /// Of the reused chunks, those copied as they are stored into free pages
+    /// Of the reused chunks, those copied as they are stored into free pages:
     /// nearer the start of the file, so the file can shrink (see
-    /// [`CheckpointWriter::following`]).
+    /// [`CheckpointWriter::following`]), or off a page with something behind
+    /// them (see [`CheckpointWriter::leaving_tails`]).
     pub chunks_moved: usize,
     /// The bytes those chunks are stored in.
     pub bytes_moved: u64,
@@ -83,7 +85,7 @@ fn check_stored_length(
 }
 
 /// Writes `bytes` at `offset`, extending the file when needed.
-fn write_at(file: &File, offset: u64, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_at(file: &File, offset: u64, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
@@ -130,6 +132,12 @@ pub struct CheckpointWriter<'a> {
     previous: Option<SectionChunks<'a>>,
     /// Whether a reused chunk moves into a free run before it.
     relocate: bool,
+    /// Whether a reused chunk moves off a page that holds something else
+    /// behind it.
+    leaves_tails: bool,
+    /// The length the file had: before it, a free page holds what an earlier
+    /// image wrote there.
+    length_before: u64,
     stats: CheckpointStats,
     /// Section types begun so far, in order.
     begun: Vec<SectionType>,
@@ -156,6 +164,9 @@ impl<'a> CheckpointWriter<'a> {
             following: None,
             previous: None,
             relocate: false,
+            leaves_tails: false,
+            // Unknown: every page may hold something.
+            length_before: file.metadata().map_or(u64::MAX, |metadata| metadata.len()),
             stats: CheckpointStats::default(),
             begun: Vec::new(),
             identities: ChunkIdentities::default(),
@@ -189,6 +200,17 @@ impl<'a> CheckpointWriter<'a> {
         let span = end.saturating_sub(super::header::DATA_START_PAGE);
         self.relocate = span.saturating_sub(used) >= used;
         self.following = Some((image, reader));
+        self
+    }
+
+    /// The same writer, which also moves a reused chunk whose last page holds
+    /// something else than zeros behind it: a release before 0.6.4 left there
+    /// what an earlier image held. The page itself is the active image's, so
+    /// it is not cleaned in place; once this writer's image is active, no
+    /// image uses it.
+    #[must_use]
+    pub fn leaving_tails(mut self) -> Self {
+        self.leaves_tails = true;
         self
     }
 
@@ -276,9 +298,51 @@ impl<'a> CheckpointWriter<'a> {
                 None => block,
             };
             check_stored_length("directory block", offset, stored.len(), expected)?;
-            write_at(self.file, offset, &stored)?;
+            self.write_block(offset, &stored)?;
         }
         Ok((root, self.runs))
+    }
+
+    /// Writes `stored` at `offset`, the start of its pages, and zeros behind
+    /// it to the end of its last page: what an earlier image held there, a
+    /// deleted value maybe, does not stay in a page in use.
+    fn write_block(&self, offset: u64, stored: &[u8]) -> Result<()> {
+        write_at(self.file, offset, stored)?;
+        let (end, length) = self.tail(offset, stored.len() as u64);
+        if length > 0 {
+            write_at(self.file, end, &vec![0; length])?;
+        }
+        Ok(())
+    }
+
+    /// The bytes of the file, as long as it was, behind a block of `length`
+    /// bytes at `offset` on its last page: where they start, and how many.
+    fn tail(&self, offset: u64, length: u64) -> (u64, usize) {
+        let end = offset + length;
+        let page_end = end.next_multiple_of(PAGE_SIZE).min(self.length_before);
+        let tail = usize::try_from(page_end.saturating_sub(end)).expect("less than a page");
+        (end, tail)
+    }
+
+    /// Where a reused chunk stored as `entry` moves to, `None` when it stays.
+    fn target_of(&mut self, entry: &DirectoryEntry) -> Result<Option<PageRun>> {
+        let run = entry.run();
+        if self.relocate
+            && let Some(target) = self.pages.allocate_before(run.count, run.first)
+        {
+            return Ok(Some(target));
+        }
+        if self.leaves_tails {
+            let (end, length) = self.tail(entry.offset, entry.length);
+            if length > 0
+                && read_at(self.file, end, length)?
+                    .iter()
+                    .any(|byte| *byte != 0)
+            {
+                return self.pages.allocate(run.count).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Stores the bytes of one chunk in new pages, encrypted with the
@@ -327,7 +391,7 @@ impl<'a> CheckpointWriter<'a> {
         let _ = aad;
         check_stored_length(what, offset, stored.len(), expected)?;
         let crc = crc32fast::hash(stored);
-        write_at(self.file, offset, stored)?;
+        self.write_block(offset, stored)?;
         self.runs.push(run);
         self.stats.bytes_written += stored_length;
         Ok(Stored {
@@ -426,14 +490,17 @@ impl SectionSink for CheckpointWriter<'_> {
     }
 
     /// Points the new image at the pages chunk `index` of the followed
-    /// image's section is stored in, with its directory entry as it was.
+    /// image's section is stored in, with its directory entry as it was. A
+    /// chunk that can move nearer the start of the file is copied there (see
+    /// [`following`](CheckpointWriter::following)), unless it is damaged.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Internal`] when no section is current, the writer
     /// follows no image or the image has no chunk `index` of the section, or
     /// the chunk carries another section version than the current section;
-    /// the error of a repeated identity. A refused chunk changes nothing.
+    /// the error of a repeated identity; [`Error::Io`] when a chunk that moves
+    /// cannot be read or written. A refused chunk changes nothing.
     fn reuse_chunk(&mut self, index: usize) -> Result<()> {
         let (section_type, section_version) = self
             .current
@@ -459,25 +526,30 @@ impl SectionSink for CheckpointWriter<'_> {
         self.identities.insert(section_type, &entry.meta)?;
         let mut offset = entry.offset;
         if entry.length > 0 {
-            let run = entry.run();
-            match self
-                .relocate
-                .then(|| self.pages.allocate_before(run.count, run.first))
-                .flatten()
-            {
+            let moved = match self.target_of(&entry)? {
                 Some(target) => {
-                    let stored = self
-                        .previous
-                        .as_ref()
-                        .expect("the entry came from it")
-                        .stored_bytes(index)?;
+                    let previous = self.previous.as_ref().expect("the entry came from it");
+                    match maybe_fail("checkpoint:move_chunk")
+                        .and_then(|()| previous.stored_bytes(index))
+                    {
+                        Ok(stored) => Some((target, stored)),
+                        // A damaged chunk stays where it is: its reads tell of it, and moving
+                        // chunks is no reason to lose what this checkpoint saves.
+                        Err(Error::Corruption(_)) => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                None => None,
+            };
+            match moved {
+                Some((target, stored)) => {
                     offset = target.offset()?;
-                    write_at(self.file, offset, &stored)?;
+                    self.write_block(offset, &stored)?;
                     self.runs.push(target);
                     self.stats.chunks_moved += 1;
                     self.stats.bytes_moved += entry.length;
                 }
-                None => self.runs.push(run),
+                None => self.runs.push(entry.run()),
             }
         }
         self.stats.chunks_reused += 1;
@@ -653,6 +725,77 @@ mod tests {
         let reader = ImageReader::open(&file, root, None).unwrap();
         assert_eq!(reader.entries(), [], "no chunks");
         assert_eq!(reader.used_runs(), runs);
+    }
+
+    /// On the last page of a chunk and of the directory, nothing an earlier image wrote
+    /// stays behind the block; a page of neither is left alone.
+    #[test]
+    fn every_block_is_followed_by_zeros_to_the_end_of_its_page() {
+        use grafeo_common::storage::{ChunkMeta, SectionSink, SectionType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = open(&dir);
+        let page = usize::try_from(PAGE_SIZE).unwrap();
+        let start = usize::try_from(DATA_START_PAGE).unwrap() * page;
+        write_at(&file, 0, &vec![0xAB; start + 3 * page]).unwrap();
+        let mut writer = CheckpointWriter::new(&file, PageAllocator::from_used([]).unwrap(), None);
+        writer.begin_section(SectionType::Catalog, 1).unwrap();
+        writer.write_chunk(ChunkMeta::raw(), b"Alix").unwrap();
+        let (root, _) = writer.finish().unwrap();
+        let bytes = std::fs::read(dir.path().join("x")).unwrap();
+        let (chunk, rest) = bytes[start..].split_at(page);
+        let (directory, unused) = rest.split_at(page);
+        let is_zero = |bytes: &[u8]| bytes.iter().all(|byte| *byte == 0);
+        assert_eq!(chunk[..4], *b"Alix");
+        assert!(is_zero(&chunk[4..]), "behind the chunk");
+        assert_eq!(root.offset, (DATA_START_PAGE + 1) * PAGE_SIZE);
+        let length = usize::try_from(root.length).unwrap();
+        assert!(!is_zero(&directory[..length]), "the directory block");
+        assert!(is_zero(&directory[length..]), "behind the directory");
+        assert_eq!(unused, vec![0xAB; page], "a page the image does not use");
+    }
+
+    /// A writer that leaves tails behind moves the reused chunk with something else behind
+    /// it, and only that one: a chunk with zeros there stays, so a second `compact()` copies
+    /// nothing.
+    #[test]
+    fn only_a_reused_chunk_with_something_behind_it_leaves_its_page() {
+        use grafeo_common::storage::{ChunkMeta, ImageId, SectionSink, SectionSource, SectionType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = open(&dir);
+        let mut writer = CheckpointWriter::new(&file, PageAllocator::from_used([]).unwrap(), None);
+        writer.begin_section(SectionType::LpgStore, 3).unwrap();
+        for (column, name) in [(1, b"Alix".as_slice()), (2, b"Gus")] {
+            writer
+                .write_chunk(ChunkMeta::column(0, column, 0, 3, 7), name)
+                .unwrap();
+        }
+        let (root, _) = writer.finish().unwrap();
+        let first = ImageReader::open(&file, root, None).unwrap();
+        let [alix, gus] = [0, 1].map(|index| first.entries()[index].offset);
+        write_at(&file, gus + 100, b"Vincent").unwrap();
+
+        let image = ImageId {
+            database_id: 19,
+            iteration: 1,
+        };
+        let pages = PageAllocator::from_used(first.used_runs()).unwrap();
+        let mut writer = CheckpointWriter::new(&file, pages, None)
+            .following(image, &first)
+            .leaving_tails();
+        writer.begin_section(SectionType::LpgStore, 3).unwrap();
+        writer.reuse_chunk(0).unwrap();
+        writer.reuse_chunk(1).unwrap();
+        let stats = writer.stats();
+        assert_eq!((stats.chunks_reused, stats.chunks_moved), (2, 1));
+        let (root, _) = writer.finish().unwrap();
+        let second = ImageReader::open(&file, root, None).unwrap();
+        assert_eq!(second.entries()[0].offset, alix, "nothing behind it");
+        assert_ne!(second.entries()[1].offset, gus, "moved off its page");
+        let store = second.section(SectionType::LpgStore).unwrap();
+        assert_eq!(&store.fetch(0).unwrap()[..], b"Alix");
+        assert_eq!(&store.fetch(1).unwrap()[..], b"Gus");
     }
 
     #[cfg(feature = "encryption")]

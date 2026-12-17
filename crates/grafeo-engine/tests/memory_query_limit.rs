@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use grafeo_common::utils::error::Error;
+use grafeo_common::utils::error::{Error, LimitBound, LimitRefusal};
 use grafeo_engine::{Config, GrafeoDB};
 
 const MIB: usize = 1024 * 1024;
@@ -32,6 +32,18 @@ fn assert_refused<T: std::fmt::Debug>(result: Result<T, Error>, bound: &str, set
     );
 }
 
+/// `result` is the S001 refusal of `bound`, naming its setting.
+fn assert_refused_by<T: std::fmt::Debug>(result: Result<T, Error>, bound: LimitBound) {
+    let error = result.expect_err("refused at the cap");
+    let text = error.to_string();
+    assert_eq!(error.error_code().as_str(), "GRAFEO-S001", "{text}");
+    match error.limit_refusal() {
+        Some(LimitRefusal::Memory { bound: refused, .. }) => assert_eq!(*refused, bound, "{text}"),
+        other => panic!("a memory bound's refusal, got {other:?}: {text}"),
+    }
+    assert!(text.contains(bound.setting()), "names the setting: {text}");
+}
+
 fn count(db: &GrafeoDB, label: &str) -> usize {
     db.execute(&format!("MATCH (n:{label}) RETURN n"))
         .unwrap()
@@ -39,9 +51,9 @@ fn count(db: &GrafeoDB, label: &str) -> usize {
         .len()
 }
 
-/// A sort that materializes all its rows: no `LIMIT`, which a top-k rewrite would keep to its
-/// k rows; the test takes the first five itself.
-const SORT: &str = "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC";
+/// A sort that keeps all its rows (no `LIMIT`, which a top-k rewrite would keep to its k rows) and spills past the limit; the skip leaves five, so the
+/// result stays small (the result counts against the query memory limit too).
+const SORT: &str = "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199995";
 
 fn sort_rows(db: &GrafeoDB) -> Result<Vec<Vec<grafeo_common::types::Value>>, Error> {
     db.execute(SORT).map(|result| result.rows()[..5].to_vec())
@@ -75,6 +87,30 @@ fn the_query_limit_never_exceeds_the_global_one() {
             .with_query_memory_limit(8 * MIB),
     );
     assert_eq!(db.memory_usage().query_limit_bytes, 8 * MIB);
+}
+
+/// A refusal at the statement's cap names the limit that was set: with no query memory limit
+/// (the cap is then the memory limit) a sort and a result each name the memory limit and its
+/// setting; a query memory limit set below the memory limit is named. (One set equal to the
+/// memory limit is pinned in grafeo-core, where no other holder races the cap.)
+#[test]
+fn a_refusal_at_the_cap_names_the_limit_that_was_set() {
+    let result = "UNWIND range(1, 400000) AS i RETURN i, i * 2 AS j";
+    let unset = with(
+        Config::in_memory()
+            .with_memory_limit(4 * MIB)
+            .with_spill_limit(0),
+    );
+    assert_refused_by(sort_rows(&unset), LimitBound::MemoryLimit);
+    assert_refused_by(unset.execute(result), LimitBound::MemoryLimit);
+    let set = with(
+        Config::in_memory()
+            .with_memory_limit(4 * MIB)
+            .with_query_memory_limit(MIB)
+            .with_spill_limit(0),
+    );
+    assert_refused_by(sort_rows(&set), LimitBound::QueryMemoryLimit);
+    assert_refused_by(set.execute(result), LimitBound::QueryMemoryLimit);
 }
 
 /// The query memory limit's pair: a sort past it spills and gives the in-memory answer; with no

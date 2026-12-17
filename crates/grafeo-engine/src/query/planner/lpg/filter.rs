@@ -131,6 +131,15 @@ pub(super) enum FilterRoute<'a> {
         label: &'a str,
         extracted: super::filter_hybrid::ExtractedTextPredicate,
     },
+    /// A read of a key's column for a `var.prop STARTS WITH 'text'` conjunct on the scanned node,
+    /// where no index holds the key: the strings that start with the text.
+    PrefixColumn {
+        checked: CheckedScan<'a>,
+        property: &'a str,
+        prefix: &'a str,
+        required: Vec<&'a str>,
+        one_of: Vec<&'a str>,
+    },
     /// A scan of the nodes of the labels of an `OR` the predicate requires.
     LabelUnion {
         scan: &'a NodeScanOp,
@@ -162,6 +171,7 @@ impl FilterRoute<'_> {
             Self::VectorIndex { .. } => "VectorIndex",
             #[cfg(feature = "text-index")]
             Self::TextIndex { .. } => "TextIndex",
+            Self::PrefixColumn { .. } => "PrefixColumn",
             Self::LabelUnion { .. } => "LabelUnion",
             Self::Generic => "Generic",
         }
@@ -336,6 +346,11 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
         return route;
     }
 
+    // A `STARTS WITH` on a key no index holds: a read of the key's column
+    if let Some(route) = Planner::prefix_route(reads, filter) {
+        return route;
+    }
+
     // An `OR` of labels: the scan reads the nodes of those labels only
     Planner::label_union_route(reads, filter).unwrap_or(Ok(FilterRoute::Generic))
 }
@@ -460,6 +475,17 @@ impl super::Planner {
                     label,
                     extracted,
                 } => return self.plan_filter_with_text_index(scan, label, &extracted),
+                FilterRoute::PrefixColumn {
+                    ref checked,
+                    property,
+                    prefix,
+                    ref required,
+                    ref one_of,
+                } => {
+                    return self.plan_filter_with_prefix_column(
+                        filter, checked, property, prefix, required, one_of,
+                    );
+                }
                 FilterRoute::LabelUnion { scan, labels } => {
                     return self.plan_filter_with_label_union(filter, scan, labels);
                 }
@@ -564,7 +590,7 @@ impl super::Planner {
             .collect();
 
         // Convert logical expression to filter expression
-        let filter_expr = self.convert_expression(predicate)?;
+        let filter_expr = self.convert_predicate(predicate)?;
 
         // Create the predicate
         let predicate = ExpressionPredicate::new(
@@ -715,7 +741,7 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
         let predicate = ExpressionPredicate::new(
-            self.convert_expression(&predicate)?,
+            self.convert_predicate(&predicate)?,
             variable_columns,
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),
@@ -891,11 +917,25 @@ impl super::Planner {
         outer_input: &LogicalOperator,
         subquery: &LogicalOperator,
         is_negated: bool,
-        remaining_predicate: Option<LogicalExpression>,
+        mut remaining_predicate: Option<LogicalExpression>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let input_writes = outer_input.has_mutations();
-        let (left_op, left_columns) = self.plan_operator(outer_input)?;
-        let (right_op, right_columns) = self.without_profiling(|| self.plan_operator(subquery))?;
+        // The join refuses a row whose shared variable is not the node or
+        // edge the pattern needs: where one may hold something else, the rest
+        // of the predicate first drops the rows it rejects.
+        let rest_first = remaining_predicate
+            .take_if(|rest| joins_on_an_item(outer_input, subquery, rest))
+            .map(|predicate| FilterOp {
+                predicate,
+                input: Box::new(outer_input.clone()),
+                pushdown_hint: None,
+            });
+        let (left_op, left_columns) = match &rest_first {
+            Some(filter) => self.plan_filter(filter)?,
+            None => self.plan_operator(outer_input)?,
+        };
+        let (right_op, right_columns) =
+            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
 
         // Semi/anti join only outputs left (outer) columns
         let output_columns = left_columns.clone();
@@ -964,7 +1004,8 @@ impl super::Planner {
         remaining_predicate: Option<LogicalExpression>,
         input_writes: bool,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (right_op, right_columns) = self.without_profiling(|| self.plan_operator(subquery))?;
+        let (right_op, right_columns) =
+            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
 
         let output_columns = left_columns.to_vec();
 
@@ -1270,6 +1311,68 @@ impl super::Planner {
         Ok(Some((found, columns)))
     }
 
+    /// [`FilterRoute::PrefixColumn`] for a filter with a `var.prop STARTS WITH 'text'` conjunct
+    /// (the whole predicate, a conjunct of its `AND` chain, or of a check below it) on the nodes
+    /// of a scan without input, where the rule reads keys' columns and no index holds the key for
+    /// the scan's labels. A prepared plan's `STARTS WITH $text` reads the store to tell.
+    fn prefix_route<'a, R: FilterRouteReads>(reads: &R, filter: &'a FilterOp) -> Guarded<'a, R> {
+        // `lookup_read` checks the rule too; this one keeps a recipe that reads no store. Most
+        // filters hold no prefix: look for one before `checked_scan` collects the checks.
+        if !reads
+            .rules()
+            .has(crate::query::optimizer::PlannerRule::KeyColumnLookup)
+            || !holds_a_prefix(filter)
+        {
+            return None;
+        }
+        let checked = super::seek::checked_scan(filter)?;
+        let scan = checked.scan;
+        if scan.input.is_some() {
+            return None;
+        }
+        let (property, prefix) = std::iter::once(&filter.predicate)
+            .chain(checked.checks.iter().map(|(_, check)| *check))
+            .find_map(|predicate| starts_with_text(predicate, &scan.variable))?;
+        let planner = planner_of!(reads);
+        // A parameter is a value by the time the planner plans.
+        let prefix = prefix?;
+        let labels = LookupLabels::of(filter, &scan.variable);
+        match labels.lookup_read(planner.store.as_ref(), property, planner.rules) {
+            LookupRead::Column { required, one_of } => Some(Ok(FilterRoute::PrefixColumn {
+                checked,
+                property,
+                prefix,
+                required,
+                one_of,
+            })),
+            _ => None,
+        }
+    }
+
+    /// Plans [`FilterRoute::PrefixColumn`]: a read of `property`'s column for the strings that
+    /// start with `prefix`, among the nodes with every label of `required` and one of `one_of`;
+    /// the whole predicate decides each node found.
+    fn plan_filter_with_prefix_column(
+        &self,
+        filter: &FilterOp,
+        checked: &CheckedScan<'_>,
+        property: &str,
+        prefix: &str,
+        required: &[&str],
+        one_of: &[&str],
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let columns = vec![checked.scan.variable.clone()];
+        let checks = KeyColumnChecks::Always(
+            self.predicate_over(&columns, &whole_predicate(filter, checked))?,
+        );
+        let query = KeyColumnQuery::starting_with(required, one_of, &[], property, prefix.into());
+        self.record_absorbed_scan_entry("NodeScan", checked.operator);
+        for (check, _) in &checked.checks {
+            self.record_absorbed_scan_entry("Filter", check);
+        }
+        Ok((Box::new(self.key_column_operator(query, checks)), columns))
+    }
+
     /// [`FilterRoute::LabelUnion`] for a filter whose predicate requires one of several labels
     /// of the node a scan of every node reads (see [`label_union`](super::scan::label_union)).
     fn label_union_route<'a, R: FilterRouteReads>(
@@ -1315,7 +1418,7 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
         let predicate = ExpressionPredicate::new(
-            self.convert_expression(&filter.predicate)?,
+            self.convert_predicate(&filter.predicate)?,
             variable_columns,
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),
@@ -1353,7 +1456,7 @@ impl super::Planner {
             .enumerate()
             .map(|(i, name)| (name.clone(), i))
             .collect();
-        let filter_expr = self.convert_expression(predicate)?;
+        let filter_expr = self.convert_predicate(predicate)?;
         Ok(Box::new(
             ExpressionPredicate::new(
                 filter_expr,
@@ -1744,8 +1847,8 @@ impl super::Planner {
     /// The nodes an index lookup finds that `=` may find equal to `value`
     /// under the query's temporal comparison (see [`equality_probes`]), each
     /// once and ascending, through the indexes on `labels` (see
-    /// [`find_through_label_indexes`]); `None` without an index to read, or when no set of
-    /// lookups covers them.
+    /// [`find_through_label_indexes`]); `None` without an index to read, when no set of
+    /// lookups covers them, or for a plan never run whose index waits for its first use.
     fn find_maybe_equal(
         &self,
         labels: &[String],
@@ -1755,6 +1858,12 @@ impl super::Planner {
         let Some(probes) = equality_probes(value, self.session_context.temporal_comparison) else {
             return Ok(None);
         };
+        let waits = |labels: &[&str]| self.store.index_waits(labels, property);
+        if self.delivery == super::Delivery::Never
+            && (labels.is_empty() && waits(&[]) || labels.iter().any(|label| waits(&[label])))
+        {
+            return Ok(None);
+        }
         let mut found = Vec::new();
         for probe in probes {
             let Some(ids) = find_through_label_indexes(
@@ -1889,17 +1998,27 @@ impl super::Planner {
         });
         let query = KeyColumnQuery::new(required, one_of, &except, property, probes)
             .with_equal_across_kinds(self.equal_across_kinds());
-        let mut scan = KeyColumnScanOperator::new(
+        let mut scan = self.key_column_operator(query, checks);
+        if let Some(indexes) = indexes {
+            scan = scan.with_indexes(indexes);
+        }
+        Some(Box::new(scan))
+    }
+
+    /// The operator that reads `query` as it runs, at the query's view, `checks` deciding each
+    /// node found.
+    fn key_column_operator(
+        &self,
+        query: KeyColumnQuery,
+        checks: KeyColumnChecks,
+    ) -> KeyColumnScanOperator {
+        KeyColumnScanOperator::new(
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             query,
             self.read_view(),
             checks,
         )
-        .with_read_counter(self.read_counter());
-        if let Some(indexes) = indexes {
-            scan = scan.with_indexes(indexes);
-        }
-        Some(Box::new(scan))
+        .with_read_counter(self.read_counter())
     }
 
     /// Whether the store's range lookups and zone maps order `value` against
@@ -2162,6 +2281,64 @@ fn indexed_in_list<'a>(
     }
 }
 
+/// Whether `filter` or a filter below it, down to a node scan, has a `STARTS WITH` conjunct on
+/// the scanned variable (see [`starts_with_text`]), told with nothing allocated.
+fn holds_a_prefix(filter: &FilterOp) -> bool {
+    let mut below = filter.input.as_ref();
+    while let LogicalOperator::Filter(check) = below {
+        below = check.input.as_ref();
+    }
+    let LogicalOperator::NodeScan(scan) = below else {
+        return false;
+    };
+    let (mut predicate, mut below) = (&filter.predicate, filter.input.as_ref());
+    loop {
+        if starts_with_text(predicate, &scan.variable).is_some() {
+            return true;
+        }
+        let LogicalOperator::Filter(check) = below else {
+            return false;
+        };
+        (predicate, below) = (&check.predicate, check.input.as_ref());
+    }
+}
+
+/// The property and the text of a `var.prop STARTS WITH 'text'` conjunct of `predicate` on
+/// `variable`, the text `None` for a parameter; `None` without such a conjunct.
+fn starts_with_text<'a>(
+    predicate: &'a LogicalExpression,
+    variable: &str,
+) -> Option<(&'a str, Option<&'a str>)> {
+    match predicate {
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => starts_with_text(left, variable).or_else(|| starts_with_text(right, variable)),
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::StartsWith,
+            right,
+        } => match (left.as_ref(), right.as_ref()) {
+            (
+                LogicalExpression::Property {
+                    variable: read,
+                    property,
+                },
+                text,
+            ) if read == variable => match text {
+                LogicalExpression::Literal(Value::String(text)) => {
+                    Some((property, Some(text.as_str())))
+                }
+                LogicalExpression::Parameter(_) => Some((property, None)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The values the index path of `var.prop IN list` looks up: a list of
 /// literals that are not NULL (`None` when an element is something else,
 /// which the plan cannot enumerate), or a literal list without its NULLs.
@@ -2191,7 +2368,8 @@ fn in_list_values(list: &LogicalExpression) -> Option<Vec<Value>> {
 /// the key's column for equalities without an index, the label-first scan of
 /// the label of equalities when that rule is off,
 /// the range scan of a range of constants (with or without an index), a
-/// vector or text index search (no hint), and otherwise the scan of the label
+/// vector or text index search (no hint), a read of the key's column for a
+/// `STARTS WITH` text without an index, and otherwise the scan of the label
 /// with the filter above it. A scan per input row takes none of them.
 ///
 /// [pf]: super::Planner::plan_filter
@@ -2281,6 +2459,14 @@ pub(crate) fn scan_hint(
         && super::scan::search_index_covers(predicate, variable, [label, label], store)
     {
         return None;
+    }
+    if let Some((property, Some(_))) = starts_with_text(predicate, variable)
+        && rules.has(crate::query::optimizer::PlannerRule::KeyColumnLookup)
+        && column(property)
+    {
+        return Some(PushdownHint::KeyColumn {
+            property: property.to_string(),
+        });
     }
     if let Some(labels) = super::scan::label_union(predicate, scan, store) {
         return Some(PushdownHint::LabelUnion { labels });
@@ -2423,7 +2609,7 @@ impl super::Planner {
                 .enumerate()
                 .map(|(i, name)| (name.clone(), i))
                 .collect();
-            let filter_expr = self.convert_expression(remaining)?;
+            let filter_expr = self.convert_predicate(remaining)?;
             let predicate = ExpressionPredicate::new(
                 filter_expr,
                 variable_columns,
@@ -2577,7 +2763,7 @@ impl super::Planner {
 
 /// What a variable is bound to, as far as zone-map pruning can prove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BindingKind {
+pub(super) enum BindingKind {
     Node,
     Edge,
 }
@@ -2590,7 +2776,7 @@ enum BindingKind {
 /// anything below a mutation, because values written earlier in the query are
 /// not in the store's zone maps when the plan is built. Callers must treat
 /// `None` as "do not prune".
-fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
+pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
     match op {
         LogicalOperator::NodeScan(scan) => {
             if scan.variable == variable {
@@ -2606,7 +2792,8 @@ fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
                 return Some(BindingKind::Node);
             }
             if expand.edge_variable.as_deref() == Some(variable) {
-                // A variable-length expand binds a list of edges.
+                // A variable-length expand binds a list of edges, and a
+                // questioned edge may be null.
                 let single_hop =
                     !expand.quantified && expand.min_hops == 1 && expand.max_hops == Some(1);
                 return single_hop.then_some(BindingKind::Edge);
@@ -2621,14 +2808,38 @@ fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
         LogicalOperator::Limit(limit) => binding_kind(&limit.input, variable),
         LogicalOperator::Skip(skip) => binding_kind(&skip.input, variable),
         LogicalOperator::Distinct(distinct) => binding_kind(&distinct.input, variable),
-        LogicalOperator::Join(join) => {
-            binding_kind(&join.left, variable).or_else(|| binding_kind(&join.right, variable))
-        }
+        LogicalOperator::Join(join) => join
+            .passed_on()
+            .find_map(|side| binding_kind(side, variable)),
         LogicalOperator::LeftJoin(join) => {
             binding_kind(&join.left, variable).or_else(|| binding_kind(&join.right, variable))
         }
         _ => None,
     }
+}
+
+/// Whether `subquery`, or an `EXISTS` of `rest`, shares with the rows of
+/// `input` a variable not known to be a node or an edge there (an item of a
+/// list, say).
+fn joins_on_an_item(
+    input: &LogicalOperator,
+    subquery: &LogicalOperator,
+    rest: &LogicalExpression,
+) -> bool {
+    let Some(bound) = input.bound_variables(None) else {
+        return true;
+    };
+    let shares_one = |plan: &LogicalOperator| {
+        super::subquery::subplan_variables(plan).is_none_or(|names| {
+            names
+                .iter()
+                .any(|name| bound.contains(name) && binding_kind(input, name).is_none())
+        })
+    };
+    shares_one(subquery)
+        || crate::query::plan::subqueries::exists_plans(rest)
+            .iter()
+            .any(shares_one)
 }
 
 /// Adds the parts of an `AND` (the predicate itself when it is not one).

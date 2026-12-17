@@ -1,0 +1,50 @@
+# Path patterns: a questioned edge under a selector, a group variable across
+# two quantified edges, and a count after a chain of hops
+#
+# A selective path pattern over an edge pattern with `?` is refused
+# (GRAFEO-Q004): the search took `->?` as exactly one edge. A group variable
+# holds its edges through a second quantified edge pattern. A count of a
+# variable an OPTIONAL MATCH left null skips the nulls, also when a chain of
+# hops after it multiplies the rows.
+
+meta:
+  language: gql
+  model: lpg
+  section: "16.7"
+  title: Path pattern fixes
+  dataset: empty
+
+tests:
+
+  - name: a_questioned_edge_under_any_shortest_is_refused
+    setup:
+      - "INSERT (:N {name: 'Alix'})-[:R]->(:N {name: 'Gus'})"
+    query: "MATCH ANY SHORTEST (a)-[:R]->?(b) RETURN b.name"
+    expect:
+      error: "GRAFEO-Q004"
+
+  - name: a_group_variable_keeps_its_edges_through_a_second_quantifier
+    # Edge ids 0 and 1 are also node ids: reading x's edges as nodes gave
+    # their k (100), or null.
+    setup:
+      - "INSERT (:N {k: 100})-[:R {k: 1}]->(:N {k: 200})-[:S {k: 2}]->(:N {k: 300})"
+    query: "MATCH (a)-[x:R]->{0,10}(m)-[y:S]->{1,10}(c) RETURN [e IN x | e.k] AS ks, x[0].k AS first, size(x) AS n"
+    expect:
+      values: |
+        | ks  | first | n |
+        | [1] | 1     | 1 |
+        | []  | null  | 0 |
+
+  - name: a_count_after_a_chain_of_hops_skips_its_nulls
+    # Alix lives in Amsterdam and has two paths of two KNOWS hops; Jules
+    # lives nowhere and has one. count(t) counts Alix's two.
+    setup:
+      - "INSERT (:P {name: 'Alix'}), (:P {name: 'Gus'}), (:P {name: 'Mia'}), (:P {name: 'Vincent'}), (:P {name: 'Jules'}), (:City {name: 'Amsterdam'})"
+      - "MATCH (a:P {name: 'Alix'}), (c:City {name: 'Amsterdam'}) INSERT (a)-[:LIVES_IN]->(c)"
+      - "MATCH (a:P {name: 'Alix'}), (g:P {name: 'Gus'}), (m:P {name: 'Mia'}) INSERT (a)-[:KNOWS]->(g), (a)-[:KNOWS]->(m)"
+      - "MATCH (g:P {name: 'Gus'}), (m:P {name: 'Mia'}), (v:P {name: 'Vincent'}) INSERT (g)-[:KNOWS]->(v), (m)-[:KNOWS]->(v)"
+      - "MATCH (j:P {name: 'Jules'}), (g:P {name: 'Gus'}) INSERT (j)-[:KNOWS]->(g)"
+    query: "MATCH (p) OPTIONAL MATCH (p)-[:LIVES_IN]->(t) MATCH (p)-[:KNOWS]->()-[:KNOWS]->() RETURN count(t) AS c, count(*) AS paths"
+    expect:
+      rows:
+        - [2, 3]

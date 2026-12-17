@@ -57,11 +57,16 @@ impl Open {
                 // Cut what no commit finished before the writer goes on.
                 replayed.end.cut_torn_tail()?;
                 last = last.max(replayed.last_epoch);
+                // The change log's timestamps go on past what the log reserved.
+                #[cfg(feature = "cdc")]
+                if let Some(floor) = replayed.clock {
+                    self.cdc_log.clock().update(floor);
+                }
                 (header.database_id, replayed.end.end_lsn)
             }
         };
         self.transaction_manager.sync_epoch(last);
-        self.open_wal_at(&dir, database_id, &keys, start_lsn)?;
+        self.open_wal_at(&dir, database_id, &keys, start_lsn, false)?;
         *self.backend_wal_lock.lock() = Some(lock);
         Ok(())
     }

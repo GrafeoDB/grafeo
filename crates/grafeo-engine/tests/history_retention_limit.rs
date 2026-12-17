@@ -232,6 +232,26 @@ mod reopen {
         db.close().unwrap();
     }
 
+    /// A lower limit at a reopen drops the oldest history also when no read loads it: the next
+    /// checkpoint writes none of it, so a reopen without the limit answers as the limit left it.
+    #[test]
+    fn a_lower_limit_at_a_reopen_drops_the_oldest_history_without_a_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unread.grafeo");
+        let (db, start) = created(&path, None);
+        let epochs: Vec<EpochId> = (0..40).map(|round| set_bio(&db, round, 64 * KIB)).collect();
+        db.close().unwrap();
+        let db = persistent(&path, Some(1 << 20));
+        db.execute("INSERT (:City {name: 'Utrecht'})").unwrap();
+        db.wal_checkpoint().unwrap();
+        db.close().unwrap();
+        let db = persistent(&path, None);
+        assert_not_retained(bio_at(&db, start), "the first epoch");
+        assert_not_retained(bio_at(&db, epochs[20]), "twenty values since");
+        assert_eq!(bio_at(&db, epochs[29]), Ok(bio(29, 64 * KIB)));
+        db.close().unwrap();
+    }
+
     /// A higher limit at a reopen brings nothing back.
     #[test]
     fn a_higher_limit_at_a_reopen_brings_nothing_back() {

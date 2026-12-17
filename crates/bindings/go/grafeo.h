@@ -190,7 +190,10 @@ GrafeoDatabase* grafeo_open_with_options(const char* path, const GrafeoOptions* 
 
 /* ---- Change Data Capture ------------------------------------------------- */
 
-/* Stores the setting with the database (an in-memory one keeps it while open). */
+/* Stores the setting with the database (an in-memory one keeps it while open).
+ * Stored on, it keeps the WAL for the durable change feed, which only the Rust
+ * API reads in 0.6.4, up to the retention limit (1 GiB by default): <path>.wal
+ * stays after grafeo_close. Turned off, that WAL goes at the next checkpoint. */
 GrafeoStatus grafeo_set_cdc(GrafeoDatabase* db, bool enabled);
 /* No error return: see "Error handling" above (closed: no change, false). */
 GRAFEO_DEPRECATED("changes the setting for this open only; use grafeo_set_cdc, which stores it and returns a status; removed in 0.7.0")
@@ -223,7 +226,8 @@ GrafeoResult* grafeo_execute_language(GrafeoDatabase* db, const char* language, 
 /* The rows as a JSON array of objects. Values JSON has no literal for are tagged
  * objects, each tag the object's only key, both here and in params and properties
  * JSON: {"$timestamp_us": 1700000000000000}, {"$date": "2024-01-15"}, {"$time": ...},
- * {"$duration": ...}, {"$zoned_datetime": ...}, {"$decimal": "1.50"}, and an RDF term
+ * {"$duration": ...}, {"$zoned_datetime": ...}, {"$decimal": "1.50"}, a point
+ * {"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676}}, and an RDF term
  * {"$term": {"type": "uri" | "bnode" | "literal", "value": ...}}, a literal with
  * "xml:lang" (a lowercase language tag) or "datatype" (any but xsd:string). A tagged
  * object with other keys, or one whose content does not read, is a map. */
@@ -514,8 +518,12 @@ char*        grafeo_info(GrafeoDatabase* db);
 char*        grafeo_memory_usage_json(GrafeoDatabase* db);
 /* What the open had to say, as a JSON list of {code, message, context}:
    MEMORY_LIMIT_PASSED (reads work, writes that need memory fail with
-   GRAFEO-S001), MEMORY_DETECTION_FALLBACK, GRAPH_TYPE_NOT_BOUND. Free with
-   grafeo_free_string. */
+   GRAFEO-S001), MEMORY_DETECTION_FALLBACK, GRAPH_TYPE_NOT_BOUND,
+   DELETED_EDGES_LEFT_OUT (a file of 0.6.3 or earlier held deleted edges in
+   part, and the open repaired them), DAMAGED_STATISTICS (counts or value
+   ranges in the file are damaged; the data is whole), UNREADABLE_CURSOR (a
+   salvaging open could not read a cursor of the WAL; the log moved past
+   it). Free with grafeo_free_string. */
 char*        grafeo_open_warnings(GrafeoDatabase* db);
 /* Needs the `storage` feature (in the default and `full` builds). */
 GrafeoStatus grafeo_save(GrafeoDatabase* db, const char* path);

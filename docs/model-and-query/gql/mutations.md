@@ -52,6 +52,19 @@ MATCH (p:Person)
 SET p.displayName = p.firstName + ' ' + p.lastName
 ```
 
+A property holds a value, never a node, an edge or a path, nor a list or a map with one in it. Writing one (`SET p.friend = q`, `INSERT (:Team {members: collect(q)})`) raises an invalid value type error (`22G12`), and the statement writes nothing. Create an edge to point at a node, or store ids:
+
+```sql
+-- Store the id of a node
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q:Person {name: 'Gus'})
+SET p.friendId = id(q)
+
+-- Store the ids of a list of nodes
+MATCH (p:Person {name: 'Alix'})-[:KNOWS]->(q)
+WITH p, collect(q) AS friends
+SET p.friendIds = [x IN friends | id(x)]
+```
+
 ## Removing Properties
 
 ```sql
@@ -118,7 +131,14 @@ NODETACH DELETE p
 -- DETACH DELETE: delete the node and all its connected edges
 MATCH (p:Person {name: 'Alix'})
 DETACH DELETE p
+
+-- The edges may go in the same DELETE, in any order
+MATCH (p:Person {name: 'Alix'})-[r]-()
+DELETE p, r
 ```
+
+The check comes at the end of the `DELETE` clause (since 0.6.4): a node is refused only for an edge that no row of the
+clause names. `DELETE p DELETE r` is two clauses, so the first one still refuses `p`.
 
 !!! tip
     Use `DELETE` (without DETACH) when you want to ensure no edges are accidentally removed. The query will fail if the node still has connections, giving you a chance to handle them explicitly.

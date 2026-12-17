@@ -276,35 +276,36 @@ fn an_optional_named_multi_hop_path_is_null_without_a_match() {
     );
 }
 
-/// A questioned edge (`->?`) that matches nothing leaves its hop out of the
-/// path, and a path mode then checks the hops that are there.
+/// A path without its questioned edge (`->?`) is the path of the hops that are
+/// there, beside the path with the edge (ISO/IEC 39075:2024 22.3 GR 3 d)
+/// iii)), and a path mode checks each of them.
 #[test]
-fn a_missing_questioned_hop_is_left_out_of_the_path() {
+fn a_path_without_its_questioned_hop_is_the_path_of_the_others() {
     let db = people();
     assert_gql(
         &db,
         "MATCH p = (a:Person {name: 'Gus'})-[:KNOWS]->(b)-[:KNOWS]->?(c) \
          RETURN [n IN nodes(p) | n.name], length(p)",
-        &[&["[Gus, Vincent, Mia]", "2"]],
+        &[&["[Gus, Vincent, Mia]", "2"], &["[Gus, Vincent]", "1"]],
     );
     assert_gql(
         &db,
         "MATCH p = (a:Person {name: 'Vincent'})-[:KNOWS]->(b)-[:KNOWS]->?(c) \
          RETURN [n IN nodes(p) | n.name], length(p), c.name",
-        &[&["[Vincent, Mia]", "1", "null"]],
+        &[&["[Vincent, Mia]", "1", "Mia"]],
     );
     assert_gql(
         &db,
         "MATCH TRAIL (a:Person {name: 'Vincent'})-[:KNOWS]->(b)-[:KNOWS]->?(c) \
          RETURN b.name, c.name",
-        &[&["Mia", "null"]],
+        &[&["Mia", "Mia"]],
     );
-    // Two questioned edges that both match nothing bind no edge twice
+    // Two questioned edges, neither of them there, bind no edge twice
     assert_gql(
         &db,
         "MATCH DIFFERENT EDGES (a:Person {name: 'Mia'})-[:KNOWS]->?(b), (a)-[:KNOWS]->?(c) \
          RETURN a.name, b.name, c.name",
-        &[&["Mia", "null", "null"]],
+        &[&["Mia", "Mia", "Mia"]],
     );
 }
 

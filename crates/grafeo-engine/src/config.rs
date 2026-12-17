@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Encryption-at-rest configuration.
@@ -258,6 +259,50 @@ pub enum SpillLimit {
     Unlimited,
 }
 
+/// How many bytes deleted rows may hold before a commit reclaims them (see
+/// [`Config::with_reclaim_limit`]).
+///
+/// A delete takes a row out of every reader's view at its commit; the row's
+/// values, labels, edges and index entries wait for a reclamation. Once they
+/// hold more than half of this, a file database with automatic checkpoints
+/// reclaims them in the background, and any other a few thousand rows at a time
+/// at a commit. A commit reclaims them all once they hold more than this, and
+/// so do every checkpoint, [`GrafeoDB::gc`](crate::GrafeoDB::gc) and
+/// [`GrafeoDB::compact`](crate::GrafeoDB::compact). Results never depend on
+/// when that happens. Per open, never stored in the database file.
+///
+/// # Examples
+///
+/// ```
+/// use grafeo_engine::{Config, ReclaimLimit};
+///
+/// assert_eq!(Config::in_memory().reclaim_limit(), ReclaimLimit::Default);
+/// assert_eq!(
+///     Config::in_memory().with_reclaim_limit(8 << 20).reclaim_limit(),
+///     ReclaimLimit::Bytes(8 << 20)
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ReclaimLimit {
+    /// A sixteenth of the memory limit, at least 4 MiB and at most 64 MiB.
+    #[default]
+    Default,
+    /// At most this many bytes; 0 reclaims at every commit's collect.
+    Bytes(usize),
+}
+
+/// The bound in force for `limit` under a memory limit of `budget` bytes:
+/// never above the budget.
+pub(crate) fn reclaim_bound(limit: ReclaimLimit, budget: usize) -> usize {
+    const MIB: usize = 1 << 20;
+    let bound = match limit {
+        ReclaimLimit::Default => (budget / 16).clamp(4 * MIB, 64 * MIB),
+        ReclaimLimit::Bytes(bytes) => bytes,
+    };
+    bound.min(budget)
+}
+
 /// The bound of the plan cache in bytes (see
 /// [`Config::with_plan_cache_limit`]).
 ///
@@ -460,13 +505,21 @@ pub enum ConfigError {
     ZeroHistoryRetentionLimit,
     /// Change data capture is stored on (or turned on) for a database
     /// without a WAL: the setting keeps the WAL from its cursor, and nothing
-    /// would log the commits of that open. Raised by a
+    /// would log its durable feed for that open. Raised by a
     /// writable open without the WAL while the setting is stored on, and by
     /// `GrafeoDB::set_cdc(true)` without a WAL.
     CdcWithoutWal,
     /// `GrafeoDB::set_cdc` on a database on a store of its own (`with_store`),
     /// which has no file to store the setting in.
     CdcWithoutFile,
+    /// A procedure registered with [`Config::with_procedure`] breaks a rule
+    /// of registration: its name, and the rule.
+    RegisteredProcedure {
+        /// The procedure's name.
+        name: String,
+        /// The rule it breaks.
+        rule: String,
+    },
 }
 
 /// Whether a section of `section_type` can be moved to disk: whether its
@@ -577,15 +630,18 @@ impl fmt::Display for ConfigError {
             }
             Self::CdcWithoutWal => write!(
                 f,
-                "change data capture stored with a database keeps its WAL from a cursor, \
-                 and this open has no WAL: open it with the WAL, open it read-only, or \
-                 turn CDC off from an open with the WAL"
+                "change data capture stored with a database keeps a durable feed, which \
+                 only the WAL logs, and this open has no WAL: open it with the WAL, open it \
+                 read-only, or turn CDC off from an open with the WAL"
             ),
             Self::CdcWithoutFile => write!(
                 f,
                 "a database on a store of its own has no file to store the change data \
                  capture setting in: turn capture on for an open with Config::with_cdc()"
             ),
+            Self::RegisteredProcedure { name, rule } => {
+                write!(f, "the registered procedure '{name}' is refused: {rule}")
+            }
         }
     }
 }
@@ -985,6 +1041,10 @@ pub struct Config {
     /// [`with_unlimited_spill`](Self::with_unlimited_spill)): per open, never stored.
     spill_limit: SpillLimit,
 
+    /// How many bytes deleted rows may hold before a commit reclaims them
+    /// ([`with_reclaim_limit`](Self::with_reclaim_limit)): per open, never stored.
+    reclaim_limit: ReclaimLimit,
+
     /// The memory one query's operators may hold
     /// ([`with_query_memory_limit`](Self::with_query_memory_limit)): per open, never stored.
     query_memory_limit: Option<usize>,
@@ -1019,6 +1079,10 @@ pub struct Config {
     /// The plan cache's bound ([`with_plan_cache_limit`](Self::with_plan_cache_limit)): per
     /// open, never stored.
     plan_cache_limit: PlanCacheLimit,
+
+    /// The procedures registered for `CALL` ([`with_procedure`](Self::with_procedure)): per
+    /// open, never stored.
+    procedures: crate::procedures::RegisteredProcedures,
 }
 
 /// The settings of a [`Config`] a database file can store, as a set: a
@@ -1160,6 +1224,7 @@ impl Default for Config {
             memory_fraction: None,
             memory_fraction_bytes: None,
             spill_limit: SpillLimit::Default,
+            reclaim_limit: ReclaimLimit::Default,
             query_memory_limit: None,
             path_search_budget: None,
             path_expansion_limit: DEFAULT_PATH_EXPANSION_LIMIT,
@@ -1168,6 +1233,7 @@ impl Default for Config {
             snapshot_retention_limit: None,
             history_retention_limit: None,
             plan_cache_limit: PlanCacheLimit::Default,
+            procedures: crate::procedures::RegisteredProcedures::default(),
             spill_path: None,
             threads: num_cpus::get(),
             wal_enabled: true,
@@ -1444,6 +1510,11 @@ impl Config {
     /// `<file>.wal.damaged-<n>`). A torn tail, the end of a write a crash
     /// cut off, is never damage: every open cuts it.
     ///
+    /// The next backup must be a full one (an incremental one fails with
+    /// `GRAFEO-S005`), and a durable change feed starts again (its next read
+    /// fails with `GRAFEO-S006`): both may have given commits the salvage
+    /// left out.
+    ///
     /// For this open only: the database file does not store it.
     #[must_use]
     pub fn with_wal_salvage(mut self) -> Self {
@@ -1513,6 +1584,16 @@ impl Config {
         self
     }
 
+    /// Lets deleted rows hold at most `bytes` before a commit reclaims them
+    /// (see [`ReclaimLimit`]); 0 reclaims at every commit's collect. The
+    /// bound in force is never above the memory limit. Per open, never
+    /// stored.
+    #[must_use]
+    pub fn with_reclaim_limit(mut self, bytes: usize) -> Self {
+        self.reclaim_limit = ReclaimLimit::Bytes(bytes);
+        self
+    }
+
     /// Lifts the cap of what the open spills (see [`SpillLimit`]): the room
     /// the database keeps for its next checkpoint still bounds. Per open,
     /// never stored. Of this and [`with_spill_limit`](Self::with_spill_limit),
@@ -1553,6 +1634,80 @@ impl Config {
     #[must_use]
     pub fn with_plan_cache_limit(mut self, bytes: usize) -> Self {
         self.plan_cache_limit = PlanCacheLimit::Bytes(bytes);
+        self
+    }
+
+    /// Registers `procedure`, which `CALL` then calls by its whole name
+    /// (`CALL myapp.score(...)`) in every query language, for every database
+    /// opened with this configuration (or a clone of it).
+    ///
+    /// The set is fixed for as long as the database is open. An open checks
+    /// it with the rest of the configuration (see [`validate`](Self::validate)),
+    /// and fails with an error that names the rule
+    /// for a name without a namespace of its own (`score`), with a part that
+    /// is no identifier (`my-app.score`), in a built-in namespace (`grafeo`,
+    /// `db` or `search`, in any case and in every build), registered twice or
+    /// the same as another but for case, and for a procedure that declares it
+    /// writes the graph: a registered procedure only reads it. An open of a
+    /// database file that holds a stored procedure (`CREATE PROCEDURE`) of a
+    /// registered name fails too, until the stored one is renamed or dropped.
+    /// `CREATE PROCEDURE` and `DROP PROCEDURE` refuse a registered name.
+    ///
+    /// `CALL grafeo.procedures()` lists a registered procedure with the
+    /// built-in ones. Per open, never stored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use grafeo_adapters::plugins::{AlgorithmResult, ParameterDef, Prepared};
+    /// use grafeo_common::types::Value;
+    /// use grafeo_common::utils::error::Result;
+    /// use grafeo_engine::procedures::{ExternalAccess, GraphAccess, Procedure, ProcedureContext};
+    /// use grafeo_engine::{Config, GrafeoDB};
+    ///
+    /// struct Answer;
+    ///
+    /// impl Procedure for Answer {
+    ///     fn name(&self) -> &str {
+    ///         "myapp.answer"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "The answer"
+    ///     }
+    ///     fn parameters(&self) -> &[ParameterDef] {
+    ///         &[]
+    ///     }
+    ///     fn external_access(&self) -> ExternalAccess {
+    ///         ExternalAccess::None
+    ///     }
+    ///     fn graph_access(&self) -> GraphAccess {
+    ///         GraphAccess::Reads
+    ///     }
+    ///     fn output_columns(&self) -> Vec<String> {
+    ///         vec!["answer".into()]
+    ///     }
+    ///     fn compute(&self, _: &ProcedureContext<'_>, _: &Prepared) -> Result<AlgorithmResult> {
+    ///         let mut result = AlgorithmResult::new(self.output_columns());
+    ///         result.add_row(vec![Value::Int64(42)]);
+    ///         Ok(result)
+    ///     }
+    /// }
+    ///
+    /// let db = GrafeoDB::with_config(Config::in_memory().with_procedure(Arc::new(Answer)))?;
+    /// let result = db.execute("CALL myapp.answer() YIELD answer RETURN answer")?;
+    /// assert_eq!(result.rows()[0][0], Value::Int64(42));
+    /// # Ok::<(), grafeo_common::utils::error::Error>(())
+    /// ```
+    ///
+    /// # Stability: Experimental
+    ///
+    /// The registration and the [`Procedure`](crate::procedures::Procedure)
+    /// trait a registered procedure implements may change in a 0.6.x release.
+    #[must_use]
+    pub fn with_procedure(mut self, procedure: Arc<dyn crate::procedures::Procedure>) -> Self {
+        self.procedures.push(procedure);
         self
     }
 
@@ -1926,7 +2081,9 @@ impl Config {
     ///
     /// The same limit holds for the WAL a change data capture cursor keeps
     /// (see [`GrafeoDB::set_cdc`](crate::GrafeoDB::set_cdc)): past it the
-    /// oldest segments go, with a warning once.
+    /// oldest segments go, with a warning once, and the change feed fails
+    /// with `GRAFEO-S006`
+    /// ([`ErrorCode::CdcFeedTruncated`](grafeo_common::utils::error::ErrorCode::CdcFeedTruncated)).
     #[must_use]
     pub fn with_wal_retention_limit(mut self, bytes: u64) -> Self {
         self.wal_retention_limit = bytes;
@@ -2048,6 +2205,13 @@ impl Config {
         self.spill_limit
     }
 
+    /// How many bytes deleted rows may hold before a commit reclaims them
+    /// (see [`ReclaimLimit`]).
+    #[must_use]
+    pub fn reclaim_limit(&self) -> ReclaimLimit {
+        self.reclaim_limit
+    }
+
     /// The memory one query's operators may hold; `None` for the memory
     /// limit.
     #[must_use]
@@ -2059,6 +2223,12 @@ impl Config {
     #[must_use]
     pub fn plan_cache_limit(&self) -> PlanCacheLimit {
         self.plan_cache_limit
+    }
+
+    /// The procedures registered for `CALL` (see [`with_procedure`](Self::with_procedure)).
+    #[must_use]
+    pub fn procedures(&self) -> &crate::procedures::RegisteredProcedures {
+        &self.procedures
     }
 
     /// The number of worker threads, which has no effect.
@@ -2292,6 +2462,7 @@ impl Config {
     ///
     /// Returns [`ConfigError`] if any setting is invalid.
     pub fn validate(&self) -> std::result::Result<(), ConfigError> {
+        self.procedures.check()?;
         if let Some(limit) = self.memory_limit
             && limit == 0
         {
@@ -3056,6 +3227,7 @@ mod tests {
         );
         let config = config
             .with_spill_limit(88 << 20)
+            .with_reclaim_limit(7 << 20)
             .with_query_memory_limit(19 << 20)
             .with_path_search_budget(3 << 20)
             .with_path_expansion_limit(4_000)
@@ -3128,8 +3300,16 @@ mod tests {
             snapshot_retention_limit,
             history_retention_limit,
             plan_cache_limit,
+            reclaim_limit,
+            // What `with_procedure` registers: see the registered procedures tests.
+            procedures: _,
         } = config;
 
+        assert_eq!(
+            reclaim_limit,
+            ReclaimLimit::Bytes(7 << 20),
+            "with_reclaim_limit sets the limit"
+        );
         assert_eq!(
             spill_limit,
             SpillLimit::Bytes(88 << 20),

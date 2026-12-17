@@ -12,6 +12,7 @@
 //! | `dict` | `Map` | Keys must be strings |
 //! | `bytes` | `Bytes` | |
 //! | `datetime` | `Timestamp` | Naive values are UTC; returned as naive UTC |
+//! | `grafeo.Point` | `Point` | |
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -361,6 +362,10 @@ impl PyValue {
             return Ok(value);
         }
 
+        if let Some(value) = crate::point::value_of(obj) {
+            return Ok(value);
+        }
+
         // Handle datetime. Naive datetimes are UTC, the same convention used
         // when timestamps are returned, so values round-trip on any machine.
         // An aware one keeps its UTC offset, as a zoned datetime.
@@ -490,6 +495,7 @@ impl PyValue {
                 Err(_) => grafeo_temporal(py, value)?,
             },
             Value::Duration(_) => grafeo_temporal(py, value)?,
+            Value::Point(point) => crate::point::PyGrafeoPoint(*point).into_py_any(py)?,
             Value::Vector(v) => {
                 // Convert vector to Python list of floats
                 let py_floats: Vec<f32> = v.iter().copied().collect();
@@ -646,8 +652,9 @@ fn time_value(obj: &Bound<'_, PyAny>) -> PyGrafeoResult<Value> {
 
 /// A value as a dataframe column built without pyarrow holds it: a duration
 /// as `{"months", "days", "nanos"}` at any depth, as the Arrow export's
-/// struct reads in pyarrow and polars, and every other value as a row gives
-/// it, so a dataframe has the same values with or without pyarrow.
+/// struct reads in pyarrow and polars, a point as its text, as that export
+/// writes it, and every other value as a row gives it, so a dataframe has the
+/// same values with or without pyarrow.
 pub(crate) fn dataframe_value(value: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
     use pyo3::conversion::IntoPyObjectExt;
     match value {
@@ -658,6 +665,7 @@ pub(crate) fn dataframe_value(value: &Value, py: Python<'_>) -> PyResult<Py<PyAn
             dict.set_item("nanos", d.nanos())?;
             dict.into_py_any(py)
         }
+        Value::Point(point) => point.to_string().into_py_any(py),
         Value::List(items) => {
             let items = items
                 .iter()

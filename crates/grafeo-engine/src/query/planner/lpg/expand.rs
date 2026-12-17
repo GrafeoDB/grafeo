@@ -229,7 +229,9 @@ impl super::Planner {
         // the path's edges. The variable a translator adds for an anonymous
         // edge with a property map gets one too: that map is checked over
         // the path's edges, never on this column.
-        let binds_edge_list = is_variable_length && expand.edge_variable.is_some();
+        // A questioned edge (`->?`) has none: its column holds the edge, or
+        // null for the path without one.
+        let binds_edge_list = !expand.binds_one_edge() && expand.edge_variable.is_some();
 
         let operator: Box<dyn Operator> = if is_variable_length || needs_path_details {
             // Use VariableLengthExpandOperator for multi-hop paths or named paths
@@ -315,7 +317,7 @@ impl super::Planner {
                 let predicate =
                     LogicalExpression::conjunction(predicates).expect("at least one condition");
                 let predicate = grafeo_core::execution::operators::ExpressionPredicate::new(
-                    self.convert_expression(&predicate)?,
+                    self.convert_predicate(&predicate)?,
                     variable_columns,
                     Arc::clone(&self.store),
                     self.read_view(),
@@ -367,13 +369,12 @@ impl super::Planner {
         // Generate edge column name and register for EdgeResolve in RETURN
         let edge_col_name = self.register_edge_column(&expand.edge_variable);
         if binds_edge_list {
-            self.edge_columns.borrow_mut().remove(&edge_col_name);
-            self.entity_list_columns.borrow_mut().insert(
-                edge_col_name.clone(),
-                grafeo_core::execution::operators::EntityValue::Edges,
+            self.set_column_entity(
+                &edge_col_name,
+                Some(grafeo_core::execution::operators::EntityValue::Edges),
             );
         }
-        if is_variable_length {
+        if !expand.binds_one_edge() {
             self.group_list_variables
                 .borrow_mut()
                 .insert(edge_col_name.clone());
@@ -388,9 +389,9 @@ impl super::Planner {
             let nodes_col = format!("_path_nodes_{}", path_alias);
             let edges_col = format!("_path_edges_{}", path_alias);
             // Mark as scalar so plan_return uses Column pass-through, not NodeResolve
-            self.scalar_columns.borrow_mut().insert(length_col.clone());
-            self.scalar_columns.borrow_mut().insert(nodes_col.clone());
-            self.scalar_columns.borrow_mut().insert(edges_col.clone());
+            self.set_column_entity(&length_col, None);
+            self.set_column_entity(&nodes_col, None);
+            self.set_column_entity(&edges_col, None);
             // The path alias itself holds a Value::Path of node and edge ids,
             // which RETURN gives as nodes and edges.
             self.set_column_entity(

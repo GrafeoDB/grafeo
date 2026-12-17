@@ -158,7 +158,8 @@ impl SessionInner {
     /// It binds the plan with the values filled in first, as a statement
     /// with literal values is bound, so a call fails as it would with the
     /// literals, and with the same error. Then, unless the binder answers by
-    /// a value (a WITH or RETURN item that is a parameter alone, see
+    /// a value (a WITH or RETURN item that is a parameter alone, a pattern's
+    /// node or edge taken from a parameter, see
     /// [`Binder::binds_by_value`]), it optimizes the plan with its parameters
     /// in once and caches it as the statement's prepared plan, which every
     /// later call fills with its own values (`Session::fill_prepared`): no value is
@@ -711,13 +712,16 @@ mod tests {
         }
     }
 
-    /// The aggregate at the top of `plan`, under its RETURN.
+    /// The aggregate at the top of `plan`, under its RETURN, or the root itself when the RETURN
+    /// gave its aggregates as they are (the optimizer drops that one).
     fn aggregate_of(plan: &crate::query::plan::LogicalPlan) -> &crate::query::plan::AggregateOp {
-        let crate::query::plan::LogicalOperator::Return(ret) = &plan.root else {
-            panic!("expected a RETURN: {:?}", plan.root);
+        use crate::query::plan::LogicalOperator;
+        let top = match &plan.root {
+            LogicalOperator::Return(ret) => ret.input.as_ref(),
+            other => other,
         };
-        let crate::query::plan::LogicalOperator::Aggregate(agg) = ret.input.as_ref() else {
-            panic!("expected an aggregate: {:?}", ret.input);
+        let LogicalOperator::Aggregate(agg) = top else {
+            panic!("expected an aggregate: {top:?}");
         };
         agg
     }

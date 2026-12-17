@@ -239,7 +239,9 @@ mod tests {
         index.insert(n1, "rust graph database engine");
         index.insert(n2, "python web framework");
         index.insert(n3, "rust systems programming language");
-        store.add_text_index("Doc", "body", Arc::new(RwLock::new(index)));
+        store
+            .add_text_index("Doc", "body", Arc::new(RwLock::new(index)))
+            .unwrap();
 
         store
     }

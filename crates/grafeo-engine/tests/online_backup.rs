@@ -240,12 +240,13 @@ fn a_copy_leaves_the_next_checkpoint_incremental() {
     db.wal_checkpoint().unwrap();
     let incremental = db.file_manager().unwrap().last_checkpoint_stats().unwrap();
     assert_eq!(
-        incremental.chunks_written, 2,
-        "the city chunk of the second row group and the metadata: {incremental:?}"
+        incremental.chunks_written, 5,
+        "the city chunk of the second row group, the three streams and the metadata: \
+         {incremental:?}"
     );
     assert_eq!(
         incremental.chunks_reused,
-        full.chunks_written + full.chunks_reused - 2
+        full.chunks_written + full.chunks_reused - 5
     );
     let epoch = db.current_epoch();
     db.close().unwrap();

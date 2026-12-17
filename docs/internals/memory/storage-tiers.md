@@ -16,8 +16,8 @@ Grafeo's section data (LPG store, RDF store, vector indexes, ring index, etc.) l
 | Tier | Where the data lives | When |
 | ---- | -------------------- | ---- |
 | `InMemory` | Heap (Rust `Arc`s, `Vec`s, `HashMap`s) | Default for fresh inserts |
-| `OnDisk` | Memory-mapped file in the spill directory | After a spill |
-| `Uninitialized` | Section registered but holds no data yet | Right after database open with no inserts |
+| `OnDisk` | A spill file, or the database file itself | After a spill, or after an open that has not loaded the section yet |
+| `Uninitialized` | Section registered but holds no data anywhere | A new database before its first insert |
 
 Reads work the same in either tier. The on-disk path serves through the OS page cache; cold pages fault in lazily.
 
@@ -52,10 +52,12 @@ let db = GrafeoDB::with_config(config)?;
 | Override | Behavior |
 | -------- | -------- |
 | `Auto` | Default. Buffer manager decides based on pressure. |
-| `ForceDisk` | At database open, the matching section is spilled immediately. Subsequent reads serve from mmap. |
+| `ForceDisk` | At database open, the matching section is spilled immediately. Subsequent reads serve from mmap, and `reload_eligible` leaves the section on disk. |
 | `ForceRam` | This section is pinned in RAM. The buffer manager skips it in every spill path (pressure-driven, explicit `spill_all`, targeted `spill_consumer_by_name`). When pressure exceeds the budget and no other spillable consumers exist, allocations fail rather than spilling a ForceRam consumer. |
 
 `ForceDisk` is targeted: only the matching section is spilled, other sections are unaffected. Configure each section type that should start on disk; the rest follow the `Auto` policy. Only `CompactStore`, `VectorStore`, `TextIndex`, `RdfRing` and `PropertyIndex` can be moved to disk: `Config::validate` (and so the open) refuses `ForceDisk` for `Catalog`, `LpgStore`, `RdfStore`, `OverlayDeletions` and `TimeIndex`, and `set_stored_config` refuses to store it.
+
+`ForceDisk` on `VectorStore` moves the embeddings, not the index graph: the HNSW topology stays in memory. A database without a spill directory (an in-memory one, or a read-only open that could not create its directory in the system temp directory) keeps its embeddings in memory, and the open logs one warning.
 
 You can also pair the tier with a hard `max_ram` cap:
 

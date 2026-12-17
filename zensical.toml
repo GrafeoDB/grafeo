@@ -76,6 +76,7 @@ nav = [
       { "Numeric Functions" = "model-and-query/gql/functions-numeric.md" },
       { "Temporal Functions" = "model-and-query/gql/functions-temporal.md" },
       { "Element & Path Functions" = "model-and-query/gql/functions-element.md" },
+      { "Point Functions" = "model-and-query/gql/functions-spatial.md" },
       { "Type System" = "model-and-query/gql/types.md" },
       { "Schema & DDL" = "model-and-query/gql/schema.md" },
       { "Transactions & Sessions" = "model-and-query/gql/transactions.md" },

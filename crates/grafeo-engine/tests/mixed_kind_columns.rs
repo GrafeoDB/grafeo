@@ -3,8 +3,6 @@
 //! `+` of nodes and plain values) gives each row the type of the part it
 //! took: a node where the row took the node, the plain value where it took
 //! that. It gave every row plain values, so a node came back as its id.
-//! A mixed column that a WITH passes on still gives ids, until 0.7.0's entity
-//! values.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main mixed_kind_columns::
@@ -13,7 +11,6 @@
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
 use grafeo_common::types::{LogicalType, PropertyKey, Value};
-use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::database::QueryResult;
 use grafeo_engine::{Config, GrafeoDB};
 
@@ -234,20 +231,6 @@ fn edge(w: i64) -> String {
     format!("w={:?}", Value::Int64(w))
 }
 
-/// The id of the `A` node with `n`.
-fn id_of(db: &GrafeoDB, n: i64) -> i64 {
-    match run(
-        db,
-        "cypher",
-        &format!("MATCH (a:A {{n: {n}}}) RETURN id(a) AS i"),
-    )
-    .rows()[0][0]
-    {
-        Value::Int64(id) => id,
-        ref other => panic!("{other:?}"),
-    }
-}
-
 /// 200 rows that alternate between the node with n 1 and the row number.
 const ALTERNATING: &str = "MATCH (a:A {n: 1}) UNWIND range(1, 200) AS i \
                            RETURN i AS k, CASE WHEN i % 2 = 0 THEN a ELSE i END AS v";
@@ -404,8 +387,9 @@ fn more_forms_give_each_row_its_part() {
 
 /// A comparison of an item taken from a mixed list by a computed index
 /// compares the item, not its id, by each language's rule for a node against
-/// a number: `=` is false in both; `<` is null in Cypher (openCypher) and
-/// raises values not comparable (22G04) in GQL.
+/// a number: `=` is false in both; `<` is null in Cypher (openCypher) and, in
+/// GQL, true: a node is below every number (ISO/IEC 39075 19.3 General Rule 2
+/// with GA04).
 #[test]
 fn a_comparison_of_a_mixed_item_compares_the_item() {
     let db = three_edges();
@@ -419,27 +403,10 @@ fn a_comparison_of_a_mixed_item_compares_the_item() {
     let result = run(
         &db,
         "gql",
-        "MATCH (a:A {n: 3}) LET i = toInteger('0') RETURN [a, 1][i] = id(a) AS eq",
+        "MATCH (a:A {n: 3}) LET i = toInteger('0') \
+         RETURN [a, 1][i] = id(a) AS eq, [a, 1][i] < id(a) - 1 AS lt",
     );
-    assert_eq!(result.rows()[0], [Value::Bool(false)]);
-    let error = db
-        .execute("MATCH (a:A {n: 3}) LET i = toInteger('0') RETURN [a, 1][i] < id(a) + 1 AS lt")
-        .expect_err("GQL orders a node against a number");
-    assert_eq!(GqlStatus::from(&error).as_str(), "22G04", "{error}");
-}
-
-/// A strict expected failure that pins what happens instead: `observed`
-/// must be `wrong`, the outcome until `issue` fixes it. When it is `right`
-/// the test fails so the mark is removed, and so does any other outcome.
-fn xfail<T: PartialEq + std::fmt::Debug>(spec: &str, issue: &str, observed: T, right: T, wrong: T) {
-    assert_ne!(
-        observed, right,
-        "XPASS: {spec} ({issue}) holds now; remove the xfail"
-    );
-    assert_eq!(
-        observed, wrong,
-        "{spec} ({issue}): neither the known outcome nor the right one"
-    );
+    assert_eq!(result.rows()[0], [Value::Bool(false), Value::Bool(true)]);
 }
 
 /// A cell as its type and value say it: the type, then `map n=3` for a map
@@ -464,85 +431,59 @@ fn typed_cells(result: &QueryResult) -> Vec<String> {
     rows.into_iter().map(|(_, cell)| cell).collect()
 }
 
-/// The limits of 0.6.4, until 0.7.0's entity values: a mixed column that a
-/// WITH (also a WITH DISTINCT) passes on gives ids, so does a mixed CASE
-/// inside another, and an ORDER BY gives the nodes as maps of no node type
-/// (the sort keeps one type per column).
+/// A value taken from a mixed form keeps its kind wherever the query passes it
+/// on: through WITH (openCypher's Comparison2 [3]) and WITH DISTINCT, as a
+/// grouping key, and from a mixed form inside another.
 #[test]
-fn the_forms_left_for_entity_values_keep_their_known_outcome() {
+fn a_mixed_value_keeps_its_kind_wherever_it_is_passed_on() {
     let db = three_edges();
-    let (three, five) = (id_of(&db, 3), id_of(&db, 5));
-    let ids = vec![
-        format!("Any {}", int(1)),
-        format!("Any {}", int(three)),
-        format!("Any {}", int(five)),
-    ];
-    let typed = vec![
-        format!("Any {}", int(1)),
-        format!("Node map n={:?}", Value::Int64(3)),
-        format!("Node map n={:?}", Value::Int64(5)),
-    ];
+    let node = |n: i64| format!("Node map n={:?}", Value::Int64(n));
+    let one = format!("Any {}", int(1));
     for language in ["gql", "cypher"] {
-        xfail(
-            "openCypher: a value taken from a mixed form keeps its kind through WITH \
-             (Comparison2 [3])",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
+        for (query, second) in [
+            (
                 "MATCH (a:A) WITH a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
                  RETURN k, v",
-            )),
-            typed.clone(),
-            ids.clone(),
-        );
-        xfail(
-            "a value of a mixed column keeps its kind through WITH DISTINCT",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
+                node(3),
+            ),
+            (
                 "MATCH (a:A) WITH DISTINCT a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
                  RETURN k, v",
-            )),
-            typed.clone(),
-            ids.clone(),
-        );
-        xfail(
-            "a value of a mixed RETURN column keeps its type through ORDER BY",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
-                "MATCH (a:A) RETURN a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
-                 ORDER BY k DESC",
-            )),
-            typed.clone(),
-            vec![
-                format!("Any {}", int(1)),
-                format!("Any map n={:?}", Value::Int64(3)),
-                format!("Any map n={:?}", Value::Int64(5)),
-            ],
-        );
-        xfail(
-            "a mixed form inside another gives each row its part",
-            "fix in 0.7.0",
-            typed_cells(&run(
-                &db,
-                language,
+                node(3),
+            ),
+            (
+                "MATCH (a:A) RETURN min(a.n) AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v",
+                node(3),
+            ),
+            (
                 "MATCH (a:A) RETURN a.n AS k, \
                  CASE WHEN a.n > 2 THEN CASE WHEN a.n > 4 THEN a ELSE 0 END ELSE a.n END AS v",
-            )),
-            vec![
-                format!("Any {}", int(1)),
                 format!("Any {}", int(0)),
-                format!("Node map n={:?}", Value::Int64(5)),
-            ],
-            vec![
-                format!("Any {}", int(1)),
-                format!("Any {}", int(0)),
-                format!("Any {}", int(five)),
-            ],
+            ),
+        ] {
+            assert_eq!(
+                typed_cells(&run(&db, language, query)),
+                [one.clone(), second, node(5)],
+                "{language}: {query}"
+            );
+        }
+    }
+}
+
+/// An ORDER BY keeps each row's type: the sort runs on references, and RETURN
+/// makes the records of the sorted rows.
+#[test]
+fn an_order_by_of_a_mixed_column_keeps_the_rows_types() {
+    let db = three_edges();
+    let mut expected = vec![format!("Any {}", int(1))];
+    expected.extend([3, 5].map(|n| format!("Node map n={:?}", Value::Int64(n))));
+    for language in ["gql", "cypher"] {
+        let query = "MATCH (a:A) RETURN a.n AS k, CASE WHEN a.n > 2 THEN a ELSE a.n END AS v \
+                     ORDER BY k DESC";
+        assert_eq!(
+            typed_cells(&run(&db, language, query)),
+            expected,
+            "{language}"
         );
     }
 }

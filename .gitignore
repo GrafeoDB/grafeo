@@ -49,6 +49,7 @@ node_modules/
 package-lock.json
 !crates/bindings/node/package-lock.json
 !tests/spec/runners/wasm/package-lock.json
+!/package-lock.json
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

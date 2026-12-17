@@ -136,6 +136,29 @@ enum AfterSchemaChange {
     Nothing,
     /// Leaves the schema of this name, dropped, if it is the session's.
     LeaveSchema(String),
+    /// Converts the lists that the builds of the new vector indexes on `label`
+    /// met, on these properties: they were written after the conversion before.
+    #[cfg(feature = "vector-index")]
+    ConvertLists {
+        /// The indexes' label.
+        label: String,
+        /// Their properties.
+        properties: Vec<String>,
+    },
+}
+
+#[cfg(feature = "gql")]
+impl AfterSchemaChange {
+    /// The conversion of the lists on `label` and `properties`: nothing when
+    /// no build met a list.
+    fn convert_lists(label: String, properties: Vec<String>) -> Self {
+        #[cfg(feature = "vector-index")]
+        if !properties.is_empty() {
+            return Self::ConvertLists { label, properties };
+        }
+        let _ = (label, properties);
+        Self::Nothing
+    }
 }
 
 /// What `DROP INDEX` did with one definition of the name in the active graph.
@@ -457,6 +480,9 @@ pub(crate) struct SessionConfig {
             std::collections::HashMap<String, Arc<grafeo_core::graph::GraphProjection>>,
         >,
     >,
+    /// The procedures registered on the database's configuration.
+    #[cfg(query_language)]
+    pub procedures: crate::procedures::RegisteredProcedures,
 }
 
 /// Whether a session runs the statements that start or end a transaction
@@ -496,6 +522,9 @@ pub(crate) struct SessionInner {
     /// (`START TRANSACTION`, `COMMIT`, `ROLLBACK`) can manage transactions
     /// from within `execute(&self)`.
     current_transaction: parking_lot::Mutex<Option<TransactionId>>,
+    /// When the current transaction began, which openCypher's `transaction`
+    /// clocks (`date.transaction()`) read.
+    transaction_started: parking_lot::Mutex<grafeo_common::types::Timestamp>,
     /// Whether the current transaction is read-only (blocks mutations).
     read_only_tx: parking_lot::Mutex<bool>,
     /// Whether the database itself is read-only (set at open time, never changes).
@@ -625,6 +654,10 @@ pub(crate) struct SessionInner {
             std::collections::HashMap<String, Arc<grafeo_core::graph::GraphProjection>>,
         >,
     >,
+    /// The procedures registered on the database's configuration, which `CALL`
+    /// calls beside the built-in ones.
+    #[cfg(query_language)]
+    procedures: crate::procedures::RegisteredProcedures,
     /// The warning probe the tests set (see [`ProbeStage`]).
     #[cfg(feature = "testing-warning-probe")]
     warning_probe: parking_lot::Mutex<Option<ProbeStage>>,
@@ -682,6 +715,7 @@ impl SessionInner {
             #[cfg(feature = "gql")]
             slots: cfg.slots,
             current_transaction: parking_lot::Mutex::new(None),
+            transaction_started: parking_lot::Mutex::new(grafeo_common::types::Timestamp::now()),
             read_only_tx: parking_lot::Mutex::new(cfg.read_only),
             db_read_only: cfg.read_only,
             identity: Arc::new(cfg.identity),
@@ -743,6 +777,8 @@ impl SessionInner {
             tx_start_time: parking_lot::Mutex::new(None),
             #[cfg(lpg_language)]
             projections: cfg.projections,
+            #[cfg(query_language)]
+            procedures: cfg.procedures,
             #[cfg(feature = "testing-warning-probe")]
             warning_probe: parking_lot::Mutex::new(None),
         }
@@ -832,6 +868,12 @@ impl SessionInner {
         crate::transaction::CommitGuard<'a>,
         Option<crate::database::wal_log::Logged>,
     )> {
+        // A session that reports to change data capture reserves its
+        // commit's timestamps with its group, under the commit lock.
+        #[cfg(feature = "cdc")]
+        let clock = self.records_cdc.then(|| self.cdc_log.clock().as_ref());
+        #[cfg(not(feature = "cdc"))]
+        let clock = None;
         match (self.wal(), changes) {
             (Some(wal), Some(changes)) => crate::database::wal_log::write_commit(
                 wal,
@@ -840,6 +882,7 @@ impl SessionInner {
                 changes,
                 schema,
                 grafeo_common::storage::log_record::Origin::Transaction,
+                clock,
             ),
             _ => Ok((commit, None)),
         }
@@ -890,6 +933,7 @@ impl SessionInner {
             #[cfg(feature = "gql")]
             slots: cfg.slots,
             current_transaction: parking_lot::Mutex::new(None),
+            transaction_started: parking_lot::Mutex::new(grafeo_common::types::Timestamp::now()),
             read_only_tx: parking_lot::Mutex::new(cfg.read_only),
             db_read_only: cfg.read_only,
             identity: Arc::new(cfg.identity),
@@ -951,6 +995,8 @@ impl SessionInner {
             tx_start_time: parking_lot::Mutex::new(None),
             #[cfg(lpg_language)]
             projections: cfg.projections,
+            #[cfg(query_language)]
+            procedures: cfg.procedures,
             #[cfg(feature = "testing-warning-probe")]
             warning_probe: parking_lot::Mutex::new(None),
         })
@@ -2428,6 +2474,15 @@ impl SessionInner {
                     *current = None;
                 }
             }
+            #[cfg(feature = "vector-index")]
+            AfterSchemaChange::ConvertLists { label, properties } => {
+                for property in &properties {
+                    self.convert_vector_lists_on(&label, property, None)
+                        .map_err(|error| {
+                            crate::database::index::lists_left_to_a_rebuild(error, &label, property)
+                        })?;
+                }
+            }
         }
         // The cached plans are made again where the change commits: at once
         // outside a transaction (`commit_standalone`), at the transaction's
@@ -2805,7 +2860,7 @@ impl SessionInner {
                     }
                     return Err(semantic(format!("Index '{}' already exists", stmt.name)));
                 }
-                self.vector_index_change(
+                let lists = self.vector_index_change(
                     change,
                     &stmt.node_label,
                     &stmt.property,
@@ -2821,10 +2876,14 @@ impl SessionInner {
                         kind: IndexNameKindRecord::Vector,
                     },
                 )));
-                done(QueryResult::status(format!(
-                    "Created vector index '{}'",
-                    stmt.name
-                )))
+                let result = QueryResult::status(format!("Created vector index '{}'", stmt.name));
+                Ok((
+                    result,
+                    AfterSchemaChange::convert_lists(
+                        stmt.node_label,
+                        lists.then_some(stmt.property).into_iter().collect(),
+                    ),
+                ))
             }
             SchemaStatement::DropNodeType { name, if_exists } => {
                 let effective_name = self.effective_type_key(&name);
@@ -2868,6 +2927,15 @@ impl SessionInner {
             }
             SchemaStatement::CreateIndex(stmt) => {
                 use grafeo_adapters::query::gql::ast::IndexKind;
+                // No ordered index exists yet (#715): refused before anything is made, so no
+                // hash index stands in for it. A file that declares one still opens.
+                if stmt.index_kind == IndexKind::BTree {
+                    return Err(grafeo_common::utils::error::Error::from(
+                        grafeo_common::utils::error::QueryError::unsupported(
+                            "USING BTREE: an ordered index is not available yet; create the index without USING for equality lookups",
+                        ),
+                    ));
+                }
                 // A name stands for one index definition, as `DROP INDEX`
                 // drops it; each graph may have that index.
                 if self.index_name_in_use(
@@ -2888,6 +2956,7 @@ impl SessionInner {
                     IndexKind::Text => ("text", IndexNameKindRecord::FullText),
                     IndexKind::Vector => ("vector", IndexNameKindRecord::Vector),
                 };
+                let mut lists = Vec::new();
                 for prop in &stmt.properties {
                     match stmt.index_kind {
                         IndexKind::Property | IndexKind::BTree => {
@@ -2908,13 +2977,17 @@ impl SessionInner {
                         IndexKind::Text => {
                             self.text_index_change(change, &stmt.label, prop, &stmt.options)?;
                         }
-                        IndexKind::Vector => self.vector_index_change(
-                            change,
-                            &stmt.label,
-                            prop,
-                            stmt.options.dimensions,
-                            stmt.options.metric.as_deref(),
-                        )?,
+                        IndexKind::Vector => {
+                            if self.vector_index_change(
+                                change,
+                                &stmt.label,
+                                prop,
+                                stmt.options.dimensions,
+                                stmt.options.metric.as_deref(),
+                            )? {
+                                lists.push(prop.clone());
+                            }
+                        }
                     }
                 }
                 // Each property's index by its name, for SHOW INDEXES and
@@ -2929,10 +3002,11 @@ impl SessionInner {
                         },
                     )));
                 }
-                done(QueryResult::status(format!(
+                let result = QueryResult::status(format!(
                     "Created {} index '{}'",
                     index_type_str, stmt.name
-                )))
+                ));
+                Ok((result, AfterSchemaChange::convert_lists(stmt.label, lists)))
             }
             SchemaStatement::DropIndex { name, if_exists } => {
                 // The definitions of the name, one per property: the active graph's index of
@@ -3649,6 +3723,23 @@ impl SessionInner {
             SchemaStatement::CreateProcedure(stmt) => {
                 use crate::catalog::ProcedureDefinition;
 
+                // A name registered on the database's configuration exists: it is never
+                // replaced.
+                if self.procedures.get_by_name(&stmt.name).is_some() {
+                    if stmt.or_replace {
+                        return Err(semantic(format!(
+                            "Procedure '{}' is registered on the database's configuration: \
+                             CREATE OR REPLACE PROCEDURE does not replace it",
+                            stmt.name
+                        )));
+                    }
+                    if stmt.if_not_exists {
+                        return done(QueryResult::empty());
+                    }
+                    return Err(semantic(
+                        CatalogError::ProcedureAlreadyExists(stmt.name.clone()).to_string(),
+                    ));
+                }
                 if !stmt.or_replace && self.effective_catalog().get_procedure(&stmt.name).is_some()
                 {
                     if stmt.if_not_exists {
@@ -3681,6 +3772,12 @@ impl SessionInner {
                 )))
             }
             SchemaStatement::DropProcedure { name, if_exists } => {
+                if self.procedures.get_by_name(&name).is_some() {
+                    return Err(semantic(format!(
+                        "Procedure '{name}' is registered on the database's configuration: \
+                         DROP PROCEDURE drops only a stored procedure"
+                    )));
+                }
                 if self.effective_catalog().get_procedure(&name).is_none() {
                     if if_exists {
                         return done(QueryResult::empty());
@@ -3728,7 +3825,6 @@ impl SessionInner {
     ) -> Result<()> {
         #[cfg(feature = "vector-index")]
         {
-            use crate::database::index::{convert_vector_lists, vector_index_lists};
             use grafeo_adapters::query::gql::ast::{IndexKind, SchemaStatement};
 
             let targets: Vec<(&str, &str, Option<usize>)> = match cmd {
@@ -3761,38 +3857,55 @@ impl SessionInner {
                     .collect(),
                 _ => return Ok(()),
             };
-            let Some(store) = self.active_lpg_store() else {
-                return Ok(());
-            };
             for (label, property, dimensions) in targets {
-                let lists = vector_index_lists(&*store, label, property, dimensions)?;
-                if lists.is_empty() {
-                    continue;
-                }
-                if self.in_transaction() {
-                    return Err(grafeo_common::utils::error::Error::Transaction(
-                        grafeo_common::utils::error::TransactionError::InvalidState(format!(
-                            "a vector index on :{label}({property}) converts {} lists to vectors, \
-                             which cannot run inside a transaction: create it outside one",
-                            lists.len()
-                        )),
-                    ));
-                }
-                self.write(|writer| convert_vector_lists(writer, property, lists))?;
+                self.convert_vector_lists_on(label, property, dimensions)?;
             }
         }
         let _ = cmd;
         Ok(())
     }
 
-    /// Adds to `change` the put of a vector index of `property` on the nodes
-    /// with `label` in the active graph, built from their vectors (see
-    /// `database::index::vector_index_from_data`).
+    /// Converts the lists of numbers `property` holds on the nodes with
+    /// `label` in the active graph to vectors, for a vector index of
+    /// `dimensions`, as one implicit transaction.
     ///
     /// # Errors
     ///
-    /// The errors of the build, and an error in a build without the
-    /// `vector-index` feature.
+    /// As [`convert_vector_index_lists`](Self::convert_vector_index_lists).
+    #[cfg(all(feature = "gql", feature = "vector-index"))]
+    fn convert_vector_lists_on(
+        &self,
+        label: &str,
+        property: &str,
+        dimensions: Option<usize>,
+    ) -> Result<()> {
+        use crate::database::index::{
+            convert_vector_lists, lists_in_a_transaction, vector_index_lists,
+        };
+
+        let Some(store) = self.active_lpg_store() else {
+            return Ok(());
+        };
+        let lists = vector_index_lists(&*store, label, property, dimensions)?;
+        if lists.is_empty() {
+            return Ok(());
+        }
+        if self.in_transaction() {
+            return Err(lists_in_a_transaction(label, property, lists.len()));
+        }
+        self.write(|writer| convert_vector_lists(writer, property, lists))
+    }
+
+    /// Adds to `change` the put of a vector index of `property` on the nodes
+    /// with `label` in the active graph, built from their vectors (see
+    /// `database::index::vector_index_at`). Whether the build met a list,
+    /// written after the conversion before the statement's hold: it is
+    /// converted once the index is in.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the build, the refusal of a list inside a transaction,
+    /// and an error in a build without the `vector-index` feature.
     #[cfg(feature = "gql")]
     fn vector_index_change(
         &self,
@@ -3801,7 +3914,7 @@ impl SessionInner {
         property: &str,
         dimensions: Option<usize>,
         metric: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         #[cfg(feature = "vector-index")]
         {
             let graph = self.active_lpg_graph_key();
@@ -3812,13 +3925,31 @@ impl SessionInner {
             if let Some(grant) = crate::database::index::reserve_index_build(
                 &store,
                 label,
-                crate::database::index::vector_index_bytes_per_node(dimensions),
+                grafeo_core::graph::rowgroup::vector_index_bytes_per_node(
+                    dimensions,
+                    grafeo_core::index::vector::QuantizationType::None,
+                ),
             )? {
                 change.hold(grant);
             }
-            let index = crate::database::index::vector_index_from_data(
-                &*store, label, property, dimensions, metric, None, None, None,
+            let mut lists = 0;
+            let index = crate::database::index::vector_index_at(
+                &*store,
+                label,
+                property,
+                dimensions,
+                metric,
+                None,
+                None,
+                grafeo_core::index::vector::QuantizationType::None,
+                ReadView::latest(),
+                Some(&mut lists),
             )?;
+            if lists > 0 && self.in_transaction() {
+                return Err(crate::database::index::lists_in_a_transaction(
+                    label, property, lists,
+                ));
+            }
             let record = crate::database::index::vector_index_record(
                 graph.as_deref(),
                 label,
@@ -3831,7 +3962,7 @@ impl SessionInner {
                 ),
                 crate::transaction::BuiltIndex::Vector(index),
             );
-            Ok(())
+            Ok(lists > 0)
         }
         #[cfg(not(feature = "vector-index"))]
         {
@@ -4001,7 +4132,7 @@ impl SessionInner {
             if let Some(grant) = crate::database::index::reserve_index_build(
                 &store,
                 label,
-                crate::database::index::TEXT_INDEX_BYTES_PER_NODE,
+                grafeo_core::graph::rowgroup::TEXT_INDEX_BYTES_PER_NODE,
             )? {
                 change.hold(grant);
             }
@@ -4580,28 +4711,7 @@ impl SessionInner {
 
             // Execute the plan via push-based pipeline when possible
             let executor = self.make_executor(&planner, physical_plan.columns.clone());
-            let (mut source, push_ops) = {
-                #[cfg(feature = "spill")]
-                {
-                    grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
-                        physical_plan.into_operator(),
-                        grafeo_core::execution::current_operator_memory(),
-                    )
-                }
-                #[cfg(not(feature = "spill"))]
-                {
-                    grafeo_core::execution::pipeline_convert::convert_to_pipeline(
-                        physical_plan.into_operator(),
-                    )
-                }
-            };
-            let result = if push_ops.is_empty() {
-                // Pure source query: use traditional pull-based execution
-                executor.execute(source.as_mut())?
-            } else {
-                // Pipeline execution: push data from source through operators
-                executor.execute_pipeline(source, push_ops)?
-            };
+            let result = Self::run_in_pipeline(&executor, physical_plan.into_operator())?;
 
             // Add execution metrics (the executor set `rows_scanned`).
             let result = QueryResult {
@@ -4776,21 +4886,7 @@ impl SessionInner {
         // Streaming only supports the pure pull path. Reject plans that would
         // require push operators (Sort, Aggregate, Distinct, etc.) so we never
         // silently materialize under the hood.
-        let (source, push_ops) = {
-            #[cfg(feature = "spill")]
-            {
-                grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
-                    physical_plan.into_operator(),
-                    grafeo_core::execution::current_operator_memory(),
-                )
-            }
-            #[cfg(not(feature = "spill"))]
-            {
-                grafeo_core::execution::pipeline_convert::convert_to_pipeline(
-                    physical_plan.into_operator(),
-                )
-            }
-        };
+        let (source, push_ops) = Self::pipeline_of(physical_plan.into_operator());
         if !push_ops.is_empty() {
             return Err(grafeo_common::utils::error::Error::from(
                 grafeo_common::utils::error::QueryError::new(
@@ -5178,7 +5274,6 @@ impl SessionInner {
     fn execute_graphql_untimed(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{binder::Binder, processor::substitute_params, translators::graphql};
 
-        #[cfg(feature = "metrics")]
         let start_time = Instant::now();
 
         let mut logical_plan =
@@ -5200,6 +5295,14 @@ impl SessionInner {
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
+        }
+        if let Some(answer) = self.explain_or_profile(
+            &optimized_plan,
+            &active,
+            grafeo_common::types::StatementLanguage::GraphQl,
+            start_time,
+        ) {
+            return answer;
         }
 
         let result = self.with_auto_commit(writes, || {
@@ -5246,7 +5349,6 @@ impl SessionInner {
     ) -> Result<QueryResult> {
         use crate::query::{binder::Binder, processor::substitute_params, translators::graphql};
 
-        #[cfg(feature = "metrics")]
         let start_time = Instant::now();
 
         // Parse and translate the query to a logical plan
@@ -5276,6 +5378,14 @@ impl SessionInner {
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
+        }
+        if let Some(answer) = self.explain_or_profile(
+            &optimized_plan,
+            &active,
+            grafeo_common::types::StatementLanguage::GraphQl,
+            start_time,
+        ) {
+            return answer;
         }
 
         let result = self.with_auto_commit(writes, || {
@@ -5595,6 +5705,7 @@ impl SessionInner {
             None => self.transaction_manager.begin(),
         };
         *current = Some(transaction_id);
+        *self.transaction_started.lock() = grafeo_common::types::Timestamp::now();
         self.explicit_transaction
             .store(explicit, std::sync::atomic::Ordering::Relaxed);
         let changes = self.transaction_manager.changes(transaction_id);
@@ -5676,6 +5787,7 @@ impl SessionInner {
             .as_ref()
             .map_or_else(Vec::new, |changes| changes.take_schema());
         *self.pending_schema.lock() = None;
+        self.build_indexes_for_new_rules(transaction_id, changes.as_deref());
         // Until `commit.complete()`, the commit holds its writes, readers do
         // not see its epoch, and no other commit or transaction start can
         // run: the versions, events and WAL records below are complete
@@ -5797,9 +5909,21 @@ impl SessionInner {
         // unpublished, which poisons the database until a reopen decides from
         // the log.
         #[cfg(feature = "wal")]
-        if let (Some(wal), Some(logged)) = (self.wal(), logged) {
+        if let (Some(wal), Some(logged)) = (self.wal(), &logged) {
             crate::database::wal_log::sync_commit(wal, logged)?;
         }
+
+        // The timestamps the commit reserved with its group, if it wrote one,
+        // with the image rule's verdicts.
+        #[cfg(all(feature = "cdc", feature = "wal"))]
+        let captured = logged
+            .as_ref()
+            .and_then(|logged| logged.clock.map(|first| (first, logged.refused.clone())));
+        #[cfg(all(feature = "cdc", not(feature = "wal")))]
+        let captured: Option<(
+            grafeo_common::types::HlcTimestamp,
+            Vec<(usize, grafeo_common::storage::log_record::ImageLogged)>,
+        )> = None;
 
         // In the commit's turn, after every commit below it is published:
         // what must follow the epochs.
@@ -5856,9 +5980,10 @@ impl SessionInner {
                 && let Some(changes) = &changes
             {
                 changes.read(|set| {
-                    if let Some(stamps) = self.cdc_log.reserve_for(set) {
-                        self.cdc_log.record_commit(set, commit_epoch, stamps);
-                    }
+                    let logged = captured
+                        .as_ref()
+                        .map(|(first, refused)| (*first, refused.as_slice()));
+                    self.cdc_log.record_commit_at(set, commit_epoch, logged);
                 });
             }
 
@@ -6330,9 +6455,12 @@ impl SessionInner {
                 &self.plan_options.parse_limits,
             )?,
             #[cfg(all(feature = "graphql", feature = "triple-store"))]
+            // Whether it writes, which no name changes.
             "graphql-rdf" => crate::query::translators::graphql_rdf::translate(
                 query,
-                "http://example.org/",
+                &crate::query::translators::graphql_rdf::Namespace(
+                    crate::query::translators::graphql_rdf::DEFAULT_NAMESPACE,
+                ),
                 &self.plan_options.parse_limits,
             )?,
             #[cfg(feature = "sql-pgq")]
@@ -6807,11 +6935,13 @@ impl SessionInner {
         &self,
     ) -> Option<grafeo_core::execution::OperatorMemoryContext> {
         let bm = self.buffer_manager.as_ref()?;
-        let query_limit = self
-            .query_memory_limit
-            .map_or_else(|| bm.budget(), |query| query.min(bm.budget()));
-        let context = grafeo_core::execution::OperatorMemoryContext::new(std::sync::Arc::clone(bm))
-            .with_query_limit(query_limit);
+        // Without a set query memory limit the cap is the budget, and its
+        // refusal names the memory limit.
+        let context = grafeo_core::execution::OperatorMemoryContext::new(std::sync::Arc::clone(bm));
+        let context = match self.query_memory_limit {
+            Some(query_limit) => context.with_query_limit(query_limit),
+            None => context,
+        };
         #[cfg(feature = "spill")]
         let context = context.with_spill_manager(self.make_spill_manager(bm));
         Some(context)
@@ -7019,7 +7149,7 @@ impl SessionInner {
             .with_equal_across_kinds(language.equal_across_kinds())
     }
 
-    #[cfg(any(feature = "gql", feature = "gremlin"))]
+    #[cfg(any(feature = "gql", feature = "gremlin", feature = "graphql"))]
     /// Plans `plan` physically and drops the operators without running them, so `EXPLAIN` refuses
     /// what planning refuses (a procedure's arguments, a `YIELD` column) as the statement would.
     /// It plans in a read context at the session's snapshot: it begins no transaction, also for
@@ -7061,7 +7191,7 @@ impl SessionInner {
     /// prefixes answers them here. `language` is the statement's (see
     /// [`create_planner_for_store`](Self::create_planner_for_store)), and
     /// `started` when the statement began, for the profile's total time.
-    #[cfg(any(feature = "gql", feature = "gremlin"))]
+    #[cfg(any(feature = "gql", feature = "gremlin", feature = "graphql"))]
     fn explain_or_profile(
         &self,
         plan: &crate::query::plan::LogicalPlan,
@@ -7104,7 +7234,12 @@ impl SessionInner {
             )?;
             let (mut physical_plan, entries) = planner.plan_profiled(plan)?;
             let executor = self.make_executor(&planner, physical_plan.columns.clone());
-            let _result = executor.execute(physical_plan.operator.as_mut())?;
+            // As the statement runs: a GQL one in a pipeline, the other languages pulled
+            let _result = if language == grafeo_common::types::StatementLanguage::Gql {
+                Self::run_in_pipeline(&executor, physical_plan.into_operator())?
+            } else {
+                executor.execute(physical_plan.operator.as_mut())?
+            };
             let total_time_ms = started.elapsed().as_secs_f64() * 1000.0;
             let profile_tree = crate::query::profile::build_profile_tree(&plan.root, entries)?;
             Ok(crate::query::profile::profile_result(
@@ -7112,8 +7247,46 @@ impl SessionInner {
                 total_time_ms,
                 &grafeo_common::work::take(),
             )
-            .with_warnings(planner.warnings().raised()))
+            .with_warnings(&planner.warnings()))
         }))
+    }
+
+    /// Runs `operator` as a GQL statement runs: its sort, grouping, distinct, skip and limit as a
+    /// push pipeline (spilling ones under the statement's memory), pulled when it has none of them.
+    /// `PROFILE` of a GQL statement runs its plan here too, so it profiles what the run executes.
+    #[cfg(lpg_language)]
+    fn run_in_pipeline(
+        executor: &crate::query::executor::Executor,
+        operator: Box<dyn grafeo_core::execution::operators::Operator>,
+    ) -> Result<QueryResult> {
+        let (mut source, push_ops) = Self::pipeline_of(operator);
+        if push_ops.is_empty() {
+            executor.execute(source.as_mut())
+        } else {
+            executor.execute_pipeline(source, push_ops)
+        }
+    }
+
+    /// `operator` as a pipeline: its source and its push operators, the spilling ones under the
+    /// statement's memory.
+    #[cfg(lpg_language)]
+    fn pipeline_of(
+        operator: Box<dyn grafeo_core::execution::operators::Operator>,
+    ) -> (
+        Box<dyn grafeo_core::execution::operators::Operator>,
+        Vec<Box<dyn grafeo_core::execution::pipeline::PushOperator>>,
+    ) {
+        #[cfg(feature = "spill")]
+        {
+            grafeo_core::execution::pipeline_convert::convert_to_pipeline_with_memory(
+                operator,
+                grafeo_core::execution::current_operator_memory(),
+            )
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            grafeo_core::execution::pipeline_convert::convert_to_pipeline(operator)
+        }
     }
 
     /// Creates a planner with transaction context and constraint validator.
@@ -7176,6 +7349,7 @@ impl SessionInner {
                 identity: Arc::clone(&self.identity),
                 plan_options: self.plan_options,
                 projections: Arc::clone(&self.projections),
+                procedures: self.procedures.clone(),
                 // A body is GQL: only an openCypher statement compares
                 // otherwise.
                 #[cfg(stored_procedures)]
@@ -7194,7 +7368,11 @@ impl SessionInner {
             home_graph: self.home_graph.clone(),
             temporal_comparison,
             language,
-            statement_clock: grafeo_core::execution::operators::StatementClock::now(),
+            statement_clock: match transaction_id {
+                Some(_) => grafeo_core::execution::operators::StatementClock::now()
+                    .in_transaction(*self.transaction_started.lock()),
+                None => grafeo_core::execution::operators::StatementClock::now(),
+            },
             warnings: self.statement_warnings(),
         }
     }
@@ -7261,9 +7439,9 @@ impl SessionInner {
     /// What the procedure `call` calls reaches outside the database, resolved
     /// as the planner resolves it: a load procedure, else a stored procedure
     /// by its body (and the procedures that calls, a call nested deeper than
-    /// any that runs taken to reach outside), else the built-in procedure by
-    /// the access it states. An unknown name reaches nothing: planning
-    /// refuses it.
+    /// any that runs taken to reach outside), else the built-in or registered
+    /// procedure by the access it states. An unknown name reaches nothing:
+    /// planning refuses it.
     #[cfg(query_language)]
     fn call_reaches_outside(
         &self,
@@ -7295,13 +7473,21 @@ impl SessionInner {
                 .reaches_outside(&mut |inner| self.call_reaches_outside(inner, depth + 1));
         }
         let _ = depth;
-        let procedure = crate::procedures::registry().get(&call.name)?;
+        let (procedure, what) = match crate::procedures::registry().get(&call.name) {
+            Some(procedure) => {
+                let what = format!("grafeo.{}", procedure.name());
+                (procedure, what)
+            }
+            // A procedure registered on the database's configuration, by its whole name.
+            None => {
+                let procedure = self.procedures.get(&call.name)?;
+                let what = procedure.name().to_string();
+                (procedure, what)
+            }
+        };
         match procedure.external_access() {
             ExternalAccess::None => None,
-            how => Some(OutsideReach {
-                what: format!("grafeo.{}", procedure.name()),
-                how,
-            }),
+            how => Some(OutsideReach { what, how }),
         }
     }
 
@@ -7566,8 +7752,10 @@ impl SessionInner {
         value: &Value,
     ) -> Result<Vec<NodeId>> {
         let (view, _pin) = self.read_view()?;
-        self.active_store()
-            .find_nodes_by_property(property, value, view)
+        let store = self.active_store();
+        crate::database::index::with_logged_warnings(|| {
+            store.find_nodes_by_property(property, value, view)
+        })
     }
 
     pub(crate) fn create_property_index(&self, property: &str) -> Result<()> {

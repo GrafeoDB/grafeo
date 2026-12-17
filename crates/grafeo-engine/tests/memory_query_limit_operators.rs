@@ -640,7 +640,7 @@ fn a_grouping_past_the_query_limit_spills_or_names_the_limit() {
         .unwrap();
         xfail(
             "docs/internals/memory: at the query memory limit a grouping spills and answers as in memory",
-            "#674",
+            "fix in 0.6.5",
             || {
                 let rows = spilling.execute(query)?;
                 assert_eq!(answer(query, rows.rows()), want, "spilled: {query}");

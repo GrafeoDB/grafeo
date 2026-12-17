@@ -22,7 +22,7 @@ use super::SessionInner;
 use crate::catalog::{Catalog, CatalogConstraintValidator, RuleScope, check_data_against_rules};
 use crate::database::index::{IndexTarget, drop_names_left_without_index, store_has};
 use crate::database::standalone::{
-    Applying, apply, apply_to_catalog, claims_of, copy_of_catalog, index_key,
+    Applying, apply, apply_to_catalog, claims_of, copy_of_catalog, index_key, load_index_parts,
     refuse_drop_with_changes_in,
 };
 use crate::query::cache::{QueryCache, SESSION_SHARE};
@@ -223,7 +223,8 @@ impl SessionInner {
     /// # Errors
     ///
     /// A write conflict (`GRAFEO-T001`) for an op that no longer applies, or a graph
-    /// another transaction writes; the error of a build. Nothing is logged then.
+    /// another transaction writes; the error of a build, or of reading a part on file an
+    /// index is created from. Nothing is logged then.
     pub(super) fn ready_schema_ops(
         &self,
         transaction: TransactionId,
@@ -267,6 +268,9 @@ impl SessionInner {
                     index = self.build_for_commit(record, view)?;
                 }
                 _ => {}
+            }
+            if let Some(root) = &root {
+                load_index_parts(&queued.op, root)?;
             }
             built.push(index);
         }
@@ -663,12 +667,44 @@ impl SessionInner {
         .map_err(crate::query::executor::convert_operator_error)
     }
 
+    /// Builds the indexes [`check_writes_against_new_rules`](Self::check_writes_against_new_rules)
+    /// is about to look up that wait for their first use: before the commit starts, which keeps
+    /// every other commit and transaction start out. One integer compare for a commit the rules
+    /// did not change under.
+    pub(super) fn build_indexes_for_new_rules(
+        &self,
+        transaction: TransactionId,
+        changes: Option<&crate::transaction::TransactionChanges>,
+    ) {
+        let began = self
+            .rules_at_begin
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self.catalog.rules_generation() == began {
+            return;
+        }
+        let waits = changes.is_some_and(|changes| {
+            changes.read(|set| {
+                set.written_entities().into_iter().any(|written| {
+                    self.stores
+                        .lpg_store(written.graph)
+                        .is_some_and(|store| !store.waiting_indexes().is_empty())
+                })
+            })
+        });
+        if waits {
+            // The check builds what it looks up. Its verdict counts only once no other commit can
+            // come in between: the commit checks again, and refuses what this one refused.
+            let _ = self.check_writes_against_new_rules(transaction, changes);
+        }
+    }
+
     /// Checks what the transaction wrote against the rules, as it stands, when they
     /// changed since it began. One integer compare for every other commit.
     ///
     /// # Errors
     ///
-    /// `GRAFEO-V001`, what a write of it would meet now.
+    /// What a write of it would meet now (see
+    /// [`check_writes_against_rules`](crate::catalog::check_writes_against_rules)).
     pub(super) fn check_writes_against_new_rules(
         &self,
         transaction: TransactionId,
@@ -680,28 +716,8 @@ impl SessionInner {
         let Some(changes) = changes.filter(|_| self.catalog.rules_generation() != began) else {
             return Ok(());
         };
-        let view = ReadView::transaction(transaction, EpochId::LATEST);
-        let error = crate::query::executor::convert_operator_error;
-        changes.read(|set| {
-            for written in set.written_entities() {
-                let store = self.stores.store_for_key(written.graph);
-                let validator = validator_of(&self.catalog, written.graph)
-                    .with_store(Arc::clone(&store))
-                    .with_transaction_context(EpochId::LATEST, Some(transaction));
-                for id in written.nodes {
-                    if let Some(node) = store.node(id, view)? {
-                        validator.check_node_as_it_stands(&node).map_err(error)?;
-                    }
-                }
-                for id in written.edges {
-                    if let Some(edge) = store.edge(id, view)? {
-                        validator
-                            .check_edge_as_it_stands(&*store, &edge, true, view)
-                            .map_err(error)?;
-                    }
-                }
-            }
-            Ok(())
+        crate::catalog::check_writes_against_rules(&self.catalog, transaction, changes, |graph| {
+            self.stores.store_for_key(graph)
         })
     }
 
@@ -824,7 +840,7 @@ impl SessionInner {
                     root.install_graph(name, Arc::clone(graph));
                 }
                 (op, _, root) => {
-                    apply(op, index, root.as_ref(), &self.catalog, &mut Applying::Live)?;
+                    apply(op, index, root.as_ref(), &self.catalog, Applying::Live)?;
                 }
             }
         }

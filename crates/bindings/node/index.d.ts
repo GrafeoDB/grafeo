@@ -91,9 +91,22 @@ export interface OpenWarning {
 export type RdfTerm = NamedNode | BlankNode | Literal
 
 /**
+ * A spatial point, as results hold it and parameters take it (a parameter may
+ * leave out `crs`): WGS84 in degrees, with a height in metres in 3D, or
+ * Cartesian.
+ */
+export type GrafeoPoint = {
+  $point:
+    | { crs: 'wgs-84'; longitude: number; latitude: number }
+    | { crs: 'wgs-84-3d'; longitude: number; latitude: number; height: number }
+    | { crs: 'cartesian'; x: number; y: number }
+    | { crs: 'cartesian-3d'; x: number; y: number; z: number }
+}
+
+/**
  * A value in a result row: `null`, a boolean, a number (a `bigint` past
  * 2^53), a string, a `Date` (a timestamp in whole milliseconds), a `Buffer`
- * (bytes), a `Float32Array` (a vector), an RDF term, a list or an object (a
+ * (bytes), a `Float32Array` (a vector), an RDF term, a point, a list or an object (a
  * map, or a tagged value: `{ $decimal: '1.50' }`, `{ $date: '2024-01-15' }`,
  * `{ $time: '12:30:00+02:00' }`, `{ $duration: 'P1DT2H' }`,
  * `{ $zoned_datetime: '2024-01-15T12:30:00+02:00' }` or
@@ -111,6 +124,7 @@ export type GrafeoValue =
   | Buffer
   | Float32Array
   | RdfTerm
+  | GrafeoPoint
   | GrafeoValue[]
   | { [key: string]: GrafeoValue }
 
@@ -289,10 +303,15 @@ export declare class GrafeoDB {
   memoryUsage(): MemoryUsage
   /**
    * What the open had to say: `{ code, message, context }` for each,
-   * `MEMORY_LIMIT_PASSED` when the data passes the memory limit (reads
+   * `MEMORY_LIMIT_PASSED` when what the open holds passes the memory limit
+   * (a log it replayed; data it left in the file does not count; reads
    * work, writes that need memory throw `GRAFEO-S001`),
-   * `MEMORY_DETECTION_FALLBACK` and `GRAPH_TYPE_NOT_BOUND`. Empty for a
-   * clean open.
+   * `MEMORY_DETECTION_FALLBACK`, `GRAPH_TYPE_NOT_BOUND`,
+   * `DELETED_EDGES_LEFT_OUT` (a file of 0.6.3 or earlier held deleted edges
+   * in part, and the open repaired them), `DAMAGED_STATISTICS` (counts or
+   * value ranges in the file are damaged; the data is whole) and
+   * `UNREADABLE_CURSOR` (a salvaging open could not read a cursor of the WAL;
+   * the log moved past it). Empty for a clean open.
    */
   openWarnings(): Array<OpenWarning>
   /** Returns high-level database information as a JSON object. */
@@ -484,8 +503,12 @@ export declare class GrafeoDB {
    * operators such as `{rank: {$gt: 19}}`): both the text and the vector
    * search keep only matching nodes before fusion, so up to k matching
    * nodes come back.
+   *
+   * `ef` is the search beam width of the vector half, as for vectorSearch
+   * (default: the index's): higher finds more of the true neighbours and
+   * is slower.
    */
-  hybridSearch(label: string, textProperty: string, vectorProperty: string, queryText: string, k: number, queryVector?: Array<number> | undefined | null, fusion?: string | undefined | null, weights?: Array<number> | undefined | null, filters?: Record<string, any> | undefined | null): Promise<Array<Array<number>>>
+  hybridSearch(label: string, textProperty: string, vectorProperty: string, queryText: string, k: number, queryVector?: Array<number> | undefined | null, fusion?: string | undefined | null, weights?: Array<number> | undefined | null, filters?: Record<string, any> | undefined | null, ef?: number | undefined | null): Promise<Array<Array<number>>>
   /**
    * Compacts the database: writes a checkpoint of a persistent database
    * and drops the old versions no open transaction can see any more.
@@ -499,13 +522,18 @@ export declare class GrafeoDB {
   /**
    * Enable CDC for all future sessions, and store the setting with the
    * database: a reopen has it on. An in-memory database keeps it while it
-   * is open. Throws when the setting cannot be stored (a read-only open,
-   * a failed checkpoint); it stays as it was.
+   * is open. While the setting is stored on, the database keeps its WAL
+   * for the durable change feed, which only the Rust API reads in 0.6.4,
+   * up to the retention limit (1 GiB by default): `<path>.wal` stays after
+   * `close()`. `disableCdc()` releases that WAL at the next checkpoint.
+   * Throws when the setting cannot be stored (a read-only open, a failed
+   * checkpoint); it stays as it was.
    */
   enableCdc(): void
   /**
    * Disable CDC for all future sessions, and store the setting with the
-   * database: a reopen has it off. Throws as `enableCdc` does.
+   * database: a reopen has it off. The WAL kept for the change feed is
+   * released at the next checkpoint. Throws as `enableCdc` does.
    */
   disableCdc(): void
   /** Returns whether CDC is currently enabled for new sessions. */
@@ -518,6 +546,16 @@ export declare class GrafeoDB {
   nodeHistorySince(nodeId: number, sinceEpoch: number): Promise<Array<any>>
   /** Returns all change events across entities in an epoch range. */
   changesBetween(startEpoch: number, endEpoch: number): Promise<Array<any>>
+  /** Execute a Cypher query. */
+  executeCypher(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a SQL/PGQ query (SQL:2023 GRAPH_TABLE). */
+  executeSql(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a Gremlin query. */
+  executeGremlin(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a GraphQL query. */
+  executeGraphql(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a SPARQL query against the RDF triple store. */
+  executeSparql(query: string, params?: any | undefined | null): Promise<QueryResult>
   /** Execute a query in a named language (e.g. `"graphql-rdf"`). */
   executeLanguage(language: string, query: string, params?: any | undefined | null): Promise<QueryResult>
   /**
@@ -846,6 +884,16 @@ export declare class Session {
    * closing never waits for a running statement.
    */
   close(): void
+  /** Execute a Cypher statement on the session. */
+  executeCypher(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a SQL/PGQ statement on the session. */
+  executeSql(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a Gremlin statement on the session. */
+  executeGremlin(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a GraphQL statement on the session. */
+  executeGraphql(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a SPARQL statement on the session. */
+  executeSparql(query: string, params?: any | undefined | null): Promise<QueryResult>
 }
 export type JsSession = Session
 
@@ -887,6 +935,16 @@ export declare class Transaction {
   rollback(): void
   /** Whether the transaction is still active. */
   get isActive(): boolean
+  /** Execute a Cypher query within this transaction. */
+  executeCypher(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a SQL/PGQ query (SQL:2023 GRAPH_TABLE) within this transaction. */
+  executeSql(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a Gremlin query within this transaction. */
+  executeGremlin(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a GraphQL query within this transaction. */
+  executeGraphql(query: string, params?: any | undefined | null): Promise<QueryResult>
+  /** Execute a SPARQL query within this transaction. */
+  executeSparql(query: string, params?: any | undefined | null): Promise<QueryResult>
 }
 
 /** An edge for `batchCreateEdges`. */
@@ -981,8 +1039,8 @@ export interface CreateOptions {
   /**
    * How many bytes the database may hold: by default 75% of the memory
    * the process may use (a container's limit included). A write past it
-   * throws `GRAFEO-S001` and changes nothing; reads keep working. A file
-   * opened over it opens, reads and lists `MEMORY_LIMIT_PASSED` in
+   * throws `GRAFEO-S001` and changes nothing; reads keep working. An open
+   * that holds more (a log it replayed) opens, reads and lists `MEMORY_LIMIT_PASSED` in
    * `openWarnings()`. A database file stores an explicit limit.
    */
   memoryLimit?: number

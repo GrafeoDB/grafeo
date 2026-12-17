@@ -5,15 +5,9 @@
 //! blank node syntax (`_:label`, `[]`), and the `a` shorthand for `rdf:type`.
 
 use crate::graph::rdf::sink::{TripleSink, VecSink};
-use crate::graph::rdf::term::{Literal, Term, unescape_iri};
+use crate::graph::rdf::term::{BlankNode, Literal, Term, resolve_iri, unescape_iri};
 use crate::graph::rdf::triple::Triple;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Global counter for generating unique per-parser import prefixes.
-/// Each `TurtleParser` instance gets a unique prefix so that blank node IDs
-/// from different imports never collide.
-static IMPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
@@ -74,16 +68,16 @@ pub struct TurtleParser {
 impl TurtleParser {
     /// Creates a new parser.
     ///
-    /// Each parser instance gets a unique import prefix so that blank node IDs
-    /// (e.g. `_:b0`) from different imports never collide.
+    /// Each parser instance gets an import prefix no other has, also in another process, so
+    /// that the blank nodes of a document (`_:b0`) are new ones on each load: a document scopes
+    /// its labels (RDF 1.1 Concepts, 3.4).
     #[must_use]
     pub fn new() -> Self {
-        let counter = IMPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
         Self {
             prefixes: HashMap::new(),
             base: None,
             blank_counter: 0,
-            import_prefix: format!("imp{counter}_"),
+            import_prefix: format!("{}_", BlankNode::fresh_label()),
             pos: 0,
             input: Vec::new(),
             line: 1,
@@ -355,10 +349,12 @@ impl TurtleParser {
         let start = self.pos;
         while self.pos < self.input.len() {
             let b = self.input[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':' {
-                // Percent-encoded characters.
+            // A byte of a character outside ASCII is a letter of the name.
+            if b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b'-' | b'.' | b':')
+            {
                 self.advance_byte();
             } else if b == b'%' && self.pos + 2 < self.input.len() {
+                // A percent-encoded character.
                 self.advance_byte();
                 self.advance_byte();
                 self.advance_byte();
@@ -387,7 +383,7 @@ impl TurtleParser {
         let start = self.pos;
         while self.pos < self.input.len() {
             let b = self.input[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
+            if b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b'-' | b'.') {
                 self.advance_byte();
             } else {
                 break;
@@ -705,27 +701,16 @@ impl TurtleParser {
 
     fn fresh_blank_id(&mut self) -> String {
         self.blank_counter += 1;
-        format!("{}_g{}", self.import_prefix, self.blank_counter)
+        // A label never starts with `-`, so no `_:label` of the document reads as this one.
+        format!("{}-{}", self.import_prefix, self.blank_counter)
     }
 
     fn resolve_iri(&self, iri: String) -> String {
-        if iri.contains(':') || self.base.is_none() {
-            return iri;
+        let resolved = self.base.as_ref().map(|base| resolve_iri(base, &iri));
+        match resolved {
+            Some(std::borrow::Cow::Owned(resolved)) => resolved,
+            _ => iri,
         }
-        // Simple base resolution: prepend base.
-        if let Some(ref base) = self.base {
-            if iri.is_empty() {
-                return base.clone();
-            }
-            if iri.starts_with('#') {
-                return format!("{base}{iri}");
-            }
-            // Strip base path and append relative.
-            if let Some(last_slash) = base.rfind('/') {
-                return format!("{}{iri}", &base[..=last_slash]);
-            }
-        }
-        iri
     }
 
     fn peek(&self) -> Option<u8> {
@@ -838,6 +823,48 @@ mod tests {
         assert_eq!(triples[0].object(), &Term::literal("Alix"));
     }
 
+    /// A relative IRI resolves against the base before it (Turtle 1.1, section 6.3), in a
+    /// `@prefix`, a `@base` and a datatype too.
+    #[test]
+    fn a_relative_iri_resolves_against_the_base() {
+        let input = r#"
+            @base <http://ex.org/people/list.ttl#top> .
+            @prefix : <#> .
+            :me <../knows> </cities/Paris> .
+            <gus:1> <?sort=name> "30"^^<//grafeo.dev/years> .
+            BASE <team/>
+            <a/b:c> <> <./../mia> .
+        "#;
+        let triples: Vec<[String; 3]> = TurtleParser::new()
+            .parse(input)
+            .unwrap()
+            .iter()
+            .map(|triple| {
+                [triple.subject(), triple.predicate(), triple.object()].map(ToString::to_string)
+            })
+            .collect();
+        assert_eq!(
+            triples,
+            [
+                [
+                    "<http://ex.org/people/list.ttl#me>",
+                    "<http://ex.org/knows>",
+                    "<http://ex.org/cities/Paris>",
+                ],
+                [
+                    "<gus:1>",
+                    "<http://ex.org/people/list.ttl?sort=name>",
+                    "\"30\"^^<http://grafeo.dev/years>",
+                ],
+                [
+                    "<http://ex.org/people/team/a/b:c>",
+                    "<http://ex.org/people/team/>",
+                    "<http://ex.org/people/mia>",
+                ],
+            ]
+        );
+    }
+
     #[test]
     fn test_parse_prefixed_names() {
         let input = r#"
@@ -923,6 +950,18 @@ mod tests {
             triples[0].object(),
             &Term::typed_literal("42", Literal::XSD_INTEGER)
         );
+    }
+
+    #[test]
+    fn a_name_and_a_blank_node_label_take_letters_outside_ascii() {
+        let input = "@prefix ex: <http://ex.org/> .\nex:Kraków ex:près ex:阿姆斯特丹 .\n_:één ex:près ex:Kraków .";
+        let triples = TurtleParser::new().parse(input).unwrap();
+        assert_eq!(triples.len(), 2);
+        assert!(triples.contains(&Triple::new(
+            Term::iri("http://ex.org/Kraków"),
+            Term::iri("http://ex.org/près"),
+            Term::iri("http://ex.org/阿姆斯特丹"),
+        )));
     }
 
     #[test]

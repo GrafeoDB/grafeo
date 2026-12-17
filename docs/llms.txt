@@ -217,7 +217,7 @@ Methods:
 - `create_text_index(label, property)`: Create a BM25 text index
 - `text_search(label, property, query, k, filters) -> list`: Full-text search
 - `create_text_index(label, property, k1, b, tokenizer, stop_words)`: BM25 text index; tokenizer `simple` (default), `standard` or `cjk_bigram`
-- `hybrid_search(label, text_property, vector_property, query_text, k, query_vector, fusion, weights, rrf_k, filters) -> list`: Combined text + vector search, filters applied to both before fusion
+- `hybrid_search(label, text_property, vector_property, query_text, k, query_vector, fusion, weights, rrf_k, filters, ef) -> list`: Combined text + vector search, filters applied to both before fusion; `ef` is the vector half's beam width
 - `history(entity_id) -> list`: Get change history for a node or edge
 
 ### Transaction

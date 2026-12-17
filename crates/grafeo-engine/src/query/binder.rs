@@ -9,8 +9,8 @@
 
 use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, NamedGraph};
 use crate::query::plan::{
-    CreateElement, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp,
-    Projection, ReturnItem, ReturnOp, TripleScanOp,
+    BinaryOp, CreateElement, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan,
+    NodeScanOp, Projection, ReturnItem, ReturnOp, TripleScanOp, UnaryOp,
 };
 use grafeo_common::types::LogicalType;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -33,22 +33,139 @@ fn binding_error_with_hint(message: impl Into<String>, hint: impl Into<String>) 
 enum Element {
     Node,
     Edge,
+    /// A path variable (`p = (a)-->(b)`).
+    Path,
 }
 
 /// Whether a variable holds a value of a known type that is not a node or an
 /// edge (`WITH 1 AS r`). A variable of unknown type may hold either.
 fn holds_a_value(info: &VariableInfo) -> bool {
-    !info.is_node
-        && !info.is_edge
-        && !matches!(
-            info.data_type,
-            LogicalType::Any
-                | LogicalType::Null
-                | LogicalType::Node
-                | LogicalType::Edge
-                | LogicalType::List(_)
-                | LogicalType::Path
-        )
+    !info.is_node && !info.is_edge && is_a_value(&info.data_type)
+}
+
+/// Whether a value of type `ty` is never a node, an edge or a path: a scalar,
+/// a map, or a list of such values (an empty list or a list of nulls too).
+/// Null and `Any` may be bound to a node.
+fn is_a_value(ty: &LogicalType) -> bool {
+    match ty {
+        LogicalType::Any
+        | LogicalType::Null
+        | LogicalType::Node
+        | LogicalType::Edge
+        | LogicalType::Path
+        | LogicalType::Records(_) => false,
+        LogicalType::List(item) => **item == LogicalType::Null || is_a_value(item),
+        LogicalType::Tuple(items) => items
+            .iter()
+            .all(|item| *item == LogicalType::Null || is_a_value(item)),
+        _ => true,
+    }
+}
+
+/// The static type of an item of a list whose items have `types`: their
+/// common type, ignoring nulls (`Null` when every item is null or there is
+/// none). Values of different types keep the first one's, since the binder
+/// reads the type only to tell a value from a node or an edge (see
+/// [`holds_a_value`]); anything else is `Any`.
+fn item_type(types: impl IntoIterator<Item = LogicalType>) -> LogicalType {
+    let mut first: Option<LogicalType> = None;
+    let mut values = true;
+    let mut same = true;
+    for ty in types {
+        if ty == LogicalType::Null {
+            continue;
+        }
+        values &= is_a_value(&ty);
+        match &first {
+            None => first = Some(ty),
+            Some(seen) => same &= *seen == ty,
+        }
+    }
+    match first {
+        None => LogicalType::Null,
+        Some(ty) if same || values => ty,
+        Some(_) => LogicalType::Any,
+    }
+}
+
+/// The static type of a literal `value`, as [`Binder::infer_expression_type`]
+/// types a literal: a parameter's value too, which is substituted before
+/// binding, so a call fails as the statement with the value written fails.
+fn literal_type(value: &grafeo_common::types::Value) -> LogicalType {
+    use grafeo_common::types::Value;
+    match value {
+        Value::Null => LogicalType::Null,
+        Value::Bool(_) => LogicalType::Bool,
+        Value::Int64(_) => LogicalType::Int64,
+        // A number: the binder has no decimal type
+        Value::Float64(_) | Value::Decimal(_) => LogicalType::Float64,
+        Value::String(_) => LogicalType::String,
+        Value::Bytes(_) => LogicalType::Bytes,
+        Value::Timestamp(_) => LogicalType::Timestamp,
+        Value::Date(_) => LogicalType::Date,
+        Value::Time(_) => LogicalType::Time,
+        Value::Duration(_) => LogicalType::Duration,
+        Value::ZonedDatetime(_) => LogicalType::ZonedDatetime,
+        Value::Vector(vector) => LogicalType::Vector(vector.len()),
+        Value::List(items) => {
+            LogicalType::List(Box::new(item_type(items.iter().map(literal_type))))
+        }
+        Value::Map(_) => any_map(),
+        _ => LogicalType::Any,
+    }
+}
+
+/// A map of any values, the type of a map literal.
+fn any_map() -> LogicalType {
+    LogicalType::Map {
+        key: Box::new(LogicalType::String),
+        value: Box::new(LogicalType::Any),
+    }
+}
+
+/// Whether a variable holds a path.
+fn holds_a_path(info: &VariableInfo) -> bool {
+    info.data_type == LogicalType::Path
+}
+
+/// A variable holding a node, an edge or a path that stands as a condition:
+/// the whole of `expression`, or an operand of NOT, AND, OR or XOR in it. Its
+/// name and what it holds.
+fn element_as_condition<'e>(
+    expression: &'e LogicalExpression,
+    context: &BindingContext,
+) -> Option<(&'e str, &'static str)> {
+    match expression {
+        LogicalExpression::Variable(name) => {
+            let info = context.get(name)?;
+            let kind = if info.is_node {
+                "a node"
+            } else if info.is_edge {
+                "an edge"
+            } else if holds_a_path(info) {
+                "a path"
+            } else {
+                return None;
+            };
+            Some((name, kind))
+        }
+        LogicalExpression::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => element_as_condition(operand, context),
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or | BinaryOp::Xor,
+            right,
+        } => element_as_condition(left, context).or_else(|| element_as_condition(right, context)),
+        _ => None,
+    }
+}
+
+/// Whether a variable holds a list, which is no node, edge or path whatever
+/// its items are (`WITH [n] AS users MATCH (users)`).
+fn holds_a_list(info: &VariableInfo) -> bool {
+    !info.is_node && !info.is_edge && matches!(info.data_type, LogicalType::List(_))
 }
 
 /// Creates an "undefined variable" error (an invalid reference, GQLSTATUS
@@ -201,6 +318,13 @@ pub struct Binder {
     /// statement with literal values binds by the value: its alias takes the
     /// value's type and an unaliased item is named after the value's text.
     projects_a_parameter: bool,
+    /// The variables a parameter's value types (`UNWIND $xs AS x`, `WITH [$x]
+    /// AS l`, and a variable taken from one). A name stays once it is in: one
+    /// bound again to something else costs a prepared plan, never a wrong one.
+    typed_by_a_parameter: HashSet<String>,
+    /// Whether a pattern's node or edge is one of those variables: a value
+    /// that is neither is refused, so the bind depends on it.
+    matches_a_parameter: bool,
 }
 
 impl Binder {
@@ -211,24 +335,47 @@ impl Binder {
             context: BindingContext::new(),
             imports: BindingContext::new(),
             projects_a_parameter: false,
+            typed_by_a_parameter: HashSet::new(),
+            matches_a_parameter: false,
         }
     }
 
     /// Whether binding the plan with values in place of its parameters may
-    /// answer differently from binding it with the parameters: a WITH or
-    /// RETURN item of the plan bound last is a parameter alone (see
-    /// `projects_a_parameter`). Every other check takes a parameter as it
-    /// takes a literal, so a plan for which this is `false` binds alike for
-    /// every value.
+    /// answer differently from binding it with the parameters: in the plan
+    /// bound last, a WITH or RETURN item is a parameter alone (see
+    /// `projects_a_parameter`), or a pattern takes a node or an edge from a
+    /// parameter (`UNWIND $xs AS x MATCH (x)`, see `matches_a_parameter`).
+    /// Every other check takes a parameter as it takes a literal, so a plan
+    /// for which this is `false` binds alike for every value.
     #[must_use]
     pub fn binds_by_value(&self) -> bool {
-        self.projects_a_parameter
+        self.projects_a_parameter || self.matches_a_parameter
     }
 
     /// Notes a WITH or RETURN item that is a parameter alone.
     fn note_projected(&mut self, expression: &LogicalExpression) {
         if matches!(expression, LogicalExpression::Parameter(_)) {
             self.projects_a_parameter = true;
+        }
+    }
+
+    /// Notes that `variable` holds `expression`, or an item of it.
+    fn note_typed(&mut self, variable: &str, expression: &LogicalExpression) {
+        if self.is_typed_by_a_parameter(expression) {
+            self.typed_by_a_parameter.insert(variable.to_string());
+        }
+    }
+
+    /// Whether the type [`infer_expression_type`](Self::infer_expression_type)
+    /// gives `expression` depends on a parameter's value.
+    fn is_typed_by_a_parameter(&self, expression: &LogicalExpression) -> bool {
+        match expression {
+            LogicalExpression::Parameter(_) => true,
+            LogicalExpression::Variable(name) => self.typed_by_a_parameter.contains(name),
+            LogicalExpression::List(items) => {
+                items.iter().any(|item| self.is_typed_by_a_parameter(item))
+            }
+            _ => false,
         }
     }
 
@@ -282,8 +429,15 @@ impl Binder {
                     self.validate_expression(&projection.expression)?;
                     // Add the projection alias to the context (for WITH clause support)
                     if let Some(ref alias) = projection.alias {
+                        self.note_typed(alias, &projection.expression);
                         // Determine the type from the expression
                         let data_type = self.infer_expression_type(&projection.expression);
+                        // A pattern's path variable (`p = (a)-->()-->(b)`),
+                        // which a projection inside the MATCH binds
+                        if project.pass_through_input && data_type == LogicalType::Path {
+                            self.bind_element(alias, Element::Path)?;
+                            continue;
+                        }
                         // Propagate node/edge status when projecting a variable
                         // or a Case that selects between node variables (used
                         // by optional() and union() translations).
@@ -338,6 +492,7 @@ impl Binder {
             }
             LogicalOperator::Limit(limit) => self.bind_operator(&limit.input),
             LogicalOperator::Skip(skip) => self.bind_operator(&skip.input),
+            LogicalOperator::Eager(eager) => self.bind_operator(&eager.input),
             LogicalOperator::Sort(sort) => {
                 self.bind_operator(&sort.input)?;
                 for key in &sort.keys {
@@ -396,27 +551,17 @@ impl Binder {
                     &create.properties,
                 )
             }
-            LogicalOperator::DeleteNode(delete) => {
+            LogicalOperator::Delete(delete) => {
                 self.bind_operator(&delete.input)?;
-                // Validate that the variable to delete is defined
-                if !self.context.contains(&delete.variable) {
-                    return Err(undefined_variable_error(
-                        &delete.variable,
-                        &self.context,
-                        " in DELETE",
-                    ));
-                }
-                Ok(())
-            }
-            LogicalOperator::DeleteEdge(delete) => {
-                self.bind_operator(&delete.input)?;
-                // Validate that the variable to delete is defined
-                if !self.context.contains(&delete.variable) {
-                    return Err(undefined_variable_error(
-                        &delete.variable,
-                        &self.context,
-                        " in DELETE",
-                    ));
+                // Validate that the variables to delete are defined
+                for variable in &delete.variables {
+                    if !self.context.contains(variable) {
+                        return Err(undefined_variable_error(
+                            variable,
+                            &self.context,
+                            " in DELETE",
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -443,12 +588,18 @@ impl Binder {
                 self.bind_operator(&unwind.input)?;
                 // Validate the expression being unwound
                 self.validate_expression(&unwind.expression)?;
+                self.note_typed(&unwind.variable, &unwind.expression);
                 // Add the new variable to the context
                 self.context.add_variable(
                     unwind.variable.clone(),
                     VariableInfo {
                         name: unwind.variable.clone(),
-                        data_type: LogicalType::Any, // Unwound elements can be any type
+                        // A list literal's item type, so that an item none of
+                        // whose values can be a node is refused as one.
+                        data_type: match self.infer_expression_type(&unwind.expression) {
+                            LogicalType::List(item) => *item,
+                            _ => LogicalType::Any,
+                        },
                         is_node: false,
                         is_edge: false,
                     },
@@ -708,15 +859,7 @@ impl Binder {
                     );
                 }
                 // Add the path alias variable to the context
-                self.context.add_variable(
-                    sp.path_alias.clone(),
-                    VariableInfo {
-                        name: sp.path_alias.clone(),
-                        data_type: LogicalType::Any, // Path is a complex type
-                        is_node: false,
-                        is_edge: false,
-                    },
-                );
+                self.bind_element(&sp.path_alias, Element::Path)?;
                 // Also add the path length variable for length(p) calls
                 let path_length_var = format!("_path_length_{}", sp.path_alias);
                 self.context.add_variable(
@@ -1141,30 +1284,47 @@ impl Binder {
             let conflict = match element {
                 Element::Node if info.is_edge => Some("is an edge, so it cannot also be a node"),
                 Element::Edge if info.is_node => Some("is a node, so it cannot also be an edge"),
+                Element::Node if holds_a_path(info) => {
+                    Some("is a path, so it cannot also be a node")
+                }
+                Element::Edge if holds_a_path(info) => {
+                    Some("is a path, so it cannot also be an edge")
+                }
+                Element::Path if info.is_node => Some("is a node, so it cannot also be a path"),
+                Element::Path if info.is_edge => Some("is an edge, so it cannot also be a path"),
                 Element::Node if holds_a_value(info) => {
                     Some("holds a value, so it cannot be a node")
                 }
                 Element::Edge if holds_a_value(info) => {
                     Some("holds a value, so it cannot be an edge")
                 }
+                Element::Path if holds_a_value(info) => {
+                    Some("holds a value, so it cannot be a path")
+                }
+                Element::Node if holds_a_list(info) => Some("holds a list, so it cannot be a node"),
+                Element::Edge if holds_a_list(info) => {
+                    Some("holds a list, so it cannot be an edge")
+                }
+                Element::Path if holds_a_list(info) => Some("holds a list, so it cannot be a path"),
                 _ => None,
             };
             if let Some(conflict) = conflict {
                 return Err(binding_error(format!("Variable '{name}' {conflict}")));
             }
+            self.matches_a_parameter |=
+                !info.is_node && !info.is_edge && self.typed_by_a_parameter.contains(name);
         }
-        let is_edge = element == Element::Edge;
         self.context.add_variable(
             name.to_string(),
             VariableInfo {
                 name: name.to_string(),
-                data_type: if is_edge {
-                    LogicalType::Edge
-                } else {
-                    LogicalType::Node
+                data_type: match element {
+                    Element::Node => LogicalType::Node,
+                    Element::Edge => LogicalType::Edge,
+                    Element::Path => LogicalType::Path,
                 },
-                is_node: !is_edge,
-                is_edge,
+                is_node: element == Element::Node,
+                is_edge: element == Element::Edge,
             },
         );
         Ok(())
@@ -1226,9 +1386,18 @@ impl Binder {
             )));
         }
 
-        // Add edge variable if present
+        // Add edge variable if present. A variable-length relationship may
+        // be a list of relationships bound before (`WITH [r1, r2] AS rs MATCH
+        // (a)-[rs*]->(b)`, TCK Match4 [8]).
         if let Some(ref edge_var) = expand.edge_variable {
-            self.bind_element(edge_var, Element::Edge)?;
+            let a_bound_list = expand.max_hops != Some(1)
+                && self
+                    .context
+                    .get(edge_var)
+                    .is_some_and(|info| matches!(info.data_type, LogicalType::List(_)));
+            if !a_bound_list {
+                self.bind_element(edge_var, Element::Edge)?;
+            }
         }
 
         // Add target variable
@@ -1237,15 +1406,7 @@ impl Binder {
         // Add path variables for variable-length paths
         if let Some(ref path_alias) = expand.path_alias {
             // Register the path variable itself (e.g. p in MATCH p=...)
-            self.context.add_variable(
-                path_alias.clone(),
-                VariableInfo {
-                    name: path_alias.clone(),
-                    data_type: LogicalType::Any,
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
+            self.bind_element(path_alias, Element::Path)?;
             // length(p) → _path_length_p
             let path_length_var = format!("_path_length_{}", path_alias);
             self.context.add_variable(
@@ -1291,6 +1452,14 @@ impl Binder {
 
         // Validate the predicate expression
         self.validate_expression(&filter.predicate)?;
+
+        // A node, an edge or a path is no truth value (`WHERE (n)`, `WHERE NOT n`)
+        if let Some((name, kind)) = element_as_condition(&filter.predicate, &self.context) {
+            return Err(binding_error(format!(
+                "Variable '{name}' is {kind}, which is not a condition: test a property \
+                 or a pattern of it"
+            )));
+        }
 
         Ok(())
     }
@@ -1403,6 +1572,7 @@ impl Binder {
             self.note_projected(&item.expression);
             self.validate_return_item(item)?;
             if let Some(ref alias) = item.alias {
+                self.note_typed(alias, &item.expression);
                 let data_type = self.infer_expression_type(&item.expression);
                 // A node or edge returned under an alias stays one, for a
                 // subquery's caller (see the `Apply` arm of `bind_operator`).
@@ -1440,13 +1610,19 @@ impl Binder {
                 }
                 Ok(())
             }
-            LogicalExpression::Property { variable, .. } => {
-                if !self.context.contains(variable) {
+            LogicalExpression::Property { variable, property } => {
+                let Some(info) = self.context.get(variable) else {
                     return Err(undefined_variable_error(
                         variable,
                         &self.context,
                         " in property access",
                     ));
+                };
+                if holds_a_path(info) {
+                    return Err(binding_error(format!(
+                        "Variable '{variable}' is a path, which has no property '{property}': \
+                         read it from nodes({variable}) or relationships({variable})"
+                    )));
                 }
                 Ok(())
             }
@@ -1621,20 +1797,7 @@ impl Binder {
                     .map_or(LogicalType::Any, |info| info.data_type.clone())
             }
             LogicalExpression::Property { .. } => LogicalType::Any, // Properties can be any type
-            LogicalExpression::Literal(value) => {
-                // Infer type from literal value
-                use grafeo_common::types::Value;
-                match value {
-                    Value::Bool(_) => LogicalType::Bool,
-                    Value::Int64(_) => LogicalType::Int64,
-                    Value::Float64(_) => LogicalType::Float64,
-                    Value::String(_) => LogicalType::String,
-                    Value::List(_) => LogicalType::Any, // Complex type
-                    Value::Map(_) => LogicalType::Any,  // Complex type
-                    Value::Null => LogicalType::Any,
-                    _ => LogicalType::Any,
-                }
-            }
+            LogicalExpression::Literal(value) => literal_type(value),
             LogicalExpression::Binary { .. } => LogicalType::Any, // Could be bool or numeric
             LogicalExpression::Unary { .. } => LogicalType::Any,
             LogicalExpression::FunctionCall { callee, .. } => match callee {
@@ -1642,12 +1805,15 @@ impl Binder {
                 | Callee::Builtin(BuiltinFunction::Id) => LogicalType::Int64,
                 Callee::Aggregate(AggregateFunction::Avg) => LogicalType::Float64,
                 Callee::Builtin(BuiltinFunction::Type) => LogicalType::String,
+                Callee::Builtin(BuiltinFunction::Path) => LogicalType::Path,
                 // List-returning functions (labels, collect) use Any: the
                 // element type is not tracked.
                 _ => LogicalType::Any,
             },
-            LogicalExpression::List(_) => LogicalType::Any, // Complex type
-            LogicalExpression::Map(_) => LogicalType::Any,  // Complex type
+            LogicalExpression::List(items) => LogicalType::List(Box::new(item_type(
+                items.iter().map(|item| self.infer_expression_type(item)),
+            ))),
+            LogicalExpression::Map(_) => any_map(),
             _ => LogicalType::Any,
         }
     }
@@ -2353,7 +2519,6 @@ mod tests {
                 LogicalExpression::Literal(grafeo_common::types::Value::String("Alix".into())),
             )],
             replace: false,
-            is_edge: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "n".to_string(),
                 label: None,
@@ -2370,11 +2535,11 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_node_rejects_undefined_variable() {
-        use crate::query::plan::DeleteNodeOp;
+    fn test_delete_rejects_undefined_variable() {
+        use crate::query::plan::DeleteOp;
 
-        let plan = LogicalPlan::new(LogicalOperator::DeleteNode(DeleteNodeOp {
-            variable: "phantom".to_string(),
+        let plan = LogicalPlan::new(LogicalOperator::Delete(DeleteOp {
+            variables: vec!["n".to_string(), "phantom".to_string()],
             detach: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "n".to_string(),
@@ -2386,24 +2551,6 @@ mod tests {
         let mut binder = Binder::new();
         let err = binder.bind(&plan).unwrap_err();
         assert!(err.to_string().contains("Undefined variable 'phantom'"));
-    }
-
-    #[test]
-    fn test_delete_edge_rejects_undefined_variable() {
-        use crate::query::plan::DeleteEdgeOp;
-
-        let plan = LogicalPlan::new(LogicalOperator::DeleteEdge(DeleteEdgeOp {
-            variable: "gone".to_string(),
-            input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
-                variable: "n".to_string(),
-                label: None,
-                input: None,
-            })),
-        }));
-
-        let mut binder = Binder::new();
-        let err = binder.bind(&plan).unwrap_err();
-        assert!(err.to_string().contains("Undefined variable 'gone'"));
     }
 
     // --- WITH/Project clause ---
@@ -3284,8 +3431,8 @@ mod tests {
         // ORDINALITY and OFFSET are both typed Int64.
         assert_eq!(ctx.get("i").unwrap().data_type, LogicalType::Int64);
         assert_eq!(ctx.get("j").unwrap().data_type, LogicalType::Int64);
-        // Element variable is Any (could be any list-element type).
-        assert_eq!(ctx.get("x").unwrap().data_type, LogicalType::Any);
+        // The element variable has the list literal's item type.
+        assert_eq!(ctx.get("x").unwrap().data_type, LogicalType::Int64);
         // None of the three is a node or edge.
         for v in ["x", "i", "j"] {
             let info = ctx.get(v).unwrap();
@@ -3941,6 +4088,7 @@ mod tests {
                 label: None,
                 input: None,
             })),
+            shared: Vec::new(),
         }));
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();
@@ -4762,7 +4910,7 @@ mod tests {
                 },
                 alias: Some("u".to_string()),
             },
-            // List and Map expressions are Any.
+            // List and Map expressions are lists and maps.
             Projection {
                 expression: LogicalExpression::List(vec![]),
                 alias: Some("lit_list".to_string()),
@@ -4801,16 +4949,23 @@ mod tests {
         assert_eq!(ctx.get("i").unwrap().data_type, LogicalType::Int64);
         assert_eq!(ctx.get("f").unwrap().data_type, LogicalType::Float64);
         assert_eq!(ctx.get("s").unwrap().data_type, LogicalType::String);
-        assert_eq!(ctx.get("l").unwrap().data_type, LogicalType::Any);
-        assert_eq!(ctx.get("m").unwrap().data_type, LogicalType::Any);
-        assert_eq!(ctx.get("n").unwrap().data_type, LogicalType::Any);
+        // An empty list has no item type; a map holds any values.
+        assert_eq!(
+            ctx.get("l").unwrap().data_type,
+            LogicalType::List(Box::new(LogicalType::Null))
+        );
+        assert_eq!(ctx.get("m").unwrap().data_type, any_map());
+        assert_eq!(ctx.get("n").unwrap().data_type, LogicalType::Null);
         assert_eq!(ctx.get("cnt").unwrap().data_type, LogicalType::Int64);
         assert_eq!(ctx.get("avg_val").unwrap().data_type, LogicalType::Float64);
         assert_eq!(ctx.get("tname").unwrap().data_type, LogicalType::String);
         assert_eq!(ctx.get("lbls").unwrap().data_type, LogicalType::Any);
         assert_eq!(ctx.get("u").unwrap().data_type, LogicalType::Any);
-        assert_eq!(ctx.get("lit_list").unwrap().data_type, LogicalType::Any);
-        assert_eq!(ctx.get("lit_map").unwrap().data_type, LogicalType::Any);
+        assert_eq!(
+            ctx.get("lit_list").unwrap().data_type,
+            LogicalType::List(Box::new(LogicalType::Null))
+        );
+        assert_eq!(ctx.get("lit_map").unwrap().data_type, any_map());
         assert_eq!(ctx.get("unary_ty").unwrap().data_type, LogicalType::Any);
         assert_eq!(ctx.get("bin_ty").unwrap().data_type, LogicalType::Any);
     }

@@ -165,6 +165,15 @@ export interface DatabaseOptions {
   planCacheLimit?: number;
 }
 
+/** The options of `Database.importSnapshot(data, options)` and `Database.importSnapshotSigned`. */
+export interface SnapshotImportOptions extends DatabaseOptions {
+  /**
+   * How many bytes the snapshot may have, a positive whole number: by default the memory limit
+   * (`memoryLimit`, or its 768 MiB default). A bigger snapshot is refused before any of it is read.
+   */
+  maxSnapshotBytes?: number;
+}
+
 /**
  * The bytes a database holds, as its accounts count them, and its limits, with the engine's key
  * names. The parts' keys follow the storage engine and may change in any release.
@@ -398,14 +407,14 @@ export class Database {
    * defaults, never the settings of the database that exported it.
    *
    * @param data - Bytes previously produced by `exportSnapshot()`.
-   * @param options - The constructor's options, such as `memoryLimit`.
+   * @param options - The constructor's options, such as `memoryLimit`, and `maxSnapshotBytes`.
    *
    * @example
    * ```js
    * const db = Database.importSnapshot(bytes, { memoryLimit: 256 * 1024 * 1024 });
    * ```
    */
-  static importSnapshot(data: Uint8Array, options?: DatabaseOptions | null): Database;
+  static importSnapshot(data: Uint8Array, options?: SnapshotImportOptions | null): Database;
 
   /**
    * Returns schema information: the labels, edge types and property keys

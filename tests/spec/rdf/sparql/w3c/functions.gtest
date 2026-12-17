@@ -1839,9 +1839,6 @@ tests:
 
   # IRI()/URI()
   - name: iri01
-    xfail:
-      spec: "W3C SPARQL 1.1 functions/iri01"
-      issue: fix in 0.6.5
     setup:
       - |
         INSERT DATA {
@@ -1872,9 +1869,6 @@ tests:
 
   # IRI()/URI() when the input is an IRI
   - name: iri02
-    xfail:
-      spec: "W3C SPARQL 1.1 functions/iri02"
-      issue: fix in 0.6.5
     setup:
       - |
         INSERT DATA {

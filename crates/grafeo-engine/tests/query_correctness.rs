@@ -2030,8 +2030,8 @@ mod cypher_db_execute {
 
     #[test]
     fn test_cypher_delete_edge_variable() {
-        // Regression: MATCH (a)-[e:KNOWS]->(b) DELETE e must emit DeleteEdgeOp,
-        // not DeleteNodeOp, so the edge (not the node) is removed.
+        // Regression: MATCH (a)-[e:KNOWS]->(b) DELETE e removes the edge, not
+        // the node.
         let db = GrafeoDB::new_in_memory();
         db.execute_cypher("CREATE (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'})")
             .unwrap();

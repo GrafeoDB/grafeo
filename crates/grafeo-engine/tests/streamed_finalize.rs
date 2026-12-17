@@ -126,14 +126,15 @@ fn a_top_k_within_the_limit_needs_no_spill() {
 /// A top-k whose rows outgrow the statement's memory goes on as the spilling sort and a limit:
 /// with a spill path it gives the oracle's rows in the oracle's order (ties in the order the
 /// rows came, as the sort keeps them) and leaves no spill file; without one it fails with
-/// `GRAFEO-S001`, as the sort does.
+/// `GRAFEO-S001`, as the sort does. The skip keeps the top-k's rows and leaves ten, so the
+/// result, which counts against the query memory limit too, stays small.
 #[test]
 fn a_top_k_past_the_limit_spills_as_the_sort_does() {
     let dbs = databases();
     for query in [
-        "MATCH (n:Person) RETURN n.name ORDER BY n.age LIMIT 30000",
-        "MATCH (n:Person) RETURN n.name ORDER BY n.age DESC LIMIT 20000",
-        "MATCH (n:Person) RETURN n.name ORDER BY n.city LIMIT 25000",
+        "MATCH (n:Person) RETURN n.name ORDER BY n.age SKIP 29990 LIMIT 10",
+        "MATCH (n:Person) RETURN n.name ORDER BY n.age DESC SKIP 19990 LIMIT 10",
+        "MATCH (n:Person) RETURN n.name ORDER BY n.city SKIP 24990 LIMIT 10",
     ] {
         let refused = dbs
             .without_a_spill_path

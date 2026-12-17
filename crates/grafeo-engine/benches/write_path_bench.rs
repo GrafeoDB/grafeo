@@ -9,9 +9,10 @@
 //! iteration.
 //!
 //! The scale defaults to 10,000 statements (100,000 rows for the large batch
-//! calls, 4,000 and 32,000 rows for the bulk `SET` and 100,000 nodes for the
-//! reads); `GRAFEO_BENCH_SCALE` divides it, for example
-//! `GRAFEO_BENCH_SCALE=10` for a quick run or under CodSpeed.
+//! calls, 4,000 and 32,000 rows for the bulk `SET`, 100,000 nodes for the
+//! reads and 100,000 commits behind a long reader); `GRAFEO_BENCH_SCALE`
+//! divides it, for example `GRAFEO_BENCH_SCALE=10` for a quick run or under
+//! CodSpeed.
 //!
 //! `GRAFEO_BENCH_STORAGE` picks the databases: `mem` runs the in-memory
 //! cases, the reads and the transaction manager, whose cost is CPU work;
@@ -851,6 +852,55 @@ fn bench_read_horizon(c: &mut Criterion) {
 }
 
 // ============================================================================
+// Commits beside a long reader
+// ============================================================================
+
+/// Commits made since the reader began, before the measured ones.
+const COMMITS_BEHIND: usize = 100_000;
+/// Commits per iteration.
+const READER_COMMITS: usize = 1_000;
+
+/// Single-statement commits with a read transaction open across all of them, early in its life and
+/// `COMMITS_BEHIND` commits later, against the same commits with none open. A commit that looked at
+/// every one since the oldest transaction began would be slower the later it comes (#673).
+fn bench_long_reader(c: &mut Criterion) {
+    if !Storage::Memory.measured() {
+        return;
+    }
+    let commits = scaled(READER_COMMITS);
+    let mut group = slow_group(c, "long_reader");
+    for (tag, open) in [("no_reader", false), ("reader", true)] {
+        for behind in [0, scaled(COMMITS_BEHIND)] {
+            group.bench_function(format!("gql_insert_x{commits}/{tag}/{behind}"), |b| {
+                let people = person_params(behind + commits);
+                per_iteration(
+                    b,
+                    || {
+                        let db = GrafeoDB::new_in_memory();
+                        let mut reader = db.session();
+                        if open {
+                            reader.begin_transaction().expect("begin");
+                            reader.execute("MATCH (n) RETURN n").expect("read");
+                        }
+                        let session = db.session();
+                        for person in &people[..behind] {
+                            gql(&session, GQL_INSERT, person.clone());
+                        }
+                        (reader, session, db)
+                    },
+                    |(_, session, _)| {
+                        for person in &people[behind..] {
+                            gql(session, GQL_INSERT, person.clone());
+                        }
+                    },
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+// ============================================================================
 // Checkpoints
 // ============================================================================
 
@@ -955,8 +1005,8 @@ fn bench_checkpoints(c: &mut Criterion) {
 /// no doc comment.
 mod groups {
     use super::{
-        bench_batch_calls, bench_checkpoints, bench_query_writes, bench_read_horizon, bench_reads,
-        bench_rollback,
+        bench_batch_calls, bench_checkpoints, bench_long_reader, bench_query_writes,
+        bench_read_horizon, bench_reads, bench_rollback,
     };
 
     criterion::criterion_group!(
@@ -966,6 +1016,7 @@ mod groups {
         bench_rollback,
         bench_reads,
         bench_read_horizon,
+        bench_long_reader,
         bench_checkpoints
     );
 }

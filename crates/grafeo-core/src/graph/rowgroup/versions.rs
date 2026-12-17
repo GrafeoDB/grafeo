@@ -19,7 +19,7 @@
 //! deletes met for a few words, not for its 2,048 rows, and allocates no
 //! array for them.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use smallvec::SmallVec;
 
@@ -157,6 +157,16 @@ impl Deletes {
     }
 }
 
+/// Calls `seen` with each row word `index`'s `bits` name, ascending.
+#[inline]
+fn each_row(index: usize, mut bits: u64, seen: &mut impl FnMut(usize)) {
+    while bits != 0 {
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        seen(index * 64 + bit);
+    }
+}
+
 /// A row of a vector as the short list of delete stamps keeps it.
 fn key(row: usize) -> u16 {
     u16::try_from(row).expect("a row of a vector is below 2,048")
@@ -181,7 +191,7 @@ struct PerRowInserts {
     /// (they kept the constant stamp, which may be an open transaction's)
     /// and every row a create stamped since. The rows outside it hold every
     /// reader's stamp, so whether the vector is settled costs what its
-    /// writes did, not its rows (see [`Stamped::settled_by_written`]).
+    /// writes did, not its rows (see [`Stamped::gone_by`]).
     written: [u64; WORDS],
 }
 
@@ -344,15 +354,19 @@ impl Stamped {
         }
     }
 
-    /// Whether every stamp of a row that exists is a commit at or before
-    /// `horizon`, reading the rows a create stamped since the vector took a
-    /// stamp per row (`PerRowInserts::written`) and the rows with a delete
-    /// stamp alone: what [`settled_by`](Self::settled_by) answers, in what
-    /// the vector's writes cost.
-    fn settled_by_written(&self, horizon: u64) -> bool {
+    /// The rows of a vector settled by `horizon` that a delete took out,
+    /// ascending; `None` when a stamp of a row that exists is no commit at or
+    /// before it. Goes over the deletes once, and reads of the creates the
+    /// rows one stamped since the vector took a stamp per row
+    /// (`PerRowInserts::written`) with `written`, else every row: the two
+    /// answer alike.
+    fn gone_by(&self, horizon: u64, written: bool) -> Option<Vec<usize>> {
         let settled = |stamp: u64| stamp & PENDING == 0 && stamp <= horizon;
         let created = match &self.created {
             Inserts::Constant(stamp) => self.exists.is_empty() || settled(*stamp),
+            Inserts::PerRow(inserts) if !written => {
+                self.exists.rows().all(|row| settled(inserts.stamps[row]))
+            }
             Inserts::PerRow(inserts) => inserts.written.iter().enumerate().all(|(at, written)| {
                 let mut bits = written & self.exists.word(at);
                 while bits != 0 {
@@ -365,30 +379,42 @@ impl Stamped {
                 true
             }),
         };
-        created
-            && self.deleted.as_ref().is_none_or(|deletes| {
-                deletes
-                    .of(&self.exists)
-                    .all(|(_, stamp)| stamp == ABSENT || settled(stamp))
-            })
-    }
-
-    /// Whether every stamp of a row that exists is a commit at or before
-    /// `horizon`, every row read: the reference of the collect of every
-    /// vector ([`Versions::collapse`]), which
-    /// [`settled_by_written`](Self::settled_by_written) must answer alike.
-    fn settled_by(&self, horizon: u64) -> bool {
-        let settled = |stamp: u64| stamp & PENDING == 0 && stamp <= horizon;
-        let created = match &self.created {
-            Inserts::Constant(stamp) => self.exists.is_empty() || settled(*stamp),
-            Inserts::PerRow(inserts) => self.exists.rows().all(|row| settled(inserts.stamps[row])),
+        if !created {
+            return None;
+        }
+        let mut gone = Vec::new();
+        let Some(deletes) = &self.deleted else {
+            return Some(gone);
         };
-        created
-            && self.deleted.as_ref().is_none_or(|deletes| {
-                deletes
-                    .of(&self.exists)
-                    .all(|(_, stamp)| stamp == ABSENT || settled(stamp))
-            })
+        match &deletes.stamps {
+            // The short list holds a delete's stamp beside its row.
+            DeleteStamps::Few(few) => {
+                for &(row, stamp) in few {
+                    let row = usize::from(row);
+                    if !self.exists.get(row) {
+                        continue;
+                    }
+                    if !settled(stamp) {
+                        return None;
+                    }
+                    gone.push(row);
+                }
+            }
+            DeleteStamps::PerRow(stamps) => {
+                for (at, rows) in deletes.rows.iter().enumerate() {
+                    let mut bits = rows & self.exists.word(at);
+                    while bits != 0 {
+                        let row = at * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if !settled(stamps[row]) {
+                            return None;
+                        }
+                        gone.push(row);
+                    }
+                }
+            }
+        }
+        Some(gone)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -584,27 +610,66 @@ impl Versions {
     /// The loop is internal, so a scan compiles to two plain loops: an
     /// external iterator here cost a scan of 10k rows about 10 us.
     pub(super) fn for_each_visible(&self, rows: &Bitset, read: Read, mut seen: impl FnMut(usize)) {
-        for (index, &asked) in rows.words().iter().enumerate() {
-            let mut bits = self.visible_word(index, asked, read);
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                seen(index * 64 + bit);
-            }
-        }
+        let words = rows.words();
+        let _all = self.for_each_visible_word(
+            words.len(),
+            |index| words[index],
+            0,
+            read,
+            |index, bits| {
+                each_row(index, bits, &mut seen);
+                ControlFlow::Continue(())
+            },
+        );
     }
 
     /// Calls `seen` with every row `read` sees, ascending, a word of rows
     /// at a time.
     pub(super) fn for_each_visible_row(&self, read: Read, mut seen: impl FnMut(usize)) {
-        for index in 0..self.vectors.len() * WORDS {
-            let mut bits = self.visible_word(index, u64::MAX, read);
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                seen(index * 64 + bit);
+        let _all = self.for_each_visible_word(
+            self.words(),
+            |_| u64::MAX,
+            0,
+            read,
+            |index, bits| {
+                each_row(index, bits, &mut seen);
+                ControlFlow::Continue(())
+            },
+        );
+    }
+
+    /// How many 64-row words its vectors cover.
+    pub(super) fn words(&self) -> usize {
+        self.vectors.len() * WORDS
+    }
+
+    /// Calls `seen` with each word of the first `words` from the one holding
+    /// row `from`, as the mask of the rows at or past `from` that
+    /// `asked(index)` names and `read` sees (see
+    /// [`visible_word`](Self::visible_word)), ascending and skipping a word
+    /// with none, until `seen` breaks: a paged read starts at its position
+    /// and stops at a word's end.
+    #[inline]
+    pub(super) fn for_each_visible_word(
+        &self,
+        words: usize,
+        asked: impl Fn(usize) -> u64,
+        from: usize,
+        read: Read,
+        mut seen: impl FnMut(usize, u64) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let first = from / 64;
+        for index in first..words {
+            let mut mask = asked(index);
+            if index == first {
+                mask &= u64::MAX << (from % 64);
+            }
+            let bits = self.visible_word(index, mask, read);
+            if bits != 0 {
+                seen(index, bits)?;
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// How many rows `read` sees.
@@ -697,17 +762,15 @@ impl Versions {
         self.recount_vector(index, before);
     }
 
-    /// The first row of the first vector that holds a row in any version
-    /// (created, pending or deleted and not collected), `None` for none: no
-    /// reader can see a row below it.
-    pub(super) fn first_vector_row(&self) -> Option<usize> {
-        self.vectors
-            .iter()
-            .position(|vector| match vector {
-                Vector::Flat(exists) => !exists.is_empty(),
-                Vector::Stamped(stamped) => !stamped.exists.is_empty(),
-            })
-            .map(|index| index * VECTOR_ROWS)
+    /// Whether vector `index` holds a row in any version (created, pending
+    /// or deleted and not collected): one without holds no row any reader
+    /// can see.
+    pub(super) fn holds_rows(&self, index: usize) -> bool {
+        match self.vectors.get(index) {
+            None => false,
+            Some(Vector::Flat(exists)) => !exists.is_empty(),
+            Some(Vector::Stamped(stamped)) => !stamped.exists.is_empty(),
+        }
     }
 
     /// The rows that exist, ascending, each with its version.
@@ -731,95 +794,62 @@ impl Versions {
     /// `horizon`: its rows deleted by then are gone, the others become rows
     /// every reader sees. Returns the rows that are gone, ascending; the
     /// caller takes their data out.
+    #[cfg(test)]
     pub(super) fn collapse(&mut self, horizon: u64) -> Vec<usize> {
         let mut gone = Vec::new();
         for index in 0..self.vectors.len() {
-            let before = self.vector_bytes(index);
-            self.collapse_into(index, horizon, &mut gone);
-            self.recount_vector(index, before);
+            if let Some(rows) = self.collapsible(index, horizon, false) {
+                self.apply_collapse(index, &rows);
+                gone.extend(rows);
+            }
         }
         gone
     }
 
-    /// [`collapse`](Self::collapse) of vector `index` alone, in what its
-    /// writes cost: whether it is settled reads the rows its creates and
-    /// deletes stamped (`Stamped::settled_by_written`), and the vector keeps
-    /// its bits and clears the rows deleted, where `collapse` builds them
-    /// anew from every row (the reference this must equal, which the collect
-    /// of every vector keeps).
-    pub(super) fn collapse_vector(&mut self, index: usize, horizon: u64) -> Vec<usize> {
+    /// The rows a collapse of vector `index` at `horizon` takes out, without
+    /// changing anything: `None` when it holds no stamps or is not settled
+    /// by `horizon` (by the rows its writes stamped with `written`, by every
+    /// stamp else). A collect clears these rows first and then applies them
+    /// ([`apply_collapse`](Self::apply_collapse)), so the two cannot differ.
+    pub(super) fn collapsible(
+        &self,
+        index: usize,
+        horizon: u64,
+        written: bool,
+    ) -> Option<Vec<usize>> {
+        let Some(Vector::Stamped(stamped)) = self.vectors.get(index) else {
+            return None;
+        };
+        let mut gone = stamped.gone_by(horizon, written)?;
+        for row in &mut gone {
+            *row += index * VECTOR_ROWS;
+        }
+        Some(gone)
+    }
+
+    /// Collapses vector `index` as [`collapsible`](Self::collapsible) found
+    /// it, `gone` the rows it found gone (nothing written to the vector
+    /// since): the vector becomes flat, without them.
+    pub(super) fn apply_collapse(&mut self, index: usize, gone: &[usize]) {
         let before = self.vector_bytes(index);
-        let gone = self.collapse_vector_uncounted(index, horizon);
-        self.recount_vector(index, before);
-        gone
-    }
-
-    /// [`collapse_vector`](Self::collapse_vector), leaving the count to it.
-    fn collapse_vector_uncounted(&mut self, index: usize, horizon: u64) -> Vec<usize> {
-        let mut gone = Vec::new();
-        let Some(vector) = self.vectors.get_mut(index) else {
-            return gone;
-        };
-        let Vector::Stamped(stamped) = vector else {
-            return gone;
-        };
-        if !stamped.settled_by_written(horizon) {
-            return gone;
-        }
-        let mut exists = std::mem::take(&mut stamped.exists);
-        if let Some(deletes) = &stamped.deleted {
+        if let Some(vector) = self.vectors.get_mut(index)
+            && let Vector::Stamped(stamped) = vector
+        {
+            let mut exists = std::mem::take(&mut stamped.exists);
             let base = index * VECTOR_ROWS;
-            for (at, rows) in deletes.rows.iter().enumerate() {
-                let mut bits = rows & exists.word(at);
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if deletes.get(at * 64 + bit) != ABSENT {
-                        exists.clear(at * 64 + bit);
-                        gone.push(base + at * 64 + bit);
-                    }
-                }
+            for &row in gone {
+                exists.clear(row - base);
             }
+            // As a load leaves it: no word past the last row.
+            exists.trim();
+            *vector = Vector::Flat(exists);
         }
-        // As the rebuild leaves it: no word past the last row.
-        exists.trim();
-        *vector = Vector::Flat(exists);
-        gone
+        self.recount_vector(index, before);
     }
 
-    /// Collapses vector `index` if its stamps are all committed at or before
-    /// `horizon`, pushing its rows that are gone onto `gone`.
-    fn collapse_into(&mut self, index: usize, horizon: u64, gone: &mut Vec<usize>) {
-        let Some(vector) = self.vectors.get_mut(index) else {
-            return;
-        };
-        let Vector::Stamped(stamped) = vector else {
-            return;
-        };
-        if !stamped.settled_by(horizon) {
-            return;
-        }
-        // Built anew, a word at a time in ascending order as a load sets
-        // its rows, so it holds what a load would; the rows with a delete
-        // stamp alone are looked at.
-        let mut exists = Bitset::default();
-        let base = index * VECTOR_ROWS;
-        for (at, word) in stamped.exists.words().iter().enumerate() {
-            let mut kept = *word;
-            if let Some(deletes) = &stamped.deleted {
-                let mut bits = kept & deletes.rows[at];
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if deletes.get(at * 64 + bit) != ABSENT {
-                        kept &= !(1 << bit);
-                        gone.push(base + at * 64 + bit);
-                    }
-                }
-            }
-            exists.set_word(at, kept);
-        }
-        *vector = Vector::Flat(exists);
+    /// How many vectors of rows it holds.
+    pub(super) fn vector_count(&self) -> usize {
+        self.vectors.len()
     }
 
     /// Whether vector `index` holds stamps.
@@ -1425,6 +1455,35 @@ mod tests {
                             })
                             .collect();
                         assert_eq!(deleted, expected_deleted, "{what}: deleted by {horizon}");
+                        // A stamped vector's rows that go, with the creates
+                        // read by what was written and one by one.
+                        for (index, chunk) in model.chunks(VECTOR_ROWS).enumerate() {
+                            let settled = |stamp: u64| stamp & PENDING == 0 && stamp <= horizon;
+                            let exist = || {
+                                chunk
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, version)| version.created != ABSENT)
+                            };
+                            let goes = versions.is_stamped(index)
+                                && exist().all(|(_, version)| {
+                                    settled(version.created)
+                                        && (version.deleted == ABSENT || settled(version.deleted))
+                                });
+                            let expected: Option<Vec<usize>> = goes.then(|| {
+                                exist()
+                                    .filter(|(_, version)| version.deleted != ABSENT)
+                                    .map(|(offset, _)| index * VECTOR_ROWS + offset)
+                                    .collect()
+                            });
+                            for written in [true, false] {
+                                assert_eq!(
+                                    versions.collapsible(index, horizon, written),
+                                    expected,
+                                    "{what}: vector {index} at {horizon}, written {written}"
+                                );
+                            }
+                        }
                         let gone = versions.collapse(horizon);
                         let mut expected_gone = Vec::new();
                         // A collapsed vector holds bits: its rows are every

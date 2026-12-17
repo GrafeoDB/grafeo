@@ -15,8 +15,7 @@ Distinct
 CreateNode
 CreateEdge
 Create
-DeleteNode
-DeleteEdge
+Delete
 SetProperty
 AddLabel
 RemoveLabel
@@ -63,3 +62,4 @@ DropPropertyGraph
 MultiWayJoin
 CallProcedure
 LoadData
+Eager

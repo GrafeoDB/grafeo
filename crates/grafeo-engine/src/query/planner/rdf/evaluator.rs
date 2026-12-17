@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use grafeo_common::types::rdf::{Literal, Term};
+use grafeo_common::types::rdf::{BlankNode, Literal, Term, is_language_tag, resolve_iri};
 use grafeo_common::types::{Decimal, Value};
 use grafeo_core::execution::DataChunk;
 use grafeo_core::execution::operators::{
@@ -504,18 +504,30 @@ impl RdfExpressionPredicate {
                 }
                 other => {
                     let text = StringArg::of(&other)?;
-                    text.language.is_none().then(|| iri_value(&text.text))
+                    if text.language.is_some() {
+                        return None;
+                    }
+                    // Under a BASE the translation passes it as a second argument.
+                    Some(match self.simple_string(arg(1), chunk, row) {
+                        Some(base) => iri_value(&resolve_iri(&base, &text.text)),
+                        None => iri_value(&text.text),
+                    })
                 }
             },
             "BNODE" => {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static BNODE_COUNTER: AtomicU64 = AtomicU64::new(0);
                 let label = match arg(0) {
-                    None => format!(
-                        "grafeo-bnode-{}",
-                        BNODE_COUNTER.fetch_add(1, Ordering::Relaxed)
-                    ),
-                    Some(_) => format!("grafeo-bnode-{}", self.simple_string(arg(0), chunk, row)?),
+                    None => BlankNode::fresh_label(),
+                    Some(_) => {
+                        let text = self.simple_string(arg(0), chunk, row)?;
+                        // The translation passes the solution's own blank node as a second
+                        // argument; a fresh label holds no `_`, so the text cannot shift into it.
+                        match self.term(arg(1), chunk, row) {
+                            Some(Term::BlankNode(solution)) => {
+                                format!("{}_{text}", solution.id())
+                            }
+                            _ => BlankNode::fresh_label(),
+                        }
+                    }
                 };
                 Some(Value::RdfTerm(Arc::new(Term::blank(label))))
             }
@@ -532,7 +544,8 @@ impl RdfExpressionPredicate {
             "STRLANG" => {
                 let text = self.simple_string(arg(0), chunk, row)?;
                 let tag = self.simple_string(arg(1), chunk, row)?;
-                if tag.is_empty() {
+                // A tag that is no language tag is an error, so unbound.
+                if !is_language_tag(&tag) {
                     return None;
                 }
                 Some(Value::RdfTerm(Arc::new(Term::lang_literal(text, tag))))
@@ -769,6 +782,11 @@ impl RdfExpressionPredicate {
                         )]
                         Value::Float64(f) => Some(float_value(f as f32)),
                         _ => None,
+                    },
+                    "STRING" => match numeric(&value) {
+                        Some(Numeric::Float(f)) => Some(Value::from(terms::float_text(f))),
+                        Some(Numeric::Double(f)) => Some(Value::from(terms::double_text(f))),
+                        _ => xsd_cast(target, &cast_source(&value)?),
                     },
                     _ => xsd_cast(target, &cast_source(&value)?),
                 }

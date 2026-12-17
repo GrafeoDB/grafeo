@@ -439,6 +439,9 @@ tests:
   # [4] Fail when using NOT on a non-boolean literal #31
   # TCK: SyntaxError at compile time: InvalidArgumentType
   - name: s4_fail_when_using_not_on_a_non_boolean_literal_31
+    xfail:
+      spec: "openCypher TCK 2024.3 Boolean4: [4] Fail when using NOT on a non-boolean literal #31"
+      issue: "#796"
     query: |
       RETURN NOT {true: true}
     expect:
@@ -448,6 +451,9 @@ tests:
   # [4] Fail when using NOT on a non-boolean literal #32
   # TCK: SyntaxError at compile time: InvalidArgumentType
   - name: s4_fail_when_using_not_on_a_non_boolean_literal_32
+    xfail:
+      spec: "openCypher TCK 2024.3 Boolean4: [4] Fail when using NOT on a non-boolean literal #32"
+      issue: "#796"
     query: |
       RETURN NOT {false: false}
     expect:

@@ -86,7 +86,7 @@ tests:
       - "g.addV('Temp').property('name', 'delete_me')"
     query: "g.V().hasLabel('Temp').drop()"
     expect:
-      count: 1
+      empty: true
 
   - name: drop_vertex_verify
     statements:

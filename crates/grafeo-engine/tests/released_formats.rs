@@ -1196,8 +1196,8 @@ fn a_0_6_file_holds_the_sections_of_its_format() {
             })
             .unwrap();
         manager.close().unwrap();
-        // The search and property indexes are built from the data at open; the ring
-        // only after `rebuild_ring()`, which these steps do not run.
+        // The search and property indexes are built from the data at their first use; the
+        // ring only after `rebuild_ring()`, which these steps do not run.
         assert_eq!(
             sections,
             [

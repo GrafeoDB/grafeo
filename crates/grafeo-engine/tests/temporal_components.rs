@@ -16,6 +16,7 @@
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
 use grafeo_common::types::{Timestamp, Value};
+use grafeo_core::execution::operators::{BuiltinFunction, FunctionGroup};
 use grafeo_engine::{GrafeoDB, Session};
 
 /// 2020-05-25T00:00:00Z, a Monday, in milliseconds after the Unix epoch.
@@ -38,7 +39,8 @@ fn gql(session: &Session, query: &str) -> Vec<Vec<Value>> {
 }
 
 /// Reads each `component` of the value `binding` (a Cypher expression), as
-/// `WITH <binding> AS d RETURN d.<component>`, and checks it.
+/// `WITH <binding> AS d RETURN d.<component>` and, of a call, as
+/// `RETURN <binding>.<component>`, and checks it.
 fn assert_components(session: &Session, binding: &str, expected: &[(&str, Value)]) {
     for (component, value) in expected {
         let query = format!("WITH {binding} AS d RETURN d.{component} AS c");
@@ -47,6 +49,11 @@ fn assert_components(session: &Session, binding: &str, expected: &[(&str, Value)
             [vec![value.clone()]],
             "{binding}.{component}"
         );
+        if binding.ends_with(')') {
+            let query = format!("RETURN {binding}.{component} AS c");
+            assert_eq!(cypher(session, &query), [vec![value.clone()]], "{query}");
+            assert_eq!(gql(session, &query), [vec![value.clone()]], "GQL: {query}");
+        }
     }
 }
 
@@ -345,4 +352,324 @@ fn gql_component_functions_read_the_same_values() {
         ),
         [vec![int(2020), int(5), int(25), int(19), int(3), int(8)]]
     );
+}
+
+/// A component reads from every expression that gives a temporal value, not
+/// only from a name.
+#[test]
+fn a_component_of_an_expression_reads_as_one_of_a_name() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for (expression, expected) in [
+        ("date_trunc('month', date('2020-05-25')).day", int(1)),
+        ("coalesce(null, date('2020-05-25')).month", int(5)),
+        (
+            "nullif(date('2020-05-25'), date('2021-01-01')).month",
+            int(5),
+        ),
+        (
+            "(CASE WHEN true THEN date('2020-05-25') ELSE null END).month",
+            int(5),
+        ),
+        ("(date('2020-05-25') + duration('P1M')).month", int(6)),
+        ("head([date('2020-05-25')]).month", int(5)),
+    ] {
+        let query = format!("RETURN {expression} AS c");
+        assert_eq!(
+            cypher(&session, &query),
+            [vec![expected.clone()]],
+            "{query}"
+        );
+        assert_eq!(gql(&session, &query), [vec![expected]], "GQL: {query}");
+    }
+    // Read from the clock: only that there is one.
+    for call in ["date()", "datetime()", "current_date()", "now()"] {
+        let query = format!("RETURN {call}.year >= 2020 AS c");
+        assert_eq!(
+            cypher(&session, &query),
+            [vec![Value::Bool(true)]],
+            "{query}"
+        );
+    }
+}
+
+/// A component in a filter and as a grouping key, without a name for the
+/// value.
+#[test]
+fn a_component_of_a_call_filters_and_groups() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    cypher(
+        &session,
+        "CREATE (:Person {name: 'Richard', birthday: 585446400000}), \
+         (:Person {name: 'Erlich', birthday: 585273600000}), \
+         (:Person {name: 'Monica', birthday: 586569600000})",
+    );
+    assert_eq!(
+        cypher(
+            &session,
+            "MATCH (p:Person) WHERE datetime({epochMillis: p.birthday}).month = 8 RETURN p.name"
+        ),
+        [vec![Value::from("Monica")]]
+    );
+    assert_eq!(
+        cypher(
+            &session,
+            "MATCH (p:Person) RETURN datetime({epochMillis: p.birthday}).month AS month, \
+             count(*) AS n ORDER BY month"
+        ),
+        [vec![int(7), int(2)], vec![int(8), int(1)]]
+    );
+}
+
+/// A key of a map, and a property of a node, read through a function that
+/// passes its argument on.
+#[test]
+fn a_key_reads_through_a_function_that_passes_its_argument_on() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    cypher(&session, "CREATE (:Person {name: 'Dinesh'})");
+    for query in [
+        "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN coalesce(q, p).name AS name",
+        "MATCH (p:Person) RETURN (CASE WHEN p.name = 'Dinesh' THEN p ELSE null END).name AS name",
+        "RETURN coalesce(null, {name: 'Dinesh'}).name AS name",
+    ] {
+        assert_eq!(
+            cypher(&session, query),
+            [vec![Value::from("Dinesh")]],
+            "{query}"
+        );
+    }
+}
+
+/// What gives a number or a string has no key, and the statement says so.
+#[test]
+fn a_key_of_a_number_or_a_string_is_refused() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for expression in [
+        "month(date('2020-05-25')).day",
+        "toUpper('x').name",
+        "coalesce(1, 2).name",
+        "(1 + 2).name",
+        "timestamp().year",
+    ] {
+        let query = format!("RETURN {expression} AS c");
+        for result in [session.execute_cypher(&query), session.execute(&query)] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("so ."), "{query}: {error}");
+        }
+    }
+}
+
+/// A call of every temporal builtin that returns a date, a time, a datetime
+/// or a duration, with a component to read from its result.
+const TEMPORAL_RESULTS: &[(BuiltinFunction, &str, &str)] = &[
+    (BuiltinFunction::Date, "date('2020-05-25')", "year"),
+    (BuiltinFunction::Time, "time('10:15:30')", "hour"),
+    (
+        BuiltinFunction::Datetime,
+        "datetime('2020-05-25T10:15:30')",
+        "year",
+    ),
+    (BuiltinFunction::Duration, "duration('P1Y2M')", "months"),
+    (
+        BuiltinFunction::ZonedDatetime,
+        "zoned_datetime('2020-05-25T10:15:30+01:00')",
+        "year",
+    ),
+    (
+        BuiltinFunction::ZonedTime,
+        "zoned_time('10:15:30+01:00')",
+        "hour",
+    ),
+    (BuiltinFunction::CurrentDate, "current_date()", "year"),
+    (BuiltinFunction::CurrentTime, "current_time()", "hour"),
+    (BuiltinFunction::Now, "now()", "year"),
+    (
+        BuiltinFunction::DateTrunc,
+        "date_trunc('month', date('2020-05-25'))",
+        "day",
+    ),
+    (
+        BuiltinFunction::TruncateDate,
+        "date.truncate('month', date('2020-05-25'))",
+        "day",
+    ),
+    (
+        BuiltinFunction::TruncateTime,
+        "time.truncate('hour', time('10:15:30+01:00'))",
+        "hour",
+    ),
+    (
+        BuiltinFunction::TruncateLocalTime,
+        "localtime.truncate('hour', localtime('10:15:30'))",
+        "hour",
+    ),
+    (
+        BuiltinFunction::TruncateDatetime,
+        "datetime.truncate('day', datetime('2020-05-25T10:15:30'))",
+        "day",
+    ),
+    (
+        BuiltinFunction::TruncateLocalDatetime,
+        "localdatetime.truncate('day', localdatetime('2020-05-25T10:15:30'))",
+        "day",
+    ),
+    (
+        BuiltinFunction::DurationBetween,
+        "duration.between(date('2020-01-01'), date('2020-05-25'))",
+        "days",
+    ),
+    (
+        BuiltinFunction::DurationInMonths,
+        "duration.inMonths(date('2020-01-01'), date('2020-05-25'))",
+        "months",
+    ),
+    (
+        BuiltinFunction::DurationInDays,
+        "duration.inDays(date('2020-01-01'), date('2020-05-25'))",
+        "days",
+    ),
+    (
+        BuiltinFunction::DurationInSeconds,
+        "duration.inSeconds(datetime('2020-05-25T10:00:00'), datetime('2020-05-25T10:15:30'))",
+        "seconds",
+    ),
+    (
+        BuiltinFunction::DatetimeFromEpoch,
+        "datetime.fromepoch(0, 0)",
+        "year",
+    ),
+    (
+        BuiltinFunction::DatetimeFromEpochMillis,
+        "datetime.fromepochmillis(0)",
+        "year",
+    ),
+    (
+        BuiltinFunction::DateTransaction,
+        "date.transaction()",
+        "year",
+    ),
+    (BuiltinFunction::DateStatement, "date.statement()", "year"),
+    (BuiltinFunction::DateRealtime, "date.realtime()", "year"),
+    (
+        BuiltinFunction::TimeTransaction,
+        "time.transaction()",
+        "hour",
+    ),
+    (BuiltinFunction::TimeStatement, "time.statement()", "hour"),
+    (BuiltinFunction::TimeRealtime, "time.realtime()", "hour"),
+    (
+        BuiltinFunction::LocalTimeTransaction,
+        "localtime.transaction()",
+        "hour",
+    ),
+    (
+        BuiltinFunction::LocalTimeStatement,
+        "localtime.statement()",
+        "hour",
+    ),
+    (
+        BuiltinFunction::LocalTimeRealtime,
+        "localtime.realtime()",
+        "hour",
+    ),
+    (
+        BuiltinFunction::DatetimeTransaction,
+        "datetime.transaction()",
+        "year",
+    ),
+    (
+        BuiltinFunction::DatetimeStatement,
+        "datetime.statement()",
+        "year",
+    ),
+    (
+        BuiltinFunction::DatetimeRealtime,
+        "datetime.realtime()",
+        "year",
+    ),
+    (
+        BuiltinFunction::LocalDatetimeTransaction,
+        "localdatetime.transaction()",
+        "year",
+    ),
+    (
+        BuiltinFunction::LocalDatetimeStatement,
+        "localdatetime.statement()",
+        "year",
+    ),
+    (
+        BuiltinFunction::LocalDatetimeRealtime,
+        "localdatetime.realtime()",
+        "year",
+    ),
+];
+
+/// The temporal builtins that return an integer, which has no components.
+const INTEGER_RESULTS: &[BuiltinFunction] = &[
+    BuiltinFunction::Timestamp,
+    BuiltinFunction::Year,
+    BuiltinFunction::Month,
+    BuiltinFunction::Day,
+    BuiltinFunction::Hour,
+    BuiltinFunction::Minute,
+    BuiltinFunction::Second,
+];
+
+/// Every temporal builtin is in one of the two lists, so a new one fails
+/// here until it is placed, and a component of each that returns a date, a
+/// time, a datetime or a duration reads, called directly or through `WITH`.
+#[test]
+fn a_component_of_every_temporal_builtin_reads() {
+    for function in BuiltinFunction::ALL {
+        if function.group() != FunctionGroup::Temporal {
+            continue;
+        }
+        let placed = TEMPORAL_RESULTS
+            .iter()
+            .any(|(listed, _, _)| listed == function)
+            || INTEGER_RESULTS.contains(function);
+        assert!(
+            placed,
+            "{function:?} is in neither TEMPORAL_RESULTS nor INTEGER_RESULTS"
+        );
+    }
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for (function, call, component) in TEMPORAL_RESULTS {
+        for query in [
+            format!("RETURN {call}.{component} AS c"),
+            format!("WITH {call} AS d RETURN d.{component} AS c"),
+        ] {
+            let rows = cypher(&session, &query);
+            assert!(
+                matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [Value::Int64(_)])),
+                "{function:?}: `{query}` gave {rows:?}"
+            );
+        }
+    }
+}
+
+/// The values of a few of them, read as components.
+#[test]
+fn a_component_of_a_dotted_temporal_call_has_its_value() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for (expression, expected) in [
+        ("date.truncate('month', date('2020-05-25')).day", 1),
+        ("datetime.fromepoch(0, 0).year", 1970),
+        (
+            "duration.inDays(date('2020-05-01'), date('2020-05-25')).days",
+            24,
+        ),
+        (
+            "localdatetime.truncate('hour', localdatetime('2020-05-25T10:15:30')).minute",
+            0,
+        ),
+    ] {
+        let query = format!("RETURN {expression} AS c");
+        assert_eq!(cypher(&session, &query), [vec![int(expected)]], "{query}");
+    }
 }

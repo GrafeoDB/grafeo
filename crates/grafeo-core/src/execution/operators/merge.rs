@@ -322,6 +322,19 @@ impl MergeOperator {
             .any(|(_, src)| matches!(src, PropertySource::Expression { .. }))
     }
 
+    /// True when an action source needs the row that holds the merged
+    /// element in `column`: a computed value, or a plain read of that column
+    /// (`ON MATCH SET m.seen = m.name`), which the input row does not hold.
+    fn needs_merged_element(props: &[(String, PropertySource)], column: usize) -> bool {
+        props.iter().any(|(_, source)| match source {
+            PropertySource::Expression { .. } => true,
+            PropertySource::Column(read) | PropertySource::PropertyAccess { column: read, .. } => {
+                *read == column
+            }
+            PropertySource::Constant(_) => false,
+        })
+    }
+
     /// Builds a one-row chunk containing the input row plus the merged node
     /// in the column reserved for the MERGE variable.
     ///
@@ -371,9 +384,9 @@ impl MergeOperator {
         row: usize,
         merged_node: NodeId,
     ) -> Result<Vec<(String, Value)>, super::OperatorError> {
-        if !Self::has_expression_source(props) {
-            // Fast path: no runtime expressions, fall through to the existing
-            // resolver which understands Column/Constant/PropertyAccess.
+        if !Self::needs_merged_element(props, self.config.output_column) {
+            // Fast path: no source reads the merged node, so the input row
+            // is enough and no one-row chunk is built.
             return Self::resolve_properties(props, chunk, row, &self.writer);
         }
 
@@ -675,8 +688,9 @@ impl MergeOperator {
         {
             self.writer.claim_pattern(&key)?;
         }
-        if Self::has_expression_source(&self.config.on_create_properties) {
-            // ON CREATE expressions read the new node, so it is created from
+        if Self::needs_merged_element(&self.config.on_create_properties, self.config.output_column)
+        {
+            // ON CREATE items that read the new node: it is created from
             // the match properties first; the whole property set is checked
             // before the ON CREATE values are written.
             self.writer
@@ -926,7 +940,7 @@ impl MergeRelationshipOperator {
 
     /// Resolves an action-property list (ON CREATE / ON MATCH SET) against
     /// an augmented row that includes the merged edge id. Falls back to the
-    /// fast path when no expression sources are present.
+    /// fast path when no source reads the merged edge.
     fn resolve_action_properties(
         &self,
         props: &[(String, PropertySource)],
@@ -934,7 +948,7 @@ impl MergeRelationshipOperator {
         row: usize,
         merged_edge: EdgeId,
     ) -> Result<Vec<(String, Value)>, super::OperatorError> {
-        if !MergeOperator::has_expression_source(props) {
+        if !MergeOperator::needs_merged_element(props, self.config.edge_output_column) {
             return MergeOperator::resolve_properties(props, Some(chunk), row, &self.writer);
         }
 
@@ -1089,37 +1103,39 @@ impl Operator for MergeRelationshipOperator {
                     }
                     continue;
                 }
-                let edge_id =
-                    if MergeOperator::has_expression_source(&self.config.on_create_properties) {
-                        // ON CREATE expressions read the new edge: see MergeOperator.
-                        self.writer.create_edge_with(
-                            src_val,
-                            dst_val,
-                            &self.config.edge_type,
-                            resolved_match,
-                            |new_id| {
-                                self.resolve_action_properties(
-                                    &self.config.on_create_properties,
-                                    &chunk,
-                                    row,
-                                    new_id,
-                                )
-                            },
-                        )?
-                    } else {
-                        let resolved_on_create = MergeOperator::resolve_properties(
-                            &self.config.on_create_properties,
-                            Some(&chunk),
-                            row,
-                            &self.writer,
-                        )?;
-                        self.writer.create_edge(
-                            src_val,
-                            dst_val,
-                            &self.config.edge_type,
-                            MergeOperator::merge_node_props(&resolved_match, &resolved_on_create),
-                        )?
-                    };
+                let edge_id = if MergeOperator::needs_merged_element(
+                    &self.config.on_create_properties,
+                    self.config.edge_output_column,
+                ) {
+                    // ON CREATE items that read the new edge: see MergeOperator.
+                    self.writer.create_edge_with(
+                        src_val,
+                        dst_val,
+                        &self.config.edge_type,
+                        resolved_match,
+                        |new_id| {
+                            self.resolve_action_properties(
+                                &self.config.on_create_properties,
+                                &chunk,
+                                row,
+                                new_id,
+                            )
+                        },
+                    )?
+                } else {
+                    let resolved_on_create = MergeOperator::resolve_properties(
+                        &self.config.on_create_properties,
+                        Some(&chunk),
+                        row,
+                        &self.writer,
+                    )?;
+                    self.writer.create_edge(
+                        src_val,
+                        dst_val,
+                        &self.config.edge_type,
+                        MergeOperator::merge_node_props(&resolved_match, &resolved_on_create),
+                    )?
+                };
                 merged.push((row, edge_id));
             }
 
@@ -1365,7 +1381,7 @@ mod tests {
     #[test]
     fn test_merge_uses_property_index() {
         let lpg_store = Arc::new(RowGroupStore::new());
-        lpg_store.create_property_index("name");
+        lpg_store.create_property_index("name").unwrap();
         assert!(lpg_store.has_property_index("name"));
 
         // Use the trait object for node creation so the &[(PropertyKey, Value)] signature applies.
@@ -1422,7 +1438,7 @@ mod tests {
     #[test]
     fn test_merge_creates_via_index_miss() {
         let lpg_store = Arc::new(RowGroupStore::new());
-        lpg_store.create_property_index("name");
+        lpg_store.create_property_index("name").unwrap();
 
         let store: Arc<RowGroupStore> = lpg_store;
 
@@ -1953,6 +1969,87 @@ mod tests {
         assert_eq!(edges.len(), 1, "expected exactly one outgoing edge");
         let edge = store.edge(edges[0], ReadView::latest()).unwrap().unwrap();
         assert_eq!(edge.get_property("x"), Some(&Value::Int64(7)));
+    }
+
+    #[test]
+    fn test_merge_relationship_actions_read_the_merged_edge() {
+        // A plain read of the merged edge (`ON MATCH SET r.seen = r.w`) is a
+        // `PropertyAccess` on the edge column, which only the augmented row
+        // holds: it read null from the input row and so removed the target.
+        use crate::execution::chunk::DataChunkBuilder;
+        use crate::graph::Direction;
+        use crate::graph::rowgroup::RowGroupStore;
+
+        struct OneShot(Option<DataChunk>);
+        impl Operator for OneShot {
+            fn next(&mut self) -> OperatorResult {
+                Ok(self.0.take())
+            }
+            fn reset(&mut self) {}
+            fn name(&self) -> &'static str {
+                "OneShot"
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+                self
+            }
+        }
+
+        let read_w = || {
+            vec![(
+                "seen".to_string(),
+                PropertySource::PropertyAccess {
+                    column: 2,
+                    property: "w".to_string(),
+                },
+            )]
+        };
+        // (the edge's `w`, whether it exists before the MERGE)
+        for (w, exists) in [(5, true), (7, false)] {
+            let store = Arc::new(RowGroupStore::new());
+            let src = store.create_node_with_props(&["Node"], &[]);
+            let dst = store.create_node_with_props(&["Node"], &[]);
+            if exists {
+                store.create_edge_with_props(
+                    src,
+                    dst,
+                    "R",
+                    &[(PropertyKey::new("w"), Value::Int64(w))],
+                );
+            }
+            let schema = vec![LogicalType::Node, LogicalType::Node];
+            let mut builder = DataChunkBuilder::with_capacity(&schema, 1);
+            builder.column_mut(0).unwrap().push_node_id(src);
+            builder.column_mut(1).unwrap().push_node_id(dst);
+            builder.advance_row();
+            let mut merge_rel = MergeRelationshipOperator::new(
+                GraphWriter::immediate(Arc::clone(&store)),
+                Box::new(OneShot(Some(builder.finish()))),
+                MergeRelationshipConfig {
+                    source_column: 0,
+                    target_column: 1,
+                    source_variable: "a".to_string(),
+                    target_variable: "b".to_string(),
+                    undirected: false,
+                    edge_type: "R".to_string(),
+                    match_properties: const_props(vec![("w", Value::Int64(w))]),
+                    on_create_properties: if exists { vec![] } else { read_w() },
+                    on_match_properties: if exists { read_w() } else { vec![] },
+                    output_schema: vec![LogicalType::Node, LogicalType::Node, LogicalType::Edge],
+                    edge_output_column: 2,
+                },
+            );
+            merge_rel.next().unwrap();
+            let edges = store
+                .edges(src, Direction::Outgoing, &[], ReadView::latest())
+                .unwrap();
+            assert_eq!(edges.len(), 1, "w = {w}");
+            let edge = store.edge(edges[0].1, ReadView::latest()).unwrap().unwrap();
+            assert_eq!(
+                edge.get_property("seen"),
+                Some(&Value::Int64(w)),
+                "w = {w}, exists: {exists}"
+            );
+        }
     }
 
     #[test]

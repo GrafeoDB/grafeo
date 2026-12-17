@@ -1,0 +1,271 @@
+# Reviewed differences between 0.6.3 and 0.6.4: case key, fingerprint of the reviewed result, why it changed.
+AA7|cypher b52639bfd1 A Cypher pattern comprehension runs in a WHERE, also of OPTIONAL MATCH and WITH; 0.6.3 failed with an internal error.
+AA8|cypher 36f86522fe A Cypher pattern comprehension runs in a WHERE, also of OPTIONAL MATCH and WITH; 0.6.3 failed with an internal error.
+AZ14|gql 5a61d76066 A questioned edge matches zero or one edge, both (ISO/IEC 39075 22.3): the match without the edge binds both ends to one node; 0.6.3 gave a row with a null end only where no edge matched.
+BM7|gql d0d1fd97e2 A questioned edge matches zero or one edge, both (ISO/IEC 39075 22.3): the match without the edge binds both ends to one node; 0.6.3 gave a row with a null end only where no edge matched. Here Mia's match without the second edge binds c to Mia.
+CC11|cypher 57d395cb95 MERGE does not make a bound node again: MERGE (m) after MERGE (m) fails with GRAFEO-Q002, as openCypher does; 0.6.3 ignored the binding.
+CC11|gql 57d395cb95 MERGE does not make a bound node again: MERGE (m) after MERGE (m) fails with GRAFEO-Q002, as openCypher does; 0.6.3 ignored the binding.
+CC12|cypher 37d51d146b MERGE's ON MATCH reads the merged node: ON MATCH SET a.seen = a.name sets the name; 0.6.3 wrote null.
+CC12|gql 37d51d146b MERGE's ON MATCH reads the merged node: ON MATCH SET a.seen = a.name sets the name; 0.6.3 wrote null.
+CC13|cypher 81f980f851 MERGE's ON CREATE reads the merged node: ON CREATE SET n.copy = n.id sets 4; 0.6.3 wrote null.
+CC13|gql 81f980f851 MERGE's ON CREATE reads the merged node: ON CREATE SET n.copy = n.id sets 4; 0.6.3 wrote null.
+CN2|cypher 02442b3e70 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CN2|gql 02442b3e70 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CS1|cypher 12059d7de3 Cypher writes temporals as openCypher does: toString() leaves out zero seconds with their fraction; 0.6.3 wrote them.
+CS2|cypher 3264e80b23 Cypher writes temporals as openCypher does: toString() leaves out zero seconds with their fraction; 0.6.3 wrote them.
+CT5|cypher 3598471a98 Cypher writes temporals as openCypher does: toString() leaves out zero seconds with their fraction; 0.6.3 wrote them.
+CU1|cypher b964c258b4 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CU1|gql b964c258b4 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CU2|cypher b038739bde Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CU2|gql b038739bde Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CU3|cypher f46540a5bd Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CU3|gql f46540a5bd Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CU4|cypher 2f90dafc20 Cypher writes temporals as openCypher does: a negated duration puts the sign on each part (P-1DT-2H); 0.6.3 wrote -P1DT2H.
+CV1|cypher f55c986f9d Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CV1|gql f55c986f9d Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CV2|cypher f55c986f9d Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CV2|gql f55c986f9d Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CV3|cypher 9880e4d431 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+CV3|gql 9880e4d431 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
+DC26|sparql 4a9a7062fb A SPARQL CONSTRUCT applies its solution modifiers before its template: ORDER BY and OFFSET now shape the triples; 0.6.3 applied only LIMIT.
+DC27|sparql 7b59b81451 A SPARQL CONSTRUCT applies its solution modifiers before its template: GROUP BY and HAVING now shape the triples; 0.6.3 ignored them.
+DK5|gql c746b7b56d GQL refuses a path pattern that can match without end (42001, an unbounded quantifier needs a path mode or a selector, as ISO GQL requires); 0.6.3 ran it.
+DK6|gql c746b7b56d GQL refuses a path pattern that can match without end (42001, an unbounded quantifier needs a path mode or a selector, as ISO GQL requires); 0.6.3 ran it.
+DM9|gql c7e5ccb645 A Python duration comes back as a timedelta when it holds the duration exactly, and as grafeo.Duration with months; 0.6.3 gave a dict. The values are unchanged.
+EP15|cypher 7f585cec44 Path searches count all the memory they hold: the error still names the budget, and no longer gives a count of paths.
+EP16|gql b714aa1ce9 Path searches count all the memory they hold: the error still names the budget, and no longer gives a count of paths.
+EP17|cypher b714aa1ce9 Path searches count all the memory they hold: the error still names the budget, and no longer gives a count of paths.
+EP18|sparql 25a799b1d9 Path searches count all the memory they hold: the property path counts more of what it holds, so the error names a larger need (448 bytes, 328 in 0.6.3).
+EP27|gql c746b7b56d GQL refuses a path pattern that can match without end (42001, an unbounded quantifier needs a path mode or a selector, as ISO GQL requires); 0.6.3 ran it.
+EP28|gql b714aa1ce9 Path searches count all the memory they hold: ANY SHORTEST and shortestPath count the nodes they visit, so past a budget of 1 byte they fail with GRAFEO-S001; 0.6.3 counted only the paths they kept, and answered.
+EP29|cypher b714aa1ce9 Path searches count all the memory they hold: ANY SHORTEST and shortestPath count the nodes they visit, so past a budget of 1 byte they fail with GRAFEO-S001; 0.6.3 counted only the paths they kept, and answered.
+EQ4|gql 0197c21812 CREATE OR REPLACE GRAPH replaces a graph in one statement (ISO/IEC 39075 12.4); 0.6.3 failed with a syntax error.
+EQ5|gql 8133434ea5 CREATE OR REPLACE GRAPH replaced the graph EQ4 names, so it is empty; in 0.6.3 EQ4 failed and the graph kept its node.
+ER1|cypher 27b5643397 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER1|gql 27b5643397 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER2|cypher e233775897 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER2|gql e233775897 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER3|cypher 2208c15433 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER3|gql 2208c15433 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER4|cypher d4a9f6d1e7 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER4|gql d4a9f6d1e7 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER5|cypher 87b0ab96e8 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER5|gql 87b0ab96e8 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER6|cypher 024ec38b08 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER7|cypher 015e5ebd95 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER8|gql 024ec38b08 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER9|gql 13abbd1e11 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER10|gql d227a4dc2f A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER11|gql e6c75af75e A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER12|gql 269f5ffcb5 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+ER13|gql 819021db4c GQL's || joins only strings, and a list with a list: a string beside another type raises 22G12; 0.6.3 wrote the value as text. A node beside a string raises it too.
+ES1|cypher 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES1|gql 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES2|cypher 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES2|gql 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES3|cypher 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES3|gql 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES4|cypher 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES4|gql 5aabed48ae Quantifiers follow three-valued logic: a null item that could decide the result makes it null; 0.6.3 counted it as false.
+ES5|cypher 5aabed48ae A list slice with a null bound is null; 0.6.3 sliced as if the bound were left out.
+ES5|gql 5aabed48ae A list slice with a null bound is null; 0.6.3 sliced as if the bound were left out.
+ES6|cypher e7c0e0b99c IN an empty list is false, also for null; 0.6.3 gave null.
+ES6|gql e7c0e0b99c IN an empty list is false, also for null; 0.6.3 gave null.
+ES7|cypher 5aabed48ae nodes() and relationships() take any path expression: nodes(null) is null; 0.6.3 refused any argument but a variable.
+ES8|cypher aec59ef631 A SET, REMOVE or DELETE of a null target does nothing; 0.6.3 failed with a type error.
+ES8|gql aec59ef631 A SET, REMOVE or DELETE of a null target does nothing; 0.6.3 failed with a type error.
+ES9|cypher aec59ef631 A SET, REMOVE or DELETE of a null target does nothing; 0.6.3 failed with a type error.
+ES9|gql aec59ef631 A SET, REMOVE or DELETE of a null target does nothing; 0.6.3 failed with a type error.
+ES10|cypher aec59ef631 A SET, REMOVE or DELETE of a null target does nothing; 0.6.3 failed with a type error.
+ES10|gql aec59ef631 A SET, REMOVE or DELETE of a null target does nothing; 0.6.3 failed with a type error.
+ES11|cypher 3b39c3727a IN an empty list is false, also for a missing property, so NOT ... IN [] is true; 0.6.3 gave null.
+ES11|gql 3b39c3727a IN an empty list is false, also for a missing property, so NOT ... IN [] is true; 0.6.3 gave null.
+ET1|cypher 5e647b2413 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET1|gql 5e647b2413 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET2|cypher c828402edb An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET2|gql c828402edb An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET3|cypher 9588ffba49 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET3|gql 9588ffba49 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET4|cypher 31bbd5e048 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET4|gql 31bbd5e048 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET5|cypher eb074cc177 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+ET5|gql eb074cc177 An aggregating RETURN without aliases returns nodes and edges; 0.6.3 returned their ids.
+EU1|cypher a63d649a91 Cypher's ^ is left associative, as openCypher defines it: 2 ^ 3 ^ 2 is 64; 0.6.3 read it from the right (512).
+EU2|cypher 0a4fa20a5f Cypher's ^ is left associative, as openCypher defines it; 0.6.3 read the chain from the right.
+EU6|gql 5848a46dce SET x = e and SET x += e copy the properties of a node or relationship e: EU4 and EU5 now copy R1's properties onto the BUILT edge and from it onto its target; 0.6.3 set nothing.
+EV2|gql def6255edd A stored procedure is called by its whole name, test.one; 0.6.3 looked a dotted name up by its last part.
+EV3|gql be6d8a0faf A stored procedure's arguments are checked against its parameter types: a BOOL for an INT64 fails with GRAFEO-Q002 naming both; 0.6.3 did not find the procedure.
+EV5|cypher 58ff8f8999 A procedure that returns nothing keeps the rows of the query that calls it; 0.6.3 dropped them.
+EW1|cypher 40ed813b1c The WHERE of a Cypher WITH reads the variables bound before the WITH; 0.6.3 failed with an undefined variable.
+EW2|cypher 85df50468e The WHERE of a Cypher WITH reads the variables bound before the WITH; 0.6.3 failed with an undefined variable.
+EW3|cypher 04048a421a The WHERE of a Cypher WITH reads the variables bound before the WITH; 0.6.3 failed with an undefined variable.
+EW4|cypher 40ed813b1c The WHERE of a Cypher WITH reads the variables bound before the WITH; 0.6.3 failed with an undefined variable.
+EW5|cypher dbc17a7aeb A Cypher parameter may be named by a number ($1); 0.6.3 failed with a syntax error.
+EW6|cypher 898e5e90ab A Cypher pattern comprehension runs in a WHERE, also of OPTIONAL MATCH and WITH; 0.6.3 failed with an internal error.
+EW7|cypher cbc84e3610 The WHERE of a Cypher WITH reads the variables bound before the WITH; 0.6.3 failed with an undefined variable. Here inside a CALL subquery.
+EW8|cypher 898e5e90ab The WHERE of a Cypher WITH reads the variables bound before the WITH, so EXISTS reads a and keeps the three people with a city; 0.6.3 kept every row.
+EX1|cypher e776ac0545 The percentile of percentileDisc may be a parameter; 0.6.3 read anything but a number literal as 0.5.
+EX2|gql e8376d8684 The percentile of percentile_cont may be a parameter; 0.6.3 read anything but a number literal as 0.5.
+EX3|cypher 8c6f1d76a9 A percentile outside 0 to 1 fails the statement (22003); 0.6.3 moved it to the nearest end.
+EY1|cypher 347897066e A Cypher pattern comprehension keeps a match whose projection is null; 0.6.3 dropped the match.
+EZ1|gql f475ea144c A GQL ^ chain needs parentheses: 2 ^ 3 ^ 2 is a syntax error that names POWER(x, y); 0.6.3 read it from the right (512).
+FA1|cypher fe28c00c61 SET x = <value> and SET x += <value> refuse a value that is neither a map nor null (22G12); 0.6.3 succeeded and set nothing.
+FA2|gql 2312e17feb SET x = <value> and SET x += <value> refuse a value that is neither a map nor null (22G12); 0.6.3 succeeded and set nothing.
+FB1|cypher 89d842d2f3 A RETURN value that is a node in some rows and a plain value in others comes back as the node; 0.6.3 gave the id in those rows.
+FB1|gql 89d842d2f3 A RETURN value that is a node in some rows and a plain value in others comes back as the node; 0.6.3 gave the id in those rows.
+FB2|cypher a473ee484a A RETURN value that is a node in some rows and a plain value in others comes back as the node; 0.6.3 gave the id in those rows.
+FB2|gql a473ee484a A RETURN value that is a node in some rows and a plain value in others comes back as the node; 0.6.3 gave the id in those rows.
+FB3|cypher 78080aa27d A RETURN value that is a node in some rows and a plain value in others comes back as the node; 0.6.3 gave the id in those rows.
+FB3|gql 78080aa27d A RETURN value that is a node in some rows and a plain value in others comes back as the node; 0.6.3 gave the id in those rows.
+FC1|gql 3b15d7c291 A GQL LIMIT keeps its rows before a DISTINCT, a grouping, a WHERE or an ORDER BY; 0.6.3 returned no rows.
+FC2|gql 530ad43cc1 A GQL LIMIT keeps its rows before a DISTINCT, a grouping, a WHERE or an ORDER BY; 0.6.3 returned no rows.
+FC3|gql 45d9e4c965 A GQL LIMIT keeps its rows before a DISTINCT, a grouping, a WHERE or an ORDER BY; 0.6.3 returned no rows.
+FC4|gql 530ad43cc1 A GQL LIMIT keeps its rows before a DISTINCT, a grouping, a WHERE or an ORDER BY; 0.6.3 returned no rows.
+FC5|gql 530ad43cc1 A GQL LIMIT keeps its rows before a DISTINCT, a grouping, a WHERE or an ORDER BY; 0.6.3 returned no rows.
+FD1|gql 5166d5645e Selective path patterns over several edge patterns run (#788); a path's length counts every edge; 0.6.3 refused them as unsupported.
+FD2|gql 6e6526bd61 Selective path patterns over several edge patterns run (#788); a path's length counts every edge; 0.6.3 refused them as unsupported.
+FG2|gql 2a4f3c8512 A large LIMIT over a large sorted result returns its rows; 0.6.3 panicked.
+FH1|gql b93763f91b A sort under SKIP spills to disk past the query memory limit and answers; 0.6.3 failed with GRAFEO-S001.
+FH2|gql c7f72cde7d A sort under SKIP spills to disk past the query memory limit and answers; 0.6.3 failed with GRAFEO-S001.
+FI1|gql aeab4ee866 GQL's || joins only strings, and a list with a list: a string beside another type raises 22G12; 0.6.3 wrote the value as text.
+FI2|gql a199c4ac1d GQL's || joins only strings, and a list with a list: a string beside another type raises 22G12; 0.6.3 wrote the value as text.
+FI3|gql c1d54ef65e GQL's || joins only strings, and a list with a list: a string beside another type raises 22G12; 0.6.3 wrote the value as text.
+FI4|gql fba8cb650d GQL's || joins only strings, and a list with a list: a string beside another type raises 22G12; 0.6.3 wrote the value as text.
+FI5|gql 26f9696f31 GQL's || joins only strings, and a list with a list: a string beside another type raises 22G12; 0.6.3 wrote the value as text.
+FJ1|sparql d771a40a96 A SPARQL HAVING alone groups the solutions into one group, kept only when it holds (SPARQL 1.1 18.2.4.1); 0.6.3 ignored the HAVING and returned every solution.
+FJ2|sparql 779ef084d5 A SPARQL HAVING alone groups the solutions into one group, kept only when it holds (SPARQL 1.1 18.2.4.1); 0.6.3 ignored the HAVING and returned every solution.
+FJ3|sparql d771a40a96 A SPARQL HAVING alone groups the solutions into one group, kept only when it holds (SPARQL 1.1 18.2.4.1); 0.6.3 ignored the HAVING and returned every solution. Over no solutions the one group holds COUNT(*) = 0.
+FK1|sparql 14c4750c6d A SPARQL query that groups projects only its group keys and aggregates: a projected variable that is neither fails with GRAFEO-Q002 naming it; 0.6.3 left its column out.
+FK2|sparql 14c4750c6d A SPARQL query that groups projects only its group keys and aggregates: a projected variable that is neither fails with GRAFEO-Q002 naming it; 0.6.3 left its column out.
+FK3|sparql 14c4750c6d A SPARQL query that groups projects only its group keys and aggregates: a projected variable that is neither fails with GRAFEO-Q002 naming it; 0.6.3 left its column out.
+FK4|sparql 14c4750c6d A SPARQL query that groups projects only its group keys and aggregates: a projected variable that is neither fails with GRAFEO-Q002 naming it; 0.6.3 left its column out.
+FK5|sparql e56b3dd5ab A SPARQL query that groups projects only its group keys and aggregates: a projected variable that is neither fails with GRAFEO-Q002 naming it; 0.6.3 left its column out. SELECT * fails the same way.
+FL1|gremlin 4e42acc93f Gremlin path() lists every element of the path, and by() modulators apply to them in turn; 0.6.3 gave only the last vertex.
+FL2|gremlin 7e22043ad4 Gremlin path() lists every element of the path, and by() modulators apply to them in turn; 0.6.3 gave only the last vertex.
+FL3|gremlin 51d167f03b Gremlin select() of as() labels applies its by() modulators to its keys in turn; 0.6.3 returned whole elements.
+FL4|gremlin 4ac65361e4 Gremlin select() of as() labels applies its by() modulators to its keys in turn; 0.6.3 returned whole elements.
+FL5|gremlin cdb95f582c Gremlin path() lists every element of the path, and by() modulators apply to them in turn; 0.6.3 gave only the last vertex.
+FL6|gremlin 839e83f4cc Gremlin path() lists every element of the path, and by() modulators apply to them in turn; 0.6.3 gave only the last vertex. path().unfold() gives each vertex and edge, so values('w') reads them.
+FL7|cypher 672a08a014 A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FL7|gql 672a08a014 A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FL8|cypher 69be45bab2 A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FL8|gql 69be45bab2 A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FL9|cypher 6abe865f4e A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FL9|gql 6abe865f4e A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FL10|cypher 1c4c46f52a A node or edge taken from a list of mixed items keeps its kind, so an edge where the pattern needs a node (or the reverse) raises 22G12; 0.6.3 took the node or edge with the same id.
+FL10|gql 1c4c46f52a A node or edge taken from a list of mixed items keeps its kind, so an edge where the pattern needs a node (or the reverse) raises 22G12; 0.6.3 took the node or edge with the same id.
+FL11|gremlin 291c655fd9 A node or edge taken from Gremlin's path().unfold() keeps its kind, so out() runs from the Person vertices; 0.6.3 refused it.
+FL12|cypher e2f5384626 A node or edge taken from a list of mixed items keeps its kind, so an edge where the pattern needs a node (or the reverse) raises 22G12; 0.6.3 took the node or edge with the same id.
+FL12|gql e2f5384626 A node or edge taken from a list of mixed items keeps its kind, so an edge where the pattern needs a node (or the reverse) raises 22G12; 0.6.3 took the node or edge with the same id.
+FM1|cypher fccf2f234d SAME and ALL_DIFFERENT tell a node from an edge with the same id; 0.6.3 compared the ids alone.
+FM1|gql fccf2f234d SAME and ALL_DIFFERENT tell a node from an edge with the same id; 0.6.3 compared the ids alone.
+FN1|cypher 773ef64695 A Cypher pattern comprehension starts from an UNWIND item; 0.6.3 refused it as not a node.
+FN2|cypher 3b4faa874d A Cypher pattern comprehension starts from an UNWIND item; 0.6.3 refused it as not a node.
+FN3|cypher 0c9edae0ee A Cypher pattern comprehension refuses a variable that holds a value as a MATCH does; only the message changed (same GRAFEO-Q002).
+FP1|cypher 0c9edae0ee A value where a pattern needs a node or an edge is refused: a value bound before the MATCH fails with GRAFEO-Q002 before the statement runs; 0.6.3 read the integer as a node or edge id.
+FP1|gql 0c9edae0ee A value where a pattern needs a node or an edge is refused: a value bound before the MATCH fails with GRAFEO-Q002 before the statement runs; 0.6.3 read the integer as a node or edge id.
+FP2|cypher 0e1e8f1820 A value where a pattern needs a node or an edge is refused: a value bound before the MATCH fails with GRAFEO-Q002 before the statement runs; 0.6.3 read the integer as a node or edge id.
+FP2|gql 0e1e8f1820 A value where a pattern needs a node or an edge is refused: a value bound before the MATCH fails with GRAFEO-Q002 before the statement runs; 0.6.3 read the integer as a node or edge id.
+FP3|cypher 6b5dc9205d A value where a pattern needs a node or an edge is refused: an item of a mixed list found as the statement runs raises 22G12; 0.6.3 read the integer as a node or edge id.
+FP3|gql 6b5dc9205d A value where a pattern needs a node or an edge is refused: an item of a mixed list found as the statement runs raises 22G12; 0.6.3 read the integer as a node or edge id.
+FP4|cypher 6b5dc9205d A value where a pattern needs a node or an edge is refused: an item of a mixed list found as the statement runs raises 22G12; 0.6.3 read the integer as a node or edge id.
+FP4|gql 6b5dc9205d A value where a pattern needs a node or an edge is refused: an item of a mixed list found as the statement runs raises 22G12; 0.6.3 read the integer as a node or edge id.
+FP5|cypher 8f135adb89 A value where a pattern needs a node or an edge is refused: an item of a mixed list found as the statement runs raises 22G12; 0.6.3 read the integer as a node or edge id.
+FP5|gql 8f135adb89 A value where a pattern needs a node or an edge is refused: an item of a mixed list found as the statement runs raises 22G12; 0.6.3 read the integer as a node or edge id.
+FQ1|cypher fbb4d87de5 Cypher takes reserved words as labels, relationship types and property keys (Match, THEN, when); 0.6.3 failed with a syntax error.
+FQ2|cypher fa9df66c19 Cypher takes reserved words as map and property keys (then, in, as); 0.6.3 failed with a syntax error.
+FR1|cypher 052c5bc2a5 Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR1|gql 052c5bc2a5 Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR2|cypher 5c2f5dbdbf Points have functions; an invalid point is refused with GRAFEO-V001 naming its fault; 0.6.3 had no point function.
+FR2|gql 5c2f5dbdbf Points have functions; an invalid point is refused with GRAFEO-V001 naming its fault; 0.6.3 had no point function.
+FR3|cypher d440eed458 Points have functions; an invalid point is refused with GRAFEO-V001 naming its fault; 0.6.3 had no point function.
+FR3|gql d440eed458 Points have functions; an invalid point is refused with GRAFEO-V001 naming its fault; 0.6.3 had no point function.
+FR4|cypher 0b26871966 Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR4|gql 0b26871966 Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR5|cypher 5e5b5429ac Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR5|gql 5e5b5429ac Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR6|cypher f5dfd9c14b Points have functions; distance of a value that is no point raises a type error; 0.6.3 had no point function.
+FR6|gql f5dfd9c14b Points have functions; distance of a value that is no point raises a type error; 0.6.3 had no point function.
+FR7|cypher 0b26871966 Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR8|cypher 5e5b5429ac Points have functions (point, distance, withinBBox, in GQL and Cypher, and Cypher's point.distance and point.withinBBox); 0.6.3 had no point function.
+FR9|cypher 6a5d27ccd3 Points have functions, and Cypher reads point.distance and point.withinBBox, so point.length parses and is an unknown function; 0.6.3 failed to parse it.
+FR10|cypher c0cc94b1cc Points have functions: with a WGS84 srid or crs, x, y and z are longitude, latitude and height; 0.6.3 had no point function.
+FR10|gql c0cc94b1cc Points have functions: with a WGS84 srid or crs, x, y and z are longitude, latitude and height; 0.6.3 had no point function.
+FS6|cypher a7c09e307f A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id. Here id(b) is an integer, so its .name is null.
+FS6|gql a7c09e307f A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id. Here id(b) is an integer, so its .name is null.
+FS7|cypher 3e46c145d2 A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FS7|gql 3e46c145d2 A node or edge taken from a list of mixed items keeps its kind; 0.6.3 could take the node or edge with the same id.
+FS8|cypher 49c5cc37af A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+FS8|gql 49c5cc37af A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id.
+FS9|cypher 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS9|gql 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS10|cypher 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS10|gql 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS11|cypher 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS11|gql 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS12|cypher 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS12|gql 58a0987b42 A node, an edge or a path is refused as a property value (22G12, nothing written); 0.6.3 stored its id.
+FS14|cypher 93a5b1f78e Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS14|gql 93a5b1f78e Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS15|cypher b542f484ae Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS15|gql b542f484ae Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS16|cypher d7cca467b7 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS16|gql d7cca467b7 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS17|cypher 8f682c0976 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS17|gql 8f682c0976 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS18|cypher 6427706249 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS18|gql 6427706249 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS19|cypher f26005bfa1 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS19|gql f26005bfa1 Computing with a node or an edge no longer uses its id: the operation raises a type error; 0.6.3 computed with the id.
+FS20|cypher ef3385ecc6 Computing with a node or an edge no longer uses its id: the function gives null, as for a string; 0.6.3 computed with the id.
+FS20|gql ef3385ecc6 Computing with a node or an edge no longer uses its id: the function gives null, as for a string; 0.6.3 computed with the id.
+FS21|cypher ef3385ecc6 Computing with a node or an edge no longer uses its id: the function gives null, as for a string; 0.6.3 computed with the id.
+FS21|gql ef3385ecc6 Computing with a node or an edge no longer uses its id: the function gives null, as for a string; 0.6.3 computed with the id.
+FS22|cypher bb2ca2e463 An item of nodes(p) is the node: nodes(p)[0] = a is true; 0.6.3 gave false.
+FS22|gql bb2ca2e463 An item of nodes(p) is the node: nodes(p)[0] = a is true; 0.6.3 gave false.
+FS24|cypher 8a49b74f67 An item of nodes(p) is the node, so labels() reads it; 0.6.3 gave null.
+FS24|gql 8a49b74f67 An item of nodes(p) is the node, so labels() reads it; 0.6.3 gave null.
+FS25|cypher 2886b8064e Lists with a node and an edge of the same id are not equal; 0.6.3 let the ids decide.
+FS25|gql 2886b8064e Lists with a node and an edge of the same id are not equal; 0.6.3 let the ids decide.
+FS26|cypher 2886b8064e Maps with a node and an edge of the same id are not equal; 0.6.3 let the ids decide.
+FS26|gql 2886b8064e Maps with a node and an edge of the same id are not equal; 0.6.3 let the ids decide.
+FS27|cypher 6cf556b90f Computing with a node or an edge no longer uses its id: the aggregates of two values skip a node; 0.6.3 used its id.
+FS27|gql 6cf556b90f Computing with a node or an edge no longer uses its id: the aggregates of two values skip a node; 0.6.3 used its id.
+FS28|cypher 35050b2dd6 Computing with a node or an edge no longer uses its id: the aggregates of two values skip a node; 0.6.3 used its id.
+FS28|gql 35050b2dd6 Computing with a node or an edge no longer uses its id: the aggregates of two values skip a node; 0.6.3 used its id.
+FS29|gremlin ebd2654c69 A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id. The groups of Gremlin's group() hold the vertices.
+FS30|gremlin f45022005d A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id. The groups of Gremlin's group() hold the vertices.
+FS31|cypher 9e5cd94b92 Each branch of a set operation in a CALL keeps the kind of its values; 0.6.3 read every row as the last branch returned it.
+FS31|gql 9e5cd94b92 Each branch of a set operation in a CALL keeps the kind of its values; 0.6.3 read every row as the last branch returned it.
+FS32|gql b3b7bbd270 Each branch of a set operation in a CALL keeps the kind of its values; 0.6.3 read every row as the last branch returned it.
+FS33|cypher ff5abba50f RETURN sorts nodes and edges by id, as WITH does; 0.6.3 sorted their records, or left the rows as they came.
+FS33|gql ff5abba50f RETURN sorts nodes and edges by id, as WITH does; 0.6.3 sorted their records, or left the rows as they came.
+FS34|cypher 49c5cc37af A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id. Nodes and edges of a mixed list sort in openCypher's order, nodes before edges.
+FS34|gql 49c5cc37af A node or edge built into a value is the node or edge (a list comprehension's items, CASE, coalesce, list concatenation, reduce); 0.6.3 returned its id. Nodes and edges of a mixed list sort in openCypher's order, nodes before edges.
+FS35|cypher c22a22001a RETURN sorts nodes and edges by id, as WITH does; 0.6.3 sorted their records, or left the rows as they came.
+FS35|gql c22a22001a RETURN sorts nodes and edges by id, as WITH does; 0.6.3 sorted their records, or left the rows as they came.
+FU1|gql dea0a8f3e6 The sides of a pattern union are combined by name, null where a side does not bind one; 0.6.3 combined them by position and failed with an internal error.
+FU2|gql 6c62ffea3b The sides of a pattern union are combined by name, null where a side does not bind one; 0.6.3 combined them by position and failed with an internal error.
+FU3|gql 35970df63b The sides of a pattern union are combined by name, null where a side does not bind one; 0.6.3 combined them by position and failed with an internal error.
+FU4|gql dccfe9e240 `|` between path patterns removes duplicate matches; 0.6.3 kept them, as |+| does.
+FU6|gql ab08c64706 `|` between path patterns removes duplicate matches; 0.6.3 kept them, as |+| does.
+FU7|gql 01a4b3d404 `|` between path patterns removes duplicate matches; 0.6.3 kept them, as |+| does.
+FU9|gql ebe7440d0e `|` between path patterns removes duplicate matches; 0.6.3 kept them, as |+| does.
+FU11|gql 251a434f71 A write before a pattern union or a repeated path pattern runs once; 0.6.3 inserted a node per side in FU9 and one per repetition count in FU10.
+FU12|gql 26a11ca048 A single node is a path of length 0, also in a pattern union; 0.6.3 gave null.
+FV1|gql 864e5627c7 A questioned edge matches zero or one edge, both (ISO/IEC 39075 22.3): the match without the edge binds both ends to one node; 0.6.3 gave a row with a null end only where no edge matched.
+FV2|gql 6b90690c6f A questioned edge matches zero or one edge, both (ISO/IEC 39075 22.3): the match without the edge binds both ends to one node; 0.6.3 gave a row with a null end only where no edge matched.
+FV3|gql 8442578b89 A questioned edge matches zero or one edge, both: without the edge a and c are one node, and a Person is no City, so the rows without a city are gone; 0.6.3 gave them with a null c.
+FV4|gql 9ebb834162 A questioned edge matches zero or one edge, both (ISO/IEC 39075 22.3): the match without the edge binds both ends to one node; 0.6.3 gave a row with a null end only where no edge matched.
+FV5|gql 42882a1ff1 A questioned edge matches zero or one edge, both (ISO/IEC 39075 22.3): the match without the edge binds both ends to one node; 0.6.3 gave a row with a null end only where no edge matched.
+FV8|gql 911b190a6e A write before a questioned edge pattern runs once; 0.6.3 ran it twice, in FV7.
+FW1|gql 14e3654819 GQL's < orders a node or an edge against any other value as ORDER BY does; 0.6.3 raised 22G04.
+FW2|gql 36a88de0a4 GQL's < orders a node or an edge against any other value as ORDER BY does; 0.6.3 raised 22G04.
+FW3|gql 9d0771c337 GQL's < orders a node or an edge against any other value as ORDER BY does; 0.6.3 raised 22G04.
+FX2|cypher 0197c21812 A DELETE may name a node and its edges together: nodes are checked at the end of the clause; 0.6.3 checked each node at its own row and refused it.
+FX5|cypher 6f7143a0ff A DELETE checks its nodes at the end of the clause, so the refusal counts only the edge the clause leaves (1); 0.6.3 counted both edges at the first row.
+J15|gql 1f8ab4f00d A count of a variable from before a chain of hops skips its nulls; 0.6.3 counted every path of the chain, also those where t is null.
+M18|gql c746b7b56d GQL refuses a path pattern that can match without end (42001, an unbounded quantifier needs a path mode or a selector, as ISO GQL requires); 0.6.3 ran it.
+M20|gql c746b7b56d GQL refuses a path pattern that can match without end (42001, an unbounded quantifier needs a path mode or a selector, as ISO GQL requires); 0.6.3 ran it.
+O13|cypher 331575a92a A group variable keeps its edges through a second quantified edge pattern: [e IN x | e.w] reads the edge Alix to Gus (1); 0.6.3 read the node with the same id, Alix (100).
+O13|gql 331575a92a A group variable keeps its edges through a second quantified edge pattern: [e IN x | e.w] reads the edge Alix to Gus (1); 0.6.3 read the node with the same id, Alix (100).

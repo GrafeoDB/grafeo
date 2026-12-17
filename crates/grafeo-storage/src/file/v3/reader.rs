@@ -8,7 +8,9 @@
 use std::fs::File;
 
 use bytes::Bytes;
-use grafeo_common::storage::{ChunkIdentities, ChunkMeta, ImageSource, SectionSource, SectionType};
+use grafeo_common::storage::{
+    ChunkIdentities, ChunkMeta, ChunkPlace, ImageSource, SectionSource, SectionType,
+};
 use grafeo_common::utils::error::{Error, Result};
 use grafeo_common::utils::hash::FxHashMap;
 
@@ -40,7 +42,7 @@ fn read_failed(error: &std::io::Error, offset: u64, length: usize) -> Error {
 ///
 /// Returns [`Error::Corruption`] when the file ends before them, and
 /// [`Error::Io`] when the read fails.
-fn read_at(file: &File, offset: u64, length: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_at(file: &File, offset: u64, length: usize) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; length];
     #[cfg(unix)]
     {
@@ -423,6 +425,77 @@ impl SectionChunks<'_> {
     }
 }
 
+/// Where `entry`'s chunk is stored.
+fn place_of(entry: &super::directory::DirectoryEntry) -> ChunkPlace {
+    ChunkPlace {
+        offset: entry.offset,
+        length: entry.length,
+        crc: entry.crc,
+    }
+}
+
+/// The bytes of chunk `meta` of `section_type` stored at `place`, read with a
+/// positioned read, checked against the CRC and decrypted (#713): what a
+/// section's fetch returns, and what a [`ChunkFetch`](grafeo_common::storage::ChunkFetch)
+/// returns after the open.
+///
+/// # Errors
+///
+/// [`Error::Corruption`] at the offset for a stored length that does not fit
+/// in memory's address space (a damaged directory entry), a file that ends
+/// within the chunk, a failed checksum or decryption; [`Error::Io`] for a
+/// failed read.
+pub(crate) fn fetch_stored(
+    file: &File,
+    cipher: Option<&ChunkCipher>,
+    section_type: SectionType,
+    meta: &ChunkMeta,
+    place: ChunkPlace,
+) -> Result<Bytes> {
+    if place.length == 0 {
+        return Ok(Bytes::new());
+    }
+    let offset = place.offset;
+    let length = usize::try_from(place.length).map_err(|_| {
+        Error::corruption_at(
+            format!("chunk of section {section_type:?} at offset {offset} is too large"),
+            offset,
+        )
+    })?;
+    let stored = read_at(file, offset, length)?;
+    if crc32fast::hash(&stored) != place.crc {
+        return Err(Error::corruption_at(
+            format!("chunk of section {section_type:?} at offset {offset} fails its checksum"),
+            offset,
+        ));
+    }
+    // The key decrypted the directory, and the stored bytes match their
+    // checksum: a chunk that does not decrypt was written as it is.
+    #[cfg(feature = "encryption")]
+    if let Some(cipher) = cipher {
+        let plain = cipher
+            .decrypt(&stored, &super::cipher::chunk_aad_for(section_type, meta))
+            .map_err(|_| {
+                Error::corruption_at(
+                    format!(
+                        "chunk of section {section_type:?} at offset {offset} does not \
+                         decrypt with the key that decrypted the directory"
+                    ),
+                    offset,
+                )
+            })?;
+        return Ok(Bytes::from(plain));
+    }
+    #[cfg(not(feature = "encryption"))]
+    if let Some(cipher) = cipher {
+        let _ = meta;
+        match *cipher {}
+    }
+    #[cfg(not(feature = "encryption"))]
+    let _ = meta;
+    Ok(Bytes::from(stored))
+}
+
 impl SectionSource for SectionChunks<'_> {
     fn chunks(&self) -> &[ChunkMeta] {
         &self.metas
@@ -435,45 +508,17 @@ impl SectionSource for SectionChunks<'_> {
                 self.entries.len()
             ))
         })?;
-        if entry.length == 0 {
-            return Ok(Bytes::new());
-        }
-        let section_type = entry.section_type;
-        let offset = entry.offset;
-        let length = usize::try_from(entry.length).map_err(|_| {
-            Error::Serialization(format!(
-                "chunk of section {section_type:?} at offset {offset} is too large"
-            ))
-        })?;
-        let stored = read_at(self.file, offset, length)?;
-        if crc32fast::hash(&stored) != entry.crc {
-            return Err(Error::corruption_at(
-                format!("chunk of section {section_type:?} at offset {offset} fails its checksum"),
-                offset,
-            ));
-        }
-        // The key decrypted the directory, and the stored bytes match their
-        // checksum: a chunk that does not decrypt was written as it is.
-        #[cfg(feature = "encryption")]
-        if let Some(cipher) = self.cipher {
-            let plain = cipher
-                .decrypt(&stored, &super::cipher::chunk_aad(entry))
-                .map_err(|_| {
-                    Error::corruption_at(
-                        format!(
-                            "chunk of section {section_type:?} at offset {offset} does not \
-                             decrypt with the key that decrypted the directory"
-                        ),
-                        offset,
-                    )
-                })?;
-            return Ok(Bytes::from(plain));
-        }
-        #[cfg(not(feature = "encryption"))]
-        if let Some(cipher) = self.cipher {
-            match *cipher {}
-        }
-        Ok(Bytes::from(stored))
+        fetch_stored(
+            self.file,
+            self.cipher,
+            entry.section_type,
+            &entry.meta,
+            place_of(entry),
+        )
+    }
+
+    fn place(&self, index: usize) -> Option<ChunkPlace> {
+        self.entries.get(index).map(place_of)
     }
 
     /// The length the directory entry gives, which [`ImageReader::open`]

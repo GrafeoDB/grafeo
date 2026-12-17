@@ -22,6 +22,7 @@ The default build opens every database the `grafeo` crate's default build writes
 - vector, text and hybrid search indexes (`vector-index`, `text-index`, `hybrid-search`);
 - change data capture (`cdc`);
 - graph algorithms (`algos`);
+- the point functions (`spatial`);
 - JSON Lines import (`jsonl-import`).
 
 `grafeo version` lists the features of the build you run.

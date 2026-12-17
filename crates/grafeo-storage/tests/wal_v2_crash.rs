@@ -31,7 +31,7 @@ use grafeo_common::testing::crash::{CrashResult, with_crash_at, with_failure_at}
 use grafeo_common::types::TransactionId;
 use grafeo_storage::wal::{
     DurabilityMode, ScanEnd, ScanOptions, Wal, WalError, WalOptions, WalScan, list_wal_directory,
-    segment_file_name,
+    older_release_segments, segment_file_name,
 };
 
 const SCENARIO_VAR: &str = "GRAFEO_WAL_V2_CRASH_SCENARIO";
@@ -109,6 +109,7 @@ fn writer_options(scenario: &str, start_lsn: u64) -> WalOptions {
         durability,
         frame_target_bytes: 24,
         segment_bytes: 320,
+        over_older_image: scenario.starts_with("upgrade"),
         ..WalOptions::new(DATABASE, start_lsn)
     };
     if encrypted(scenario) {
@@ -247,6 +248,18 @@ fn crash_child() {
             let wal = AssertUnwindSafe(wal);
             with_crash_at(point, move || {
                 wal.remove_segments_before(checkpoint).unwrap();
+            })
+        }
+        // The parent left the log of an older release: the child goes on.
+        upgrade if upgrade.starts_with("upgrade") => {
+            let (_, end) = scan(&wal_dir, upgrade);
+            let scenario = AssertUnwindSafe(scenario);
+            with_crash_at(point, move || {
+                let options = writer_options(&scenario, end.end_lsn);
+                let wal = Wal::open(&wal_dir, options).unwrap();
+                for group in &planned_groups()[OLDER_GROUPS..] {
+                    write_group(&wal, group);
+                }
             })
         }
         "cut-back" => {
@@ -440,6 +453,72 @@ fn a_crash_around_a_failed_groups_cut_back_never_leaves_part_of_it() {
         .collect();
     let seen = sweep_writes("cut-back", &expected);
     assert_crashed_at("cut-back", &seen, &["wal:after_cut_back"]);
+}
+
+/// How many of the planned groups the older release wrote.
+const OLDER_GROUPS: usize = 4;
+
+/// Writing on after a log of an older release never changes a byte of it: a
+/// crash at any point, in the first segment of this release too, leaves
+/// those segments whole and first, and every complete group after them.
+fn sweep_upgrade(scenario: &str, ends_in_an_empty_segment: bool) {
+    let planned = planned_groups();
+    for point in 1..=MAX_POINTS {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("wal");
+        let wal = Wal::open(
+            &dir,
+            WalOptions {
+                over_older_image: false,
+                ..writer_options(scenario, 0)
+            },
+        )
+        .unwrap();
+        for group in &planned[..OLDER_GROUPS] {
+            write_group(&wal, group);
+        }
+        if ends_in_an_empty_segment {
+            wal.rotate().unwrap();
+        }
+        drop(wal);
+        let older = || -> Vec<(PathBuf, Vec<u8>)> {
+            older_release_segments(&dir, 0)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect()
+        };
+        let released = older();
+        assert!(released.len() > 1, "{}", released.len());
+
+        let completed = run_child(scenario, base.path(), point).is_none();
+        let at = format!("{scenario} at crash point {point}");
+        assert!(older() == released, "{at}: the older log changed");
+        let (groups, end) = scan(&dir, scenario);
+        assert!(
+            groups.len() >= OLDER_GROUPS && groups[..] == planned[..groups.len()],
+            "{at}: whole groups in order: {groups:?}"
+        );
+        reopen_and_write_on(&dir, scenario, &groups, &end, &at);
+        assert!(older() == released, "{at}: the next open changed it");
+        if completed {
+            assert_eq!(groups, planned, "{at}");
+            assert!(point > 25, "the sweep crashed at only {point} points");
+            return;
+        }
+    }
+    panic!("{scenario}: the child never completed");
+}
+
+#[test]
+fn a_crash_while_writing_on_after_an_older_release_leaves_its_log_unchanged() {
+    sweep_upgrade("upgrade", false);
+    sweep_upgrade("upgrade", true);
+    #[cfg(feature = "encryption")]
+    sweep_upgrade("upgrade-encrypted", false);
 }
 
 /// A log with three complete groups and a torn fourth, in `base/wal`.

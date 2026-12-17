@@ -427,9 +427,6 @@ tests:
 
   # Post-query VALUES with GROUP BY and ORDER BY
   - name: values_group_order_by
-    xfail:
-      spec: "W3C SPARQL 1.1 bindings/values-group-order-by"
-      issue: fix in 0.6.4
     setup:
       - |
         INSERT DATA {

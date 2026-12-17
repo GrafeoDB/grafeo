@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use grafeo_common::types::{PropertyKey, Value};
 use grafeo_common::utils::error::{Error, ErrorCode};
 use grafeo_engine::GrafeoDB;
+#[cfg(feature = "hybrid-search")]
+use grafeo_engine::database::HybridSearchOptions;
 
 /// Four documents with 3-value embeddings and a cosine index on `:Doc(emb)`,
 /// and a text index on `:Doc(text)` when text search is built in.
@@ -136,7 +138,14 @@ fn every_search_call_refuses_a_query_vector_the_index_cannot_measure() {
         );
         #[cfg(feature = "hybrid-search")]
         assert_refused(
-            db.hybrid_search("Doc", "text", "emb", "graph", Some(&query), 2, None, None),
+            db.hybrid_search_with(
+                "Doc",
+                "text",
+                "emb",
+                "graph",
+                2,
+                &HybridSearchOptions::new().with_query_vector(&query),
+            ),
             message,
             "hybrid_search",
         );

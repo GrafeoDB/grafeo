@@ -4,8 +4,8 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    CallImports, EdgeOccurrence, GeneratedNames, build_left_join_with_predicates, call_imports,
-    check_branch_columns, collect_expression_variables, combine_with_and,
+    CallImports, EdgeOccurrence, GeneratedNames, add_write_clause, build_left_join_with_predicates,
+    call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, different_edges, edges_to_compare,
     expand_subquery_return_star, has_all_labels, is_aggregate_function, is_binary_set_function,
     no_result, optional_join, push_set_property, with_imports, wrap_distinct, wrap_filter,
@@ -15,13 +15,14 @@ use crate::query::functions::resolve_call;
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
-    CountExpr, CreateElement, CreateOp, DeleteEdgeOp, DeleteNodeOp, ExpandDirection, ExpandOp,
-    JoinCondition, JoinOp, JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp,
-    LogicalExpression, LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp,
-    OtherwiseOp, ParameterScanOp, PathMode, PathSelection, ProcedureYield, ProjectOp, Projection,
-    RemoveLabelOp, ReturnItem, ReturnOp, SetPropertyOp, ShortestPathCondition, ShortestPathOp,
-    SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
+    CountExpr, CreateElement, CreateOp, DeleteOp, ExpandDirection, ExpandOp, JoinCondition, JoinOp,
+    JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator,
+    LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, OtherwiseOp, ParameterScanOp, PathMode,
+    PathSelection, ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem, ReturnOp,
+    SetPropertyOp, ShortestPathCondition, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp,
+    UnwindOp,
 };
+use crate::query::planner::lpg::after_write::Touched;
 use grafeo_adapters::query::cypher::{self, ast};
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -90,9 +91,6 @@ pub fn translate_full(
 
 /// Cypher AST to logical plan translator.
 struct CypherTranslator {
-    /// Variables bound to edges (from MATCH relationship patterns or MERGE relationships).
-    /// Used to set `is_edge: true` on `SetPropertyOp` when the SET target is an edge variable.
-    edge_variables: RefCell<HashSet<String>>,
     /// The names made up for anonymous elements, none of them one the
     /// statement spells.
     names: GeneratedNames,
@@ -114,6 +112,9 @@ struct CypherTranslator {
     /// the graph: a CREATE right after it, reading nothing either, joins its
     /// operator (see [`CypherTranslator::translate_create_clause`]).
     after_create: Cell<bool>,
+    /// Whether the clauses of a `FOREACH` are being translated (see
+    /// [`CypherTranslator::write_clause`]).
+    in_foreach: Cell<bool>,
     /// The variables the `CALL` body being translated imports, which a
     /// `WITH` in it passes on whether it names them or not.
     call_imports: CallImports,
@@ -152,13 +153,13 @@ struct ProjectedColumn {
 impl CypherTranslator {
     fn new(query: &str) -> Self {
         Self {
-            edge_variables: RefCell::new(HashSet::new()),
             names: GeneratedNames::new(query),
             return_aliases: RefCell::new(HashMap::new()),
             call_scope: RefCell::new(None),
             sort_scope: RefCell::new(None),
             with_columns: RefCell::new(None),
             after_create: Cell::new(false),
+            in_foreach: Cell::new(false),
             call_imports: CallImports::default(),
         }
     }
@@ -167,18 +168,6 @@ impl CypherTranslator {
     /// not spell: a user variable named `_anon_0` stays the user's.
     fn next_anon_var(&self) -> String {
         self.names.next("_anon_")
-    }
-
-    /// Records a variable as an edge variable.
-    fn register_edge_variable(&self, variable: &str) {
-        self.edge_variables
-            .borrow_mut()
-            .insert(variable.to_string());
-    }
-
-    /// Returns true if the variable was bound to an edge.
-    fn is_edge_variable(&self, variable: &str) -> bool {
-        self.edge_variables.borrow().contains(variable)
     }
 
     fn translate_statement(&self, stmt: &ast::Statement) -> Result<LogicalPlan> {
@@ -306,6 +295,7 @@ impl CypherTranslator {
             },
             (_, None) => None,
         };
+        check_patterns_in_values(clause)?;
         let plan = match clause {
             ast::Clause::Match(match_clause) => self.translate_match(match_clause, input),
             ast::Clause::OptionalMatch(match_clause) => {
@@ -324,9 +314,15 @@ impl CypherTranslator {
                 self.translate_create_clause(create_clause, input, after_create)
             }
             ast::Clause::Merge(merge_clause) => self.translate_merge(merge_clause, input),
-            ast::Clause::Delete(delete_clause) => self.translate_delete(delete_clause, input),
-            ast::Clause::Set(set_clause) => self.translate_set(set_clause, input),
-            ast::Clause::Remove(remove_clause) => self.translate_remove(remove_clause, input),
+            ast::Clause::Delete(delete_clause) => {
+                self.write_clause(input, |input| self.translate_delete(delete_clause, input))
+            }
+            ast::Clause::Set(set_clause) => {
+                self.write_clause(input, |input| self.translate_set(set_clause, input))
+            }
+            ast::Clause::Remove(remove_clause) => {
+                self.write_clause(input, |input| self.translate_remove(remove_clause, input))
+            }
             ast::Clause::Call(call) => self.translate_call_clause(call, input),
             ast::Clause::CallSubquery {
                 query,
@@ -601,6 +597,24 @@ impl CypherTranslator {
         Ok(Some(imported))
     }
 
+    /// Adds a write clause to `input` (see [`add_write_clause`]). In a
+    /// `FOREACH` the clauses run in turn for each element of its list, not
+    /// each for the whole list; without a clause before it, `translate` starts
+    /// the plan or fails.
+    fn write_clause(
+        &self,
+        input: Option<LogicalOperator>,
+        translate: impl FnOnce(Option<LogicalOperator>) -> Result<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        match input {
+            Some(mut input) if !self.in_foreach.get() => {
+                crate::query::limits::check_partial_plan_depth(&mut input)?;
+                add_write_clause(input, |input| translate(Some(input)))
+            }
+            input => translate(input),
+        }
+    }
+
     /// Translates `FOREACH (var IN list | clauses)`: for each row, the list is
     /// unwound and the update clauses run once per item, and the row then goes
     /// on once, as it came in (openCypher). The updates run as a unit Apply
@@ -641,10 +655,12 @@ impl CypherTranslator {
         let outer_names = input.bound_variables(self.call_scope.borrow().as_ref());
         let enclosing = self.call_scope.replace(outer_names);
         let enclosing_with = self.with_columns.take();
+        let enclosing_foreach = self.in_foreach.replace(true);
         let mut body = Ok(unwind);
         for clause in &foreach.clauses {
             body = body.and_then(|plan| self.translate_clause(clause, Some(plan)));
         }
+        self.in_foreach.set(enclosing_foreach);
         self.call_scope.replace(enclosing);
         self.with_columns.replace(enclosing_with);
 
@@ -748,7 +764,7 @@ impl CypherTranslator {
     ) -> Option<(Vec<ast::Pattern>, LogicalExpression)> {
         let mut edges: Vec<EdgeOccurrence> = patterns
             .iter()
-            .flat_map(relationship_patterns)
+            .flat_map(chain_of)
             .map(|rel| EdgeOccurrence {
                 variable: rel.variable.clone().unwrap_or_default(),
                 group: rel.length.is_some(),
@@ -1203,9 +1219,6 @@ impl CypherTranslator {
                 predicate,
             });
         let edge_variable = rel.variable.clone().filter(|_| bound_edge.is_none());
-        if let Some(name) = &edge_variable {
-            self.register_edge_variable(name);
-        }
         // A shortest path of at least one relationship from a node to itself
         // is no path: a pattern uses a relationship once, so the walk back
         // over the one it came along does not count, and a shortest path
@@ -1261,9 +1274,6 @@ impl CypherTranslator {
             .variable
             .clone()
             .or_else(|| (!rel.properties.is_empty() || name_edge).then(|| self.next_anon_var()));
-        if let Some(ref ev) = edge_variable {
-            self.register_edge_variable(ev);
-        }
         let edge_variable_for_filter = edge_variable.clone();
         let edge_types = rel.types.clone();
         let to_variable = rel
@@ -1336,15 +1346,9 @@ impl CypherTranslator {
             wrap_filter(
                 expand,
                 LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::builtin(
-                        BuiltinFunction::Id,
-                        vec![LogicalExpression::Variable(expand_target)],
-                    )),
-                    op: BinaryOp::Eq,
-                    right: Box::new(LogicalExpression::builtin(
-                        BuiltinFunction::Id,
-                        vec![LogicalExpression::Variable(to_variable.clone())],
-                    )),
+                    left: Box::new(LogicalExpression::Variable(expand_target)),
+                    op: BinaryOp::SameElement,
+                    right: Box::new(LogicalExpression::Variable(to_variable.clone())),
                 },
             )
         } else {
@@ -1737,6 +1741,9 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         let pattern = &merge_clause.pattern;
+        check_created_names("MERGE", std::slice::from_ref(pattern), || {
+            self.bound_before(input.as_ref())
+        })?;
 
         // Check if this is a relationship (path) pattern
         let path = match pattern {
@@ -1910,9 +1917,7 @@ impl CypherTranslator {
         };
         let mut elements = vec![name(&mut path.start.variable)];
         for rel in &mut path.chain {
-            let edge = name(&mut rel.variable);
-            self.register_edge_variable(&edge);
-            elements.push(edge);
+            elements.push(name(&mut rel.variable));
             elements.push(name(&mut rel.target.variable));
         }
 
@@ -2600,6 +2605,7 @@ impl CypherTranslator {
                 }
             }
             ast::Expression::Exists(_)
+            | ast::Expression::PatternPredicate(_)
             | ast::Expression::CountSubquery(_)
             | ast::Expression::PatternComprehension { .. } => {
                 if matches!(
@@ -3068,6 +3074,15 @@ impl CypherTranslator {
         Ok(wrap_limit(input, count))
     }
 
+    /// The variables bound before a clause on `input` (none without an
+    /// input), or `None` when they are not known here.
+    fn bound_before(&self, input: Option<&LogicalOperator>) -> Option<HashSet<String>> {
+        match input {
+            Some(input) => input.bound_variables(self.call_scope.borrow().as_ref()),
+            None => Some(HashSet::new()),
+        }
+    }
+
     /// A CREATE right after another (`after_create`, no clause between them),
     /// where neither reads the graph, joins the other's operator: its
     /// elements follow the other's, in order. For each row that creates what
@@ -3083,6 +3098,9 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
         after_create: bool,
     ) -> Result<LogicalOperator> {
+        check_created_names("CREATE", &create_clause.patterns, || {
+            self.bound_before(input.as_ref())
+        })?;
         let elements = self.create_elements(&create_clause.patterns)?;
         if elements.is_empty() {
             return input.ok_or_else(|| {
@@ -3094,15 +3112,25 @@ impl CypherTranslator {
         }
         let joins = after_create && !create_reads_graph(create_clause);
         match input {
-            Some(LogicalOperator::Create(mut previous)) if joins && previous.claim.is_none() => {
+            // One operator, unless a write before the two has to finish before this one.
+            Some(LogicalOperator::Create(mut previous))
+                if joins
+                    && previous.claim.is_none()
+                    && (self.in_foreach.get()
+                        || !previous.input.as_deref().is_some_and(|before| {
+                            Touched::of_create(&elements).meets_pending(before)
+                        })) =>
+            {
                 previous.elements.extend(elements);
                 Ok(LogicalOperator::Create(previous))
             }
-            input => Ok(LogicalOperator::Create(CreateOp {
-                elements,
-                input: input.map(Box::new),
-                claim: None,
-            })),
+            input => self.write_clause(input, |input| {
+                Ok(LogicalOperator::Create(CreateOp {
+                    elements,
+                    input: input.map(Box::new),
+                    claim: None,
+                }))
+            }),
         }
     }
 
@@ -3230,30 +3258,22 @@ impl CypherTranslator {
             })
         })?;
 
-        let mut plan = input;
-
-        // Delete each expression (typically variables)
-        for expr in &delete_clause.expressions {
-            if let ast::Expression::Variable(var) = expr {
-                if self.is_edge_variable(var) {
-                    plan = LogicalOperator::DeleteEdge(DeleteEdgeOp {
-                        variable: var.clone(),
-                        input: Box::new(plan),
-                    });
-                } else {
-                    plan = LogicalOperator::DeleteNode(DeleteNodeOp {
-                        variable: var.clone(),
-                        detach: delete_clause.detach,
-                        input: Box::new(plan),
-                    });
-                }
-            } else {
-                return Err(Error::from(QueryError::new(
+        let variables = delete_clause
+            .expressions
+            .iter()
+            .map(|expression| match expression {
+                ast::Expression::Variable(variable) => Ok(variable.clone()),
+                _ => Err(Error::from(QueryError::new(
                     QueryErrorKind::Unsupported,
                     "DELETE only supports variable expressions",
-                )));
-            }
-        }
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let plan = LogicalOperator::Delete(DeleteOp {
+            variables,
+            detach: delete_clause.detach,
+            input: Box::new(input),
+        });
 
         Ok(plan)
     }
@@ -3282,13 +3302,7 @@ impl CypherTranslator {
                 } => {
                     // SET n.prop = value
                     let value_expr = self.translate_expression(value)?;
-                    plan = push_set_property(
-                        plan,
-                        variable,
-                        property.clone(),
-                        value_expr,
-                        self.is_edge_variable(variable),
-                    );
+                    plan = push_set_property(plan, variable, property.clone(), value_expr);
                 }
                 ast::SetItem::AllProperties {
                     variable,
@@ -3300,7 +3314,6 @@ impl CypherTranslator {
                         variable: variable.clone(),
                         properties: vec![("*".to_string(), value_expr)],
                         replace: true,
-                        is_edge: self.is_edge_variable(variable),
                         input: Box::new(plan),
                     });
                 }
@@ -3314,7 +3327,6 @@ impl CypherTranslator {
                         variable: variable.clone(),
                         properties: vec![("*".to_string(), value_expr)],
                         replace: false,
-                        is_edge: self.is_edge_variable(variable),
                         input: Box::new(plan),
                     });
                 }
@@ -3356,7 +3368,6 @@ impl CypherTranslator {
                     variable,
                     property.clone(),
                     LogicalExpression::Literal(Value::Null),
-                    self.is_edge_variable(variable),
                 );
             }
         }
@@ -3443,7 +3454,10 @@ impl CypherTranslator {
                 // for the row. As a call it would test the predicate's value
                 // for null, which is never null.
                 if name.eq_ignore_ascii_case("exists")
-                    && let [pattern @ ast::Expression::Exists(_)] = args.as_slice()
+                    && let [
+                        pattern @ (ast::Expression::Exists(_)
+                        | ast::Expression::PatternPredicate(_)),
+                    ] = args.as_slice()
                 {
                     return self.translate_expression(pattern);
                 }
@@ -3612,6 +3626,16 @@ impl CypherTranslator {
                 let inner_plan = self.translate_exists_subquery(inner_query)?;
                 Ok(LogicalExpression::ExistsSubquery(Box::new(inner_plan)))
             }
+            ast::Expression::PatternPredicate(pattern) => {
+                let inner_plan = self.translate_exists_subquery(&ast::Query {
+                    clauses: vec![ast::Clause::Match(ast::MatchClause {
+                        patterns: vec![pattern.as_ref().clone()],
+                        span: None,
+                    })],
+                    span: None,
+                })?;
+                Ok(LogicalExpression::ExistsSubquery(Box::new(inner_plan)))
+            }
             ast::Expression::CountSubquery(inner_query) => {
                 let inner_plan = self.translate_exists_subquery(inner_query)?;
                 Ok(LogicalExpression::CountSubquery(Box::new(inner_plan)))
@@ -3771,25 +3795,18 @@ impl CypherTranslator {
 
     /// Starts a pattern subplan from the row it runs for, for correlated
     /// execution: the leaf `NodeScan` of `anchor` reads `ParameterScan(columns)`
-    /// (the row's variables the subplan uses), or becomes it when the row
-    /// binds `anchor` itself, under a check of the scan's label.
+    /// (the row's variables the subplan uses). When the row binds `anchor`
+    /// itself, the scan rebinds it as a node, as a `MATCH` after it does,
+    /// and checks its label.
     fn import_row(op: LogicalOperator, anchor: &str, columns: &[String]) -> LogicalOperator {
         match op {
             LogicalOperator::NodeScan(mut scan)
                 if scan.variable == anchor && scan.input.is_none() =>
             {
-                let row = LogicalOperator::ParameterScan(ParameterScanOp {
+                scan.input = Some(Box::new(LogicalOperator::ParameterScan(ParameterScanOp {
                     columns: columns.to_vec(),
-                });
-                if !columns.iter().any(|column| column == anchor) {
-                    scan.input = Some(Box::new(row));
-                    return LogicalOperator::NodeScan(scan);
-                }
-                let label = scan.label.as_slice();
-                match has_all_labels(anchor, label) {
-                    Some(predicate) => wrap_filter(row, predicate),
-                    None => row,
-                }
+                })));
+                LogicalOperator::NodeScan(scan)
             }
             LogicalOperator::Expand(mut expand) => {
                 expand.input = Box::new(Self::import_row(*expand.input, anchor, columns));
@@ -4154,12 +4171,318 @@ fn returns_rows(body: &ast::Query) -> bool {
         .any(|clause| matches!(clause, ast::Clause::Return(_)))
 }
 
-/// The relationship patterns of `pattern`, in order.
-fn relationship_patterns(pattern: &ast::Pattern) -> Vec<&ast::RelationshipPattern> {
+/// The node patterns of `pattern`, in order.
+fn node_patterns(pattern: &ast::Pattern) -> Vec<&ast::NodePattern> {
     match pattern {
-        ast::Pattern::Node(_) => Vec::new(),
-        ast::Pattern::Path(path) => path.chain.iter().collect(),
-        ast::Pattern::NamedPath { pattern, .. } => relationship_patterns(pattern),
+        ast::Pattern::Node(node) => vec![node],
+        ast::Pattern::Path(path) => std::iter::once(&path.start)
+            .chain(path.chain.iter().map(|rel| &rel.target))
+            .collect(),
+        ast::Pattern::NamedPath { pattern, .. } => node_patterns(pattern),
+    }
+}
+
+/// The variables `pattern` names, in order: its path's, then each node's and
+/// relationship's.
+fn named_in_pattern(pattern: &ast::Pattern) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut path = pattern;
+    if let ast::Pattern::NamedPath { name, pattern, .. } = pattern {
+        names.push(name.as_str());
+        path = pattern;
+    }
+    match path {
+        ast::Pattern::Node(node) => names.extend(node.variable.as_deref()),
+        ast::Pattern::Path(path) => {
+            names.extend(path.start.variable.as_deref());
+            for rel in &path.chain {
+                names.extend(rel.variable.as_deref());
+                names.extend(rel.target.variable.as_deref());
+            }
+        }
+        ast::Pattern::NamedPath { .. } => {}
+    }
+    names
+}
+
+/// An error that names a variable already bound (openCypher's
+/// VariableAlreadyBound).
+fn already_bound(message: String) -> Error {
+    Error::from(QueryError::new(QueryErrorKind::Semantic, message))
+}
+
+/// The relationship patterns of `pattern`, in order, as a slice.
+fn chain_of(pattern: &ast::Pattern) -> &[ast::RelationshipPattern] {
+    match pattern {
+        ast::Pattern::Node(_) => &[],
+        ast::Pattern::Path(path) => &path.chain,
+        ast::Pattern::NamedPath { pattern, .. } => chain_of(pattern),
+    }
+}
+
+/// Whether `pattern` names a variable: its path, a node or a relationship.
+fn names_a_variable(pattern: &ast::Pattern) -> bool {
+    match pattern {
+        ast::Pattern::NamedPath { .. } => true,
+        ast::Pattern::Node(node) => node.variable.is_some(),
+        ast::Pattern::Path(path) => {
+            path.start.variable.is_some()
+                || path
+                    .chain
+                    .iter()
+                    .any(|rel| rel.variable.is_some() || rel.target.variable.is_some())
+        }
+    }
+}
+
+/// Checks the patterns of a CREATE or a MERGE (`clause`) against the
+/// variables bound before it (`bound`, called only when a pattern names a
+/// variable; `None` when they are not known here) and in it: a bound node
+/// takes no labels or properties (an empty `{}` included), a MERGE never
+/// makes a bound node a pattern of its own (`MATCH (a) MERGE (a)`), and a
+/// relationship is new, and of one hop in a CREATE (openCypher's
+/// VariableAlreadyBound and CreatingVarLength). `MATCH (a) CREATE (a)` makes
+/// nothing and still runs, as in 0.6.3, until 0.7.0.
+fn check_created_names(
+    clause: &str,
+    patterns: &[ast::Pattern],
+    bound: impl FnOnce() -> Option<HashSet<String>>,
+) -> Result<()> {
+    // MERGE refuses a variable-length relationship where it plans it.
+    if clause == "CREATE"
+        && patterns
+            .iter()
+            .flat_map(chain_of)
+            .any(|rel| rel.length.is_some())
+    {
+        return Err(Error::from(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!("{clause} cannot make a variable-length relationship: give it one hop"),
+        )));
+    }
+    if !patterns.iter().any(names_a_variable) {
+        return Ok(());
+    }
+    let Some(mut bound) = bound() else {
+        return Ok(());
+    };
+    for pattern in patterns {
+        let lone = match pattern {
+            ast::Pattern::Node(node) => Some(node),
+            ast::Pattern::NamedPath { pattern, .. } => match pattern.as_ref() {
+                ast::Pattern::Node(node) => Some(node),
+                _ => None,
+            },
+            ast::Pattern::Path(_) => None,
+        };
+        if clause == "MERGE"
+            && let Some(name) = lone.and_then(|node| node.variable.as_ref())
+            && bound.contains(name)
+        {
+            return Err(already_bound(format!(
+                "Variable '{name}' is already bound, so {clause} ({name}) would make nothing: \
+                 {clause} a pattern that ends at it, or a node of another name"
+            )));
+        }
+        for node in node_patterns(pattern) {
+            let Some(name) = &node.variable else {
+                continue;
+            };
+            if bound.contains(name) && (!node.labels.is_empty() || node.has_property_map) {
+                return Err(already_bound(format!(
+                    "Variable '{name}' is already bound, so {clause} cannot give it labels or \
+                     properties: set them with SET {name}:Label or SET {name}.key = value"
+                )));
+            }
+        }
+        for rel in chain_of(pattern) {
+            if let Some(name) = &rel.variable
+                && bound.contains(name)
+            {
+                return Err(already_bound(format!(
+                    "Variable '{name}' is already bound, so {clause} cannot make a relationship \
+                     of that name"
+                )));
+            }
+        }
+        bound.extend(named_in_pattern(pattern).into_iter().map(str::to_string));
+    }
+    Ok(())
+}
+
+/// Checks that no expression of a clause takes a pattern's size: a pattern is
+/// a condition, not a value (openCypher's UnexpectedSyntax, TCK List6 [6]). A
+/// pattern used as a value otherwise (TCK Pattern1 [22] to [24]) gives its
+/// truth value, as in 0.6.3, until 0.7.0.
+fn check_patterns_in_values(clause: &ast::Clause) -> Result<()> {
+    if takes_a_pattern_size(clause) {
+        return Err(Error::from(QueryError::new(
+            QueryErrorKind::Semantic,
+            "A pattern is a condition, not a value: test it in a WHERE, with exists(...), or \
+             count its matches with COUNT { MATCH ... }",
+        )));
+    }
+    Ok(())
+}
+
+/// Whether an expression of `clause` takes a pattern's size. Every clause is
+/// named, so a new one must say where its expressions are.
+fn takes_a_pattern_size(clause: &ast::Clause) -> bool {
+    let in_set = |set: &ast::SetClause| {
+        set.items.iter().any(|item| match item {
+            ast::SetItem::Property { value, .. } => sizes_a_pattern(value),
+            ast::SetItem::AllProperties { properties, .. }
+            | ast::SetItem::MergeProperties { properties, .. } => sizes_a_pattern(properties),
+            ast::SetItem::Labels { .. } => false,
+        })
+    };
+    match clause {
+        ast::Clause::Match(clause) | ast::Clause::OptionalMatch(clause) => {
+            clause.patterns.iter().any(pattern_takes_a_size)
+        }
+        ast::Clause::Create(clause) => clause.patterns.iter().any(pattern_takes_a_size),
+        ast::Clause::Merge(merge) => {
+            pattern_takes_a_size(&merge.pattern)
+                || merge.on_create.as_ref().is_some_and(in_set)
+                || merge.on_match.as_ref().is_some_and(in_set)
+        }
+        ast::Clause::Where(clause) => sizes_a_pattern(&clause.predicate),
+        ast::Clause::With(with) => {
+            with.items
+                .iter()
+                .any(|item| sizes_a_pattern(&item.expression))
+                || with
+                    .where_clause
+                    .as_ref()
+                    .is_some_and(|clause| sizes_a_pattern(&clause.predicate))
+        }
+        ast::Clause::Return(ret) => match &ret.items {
+            ast::ReturnItems::All => false,
+            ast::ReturnItems::AllAnd(items) | ast::ReturnItems::Explicit(items) => {
+                items.iter().any(|item| sizes_a_pattern(&item.expression))
+            }
+        },
+        ast::Clause::OrderBy(order) => order
+            .items
+            .iter()
+            .any(|item| sizes_a_pattern(&item.expression)),
+        ast::Clause::Unwind(unwind) => sizes_a_pattern(&unwind.expression),
+        ast::Clause::Skip(expression) | ast::Clause::Limit(expression) => {
+            sizes_a_pattern(expression)
+        }
+        ast::Clause::Delete(delete) => delete.expressions.iter().any(sizes_a_pattern),
+        ast::Clause::Set(set) => in_set(set),
+        ast::Clause::Call(call) => call.arguments.iter().any(sizes_a_pattern),
+        // The body of a FOREACH and a subquery are checked clause by clause
+        // as they are translated.
+        ast::Clause::ForEach(each) => sizes_a_pattern(&each.list),
+        ast::Clause::CallSubquery { .. } | ast::Clause::Remove(_) | ast::Clause::LoadCsv(_) => {
+            false
+        }
+    }
+}
+
+/// Whether a property map or a relationship's WHERE in `pattern` takes a
+/// pattern's size.
+fn pattern_takes_a_size(pattern: &ast::Pattern) -> bool {
+    let node = |node: &ast::NodePattern| {
+        node.properties
+            .iter()
+            .any(|(_, value)| sizes_a_pattern(value))
+    };
+    match pattern {
+        ast::Pattern::Node(start) => node(start),
+        ast::Pattern::Path(path) => {
+            node(&path.start)
+                || path.chain.iter().any(|relationship| {
+                    relationship
+                        .properties
+                        .iter()
+                        .any(|(_, value)| sizes_a_pattern(value))
+                        || relationship
+                            .where_clause
+                            .as_ref()
+                            .is_some_and(sizes_a_pattern)
+                        || node(&relationship.target)
+                })
+        }
+        ast::Pattern::NamedPath { pattern, .. } => pattern_takes_a_size(pattern),
+    }
+}
+
+/// Whether `expression` takes the size of a pattern, `size((n)-->())`. It
+/// does not go into an EXISTS or COUNT subquery, which is checked as a query.
+fn sizes_a_pattern(expression: &ast::Expression) -> bool {
+    match expression {
+        ast::Expression::FunctionCall { name, args, .. } => {
+            (name.eq_ignore_ascii_case("size")
+                && matches!(args.as_slice(), [ast::Expression::PatternPredicate(_)]))
+                || args.iter().any(sizes_a_pattern)
+        }
+        ast::Expression::Literal(_)
+        | ast::Expression::Variable(_)
+        | ast::Expression::Parameter(_)
+        | ast::Expression::Exists(_)
+        | ast::Expression::CountSubquery(_)
+        | ast::Expression::PatternPredicate(_) => false,
+        ast::Expression::PropertyAccess { base, .. } => sizes_a_pattern(base),
+        ast::Expression::IndexAccess { base, index } => {
+            sizes_a_pattern(base) || sizes_a_pattern(index)
+        }
+        ast::Expression::SliceAccess { base, start, end } => {
+            sizes_a_pattern(base)
+                || [start, end]
+                    .into_iter()
+                    .flatten()
+                    .any(|bound| sizes_a_pattern(bound))
+        }
+        ast::Expression::Binary { left, right, .. } => {
+            sizes_a_pattern(left) || sizes_a_pattern(right)
+        }
+        ast::Expression::Unary { operand, .. } => sizes_a_pattern(operand),
+        ast::Expression::List(items) => items.iter().any(sizes_a_pattern),
+        ast::Expression::Map(entries) => entries.iter().any(|(_, value)| sizes_a_pattern(value)),
+        ast::Expression::ListComprehension {
+            list,
+            filter,
+            projection,
+            ..
+        } => {
+            sizes_a_pattern(list)
+                || filter.iter().any(|filter| sizes_a_pattern(filter))
+                || projection.iter().any(|projection| sizes_a_pattern(projection))
+        }
+        ast::Expression::PatternComprehension {
+            where_clause,
+            projection,
+            ..
+        } => {
+            where_clause.iter().any(|filter| sizes_a_pattern(filter))
+                || sizes_a_pattern(projection)
+        }
+        ast::Expression::Case {
+            input,
+            whens,
+            else_clause,
+        } => {
+            input.iter().any(|input| sizes_a_pattern(input))
+                || whens
+                    .iter()
+                    .any(|(when, then)| sizes_a_pattern(when) || sizes_a_pattern(then))
+                || else_clause.iter().any(|other| sizes_a_pattern(other))
+        }
+        ast::Expression::ListPredicate {
+            list, predicate, ..
+        } => sizes_a_pattern(list) || sizes_a_pattern(predicate),
+        ast::Expression::MapProjection { entries, .. } => entries.iter().any(|entry| {
+            matches!(entry, ast::MapProjectionEntry::LiteralEntry(_, value) if sizes_a_pattern(value))
+        }),
+        ast::Expression::Reduce {
+            initial,
+            list,
+            expression,
+            ..
+        } => sizes_a_pattern(initial) || sizes_a_pattern(list) || sizes_a_pattern(expression),
     }
 }
 
@@ -4266,12 +4589,13 @@ fn create_reads_graph(create: &ast::CreateClause) -> bool {
 }
 
 /// Checks if an AST expression reads the graph: an `EXISTS` or `COUNT`
-/// subquery or a pattern comprehension in it.
+/// subquery, a pattern comprehension or a pattern predicate in it.
 fn reads_graph(expr: &ast::Expression) -> bool {
     match expr {
         ast::Expression::Exists(_)
         | ast::Expression::CountSubquery(_)
-        | ast::Expression::PatternComprehension { .. } => true,
+        | ast::Expression::PatternComprehension { .. }
+        | ast::Expression::PatternPredicate(_) => true,
         ast::Expression::FunctionCall { args, .. } | ast::Expression::List(args) => {
             args.iter().any(reads_graph)
         }
@@ -4390,6 +4714,7 @@ fn contains_aggregate(expr: &ast::Expression) -> bool {
         | ast::Expression::Variable(_)
         | ast::Expression::Parameter(_)
         | ast::Expression::Exists(_)
+        | ast::Expression::PatternPredicate(_)
         | ast::Expression::CountSubquery(_)
         | ast::Expression::PatternComprehension { .. } => false,
     }
@@ -4748,8 +5073,8 @@ mod tests {
     fn test_translate_delete_node() {
         let plan = translate("MATCH (n:Person) DELETE n").unwrap();
 
-        if let LogicalOperator::DeleteNode(delete) = without_result(&plan) {
-            assert_eq!(delete.variable, "n");
+        if let LogicalOperator::Delete(delete) = without_result(&plan) {
+            assert_eq!(delete.variables, ["n"]);
             if let LogicalOperator::NodeScan(scan) = delete.input.as_ref() {
                 assert_eq!(scan.variable, "n");
                 assert_eq!(scan.label, Some("Person".into()));
@@ -4757,7 +5082,7 @@ mod tests {
                 panic!("Expected NodeScan input");
             }
         } else {
-            panic!("Expected DeleteNode, got {:?}", without_result(&plan));
+            panic!("Expected Delete, got {:?}", without_result(&plan));
         }
     }
 
@@ -5261,73 +5586,6 @@ mod tests {
     }
 
     #[test]
-    fn test_translate_set_edge_property_is_edge_true() {
-        // SET on an edge variable from MATCH should produce is_edge: true
-        let plan = translate("MATCH (a)-[r:KNOWS]->(b) SET r.weight = 1.0 RETURN r").unwrap();
-
-        // Walk the plan tree to find SetProperty
-        fn find_set_property(op: &LogicalOperator) -> Option<&SetPropertyOp> {
-            match op {
-                LogicalOperator::SetProperty(set_op) => Some(set_op),
-                LogicalOperator::Return(ret) => find_set_property(&ret.input),
-                _ => None,
-            }
-        }
-
-        let set_op = find_set_property(&plan.root).expect("Expected SetProperty in plan");
-        assert!(
-            set_op.is_edge,
-            "SET on edge variable 'r' should have is_edge: true"
-        );
-        assert_eq!(set_op.variable, "r");
-    }
-
-    #[test]
-    fn test_translate_set_node_property_is_edge_false() {
-        // SET on a node variable should produce is_edge: false
-        let plan = translate("MATCH (n:Person) SET n.age = 30 RETURN n").unwrap();
-
-        fn find_set_property(op: &LogicalOperator) -> Option<&SetPropertyOp> {
-            match op {
-                LogicalOperator::SetProperty(set_op) => Some(set_op),
-                LogicalOperator::Return(ret) => find_set_property(&ret.input),
-                _ => None,
-            }
-        }
-
-        let set_op = find_set_property(&plan.root).expect("Expected SetProperty in plan");
-        assert!(
-            !set_op.is_edge,
-            "SET on node variable 'n' should have is_edge: false"
-        );
-        assert_eq!(set_op.variable, "n");
-    }
-
-    #[test]
-    fn test_translate_set_edge_after_merge_relationship() {
-        // SET on edge variable from MERGE should also have is_edge: true
-        let plan = translate(
-            "MATCH (a {id: 'x'}), (b {id: 'y'}) MERGE (a)-[r:KNOWS]->(b) SET r.since = '2024' RETURN r",
-        )
-        .unwrap();
-
-        fn find_set_property(op: &LogicalOperator) -> Option<&SetPropertyOp> {
-            match op {
-                LogicalOperator::SetProperty(set_op) => Some(set_op),
-                LogicalOperator::Return(ret) => find_set_property(&ret.input),
-                _ => None,
-            }
-        }
-
-        let set_op = find_set_property(&plan.root).expect("Expected SetProperty in plan");
-        assert!(
-            set_op.is_edge,
-            "SET on MERGE edge variable 'r' should have is_edge: true"
-        );
-        assert_eq!(set_op.variable, "r");
-    }
-
-    #[test]
     fn test_translate_aggregate_count() {
         let plan = translate("MATCH (n:Person) RETURN count(n)").unwrap();
         // Should produce an Aggregate operator
@@ -5580,19 +5838,19 @@ mod tests {
                 if let LogicalOperator::Aggregate(agg) = apply.subplan.as_ref() {
                     assert_eq!(agg.aggregates.len(), 1);
                     assert_eq!(agg.aggregates[0].function, AggregateFunction::Collect);
-                    // Aggregate input should contain an Expand over ParameterScan
-                    fn has_parameter_scan(op: &LogicalOperator) -> bool {
-                        match op {
-                            LogicalOperator::ParameterScan(_) => true,
-                            LogicalOperator::Expand(e) => has_parameter_scan(&e.input),
-                            LogicalOperator::Filter(f) => has_parameter_scan(&f.input),
-                            _ => false,
-                        }
-                    }
+                    // The Expand starts from a NodeScan of `p` over the row's
+                    // ParameterScan, which rebinds `p` as a node, as a MATCH does
+                    let scan = anchor_scan(&agg.input)
+                        .unwrap_or_else(|| panic!("Expected a NodeScan, got {:?}", agg.input));
+                    assert_eq!(scan.variable, "p");
+                    assert_eq!(scan.label, None);
                     assert!(
-                        has_parameter_scan(&agg.input),
-                        "Expected ParameterScan in inner plan, got {:?}",
-                        agg.input
+                        matches!(
+                            scan.input.as_deref(),
+                            Some(LogicalOperator::ParameterScan(param)) if param.columns == ["p"]
+                        ),
+                        "Expected the NodeScan over ParameterScan([p]), got {:?}",
+                        scan.input
                     );
                 } else {
                     panic!(
@@ -5606,6 +5864,31 @@ mod tests {
         } else {
             panic!("Expected Return");
         }
+    }
+
+    /// The leaf `NodeScan` of a pattern subplan, under its expands and filters.
+    fn anchor_scan(op: &LogicalOperator) -> Option<&NodeScanOp> {
+        match op {
+            LogicalOperator::NodeScan(scan) => Some(scan),
+            LogicalOperator::Expand(expand) => anchor_scan(&expand.input),
+            LogicalOperator::Filter(filter) => anchor_scan(&filter.input),
+            LogicalOperator::Aggregate(aggregate) => anchor_scan(&aggregate.input),
+            LogicalOperator::Apply(apply) => anchor_scan(&apply.subplan),
+            LogicalOperator::Return(ret) => anchor_scan(&ret.input),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_translate_pattern_comprehension_keeps_the_anchor_label() {
+        let plan = translate("MATCH (p) RETURN [(p:Person)-[:KNOWS]->(f) | f.name]").unwrap();
+        let scan = anchor_scan(&plan.root).expect("a NodeScan in the comprehension");
+        assert_eq!(scan.variable, "p");
+        assert_eq!(scan.label.as_deref(), Some("Person"));
+        assert!(matches!(
+            scan.input.as_deref(),
+            Some(LogicalOperator::ParameterScan(_))
+        ));
     }
 
     // === COUNT Subquery Tests ===

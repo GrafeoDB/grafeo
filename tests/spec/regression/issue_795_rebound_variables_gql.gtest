@@ -1,0 +1,92 @@
+# A variable bound once keeps its kind in GQL too (#795): a path has no
+# property, a node is no condition (alone or as an operand of NOT, AND, OR or
+# XOR), a path and a node do not share a name, and MERGE refuses a lone node
+# bound before. Each gave null, no rows or every node before 0.6.4.
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Rebound variables
+  dataset: empty
+
+tests:
+
+  - name: a_path_has_no_property
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH p = ()-->() RETURN p.name AS name"
+    expect:
+      error: "Variable 'p' is a path, which has no property 'name'"
+
+  - name: a_node_is_no_condition
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    query: "MATCH (n:P) WHERE n RETURN n.name AS n"
+    expect:
+      error: "Variable 'n' is a node, which is not a condition"
+
+  - name: a_negated_node_is_no_condition
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    query: "MATCH (n:P) WHERE NOT n RETURN n.name AS n"
+    expect:
+      error: "Variable 'n' is a node, which is not a condition"
+
+  - name: a_node_beside_or_is_no_condition
+    setup:
+      - "INSERT (:P {name: 'Alix'})"
+    query: "MATCH (n:P) WHERE n.name = 'Gus' OR n RETURN n.name AS n"
+    expect:
+      error: "Variable 'n' is a node, which is not a condition"
+
+  - name: an_edge_beside_xor_is_no_condition
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH (a)-[r]->(b) WHERE r XOR a.name = 'Alix' RETURN a.name AS a"
+    expect:
+      error: "Variable 'r' is an edge, which is not a condition"
+
+  - name: a_path_and_a_node_share_no_name
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+    query: "MATCH p = (p:P)-->() RETURN p"
+    expect:
+      error: "Variable 'p' is a"
+
+  - name: a_boolean_property_beside_and_is_a_condition
+    setup:
+      - "INSERT (:P {name: 'Alix', active: true}), (:P {name: 'Gus', active: false})"
+    query: "MATCH (n:P) WHERE n.active AND NOT n.name = 'Gus' RETURN n.name AS n"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: merging_a_node_merged_before_is_refused
+    setup:
+      - "INSERT (:Q), (:Q)"
+    query: "MERGE (m) MERGE (m)"
+    expect:
+      error: "Variable 'm' is already bound"
+
+  - name: merging_a_node_merged_with_properties_before_is_refused
+    setup:
+      - "INSERT (:Q), (:Q)"
+    query: "MERGE (m:P {k: 1}) MERGE (m)"
+    expect:
+      error: "Variable 'm' is already bound"
+
+  - name: merging_a_matched_node_is_refused
+    setup:
+      - "INSERT (:Q {name: 'Alix'}), (:Q {name: 'Gus'})"
+    query: "MATCH (a {name: 'Alix'}) MERGE (a)"
+    expect:
+      error: "Variable 'a' is already bound"
+
+  - name: a_name_after_a_call_without_yield_is_merged_as_unbound
+    setup:
+      - "INSERT (:A {name: 'Alix'}), (:B {name: 'Gus'})"
+    query: "CALL db.labels() MERGE (m) RETURN count(*) AS c"
+    expect:
+      rows:
+        - [4]
+      side_effects: {}

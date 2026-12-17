@@ -1688,7 +1688,7 @@ this is not json\n";
     use std::sync::Arc;
 
     use grafeo_common::types::{
-        Date, Decimal, Duration, PropertyKey, Time, Timestamp, ZonedDatetime,
+        Crs, Date, Decimal, Duration, Point, PropertyKey, Time, Timestamp, ZonedDatetime,
     };
     use grafeo_engine::GrafeoDB;
 
@@ -1851,7 +1851,28 @@ this is not json\n";
             ("price", decimal("1.50")),
             ("wide", decimal("18446744073709551616")),
             ("widest", decimal(&format!("-{}", "9".repeat(38)))),
+            ("home", point(Crs::Wgs84, 4.9041, 52.3676, None)),
+            (
+                "summit",
+                point(Crs::Wgs84_3d, 6.8652, 45.8326, Some(4805.59)),
+            ),
+            ("desk", point(Crs::Cartesian, -1.5, 0.1, None)),
+            (
+                "route",
+                Value::List(
+                    vec![
+                        point(Crs::Cartesian3d, 0.1, 0.2, Some(0.3)),
+                        map(&[("stop", point(Crs::Wgs84, 13.405, 52.52, None))]),
+                        Value::Null,
+                    ]
+                    .into(),
+                ),
+            ),
         ]
+    }
+
+    fn point(crs: Crs, x: f64, y: f64, z: Option<f64>) -> Value {
+        Value::Point(Point::new(crs, x, y, z).expect("a point"))
     }
 
     fn decimal(text: &str) -> Value {
@@ -1945,6 +1966,7 @@ this is not json\n";
                     "met",
                     Value::Date(Date::parse("2019-03-03").expect("a date")),
                 ),
+                ("where", point(Crs::Wgs84, 4.8936, 52.3731, None)),
             ],
         )
         .expect("Alix knows Gus");

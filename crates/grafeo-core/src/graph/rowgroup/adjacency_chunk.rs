@@ -1,4 +1,4 @@
-//! The bytes of an `Adjacency` chunk (`LPG_STORE` version 4, FD6): the
+//! The bytes of an `Adjacency` chunk (`LPG_STORE` since version 4, FD6): the
 //! adjacency lists of a range of a node row group's rows in one direction,
 //! each sorted by (edge type, other node, edge).
 //!

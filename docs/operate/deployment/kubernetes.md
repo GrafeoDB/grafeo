@@ -1,6 +1,8 @@
 # Kubernetes
 
-Deploy grafeo-server on any Kubernetes cluster: ASK, EKS, GKE, or self-managed.
+Deploy grafeo-server on any Kubernetes cluster: AKS, EKS, GKE, or self-managed.
+
+One grafeo-server process opens a database, so the manifests run one pod with `replicas: 1`, and `strategy: Recreate` stops the old pod before the new one starts on an update. The database file needs a `ReadWriteOnce` volume on a block disk; network file shares (Azure Files, EFS, Filestore and other `ReadWriteMany` classes) are not supported for it.
 
 ## Quick Start
 
@@ -16,6 +18,8 @@ metadata:
     app: grafeo
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: grafeo
@@ -35,6 +39,11 @@ spec:
               value: /data
             - name: GRAFEO_LOG_FORMAT
               value: json
+            - name: GRAFEO_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: grafeo-auth
+                  key: token
           volumeMounts:
             - name: data
               mountPath: /data
@@ -100,6 +109,7 @@ spec:
 ### Apply
 
 ```bash
+kubectl create secret generic grafeo-auth --from-literal=token=$GRAFEO_AUTH_TOKEN
 kubectl apply -f grafeo-pvc.yaml
 kubectl apply -f grafeo-deployment.yaml
 kubectl apply -f grafeo-service.yaml
@@ -161,53 +171,32 @@ spec:
                   number: 7474
 ```
 
-## Horizontal Pod Autoscaler
-
-```yaml
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: grafeo-hpa
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: grafeo-server
-  minReplicas: 1
-  maxReplicas: 5
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70
-```
-
 ## Cloud-Specific Notes
 
-### ASK (Azure)
+The claim uses the cluster's default storage class. Check that it gives a block volume: `kubectl get storageclass`.
+
+### AKS (Azure)
 
 ```bash
-az ask create --resource-group grafeo-rg --name grafeo-cluster --node-count 2
-az ask get-credentials --resource-group grafeo-rg --name grafeo-cluster
+az aks create --resource-group grafeo-rg --name grafeo-cluster --node-count 1 --generate-ssh-keys
+az aks get-credentials --resource-group grafeo-rg --name grafeo-cluster
 ```
 
-Uses Azure Disk for PVCs by default.
+The default class, `managed-csi`, uses an Azure managed disk.
 
 ### EKS (AWS)
 
 ```bash
-eksctl create cluster --name grafeo-cluster --region eu-west-1 --nodes 2
+eksctl create cluster --name grafeo-cluster --region eu-west-1 --nodes 1
 ```
 
-Install the EBS CSI driver for persistent volumes.
+Install the Amazon EBS CSI driver and create a storage class with the `ebs.csi.aws.com` provisioner. A new EKS cluster may have no default storage class: mark this one as the default, or name it in the claim's `storageClassName`.
 
 ### GKE (Google Cloud)
 
 ```bash
-gcloud container clusters create grafeo-cluster --zone europe-west4-a --num-nodes 2
+gcloud container clusters create grafeo-cluster --zone europe-west4-a --num-nodes 1
 gcloud container clusters get-credentials grafeo-cluster --zone europe-west4-a
 ```
 
-Uses Persistent Disk for PVCs by default.
+The default class, `standard-rwo`, uses a Persistent Disk.

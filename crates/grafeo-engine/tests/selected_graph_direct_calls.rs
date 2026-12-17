@@ -22,6 +22,8 @@ use std::collections::BTreeSet;
 
 use grafeo_common::types::{NodeId, Value};
 use grafeo_engine::GrafeoDB;
+#[cfg(feature = "hybrid-search")]
+use grafeo_engine::database::HybridSearchOptions;
 
 const ARCHIVE: &str = "archive";
 
@@ -547,15 +549,13 @@ mod hybrid {
         docs.default_text_index();
         let found = docs
             .db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "body",
                 "emb",
                 "notes",
-                Some(&[1.0, 0.0, 0.0]),
                 5,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[1.0, 0.0, 0.0]),
             )
             .unwrap();
         assert_eq!(ids(&found), docs.default_docs);
@@ -573,15 +573,13 @@ mod hybrid {
         docs.select_archive();
         let found = docs
             .db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "body",
                 "emb",
                 "notes",
-                Some(&[0.0, 0.0, 1.0]),
                 5,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[0.0, 0.0, 1.0]),
             )
             .expect("hybrid search");
         assert_found_in(
@@ -602,15 +600,13 @@ mod hybrid {
         docs.select_archive();
         let found = docs
             .db
-            .hybrid_search(
+            .hybrid_search_with(
                 "Doc",
                 "body",
                 "emb",
                 "Berlin",
-                Some(&[0.0, 0.0, 1.0]),
                 5,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[0.0, 0.0, 1.0]),
             )
             .expect("hybrid search");
         assert_found_in(

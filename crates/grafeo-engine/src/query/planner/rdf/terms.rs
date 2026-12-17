@@ -94,6 +94,27 @@ pub(super) fn float_lexical(value: f32) -> String {
     exponent_lexical(&format!("{value:e}"))
 }
 
+/// A double as `xsd:string()` casts it (XPath Functions and Operators 3.1,
+/// 19.1.2.2): as a decimal from `0.000001` to below `1000000` and for zero
+/// (`1.25`, `1`, `-0`), otherwise as [`double_lexical`].
+pub(super) fn double_text(value: f64) -> String {
+    if value == 0.0 || (1e-6..1e6).contains(&value.abs()) {
+        value.to_string()
+    } else {
+        double_lexical(value)
+    }
+}
+
+/// A float as `xsd:string()` casts it: as [`double_text`], with the digits of
+/// the float.
+pub(super) fn float_text(value: f32) -> String {
+    if value == 0.0 || (1e-6..1e6).contains(&value.abs()) {
+        value.to_string()
+    } else {
+        float_lexical(value)
+    }
+}
+
 /// Rust's shortest `{:e}` text (`1e3`, `2.5e-1`) in the XSD form: a point
 /// in the mantissa and a capital `E` (`1.0E3`, `2.5E-1`).
 fn exponent_lexical(shortest: &str) -> String {

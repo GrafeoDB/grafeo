@@ -1,7 +1,7 @@
 //! What the engine reads of a store to report on it (P7): the memory it
 //! holds by part, as its account counts it
-//! ([`RowGroupStore::counted_breakdown`], what the engine reports, in time
-//! independent of the store's size) and by a walk of every part, in its own
+//! ([`RowGroupStore::counted_breakdown`], what the engine reports, without a
+//! walk of its rows) and by a walk of every part, in its own
 //! terms ([`RowGroupStore::memory`]) and in `LpgStore`'s shape
 //! ([`RowGroupStore::memory_breakdown`]): the walk is the account's oracle,
 //! for tests and explicit checks only. Besides, its edges at an epoch, and
@@ -20,6 +20,7 @@ use grafeo_common::types::EpochId;
 use grafeo_common::utils::hash::FxHashSet;
 
 use super::account::{LINES, Line, Lines};
+use super::residency::Missing;
 use super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore};
 use crate::graph::lpg::{Edge, Node};
 
@@ -85,6 +86,15 @@ pub struct RowGroupMemory {
     pub label_count: usize,
     /// The edge types the dictionaries hold, in each graph.
     pub edge_type_count: usize,
+    /// What its parts hold that the database file holds too, so that it could
+    /// go back to it (#713).
+    pub clean_bytes: usize,
+    /// What its parts hold only in memory: changed since the last
+    /// checkpoint, or kept for a reader; every part of a store without a
+    /// database file. The row groups' entries, the dictionaries and the
+    /// indexes are in neither figure, so the two do not add up to
+    /// [`total_bytes`](Self::total_bytes).
+    pub pinned_bytes: usize,
 }
 
 impl RowGroupMemory {
@@ -135,6 +145,8 @@ impl RowGroupMemory {
         self.keys_bytes += other.keys_bytes;
         self.label_count += other.label_count;
         self.edge_type_count += other.edge_type_count;
+        self.clean_bytes += other.clean_bytes;
+        self.pinned_bytes += other.pinned_bytes;
     }
 }
 
@@ -212,6 +224,37 @@ impl Inner {
         }
     }
 
+    /// Sets `memory`'s figures by class, from each row group's counts: in time
+    /// proportional to the row groups, never to their rows. A store without a
+    /// file (`on_file` false) has nothing to read a part back from: its parts
+    /// are pinned whole, as `memory` counts them, without a walk.
+    fn add_classes(&self, memory: &mut RowGroupMemory, on_file: bool) {
+        if !on_file {
+            memory.pinned_bytes = memory.node_columns_bytes
+                + memory.edge_columns_bytes
+                + memory.node_cold_bytes
+                + memory.edge_cold_bytes
+                + memory.node_versions_bytes
+                + memory.edge_versions_bytes
+                + memory.outgoing_bytes
+                + memory.incoming_bytes
+                + memory.label_bitmaps_bytes
+                + memory.edge_tables_bytes.saturating_sub(
+                    memory.edge_groups * super::table_entry_bytes::<super::EdgeGroup>(),
+                );
+            return;
+        }
+        let mut classes = super::part_load::ClassBytes::default();
+        for group in self.nodes.values() {
+            group.add_class_bytes(self.marks_published, &mut classes);
+        }
+        for group in self.edges.values() {
+            group.add_class_bytes(self.marks_published, &mut classes);
+        }
+        memory.clean_bytes = classes.clean;
+        memory.pinned_bytes = classes.pinned;
+    }
+
     /// The lines of the account that differ from the walk's, with both
     /// figures: none with no reader running (see `account`). For tests and
     /// explicit checks.
@@ -230,33 +273,33 @@ impl Inner {
     }
 
     /// The node ids `read` sees, ascending.
-    fn visible_nodes(&self, read: Read) -> Vec<u64> {
+    fn visible_nodes(&self, read: Read) -> Result<Vec<u64>, Missing> {
         let mut ids = Vec::new();
-        for (index, group) in &self.nodes {
+        for (index, group) in self.node_groups() {
             ids.extend(
                 group
-                    .versions
+                    .versions()?
                     .rows()
                     .filter(|(_, version)| version.visible(read))
                     .map(|(row, _)| index * ROWS_PER_GROUP + row as u64),
             );
         }
-        ids
+        Ok(ids)
     }
 
     /// The edge ids `read` sees, ascending.
-    fn visible_edges(&self, read: Read) -> Vec<u64> {
+    fn visible_edges(&self, read: Read) -> Result<Vec<u64>, Missing> {
         let mut ids = Vec::new();
-        for (index, group) in &self.edges {
+        for (index, group) in self.edge_groups() {
             ids.extend(
                 group
-                    .versions
+                    .versions()?
                     .rows()
                     .filter(|(_, version)| version.visible(read))
                     .map(|(row, _)| index * ROWS_PER_GROUP + row as u64),
             );
         }
-        ids
+        Ok(ids)
     }
 }
 
@@ -269,7 +312,12 @@ impl RowGroupStore {
     /// figures of two graphs from different moments.
     #[must_use]
     pub fn memory(&self) -> RowGroupMemory {
-        let mut memory = self.inner.read().memory();
+        let mut memory = {
+            let inner = self.inner.read();
+            let mut memory = inner.memory();
+            inner.add_classes(&mut memory, self.files().is_some());
+            memory
+        };
         memory.degree_samples_bytes = self.degree_samples.memory_bytes();
         for name in self.graph_names() {
             // Dropped since the names were read: not counted.
@@ -282,10 +330,17 @@ impl RowGroupStore {
 
     /// [`memory`](Self::memory) as the accounts of the store and its named
     /// graphs count it: in time independent of the store's size (a read of
-    /// each graph's account). The spilled figures, off the heap, are 0.
+    /// each graph's account), but for the two figures by class of a store with
+    /// a file, which visit each row group. The spilled figures, off the heap,
+    /// are 0.
     #[must_use]
     pub fn counted_memory(&self) -> RowGroupMemory {
-        let mut memory = self.inner.read().counted_memory();
+        let mut memory = {
+            let inner = self.inner.read();
+            let mut memory = inner.counted_memory();
+            inner.add_classes(&mut memory, self.files().is_some());
+            memory
+        };
         memory.degree_samples_bytes = self.degree_samples.counted_bytes();
         for name in self.graph_names() {
             if let Some(graph) = self.graph(&name) {
@@ -309,23 +364,47 @@ impl RowGroupStore {
         bytes
     }
 
+    /// Whether a part of its row groups, or of its named graphs', only the
+    /// database file holds: an open has not loaded it yet.
+    #[must_use]
+    pub fn has_parts_on_file(&self) -> bool {
+        let on_file = {
+            let inner = self.inner.read();
+            inner.nodes.values().any(|group| !group.all_resident())
+                || inner.edges.values().any(|group| !group.all_resident())
+        };
+        on_file
+            || self.graph_names().iter().any(|name| {
+                self.graph(name)
+                    .is_some_and(|graph| graph.has_parts_on_file())
+            })
+    }
+
     /// The lines of the store's account (not its named graphs') that differ
     /// from its walk, each as the line's name with the counted and the
-    /// walked bytes: empty with no reader running. For tests and explicit
+    /// walked bytes (the number of property columns too): empty with no
+    /// reader running. For tests and explicit
     /// checks: it walks every part.
     #[doc(hidden)]
     #[must_use]
     pub fn account_mismatches(&self) -> Vec<(String, usize, usize)> {
-        let mine = {
+        let (mine, columns) = {
             // The writes' open bracket closes first: their changes are counted.
             let mut inner = self.inner.write();
             inner.close_bracket();
-            inner.account_mismatches()
+            let columns = (
+                inner.counted_memory().property_columns,
+                inner.memory().property_columns,
+            );
+            (inner.account_mismatches(), columns)
         };
         let mut mismatches: Vec<(String, usize, usize)> = mine
             .into_iter()
             .map(|(line, counted, walked)| (format!("{line:?}"), counted, walked))
             .collect();
+        if columns.0 != columns.1 {
+            mismatches.push(("PropertyColumns".to_string(), columns.0, columns.1));
+        }
         let samples = (
             self.degree_samples.counted_bytes(),
             self.degree_samples.memory_bytes(),
@@ -370,8 +449,9 @@ impl RowGroupStore {
     }
 
     /// [`memory_breakdown`](Self::memory_breakdown) as the accounts of the
-    /// store and its named graphs count it, in time independent of the
-    /// store's size: what the engine reports.
+    /// store and its named graphs count it, as
+    /// [`counted_memory`](Self::counted_memory) reads it: what the engine
+    /// reports.
     #[must_use]
     pub fn counted_breakdown(&self) -> (StoreMemory, IndexMemory, MvccMemory, StringPoolMemory) {
         let memory = self.counted_memory();
@@ -393,6 +473,8 @@ impl RowGroupStore {
             memory.node_columns_bytes + memory.node_cold_bytes + memory.keys_bytes;
         store.edge_properties_bytes = memory.edge_columns_bytes + memory.edge_cold_bytes;
         store.property_column_count = memory.property_columns;
+        store.clean_bytes = memory.clean_bytes;
+        store.pinned_bytes = memory.pinned_bytes;
         store.compute_total();
 
         let mut indexes = IndexMemory::default();
@@ -474,49 +556,24 @@ impl RowGroupStore {
             }
         };
         #[cfg(feature = "vector-index")]
-        if counted {
-            for (label, property, bytes, item_count) in self.vector_index_figures() {
-                indexes
-                    .vector_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes,
-                        item_count,
-                    });
-            }
-        } else {
-            for (label, property, index) in self.vector_index_entries() {
-                indexes
-                    .vector_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes: index.heap_memory_bytes(),
-                        item_count: index.len(),
-                    });
-            }
+        for (label, property, bytes, item_count) in self.vector_index_figures(counted) {
+            indexes
+                .vector_indexes
+                .push(grafeo_common::memory::NamedMemory {
+                    name: named(label, property),
+                    bytes,
+                    item_count,
+                });
         }
         #[cfg(feature = "text-index")]
-        if counted {
-            for (label, property, bytes, item_count) in self.text_index_figures() {
-                indexes
-                    .text_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes,
-                        item_count,
-                    });
-            }
-        } else {
-            for (label, property, index) in self.text_index_entries() {
-                let index = index.read();
-                indexes
-                    .text_indexes
-                    .push(grafeo_common::memory::NamedMemory {
-                        name: named(label, property),
-                        bytes: index.heap_memory_bytes(),
-                        item_count: index.len(),
-                    });
-            }
+        for (label, property, bytes, item_count) in self.text_index_figures(counted) {
+            indexes
+                .text_indexes
+                .push(grafeo_common::memory::NamedMemory {
+                    name: named(label, property),
+                    bytes,
+                    item_count,
+                });
         }
     }
 
@@ -566,14 +623,18 @@ impl RowGroupStore {
     /// the ids are taken at once, each node is read as the iterator is
     /// advanced (at the same epoch), and a node a `collect` took out
     /// meanwhile is left out.
-    pub fn all_nodes(&self) -> impl Iterator<Item = Node> + '_ {
+    pub fn all_nodes(
+        &self,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Node>> + '_ {
         self.nodes_at(self.current_epoch())
     }
 
     /// Every edge a committed reader at the store's current epoch sees, in
     /// id order, with its ends, type and values, as `LpgStore`'s
     /// `all_edges` (see [`all_nodes`](Self::all_nodes)).
-    pub fn all_edges(&self) -> impl Iterator<Item = Edge> + '_ {
+    pub fn all_edges(
+        &self,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Edge>> + '_ {
         self.edges_at(self.current_epoch())
     }
 
@@ -582,20 +643,53 @@ impl RowGroupStore {
     /// or of a graph holds of the store (P5). Read as
     /// [`all_nodes`](Self::all_nodes) reads, one node at a time; `epoch` is
     /// at or after the horizon the store was last collected at.
-    pub fn nodes_at(&self, epoch: EpochId) -> impl Iterator<Item = Node> + '_ {
+    ///
+    /// # Errors
+    ///
+    /// An item is the error of a part on file the store cannot read (see
+    /// `read_with`).
+    pub fn nodes_at(
+        &self,
+        epoch: EpochId,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Node>> + '_ {
         let read = Read::at(epoch);
-        let ids = self.inner.read().visible_nodes(read);
-        ids.into_iter()
-            .filter_map(move |id| self.inner.read().read_node(id, read))
+        let ids = self.read_with(|inner| inner.visible_nodes(read));
+        let (ids, failed) = match ids {
+            Ok(ids) => (ids, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        failed
+            .into_iter()
+            .map(Err)
+            .chain(ids.into_iter().filter_map(move |id| {
+                self.read_with(|inner| inner.read_node(id, read))
+                    .transpose()
+            }))
     }
 
     /// Every edge a committed reader at `epoch` sees, in id order, with its
     /// ends, type and values at `epoch` (see [`nodes_at`](Self::nodes_at)).
-    pub fn edges_at(&self, epoch: EpochId) -> impl Iterator<Item = Edge> + '_ {
+    ///
+    /// # Errors
+    ///
+    /// As [`nodes_at`](Self::nodes_at).
+    pub fn edges_at(
+        &self,
+        epoch: EpochId,
+    ) -> impl Iterator<Item = grafeo_common::utils::error::Result<Edge>> + '_ {
         let read = Read::at(epoch);
-        let ids = self.inner.read().visible_edges(read);
-        ids.into_iter()
-            .filter_map(move |id| self.inner.read().read_edge(id, read))
+        let ids = self.read_with(|inner| inner.visible_edges(read));
+        let (ids, failed) = match ids {
+            Ok(ids) => (ids, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        failed
+            .into_iter()
+            .map(Err)
+            .chain(ids.into_iter().filter_map(move |id| {
+                self.read_with(|inner| inner.read_edge(id, read))
+                    .transpose()
+            }))
     }
 }
 
@@ -691,7 +785,10 @@ mod tests {
     fn the_iterators_list_the_visible_committed_entities() {
         let store = RowGroupStore::new();
         let vincent = scene(&store);
-        let (nodes, edges) = listed(store.all_nodes(), store.all_edges());
+        let (nodes, edges) = listed(
+            store.all_nodes().map(Result::unwrap),
+            store.all_edges().map(Result::unwrap),
+        );
         let text = |value: &str| Value::from(value);
         assert_eq!(
             nodes,
@@ -736,7 +833,10 @@ mod tests {
             "Alix's edge to Gus until its delete commits; not the edge to Jules"
         );
         assert_eq!(
-            store.all_nodes().map(|node| node.id).collect::<Vec<_>>(),
+            store
+                .all_nodes()
+                .map(|node| node.unwrap().id)
+                .collect::<Vec<_>>(),
             [NodeId::new(0), NodeId::new(1), vincent],
             "in id order"
         );
@@ -1005,6 +1105,8 @@ mod tests {
         assert_eq!(
             RowGroupMemory {
                 incoming_bytes: with.incoming_bytes,
+                // Without a file, every part is pinned.
+                pinned_bytes: without.pinned_bytes + with.incoming_bytes,
                 ..without.clone()
             },
             with,
@@ -1055,7 +1157,18 @@ mod tests {
         let root = RowGroupStore::new();
         travels(&root);
         let trips = root.graph("trips").unwrap();
-        let own = root.inner.read().memory();
+        let mut own = root.inner.read().memory();
+        root.inner.read().add_classes(&mut own, false);
+        let named_or_entries = own.labels_bytes
+            + own.edge_types_bytes
+            + own.keys_bytes
+            + own.node_tables_bytes
+            + own.edge_groups * super::super::table_entry_bytes::<super::super::EdgeGroup>();
+        assert_eq!(
+            (own.clean_bytes, own.pinned_bytes),
+            (0, own.total_bytes() - named_or_entries),
+            "without a file every part is pinned: all but the dictionaries and the groups' entries"
+        );
         let mut expected = own.clone();
         expected.add(&trips.memory());
         let total = root.memory();
@@ -1088,7 +1201,7 @@ mod tests {
     }
 
     /// A loaded root's cold columns and chunks include its named graphs',
-    /// and a read of a named graph's node decodes that graph's columns.
+    /// and a read of a named graph's node keeps them encoded.
     #[test]
     fn a_loaded_roots_cold_columns_cover_its_named_graphs() {
         let root = RowGroupStore::new();
@@ -1109,12 +1222,13 @@ mod tests {
         assert_eq!(loaded.cold_columns(), 6);
         assert!(trips.memory().node_cold_bytes > 0);
 
+        let cold = trips.memory();
         assert!(trips.node(vincent, ReadView::latest()).unwrap().is_some());
-        let decoded = trips.memory();
-        assert_eq!(decoded.cold_columns, 1, "the edges' since stays encoded");
-        assert_eq!(decoded.node_cold_bytes, 0);
-        assert!(decoded.edge_cold_bytes > 0);
-        assert_eq!(loaded.cold_columns(), 5);
+        let read = trips.memory();
+        assert_eq!(read.cold_columns, 2, "a read keeps them encoded");
+        assert_eq!(read.node_cold_bytes, cold.node_cold_bytes);
+        assert_eq!(read.edge_cold_bytes, cold.edge_cold_bytes);
+        assert_eq!(loaded.cold_columns(), 6);
         assert_eq!(loaded.heap_bytes(), loaded.memory().total_bytes());
     }
 }

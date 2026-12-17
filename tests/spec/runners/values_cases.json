@@ -658,6 +658,39 @@
       "match": true
     },
     {
+      "cell": "'10:35'",
+      "actual": {
+        "cypher": "localtime('10:35')"
+      },
+      "dialect": "tck",
+      "match": true,
+      "runner_gaps": {
+        "wasm": "a temporal comes back as its text in the GQL form, fix in 0.7.0"
+      }
+    },
+    {
+      "cell": "'1984-10-11T12:31'",
+      "actual": {
+        "cypher": "localdatetime('1984-10-11T12:31')"
+      },
+      "dialect": "tck",
+      "match": true,
+      "runner_gaps": {
+        "wasm": "a temporal comes back as its text in the GQL form, fix in 0.7.0"
+      }
+    },
+    {
+      "cell": "'1983-01-03T00:00Z'",
+      "actual": {
+        "cypher": "datetime('1983-01-03T00:00Z')"
+      },
+      "dialect": "tck",
+      "match": true,
+      "runner_gaps": {
+        "wasm": "a temporal comes back as its text in the GQL form, fix in 0.7.0"
+      }
+    },
+    {
       "cell": "'12:31:14.645876+01:00'",
       "actual": {
         "cypher": "time('12:31:14.645876+01:00')"
@@ -673,7 +706,6 @@
       "dialect": "tck",
       "match": true,
       "runner_gaps": {
-        "node": "a local datetime comes back as a JavaScript Date, to the millisecond",
         "wasm": "a local datetime comes back as text with a Z, a zone it does not have"
       }
     },
@@ -746,13 +778,13 @@
       "cypher": "datetime('1984-10-11T12:31:14.645876+01:00[Europe/Stockholm]')",
       "text": "1984-10-11T12:31:14.645876+01:00[Europe/Stockholm]",
       "runner_gaps": {
-        "rust": "fix in 0.6.4",
-        "python": "fix in 0.6.4",
-        "node": "fix in 0.6.4",
-        "wasm": "fix in 0.6.4",
-        "go": "fix in 0.6.4",
-        "csharp": "fix in 0.6.4",
-        "dart": "fix in 0.6.4"
+        "rust": "fix in 0.6.8",
+        "python": "fix in 0.6.8",
+        "node": "fix in 0.6.8",
+        "wasm": "fix in 0.6.8",
+        "go": "fix in 0.6.8",
+        "csharp": "fix in 0.6.8",
+        "dart": "fix in 0.6.8"
       }
     },
     {

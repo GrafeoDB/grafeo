@@ -40,6 +40,7 @@ KNOWN_FEATURES = frozenset(
         "parquet-import",
         "shacl",
         "sparql",
+        "spatial",
         "sql-pgq",
         "storage",
         "text-index",

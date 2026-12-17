@@ -907,6 +907,59 @@ mod cost_rule {
         );
     }
 
+    /// `query` starts at the far end, or with `turned` false at the source, and gives the plain
+    /// plan's rows for each of `params`: on the graph `statements` write, and on the same graph in a
+    /// file opened since, whose plan is the first statement and finds every list on file.
+    fn starts_where(
+        statements: &[&str],
+        query: &str,
+        params: &[HashMap<String, Value>],
+        turned: bool,
+    ) {
+        let rows = |stage: &str, db: &GrafeoDB, params: &HashMap<String, Value>| {
+            assert_eq!(
+                rows_of(&db.session(), Language::Gql, query, params),
+                rows_of(&plain(db), Language::Gql, query, params),
+                "{stage}: {query} with {params:?}"
+            );
+        };
+        let start = |stage: &str, db: &GrafeoDB, params: &HashMap<String, Value>| {
+            let plan = plan_of(&db.session(), Language::Gql, query, params);
+            assert_eq!(
+                starts_at(&plan, "m"),
+                turned,
+                "{stage}: {query} with {params:?}\n{plan}"
+            );
+        };
+        let db = GrafeoDB::new_in_memory();
+        run_all(&db.session(), statements);
+        for params in params {
+            rows("hot", &db, params);
+            start("hot", &db, params);
+        }
+        drop(db);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn.grafeo");
+        let db = GrafeoDB::open(&path).unwrap();
+        run_all(&db.session(), statements);
+        db.close().unwrap();
+        drop(db);
+        for params in params {
+            let db = GrafeoDB::open(&path).unwrap();
+            start("first after an open", &db, params);
+            rows("after an open", &db, params);
+            start("with what the query read", &db, params);
+            db.close().unwrap();
+        }
+    }
+
+    /// `$v` as each of `values`.
+    fn each(values: &[i64]) -> Vec<HashMap<String, Value>> {
+        let params = |value: &i64| HashMap::from([("v".to_string(), Value::Int64(*value))]);
+        values.iter().map(params).collect()
+    }
+
     /// One start, sought through its own index, and a far key one node holds: 9.5 microseconds at the
     /// source against a lookup and a walk back.
     #[test]
@@ -930,20 +983,17 @@ mod cost_rule {
     /// both go.
     #[test]
     fn a_hub_start_found_by_a_scan_turns() {
-        let db = GrafeoDB::new_in_memory();
-        run_all(
-            &db.session(),
+        starts_where(
             &[
                 "UNWIND range(1, 2000) AS i INSERT (:Start {s: i})",
                 "UNWIND range(1, 5000) AS i INSERT (:Far {k: i})",
                 "MATCH (a:Start {s: 1}), (m:Far) INSERT (a)-[:R]->(m)",
                 "CREATE INDEX by_far FOR (n:Far) ON (n.k)",
             ],
+            "MATCH (a:Start)-[:R]->(m:Far {k: 7}) WHERE a.s = 1 RETURN a.s, m.k",
+            &[no_params()],
+            true,
         );
-        let query = "MATCH (a:Start)-[:R]->(m:Far {k: 7}) WHERE a.s = 1 RETURN a.s, m.k";
-        same_rows(&db, query);
-        let plan = plan(&db, query);
-        assert!(starts_at(&plan, "m"), "{plan}");
     }
 
     /// Fewer starts than the sample takes: it reads every one, the hub among them, so the rule has a
@@ -966,17 +1016,17 @@ mod cost_rule {
         assert!(starts_at(&plan, "m"), "{plan}");
     }
 
+    /// 2,000 starts and 5,000 far nodes without an edge.
+    const STARTS_AND_FAR: &[&str] = &[
+        "UNWIND range(1, 2000) AS i INSERT (:Start {s: i})",
+        "UNWIND range(1, 5000) AS i INSERT (:Far {k: i})",
+        "CREATE INDEX by_far FOR (n:Far) ON (n.k)",
+    ];
+
     /// A hub among 2,000 starts, whose edges reach `far` as the statements say.
     fn hub_among_many(statements: &[&str]) -> GrafeoDB {
         let db = GrafeoDB::new_in_memory();
-        run_all(
-            &db.session(),
-            &[
-                "UNWIND range(1, 2000) AS i INSERT (:Start {s: i})",
-                "UNWIND range(1, 5000) AS i INSERT (:Far {k: i})",
-                "CREATE INDEX by_far FOR (n:Far) ON (n.k)",
-            ],
-        );
+        run_all(&db.session(), STARTS_AND_FAR);
         run_all(&db.session(), statements);
         db
     }
@@ -984,39 +1034,37 @@ mod cost_rule {
     const SCANNED_HUB: &str = "MATCH (a:Start)-[:R]->(m:Far {k: $v}) WHERE a.s = 1 RETURN m.k";
 
     /// The value may name the far hub, whose walk back is all its edges: the source stays.
-    fn stays_for_each_value(db: &GrafeoDB, values: &[i64]) {
-        for value in values {
-            let params = HashMap::from([("v".to_string(), Value::Int64(*value))]);
-            assert_eq!(
-                rows_of(&db.session(), Language::Gql, SCANNED_HUB, &params),
-                rows_of(&plain(db), Language::Gql, SCANNED_HUB, &params),
-                "{value}"
-            );
-            let plan = plan_of(&db.session(), Language::Gql, SCANNED_HUB, &params);
-            assert!(!starts_at(&plan, "m"), "{value}: {plan}");
-        }
+    fn stays_for_each_value(edges: &[&str], values: &[i64]) {
+        let statements = [STARTS_AND_FAR, edges].concat();
+        starts_where(&statements, SCANNED_HUB, &each(values), false);
     }
 
     /// Every edge of the hub start goes to one far hub, by parallel edges.
     #[test]
     fn a_hub_start_to_one_far_hub_stays() {
-        let db = hub_among_many(&[
-            "MATCH (a:Start {s: 1}), (m:Far {k: 1}) UNWIND range(1, 5000) AS i INSERT (a)-[:R]->(m)",
-        ]);
-        stays_for_each_value(&db, &[1, 2]);
+        stays_for_each_value(
+            &[
+                "MATCH (a:Start {s: 1}), (m:Far {k: 1}) UNWIND range(1, 5000) AS i INSERT (a)-[:R]->(m)",
+            ],
+            &[1, 2],
+        );
     }
 
     /// Half to the far hub and half to distinct far nodes.
     #[test]
     fn half_to_a_far_hub_and_half_distinct_stays() {
-        let db = hub_among_many(&[
-            "MATCH (a:Start {s: 1}), (m:Far {k: 1}) UNWIND range(1, 2500) AS i INSERT (a)-[:R]->(m)",
-            "MATCH (a:Start {s: 1}), (m:Far) WHERE m.k > 2500 INSERT (a)-[:R]->(m)",
-        ]);
-        stays_for_each_value(&db, &[1, 3000]);
+        stays_for_each_value(
+            &[
+                "MATCH (a:Start {s: 1}), (m:Far {k: 1}) UNWIND range(1, 2500) AS i INSERT (a)-[:R]->(m)",
+                "MATCH (a:Start {s: 1}), (m:Far) WHERE m.k > 2500 INSERT (a)-[:R]->(m)",
+            ],
+            &[1, 3000],
+        );
     }
 
-    /// Edges to another label are ones the far nodes do not account for: they keep the source.
+    /// Edges to another label are ones the far nodes do not account for: they keep the source. On a
+    /// file just opened the plan may turn, as the lengths there say nothing of labels: only the rows
+    /// are checked.
     #[test]
     fn edges_to_another_label_stay() {
         let db = hub_among_many(&[
@@ -1024,7 +1072,25 @@ mod cost_rule {
             "MATCH (a:Start {s: 1}), (m:Other) INSERT (a)-[:R]->(m)",
             "MATCH (a:Start {s: 1}), (m:Far {k: 7}) INSERT (a)-[:R]->(m)",
         ]);
-        stays_for_each_value(&db, &[7]);
+        let params = &each(&[7])[0];
+        let wanted = rows_of(&plain(&db), Language::Gql, SCANNED_HUB, params);
+        assert_eq!(
+            rows_of(&db.session(), Language::Gql, SCANNED_HUB, params),
+            wanted
+        );
+        let plan = plan_of(&db.session(), Language::Gql, SCANNED_HUB, params);
+        assert!(!starts_at(&plan, "m"), "{plan}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn.grafeo");
+        db.save(&path).unwrap();
+        let reopened = GrafeoDB::open(&path).unwrap();
+        assert_eq!(
+            rows_of(&reopened.session(), Language::Gql, SCANNED_HUB, params),
+            wanted,
+            "after an open"
+        );
+        reopened.close().unwrap();
     }
 
     /// Another type's edges on the far nodes, even a hub of them, change nothing: the lengths read are
@@ -1129,46 +1195,53 @@ mod cost_rule {
 
     #[test]
     fn ten_thousand_starts_turn() {
-        let db = GrafeoDB::new_in_memory();
-        run_all(
-            &db.session(),
+        let statements = [
+            "UNWIND range(1, 10000) AS i INSERT (:Start {s: i})-[:R]->(:Far {k: i})",
+            "CREATE INDEX by_far FOR (n:Far) ON (n.k)",
+        ];
+        let literal = "MATCH (a:Start)-[:R]->(m:Far {k: 7}) RETURN a.s, m.k";
+        starts_where(&statements, literal, &[no_params()], true);
+        let parameter = "MATCH (a:Start)-[:R]->(m:Far {k: $v}) RETURN a.s, m.k";
+        starts_where(&statements, parameter, &each(&[7]), true);
+    }
+
+    /// Starts with long lists, each to far nodes of their own: what a start reads is its list, and
+    /// what the walk back reads is one edge.
+    #[test]
+    fn starts_with_long_lists_and_a_unique_far_key_turn() {
+        starts_where(
             &[
-                "UNWIND range(1, 10000) AS i INSERT (:Start {s: i})-[:R]->(:Far {k: i})",
+                "UNWIND range(1, 1000) AS i INSERT (:Start {s: i})",
+                "MATCH (a:Start) UNWIND range(1, 100) AS i INSERT (a)-[:R]->(:Far {k: a.s * 1000 + i})",
                 "CREATE INDEX by_far FOR (n:Far) ON (n.k)",
             ],
+            "MATCH (a:Start)-[:R]->(m:Far {k: $v}) RETURN a.s, m.k",
+            &each(&[7_007]),
+            true,
         );
-        let query = "MATCH (a:Start)-[:R]->(m:Far {k: 7}) RETURN a.s, m.k";
-        same_rows(&db, query);
-        let plan = plan(&db, query);
-        assert!(starts_at(&plan, "m"), "{plan}");
     }
 
     /// Ten sources, and a key thousands of far nodes hold: the source is the smaller side.
     #[test]
     fn a_common_far_key_and_ten_sources_stay() {
-        let db = GrafeoDB::new_in_memory();
-        run_all(
-            &db.session(),
+        starts_where(
             &[
                 "UNWIND range(1, 10) AS i INSERT (:Start {s: i})",
                 "UNWIND range(1, 5000) AS i INSERT (:Far {k: 1, n: i})",
                 "MATCH (a:Start), (m:Far) WHERE m.n % 10 = a.s % 10 INSERT (a)-[:R]->(m)",
                 "CREATE INDEX by_far FOR (n:Far) ON (n.k)",
             ],
+            "MATCH (a:Start)-[:R]->(m:Far {k: 1}) RETURN a.s, m.n",
+            &[no_params()],
+            false,
         );
-        let query = "MATCH (a:Start)-[:R]->(m:Far {k: 1}) RETURN a.s, m.n";
-        same_rows(&db, query);
-        let plan = plan(&db, query);
-        assert!(!starts_at(&plan, "m"), "{plan}");
     }
 
     /// `$v` may be the key of a node with thousands of edges into it, which the plan cannot know: one
     /// start stays at the source, as the edge-weighted sample of the backward degree reads high.
     #[test]
     fn one_start_and_a_hub_key_stay() {
-        let db = GrafeoDB::new_in_memory();
-        run_all(
-            &db.session(),
+        starts_where(
             &[
                 "INSERT (:Start {s: 1})",
                 "UNWIND range(1, 200) AS i INSERT (:Far {k: i})",
@@ -1177,18 +1250,10 @@ mod cost_rule {
                 "MATCH (a:Start), (m:Far) WHERE m.k <= 2 INSERT (a)-[:R]->(m)",
                 "CREATE INDEX by_far FOR (n:Far) ON (n.k)",
             ],
+            "MATCH (a:Start)-[:R]->(m:Far {k: $v}) RETURN a.s, m.k",
+            &each(&[1, 2, 3]),
+            false,
         );
-        let query = "MATCH (a:Start)-[:R]->(m:Far {k: $v}) RETURN a.s, m.k";
-        for value in [1, 2, 3] {
-            let params = HashMap::from([("v".to_string(), Value::Int64(value))]);
-            assert_eq!(
-                rows_of(&db.session(), Language::Gql, query, &params),
-                rows_of(&plain(&db), Language::Gql, query, &params),
-                "{value}"
-            );
-            let plan = plan_of(&db.session(), Language::Gql, query, &params);
-            assert!(!starts_at(&plan, "m"), "{value}: {plan}");
-        }
     }
 
     /// A key updated many times: the index holds old and pending values until a collection, so its

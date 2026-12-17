@@ -123,6 +123,53 @@ tests:
       rows:
         - ["19", "1.5", "true", Mia]
 
+  # A double or a float casts to text by XPath Functions and Operators
+  # (19.1.2.2): as a decimal from 0.000001 to below 1000000, and zero, with
+  # an exponent outside that range.
+  - name: xsd_string_of_a_double_has_no_exponent_in_the_decimal_range
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT (xsd:string(1.25e0) AS ?part) (xsd:string(1e0) AS ?whole) (xsd:string(-7.875e0) AS ?negative) (xsd:string(0e1) AS ?zero) (xsd:string(-0e0) AS ?negative_zero) WHERE {}
+    expect:
+      terms:
+        - ['"1.25"', '"1"', '"-7.875"', '"0"', '"-0"']
+
+  - name: xsd_string_of_a_double_at_both_ends_of_the_decimal_range
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT (xsd:string(1e-6) AS ?least) (xsd:string(9.9e-7) AS ?below) (xsd:string(999999.5e0) AS ?greatest) (xsd:string(1e6) AS ?above) (xsd:string(-1.5e21) AS ?far) WHERE {}
+    expect:
+      terms:
+        - ['"0.000001"', '"9.9E-7"', '"999999.5"', '"1.0E6"', '"-1.5E21"']
+
+  - name: xsd_string_of_the_special_doubles
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT (xsd:string(1e0 / 0e0) AS ?inf) (xsd:string(-1e0 / 0e0) AS ?negative) (xsd:string(0e0 / 0e0) AS ?nan) WHERE {}
+    expect:
+      terms:
+        - ['"INF"', '"-INF"', '"NaN"']
+
+  # A float has fewer digits than a double: 16777217 rounds to 16777216, and
+  # 0.1 is written with the digits that read back as the same float.
+  - name: xsd_string_of_a_float_writes_the_float
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT (xsd:string("0.1"^^xsd:float) AS ?tenth) (xsd:string(xsd:float(1) / 3) AS ?third) (xsd:string("16777217"^^xsd:float) AS ?rounded) (xsd:string("-0"^^xsd:float) AS ?zero) (xsd:string("INF"^^xsd:float) AS ?inf) WHERE {}
+    expect:
+      terms:
+        - ['"0.1"', '"0.33333334"', '"1.6777216E7"', '"-0"', '"INF"']
+
+  # STR gives the lexical form, which a computed double has in the canonical
+  # form and a stored one as it was written.
+  - name: str_of_a_double_keeps_its_lexical_form
+    query: |
+      PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+      SELECT (STR("1.250"^^xsd:double) AS ?written) (STR("1.25"^^xsd:double + 1) AS ?computed) (xsd:string("1.250"^^xsd:double) AS ?cast) WHERE {}
+    expect:
+      terms:
+        - ['"1.250"', '"2.25E0"', '"1.25"']
+
   # ---------------------------------------------------------------------------
   # Dates, times and dateTimes
   # ---------------------------------------------------------------------------

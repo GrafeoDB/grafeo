@@ -1,4 +1,52 @@
 //! Persistence, snapshots, and data export for GrafeoDB.
+//!
+//! # A restore and the reads beside it
+//!
+//! `restore_snapshot` replaces the graph whole: the stores, their graphs, the
+//! RDF store, the catalog and the indexes. It refuses while any transaction
+//! or pinned read is open, and holds both off while it runs, in this order:
+//! the idle gate (no transaction begins), a first count of the open work (an
+//! early exit, before reads are held off), `replacing` (a read waits to
+//! pin), commits, the final count (a copy pins with commits held and reads on
+//! after it lets them go, so one that started between the two counts refuses
+//! the restore here), the replace gate's write side (it waits for the direct
+//! reads in progress, and new ones wait for it), then the refill
+//! (`TransactionManager::hold_idle`, `check_still_idle` and
+//! `hold_replacement`). Under the write side run only the refill, the
+//! continued epochs, the history restart, the plan statistics and the
+//! restore's own checkpoint, none of which calls a direct read below (a
+//! read under the write side on the restore's thread would wait for itself).
+//!
+//! So every read of what it replaces either holds a read pin, as open work
+//! (a query, a stream, an iterator, a snapshot or view), or the replace
+//! gate's read side for its call (`TransactionManager::hold_direct_read`),
+//! as these direct calls do; under that read side none of them takes or
+//! waits on the idle gate, commits, the write freeze, the readers' lock or a
+//! read pin, which would wait for the restore that waits for it, and none
+//! calls another of them (the gate prefers a waiting writer, so a nested
+//! read would wait behind the restore; debug builds check it):
+//! `get_node`, `get_edge`, `get_node_edges`, `get_node_labels`,
+//! `get_node_history`, `get_edge_history`, `get_node_property_history`,
+//! `get_all_node_property_history`, `find_nodes_by_property`,
+//! `has_property_index`, `property_key_count`, `list_graphs`,
+//! `list_indexes`, `graph_type_scope_warnings` and `rdf_overlay_len` (the
+//! counts, `schema`, `info`, `validate`, the searches and the time-travel
+//! reads pin already, as open work). A new direct read of what a restore
+//! replaces takes the replace gate's read side too.
+//!
+//! Exempt, with the reason:
+//! - process state, a true figure at any moment: `memory_usage`, the metrics,
+//!   `checkpoint_status`, `wal_status`, `current_epoch`, the current graph
+//!   and schema, the buffer manager;
+//! - what a restore does not replace: the change log (`history`,
+//!   `history_since`, `changes_between`) and the projections
+//!   (`list_projections`);
+//! - copies and saves (`export_snapshot`, `to_memory`, `save`, a full
+//!   backup), which hold commits, as the restore does, so they run before it
+//!   or after it; an incremental backup reads the log, which its cursor keeps
+//!   from a restore's checkpoint as from any other;
+//! - handles, whose reads are their own: `store()`, `file_manager()`, the
+//!   sessions.
 
 #![deny(clippy::let_underscore_must_use)]
 
@@ -24,6 +72,12 @@ const SNAPSHOT_VERSION: u8 = 5;
 /// The snapshot version of 0.5.x and 0.6.0-beta.1.
 const SNAPSHOT_V4: u8 = 4;
 
+/// The snapshot version of a snapshot that holds a point (0.6.4): version 5
+/// with the point value, which 0.6.0 to 0.6.3 refuse by its version byte
+/// instead of failing on a value they do not know. A snapshot without a
+/// point stays version 5.
+const SNAPSHOT_V6: u8 = 6;
+
 /// Binary snapshot format v5: the graph data of v4 (nodes and edges with
 /// their property histories, named graphs, RDF), and the catalog as the
 /// framed records the catalog section writes, so a snapshot holds every
@@ -46,6 +100,27 @@ struct SnapshotV5 {
     epoch: u64,
 }
 
+impl SnapshotV5 {
+    /// Whether a value of a graph's rows, an earlier version included, is
+    /// or holds a point: the snapshot is then written as version 6.
+    fn holds_point(&self) -> bool {
+        let rows = |nodes: &[SnapshotNode], edges: &[SnapshotEdge]| {
+            let held = |properties: &[(String, Vec<(EpochId, Value)>)]| {
+                properties
+                    .iter()
+                    .any(|(_, versions)| versions.iter().any(|(_, value)| value.holds_point()))
+            };
+            nodes.iter().any(|node| held(&node.properties))
+                || edges.iter().any(|edge| held(&edge.properties))
+        };
+        rows(&self.nodes, &self.edges)
+            || self
+                .named_graphs
+                .iter()
+                .any(|graph| rows(&graph.nodes, &graph.edges))
+    }
+}
+
 /// A snapshot as read: its data in the v4 layout (a v5 snapshot's schema
 /// and index definitions are empty there) and, for v5, its catalog records.
 struct DecodedSnapshot {
@@ -53,7 +128,9 @@ struct DecodedSnapshot {
     records: Vec<grafeo_common::storage::CatalogRecord>,
 }
 
-/// Reads a snapshot of version 4 or 5, for `action` (`import`, `restore`).
+/// Reads a snapshot of version 4, 5 or 6, for `action` (`import`, `restore`),
+/// with its strings read in place, so a length past the data is refused
+/// before it is allocated (see [`decode_in_place`](grafeo_common::storage::decode_in_place)).
 ///
 /// # Errors
 ///
@@ -61,25 +138,31 @@ struct DecodedSnapshot {
 /// [`Error::Serialization`] when the data or the catalog records do not
 /// decode.
 fn decode_snapshot(data: &[u8], action: &str) -> Result<DecodedSnapshot> {
+    decode_snapshot_up_to(data, action, SNAPSHOT_V6)
+}
+
+/// [`decode_snapshot`] of a build that reads versions 4 to `newest`, so a
+/// test can show what an older build says about a snapshot.
+fn decode_snapshot_up_to(data: &[u8], action: &str, newest: u8) -> Result<DecodedSnapshot> {
     let Some(&version) = data.first() else {
         return Err(Error::InvalidValue("empty snapshot data".to_string()));
     };
-    let config = bincode::config::standard();
+    use grafeo_common::storage::decode_in_place;
     let failed = |e: bincode::error::DecodeError| {
         Error::Serialization(format!("snapshot {action} failed: {e}"))
     };
     match version {
         SNAPSHOT_V4 => {
             let (snapshot, _): (Snapshot, _) =
-                bincode::serde::decode_from_slice(data, config).map_err(failed)?;
+                decode_in_place(data, bincode::config::standard()).map_err(failed)?;
             Ok(DecodedSnapshot {
                 snapshot,
                 records: Vec::new(),
             })
         }
-        SNAPSHOT_VERSION => {
+        SNAPSHOT_VERSION..=SNAPSHOT_V6 if version <= newest => {
             let (snapshot, _): (SnapshotV5, _) =
-                bincode::serde::decode_from_slice(data, config).map_err(failed)?;
+                decode_in_place(data, bincode::config::standard()).map_err(failed)?;
             let mut records = Vec::new();
             grafeo_common::storage::read_catalog_records(
                 &mut &snapshot.catalog[..],
@@ -107,7 +190,7 @@ fn decode_snapshot(data: &[u8], action: &str) -> Result<DecodedSnapshot> {
             })
         }
         _ => Err(Error::InvalidValue(format!(
-            "unsupported snapshot version: {version} (expected 4 or 5)"
+            "unsupported snapshot version: {version} (expected 4 to {newest})"
         ))),
     }
 }
@@ -118,8 +201,8 @@ fn decode_snapshot(data: &[u8], action: &str) -> Result<DecodedSnapshot> {
 /// is replaced or kept). As in the load of a catalog section, a constraint
 /// record restores only the name: the node type records hold the type
 /// constraints that enforce it. A stored configuration in the records is
-/// left out: it belongs to the database file. Returns the vector and text
-/// indexes they define, for the caller to build from the data.
+/// left out: it belongs to the database file. The indexes they define wait
+/// for their first use.
 ///
 /// # Errors
 ///
@@ -128,13 +211,12 @@ pub(super) fn apply_catalog_records<S: super::root_store::RootStore>(
     store: &std::sync::Arc<S>,
     catalog: &crate::catalog::Catalog,
     records: Vec<grafeo_common::storage::CatalogRecord>,
-) -> Result<Vec<super::catalog_section::GraphIndexes>> {
+) -> Result<()> {
     use super::catalog_records::constraint_definition;
     use super::standalone::{Applying, apply};
     use grafeo_common::change::StandaloneOp;
     use grafeo_common::storage::CatalogRecord;
 
-    let mut unbuilt = Vec::new();
     let mut constraints = Vec::new();
     for record in records {
         let record = match record {
@@ -150,13 +232,11 @@ pub(super) fn apply_catalog_records<S: super::root_store::RootStore>(
             None,
             Some(store),
             catalog,
-            &mut Applying::Snapshot {
-                unbuilt: &mut unbuilt,
-            },
+            Applying::Snapshot,
         )?;
     }
     catalog.restore_constraint_names(constraints);
-    Ok(unbuilt)
+    Ok(())
 }
 
 /// Binary snapshot format v4 (graph data, named graphs, RDF, schema, index
@@ -585,14 +665,13 @@ pub(super) fn load_snapshot_into_store<S: super::root_store::RootStore>(
     catalog: &std::sync::Arc<crate::catalog::Catalog>,
     #[cfg(feature = "triple-store")] rdf_store: &std::sync::Arc<grafeo_core::graph::rdf::RdfStore>,
     data: &[u8],
-) -> grafeo_common::utils::error::Result<super::catalog_section::GraphIndexes> {
+) -> grafeo_common::utils::error::Result<()> {
     use grafeo_common::utils::error::Error;
 
-    let config = bincode::config::standard();
-    let (snapshot, _) =
-        bincode::serde::decode_from_slice::<Snapshot, _>(data, config).map_err(|e| {
-            Error::corruption(format!("failed to decode snapshot from .grafeo file: {e}"))
-        })?;
+    let (snapshot, _): (Snapshot, _) =
+        grafeo_common::storage::decode_in_place(data, bincode::config::standard()).map_err(
+            |e| Error::corruption(format!("failed to decode snapshot from .grafeo file: {e}")),
+        )?;
     #[cfg(feature = "triple-store")]
     let rdf_graphs = read_rdf_snapshot(&snapshot.rdf_triples, &snapshot.rdf_named_graphs)?;
     #[cfg(not(feature = "triple-store"))]
@@ -605,9 +684,8 @@ pub(super) fn load_snapshot_into_store<S: super::root_store::RootStore>(
             )],
         ));
     }
-    // Its indexes are built once its data is in, as a 0.6 file's are: a
-    // build that cannot build them does not open it, as with other data of
-    // a feature it lacks.
+    // A build that cannot build its indexes does not open it, as with other
+    // data of a feature it lacks.
     let missing: Vec<_> = [
         (
             cfg!(not(feature = "vector-index")) && !snapshot.indexes.vector_indexes.is_empty(),
@@ -647,12 +725,8 @@ pub(super) fn load_snapshot_into_store<S: super::root_store::RootStore>(
         populate_rdf_store(rdf_store, rdf_graphs);
     }
 
-    // A property index is built at once, as replay builds one; the vector
-    // and text indexes once the data is in (see `LoadedSections::unbuilt_mut`).
-    for key in &snapshot.indexes.property_indexes {
-        store.create_property_index(key);
-    }
-    Ok(row_groups::indexes_of_v4(snapshot.indexes))
+    super::index::declare_indexes(&**store, &row_groups::indexes_of_v4(snapshot.indexes));
+    Ok(())
 }
 
 /// Restores schema definitions from a snapshot into the catalog.
@@ -804,7 +878,7 @@ impl super::Open {
         // Each section is served once and freed as soon as it is loaded.
         let image = grafeo_common::storage::ServedOnce::new(self.copy_into(&target)?);
         let target_root = target.lpg_store()?;
-        let mut loaded = super::sections::load_sections(
+        let loaded = super::sections::load_sections(
             &image,
             None,
             &target_root,
@@ -816,13 +890,15 @@ impl super::Open {
         // `copy_into` gave its transaction manager, as a reopen of a
         // checkpoint continues at the checkpoint's epoch.
         target_root.sync_epoch(target.transaction_manager.current_epoch());
+        if self.root_store().is_some_and(|store| store.holds_points()) {
+            target_root.mark_points();
+        }
         super::row_group_sections::restore_row_group_history(
             &target_root,
             &target.transaction_manager,
-            loaded.take_history(),
+            loaded.history,
         );
-        Self::continue_epochs(&target_root, &target.transaction_manager);
-        target.finish_load(loaded);
+        Self::continue_epochs(&target_root, &target.transaction_manager)?;
         Ok(target)
     }
 
@@ -869,7 +945,7 @@ impl super::Open {
         }
         #[cfg(not(feature = "grafeo-file"))]
         {
-            self.copy_held(target, &sources, &commits)
+            self.copy_held(target, &sources, commits)
         }
     }
 
@@ -880,14 +956,21 @@ impl super::Open {
         &self,
         target: &Self,
         sources: &super::sections::CheckpointSources,
-        commits: &crate::transaction::CommitsHeld<'_>,
+        commits: crate::transaction::CommitsHeld<'_>,
     ) -> Result<grafeo_common::storage::MemoryImage> {
+        // Pinned until the copy is written: the hold stops no collect.
+        let history = self.transaction_manager.pin_history_checkpoint();
+        // Bound after the pin, so the hold goes first: a reader ends with no lock held.
+        let commits = commits;
         let mut image = grafeo_common::storage::MemoryImage::new();
         // The epoch of the commits the copy holds, for `to_memory` to
         // continue from once its stores are loaded.
-        let epoch = sources.epoch(commits);
+        let epoch = sources.epoch(&commits);
         target.transaction_manager.sync_epoch(epoch);
-        for section in sources.sections_at(commits, epoch)? {
+        let sections = sources.sections_at(&commits, epoch, history.as_ref())?;
+        #[cfg(feature = "testing-statement-injection")]
+        grafeo_common::testing::commit_hook::run_during_checkpoint_write();
+        for section in sections {
             image.begin_section(section.section_type(), section.version())?;
             section.write_to(&mut image)?;
         }
@@ -909,7 +992,23 @@ impl super::Open {
             // it closes, and migrate a 0.5.x database.
             _ => {
                 let source = Self::with_config(Config::read_only(path))?;
-                let target = source.to_memory()?;
+                let mut target = source.to_memory()?;
+                // The copy is of what the open kept, so only the source can
+                // tell what it left out or found damaged.
+                target.open_warnings.extend(
+                    source
+                        .open_warnings
+                        .iter()
+                        .filter(|warning| {
+                            matches!(
+                                warning,
+                                crate::admin::OpenWarning::DeletedEdgesLeftOut { .. }
+                                    | crate::admin::OpenWarning::DamagedStatistics { .. }
+                                    | crate::admin::OpenWarning::UnreadableCursor { .. }
+                            )
+                        })
+                        .cloned(),
+                );
                 source.close()?;
                 return Ok(target);
             }
@@ -993,7 +1092,7 @@ impl super::Open {
         db.apply_force_disk_overrides();
         // The database continues at the snapshot's epoch, and its history
         // starts there: a snapshot carries none.
-        Self::continue_epochs(&root, &db.transaction_manager);
+        Self::continue_epochs(&root, &db.transaction_manager)?;
         db.transaction_manager.restart_history();
         // What the open would say of the database as imported: its data, past the limit or not,
         // came after the empty open's warnings.
@@ -1026,6 +1125,10 @@ impl super::Open {
                 grafeo_common::utils::error::TransactionError::ReadOnly,
             ));
         }
+        // A backup in progress writes its cursor at its end: after the restore
+        // removed the cursor it would name a chain without the restore.
+        #[cfg(feature = "wal")]
+        let _backup = self.hold_backup();
         // A checkpoint reads the stores while it writes its image, with
         // commits going on: a restore replaces them whole, so it waits for
         // one in progress, and the next one waits for it. Commits wait for
@@ -1040,7 +1143,27 @@ impl super::Open {
         if let Some(fm) = &self.file_manager {
             fm.check_checkpoint_allowed()?;
         }
+        // After a commit that did not complete only a reopen helps: refused
+        // so before the open work (the failed commit's own transaction
+        // among it) is counted.
+        self.transaction_manager.check_no_incomplete_commit()?;
+        // It replaces the graph whole: refused while other work reads or
+        // writes it, which would see a mix of the two graphs or commit into
+        // the new one; work that starts now waits for the end of the restore.
+        let idle = self.transaction_manager.hold_idle("restore a snapshot")?;
+        #[cfg(feature = "grafeo-file")]
+        if let Some(fm) = &self.file_manager {
+            super::flush::keep_older_database(fm, &self.checkpoint_sources()?)?;
+        }
+        #[cfg(feature = "testing-statement-injection")]
+        grafeo_common::testing::commit_hook::run_during_restore_window();
         let commits = self.transaction_manager.hold_commits()?;
+        self.transaction_manager
+            .check_still_idle(&idle, &commits, "restore a snapshot")?;
+        // The direct reads in progress end, and new ones wait for the refill.
+        let _replacing = self.transaction_manager.hold_replacement(&idle, &commits);
+        #[cfg(feature = "testing-statement-injection")]
+        grafeo_common::testing::commit_hook::run_during_restore_refill();
         self.transaction_manager.check_open()?;
         // Validates the snapshot and refuses data this build cannot read
         // before it changes anything (see `row_groups::restore`), and a
@@ -1049,12 +1172,21 @@ impl super::Open {
         // database that stopped halfway would be checkpointed so (#677).
         row_groups::trial_restore(data)?;
         let root = self.lpg_store()?;
+        // The log holds nothing of a restore, so no incremental backup may
+        // continue a chain past one: without a cursor the next one is refused
+        // (`GRAFEO-S005`) until a full backup. Before anything is replaced: a
+        // restore that fails from here on costs a full backup, and never
+        // leaves a chain that restores to another graph.
+        #[cfg(all(feature = "wal", feature = "grafeo-file"))]
+        if let Some(wal) = &self.wal {
+            super::backup::remove_backup_cursor(wal.dir())?;
+        }
         row_groups::restore(&self.snapshot_parts(&root), data, "restore")?;
         // The database continues at the snapshot's epoch, or above it when
         // it had committed further (epochs never go back). Its history
         // starts there: a snapshot carries none, and what the database kept
         // before is of the state the restore replaced.
-        Self::continue_epochs(&root, &self.transaction_manager);
+        Self::continue_epochs(&root, &self.transaction_manager)?;
         self.transaction_manager.restart_history();
         // Its graphs, indexes and types are the snapshot's now: no cached
         // plan was made for them, and their counts anchor the next.
@@ -1154,8 +1286,8 @@ pub(super) mod row_groups {
         CatalogSection, GraphIndexes, TextIndexDefinition, VectorIndexDefinition,
     };
     use super::{
-        DecodedSnapshot, NamedGraphSnapshot, SNAPSHOT_VERSION, SnapshotEdge, SnapshotIndexes,
-        SnapshotNode, SnapshotV5, apply_catalog_records, decode_snapshot,
+        DecodedSnapshot, NamedGraphSnapshot, SNAPSHOT_V6, SNAPSHOT_VERSION, SnapshotEdge,
+        SnapshotIndexes, SnapshotNode, SnapshotV5, apply_catalog_records, decode_snapshot,
         populate_store_from_snapshot, refuse_unreadable_snapshot, restore_schema_from_snapshot,
         validate_snapshot_data,
     };
@@ -1270,7 +1402,7 @@ pub(super) mod row_groups {
         })
     }
 
-    /// The snapshot of version 5 of `held` as a committed reader at `epoch`
+    /// The snapshot of version 5, or 6 when it holds a point, of `held` as a committed reader at `epoch`
     /// sees it: every graph's rows at `epoch`, the RDF triples and the
     /// catalog's records with every graph's indexes. The caller pins a read
     /// at `epoch`, so its versions stay until the rows are read.
@@ -1290,17 +1422,31 @@ pub(super) mod row_groups {
         let (rdf_triples, rdf_named_graphs) = super::rdf_snapshot(&rdf.0, &rdf.1)?;
         #[cfg(not(feature = "triple-store"))]
         let (rdf_triples, rdf_named_graphs) = (Vec::new(), Vec::new());
-        let nodes = root.nodes_at(epoch).map(snapshot_node).collect();
-        let edges = root.edges_at(epoch).map(snapshot_edge).collect();
+        let nodes = root
+            .nodes_at(epoch)
+            .map(|node| node.map(snapshot_node))
+            .collect::<Result<_>>()?;
+        let edges = root
+            .edges_at(epoch)
+            .map(|edge| edge.map(snapshot_edge))
+            .collect::<Result<_>>()?;
         let named_graphs = named
             .into_iter()
-            .map(|(name, graph)| NamedGraphSnapshot {
-                name,
-                nodes: graph.nodes_at(epoch).map(snapshot_node).collect(),
-                edges: graph.edges_at(epoch).map(snapshot_edge).collect(),
+            .map(|(name, graph)| {
+                Ok(NamedGraphSnapshot {
+                    name,
+                    nodes: graph
+                        .nodes_at(epoch)
+                        .map(|node| node.map(snapshot_node))
+                        .collect::<Result<_>>()?,
+                    edges: graph
+                        .edges_at(epoch)
+                        .map(|edge| edge.map(snapshot_edge))
+                        .collect::<Result<_>>()?,
+                })
             })
-            .collect();
-        let snapshot = SnapshotV5 {
+            .collect::<Result<_>>()?;
+        let mut snapshot = SnapshotV5 {
             version: SNAPSHOT_VERSION,
             nodes,
             edges,
@@ -1310,6 +1456,9 @@ pub(super) mod row_groups {
             catalog,
             epoch: epoch.as_u64(),
         };
+        if snapshot.holds_point() {
+            snapshot.version = SNAPSHOT_V6;
+        }
         bincode::serde::encode_to_vec(&snapshot, bincode::config::standard())
             .map_err(|e| Error::Internal(format!("snapshot export failed: {e}")))
     }
@@ -1351,8 +1500,8 @@ pub(super) mod row_groups {
     /// and refuses data this build cannot read before anything changes, then
     /// drops every named graph and clears the root, loads every graph's rows
     /// and the RDF triples, continues at the snapshot's epoch, and applies
-    /// its schema, index definitions and catalog records, building the
-    /// indexes from the rows.
+    /// its schema, index definitions and catalog records. The indexes wait
+    /// for their first use.
     ///
     /// # Errors
     ///
@@ -1435,10 +1584,8 @@ pub(super) mod row_groups {
         // into them: a restore gives the database the snapshot was taken of.
         parts.catalog.clear_definitions();
         restore_schema_from_snapshot(root, parts.catalog, &snapshot.schema)?;
-        let mut indexes = vec![indexes_of_v4(snapshot.indexes)];
-        indexes.extend(apply_catalog_records(root, parts.catalog, records)?);
-        super::super::row_group_sections::restore_row_group_indexes(root, indexes);
-        Ok(())
+        super::super::index::declare_indexes(&**root, &indexes_of_v4(snapshot.indexes));
+        apply_catalog_records(root, parts.catalog, records)
     }
 }
 
@@ -1647,9 +1794,24 @@ impl super::GrafeoDB {
     /// After a checkpoint whose outcome is unknown (`GRAFEO-S008`) it is
     /// refused before anything changes, until a reopen. A restore whose own
     /// checkpoint fails keeps the restored state in memory and refuses
-    /// commits until a reopen (`GRAFEO-T008`, or `GRAFEO-S008` when the
+    /// commits and full backups until a reopen (`GRAFEO-T008`, or `GRAFEO-S008` when the
     /// outcome is unknown), which finds the previous state or the restored
     /// one, whole: a commit on top would replay onto the previous image.
+    ///
+    /// `GRAFEO-T004` while any other work is open, from any session, the
+    /// caller's own included: a transaction (read-only too), a result
+    /// stream, a node or edge iterator, a snapshot or AS OF view, or a
+    /// running query. The error names what is open ("cannot restore a
+    /// snapshot while 2 transactions and 1 read are open: end them first"),
+    /// nothing changes, and the open work reads the graph it started on.
+    /// Work that starts during the restore waits for it, then sees the
+    /// restored graph.
+    ///
+    /// # Backups and the change feed
+    ///
+    /// A restore ends the database's backup chain: the next incremental
+    /// backup fails with `GRAFEO-S005` until a new full backup. It waits for a
+    /// backup in progress, and change data capture reports no events for it.
     pub fn restore_snapshot(&self, data: &[u8]) -> Result<()> {
         self.live()?.restore_snapshot(data)
     }
@@ -1661,7 +1823,8 @@ impl super::GrafeoDB {
     ///
     /// The read is pinned at its epoch while the iterator lives, so a
     /// collect between two steps keeps every node it still reads. Holding it keeps the graph alive
-    /// past `close()`, and the spill files it reads stay until it drops.
+    /// past `close()`, and the database file (locked) and the spill files it reads stay until
+    /// it drops.
     ///
     /// # Errors
     ///
@@ -1978,7 +2141,7 @@ mod tests {
             let store = copy.live().unwrap().lpg_store().unwrap();
             let ids = store.node_ids(ReadView::latest()).unwrap();
             assert_eq!(ids.len(), 1, "{what}: Alix");
-            let mut history = store.node_property_history(ids[0]);
+            let mut history = store.node_property_history(ids[0]).unwrap();
             history.sort_by(|(a, _), (b, _)| a.cmp(b));
             let keys: Vec<&str> = history.iter().map(|(key, _)| key.as_str()).collect();
             assert_eq!(keys, ["age", "name"], "{what}: the committed keys only");
@@ -2003,6 +2166,71 @@ mod tests {
     }
 
     // --- to_memory() ---
+
+    /// A copy holds every state its history floor promises, also when the window moves on and
+    /// a `gc()`, which waits for no commit hold, runs while the copy is written: the update,
+    /// the deleted node and the state at the floor itself. Checked in both builds of the copy
+    /// (CI runs it without `grafeo-file` too).
+    #[cfg(all(feature = "gql", feature = "testing-statement-injection"))]
+    #[test]
+    fn a_copy_keeps_its_history_through_a_gc_while_it_is_written() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::config::{Config, HistoryRetention};
+
+        let people = "MATCH (p:Person) RETURN p.name, p.city ORDER BY p.name";
+        let row = |name: &str, city: &str| vec![Value::from(name), Value::from(city)];
+        let db = Arc::new(
+            GrafeoDB::with_config(
+                Config::in_memory().with_history_retention(HistoryRetention::Forever),
+            )
+            .unwrap(),
+        );
+        db.execute(
+            "INSERT (:Person {name: 'Butch', city: 'Berlin'}), \
+             (:Person {name: 'Vincent', city: 'Paris'})",
+        )
+        .unwrap();
+        let before = db.current_epoch();
+        db.execute("MATCH (p:Person {name: 'Vincent'}) SET p.city = 'Amsterdam'")
+            .unwrap();
+        db.execute("MATCH (p:Person {name: 'Butch'}) DELETE p")
+            .unwrap();
+
+        let collected = Arc::new(AtomicBool::new(false));
+        grafeo_common::testing::commit_hook::during_next_checkpoint_write({
+            let (db, collected) = (Arc::clone(&db), Arc::clone(&collected));
+            move || {
+                db.live()
+                    .unwrap()
+                    .transaction_manager
+                    .set_history_retention(HistoryRetention::Duration(std::time::Duration::ZERO));
+                db.gc();
+                collected.store(true, Ordering::Relaxed);
+            }
+        });
+        let copy = db.to_memory().unwrap();
+        assert!(
+            collected.load(Ordering::Relaxed),
+            "the collect ran inside the copy"
+        );
+
+        assert_eq!(
+            copy.execute_at_epoch(people, before).unwrap().rows(),
+            [row("Butch", "Berlin"), row("Vincent", "Paris")]
+        );
+        assert_eq!(
+            copy.execute(people).unwrap().rows(),
+            [row("Vincent", "Amsterdam")]
+        );
+        // The copy's pin is gone: the same collect now drops what the source kept for it.
+        db.gc();
+        assert!(
+            db.execute_at_epoch(people, before).is_err(),
+            "the window moved past the old state"
+        );
+    }
 
     #[test]
     fn test_to_memory_empty() {
@@ -2613,6 +2841,7 @@ mod tests {
             "checkpoint:after_data_sync",
             "checkpoint:after_header",
             "checkpoint:header_sync",
+            "checkpoint:read_back",
         ];
         for (count, point) in (1..).zip(points) {
             let error =
@@ -2631,7 +2860,7 @@ mod tests {
             );
             assert!(!path.exists(), "{point}: the failed image is removed");
         }
-        for (count, point) in [(5, "checkpoint:before_trim"), (6, "checkpoint:trim")] {
+        for (count, point) in [(6, "checkpoint:before_trim"), (7, "checkpoint:trim")] {
             with_failure_at(count, || db.live().unwrap().write_image(&path)).unwrap();
             assert_eq!(
                 grafeo_common::testing::crash::fired_failure().as_deref(),
@@ -2648,5 +2877,492 @@ mod tests {
         let written = GrafeoDB::open(&path).unwrap();
         assert_eq!(written.node_count().unwrap(), 1);
         written.close().unwrap();
+    }
+
+    /// The strings of a snapshot are read in place, so a length that claims
+    /// more than the data holds is refused before it is allocated, at every
+    /// site of both versions. The fixtures hold every type a snapshot holds,
+    /// each string distinct, so one length can be replaced at a time.
+    mod in_place {
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::Arc;
+
+        use grafeo_common::storage::catalog_record::TypeConstraintRecord;
+        use grafeo_common::types::rdf::Term;
+        use grafeo_common::types::{
+            Date, Decimal, Duration, EdgeId, EpochId, NodeId, PropertyDataType, PropertyKey, Time,
+            Timestamp, Value, ZonedDatetime,
+        };
+        use grafeo_common::utils::error::Error;
+        use serde::Serialize;
+        use serde::de::DeserializeOwned;
+
+        use super::super::super::GrafeoDB;
+        use super::super::{
+            NamedGraphSnapshot, RdfNamedGraphSnapshot, SNAPSHOT_V4, SNAPSHOT_V6, SNAPSHOT_VERSION,
+            Snapshot, SnapshotEdge, SnapshotIndexes, SnapshotNode, SnapshotSchema,
+            SnapshotTextIndex, SnapshotTriple, SnapshotV5, SnapshotVectorIndex, decode_snapshot,
+            decode_snapshot_up_to,
+        };
+        use crate::catalog::{GraphTypeDefinition, ProcedureDefinition, TypedProperty};
+
+        fn encode<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+            bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap()
+        }
+
+        /// A type whose fields are private elsewhere, from the same fields
+        /// as a tuple (bincode writes a struct as its fields in order).
+        fn from_fields<T: DeserializeOwned>(fields: &impl Serialize) -> T {
+            bincode::serde::decode_from_slice(&encode(fields), bincode::config::standard())
+                .unwrap()
+                .0
+        }
+
+        /// A length of 2^60, which no allocation meets: an import that
+        /// allocated it would abort, so one that returns did not.
+        fn huge() -> Vec<u8> {
+            encode(&(1_u64 << 60))
+        }
+
+        /// Where the one string `text` is in `bytes`, its length first.
+        fn find(bytes: &[u8], text: &str) -> usize {
+            let encoded = encode(text);
+            let found: Vec<usize> = bytes
+                .windows(encoded.len())
+                .enumerate()
+                .filter(|(_, window)| *window == encoded)
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(found.len(), 1, "{text:?} is in the snapshot once");
+            found[0]
+        }
+
+        /// `bytes` with the one-byte length or count at `at` replaced by
+        /// [`huge`]; what follows stays, far less than claimed.
+        fn huge_at(bytes: &[u8], at: usize) -> Vec<u8> {
+            assert!(bytes[at] < 251, "a one-byte length at {at}");
+            [&bytes[..at], &huge()[..], &bytes[at + 1..]].concat()
+        }
+
+        fn counts(entries: &[(&str, u64)]) -> Arc<HashMap<String, u64>> {
+            Arc::new(
+                entries
+                    .iter()
+                    .map(|(key, count)| ((*key).to_string(), *count))
+                    .collect(),
+            )
+        }
+
+        fn versions(value: Value) -> Vec<(EpochId, Value)> {
+            vec![(EpochId(1), value)]
+        }
+
+        fn graph_data() -> (
+            Vec<SnapshotNode>,
+            Vec<SnapshotEdge>,
+            Vec<NamedGraphSnapshot>,
+        ) {
+            let ts = Timestamp::from_micros(1_700_000_000_000_000);
+            let properties = vec![
+                (
+                    "founder".to_string(),
+                    versions(Value::String("Gavin Belson".into())),
+                ),
+                (
+                    "stake".to_string(),
+                    versions(Value::GCounter(counts(&[("Richard", 3)]))),
+                ),
+                (
+                    "split".to_string(),
+                    versions(Value::OnCounter {
+                        pos: counts(&[("Dinesh", 2)]),
+                        neg: counts(&[("Gilfoyle", 1)]),
+                    }),
+                ),
+                (
+                    "pitch".to_string(),
+                    versions(Value::Map(Arc::new(BTreeMap::from([(
+                        PropertyKey::from("Erlich"),
+                        Value::Int64(1),
+                    )])))),
+                ),
+                (
+                    "logo".to_string(),
+                    versions(Value::Bytes(Arc::from(&b"compression"[..]))),
+                ),
+                (
+                    "tags".to_string(),
+                    versions(Value::List(Arc::from(vec![Value::String(
+                        "Bighead".into(),
+                    )]))),
+                ),
+                (
+                    "embedding".to_string(),
+                    versions(Value::Vector(Arc::from(vec![1.0_f32, 2.0]))),
+                ),
+                (
+                    "route".to_string(),
+                    versions(Value::Path {
+                        nodes: Arc::from(vec![Value::String("Palo Alto".into())]),
+                        edges: Arc::from(Vec::new()),
+                    }),
+                ),
+                (
+                    "term".to_string(),
+                    versions(Value::RdfTerm(Arc::new(Term::iri("http://ex/Bachmanity")))),
+                ),
+                (
+                    "price".to_string(),
+                    versions(Value::Decimal(Decimal::parse("1.50").unwrap())),
+                ),
+                ("none".to_string(), versions(Value::Null)),
+                ("open".to_string(), versions(Value::Bool(true))),
+                ("round".to_string(), versions(Value::Int64(2))),
+                ("burn".to_string(), versions(Value::Float64(0.5))),
+                ("seen".to_string(), versions(Value::Timestamp(ts))),
+                (
+                    "day".to_string(),
+                    versions(Value::Date(Date::from_days(19_000))),
+                ),
+                (
+                    "standup".to_string(),
+                    versions(Value::Time(Time::from_nanos(36_000_000_000_000).unwrap())),
+                ),
+                (
+                    "runway".to_string(),
+                    versions(Value::Duration(Duration::new(1, 2, 3))),
+                ),
+                (
+                    "demo".to_string(),
+                    versions(Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(
+                        ts, 3_600,
+                    ))),
+                ),
+            ];
+            let nodes = vec![SnapshotNode {
+                id: NodeId(1),
+                labels: vec!["Hooli".to_string()],
+                properties,
+            }];
+            let edges = vec![SnapshotEdge {
+                id: EdgeId(1),
+                src: NodeId(1),
+                dst: NodeId(1),
+                edge_type: "FUNDS".to_string(),
+                properties: vec![("amount".to_string(), versions(Value::Int64(5)))],
+            }];
+            let named_graphs = vec![NamedGraphSnapshot {
+                name: "Raviga".to_string(),
+                nodes: vec![SnapshotNode {
+                    id: NodeId(2),
+                    labels: vec!["Endframe".to_string()],
+                    properties: Vec::new(),
+                }],
+                edges: Vec::new(),
+            }];
+            (nodes, edges, named_graphs)
+        }
+
+        fn rdf_data() -> (Vec<SnapshotTriple>, Vec<RdfNamedGraphSnapshot>) {
+            let triple = |subject: &str, object: &str| SnapshotTriple {
+                subject: subject.to_string(),
+                predicate: "<http://ex/makes>".to_string(),
+                object: object.to_string(),
+            };
+            (
+                vec![triple("<http://ex/PiedPiper>", "\"Middle-Out\"")],
+                vec![RdfNamedGraphSnapshot {
+                    name: "http://ex/Nucleus".to_string(),
+                    triples: vec![triple("<http://ex/HooliXYZ>", "\"Box\"")],
+                }],
+            )
+        }
+
+        /// A v5 snapshot of every graph type, with no catalog records.
+        fn v5() -> Vec<u8> {
+            let (nodes, edges, named_graphs) = graph_data();
+            let (rdf_triples, rdf_named_graphs) = rdf_data();
+            encode(&SnapshotV5 {
+                version: SNAPSHOT_VERSION,
+                nodes,
+                edges,
+                named_graphs,
+                rdf_triples,
+                rdf_named_graphs,
+                catalog: Vec::new(),
+                epoch: 2,
+            })
+        }
+
+        /// A v4 snapshot of the same data with every schema and index type.
+        fn v4() -> Vec<u8> {
+            let (nodes, edges, named_graphs) = graph_data();
+            let (rdf_triples, rdf_named_graphs) = rdf_data();
+            let valuation = TypedProperty {
+                name: "valuation".to_string(),
+                data_type: PropertyDataType::Int64,
+                nullable: true,
+                default_value: Some(Value::GCounter(counts(&[("Bachman", 1)]))),
+            };
+            let schema = SnapshotSchema {
+                node_types: vec![from_fields(&(
+                    "Startup",
+                    vec![valuation],
+                    vec![
+                        TypeConstraintRecord::NotNull("founded".to_string()),
+                        TypeConstraintRecord::Check {
+                            name: Some("cap table".to_string()),
+                            expression: "valuation > 0".to_string(),
+                        },
+                    ],
+                    vec!["Company"],
+                ))],
+                edge_types: vec![from_fields(&(
+                    "INVESTS",
+                    Vec::<TypedProperty>::new(),
+                    vec![TypeConstraintRecord::Unique(vec!["stake size".to_string()])],
+                    vec!["Investor"],
+                    vec!["Venture"],
+                ))],
+                graph_types: vec![GraphTypeDefinition {
+                    name: "Incubator".to_string(),
+                    allowed_node_types: vec!["Hacker Hostel".to_string()],
+                    allowed_edge_types: vec!["MENTORS".to_string()],
+                    open: false,
+                }],
+                procedures: vec![ProcedureDefinition {
+                    name: "pivot".to_string(),
+                    params: vec![("idea".to_string(), "STRING".to_string())],
+                    returns: vec![("result".to_string(), "INT".to_string())],
+                    body: "RETURN 1 AS result".to_string(),
+                }],
+                schemas: vec!["Valley".to_string()],
+                graph_type_bindings: vec![("Maleant".to_string(), "Sand Hill".to_string())],
+            };
+            let indexes = SnapshotIndexes {
+                property_indexes: vec!["net worth".to_string()],
+                vector_indexes: vec![SnapshotVectorIndex {
+                    label: "Unicorn".to_string(),
+                    property: "vibe".to_string(),
+                    dimensions: 2,
+                    metric: grafeo_core::index::vector::DistanceMetric::Cosine,
+                    m: 16,
+                    ef_construction: 64,
+                }],
+                text_indexes: vec![SnapshotTextIndex {
+                    label: "Pitch Deck".to_string(),
+                    property: "bio".to_string(),
+                }],
+            };
+            encode(&Snapshot {
+                version: SNAPSHOT_V4,
+                nodes,
+                edges,
+                named_graphs,
+                rdf_triples,
+                rdf_named_graphs,
+                schema,
+                indexes,
+                epoch: 2,
+            })
+        }
+
+        /// The strings of the graph data and RDF, each once in both
+        /// fixtures.
+        const DATA_STRINGS: &[&str] = &[
+            "Hooli",
+            "founder",
+            "Gavin Belson",
+            "Richard",
+            "Dinesh",
+            "Gilfoyle",
+            "Erlich",
+            "Bighead",
+            "Palo Alto",
+            "http://ex/Bachmanity",
+            "1.50",
+            "FUNDS",
+            "Raviga",
+            "Endframe",
+            "<http://ex/PiedPiper>",
+            "\"Middle-Out\"",
+            "http://ex/Nucleus",
+            "<http://ex/HooliXYZ>",
+        ];
+
+        /// The strings of the v4 schema and index definitions.
+        const SCHEMA_STRINGS: &[&str] = &[
+            "Startup",
+            "valuation",
+            "Bachman",
+            "founded",
+            "cap table",
+            "valuation > 0",
+            "Company",
+            "INVESTS",
+            "stake size",
+            "Investor",
+            "Venture",
+            "Incubator",
+            "Hacker Hostel",
+            "MENTORS",
+            "pivot",
+            "idea",
+            "STRING",
+            "result",
+            "INT",
+            "RETURN 1 AS result",
+            "Valley",
+            "Maleant",
+            "Sand Hill",
+            "net worth",
+            "Unicorn",
+            "vibe",
+            "Pitch Deck",
+            "bio",
+        ];
+
+        fn assert_refused(data: &[u8], what: &str) {
+            match GrafeoDB::import_snapshot(data) {
+                Err(Error::Serialization(message)) => assert!(
+                    message.starts_with("snapshot import failed"),
+                    "{what}: {message}"
+                ),
+                Err(error) => panic!("{what}: {error:?}, want a Serialization error"),
+                Ok(_) => panic!("{what}: imported"),
+            }
+        }
+
+        /// A snapshot is version 6 only while a point is in it (#534): a
+        /// build that reads versions up to 5 (0.6.0 to 0.6.3) refuses it by
+        /// its version byte, before it meets the value.
+        #[test]
+        fn a_snapshot_is_version_6_while_it_holds_a_point_and_older_readers_refuse_it() {
+            use grafeo_common::types::{Point, Value};
+
+            let db = GrafeoDB::new_in_memory();
+            db.execute("INSERT (:City {name: 'Amsterdam'})").unwrap();
+            assert_eq!(db.export_snapshot().unwrap()[0], SNAPSHOT_VERSION);
+            let at = Value::List(vec![Value::Point(Point::wgs84(4.9041, 52.3676).unwrap())].into());
+            db.execute_with_params(
+                "MATCH (c:City) SET c.at = $at",
+                std::collections::HashMap::from([("at".to_string(), at)]),
+            )
+            .unwrap();
+            let data = db.export_snapshot().unwrap();
+            assert_eq!(data[0], SNAPSHOT_V6);
+            assert!(decode_snapshot(&data, "import").is_ok());
+            let Err(error) = decode_snapshot_up_to(&data, "import", SNAPSHOT_VERSION) else {
+                panic!("a reader of versions up to 5 read version 6");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported snapshot version: 6"),
+                "{error}"
+            );
+            db.execute("MATCH (c:City) REMOVE c.at").unwrap();
+            assert_eq!(
+                db.export_snapshot().unwrap()[0],
+                SNAPSHOT_VERSION,
+                "the point is gone"
+            );
+        }
+
+        /// Read in place, each fixture decodes to what bincode decodes it to.
+        #[test]
+        fn a_snapshot_reads_in_place_as_bincode_reads_it() {
+            let config = bincode::config::standard();
+            let data = v5();
+            let (in_place, _): (SnapshotV5, _) =
+                grafeo_common::storage::decode_in_place(&data, config).unwrap();
+            let (plain, _): (SnapshotV5, _) =
+                bincode::serde::decode_from_slice(&data, config).unwrap();
+            assert_eq!(encode(&in_place), encode(&plain));
+            assert_eq!(encode(&in_place), data);
+            let data = v4();
+            let (in_place, _): (Snapshot, _) =
+                grafeo_common::storage::decode_in_place(&data, config).unwrap();
+            let (plain, _): (Snapshot, _) =
+                bincode::serde::decode_from_slice(&data, config).unwrap();
+            assert_eq!(encode(&in_place), encode(&plain));
+            assert_eq!(encode(&in_place), data);
+            // So each refusal below comes from the one length it replaces.
+            assert!(decode_snapshot(&v5(), "import").is_ok());
+            assert!(decode_snapshot(&v4(), "import").is_ok());
+        }
+
+        /// A string whose length claims more than the data holds is refused
+        /// at every site, nested in a list, an option, a map key or an enum
+        /// variant among them, in both versions, by an import and a restore.
+        #[test]
+        fn a_string_longer_than_the_data_is_refused_at_every_site() {
+            for (version, data, strings) in [
+                ("v5", v5(), DATA_STRINGS),
+                ("v4", v4(), DATA_STRINGS),
+                ("v4", v4(), SCHEMA_STRINGS),
+            ] {
+                for text in strings {
+                    let crafted = huge_at(&data, find(&data, text));
+                    assert_refused(&crafted, &format!("{version} {text:?}"));
+                }
+            }
+            let db = GrafeoDB::new_in_memory();
+            db.create_node(&["Person"]).unwrap();
+            let data = v5();
+            let crafted = huge_at(&data, find(&data, "Raviga"));
+            assert!(matches!(
+                db.restore_snapshot(&crafted),
+                Err(Error::Serialization(message)) if message.starts_with("snapshot restore failed")
+            ));
+            assert_eq!(db.node_count().unwrap(), 1, "the restore changed nothing");
+        }
+
+        /// A count that claims more items than the data holds is refused:
+        /// the nodes, a node's labels, its properties, a property's
+        /// versions, a value's bytes and vector, the named graphs and a
+        /// graph's nodes, the RDF triples and graphs and a graph's triples,
+        /// and the catalog's bytes.
+        #[test]
+        fn a_count_past_the_data_is_refused_for_every_container() {
+            let data = v5();
+            let before = |text: &str| find(&data, text) - 1;
+            let after = |text: &str| find(&data, text) + encode(text).len();
+            let sites = [
+                ("nodes", 1),
+                ("labels", before("Hooli")),
+                ("properties", before("founder")),
+                ("versions", after("founder")),
+                ("bytes", find(&data, "compression")),
+                ("vector", after("embedding") + 3),
+                ("named graphs", before("Raviga")),
+                ("a graph's nodes", after("Raviga")),
+                ("triples", before("<http://ex/PiedPiper>")),
+                ("RDF graphs", before("http://ex/Nucleus")),
+                ("a graph's triples", after("http://ex/Nucleus")),
+                ("catalog bytes", data.len() - 2),
+            ];
+            for (what, at) in sites {
+                assert_refused(&huge_at(&data, at), what);
+            }
+        }
+
+        /// A snapshot cut short at any byte is refused.
+        #[test]
+        fn a_truncated_snapshot_is_refused() {
+            for data in [v5(), v4()] {
+                for end in 1..data.len() {
+                    assert!(
+                        matches!(
+                            decode_snapshot(&data[..end], "import"),
+                            Err(Error::Serialization(_))
+                        ),
+                        "cut at {end} of {}",
+                        data.len()
+                    );
+                }
+                assert_refused(&data[..data.len() / 2], "half a snapshot");
+            }
+        }
     }
 }

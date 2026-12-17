@@ -10,7 +10,7 @@ use std::sync::Arc;
 use grafeo_common::types::{LogicalType, NodeId, ReadView, Value};
 
 use super::{Operator, OperatorError, OperatorResult, Predicate, ReadCounter};
-use crate::execution::{DataChunk, SelectionVector};
+use crate::execution::DataChunk;
 use crate::graph::GraphStore;
 use crate::graph::rowgroup::KeyColumnQuery;
 
@@ -215,9 +215,7 @@ impl Operator for KeyColumnScanOperator {
                 KeyColumnChecks::UnlessExact { rest, .. } => rest.as_ref(),
             };
             if let Some(predicate) = predicate {
-                let selection = SelectionVector::try_from_predicate(count, |row| {
-                    predicate.evaluate(&chunk, row)
-                })?;
+                let selection = predicate.evaluate_batch(&chunk)?;
                 if selection.is_empty() {
                     continue;
                 }

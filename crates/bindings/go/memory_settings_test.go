@@ -112,15 +112,15 @@ func hasOpenWarning(t *testing.T, db *Database, code string) bool {
 	return false
 }
 
-// A file whose data passes the limit it is opened with opens, reads, and says so in its open
-// warnings; opened with room, it says nothing of the kind.
-func TestAnOpenOverTheLimitWarnsAndReads(t *testing.T) {
+// A file whose data passes the limit it is opened with opens and reads. The open leaves the data
+// in the file, so it holds less than the limit and lists no MEMORY_LIMIT_PASSED.
+func TestAnOpenOfAFilePastTheLimitLeavesItOnFileAndReads(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "over.grafeo")
 	db, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Distinct 1 KiB strings: data that stays past the limit once reloaded.
+	// Distinct 1 KiB strings: 20 MB of data, far past a 1 MiB limit once read.
 	if _, err := db.Execute("UNWIND range(1, 20000) AS i INSERT (:Fill {i: i, text: CAST(i AS STRING) || '" + strings.Repeat("x", 1000) + "'})"); err != nil {
 		t.Fatal(err)
 	}
@@ -132,23 +132,42 @@ func TestAnOpenOverTheLimitWarnsAndReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasOpenWarning(t, tight, "MEMORY_LIMIT_PASSED") {
-		t.Error("an open over the limit gave no MEMORY_LIMIT_PASSED warning")
+	if hasOpenWarning(t, tight, "MEMORY_LIMIT_PASSED") {
+		t.Error("an open that left the data on file warned MEMORY_LIMIT_PASSED")
 	}
 	if count := mustCount(t, tight.NodeCount); count != 20000 {
-		t.Errorf("reads over the limit: got %d nodes, want 20000", count)
+		t.Errorf("reads past the limit: got %d nodes, want 20000", count)
 	}
 	if err := tight.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
 
-	roomy, err := Open(path)
+// What an open keeps resident counts in grants of 4 KiB at least, so a 1 KiB limit is passed at
+// the open: it lists MEMORY_LIMIT_PASSED, and reads.
+func TestAnOpenThatHoldsMoreThanTheLimitWarnsAndReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "small.grafeo")
+	db, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer roomy.Close()
-	if hasOpenWarning(t, roomy, "MEMORY_LIMIT_PASSED") {
-		t.Error("an open with room warned")
+	if _, err := db.Execute("UNWIND range(1, 100) AS i INSERT (:Fill {i: i})"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	tiny, err := OpenWithOptions(path, &Options{MemoryLimit: ptr(uint64(1024))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tiny.Close()
+	if !hasOpenWarning(t, tiny, "MEMORY_LIMIT_PASSED") {
+		t.Error("an open past the limit gave no MEMORY_LIMIT_PASSED warning")
+	}
+	if count := mustCount(t, tiny.NodeCount); count != 100 {
+		t.Errorf("reads past the limit: got %d nodes, want 100", count)
 	}
 }
 

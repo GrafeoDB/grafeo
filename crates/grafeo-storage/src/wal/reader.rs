@@ -61,7 +61,7 @@ use super::frame::{
 };
 use super::segment::{
     SEGMENT_HEADER_BYTES, SegmentHeader, header_is_blank, is_unfinished_segment,
-    list_wal_directory, stored_key_check_aad,
+    list_wal_directory, parse_segment_file_name, stored_key_check_aad,
 };
 use super::writer::{check_identity, sync_directory};
 
@@ -250,6 +250,50 @@ fn set_aside(dir: &Path, tail: &Tail) -> Result<(), WalError> {
     sync_directory(dir)
 }
 
+/// A log position at or past the end of everything salvages set aside in
+/// `dir` (its `damaged-*` directories), or `None` when there is nothing. A
+/// log that goes on there uses none of those positions again.
+///
+/// # Errors
+///
+/// Returns [`WalError::Io`] when a directory or a file in it cannot be read,
+/// and [`WalError::LsnOverflow`] when an end passes the last position.
+pub fn set_aside_end(dir: &Path) -> Result<Option<u64>, WalError> {
+    let mut end = None;
+    for entry in std::fs::read_dir(dir).map_err(|source| WalError::io(dir, source))? {
+        let aside = entry.map_err(|source| WalError::io(dir, source))?.path();
+        let Some(cut) = aside
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("damaged-"))
+        else {
+            continue;
+        };
+        // `<lsn>` or `<lsn>-<n>`.
+        let cut = cut.split('-').next().and_then(|lsn| lsn.parse().ok());
+        let mut reached: u64 = cut.unwrap_or(0);
+        for file in std::fs::read_dir(&aside).map_err(|source| WalError::io(&aside, source))? {
+            let file = file.map_err(|source| WalError::io(&aside, source))?;
+            let length = file
+                .metadata()
+                .map_err(|source| WalError::io(file.path(), source))?
+                .len();
+            // The end of the cut segment starts at the cut, a later segment
+            // at the position in its name. The length counts a segment's
+            // header too: a bound too high costs nothing.
+            let first = file
+                .file_name()
+                .to_str()
+                .and_then(parse_segment_file_name)
+                .unwrap_or(0)
+                .max(cut.unwrap_or(0));
+            reached = reached.max(first.checked_add(length).ok_or(WalError::LsnOverflow)?);
+        }
+        end = end.max(Some(reached));
+    }
+    Ok(end)
+}
+
 /// Creates the directory a salvage at `lsn` sets its bytes aside in:
 /// `damaged-<lsn>`, or `damaged-<lsn>-<n>` with the first free `n` when an
 /// earlier salvage at the same LSN (the log rewritten there and damaged
@@ -395,6 +439,8 @@ pub struct WalScan {
     unknown_files: Vec<PathBuf>,
     /// The segments are regions of files ([`open_regions`](Self::open_regions)).
     regions: bool,
+    /// A segment header it read carries the points flag.
+    points: bool,
 }
 
 impl WalScan {
@@ -433,6 +479,7 @@ impl WalScan {
             ending: None,
             unknown_files: Vec::new(),
             regions: false,
+            points: false,
         };
         let listing = match list_wal_directory(&scan.dir) {
             Ok(listing) => listing,
@@ -489,6 +536,7 @@ impl WalScan {
             }
             let header = SegmentHeader::decode(&bytes, &path)?;
             check_identity(&header, first_lsn, options.database_id, &path)?;
+            scan.points |= header.points;
             let end_lsn = first_lsn
                 .checked_add(length - SEGMENT_HEADER_BYTES as u64)
                 .ok_or(WalError::LsnOverflow)?;
@@ -546,7 +594,7 @@ impl WalScan {
                 reason: "a scan of regions does not salvage".to_string(),
             });
         }
-        let scan = Self {
+        let mut scan = Self {
             dir,
             database_id: options.database_id,
             salvage: false,
@@ -560,6 +608,7 @@ impl WalScan {
             ending: None,
             unknown_files: Vec::new(),
             regions: true,
+            points: false,
         };
         let mut used = Vec::new();
         // Where the log the regions so far hold ends.
@@ -584,6 +633,7 @@ impl WalScan {
             let header = SegmentHeader::decode(&bytes, &source.path)?;
             let first_lsn = header.first_lsn;
             check_identity(&header, first_lsn, options.database_id, &source.path)?;
+            scan.points |= header.points;
             let end_lsn = first_lsn
                 .checked_add(length - SEGMENT_HEADER_BYTES as u64)
                 .ok_or(WalError::LsnOverflow)?;
@@ -749,6 +799,13 @@ impl WalScan {
             lsn,
             reason,
         }
+    }
+
+    /// Whether a segment header the scan read carries the points flag: its
+    /// log may hold point values.
+    #[must_use]
+    pub fn holds_points(&self) -> bool {
+        self.points
     }
 
     /// Scans to the end of the log and says where it ends.
@@ -1548,6 +1605,27 @@ mod tests {
         "Butch 000",
     ];
 
+    /// A scan says whether a segment it read carries the points flag: one
+    /// group that may hold a point flags its segment and every later one.
+    #[test]
+    fn a_scan_knows_whether_its_log_holds_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), writer_options(3)).unwrap();
+        write_group(&wal, 1, &["Alix"]);
+        wal.rotate().unwrap();
+        drop(wal);
+        let scan = WalScan::open(dir.path(), ScanOptions::new(DATABASE, 3)).unwrap();
+        assert!(!scan.holds_points());
+        let end = scan.finish().unwrap().end_lsn;
+        let wal = Wal::open(dir.path(), writer_options(end)).unwrap();
+        let mut group = wal.begin_point_group(TransactionId::new(2)).unwrap();
+        group.push(&record("Amsterdam")).unwrap();
+        group.finish().unwrap();
+        drop(wal);
+        let scan = WalScan::open(dir.path(), ScanOptions::new(DATABASE, 3)).unwrap();
+        assert!(scan.holds_points());
+    }
+
     #[test]
     fn a_scan_returns_every_group_with_its_records_across_segments() {
         let dir = tempfile::tempdir().unwrap();
@@ -2176,6 +2254,8 @@ mod tests {
     fn put_segment(dir: &Path, first_lsn: u64, frames: &[(u64, FrameFlags, Vec<u8>)]) -> PathBuf {
         let header = SegmentHeader {
             encrypted: false,
+            points: false,
+            over_older_image: false,
             database_id: DATABASE,
             first_lsn,
             creation_time_ms: 1988,
@@ -2279,7 +2359,7 @@ mod tests {
         let first = write_group(&wal, 1, &["Alix"]);
         let second = write_group(&wal, 2, &FIVE);
         let later = wal.rotate().unwrap();
-        write_group(&wal, 3, &["Berlin"]);
+        let third = write_group(&wal, 3, &["Berlin"]);
         drop(wal);
         let sealed = segment_path(dir.path(), 0);
         flip_byte(&sealed, offset(0, first.end_lsn) + 30);
@@ -2309,6 +2389,14 @@ mod tests {
             "the later segment is kept"
         );
         assert!(second.end_lsn > first.end_lsn);
+        // What was cut reached the third group's end, and a log with nothing
+        // set aside has no such end.
+        let reached = set_aside_end(dir.path()).unwrap().unwrap();
+        assert!(reached >= third.end_lsn, "{reached} < {}", third.end_lsn);
+        std::fs::remove_file(aside.join(segment_file_name(later))).unwrap();
+        let reached = set_aside_end(dir.path()).unwrap().unwrap();
+        assert!(reached >= second.end_lsn, "{reached} < {}", second.end_lsn);
+        assert_eq!(set_aside_end(&aside).unwrap(), None);
         // The log now ends at the last intact group and takes writes there.
         let (groups, end) = scan_all(dir.path(), ScanOptions::new(DATABASE, 0)).unwrap();
         assert_eq!(groups, [group(1, &["Alix"])]);

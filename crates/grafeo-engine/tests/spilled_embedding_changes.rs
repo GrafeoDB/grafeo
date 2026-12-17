@@ -125,9 +125,9 @@ enum Search {
 }
 
 /// A file database at `path` with `count` indexed `:Item` nodes (item `i`
-/// holds `original(i)`), spilled.
+/// holds `original(i)`), spilled (by hand: under `ForceDisk` a reload would leave them on disk).
 fn spilled(path: &Path, count: u8) -> (GrafeoDB, Vec<NodeId>) {
-    let db = GrafeoDB::with_config(force_disk(Config::persistent(path))).unwrap();
+    let db = GrafeoDB::with_config(Config::persistent(path)).unwrap();
     let ids = (0..count)
         .map(|i| {
             db.create_node_with_props(
@@ -428,6 +428,10 @@ fn verify(count: u8, change: impl Fn(&GrafeoDB, &[NodeId]), expected: &[Expected
     );
     close(db);
     let db = GrafeoDB::with_config(force_disk(Config::persistent(&path))).unwrap();
+    // The open leaves the column on the file; reading it brings it in, to spill.
+    for id in &ids {
+        db.get_node(*id).unwrap();
+    }
     db.buffer_manager().spill_all();
     assert_spilled(&db, true, "reopened with the vector section on disk");
     check(&db, &ids, expected, search, "reopened and spilled");
@@ -436,13 +440,18 @@ fn verify(count: u8, change: impl Fn(&GrafeoDB, &[NodeId]), expected: &[Expected
         true,
         "after the checks of the reopened, spilled database",
     );
-    assert!(db.reload_eligible(1.0) > 0, "nothing was reloaded");
+    db.reload_eligible(1.0);
+    assert_spilled(
+        &db,
+        true,
+        "ForceDisk keeps the column on disk through a reload",
+    );
     check(
         &db,
         &ids,
         expected,
         search,
-        "reopened, spilled and reloaded",
+        "reopened, spilled and asked to reload",
     );
 }
 

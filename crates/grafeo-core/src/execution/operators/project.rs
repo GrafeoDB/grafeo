@@ -1,7 +1,8 @@
 //! Project operator for selecting and transforming columns.
 
-use super::filter::{ChosenPart, ExpressionPredicate, FilterExpression, SessionContext};
+use super::filter::{ExpressionPredicate, FilterExpression, SessionContext};
 use super::{Operator, OperatorError, OperatorResult};
+use crate::execution::pipeline::{ChunkSizeHint, PushOperator, Sink};
 use crate::execution::{DataChunk, ValueVector};
 use crate::graph::GraphStore;
 use crate::graph::lpg::{Edge, Node};
@@ -93,13 +94,6 @@ pub enum EntityValue {
     /// (`LogicalType::Tuple`, a list literal such as `[n, 1]`) or a list of
     /// such values (`LogicalType::List`). Made by [`EntityValue::of_type`].
     Nested(LogicalType),
-    /// A value whose kind depends on the row, of a RETURN column only: the
-    /// static type of each part of a CASE (its WHEN results, then its ELSE),
-    /// of a `coalesce` (its arguments), of a list taken from by a computed
-    /// index (its items), or the item types of the two sides of a list `+`.
-    /// Each row has the type of the part it came from (see [`ChosenPart`]),
-    /// and the projection starts a chunk where that type changes.
-    PerRow(Vec<LogicalType>),
 }
 
 impl EntityValue {
@@ -126,8 +120,6 @@ impl EntityValue {
             Self::Nodes => LogicalType::List(Box::new(LogicalType::Node)),
             Self::Edges => LogicalType::List(Box::new(LogicalType::Edge)),
             Self::Nested(value_type) => value_type.clone(),
-            // One type per row: none for the column.
-            Self::PerRow(_) => LogicalType::Any,
         }
     }
 
@@ -370,8 +362,15 @@ pub struct ProjectOperator {
     /// Session context for introspection functions in expression evaluation.
     session_context: SessionContext,
     /// Output chunks still to give: the runs after the first of an input
-    /// chunk whose per-row column changes type (see [`EntityValue::PerRow`]).
+    /// chunk whose references change type (see
+    /// [`resolving_references`](Self::resolving_references)).
     pending: VecDeque<DataChunk>,
+    /// Whether node and edge references in the output become records (see
+    /// [`resolving_references`](Self::resolving_references)).
+    resolves_references: bool,
+    /// Whether it is the last part of the sort below it (see
+    /// [`finishing_a_sort`](Self::finishing_a_sort)).
+    finishes_sort: bool,
 }
 
 impl ProjectOperator {
@@ -394,6 +393,8 @@ impl ProjectOperator {
             store: None,
             session_context: SessionContext::default(),
             pending: VecDeque::new(),
+            resolves_references: false,
+            finishes_sort: false,
         }
     }
 
@@ -419,6 +420,8 @@ impl ProjectOperator {
             store: Some((store, view)),
             session_context: SessionContext::default(),
             pending: VecDeque::new(),
+            resolves_references: false,
+            finishes_sort: false,
         }
     }
 
@@ -436,6 +439,63 @@ impl ProjectOperator {
         self
     }
 
+    /// Gives every node and edge reference in a column of any value (an item
+    /// of a list whose items differ in kind, see [`Value::NodeRef`]) as its
+    /// node or edge record, at any depth, and types each row by what it holds,
+    /// starting a chunk where that type changes: for a RETURN, which no
+    /// reference leaves.
+    #[must_use]
+    pub fn resolving_references(mut self) -> Self {
+        self.resolves_references = true;
+        self
+    }
+
+    /// Makes it the last part of the sort it reads: a RETURN's records, made
+    /// of the sorted rows. Both run as one operator, which spills as the sort
+    /// alone does (see [`SortedProjectPushOperator`]), and PROFILE shows them
+    /// as that sort.
+    #[must_use]
+    pub fn finishing_a_sort(mut self) -> Self {
+        self.finishes_sort = true;
+        self
+    }
+
+    /// Whether it is the last part of the sort it reads.
+    pub(crate) fn finishes_a_sort(&self) -> bool {
+        self.finishes_sort
+    }
+
+    /// Its input, with `child` in its place.
+    pub(crate) fn replace_child(&mut self, child: Box<dyn Operator>) -> Box<dyn Operator> {
+        std::mem::replace(&mut self.child, child)
+    }
+
+    /// The columns of `output` that still hold nodes or edges, as ids or
+    /// references at any depth, resolved, with each row's type: all but
+    /// those whose projection made the records.
+    fn resolve_references(
+        &self,
+        output: &DataChunk,
+    ) -> Result<Vec<(usize, Vec<Value>, Vec<LogicalType>)>, OperatorError> {
+        let mut per_row = Vec::new();
+        for (index, column) in output.columns().iter().enumerate() {
+            if matches!(column.data_type(), LogicalType::Records(_)) || !column.holds_reference() {
+                continue;
+            }
+            let (store, view) = self.reader("reference resolution")?;
+            let mut values = Vec::with_capacity(column.len());
+            let mut types = Vec::with_capacity(column.len());
+            for row in 0..column.len() {
+                let value = column.kept_value(row).unwrap_or(Value::Null);
+                let shape = reference_shape(&value);
+                values.push(resolve_entities(store.as_ref(), view, &value, &shape)?);
+                types.push(shape);
+            }
+            per_row.push((index, values, types));
+        }
+        Ok(per_row)
+    }
+
     /// Decomposes this operator into its child and projections for push-based conversion.
     pub fn into_parts(self) -> (Box<dyn Operator>, Vec<ProjectExpr>, Vec<LogicalType>) {
         (self.child, self.projections, self.output_types)
@@ -450,22 +510,12 @@ impl ProjectOperator {
         let projections = columns.into_iter().map(ProjectExpr::Column).collect();
         Self::new(child, projections, types)
     }
-}
 
-impl Operator for ProjectOperator {
-    fn next(&mut self) -> OperatorResult {
-        if let Some(chunk) = self.pending.pop_front() {
-            return Ok(Some(chunk));
-        }
-        // Get next chunk from child
-        let Some(input) = self.child.next()? else {
-            return Ok(None);
-        };
-
+    /// The projections of `input`: the first chunk of its output. The others
+    /// go to `pending`.
+    fn project(&mut self, input: &DataChunk) -> OperatorResult {
         // Create output chunk
         let mut output = DataChunk::with_capacity(&self.output_types, input.row_count());
-        // The per-row columns: their index, values and each row's type.
-        let mut per_row: Vec<(usize, Vec<Value>, Vec<LogicalType>)> = Vec::new();
 
         // Evaluate each projection
         for (i, proj) in self.projections.iter().enumerate() {
@@ -543,6 +593,25 @@ impl Operator for ProjectOperator {
                         }
                         continue;
                     }
+                    if *input_col.data_type() == LogicalType::Edge {
+                        let rows: Vec<usize> = input.selected_indices().collect();
+                        let edges: Vec<grafeo_common::types::EdgeId> = rows
+                            .iter()
+                            .filter_map(|&row| input_col.get_edge_id(row))
+                            .collect();
+                        let mut values = store
+                            .edge_property_batch(&edges, &prop_key, view)?
+                            .into_iter();
+                        for row in rows {
+                            let value = if input_col.get_edge_id(row).is_some() {
+                                values.next().flatten()
+                            } else {
+                                None
+                            };
+                            output_col.push_value(value.unwrap_or(Value::Null));
+                        }
+                        continue;
+                    }
 
                     // Extract property for each row.
                     // For typed columns (VectorData::NodeId / EdgeId) there is
@@ -573,10 +642,9 @@ impl Operator for ProjectOperator {
                                 Some(Value::Map(map)) => {
                                     map.get(&prop_key).cloned().unwrap_or(Value::Null)
                                 }
-                                // A component of a temporal value (`d.month`)
-                                Some(value) => {
-                                    value.temporal_component(property).unwrap_or(Value::Null)
-                                }
+                                // A component of a temporal value or a point
+                                // (`d.month`, `p.x`)
+                                Some(value) => value.component(property).unwrap_or(Value::Null),
                                 None => Value::Null,
                             }
                         };
@@ -633,7 +701,7 @@ impl Operator for ProjectOperator {
                         LogicalType::Node | LogicalType::Edge
                     );
                     for row in input.selected_indices() {
-                        let value = evaluator.eval_at(&input, row)?.unwrap_or(Value::Null);
+                        let value = evaluator.eval_at(input, row)?.unwrap_or(Value::Null);
                         let value = if entities { entity_id(value) } else { value };
                         output_col.push_value(value);
                     }
@@ -706,22 +774,9 @@ impl Operator for ProjectOperator {
                     )
                     .with_session_context(self.session_context.clone());
 
-                    if let EntityValue::PerRow(parts) = kind {
-                        let mut values = Vec::with_capacity(input.row_count());
-                        let mut types = Vec::with_capacity(input.row_count());
-                        for row in input.selected_indices() {
-                            let (value, part) = evaluator.eval_choosing(&input, row)?;
-                            let value = value.unwrap_or(Value::Null);
-                            let row_type = part_type(parts, part, &value);
-                            values.push(resolve_entities(store.as_ref(), view, &value, &row_type)?);
-                            types.push(row_type);
-                        }
-                        per_row.push((i, values, types));
-                        continue;
-                    }
                     let shape = kind.logical_type();
                     for row in input.selected_indices() {
-                        let value = evaluator.eval_at(&input, row)?.unwrap_or(Value::Null);
+                        let value = evaluator.eval_at(input, row)?.unwrap_or(Value::Null);
                         output_col.push_value(resolve_entities(
                             store.as_ref(),
                             view,
@@ -745,9 +800,9 @@ impl Operator for ProjectOperator {
                     for row in input.selected_indices() {
                         let value = match first_col.get_value(row) {
                             Some(Value::Null) | None => {
-                                second_col.get_value(row).unwrap_or(Value::Null)
+                                second_col.kept_value(row).unwrap_or(Value::Null)
                             }
-                            Some(v) => v,
+                            Some(_) => first_col.kept_value(row).unwrap_or(Value::Null),
                         };
                         output_col.push_value(value);
                     }
@@ -756,6 +811,11 @@ impl Operator for ProjectOperator {
         }
 
         output.set_count(input.row_count());
+        let per_row = if self.resolves_references {
+            self.resolve_references(&output)?
+        } else {
+            Vec::new()
+        };
         // An empty chunk stays one chunk: no chunk would end the stream.
         if per_row.is_empty() || input.row_count() == 0 {
             return Ok(Some(output));
@@ -764,6 +824,19 @@ impl Operator for ProjectOperator {
         let first = runs.next();
         self.pending.extend(runs);
         Ok(first)
+    }
+}
+
+impl Operator for ProjectOperator {
+    fn next(&mut self) -> OperatorResult {
+        if let Some(chunk) = self.pending.pop_front() {
+            return Ok(Some(chunk));
+        }
+        // Get next chunk from child
+        let Some(input) = self.child.next()? else {
+            return Ok(None);
+        };
+        self.project(&input)
     }
 
     fn reset(&mut self) {
@@ -775,26 +848,92 @@ impl Operator for ProjectOperator {
         "Project"
     }
 
+    fn profile_name(&self) -> &'static str {
+        if self.finishes_sort {
+            self.child.name()
+        } else {
+            self.name()
+        }
+    }
+
+    fn profile_note(&self) -> Option<String> {
+        self.finishes_sort
+            .then(|| self.child.profile_note())
+            .flatten()
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self
     }
 }
 
-/// The type of a row's value in a [`EntityValue::PerRow`] column: the type of
-/// the part it came from, for a list `+` a tuple of each side's item type,
-/// and `Any` when no part gave it (a null).
-fn part_type(parts: &[LogicalType], part: ChosenPart, value: &Value) -> LogicalType {
-    match (part, value) {
-        (ChosenPart::Part(index), _) => parts.get(index).cloned().unwrap_or(LogicalType::Any),
-        (ChosenPart::Joined(left), Value::List(items)) => {
-            let side = |index: usize| parts.get(index).cloned().unwrap_or(LogicalType::Any);
-            LogicalType::Tuple(
-                (0..items.len())
-                    .map(|item| side(usize::from(item >= left)))
-                    .collect(),
-            )
+/// A push sort and the projection that
+/// [finishes](ProjectOperator::finishing_a_sort) it, as one operator.
+pub struct SortedProjectPushOperator {
+    sort: Box<dyn PushOperator>,
+    project: ProjectOperator,
+}
+
+impl SortedProjectPushOperator {
+    /// `project`, whose child it no longer reads, over what `sort` gives.
+    pub(crate) fn new(sort: Box<dyn PushOperator>, project: ProjectOperator) -> Self {
+        Self { sort, project }
+    }
+}
+
+impl PushOperator for SortedProjectPushOperator {
+    fn push(&mut self, chunk: DataChunk, sink: &mut dyn Sink) -> Result<bool, OperatorError> {
+        let project = &mut self.project;
+        self.sort.push(chunk, &mut ProjectingSink { project, sink })
+    }
+
+    fn finalize(&mut self, sink: &mut dyn Sink) -> Result<(), OperatorError> {
+        let project = &mut self.project;
+        self.sort.finalize(&mut ProjectingSink { project, sink })
+    }
+
+    fn preferred_chunk_size(&self) -> ChunkSizeHint {
+        self.sort.preferred_chunk_size()
+    }
+
+    fn name(&self) -> &'static str {
+        self.sort.name()
+    }
+
+    fn profile_note(&self) -> Option<String> {
+        self.sort.profile_note()
+    }
+}
+
+/// What a [`SortedProjectPushOperator`]'s sort hands its rows to.
+struct ProjectingSink<'a> {
+    project: &'a mut ProjectOperator,
+    sink: &'a mut dyn Sink,
+}
+
+impl Sink for ProjectingSink<'_> {
+    fn consume(&mut self, chunk: DataChunk) -> Result<bool, OperatorError> {
+        let mut next = self.project.project(&chunk)?;
+        while let Some(chunk) = next {
+            if !self.sink.consume(chunk)? {
+                self.project.pending.clear();
+                return Ok(false);
+            }
+            next = self.project.pending.pop_front();
         }
-        _ => LogicalType::Any,
+        Ok(true)
+    }
+
+    fn finalize(&mut self) -> Result<(), OperatorError> {
+        self.sink.finalize()
+    }
+
+    fn name(&self) -> &'static str {
+        self.sink.name()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        unreachable!("the sink of one call, only ever borrowed")
     }
 }
 
@@ -907,7 +1046,7 @@ fn split_per_row(
 /// Replaces the entity ids in `value` with node or edge maps, where its
 /// type `shape` (an [`EntityValue`]'s type) says they are: the value
 /// itself, the items of a list, the keys of a map, the nodes and edges of a
-/// path. Ids of entities `view` cannot see become null; values that are
+/// path. A reference says it itself, wherever it is. Ids of entities `view` cannot see become null; values that are
 /// already maps (or null) are kept.
 fn resolve_entities(
     store: &dyn GraphStore,
@@ -921,11 +1060,18 @@ fn resolve_entities(
             .enumerate()
             .map(|(i, value)| match item(i) {
                 Some(item) => resolve_entities(store, view, value, &item),
-                None => Ok(value.clone()),
+                None => resolve_entities(store, view, value, &LogicalType::Any),
             })
             .collect::<Result<Vec<_>, OperatorError>>()
     };
     Ok(match (shape, value) {
+        // A reference says its kind itself.
+        (_, Value::NodeRef(id)) => store
+            .node(*id, view)?
+            .map_or(Value::Null, |n| node_to_map(&n)),
+        (_, Value::EdgeRef(id)) => store
+            .edge(*id, view)?
+            .map_or(Value::Null, |e| edge_to_map(&e)),
         (LogicalType::Node, Value::Int64(id)) => match u64::try_from(*id) {
             Ok(id) => store
                 .node(NodeId::new(id), view)?
@@ -956,8 +1102,31 @@ fn resolve_entities(
             nodes: each(nodes, &|_| Some(LogicalType::Node))?.into(),
             edges: each(edges, &|_| Some(LogicalType::Edge))?.into(),
         },
+        // The type says nothing of what this list, map or path holds: its references do.
+        _ if value.holds_reference() => {
+            resolve_entities(store, view, value, &reference_shape(value))?
+        }
         _ => value.clone(),
     })
+}
+
+/// The shape of `value` for [`resolve_entities`]: where in it the node and
+/// edge references sit (`Node`, `Edge`, a tuple per list item, a struct per
+/// map key, a path), `Any` for a value that holds none.
+pub(super) fn reference_shape(value: &Value) -> LogicalType {
+    match value {
+        Value::NodeRef(_) => LogicalType::Node,
+        Value::EdgeRef(_) => LogicalType::Edge,
+        _ if !value.holds_reference() => LogicalType::Any,
+        Value::List(items) => LogicalType::Tuple(items.iter().map(reference_shape).collect()),
+        Value::Map(map) => LogicalType::Struct(
+            map.iter()
+                .map(|(key, value)| (key.as_str().to_string(), reference_shape(value)))
+                .collect(),
+        ),
+        Value::Path { .. } => LogicalType::Path,
+        _ => LogicalType::Any,
+    }
 }
 
 /// The output types of `projections`: a projection that builds node and edge
@@ -1037,7 +1206,7 @@ fn edge_to_map(edge: &Edge) -> Value {
 /// map, or null.
 fn entity_id(value: Value) -> Value {
     match value {
-        Value::Int64(_) | Value::Null => value,
+        Value::Int64(_) | Value::NodeRef(_) | Value::EdgeRef(_) | Value::Null => value,
         Value::Map(map) => match map.get(&PropertyKey::new("_id")) {
             Some(id @ Value::Int64(_)) => id.clone(),
             _ => Value::Null,
@@ -1568,6 +1737,60 @@ mod tests {
         // Verify child is still functional
         let mut child = child;
         assert!(child.next().unwrap().is_none());
+    }
+
+    /// A property of an edge column, read in one batch: the value of each
+    /// edge in row order, a null for a null row, for an edge without the
+    /// property and for an edge the view does not see.
+    #[test]
+    fn test_project_property_of_an_edge_column() {
+        let store = RowGroupStore::new();
+        let a = store.create_node(&["Person"]);
+        let b = store.create_node(&["Person"]);
+        let e1 = store.create_edge(a, b, "KNOWS");
+        let e2 = store.create_edge(b, a, "KNOWS");
+        let e3 = store.create_edge(a, b, "LIKES");
+        store.set_edge_property(e1, "since", Value::Int64(2019));
+        store.set_edge_property(e3, "since", Value::Int64(2024));
+
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Edge]);
+        for edge in [Some(e3), None, Some(e2), Some(e1), Some(EdgeId(99))] {
+            let column = builder.column_mut(0).unwrap();
+            match edge {
+                Some(edge) => column.push_edge_id(edge),
+                None => column.push_value(Value::Null),
+            }
+            builder.advance_row();
+        }
+        let mock_scan = MockScanOperator {
+            chunks: vec![builder.finish()],
+            position: 0,
+        };
+        let mut project = ProjectOperator::with_store(
+            Box::new(mock_scan),
+            vec![ProjectExpr::PropertyAccess {
+                column: 0,
+                property: "since".to_string(),
+            }],
+            vec![LogicalType::Any],
+            Arc::new(store),
+            ReadView::latest(),
+        );
+
+        let result = project.next().unwrap().unwrap();
+        let years: Vec<Option<Value>> = (0..result.row_count())
+            .map(|row| result.column(0).unwrap().get_value(row))
+            .collect();
+        assert_eq!(
+            years,
+            [
+                Some(Value::Int64(2024)),
+                Some(Value::Null),
+                Some(Value::Null),
+                Some(Value::Int64(2019)),
+                Some(Value::Null),
+            ]
+        );
     }
 
     /// A property named like a structural key never replaces the node's or

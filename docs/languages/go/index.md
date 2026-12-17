@@ -16,6 +16,7 @@ go get github.com/GrafeoDB/grafeo/crates/bindings/go
 - Go 1.22+
 - CGO enabled (`CGO_ENABLED=1`)
 - The `grafeo-c` shared library (`libgrafeo_c.so` / `libgrafeo_c.dylib` / `grafeo_c.dll`): download the `all` variant from a GitHub release (see [prebuilt libraries](../c/index.md#prebuilt-libraries)) or build it from source as below. The Go package calls every query language, so it does not link against the `default` variant
+- A thread stack of at least 640 KiB for deeply nested statements (see [thread stack size](../c/index.md#thread-stack-size))
 
 ## Quick Start
 
@@ -73,6 +74,19 @@ text with its scale (`String()` gives `"1.50"`). Compare decimals with
 result, _ := db.Execute("RETURN 19.99 AS price")
 price := result.Rows[0]["price"].(grafeo.Decimal)
 fmt.Println(price.String()) // 19.99
+```
+
+## Points
+
+A point (experimental, new in 0.6.4) is a `grafeo.Point`, both ways: its `CRS`
+(`grafeo.WGS84`, `WGS843D`, `Cartesian` or `Cartesian3D`) and its `X`, `Y` and
+`Z`. On WGS84 `X` is the longitude and `Y` the latitude, in degrees, and `Z` the
+height in metres; `Z` is 0 in two dimensions. A point Grafeo does not have, such
+as one with a latitude of 91, fails the statement.
+
+```go
+amsterdam := grafeo.Point{CRS: grafeo.WGS84, X: 4.9041, Y: 52.3676}
+db.ExecuteParams("INSERT (:City {name: 'Amsterdam', at: $at})", map[string]any{"at": amsterdam})
 ```
 
 ## Dates and Times
@@ -243,6 +257,8 @@ err = tx.Commit()   // or tx.Rollback()
 ```
 
 ## Vector Search
+
+A node whose property holds no vector (a string such as `'pending'`, a number, a map, null) is left out of the index and of search results; a list with an element that is not a number is refused. See [What the Index Takes](../../model-and-query/search/hnsw-index.md#what-the-index-takes).
 
 ```go
 // Create HNSW index

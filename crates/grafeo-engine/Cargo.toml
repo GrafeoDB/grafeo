@@ -94,7 +94,7 @@ ai = ["vector-index", "text-index", "hybrid-search", "cdc"]  # All AI/RAG featur
 storage = ["wal", "grafeo-file", "spill", "mmap"]  # Persistent storage (WAL, single-file, disk spill, mmap)
 
 # Named profiles (ecosystem-aligned)
-full = ["languages", "ai", "triple-store", "regex", "parallel", "algos", "storage", "jsonl-import", "parquet-import"]
+full = ["languages", "ai", "triple-store", "regex", "parallel", "algos", "spatial", "storage", "jsonl-import", "parquet-import"]
 
 # Data import
 jsonl-import = ["grafeo-core/jsonl-import"]  # JSON Lines file import
@@ -105,6 +105,7 @@ vector-index = ["grafeo-core/vector-index"]  # HNSW vector index for k-NN search
 text-index = ["grafeo-core/text-index"]  # BM25 inverted index for full-text search
 hybrid-search = ["grafeo-core/hybrid-search", "text-index", "vector-index"]  # Combined text + vector search
 cdc = []  # Change data capture with history API
+spatial = ["grafeo-core/spatial"]  # Point functions: point(), distance(), withinBBox()
 metrics = []  # Lock-free query, transaction, and session metrics
 embed = ["ort", "tokenizers", "hf-hub"]  # ONNX embedding generation (opt-in, adds ~17MB)
 tracing = ["dep:tracing", "grafeo-common/tracing", "grafeo-storage?/tracing"]  # Observability spans and events
@@ -118,6 +119,8 @@ testing-statement-injection = ["grafeo-common/testing-statement-injection", "gra
 testing-warning-probe = ["grafeo-common/testing-warning-probe"]  # `Session::set_warning_probe`, which raises the 01Z99 notice at translation or at run time for the warning channel's tests
 testing-deadline-probe = ["grafeo-core/testing-deadline-probe", "grafeo-adapters/testing-deadline-probe"]  # Test only: a deadline that passes after N clock reads in procedures and paths
 testing-plan-cache = []  # Test only: `GrafeoDB::hold_plan_puts`, which pauses a statement between its planning and its plan-cache put
+testing-residency = ["grafeo-core/testing-residency"]  # Test only (#713): the residency seams of the row-group store and `GrafeoDB::active_section_chunks`; in no default and no profile
+testing-reclaim = ["grafeo-core/testing-reclaim"]  # Test only (#660): `GrafeoDB::reclaim_counts` and `rows_held`; in no default and no profile
 
 [lints]
 workspace = true
@@ -153,7 +156,7 @@ harness = false
 [[bench]]
 name = "work_per_query"
 harness = false
-required-features = ["gql", "cypher", "sql-pgq", "algos"]
+required-features = ["gql", "cypher", "sql-pgq", "algos", "wal"]
 
 [[bench]]
 name = "algorithms_bench"

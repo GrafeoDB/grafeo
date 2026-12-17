@@ -440,7 +440,11 @@ impl PyGrafeoDB {
 
     /// Warns of what the open found, each a `UserWarning` led by its code, which a build
     /// without a log would otherwise not tell (see `GrafeoDB::open_warnings`):
-    /// MEMORY_LIMIT_PASSED for data past the memory limit, MEMORY_DETECTION_FALLBACK, and
+    /// MEMORY_LIMIT_PASSED when what the open holds (a log it replayed, not data it left in the
+    /// file) passes the memory limit, MEMORY_DETECTION_FALLBACK,
+    /// DELETED_EDGES_LEFT_OUT for deleted edges a file of 0.6.3 or earlier held in part,
+    /// DAMAGED_STATISTICS for damaged counts or value ranges (the data is whole),
+    /// UNREADABLE_CURSOR for a cursor of the WAL a salvaging open could not read, and
     /// GRAPH_TYPE_NOT_BOUND for the types whose rules no longer reach graphs not bound to their
     /// graph type (also for an open the engine does not list them for).
     fn warning_of_open(self, py: Python<'_>) -> PyResult<Self> {
@@ -623,8 +627,8 @@ impl PyGrafeoDB {
     /// memory_limit is how many bytes the database may hold: by default 75%
     /// of the memory the process may use (a container's limit included).
     /// A write past it raises GrafeoError GRAFEO-S001 and changes nothing;
-    /// reads keep working. A file opened over it opens, reads, and warns
-    /// with MEMORY_LIMIT_PASSED. A database file stores an explicit limit.
+    /// reads keep working. An open that holds more (a log it replayed)
+    /// opens, reads, and warns with MEMORY_LIMIT_PASSED. A database file stores an explicit limit.
     ///
     /// query_memory_limit is how many bytes one statement's sorts, joins and
     /// aggregates may hold, never more than memory_limit (its default). Past
@@ -2739,6 +2743,9 @@ impl PyGrafeoDB {
     ///         ({"city": "Berlin"}) and operators ({"rank": {"$gt": 19}}).
     ///         Both the text and the vector search keep only matching
     ///         nodes before fusion, so up to k matching nodes come back.
+    ///     ef: Search beam width of the vector half, as for vector_search()
+    ///         (default: the index's). Higher = better recall, slower. The
+    ///         text half has none.
     ///
     /// Returns:
     ///     List of (node_id, score) tuples sorted by fused score
@@ -2752,7 +2759,7 @@ impl PyGrafeoDB {
     ///                                query_vector=[1.0, 0.0, 0.0],
     ///                                filters={"city": "Berlin"})
     #[cfg(feature = "hybrid-search")]
-    #[pyo3(signature = (label, text_property, vector_property, query_text, k, query_vector=None, fusion=None, weights=None, rrf_k=None, filters=None))]
+    #[pyo3(signature = (label, text_property, vector_property, query_text, k, query_vector=None, fusion=None, weights=None, rrf_k=None, filters=None, *, ef=None))]
     #[allow(clippy::too_many_arguments)]
     fn hybrid_search(
         &self,
@@ -2766,6 +2773,7 @@ impl PyGrafeoDB {
         weights: Option<Vec<f64>>,
         rrf_k: Option<usize>,
         filters: Option<&Bound<'_, pyo3::types::PyDict>>,
+        ef: Option<usize>,
         py: Python<'_>,
     ) -> PyResult<Vec<(u64, f64)>> {
         let filter_map = Self::convert_filters(filters)?;
@@ -2780,16 +2788,20 @@ impl PyGrafeoDB {
             _ => rrf_k.map(|k_val| grafeo_core::index::text::FusionMethod::Rrf { k: k_val }),
         };
 
+        let mut options = grafeo_engine::database::HybridSearchOptions::new();
+        options.query_vector = query_vector.as_deref();
+        options.ef = ef;
+        options.fusion = fusion_method;
+        options.filters = filter_map.as_ref();
+
         let results = self.released(py, |db| {
-            Ok(db.hybrid_search(
+            Ok(db.hybrid_search_with(
                 label,
                 text_property,
                 vector_property,
                 query_text,
-                query_vector.as_deref(),
                 k,
-                fusion_method,
-                filter_map.as_ref(),
+                &options,
             )?)
         })?;
         Ok(results
@@ -3130,9 +3142,11 @@ impl PyGrafeoDB {
     ///
     /// Returns:
     ///     dict with keys: total_bytes, limit_bytes (the memory limit),
-    ///     query_limit_bytes (what one statement may hold), store, indexes,
-    ///     mvcc, caches, string_pool, buffer_manager, rdf, cdc and spill
-    ///     (each a nested dict; spill's limit_bytes is None for no limit)
+    ///     query_limit_bytes (what one statement may hold),
+    ///     reclaim_limit_bytes (what deleted rows may hold before a commit
+    ///     reclaims them), store, indexes, mvcc, caches, string_pool,
+    ///     buffer_manager, rdf, cdc and spill (each a nested dict; spill's
+    ///     limit_bytes is None for no limit)
     ///
     /// Example:
     ///     usage = db.memory_usage()
@@ -3145,158 +3159,12 @@ impl PyGrafeoDB {
     /// storage engine and may change in any release. See <https://grafeo.dev/stability/>.
     fn memory_usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let db = self.inner.read()?;
-        let usage = db.memory_usage();
-
-        let store = pyo3::types::PyDict::new(py);
-        store.set_item("total_bytes", usage.store.total_bytes)?;
-        store.set_item("nodes_bytes", usage.store.nodes_bytes)?;
-        store.set_item("edges_bytes", usage.store.edges_bytes)?;
-        store.set_item("node_properties_bytes", usage.store.node_properties_bytes)?;
-        store.set_item("edge_properties_bytes", usage.store.edge_properties_bytes)?;
-        store.set_item("property_column_count", usage.store.property_column_count)?;
-
-        let indexes = pyo3::types::PyDict::new(py);
-        indexes.set_item("total_bytes", usage.indexes.total_bytes)?;
-        indexes.set_item(
-            "forward_adjacency_bytes",
-            usage.indexes.forward_adjacency_bytes,
-        )?;
-        indexes.set_item(
-            "backward_adjacency_bytes",
-            usage.indexes.backward_adjacency_bytes,
-        )?;
-        indexes.set_item("label_index_bytes", usage.indexes.label_index_bytes)?;
-        indexes.set_item("node_labels_bytes", usage.indexes.node_labels_bytes)?;
-        indexes.set_item("property_index_bytes", usage.indexes.property_index_bytes)?;
-
-        let vec_idxs = pyo3::types::PyList::empty(py);
-        for vi in &usage.indexes.vector_indexes {
-            let d = pyo3::types::PyDict::new(py);
-            d.set_item("name", &vi.name)?;
-            d.set_item("bytes", vi.bytes)?;
-            d.set_item("item_count", vi.item_count)?;
-            vec_idxs.append(d)?;
-        }
-        indexes.set_item("vector_indexes", vec_idxs)?;
-
-        let txt_idxs = pyo3::types::PyList::empty(py);
-        for ti in &usage.indexes.text_indexes {
-            let d = pyo3::types::PyDict::new(py);
-            d.set_item("name", &ti.name)?;
-            d.set_item("bytes", ti.bytes)?;
-            d.set_item("item_count", ti.item_count)?;
-            txt_idxs.append(d)?;
-        }
-        indexes.set_item("text_indexes", txt_idxs)?;
-
-        let mvcc = pyo3::types::PyDict::new(py);
-        mvcc.set_item("total_bytes", usage.mvcc.total_bytes)?;
-        mvcc.set_item(
-            "node_version_chains_bytes",
-            usage.mvcc.node_version_chains_bytes,
-        )?;
-        mvcc.set_item(
-            "edge_version_chains_bytes",
-            usage.mvcc.edge_version_chains_bytes,
-        )?;
-        mvcc.set_item("average_chain_depth", usage.mvcc.average_chain_depth)?;
-        mvcc.set_item("max_chain_depth", usage.mvcc.max_chain_depth)?;
-
-        let caches = pyo3::types::PyDict::new(py);
-        caches.set_item("total_bytes", usage.caches.total_bytes)?;
-        caches.set_item(
-            "parsed_plan_cache_bytes",
-            usage.caches.parsed_plan_cache_bytes,
-        )?;
-        caches.set_item(
-            "optimized_plan_cache_bytes",
-            usage.caches.optimized_plan_cache_bytes,
-        )?;
-        caches.set_item("cached_plan_count", usage.caches.cached_plan_count)?;
-        caches.set_item(
-            "plan_cache_limit_bytes",
-            usage.caches.plan_cache_limit_bytes,
-        )?;
-        caches.set_item(
-            "session_plan_cache_bytes",
-            usage.caches.session_plan_cache_bytes,
-        )?;
-
-        let string_pool = pyo3::types::PyDict::new(py);
-        string_pool.set_item("total_bytes", usage.string_pool.total_bytes)?;
-        string_pool.set_item(
-            "label_registry_bytes",
-            usage.string_pool.label_registry_bytes,
-        )?;
-        string_pool.set_item(
-            "edge_type_registry_bytes",
-            usage.string_pool.edge_type_registry_bytes,
-        )?;
-        string_pool.set_item("label_count", usage.string_pool.label_count)?;
-        string_pool.set_item("edge_type_count", usage.string_pool.edge_type_count)?;
-
-        let buffer_mgr = pyo3::types::PyDict::new(py);
-        buffer_mgr.set_item("budget_bytes", usage.buffer_manager.budget_bytes)?;
-        buffer_mgr.set_item("allocated_bytes", usage.buffer_manager.allocated_bytes)?;
-        buffer_mgr.set_item(
-            "graph_storage_bytes",
-            usage.buffer_manager.graph_storage_bytes,
-        )?;
-        buffer_mgr.set_item(
-            "index_buffers_bytes",
-            usage.buffer_manager.index_buffers_bytes,
-        )?;
-        buffer_mgr.set_item(
-            "execution_buffers_bytes",
-            usage.buffer_manager.execution_buffers_bytes,
-        )?;
-        buffer_mgr.set_item(
-            "spill_staging_bytes",
-            usage.buffer_manager.spill_staging_bytes,
-        )?;
-
-        buffer_mgr.set_item("hard_limit_bytes", usage.buffer_manager.hard_limit_bytes)?;
-
-        let rdf = pyo3::types::PyDict::new(py);
-        rdf.set_item("total_bytes", usage.rdf.total_bytes)?;
-        rdf.set_item("triple_count", usage.rdf.triple_count)?;
-        rdf.set_item(
-            "triples_and_indexes_bytes",
-            usage.rdf.triples_and_indexes_bytes,
-        )?;
-        rdf.set_item("term_dictionary_bytes", usage.rdf.term_dictionary_bytes)?;
-        rdf.set_item("ring_index_bytes", usage.rdf.ring_index_bytes)?;
-        rdf.set_item("named_graph_count", usage.rdf.named_graph_count)?;
-
-        let cdc = pyo3::types::PyDict::new(py);
-        cdc.set_item("total_bytes", usage.cdc.total_bytes)?;
-        cdc.set_item("entity_count", usage.cdc.entity_count)?;
-        cdc.set_item("event_count", usage.cdc.event_count)?;
-        cdc.set_item("granted_bytes", usage.cdc.granted_bytes)?;
-        cdc.set_item("limit_bytes", usage.cdc.limit_bytes)?;
-
-        let spill = pyo3::types::PyDict::new(py);
-        spill.set_item("total_bytes", usage.spill.total_bytes)?;
-        spill.set_item("limit_bytes", usage.spill.limit_bytes)?;
-        spill.set_item("sort_bytes", usage.spill.sort_bytes)?;
-        spill.set_item("aggregate_bytes", usage.spill.aggregate_bytes)?;
-        spill.set_item("vector_column_bytes", usage.spill.vector_column_bytes)?;
-
-        let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("total_bytes", usage.total_bytes)?;
-        dict.set_item("limit_bytes", usage.limit_bytes)?;
-        dict.set_item("query_limit_bytes", usage.query_limit_bytes)?;
-        dict.set_item("store", store)?;
-        dict.set_item("indexes", indexes)?;
-        dict.set_item("mvcc", mvcc)?;
-        dict.set_item("caches", caches)?;
-        dict.set_item("string_pool", string_pool)?;
-        dict.set_item("buffer_manager", buffer_mgr)?;
-        dict.set_item("rdf", rdf)?;
-        dict.set_item("cdc", cdc)?;
-        dict.set_item("spill", spill)?;
-
-        Ok(dict.into())
+        let usage = grafeo_bindings_common::json::memory_usage_to_json(&db.memory_usage())
+            .map_err(|error| PyGrafeoError::database(error.to_string()))?;
+        Ok(py
+            .import("json")?
+            .call_method1("loads", (usage.to_string(),))?
+            .unbind())
     }
 
     /// Returns runtime metrics as a dict.
@@ -3451,6 +3319,9 @@ impl PyGrafeoDB {
     }
 
     /// Validates database integrity.
+    ///
+    /// Reads and checks all graph data of the database file, also what no query has
+    /// read since the open.
     ///
     /// Returns:
     ///     list of error dicts (empty = valid). Each error has keys:
@@ -4400,6 +4271,12 @@ impl PyGrafeoDB {
     /// database: a reopen has it on. An in-memory database keeps it while it
     /// is open.
     ///
+    /// While the setting is stored on, the database keeps its WAL for the
+    /// durable change feed, which only the Rust API reads in 0.6.4, up to
+    /// ``wal_retention_limit`` (1 GiB by default): ``<path>.wal`` stays after
+    /// ``close()``. ``disable_cdc()`` releases that WAL at the next
+    /// checkpoint.
+    ///
     /// Existing sessions are not affected. Raises when the setting cannot be
     /// stored (a read-only open, a failed checkpoint); it stays as it was.
     #[cfg(feature = "cdc")]
@@ -4408,7 +4285,8 @@ impl PyGrafeoDB {
     }
 
     /// Disable CDC for all future sessions, and store the setting with the
-    /// database: a reopen has it off.
+    /// database: a reopen has it off. The WAL kept for the change feed is
+    /// released at the next checkpoint.
     ///
     /// Existing sessions are not affected. Raises when the setting cannot be
     /// stored (a read-only open, a failed checkpoint); it stays as it was.
@@ -4801,28 +4679,38 @@ impl PyTransaction {
         self.committed || self.rolled_back || self.commit_failed
     }
 
-    /// Executes a query in the given language within this transaction.
+    /// Executes a query in the given language within this transaction, for at
+    /// most `timeout` seconds (`None`: the database's query timeout).
     fn execute_language_impl(
         &self,
         py: Python<'_>,
         language: &str,
         query: &str,
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
+        timeout: Option<f64>,
     ) -> PyResult<PyQueryResult> {
-        self.db.check()?;
+        let database_timeout = self.db.read()?.config().query_timeout();
         if self.ended() {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Cannot execute on completed transaction",
             ));
         }
 
+        let timeout = match timeout {
+            Some(seconds) => timeout_seconds(seconds, "timeout").transpose()?,
+            None => database_timeout,
+        };
         let params = crate::direct::params(params)?;
         let session = &self.session;
         let result = without_gil(py, || {
-            let session_guard = session.lock();
+            let mut session_guard = session.lock();
             session_guard
-                .as_ref()
-                .map(|session| crate::direct::run(session, language, query, params))
+                .as_mut()
+                .map(|session| {
+                    // Each query sets its own: the session outlives it.
+                    session.set_query_timeout(timeout);
+                    crate::direct::run(session, language, query, params)
+                })
                 .transpose()
         })?;
         let result = result.ok_or_else(|| {
@@ -5032,14 +4920,19 @@ impl PyTransaction {
     ///
     /// All queries executed through this method see the same snapshot
     /// and their changes are isolated until commit.
-    #[pyo3(signature = (query, params=None))]
+    ///
+    /// timeout is how many seconds this query may run, in place of the
+    /// database's query_timeout; math.inf runs it without a limit, and None
+    /// (the default) keeps the database's.
+    #[pyo3(signature = (query, params=None, *, timeout=None))]
     fn execute(
         &self,
         query: &str,
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
+        timeout: Option<f64>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "gql", query, params)
+        self.execute_language_impl(py, "gql", query, params, timeout)
     }
 
     /// Execute a Cypher query within this transaction.
@@ -5051,7 +4944,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "cypher", query, params)
+        self.execute_language_impl(py, "cypher", query, params, None)
     }
 
     /// Execute a SQL/PGQ query (SQL:2023 GRAPH_TABLE) within this transaction.
@@ -5063,7 +4956,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "sql", query, params)
+        self.execute_language_impl(py, "sql", query, params, None)
     }
 
     /// Execute a Gremlin query within this transaction.
@@ -5078,7 +4971,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "gremlin", query, params)
+        self.execute_language_impl(py, "gremlin", query, params, None)
     }
 
     /// Execute a GraphQL query within this transaction.
@@ -5093,7 +4986,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "graphql", query, params)
+        self.execute_language_impl(py, "graphql", query, params, None)
     }
 
     /// Execute a SPARQL query within this transaction.
@@ -5115,7 +5008,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, "sparql", query, params)
+        self.execute_language_impl(py, "sparql", query, params, None)
     }
 
     /// Execute a query in a named language (e.g. `"graphql-rdf"`).
@@ -5127,7 +5020,7 @@ impl PyTransaction {
         params: Option<&Bound<'_, pyo3::types::PyDict>>,
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
-        self.execute_language_impl(py, language, query, params)
+        self.execute_language_impl(py, language, query, params, None)
     }
 
     /// Check if transaction is active.

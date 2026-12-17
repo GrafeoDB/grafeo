@@ -400,19 +400,8 @@ pub(crate) fn build_compatible_join(
     join_type: PhysicalJoinType,
     residual: Option<Box<dyn grafeo_core::execution::operators::JoinCondition>>,
 ) -> (Box<dyn Operator>, Vec<String>, Vec<LogicalType>) {
-    let mut probe_keys = Vec::new();
-    let mut build_keys = Vec::new();
-    let mut pairs = Vec::new();
-    for (right_index, name) in right_columns.iter().enumerate() {
-        if let Some(left_index) = left_columns.iter().position(|c| c == name) {
-            if loose.contains(name) {
-                pairs.push((left_index, right_index));
-            } else {
-                probe_keys.push(left_index);
-                build_keys.push(right_index);
-            }
-        }
-    }
+    let (probe_keys, build_keys, pairs) =
+        find_compatible_join_keys(left_columns, right_columns, loose);
     let mut join_schema = left_types.to_vec();
     join_schema.extend(right_types.iter().cloned());
     let condition = grafeo_core::execution::operators::CompatibleCondition::new(pairs, residual);
@@ -457,6 +446,65 @@ pub(crate) fn build_compatible_join(
         output_types.clone(),
     ));
     (operator, output_columns, output_types)
+}
+
+/// The shared columns of a compatible join: the keys of each side, and the
+/// (left, right) pairs of the columns in `loose`, which it checks per pair.
+#[cfg(feature = "triple-store")]
+fn find_compatible_join_keys(
+    left: &[String],
+    right: &[String],
+    loose: &[String],
+) -> (Vec<usize>, Vec<usize>, Vec<(usize, usize)>) {
+    let (probe, build) = find_shared_join_keys(left, right);
+    let (pairs, keys): (Vec<_>, Vec<_>) = probe
+        .into_iter()
+        .zip(build)
+        .partition(|&(column, _)| loose.contains(&left[column]));
+    let (probe_keys, build_keys) = keys.into_iter().unzip();
+    (probe_keys, build_keys, pairs)
+}
+
+/// Builds SPARQL's MINUS where the shared variables in `loose` may be unbound
+/// on a side (SPARQL 1.1 sec 18.5): a right row removes a left row when they
+/// agree on the shared variables both bind and, with `shared` given, both bind
+/// one of its variables.
+#[cfg(feature = "triple-store")]
+pub(crate) fn build_compatible_anti_join(
+    left: Box<dyn Operator>,
+    right: Box<dyn Operator>,
+    left_columns: &[String],
+    right_columns: &[String],
+    schema: Vec<LogicalType>,
+    loose: &[String],
+    shared: Option<&[String]>,
+) -> Box<dyn Operator> {
+    use grafeo_core::execution::operators::{
+        BothBindCondition, CompatibleCondition, JoinCondition,
+    };
+
+    let (probe_keys, build_keys, pairs) =
+        find_compatible_join_keys(left_columns, right_columns, loose);
+    // A key is bound on both sides: with a variable of the pattern among them
+    // every pair shares one.
+    let share_one = shared
+        .filter(|shared| shared.iter().all(|name| loose.contains(name)))
+        .map(|shared| {
+            let pairs = pairs.iter().copied();
+            let pairs = pairs.filter(|&(column, _)| shared.contains(&left_columns[column]));
+            Box::new(BothBindCondition::new(pairs.collect())) as Box<dyn JoinCondition>
+        });
+    Box::new(
+        HashJoinOperator::new(
+            left,
+            right,
+            probe_keys,
+            build_keys,
+            PhysicalJoinType::Anti,
+            schema,
+        )
+        .with_residual(Box::new(CompatibleCondition::new(pairs, share_one))),
+    )
 }
 
 /// Finds shared variable names between two column lists and returns
@@ -868,6 +916,7 @@ fn binary_op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::Like => "LIKE",
         BinaryOp::Regex => "=~",
         BinaryOp::Pow => "^",
+        BinaryOp::SameElement => "=",
     }
 }
 

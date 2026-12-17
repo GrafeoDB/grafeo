@@ -731,7 +731,7 @@ impl QueryProcessor {
                     elapsed_ms,
                     &grafeo_common::work::take(),
                 )
-                .with_warnings(planner.warnings().raised()));
+                .with_warnings(&planner.warnings()));
             }
 
             let mut physical_plan = planner.plan(&optimized_plan)?;
@@ -774,8 +774,15 @@ impl QueryProcessor {
             #[cfg(all(feature = "graphql", feature = "triple-store"))]
             QueryLanguage::GraphQLRdf => {
                 use crate::query::translators::graphql_rdf;
-                // Default namespace for GraphQL-RDF queries
-                graphql_rdf::translate(query, "http://example.org/", &ParseLimits::default())
+                let store = self.rdf_store.as_ref().ok_or_else(|| {
+                    Error::Internal("RDF store not configured for this processor".to_string())
+                })?;
+                // The newest committed state, as this processor runs the query.
+                let view = grafeo_core::graph::rdf::RdfView::latest(
+                    grafeo_core::graph::rdf::LatestUse::Test,
+                );
+                let names = graphql_rdf::StoreNames::new(store, &view);
+                graphql_rdf::translate(query, &names, &ParseLimits::default())
             }
             // Only a build with a property graph language has other ones.
             #[cfg(lpg_language)]
@@ -1227,7 +1234,7 @@ pub(crate) fn refuse_deep_params(
 /// Whether `plan` still names a parameter no value fills (an `EXPLAIN` given no values):
 /// substituting no values fails exactly then, by the one walk that fills them. `EXPLAIN` asks
 /// it, in the languages that answer `EXPLAIN` (see the session's `explain_or_profile`).
-#[cfg(any(feature = "gql", feature = "gremlin"))]
+#[cfg(any(feature = "gql", feature = "gremlin", feature = "graphql"))]
 #[must_use]
 pub(crate) fn has_unresolved_parameters(plan: &LogicalPlan) -> bool {
     substitute_params(&mut plan.clone(), &QueryParams::new()).is_err()
@@ -1427,6 +1434,9 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &Substitution<'_>) -
         LogicalOperator::Distinct(distinct) => {
             substitute_in_operator(&mut distinct.input, params)?;
         }
+        LogicalOperator::Eager(eager) => {
+            substitute_in_operator(&mut eager.input, params)?;
+        }
         LogicalOperator::CreateNode(create) => {
             for (_, expr) in &mut create.properties {
                 substitute_in_expression(expr, params)?;
@@ -1449,10 +1459,7 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &Substitution<'_>) -
                 substitute_in_operator(input, params)?;
             }
         }
-        LogicalOperator::DeleteNode(delete) => {
-            substitute_in_operator(&mut delete.input, params)?;
-        }
-        LogicalOperator::DeleteEdge(delete) => {
+        LogicalOperator::Delete(delete) => {
             substitute_in_operator(&mut delete.input, params)?;
         }
         LogicalOperator::SetProperty(set) => {
@@ -1646,6 +1653,14 @@ fn substitute_in_expression(expr: &mut LogicalExpression, params: &Substitution<
     match expr {
         LogicalExpression::Parameter(name) => {
             if let Some(value) = params.values.get(name) {
+                // A node or edge reference is made inside a query and never
+                // leaves one: a caller passes the id instead (`id(n) = $id`).
+                if value.holds_reference() {
+                    return Err(Error::InvalidValue(format!(
+                        "parameter ${name}: a node or edge reference is no parameter value; \
+                         pass its id and match it with id()"
+                    )));
+                }
                 *expr = LogicalExpression::Literal(value.clone());
             } else if let Some(missing) = &params.missing {
                 missing.borrow_mut().push(name.clone());
@@ -1819,7 +1834,7 @@ mod tests {
             &["A", "B"],
             [("name", Value::from("ab")), ("k", Value::Int64(1))],
         );
-        store.create_label_index("A", "k");
+        store.create_label_index("A", "k").unwrap();
         let processor = QueryProcessor::for_lpg(Arc::clone(&store));
         let query = "MATCH (n:A|B) WHERE n.k = 1 RETURN n.name AS name";
         let names = |result: QueryResult| -> Vec<String> {

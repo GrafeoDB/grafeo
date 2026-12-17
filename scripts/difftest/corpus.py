@@ -15,6 +15,8 @@ start a new section.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from dataclasses import dataclass
 
 GQL = ("gql",)
@@ -24,7 +26,9 @@ BOTH = ("gql", "cypher")
 SQL = ("sql",)
 # SPARQL, on the RDF fixtures
 SPARQL = ("sparql",)
-LANGUAGES = frozenset(BOTH + SQL + SPARQL)
+# Gremlin, for its own cases
+GREMLIN = ("gremlin",)
+LANGUAGES = frozenset(BOTH + SQL + SPARQL + GREMLIN)
 
 
 @dataclass(frozen=True)
@@ -96,7 +100,7 @@ def empty(grafeo):
 
 
 def writes(grafeo):
-    """An empty database for the cases that write (sections BR, BS, BU, ES, EU, EV and FA),
+    """An empty database for the cases that write (sections BR, BS, BU, ES, EU, EV, FA and FU),
     which no other case reads."""
     return grafeo.GrafeoDB()
 
@@ -444,7 +448,7 @@ def rdf_complex_paths(grafeo):
 
 WRITE_FIXTURES = {
     "rdf_graphs_writes": {"DZ"},
-    "writes": {"BR", "BS", "BU", "CT", "DB", "ES", "EU", "EV", "FA"},
+    "writes": {"BR", "BS", "BU", "CT", "DB", "ES", "EU", "EV", "FA", "FU", "FV", "FX"},
     "rdf_writes": {"DD"},
     "merges": {"CC"},
     "leads": {"CF"},
@@ -466,6 +470,8 @@ WRITE_FIXTURES = {
     "listed_type": {"EP"},
     # A graph created, filled and replaced in one session
     "graph_replace": {"EQ"},
+    # Writes of a node, an edge or a path to a property (0.6.3 stored ids)
+    "element_writes": {"FS"},
 }
 
 
@@ -646,6 +652,41 @@ def rdf_path_budget(grafeo):
     return db
 
 
+def cycle_triples():
+    """30 persons with an id each and up to four KNOWS links out of each, for the
+    cycles of graph-bench's SPARQL twins, where each KNOWS step is `(v:KNOWS|^v:KNOWS)`."""
+    triples = []
+    for i in range(30):
+        triples.append(f'v:p{i} a v:Person ; v:id "p{i}" .')
+        for k in range(4):
+            j = (i * 7 + k * 13 + 3) % 30
+            if j != i:
+                triples.append(f"v:p{i} v:KNOWS v:p{j} .")
+    return " ".join(triples)
+
+
+def rdf_cycles(grafeo):
+    """The cycle triples (see `cycle_triples`) in the default graph."""
+    db = grafeo.GrafeoDB()
+    db.execute_sparql(
+        "PREFIX v: <http://graph-bench.example/v/> INSERT DATA { "
+        + cycle_triples()
+        + " }"
+    )
+    return db
+
+
+def rdf_cycles_in_a_graph(grafeo):
+    """The cycle triples (see `cycle_triples`) in the named graph `<urn:g>` only."""
+    db = grafeo.GrafeoDB()
+    db.execute_sparql(
+        "PREFIX v: <http://graph-bench.example/v/> INSERT DATA { GRAPH <urn:g> { "
+        + cycle_triples()
+        + " } }"
+    )
+    return db
+
+
 def rdf_sort_limit(grafeo):
     """20,000 subjects with one integer each, in descending order, under a per-query memory
     limit of 1 MiB: the pattern fits, a full sort of it does not. Loaded in statements of
@@ -657,6 +698,17 @@ def rdf_sort_limit(grafeo):
         )
         db.execute_sparql(f"INSERT DATA {{ {triples} }}")
     return db
+
+
+# Where the file fixtures write; the run removes it once their databases are closed.
+SCRATCH = tempfile.TemporaryDirectory(prefix="difftest-")
+
+
+def sort_spill(grafeo):
+    """An empty file database under a per-query memory limit of 1 MiB, so a sort past it
+    spills (an in-memory database spills nothing)."""
+    path = os.path.join(SCRATCH.name, "sort.grafeo")
+    return grafeo.GrafeoDB(path, query_memory_limit=1 << 20)
 
 
 def index_graphs(grafeo):
@@ -763,10 +815,14 @@ FIXTURES = {
     "path_budget": path_budget,
     "rdf_path_budget": rdf_path_budget,
     "rdf_sort_limit": rdf_sort_limit,
+    "rdf_cycles": rdf_cycles,
+    "rdf_cycles_in_a_graph": rdf_cycles_in_a_graph,
+    "sort_spill": sort_spill,
     "index_graphs": index_graphs,
     "listed_type": listed_type,
     "string_id_square": string_id_square,
     "graph_replace": empty,
+    "element_writes": social,
 }
 
 CASES: list[Case] = []
@@ -1867,8 +1923,8 @@ ordered("BK9", "CALL grafeo.bfs(0 + 0) YIELD node_id, depth RETURN node_id, dept
 #     property of a null entity or a property the entity does not have was left out, so
 #     the list was shorter (BM1 `[]`, BM2 `[35]`, BM5 read the node at the wrong position),
 #     `[p.w] = []` matched (BM3), the map lost the key (BM4 `{age: 35}`) and IN was false
-#     instead of unknown (BM6). A questioned edge without a match is still left out of
-#     its path (BM7, unchanged)
+#     instead of unknown (BM6). The path without its questioned edge is the path of the
+#     rest (BM7, beside the one with it since 0.6.4, see FV)
 for case_id, query, languages in [
     ("BM1", "MATCH (p:Person {name: 'Vincent'}) OPTIONAL MATCH (p)-[r:LIVES_IN]->(c:City) RETURN [c.name, r.years] AS l, size([c.name, r.years]) AS s", BOTH),
     ("BM2", "MATCH (p:Person {name: 'Jules'}) RETURN [p.w, p.age] AS l, [p.w, p.age][1] AS second", BOTH),
@@ -2155,7 +2211,10 @@ for case_id, query in [
 #     node the pattern does not connect is not reused (CC5, CC6: a second Gus), and a node
 #     MERGE's SET n = {...} replaces the properties (CC7). Cypher reads arrows both ways as
 #     either direction (CC8), refuses CREATE without a type (CC9), and binds IN tighter than
-#     = (CC10). The cases write, in order, on a database of their own (fixture `merges`).
+#     = (CC10). A MERGE of a lone node bound before is refused (CC11; it matched every node).
+#     An ON MATCH or ON CREATE item reads the merged node's own property (CC12, CC13; it
+#     wrote null).
+#     The cases write, in order, on a database of their own (fixture `merges`).
 for case_id, query, languages in [
     ("CC1", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) MERGE (a)-[:S]->(b)-[:T]->(n:N {id: 3}) RETURN n.id AS id", CYPHER),
     ("CC2", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) MERGE (a)-[:S]->(b)-[:T]->(n:N {id: 3}) RETURN n.id AS id", CYPHER),
@@ -2167,6 +2226,9 @@ for case_id, query, languages in [
     ("CC8", "MATCH (g:Person {name: 'Gus'})<-[:KNOWS]->(b) RETURN b.name AS b", CYPHER),
     ("CC9", "CREATE (a)-[]->(b)", CYPHER),
     ("CC10", "RETURN 1 = 2 IN [false] AS v", CYPHER),
+    ("CC11", "MERGE (m) MERGE (m) RETURN count(*) AS c", BOTH),
+    ("CC12", "MERGE (a:Person {name: 'Alix'}) ON MATCH SET a.seen = a.name RETURN a.seen AS s", BOTH),
+    ("CC13", "UNWIND [1] AS i MERGE (n:Y {id: 4}) ON CREATE SET n.copy = n.id RETURN n.copy AS c", BOTH),
 ]:
     case(case_id, query, languages, "merges")
 
@@ -2523,6 +2585,9 @@ for case_id, query in [
 ]:
     case(case_id, RDF_PREFIXES + query, SPARQL, "rdf")
 ordered("DC25", RDF_PREFIXES + "SELECT ?n WHERE { ?s ex:name ?n } ORDER BY DESC(?n) LIMIT 2 OFFSET 1", SPARQL, "rdf")
+# DC26, DC27: a CONSTRUCT orders, groups and cuts its solutions before its template (0.6.4)
+ordered("DC26", RDF_PREFIXES + "CONSTRUCT { ?s ex:called ?n } WHERE { ?s ex:name ?n } ORDER BY DESC(?n) LIMIT 2 OFFSET 1", SPARQL, "rdf")
+case("DC27", RDF_PREFIXES + "CONSTRUCT { ?s ex:many true } WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 3)", SPARQL, "rdf")
 
 # DD: SPARQL writes keep and remove exact terms (#464): a typed literal is removed only by
 #     itself (01 and 1 are two terms), a tagged one only with its tag (the reads are
@@ -3738,7 +3803,10 @@ for case_id, query in [
 
 # ER: a node or edge in a value an expression builds is the node or edge (0.6.4); in 0.6.3 these
 #     gave its id: a list comprehension's items, indexed and unwound (ER1 to ER3), a CASE (ER4),
-#     coalesce (ER5), the item `+` adds to a list (ER6) and what reduce collects (ER7)
+#     coalesce (ER5), the item `+` adds to a list (ER6) and what reduce collects (ER7); and with
+#     GQL's list concatenation `||`, a list of nodes (ER8), a list of mixed items (ER9), a chain
+#     (ER10), joins nested on both sides (ER11) and a side of mixed items (ER12); a node joined to
+#     a string with `||` is refused (ER13)
 case("ER1", "MATCH p = (a:Person {name: 'Alix'})-[:LIVES_IN]->(c) RETURN [x IN nodes(p) | x][0] AS m")
 case("ER2", "MATCH (a:Person {name: 'Gus'}) WITH collect(a) AS l RETURN [x IN l | x] AS m")
 case("ER3", "MATCH p = (a:Person {name: 'Mia'})-[:LIVES_IN]->(c) UNWIND [x IN relationships(p) | x] AS y RETURN y")
@@ -3746,6 +3814,12 @@ case("ER4", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN CASE WHEN 
 case("ER5", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN coalesce(null, r) AS m")
 case("ER6", "MATCH p = (a:Person {name: 'Gus'})-[:LIVES_IN]->(c) RETURN nodes(p) + [a] AS m", CYPHER)
 case("ER7", "MATCH p = (a:Person {name: 'Gus'})-[:LIVES_IN]->(c) RETURN reduce(acc = [], x IN nodes(p) | acc + [x]) AS m", CYPHER)
+case("ER8", "MATCH p = (a:Person {name: 'Gus'})-[:LIVES_IN]->(c) RETURN nodes(p) || [a] AS m")
+case("ER9", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a] || [1] AS m")
+case("ER10", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a] || [1] || [r] AS m")
+case("ER11", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN ([a] || [1]) || ([2] || [r]) AS m")
+case("ER12", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [a, 1] || [c] AS m")
+case("ER13", "MATCH (a:Person {name: 'Alix'}) RETURN a || 'x' AS v")
 
 # ES: null as openCypher and GQL's three-valued logic give it (0.6.4): a quantifier over a list with
 #     a null item is null where that item could decide it (ES1 to ES4), a slice with a null bound is
@@ -3859,5 +3933,270 @@ case("FD2", "MATCH p = ALL SHORTEST (a:Person)-[:KNOWS]->{1,2}(b)-[l:LIVES_IN]->
 #     `b.id < d.id` under the intersection met 'x' and raised (0.6.4 development builds).
 case("FE1", "SELECT * FROM GRAPH_TABLE (MATCH (a:Person {n: 3})-[:KNOWS]-(b:Person)-[:FOLLOWS]-(c:Person)-[:FOLLOWS]-(d:Person)-[:KNOWS]-(a) WHERE b.id < d.id AND c.n <> 3 COLUMNS (b.id AS b, c.id AS c, d.id AS d))", SQL, "string_id_square")
 case("FE2", "MATCH (a:Person {n: 3})-[:KNOWS]-(b:Person)-[:FOLLOWS]-(c:Person)-[:FOLLOWS]-(d:Person)-[:KNOWS]-(a) WHERE b.id < d.id AND c.n <> 3 RETURN b.id AS b, c.id AS c, d.id AS d", GQL, "string_id_square")
+
+# FF: SPARQL triangles and 4-cycles through a person, in graph-bench's text: an alternative path
+#     with both ends bound is ordered as the patterns it is made of (0.6.4: it was costed as every
+#     KNOWS triple and joined last), with the same rows
+for case_id, query in [
+    ("FF1", "SELECT ?bid ?cid WHERE { VALUES ?personId { \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?cid) }"),
+    ("FF2", "SELECT (COUNT(*) AS ?triangles) WHERE { VALUES ?personId { \"p3\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?cid) }"),
+    ("FF3", "SELECT (COUNT(*) AS ?cycles) WHERE { VALUES ?personId { \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?did && ?cid != ?personId) }"),
+]:
+    case(case_id, "PREFIX v: <http://graph-bench.example/v/> " + query, SPARQL, "rdf_cycles")
+
+# FF4, FF5: the 4-cycle split in two halves at the person opposite the bound one (0.6.4): a
+#     repeated VALUES row multiplies its rows once, and a cycle in a named graph splits there too
+ordered(
+    "FF4",
+    "PREFIX v: <http://graph-bench.example/v/> SELECT ?b ?c ?d WHERE { VALUES ?personId { \"p0\" \"p0\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . } ORDER BY ?b ?c ?d",
+    SPARQL,
+    "rdf_cycles",
+)
+case(
+    "FF5",
+    "PREFIX v: <http://graph-bench.example/v/> SELECT (COUNT(*) AS ?cycles) WHERE { GRAPH <urn:g> { VALUES ?personId { \"p3\" } ?a a v:Person ; v:id ?personId ; (v:KNOWS|^v:KNOWS) ?b . ?b a v:Person ; v:id ?bid ; (v:KNOWS|^v:KNOWS) ?c . ?c a v:Person ; v:id ?cid ; (v:KNOWS|^v:KNOWS) ?d . ?d a v:Person ; v:id ?did ; (v:KNOWS|^v:KNOWS) ?a . FILTER(?bid < ?did && ?cid != ?personId) } }",
+    SPARQL,
+    "rdf_cycles_in_a_graph",
+)
+
+# FG: a LIMIT above 65,535 over a grouped or a sorted result of more than 65,535 rows returns its
+#     rows (0.6.4). FG1 guards the grouped path past 65,535 rows and counts its rows, as which
+#     groups a LIMIT keeps is not fixed. FG2, the sorted form, failed in 0.6.3.
+case("FG1", "UNWIND range(1, 100000) AS i WITH i % 90000 AS k, count(*) AS c LIMIT 70000 RETURN count(*) AS n", GQL)
+ordered("FG2", "UNWIND range(1, 200000) AS i WITH i % 100000 AS k ORDER BY k RETURN k LIMIT 70000", GQL)
+
+# FH: a sort under SKIP spills past the query memory limit and answers, as one without SKIP
+#     does (0.6.4; it failed with GRAFEO-S001, the skip kept the sort from spilling)
+ordered("FH1", "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199995", GQL, "sort_spill")
+ordered("FH2", "UNWIND range(1, 200000) AS i RETURN i ORDER BY i DESC SKIP 199990 LIMIT 5", GQL, "sort_spill")
+# FH3, FH4: SKIP over a grouping or a DISTINCT without ORDER BY runs after it in the pipeline
+#     (0.6.4); the rows it drops follow the order they come in, compared in that order here
+ordered("FH3", "UNWIND range(1, 1000) AS i RETURN i % 7 AS k, count(*) AS c SKIP 2", GQL, "sort_spill")
+ordered("FH4", "UNWIND range(1, 1000) AS i RETURN DISTINCT i % 7 AS k SKIP 2", GQL, "sort_spill")
+
+# FI: GQL's `||` of a string with a value of another kind raises 22G12 (0.6.4; 0.6.3 wrote the value
+#     as text): a number (FI1), a boolean (FI2), a temporal value (FI3), a record (FI4), a list (FI5)
+case("FI1", "MATCH (a:Person {name: 'Alix'}) RETURN a.name || a.age AS v", GQL)
+case("FI2", "RETURN 'Alix ' || true AS v", GQL)
+case("FI3", "RETURN 'on ' || date('2026-11-29') AS v", GQL)
+case("FI4", "RETURN 'Alix: ' || {city: 'Amsterdam'} AS v", GQL)
+case("FI5", "RETURN 'Alix' || [' and ', 'Gus'] AS v", GQL)
+
+# FJ: a SPARQL HAVING without a GROUP BY or an aggregate in the SELECT makes the solutions one group
+#     (18.2.4.1), kept when the HAVING holds (0.6.4; it was ignored, a row per solution): it holds
+#     (FJ1), it does not (FJ2), over no solutions (FJ3), and in a CONSTRUCT (FJ4)
+case("FJ1", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+case("FJ2", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 3)", SPARQL, "rdf")
+case("FJ3", RDF_PREFIXES + "SELECT (1 AS ?one) WHERE { ?s ex:none ?a } HAVING (COUNT(*) = 0)", SPARQL, "rdf")
+case("FJ4", RDF_PREFIXES + "CONSTRUCT { ex:people ex:many true } WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+
+# FK: a SPARQL query that groups projects only its group keys, aggregates and expressions over them
+#     (11.4, 18.2.4.1); another variable is refused (0.6.4; it answered unbound, or its column was
+#     dropped): beside a HAVING alone (FK1), beside an aggregate (FK2), beside a group key (FK3), in
+#     an expression (FK4), with SELECT * (FK5); a group key beside an aggregate still runs (FK6)
+case("FK1", RDF_PREFIXES + "SELECT ?s WHERE { ?s ex:age ?a } HAVING (COUNT(*) > 2)", SPARQL, "rdf")
+case("FK2", RDF_PREFIXES + "SELECT ?s (COUNT(*) AS ?c) WHERE { ?s ex:age ?a }", SPARQL, "rdf")
+case("FK3", RDF_PREFIXES + "SELECT ?a ?s WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK4", RDF_PREFIXES + "SELECT ?a (STR(?s) AS ?text) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK5", RDF_PREFIXES + "SELECT * WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+case("FK6", RDF_PREFIXES + "SELECT ?a (COUNT(?s) AS ?n) WHERE { ?s ex:age ?a } GROUP BY ?a", SPARQL, "rdf")
+
+# FL: Gremlin path() lists every vertex and traversed edge in order (0.6.4; it gave the last vertex):
+#     through an edge (FL1), two hops (FL2); select() applies its by() modulators to its keys in
+#     turn (0.6.4; it returned whole elements): one for every key (FL3), one per key (FL4)
+case("FL1", "g.V().has('name', 'Alix').outE('KNOWS').inV().path()", GREMLIN)
+case("FL2", "g.V().has('name', 'Alix').out('KNOWS').out('KNOWS').path()", GREMLIN)
+case("FL3", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name')", GREMLIN)
+case("FL4", "g.V().has('name', 'Alix').as('a').out('KNOWS').as('b').select('a', 'b').by('name').by('age')", GREMLIN)
+# FL5: path().by() applies its modulators to the path's elements in turn (0.6.4)
+case("FL5", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().by('name').by(label)", GREMLIN)
+# FL6 to FL8: an item of a list of nodes and edges keeps its kind after unfold() or UNWIND (0.6.4;
+#     a property read took the node or edge with the same id), also through DISTINCT and a sort (FL8):
+#     node `w` values are 100 and up, edge ones below 100
+case("FL6", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().values('w')", GREMLIN)
+case("FL7", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x RETURN x.w AS w, x.name AS name")
+ordered("FL8", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b, r] AS x WITH DISTINCT x RETURN x.w AS w ORDER BY w")
+# FL9 to FL11: a pattern starts from a node item of such a list (0.6.4; an OPTIONAL MATCH from it found
+#     nothing, a Gremlin vertex step after unfold() was refused), and an edge item where a node belongs
+#     is refused (FL10)
+ordered("FL9", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
+     "OPTIONAL MATCH (x)-[e]->(y) RETURN x.name AS x, y.name AS y ORDER BY x, y")
+case("FL10", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE type(x) = 'KNOWS' "
+     "MATCH (x)-[e]->(y) RETURN y.name AS y")
+case("FL11", "g.V().has('name', 'Alix').outE('KNOWS').inV().path().unfold().hasLabel('Person').out().values('name')", GREMLIN)
+# FL12: a node item of such a list where an edge belongs is refused (0.6.4; it matched nothing)
+case("FL12", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [a, r, b] AS x WITH x WHERE x:Person "
+     "MATCH (s)-[x]->(t) RETURN s.name AS s")
+
+# FM: SAME and ALL_DIFFERENT over element variables compare the elements: a node and an edge are two
+#     elements, also with equal ids (0.6.4; they compared the bare ids)
+case("FM1", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) "
+     "RETURN same(a, r) AS s, all_different(a, r) AS d, all_different(a, b, r) AS three, same(a, a) AS self")
+
+# FN: a pattern comprehension starts from a row's variable of unknown kind, an UNWIND item, as a
+#     MATCH does (0.6.4; it was refused as "not a node"): nodes of a collected list (FN1), the node
+#     of a mixed list a label keeps (FN2); one that holds a value is refused as a MATCH is (FN3)
+ordered("FN1", "MATCH (a:Person) WITH collect(a) AS l UNWIND l AS x "
+     "RETURN x.name AS n, size([(x)-[:LIVES_IN]->(c) | c]) AS k ORDER BY n", CYPHER)
+case("FN2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [a, r, c] AS x WITH x WHERE x:Person "
+     "RETURN [(x)-[:LIVES_IN]->(y) | y.name] AS m", CYPHER)
+case("FN3", "WITH 1 AS x RETURN [(x)<--(y) | y] AS ys", CYPHER)
+
+# FP: a value where a pattern needs a node or an edge is never read as an id (0.6.4; an integer
+#     found node or edge 0): an UNWIND list of values is refused before it runs (FP1, FP2), a value
+#     beside a node when its row is matched, as the start, the node the pattern comes back to, or
+#     an edge bound again (FP3 to FP5); a null matches nothing (FP6)
+case("FP1", "UNWIND [0] AS x MATCH (x)-->(y) RETURN y.name AS y")
+case("FP2", "UNWIND [0] AS r MATCH ()-[r]->(y) RETURN y.name AS y")
+case("FP3", "MATCH (a:Person {name: 'Alix'}) UNWIND [a, 0] AS x MATCH (x)-->(y) RETURN y.name AS y")
+case("FP4", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b) UNWIND [b, 0] AS n MATCH (m)-->(n) "
+     "RETURN m.name AS m")
+case("FP5", "MATCH (:Person {name: 'Alix'})-[r:KNOWS]->() UNWIND [r, 0] AS e MATCH ()-[e]->(m) "
+     "RETURN m.name AS m")
+case("FP6", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) UNWIND [b, null] AS n MATCH (m)-[:KNOWS]->(n) "
+     "RETURN m.name AS m")
+
+# FQ: a reserved word is a label, a relationship type, a property key and a map key as it stands
+#     (0.6.4; a syntax error before, as it needed backticks)
+case("FQ1", "MATCH (p:Person) WHERE NOT p:Match OPTIONAL MATCH (p)-[r:THEN|KNOWS]->(q) "
+     "RETURN p.name AS n, p.when AS w, q.name AS q ORDER BY n, q", CYPHER)
+case("FQ2", "RETURN {then: 1, in: [2]} AS m, {as: 3}.as AS a", CYPHER)
+
+# FS: a node or an edge that an expression gives is read as one (`w` is 100 and up for a node, below for
+#     an edge): items of a `+` or `||`, a comprehension and a CASE (FS1 to FS3), the node `reduce` picks,
+#     also as the start of a pattern (FS4, FS5), an item beside an integer equal to an id (FS6); in a
+#     list of a node and an edge each keeps its kind (FS7, FS8; 0.6.4). Its id is no value: a property
+#     refuses a node, an edge, a list of them and a path (FS9 to FS12), a null still removes it (FS13),
+#     an operator, a sign, an index and toString refuse it (FS14 to FS17), so do sum and avg (FS18, FS19),
+#     and toInteger and range give null (FS20, FS21); an item of `nodes(p)` is the node (FS22 to FS24);
+#     a list or a map of a node is none of an edge with the same id (FS25, FS26; 0.6.4)
+case("FS1", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b) RETURN [x IN [a] + [b] | x.name] AS names")
+case("FS2", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, c] | q] AS x "
+     "RETURN labels(x) AS l, x.w AS w")
+case("FS3", "MATCH (a:Person {name: 'Alix'})-[:LIVES_IN]->(c) UNWIND CASE WHEN a.age > 0 THEN [a, c] ELSE [] END AS x "
+     "RETURN x.name AS name")
+case("FS4", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) "
+     "WITH reduce(m = b, q IN [a] | CASE WHEN q.age > m.age THEN q ELSE m END) AS x RETURN x.name AS name")
+case("FS5", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) "
+     "WITH reduce(m = b, q IN [a] | CASE WHEN q.age > m.age THEN q ELSE m END) AS x "
+     "MATCH (x)-[:LIVES_IN]->(c) RETURN c.name AS city")
+case("FS6", "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) RETURN [x IN [a] + [id(b)] | x.name] AS names")
+case("FS7", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) RETURN [x IN [a] + [r] + [c] | x.w] AS ws")
+case("FS8", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [q IN [a, r, c] | q] AS x RETURN x")
+FS_PATH = "MATCH p = (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) "
+case("FS9", FS_PATH + "SET c.p = a RETURN c.p AS v", fixture="element_writes")
+case("FS10", FS_PATH + "WITH c, collect(a) AS xs SET c.p = xs RETURN c.p AS v", fixture="element_writes")
+case("FS11", FS_PATH + "SET c += {p: r} RETURN c.p AS v", fixture="element_writes")
+case("FS12", FS_PATH + "SET r.p = p RETURN r.p AS v", fixture="element_writes")
+case("FS13", FS_PATH + "OPTIONAL MATCH (c)-[:KNOWS]->(z) SET c.p = z RETURN c.p AS v", fixture="element_writes")
+case("FS14", FS_PATH + "RETURN a * 2 AS v")
+case("FS15", FS_PATH + "RETURN -r AS v")
+case("FS16", FS_PATH + "RETURN [1, 2, 3][a] AS v")
+case("FS17", FS_PATH + "RETURN toString(a) AS v")
+case("FS18", FS_PATH + "RETURN sum(a) AS v")
+case("FS19", FS_PATH + "RETURN avg(r) AS v")
+case("FS20", FS_PATH + "RETURN toInteger(a) AS v")
+case("FS21", FS_PATH + "RETURN range(0, r) AS v")
+case("FS22", FS_PATH + "RETURN nodes(p)[0] = a AS v")
+case("FS23", FS_PATH + "RETURN r IN relationships(p) AS v")
+case("FS24", FS_PATH + "RETURN labels(nodes(p)[1]) AS v")
+case("FS25", "MATCH (x), ()-[y]->() WHERE id(x) = id(y) RETURN DISTINCT [x] = [y] AS v")
+case("FS26", "MATCH (x), ()-[y]->() WHERE id(x) = id(y) RETURN DISTINCT {k: x} = {k: y} AS v")
+# FS27 to FS30: a grouped aggregate of two values skips a node, as the ungrouped one does, and the
+# groups of Gremlin's group() hold the vertices (0.6.4; both read the ids)
+case("FS27", "MATCH (a:Person) RETURN a.w > 0 AS g, covar_samp(a, a.w) AS c, corr(a, a.w) AS r")
+case("FS28", "MATCH (a:Person) RETURN covar_samp(a, a.w) AS c, corr(a, a.w) AS r")
+case("FS29", "g.V().hasLabel('Person').group().by('name')", GREMLIN)
+case("FS30", "g.V().hasLabel('Person').group().by(label)", GREMLIN)
+# FS31 and FS32: each branch of a set operation in a CALL keeps the kind of its values (0.6.4; the
+# last branch's kind read every row)
+case("FS31", "CALL { MATCH (a:Person) RETURN collect(a) AS x UNION ALL MATCH (:Person)-[r:KNOWS]->() "
+     "RETURN collect(r) AS x } UNWIND x AS y RETURN y.name AS name, y.since AS since")
+case("FS32", "CALL { MATCH (a:Person) RETURN {k: a} AS x EXCEPT MATCH (:Person)-[r:KNOWS]->() "
+     "RETURN {k: r} AS x } RETURN x.k.name AS name", GQL)
+# FS33 to FS35: RETURN sorts nodes and edges by id, as WITH does (0.6.4; it sorted their records,
+# the one with fewer properties first)
+ordered("FS33", "MATCH (a:Person) RETURN a ORDER BY a DESC LIMIT 2")
+ordered("FS34", "MATCH (a:Person {name: 'Alix'})-[r:LIVES_IN]->(c) UNWIND [r, c, a] AS x RETURN x ORDER BY x")
+ordered("FS35", "MATCH (a:Person) RETURN a AS m ORDER BY id(m) DESC")
+# FR: points (0.6.4; these functions were unknown). The undotted names run in both languages (FR1 to
+#     FR6), Cypher's dotted ones name the same functions (FR7 and FR8), and a dotted name no function
+#     has is an unknown function (FR9; it was a syntax error)
+case("FR1", "UNWIND [point({longitude: 4.9041, latitude: 52.3676}), point({longitude: 1, latitude: 2, height: 3}), "
+     "point({x: 1, y: 2}), point({x: 1, y: 2, z: 3})] AS p "
+     "RETURN p.crs AS crs, p.srid AS srid, p.x AS x, p.y AS y, p.z AS z, p.latitude AS lat, p.height AS h")
+case("FR2", "RETURN point({longitude: 4.9, latitude: 90.5}) AS p")
+case("FR3", "RETURN point({longitude: 4.9, latitudes: 52.4}) AS p")
+case("FR4", "MATCH (a:Person), (b:Person {name: 'Alix'}) "
+     "RETURN a.name AS n, distance(point({x: a.age, y: a.w}), point({x: b.age, y: b.w})) AS d")
+case("FR5", "MATCH (p:Person) RETURN p.name AS n, "
+     "withinBBox(point({x: p.age, y: 0}), point({x: 28, y: 0}), point({x: 35, y: 0})) AS inside")
+case("FR6", "RETURN distance(1, point({x: 1, y: 2})) AS d")
+case("FR7", "MATCH (a:Person), (b:Person {name: 'Alix'}) "
+     "RETURN a.name AS n, point.distance(point({x: a.age, y: a.w}), point({x: b.age, y: b.w})) AS d", CYPHER)
+case("FR8", "MATCH (p:Person) RETURN p.name AS n, "
+     "point.withinBBox(point({x: p.age, y: 0}), point({x: 28, y: 0}), point({x: 35, y: 0})) AS inside", CYPHER)
+case("FR9", "RETURN point.length(point({x: 1, y: 2})) AS d", CYPHER)
+# FR10: `x`, `y` and `z` are degrees and a height with a WGS84 number or name (0.6.4)
+case("FR10", "UNWIND [point({x: 4.9041, y: 52.3676, srid: 4326}), point({x: 1, y: 2, z: 3, crs: 'wgs-84-3d'})] AS p "
+     "RETURN p.longitude AS lon, p.latitude AS lat, p.height AS h, p = point({longitude: 4.9041, latitude: 52.3676}) AS same")
+
+# FU: the sides of a pattern union are combined by name, null where a side does not bind one
+#     (0.6.4; by position before, FU1 to FU3), `|` removes duplicates for each row before it
+#     (FU4 to FU7), what comes before a union or a repetition runs once (FU8 to FU11), and a
+#     lone node is a path of length 0 (FU12)
+case("FU1", "MATCH (x:Person) | (y:City) RETURN x.name AS x, y.name AS y", GQL)
+case("FU2", "MATCH (a:Person)-[:KNOWS]->(b) |+| (b:Person)-[:LIVES_IN]->(c) "
+     "RETURN a.name AS a, b.name AS b, c.name AS c", GQL)
+case("FU3", "MATCH (a:Person {name: 'Alix'}) MATCH (a)-[:KNOWS]->(x) | (a)-[:LIVES_IN]->(y) "
+     "RETURN x.name AS x, y.name AS y", GQL)
+case("FU4", "MATCH (x:Person) | (x:Person) RETURN x.name AS x", GQL)
+case("FU5", "MATCH (x:Person) |+| (x:Person) RETURN x.name AS x", GQL)
+case("FU6", "UNWIND [1, 1] AS i MATCH (x:City) | (x:City) RETURN i, x.name AS x", GQL)
+case("FU7", "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->{1,2}(b) | "
+     "(a:Person {name: 'Alix'})-[:KNOWS]->{2,3}(b) RETURN count(*) AS n", GQL)
+case("FU8", "UNWIND [1, 2] AS i INSERT (:FuSide {i: i})", GQL, "writes")
+case("FU9", "INSERT (:FuLog) NEXT MATCH (x:FuSide) | (x:FuSide) RETURN x.i AS i", GQL, "writes")
+case("FU10", "INSERT (:FuLog) NEXT MATCH ((x:FuSide)-[:K]->(m)-[:L]->(y)){1,3} RETURN count(*) AS n",
+     GQL, "writes")
+case("FU11", "MATCH (l:FuLog) RETURN count(l) AS n", GQL, "writes")
+case("FU12", "MATCH p = ((a:City) | (a:City)<-[:LIVES_IN]-(b)) RETURN length(p) AS len", GQL)
+
+# FV: a questioned edge (`->?`) is zero or one edge, both (ISO 22.3 GR 3 d iii): the match
+#     without it binds both ends to one node and the edge to null (FV1 to FV5; 0.6.3 gave a
+#     row with a null target only where no edge matched). FV6 is FV1 with `{0,1}`, the same
+#     rows, and a write before the pattern runs once (FV7, FV8; twice before)
+case("FV1", "MATCH (a:Person)-[:KNOWS]->?(b:Person) RETURN a.name AS a, b.name AS b", GQL)
+case("FV2", "MATCH (a:Person)-[e:KNOWS]->?(b) "
+     "RETURN a.name AS a, b.name AS b, e.since AS since, e IS NULL AS none", GQL)
+case("FV3", "MATCH (a:Person)-[:LIVES_IN]->?(c:City) RETURN a.name AS a, c.name AS c", GQL)
+case("FV4", "MATCH p = (a:Person {name: 'Alix'})-[:KNOWS]->?(b)-[:KNOWS]->?(c) "
+     "RETURN length(p) AS len, b.name AS b, c.name AS c", GQL)
+case("FV5", "MATCH (a:Person)-[e:KNOWS]->?(b) RETURN count(*) AS n, count(e) AS edges", GQL)
+case("FV6", "MATCH (a:Person)-[:KNOWS]->{0,1}(b:Person) RETURN a.name AS a, b.name AS b", GQL)
+case("FV7", "INSERT (:FvLog) NEXT MATCH (a:FvLog)-[:K]->?(b) RETURN count(*) AS n", GQL, "writes")
+case("FV8", "MATCH (l:FvLog) RETURN count(l) AS n", GQL, "writes")
+
+# FW: GQL's `<` between a node or an edge and another kind follows ORDER BY's order (0.6.4;
+#     22G04 before): a node below an edge, both below every list, string and number, and only
+#     a map below them. Cypher's is null, as before
+case("FW1", "MATCH (a:Person {name: 'Alix'}) RETURN a < 1 AS i, a < 'x' AS s, a >= [1] AS l, "
+     "a > {k: 1} AS m, a < null AS n")
+case("FW2", "MATCH (a:Person {name: 'Alix'})-[e:KNOWS]->() RETURN a < e AS ae, e < 0 AS i, 'x' > e AS s")
+case("FW3", "MATCH (a:Person {name: 'Alix'}), (n:Person) WHERE n.age > a RETURN n.name AS n")
+
+# FX: a DELETE checks its nodes at the end of the clause (0.6.4): a node goes with the edges any
+#     row or item of the clause deletes (FX2, refused before), and not with one it leaves (FX5)
+#     or that only a second DELETE names (FX6)
+for case_id, query in [
+    ("FX1", "CREATE (h:FxHub {i: 1}), (h)-[:FX]->(:FxLeaf), (h)-[:FX]->(:FxLeaf)"),
+    ("FX2", "MATCH (h:FxHub {i: 1})-[r:FX]->(l) DELETE h, r, l"),
+    ("FX3", "MATCH (n:FxHub|FxLeaf) RETURN count(n) AS n"),
+    ("FX4", "CREATE (h:FxHub {i: 2}), (h)-[:FX {k: 1}]->(:FxLeaf), (h)-[:FX {k: 2}]->(:FxLeaf)"),
+    ("FX5", "MATCH (h:FxHub {i: 2})-[r:FX {k: 1}]->(l) DELETE h, r, l"),
+    ("FX6", "MATCH (h:FxHub {i: 2})-[r:FX]->(l) DELETE h DELETE r"),
+    ("FX7", "MATCH (n:FxHub|FxLeaf) RETURN count(n) AS n"),
+]:
+    case(case_id, query, CYPHER, "writes")
 
 # fmt: on

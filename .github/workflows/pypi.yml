@@ -31,6 +31,13 @@ jobs:
           sccache: "true"
           manylinux: auto
           rust-toolchain: "1.100.0"
+          # The container's user does not own the mounted checkout, and git then refuses to read it
+          before-script-linux: git config --global --add safe.directory '*'
+      - name: Check that each wheel names its commit
+        run: |
+          for wheel in dist/*.whl; do
+            unzip -p "$wheel" '*.so' | grep -ac "$GITHUB_SHA" || { echo "::error::$wheel has no build commit"; exit 1; }
+          done
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
@@ -59,6 +66,12 @@ jobs:
           sccache: "true"
           manylinux: musllinux_1_2
           rust-toolchain: "1.100.0"
+          before-script-linux: git config --global --add safe.directory '*'
+      - name: Check that each wheel names its commit
+        run: |
+          for wheel in dist/*.whl; do
+            unzip -p "$wheel" '*.so' | grep -ac "$GITHUB_SHA" || { echo "::error::$wheel has no build commit"; exit 1; }
+          done
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
@@ -118,6 +131,9 @@ jobs:
           name: wheels-macos-${{ matrix.platform.target }}
           path: dist
 
+  # conda-forge (placeholder, grafeo is not on conda-forge yet): a conda-forge feedstock builds grafeo from this sdist
+  # once it is on PyPI, and its bot opens the update PR per release, so no conda job belongs in this workflow. The
+  # sdist must keep Cargo.lock and crates/bindings/python/LICENSE (the recipe's license check needs it).
   sdist:
     runs-on: ubuntu-latest
     steps:

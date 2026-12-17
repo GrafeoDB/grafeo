@@ -317,6 +317,9 @@ enum Open {
     #[cfg(feature = "cdc")]
     Cdc,
     History,
+    /// A file whose vector column goes to its spill file once written.
+    #[cfg(all(feature = "vector-index", feature = "mmap"))]
+    Spilled,
 }
 
 /// What a case searches for: its marker word, or its marker vector's bytes.
@@ -338,6 +341,11 @@ struct Case {
     /// The write rolls its values back: it takes the positive control itself, before the
     /// rollback, and nothing holds the values after it.
     rolls_back: bool,
+    /// Checks the database after `compact()`, before `close()`.
+    after_compact: fn(&GrafeoDB, &Marker),
+    /// A checkpoint between the write and the delete, so the values are in the file's image
+    /// before they are deleted (#712).
+    checkpointed: bool,
 }
 
 impl Case {
@@ -351,6 +359,8 @@ impl Case {
             write: write_texts,
             delete: delete_items,
             rolls_back: false,
+            after_compact: |_, _| {},
+            checkpointed: false,
         }
     }
 }
@@ -365,10 +375,17 @@ struct Counts {
     /// The first 12 bytes of the marker in the files after `compact()`: a cut prefix (a zone
     /// map's bound) is a copy too.
     prefix_in_files_compacted: usize,
+    /// In the files right after the spill, for an [`Open::Spilled`] case: its positive control.
+    files_spilled: usize,
     closed: usize,
     files_closed: usize,
     dropped: usize,
     reopened: usize,
+    /// Of an [`Open::History`] case: the deleted values a read of the epoch before the delete
+    /// returns after the reopen.
+    read_after_reopen: usize,
+    /// The marker's count once that read is done and its result dropped.
+    reopened_and_read: usize,
 }
 
 fn params(pairs: Vec<(&str, Value)>) -> HashMap<String, Value> {
@@ -423,6 +440,45 @@ fn delete_items(db: &GrafeoDB, _: &Marker) {
     );
 }
 
+/// How many of the texts [`write_texts`] wrote a read of `epoch` returns, with the result and
+/// the expected values dropped before it returns.
+fn deleted_texts_at(db: &GrafeoDB, epoch: grafeo_common::types::EpochId, marker: &Marker) -> usize {
+    let result = db
+        .execute_at_epoch(
+            "MATCH (n:Item) WHERE n.id IN ['M0', 'M1', 'M2'] RETURN n.text AS text",
+            epoch,
+        )
+        .expect("the read of the epoch before the delete");
+    let expected: Vec<Value> = (0..3).map(|item| text_value(item, marker)).collect();
+    result
+        .rows()
+        .iter()
+        .filter(|row| row.len() == 1 && expected.contains(&row[0]))
+        .count()
+}
+
+/// The files under `dir` that hold `needle`, with how many times.
+fn in_each_file(dir: &Path, needle: &[u8]) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("the folder lists").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(in_each_file(&path, needle));
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            let count = bytes.windows(needle.len()).filter(|w| *w == needle).count();
+            if count > 0 {
+                let name = path
+                    .strip_prefix(dir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                found.push((name, count));
+            }
+        }
+    }
+    found
+}
+
 /// Occurrences of `needle` and of its first 12 bytes in the files under `dir`.
 fn in_files(dir: &Path, needle: &[u8]) -> (usize, usize) {
     let mut found = (0, 0);
@@ -453,7 +509,25 @@ fn config(open: Open, path: &Path) -> Config {
         Open::History => {
             config.with_history_retention(grafeo_engine::config::HistoryRetention::Forever)
         }
+        #[cfg(all(feature = "vector-index", feature = "mmap"))]
+        Open::Spilled => config.with_section_config(
+            grafeo_common::storage::SectionType::VectorStore,
+            grafeo_common::storage::SectionMemoryConfig {
+                max_ram: None,
+                tier: grafeo_common::storage::TierOverride::ForceDisk,
+            },
+        ),
     }
+}
+
+/// Moves the vector columns to their spill file.
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+#[allow(
+    deprecated,
+    reason = "no other call spills on demand; buffer_manager() is removed in 0.7.0"
+)]
+fn spill(db: &GrafeoDB) {
+    db.buffer_manager().spill_all();
 }
 
 /// Runs `case` and counts its marker after each step.
@@ -500,11 +574,26 @@ fn counts(case: &Case) -> Counts {
         counts.written > 0 || case.rolls_back,
         "the positive control: the scan finds the written values"
     );
+    #[cfg(all(feature = "vector-index", feature = "mmap"))]
+    if case.open == Open::Spilled {
+        spill(&db);
+        // Only the spill folder: the WAL holds the written vectors whether they spilled or not.
+        let spilled = dir.path().join("deleted.grafeo.spill");
+        if spilled.exists() {
+            counts.files_spilled = in_files(&spilled, needle).0;
+        }
+    }
+    if case.checkpointed {
+        db.wal_checkpoint()
+            .expect("the checkpoint between the write and the delete");
+    }
+    let before_delete = db.current_epoch();
     (case.delete)(&db, &marker);
     counts.deleted = heap::copies(needle);
     db.compact().expect("compact()");
     counts.compacted = heap::copies(needle);
     (counts.files_compacted, counts.prefix_in_files_compacted) = in_files(dir.path(), needle);
+    (case.after_compact)(&db, &marker);
     db.close().expect("close()");
     counts.closed = heap::copies(needle);
     counts.files_closed = in_files(dir.path(), needle).0;
@@ -513,6 +602,10 @@ fn counts(case: &Case) -> Counts {
     if case.open != Open::InMemory {
         let db = open();
         counts.reopened = heap::copies(needle);
+        if case.open == Open::History {
+            counts.read_after_reopen = deleted_texts_at(&db, before_delete, &marker);
+            counts.reopened_and_read = heap::copies(needle);
+        }
         drop(db);
     }
     counts
@@ -558,7 +651,13 @@ fn every_shape() -> Vec<(&'static str, Case)> {
             "binary-quantized vector index",
             vector_index(Some("binary")),
         ));
+        shapes.push((
+            "product-quantized vector index",
+            vector_index(Some("product")),
+        ));
     }
+    #[cfg(all(feature = "vector-index", feature = "mmap"))]
+    shapes.push(("spilled vector column", spilled_vectors()));
     #[cfg(all(feature = "triple-store", feature = "sparql"))]
     shapes.push(("RDF literal", rdf_literal()));
     #[cfg(feature = "cdc")]
@@ -566,11 +665,61 @@ fn every_shape() -> Vec<(&'static str, Case)> {
     shapes
 }
 
+/// The shapes whose values a checkpoint wrote into the file before they were deleted (#712):
+/// the previous image's pages still held them after `compact()`'s checkpoint.
+fn checkpointed_shapes() -> Vec<(&'static str, Case)> {
+    let checkpointed = |case: Case| Case {
+        checkpointed: true,
+        ..case
+    };
+    Vec::from([
+        ("checkpointed", checkpointed(Case::text(Open::File, 1000))),
+        (
+            "checkpointed, property index on the text",
+            checkpointed(property_index()),
+        ),
+        (
+            "checkpointed, an edge to the item",
+            checkpointed(Case {
+                write: |db, marker| {
+                    write_texts(db, marker);
+                    run(
+                        db,
+                        "MATCH (m:Item {id: 'M0'}) INSERT (:Person {name: 'Mia'})-[:LIVES_IN]->(m)",
+                        vec![],
+                    );
+                },
+                ..Case::text(Open::File, 100)
+            }),
+        ),
+        (
+            "checkpointed, the property removed",
+            checkpointed(Case {
+                delete: |db, _| {
+                    run(
+                        db,
+                        "MATCH (n:Item) WHERE n.id IN ['M0', 'M1', 'M2'] REMOVE n.text",
+                        vec![],
+                    );
+                },
+                ..Case::text(Open::File, 100)
+            }),
+        ),
+        ("checkpointed, overwritten", checkpointed(overwritten())),
+        #[cfg(feature = "encryption")]
+        (
+            "checkpointed, encrypted",
+            checkpointed(Case::text(Open::Encrypted, 100)),
+        ),
+    ])
+}
+
 /// After `compact()` the database's files hold no deleted value, not even a cut prefix of one
-/// (the marker first in its value, so a zone map's prefix would hold part of it).
+/// (the marker first in its value, so a zone map's prefix would hold part of it), also a value
+/// a checkpoint wrote into the file before it was deleted.
 #[test]
 fn the_files_hold_no_deleted_value_after_compact() {
-    for (shape, case) in every_shape() {
+    for (shape, case) in every_shape().into_iter().chain(checkpointed_shapes()) {
         let counts = counts(&case);
         assert_eq!(
             (
@@ -736,6 +885,29 @@ fn a_text_with_a_larger_one_written_after_it_is_freed_by_compact() {
     });
 }
 
+/// A text whose row group was on file before the delete (#713): checkpointed and dropped to the
+/// file, the delete loads the group's parts back, and `compact()` frees the deleted values.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_text_whose_row_group_was_on_file_before_the_delete_is_freed_by_compact() {
+    compact_frees(&Case {
+        delete: |db, marker| {
+            // A commit in a graph of its own, then a collect: the writes' stamps collapse, so
+            // their row group's parts are clean, take the checkpoint's chunks and can drop.
+            run(db, "CREATE GRAPH IF NOT EXISTS settle", vec![]);
+            run(db, "USE settle INSERT (:Tick)", vec![]);
+            db.gc();
+            db.wal_checkpoint().expect("the checkpoint");
+            #[expect(deprecated, reason = "only the store drops its parts to the file")]
+            let store = db.store().expect("the store");
+            assert!(store.drop_every_part() > 0, "the parts go to the file");
+            drop(store);
+            delete_items(db, marker);
+        },
+        ..Case::text(Open::File, 1000)
+    });
+}
+
 /// An edge property, the graph's only edge.
 #[test]
 fn an_edge_property_is_freed_by_compact() {
@@ -780,6 +952,75 @@ fn a_vector_index_frees_deleted_vectors() {
 #[test]
 fn a_binary_quantized_vector_index_frees_deleted_vectors() {
     compact_frees(&vector_index(Some("binary")));
+}
+
+/// A product-quantized vector index frees the deleted vectors and their codes.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_product_quantized_vector_index_frees_deleted_vectors() {
+    compact_frees(&vector_index(Some("product")));
+}
+
+/// A vector-indexed item deleted while another member's row group is on file (#713): `compact()`
+/// loads the members before its collect, so no search returns the item, and neither its vector
+/// nor its name stays in memory or in the files.
+#[cfg(all(feature = "vector-index", feature = "testing-residency"))]
+#[test]
+fn a_vector_member_deleted_while_a_neighbours_group_is_on_file_is_freed_by_compact() {
+    for needle in [Needle::Vector, Needle::Word] {
+        let counts = counts(&Case {
+            needle,
+            ..neighbour_on_file()
+        });
+        assert_eq!(
+            (counts.compacted, counts.files_compacted),
+            (0, 0),
+            "after compact(): {counts:?}"
+        );
+    }
+}
+
+/// Vectors that went to the spill file before their delete are gone from it, and from memory,
+/// after `compact()`: the spill file is one of the database's files.
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+#[test]
+fn spilled_vectors_are_freed_by_compact() {
+    let counts = counts(&spilled_vectors());
+    assert!(
+        counts.files_spilled > 0,
+        "the positive control: the spill folder holds the written vectors: {counts:?}"
+    );
+    assert_eq!(
+        (
+            counts.compacted,
+            counts.files_compacted,
+            counts.files_closed
+        ),
+        (0, 0, 0),
+        "after compact(): {counts:?}"
+    );
+}
+
+/// The shapes that keep a deleted value in memory after `compact()`, each one a structure the
+/// docs list as keeping values while the database is open.
+const KEPT_WHILE_OPEN: &[&str] = &["RDF literal", "CDC on"];
+
+/// After `compact()` no shape keeps a deleted value in memory, except the structures the docs
+/// list, which do: a new shape frees its values unless it is added to [`KEPT_WHILE_OPEN`] with
+/// the docs.
+#[test]
+fn only_the_documented_structures_keep_a_deleted_value_after_compact() {
+    for (shape, case) in every_shape() {
+        let counts = counts(&case);
+        if KEPT_WHILE_OPEN.contains(&shape) {
+            assert!(
+                counts.compacted > 0,
+                "{shape} keeps it while open: {counts:?}"
+            );
+        } else {
+            assert_eq!(counts.compacted, 0, "{shape}, after compact(): {counts:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -877,14 +1118,96 @@ fn the_change_feed_keeps_deleted_values_while_open() {
     );
 }
 
-/// History kept forever keeps every deleted value, in memory and in the file, and a reopen
-/// loads it again.
+/// History kept forever keeps every deleted value, in memory and in the file. A reopen leaves
+/// them on file, and a read of an epoch before the delete returns them all and loads them.
 #[test]
 fn history_kept_forever_keeps_deleted_values() {
     let counts = counts(&Case::text(Open::History, 100));
     assert_eq!(counts.compacted, counts.written, "{counts:?}");
     assert_eq!(counts.files_closed, counts.written, "{counts:?}");
-    assert_eq!(counts.reopened, counts.written, "{counts:?}");
+    assert_eq!(counts.reopened, 0, "left on file by the reopen: {counts:?}");
+    assert_eq!(
+        counts.read_after_reopen, 3,
+        "returned by the read: {counts:?}"
+    );
+    assert_eq!(
+        counts.reopened_and_read, counts.written,
+        "loaded by the read: {counts:?}"
+    );
+}
+
+/// History no read touched survives a checkpoint and a `compact()` after a reopen: a read of the
+/// epoch before the delete returns every deleted value after one more reopen, and the file
+/// `compact()` writes holds each once. A write after the reopen gives the checkpoint something to
+/// write: in the row group of the deleted values, which the checkpoint then rewrites, or, past
+/// a group of filler rows, in the next one, so the group with the history is written as it was.
+#[test]
+fn untouched_history_survives_a_checkpoint_and_compact_after_a_reopen() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut marker = Marker::BLANK;
+    marker.fill();
+    let needle = &marker.bytes[..marker.len];
+    for (step, next_group) in [
+        ("checkpoint", false),
+        ("compact", false),
+        ("checkpoint", true),
+        ("compact", true),
+    ] {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = dir.path().join("history.grafeo");
+        let open =
+            || GrafeoDB::with_config(config(Open::History, &path)).expect("the database opens");
+        let db = open();
+        write_texts(&db, &marker);
+        if next_group {
+            run(
+                &db,
+                "UNWIND range(1, 65536) AS i INSERT (:Filler {i: i})",
+                vec![],
+            );
+        }
+        let before_delete = db.current_epoch();
+        delete_items(&db, &marker);
+        db.close().expect("close()");
+        drop(db);
+        let mut db = open();
+        run(&db, "INSERT (:City {name: 'Utrecht'})", vec![]);
+        let city = db
+            .execute("MATCH (c:City) RETURN id(c) AS id")
+            .expect("the id");
+        let Value::Int64(id) = city.rows()[0][0] else {
+            panic!("an id: {:?}", city.rows());
+        };
+        assert_eq!(
+            id >= 65_536,
+            next_group,
+            "{step}: the row group of the write, id {id}"
+        );
+        if step == "checkpoint" {
+            db.wal_checkpoint().expect("the checkpoint");
+        } else {
+            db.compact().expect("compact()");
+        }
+        db.close().expect("close()");
+        drop(db);
+        // A checkpoint leaves the blocks it replaced until `compact()` zeroes them, so only
+        // after `compact()` does the file hold each value once.
+        if step == "compact" {
+            assert_eq!(
+                in_files(dir.path(), needle).0,
+                3,
+                "{step}, next group {next_group}: in the file, {:?}",
+                in_each_file(dir.path(), needle)
+            );
+        }
+        let db = open();
+        assert_eq!(
+            deleted_texts_at(&db, before_delete, &marker),
+            3,
+            "{step}, next group {next_group}: returned by the read"
+        );
+        drop(db);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1350,10 +1673,78 @@ fn vector_index(quantization: Option<&'static str>) -> Case {
             None => |db| setup(db, None),
             Some("scalar") => |db| setup(db, Some("scalar")),
             Some("binary") => |db| setup(db, Some("binary")),
+            Some("product") => |db| setup(db, Some("product")),
             Some(other) => panic!("no case for {other} quantization"),
         },
         write,
         ..Case::text(Open::File, 0)
+    }
+}
+
+/// The vector index's shape, the deleted items in the second row group and the other members
+/// in the first, which is on file when `compact()` collects; the items hold the marker in a
+/// name too.
+#[cfg(all(feature = "vector-index", feature = "testing-residency"))]
+fn neighbour_on_file() -> Case {
+    Case {
+        setup: |db| {
+            (vector_index(None).setup)(db);
+            // 65,536 rows to a row group: the items written after these are in the second.
+            run(db, "UNWIND range(1, 66000) AS i INSERT (:Filler)", vec![]);
+        },
+        write: |db, marker| {
+            for item in 0..3 {
+                run(
+                    db,
+                    "INSERT (:Item {id: $id, emb: $emb, name: $name})",
+                    vec![
+                        ("id", Value::from(format!("M{item}"))),
+                        ("emb", Value::Vector(marker.vector.to_vec().into())),
+                        ("name", text_value(item, marker)),
+                    ],
+                );
+            }
+        },
+        delete: |db, marker| {
+            // A commit in a graph of its own, then a collect: the writes' stamps collapse, so
+            // the checkpoint leaves the first group's parts clean.
+            run(db, "CREATE GRAPH IF NOT EXISTS settle", vec![]);
+            run(db, "USE settle INSERT (:Tick)", vec![]);
+            db.gc();
+            db.wal_checkpoint().expect("the checkpoint");
+            delete_items(db, marker);
+            #[expect(deprecated, reason = "only the store drops its parts to the file")]
+            let store = db.store().expect("the store");
+            store.drop_clean_parts();
+            assert!(
+                store.part_refs().iter().any(|part| part.graph.is_none()
+                    && part.table == "nodes"
+                    && part.group == 0
+                    && !part.resident),
+                "a part of the members' first group is on file"
+            );
+        },
+        after_compact: |db, marker| {
+            let found = db
+                .vector_search("Item", "emb", &marker.vector, 10, None, None)
+                .expect("the search");
+            assert!(
+                found
+                    .iter()
+                    .all(|(id, _)| db.get_node(*id).expect("the read").is_some()),
+                "the search returns no deleted node: {found:?}"
+            );
+        },
+        ..vector_index(None)
+    }
+}
+
+/// The vector index's shape, its column spilled once the vectors are written.
+#[cfg(all(feature = "vector-index", feature = "mmap"))]
+fn spilled_vectors() -> Case {
+    Case {
+        open: Open::Spilled,
+        ..vector_index(None)
     }
 }
 

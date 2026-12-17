@@ -24,6 +24,7 @@ use std::collections::HashMap;
 
 use grafeo_common::types::{NodeId, Value};
 use grafeo_engine::GrafeoDB;
+use grafeo_engine::database::HybridSearchOptions;
 
 /// The people and notes compacted. Gus has the most canals in his bio, so a
 /// text search for canals ranks him first, and his embedding is the nearest
@@ -182,19 +183,12 @@ fn assert_searches_skip_the_deleted(db: &GrafeoDB, stage: &str) {
     // Hybrid: the text source alone, and with the vector source, whose
     // nearest is Gus.
     let hybrid = |vector: Option<&[f32]>, k: usize| {
+        let mut options = HybridSearchOptions::new();
+        options.query_vector = vector;
         sorted_names(
             db,
-            db.hybrid_search(
-                "Person",
-                "bio",
-                "embedding",
-                "canals",
-                vector,
-                k,
-                None,
-                None,
-            )
-            .unwrap(),
+            db.hybrid_search_with("Person", "bio", "embedding", "canals", k, &options)
+                .unwrap(),
         )
     };
     checks.names("hybrid_search, text only", hybrid(None, 1), &["Alix"]);
@@ -207,15 +201,13 @@ fn assert_searches_skip_the_deleted(db: &GrafeoDB, stage: &str) {
         "hybrid_search, the quantized vector index only",
         names(
             db,
-            db.hybrid_search(
+            db.hybrid_search_with(
                 "Note",
                 "name",
                 "embedding",
                 "",
-                Some(&[0.0, 0.0]),
                 1,
-                None,
-                None,
+                &HybridSearchOptions::new().with_query_vector(&[0.0, 0.0]),
             )
             .unwrap(),
         ),

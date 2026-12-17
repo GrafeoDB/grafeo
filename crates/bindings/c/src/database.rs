@@ -334,6 +334,11 @@ pub extern "C" fn grafeo_version() -> *const c_char {
 /// the setting with the database: a reopen has it as it was. An in-memory
 /// database keeps it while it is open.
 ///
+/// While the setting is stored on, the database keeps its WAL for the
+/// durable change feed, which only the Rust API reads in 0.6.4, up to the
+/// retention limit (1 GiB by default): `<path>.wal` stays after
+/// `grafeo_close`. Turning it off releases that WAL at the next checkpoint.
+///
 /// Does not affect sessions that were already created. Returns an error
 /// status when the setting cannot be stored (a read-only open, a failed
 /// checkpoint); it stays as it was.
@@ -2280,10 +2285,14 @@ pub extern "C" fn grafeo_memory_usage_json(db: *mut GrafeoDatabase) -> *mut c_ch
 }
 
 /// What the open had to say, as a JSON list of `{"code", "message", "context"}` objects (an
-/// empty list for a clean open): `MEMORY_LIMIT_PASSED` when the data passes the memory limit
-/// (reads work, writes that need memory fail with `GRAFEO-S001`),
-/// `MEMORY_DETECTION_FALLBACK` and `GRAPH_TYPE_NOT_BOUND`. Caller must free with
-/// `grafeo_free_string`; NULL for a null database.
+/// empty list for a clean open): `MEMORY_LIMIT_PASSED` when what the open holds passes the
+/// memory limit (a log it replayed; data it left in the file does not count; reads work, writes that need memory fail with `GRAFEO-S001`),
+/// `MEMORY_DETECTION_FALLBACK`, `GRAPH_TYPE_NOT_BOUND`, `DELETED_EDGES_LEFT_OUT` (a file of
+/// 0.6.3 or earlier held deleted edges in part, and the open repaired them),
+/// `DAMAGED_STATISTICS` (counts or value ranges in the file are damaged; the data is whole)
+/// and `UNREADABLE_CURSOR` (a salvaging open could not read a cursor of the WAL; the log
+/// moved past it).
+/// Caller must free with `grafeo_free_string`; NULL for a null database.
 #[unsafe(no_mangle)]
 pub extern "C" fn grafeo_open_warnings(db: *mut GrafeoDatabase) -> *mut c_char {
     if db.is_null() {

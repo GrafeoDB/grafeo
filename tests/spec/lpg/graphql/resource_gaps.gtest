@@ -1,0 +1,137 @@
+# GraphQL advanced features on Resource nodes (property graph)
+#
+# Covers: variable substitution, directives (@skip/@include), multiple root
+# fields, aggregation, deep nesting and variable defaults.
+
+meta:
+  language: graphql
+  model: lpg
+  section: gaps
+  title: Known GraphQL gaps on Resource nodes
+  dataset: resource_social
+  requires: [graphql]
+
+tests:
+
+  # ---------------------------------------------------------------------------
+  # Variable substitution ($variable not wired)
+  # ---------------------------------------------------------------------------
+
+  - name: variable_substitution_string
+    query: |
+      query GetPerson($personName: String!) {
+        person(name: $personName) { name age }
+      }
+    params:
+      personName: "Alix"
+    expect:
+      rows:
+        - [Alix, 30]
+
+  - name: variable_substitution_int
+    query: |
+      query GetByAge($minAge: Int!) {
+        person(age_gte: $minAge) { name age }
+      }
+    params:
+      minAge: 30
+    expect:
+      count: 3
+
+  # ---------------------------------------------------------------------------
+  # Directive execution (@skip / @include)
+  # ---------------------------------------------------------------------------
+
+  - name: directive_skip_true
+    query: "{ person { name age @skip(if: true) } }"
+    expect:
+      columns: [name]
+      count: 5
+
+  - name: directive_include_false
+    query: "{ person { name age @include(if: false) } }"
+    expect:
+      columns: [name]
+      count: 5
+
+  - name: directive_include_true
+    query: "{ person { name age @include(if: true) } }"
+    expect:
+      count: 5
+
+  # ---------------------------------------------------------------------------
+  # Multiple root fields (only first root field processed)
+  # ---------------------------------------------------------------------------
+
+  - name: multiple_root_fields
+    query: |
+      query {
+        person { name }
+        organization { name }
+      }
+    expect:
+      # Should return rows for both Person and Organization types
+      count: 6
+
+  # ---------------------------------------------------------------------------
+  # Aggregation (no count/sum/avg support)
+  # ---------------------------------------------------------------------------
+
+  - name: aggregation_count
+    query: "{ personCount: person { _count } }"
+    expect:
+      rows:
+        - [5]
+
+  - name: aggregation_avg_age
+    query: "{ person { _avg(field: age) } }"
+    expect:
+      rows:
+        - [30]
+
+  - name: aggregation_sum_age
+    query: "{ person { _sum(field: age) } }"
+    expect:
+      rows:
+        - [150]
+
+  # ---------------------------------------------------------------------------
+  # Deep nesting (4+ levels)
+  # ---------------------------------------------------------------------------
+
+  - name: deeply_nested_four_levels
+    query: |
+      query {
+        person(name: "Alix") {
+          name
+          knows {
+            name
+            knows {
+              name
+              knows {
+                name
+              }
+            }
+          }
+        }
+      }
+    expect:
+      count: 1
+
+  # ---------------------------------------------------------------------------
+  # Variable with default value
+  # ---------------------------------------------------------------------------
+
+  - name: variable_with_default_value
+    query: "query($limit: Int = 2) { person(first: $limit) { name } }"
+    expect:
+      count: 2
+
+  # ---------------------------------------------------------------------------
+  # Multiple root fields combined (inline, not separate operations)
+  # ---------------------------------------------------------------------------
+
+  - name: multiple_root_fields_combined
+    query: "{ person(name: \"Alix\") { name } organization { name } }"
+    expect:
+      count: 2

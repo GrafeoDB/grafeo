@@ -4,7 +4,7 @@
 //! the value of `x` is a value of type `t`. The types are the property types
 //! type DDL declares ([`PropertyDataType`]), so `IS TYPED` and the catalog
 //! read one set of names, plus `NULL`, `PATH`, `GRAPH` and `NOTHING`, which no
-//! property is.
+//! property is, and `POINT`, which type DDL does not declare yet.
 
 use std::fmt;
 
@@ -18,6 +18,8 @@ pub enum ValueType {
     Null,
     /// A path.
     Path,
+    /// A point of any coordinate reference system.
+    Point,
     /// A graph (`GRAPH`, ISO's `ANY [PROPERTY] GRAPH`): Grafeo has no graph
     /// values, so no value is of it.
     Graph,
@@ -39,6 +41,9 @@ impl ValueType {
         if name.eq_ignore_ascii_case("PATH") {
             return Some(Self::Path);
         }
+        if name.eq_ignore_ascii_case("POINT") {
+            return Some(Self::Point);
+        }
         if name.eq_ignore_ascii_case("GRAPH") {
             return Some(Self::Graph);
         }
@@ -58,6 +63,7 @@ impl ValueType {
         match self {
             Self::Null => value.is_null(),
             Self::Path => matches!(value, Value::Path { .. }),
+            Self::Point => matches!(value, Value::Point(_)),
             Self::Graph | Self::Nothing => false,
             Self::Property(data_type) => !value.is_null() && is_of(data_type, value),
         }
@@ -81,6 +87,7 @@ impl fmt::Display for ValueType {
         match self {
             Self::Null => write!(f, "NULL"),
             Self::Path => write!(f, "PATH"),
+            Self::Point => write!(f, "POINT"),
             Self::Graph => write!(f, "GRAPH"),
             Self::Nothing => write!(f, "NOTHING"),
             Self::Property(data_type) => write!(f, "{data_type}"),
@@ -145,6 +152,26 @@ mod tests {
     fn a_value_is_no_node_or_edge() {
         assert!(!of("NODE", &Value::Map(std::sync::Arc::default())));
         assert!(!of("EDGE", &Value::Int64(1)));
+    }
+
+    #[test]
+    fn only_a_point_is_of_point() {
+        let point = Value::Point(crate::types::Point::wgs84(4.9041, 52.3676).unwrap());
+        assert!(of("POINT", &point));
+        assert!(of("point", &point));
+        assert!(of("ANY", &point));
+        assert!(!of("MAP", &point));
+        assert!(!of("POINT", &Value::Null));
+        assert!(!of("POINT", &Value::Map(std::sync::Arc::default())));
+        assert_eq!(
+            ValueType::from_name("point").map(|t| t.to_string()),
+            Some("POINT".to_string())
+        );
+        assert_eq!(
+            ValueType::from_name("LIST<POINT>"),
+            None,
+            "no list of points is a type yet"
+        );
     }
 
     #[test]

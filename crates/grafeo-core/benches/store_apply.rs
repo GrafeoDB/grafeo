@@ -66,7 +66,7 @@ trait Indexed: Store {
 
 impl Indexed for RowGroupStore {
     fn create_property_index(&self, property: &str) {
-        RowGroupStore::create_property_index(self, property);
+        RowGroupStore::create_property_index(self, property).unwrap();
     }
 }
 

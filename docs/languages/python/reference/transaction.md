@@ -17,8 +17,11 @@ Transaction management.
 Execute a query within the transaction.
 
 ```python
-def execute(self, query: str, params: Optional[Dict] = None) -> QueryResult
+def execute(self, query: str, params: Optional[Dict] = None, *, timeout: Optional[float] = None) -> QueryResult
 ```
+
+`timeout` is how many seconds this query may run, in place of the database's `query_timeout` (see
+[Query Timeouts](../database.md#query-timeouts)).
 
 ### execute_sparql()
 

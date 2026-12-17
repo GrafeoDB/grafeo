@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "resolveJsonModule": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "paths": {
+      // The Node runner has no vitest install of its own: type it with the WASM runner's (the same 5.1 line)
+      "vitest": ["./tests/spec/runners/wasm/node_modules/vitest/dist/index.d.ts"]
+    }
+  },
+  "include": [
+    "datasets/tools/**/*.ts",
+    "packages/grafeo-datasets-npm/test/**/*.ts",
+    "tests/spec/runners/node/*.ts"
+  ]
+}

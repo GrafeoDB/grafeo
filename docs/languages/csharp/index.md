@@ -1,11 +1,11 @@
 ---
 title: C# / .NET API
-description: C# API reference for Grafeo via .NET 8 P/Invoke bindings.
+description: C# API reference for Grafeo via .NET 10 P/Invoke bindings.
 ---
 
 # C# / .NET API Reference
 
-Complete reference for the `Grafeo` NuGet package, .NET 8 bindings that wrap the `grafeo-c` native library via P/Invoke.
+Complete reference for the `Grafeo` NuGet package, .NET 10 bindings that wrap the `grafeo-c` native library via P/Invoke.
 
 ## Installation
 
@@ -298,6 +298,8 @@ db.Save("/path/to/backup.grafeo");
 
 ### Vector Search
 
+A node whose property holds no vector (a string such as `'pending'`, a number, a map, null) is left out of the index and of search results; a list with an element that is not a number is refused. See [What the Index Takes](../../model-and-query/search/hnsw-index.md#what-the-index-takes).
+
 ```csharp
 // Create a vector index via GQL
 db.Execute("CREATE VECTOR INDEX document_embedding ON :Document(embedding) DIMENSION 384");
@@ -398,6 +400,22 @@ parameter, each is that `TIME` or `DURATION`.
 var row = db.Execute("RETURN TIME '12:30:00+02:00' AS opens, DURATION 'P1M' AS term").Rows[0];
 var opens = (GrafeoTime)row["opens"]!;  // 12:30:00+02:00, Offset 02:00:00
 var term = (GrafeoDuration)row["term"]!; // Months 1
+```
+
+### GrafeoPoint
+
+A point (experimental, new in 0.6.4) comes back as a `GrafeoPoint` with its
+`Crs`, `X`, `Y` and `Z` (null in two dimensions); passed as a parameter it is
+the same point. `GrafeoPoint.Wgs84(longitude, latitude)` makes one in degrees,
+with an optional height in metres, where `X` is the longitude and `Y` the
+latitude. `GrafeoPoint.Cartesian(x, y)`, with an optional `z`, makes one on a
+plane. A coordinate that is not finite or out of range throws
+`ArgumentOutOfRangeException`.
+
+```csharp
+var amsterdam = GrafeoPoint.Wgs84(4.9041, 52.3676);
+db.ExecuteWithParams("INSERT (:City {name: 'Amsterdam', at: $at})",
+    new Dictionary<string, object?> { ["at"] = amsterdam });
 ```
 
 ### RdfTerm
@@ -537,6 +555,7 @@ catch (GrafeoException ex)
 | `TimeOnly` | Time | A local time, to 100 ns; comes back as a `TimeOnly` |
 | `GrafeoTime` | Time | With an offset, or finer than 100 ns: comes back as a `GrafeoTime` |
 | `TimeSpan`, `GrafeoDuration` | Duration | A `TimeSpan` is a duration of its days and the rest; every duration comes back as a `GrafeoDuration` |
+| `GrafeoPoint` | Point | Comes back as a `GrafeoPoint` |
 | `byte[]` | Bytes | Base64-encoded for transport |
 | `float[]` | Vector | For embeddings and similarity search |
 | `ReadOnlyMemory<float>` | Vector | Zero-copy span-based vector input |

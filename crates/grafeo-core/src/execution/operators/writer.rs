@@ -675,6 +675,10 @@ impl GraphWriter {
     /// edge to the node), or an error for a node with edges and no `detach`.
     pub fn delete_node(&self, id: NodeId, detach: bool) -> Result<bool, OperatorError> {
         self.claim(WriteClaim::NodeDelete(id))?;
+        if self.deleted_by_this_transaction(id)? {
+            // A statement names a node once per row: the first delete did the work.
+            return Ok(false);
+        }
         let _writing = self.write_in_progress();
         if detach {
             // Every edge the transaction sees: a self-loop is in both lists
@@ -693,6 +697,17 @@ impl GraphWriter {
         let deleted = self.apply_op(DataOp::DeleteNode { id })?;
         self.count(|c| &c.nodes_deleted, usize::from(deleted));
         Ok(deleted)
+    }
+
+    /// Whether this writer's transaction deleted node `id`: its snapshot sees
+    /// the node and the transaction no longer does. Without a transaction,
+    /// never.
+    fn deleted_by_this_transaction(&self, id: NodeId) -> Result<bool, OperatorError> {
+        Ok(self.view.transaction.is_some()
+            && !self.store.is_node_visible(id, self.view)?
+            && self
+                .store
+                .is_node_visible(id, ReadView::committed(self.view.epoch))?)
     }
 
     /// The edges of node `id` that a delete without `DETACH` refuses: the
@@ -1110,7 +1125,7 @@ impl GraphWriter {
             Some(kept) => kept.append(chunk),
             None => chunk.clear(),
         }
-        Ok(())
+        after_data_write()
     }
 
     /// The recording, backend and row handling of a bulk write: `Some` when
@@ -1499,10 +1514,15 @@ fn record_applied(
         }
     };
     if changed {
-        grafeo_common::testing::commit_hook::run_after_data_write()
-            .map_err(|_| OperatorError::Execution("injected data-write failure".to_string()))?;
+        after_data_write()?;
     }
     Ok(changed)
+}
+
+/// Runs the hook a test armed for after a data write.
+fn after_data_write() -> Result<(), OperatorError> {
+    grafeo_common::testing::commit_hook::run_after_data_write()
+        .map_err(|_| OperatorError::Execution("injected data-write failure".to_string()))
 }
 
 /// The statement error of a write the graph's backend refused: a node
@@ -1519,6 +1539,8 @@ fn store_refused(error: ApplyError) -> OperatorError {
         ApplyError::Limit(refusal) => {
             OperatorError::Wrapped(Box::new(grafeo_common::utils::error::Error::from(*refusal)))
         }
+        // A part the write needs could not be read from the file: its error.
+        ApplyError::Load(failure) => OperatorError::Wrapped(Box::new(failure.into_error())),
         other => OperatorError::Execution(other.to_string()),
     }
 }

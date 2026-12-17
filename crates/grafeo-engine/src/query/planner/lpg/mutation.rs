@@ -2,13 +2,13 @@
 
 use super::{
     AddLabelOp, AddLabelOperator, AntiJoinOp, Arc, CreateEdgeOp, CreateElement, CreateNodeOp,
-    CreateOp, CreateOperator, CreateStep, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp,
-    DeleteNodeOperator, Direction, EagerOperator, EntityValue, Error, ExpandDirection,
-    ExpressionPredicate, HashMap, LeftJoinOp, LogicalExpression, LogicalOperator, LogicalType,
-    MergeConfig, MergeOp, MergeOperator, MergeRelationshipConfig, MergeRelationshipOp,
-    MergeRelationshipOperator, Operator, ProjectExpr, ProjectOperator, PropertySource,
-    RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp, SetPropertyOperator, ShortestPathOp,
-    ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator, Value,
+    CreateOp, CreateOperator, CreateStep, DeleteOp, DeleteOperator, Direction, EagerOperator,
+    EntityValue, Error, ExpandDirection, ExpressionPredicate, HashMap, LeftJoinOp,
+    LogicalExpression, LogicalOperator, LogicalType, MergeConfig, MergeOp, MergeOperator,
+    MergeRelationshipConfig, MergeRelationshipOp, MergeRelationshipOperator, Operator, ProjectExpr,
+    ProjectOperator, PropertySource, RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp,
+    SetPropertyOperator, ShortestPathOp, ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator,
+    Value,
 };
 use super::{CallProcedureOp, StaticResultOperator};
 use crate::query::plan::PatternClaim;
@@ -163,7 +163,7 @@ impl super::Planner {
                     if let Some(variable) = variable {
                         positions.entry(variable.clone()).or_insert(columns.len());
                         columns.push(variable.clone());
-                        self.edge_columns.borrow_mut().insert(variable.clone());
+                        self.set_column_entity(variable, Some(EntityValue::Edge));
                     }
                     steps.push(CreateStep::edge(
                         from_column,
@@ -191,71 +191,41 @@ impl super::Planner {
         Ok((Box::new(operator), columns))
     }
 
-    /// Plans a DELETE NODE operator.
-    ///
-    /// If the variable is tracked as an edge (via `edge_columns`), this
-    /// automatically delegates to [`DeleteEdgeOperator`] instead.
-    pub(super) fn plan_delete_node(
+    /// Plans a DELETE clause: the operator passes its rows on, so a later
+    /// clause can read the deleted variables (`DETACH DELETE n RETURN
+    /// count(n)`).
+    pub(super) fn plan_delete(
         &self,
-        delete: &DeleteNodeOp,
+        delete: &DeleteOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&delete.input)?;
-
-        let col_idx = columns
-            .iter()
-            .position(|c| c == &delete.variable)
-            .ok_or_else(|| {
-                Error::Internal(format!(
-                    "Variable '{}' not found for delete",
-                    delete.variable
-                ))
-            })?;
-
-        // Preserve input columns so downstream RETURN/aggregate can reference
-        // the deleted variable (e.g., DETACH DELETE n RETURN count(n)).
-        let output_schema = self.derive_schema_from_columns(&columns);
-        let output_columns = columns.clone();
-
-        // Auto-detect edge variables and use the correct operator
-        let is_edge = self.edge_columns.borrow().contains(&delete.variable);
-
-        let writer = self.graph_writer()?;
-        if is_edge {
-            let op = DeleteEdgeOperator::new(writer, input_op, col_idx, output_schema);
-            Ok((Box::new(op), output_columns))
+        // It then reads its whole input itself.
+        let at_the_end = super::after_write::deletes_at_the_end(delete);
+        let (input_op, columns) = if at_the_end {
+            self.plan_operator(&delete.input)?
         } else {
-            let op =
-                DeleteNodeOperator::new(writer, input_op, col_idx, output_schema, delete.detach);
-            Ok((Box::new(op), output_columns))
-        }
-    }
-
-    /// Plans a DELETE EDGE operator.
-    pub(super) fn plan_delete_edge(
-        &self,
-        delete: &DeleteEdgeOp,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&delete.input)?;
-
-        let edge_column = columns
+            self.plan_write_input(&delete.input)?
+        };
+        let deleted = delete
+            .variables
             .iter()
-            .position(|c| c == &delete.variable)
-            .ok_or_else(|| {
-                Error::Internal(format!(
-                    "Variable '{}' not found for delete",
-                    delete.variable
-                ))
-            })?;
-
-        // Preserve input columns so downstream clauses can reference the
-        // deleted variable (same pass-through pattern as delete_node).
+            .map(|variable| {
+                columns.iter().position(|c| c == variable).ok_or_else(|| {
+                    Error::Internal(format!("Variable '{variable}' not found for delete"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let output_schema = self.derive_schema_from_columns(&columns);
-        let output_columns = columns.clone();
-
-        let op =
-            DeleteEdgeOperator::new(self.graph_writer()?, input_op, edge_column, output_schema);
-
-        Ok((Box::new(op), output_columns))
+        let mut operator = DeleteOperator::new(
+            self.graph_writer()?,
+            input_op,
+            deleted,
+            output_schema,
+            delete.detach,
+        );
+        if at_the_end {
+            operator = operator.deleting_at_the_end();
+        }
+        Ok((Box::new(operator), columns))
     }
 
     /// Plans a LEFT JOIN operator (for OPTIONAL MATCH).
@@ -288,11 +258,20 @@ impl super::Planner {
                     .as_ref()
                     .is_some_and(common::has_subquery)
                 || starts_from_the_left_row(&left_join.right, &left_vars)
+                // A left variable can hold a reference (an item of a list
+                // that mixes nodes and edges): the pattern starts from it,
+                // which refuses an edge where a node belongs.
+                || (self.references.get()
+                    && right_vars
+                        .iter()
+                        .any(|v| left_vars.contains(v) && self.scalar_columns.borrow().contains(v)))
             {
                 return self.plan_optional_per_row(left_join, left_op, left_columns, left_writes);
             }
         }
-        let (right_op, right_columns) = self.plan_after_a_write(left_writes, &left_join.right)?;
+        let (right_op, right_columns) = self.plan_beside(&left_columns, || {
+            self.plan_after_a_write(left_writes, &left_join.right)
+        })?;
         let left_types = self.derive_schema_from_columns(&left_columns);
         let right_types = self.derive_schema_from_columns(&right_columns);
 
@@ -394,15 +373,9 @@ impl super::Planner {
         // Measure this whole correlated subplan instead, retaining the
         // original left/join/RETURN entries and their distinct row counts.
         let profiling = self.profiling.replace(false);
-        let planned = match &state {
-            Some(state) => {
-                let previous = self.correlated_param_state.replace(Some(Arc::clone(state)));
-                let planned = self.plan_after_a_write(left_writes, &inner);
-                *self.correlated_param_state.borrow_mut() = previous;
-                planned
-            }
-            None => self.plan_after_a_write(left_writes, &inner),
-        };
+        let planned = self.plan_beside(&left_columns, || {
+            self.plan_for_a_row(state.as_ref(), left_writes, &inner)
+        });
         self.profiling.set(profiling);
         let (mut right_op, right_columns) = planned?;
         if profiling {
@@ -469,7 +442,7 @@ impl super::Planner {
         anti_join: &AntiJoinOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, left_columns) = self.plan_operator(&anti_join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&anti_join.right)?;
+        let (right_op, right_columns) = self.plan_aside(|| self.plan_operator(&anti_join.right))?;
         let schema = self.derive_schema_from_columns(&left_columns);
         Ok(super::common::build_anti_join(
             left_op,
@@ -584,11 +557,13 @@ impl super::Planner {
         // `relationships(p)`, a list literal of nodes, ...) are nodes or
         // edges, so a property read takes the right entity, and the items of
         // a list of maps or paths with nodes in them keep them; the items of
-        // any other list are values. A list literal whose items differ
-        // (`[n, 1]`) gives values: one column holds one kind.
+        // any other list are values. A list whose items differ (`[n, 1]`,
+        // `[a, r, b]`) gives values: one column holds one kind, so its nodes
+        // and edges go out as references, which keep their kind.
         let item = self
             .entity_value(&unwind.expression)
-            .and_then(|list| list.item());
+            .as_ref()
+            .and_then(EntityValue::item);
 
         // Build output schema
         let mut output_schema = self.derive_schema_from_columns(&final_input_columns);
@@ -603,7 +578,7 @@ impl super::Planner {
         if let Some(ref ord_var) = unwind.ordinality_var {
             columns.push(ord_var.clone());
             output_schema.push(LogicalType::Int64);
-            self.scalar_columns.borrow_mut().insert(ord_var.clone());
+            self.set_column_entity(ord_var, None);
         }
 
         // Add OFFSET column (0-based index) if requested
@@ -611,7 +586,7 @@ impl super::Planner {
         if let Some(ref off_var) = unwind.offset_var {
             columns.push(off_var.clone());
             output_schema.push(LogicalType::Int64);
-            self.scalar_columns.borrow_mut().insert(off_var.clone());
+            self.set_column_entity(off_var, None);
         }
 
         let unwind_op = UnwindOperator::new(
@@ -797,9 +772,7 @@ impl super::Planner {
         // Add the edge variable to output columns and track it as an edge
         let edge_output_column = columns.len();
         columns.push(merge_rel.variable.clone());
-        self.edge_columns
-            .borrow_mut()
-            .insert(merge_rel.variable.clone());
+        self.set_column_entity(&merge_rel.variable, Some(EntityValue::Edge));
 
         // Build output schema: type-aware pass-through for input columns,
         // Edge for the newly-added merge relationship column.
@@ -927,7 +900,7 @@ impl super::Planner {
                 .collect();
             variable_columns.insert(condition.variable.clone(), column);
             let predicate = ExpressionPredicate::new(
-                self.convert_expression(&condition.predicate)?,
+                self.convert_predicate(&condition.predicate)?,
                 variable_columns,
                 Arc::clone(&self.store),
                 self.read_view(),
@@ -965,7 +938,7 @@ impl super::Planner {
         columns.push(path_col_name.clone());
 
         // Mark path length as scalar so plan_return uses LogicalType::Any, not Node
-        self.scalar_columns.borrow_mut().insert(path_col_name);
+        self.set_column_entity(&path_col_name, None);
 
         // The edge variable: the list of the path's edges for a quantified
         // edge pattern (a group variable, as a variable-length expand binds
@@ -973,10 +946,7 @@ impl super::Planner {
         let edge_column = |edge_variable: &String, quantified: bool| {
             let edge_column = self.register_edge_column(&Some(edge_variable.clone()));
             if quantified {
-                self.edge_columns.borrow_mut().remove(&edge_column);
-                self.entity_list_columns
-                    .borrow_mut()
-                    .insert(edge_column.clone(), EntityValue::Edges);
+                self.set_column_entity(&edge_column, Some(EntityValue::Edges));
                 self.group_list_variables
                     .borrow_mut()
                     .insert(edge_column.clone());
@@ -1009,7 +979,7 @@ impl super::Planner {
             format!("_path_nodes_{}", sp.path_alias),
             format!("_path_edges_{}", sp.path_alias),
         ] {
-            self.scalar_columns.borrow_mut().insert(column.clone());
+            self.set_column_entity(&column, None);
             columns.push(column);
         }
         self.set_column_entity(&sp.path_alias, Some(EntityValue::Nested(LogicalType::Path)));
@@ -1030,7 +1000,7 @@ impl super::Planner {
         // Special case: grafeo.procedures() lists all procedures
         let resolved_name = call.name.join(".");
         if resolved_name == "grafeo.procedures" || resolved_name == "procedures" {
-            let result = procedures::procedures_result(registry);
+            let result = procedures::procedures_listing(registry, &self.procedures);
             return self.plan_static_result(result, &call.yield_items);
         }
 
@@ -1042,8 +1012,12 @@ impl super::Planner {
             return self.plan_user_procedure(call, &proc_def);
         }
 
-        // Look up the procedure
-        let procedure = registry.get(&call.name).ok_or_else(|| {
+        // Look up the procedure: a built-in one, else one registered on the database's
+        // configuration, by its whole name
+        let builtin = registry.get(&call.name);
+        let registered = builtin.is_none();
+        let procedure = builtin.or_else(|| self.procedures.get(&call.name));
+        let procedure = procedure.ok_or_else(|| {
             let name = call.name.join(".");
             // A procedure that builds with more features have is no misspelling: the error
             // names the feature that brings it.
@@ -1113,11 +1087,15 @@ impl super::Planner {
         if let Some(lpg_store) = self.lpg_store.as_ref() {
             op = op.with_lpg_store(Arc::clone(lpg_store));
         }
+        // A registered procedure's result is checked against the columns it declares.
+        if registered {
+            op = op.with_shape_check();
+        }
         let operator: Box<dyn Operator> = Box::new(op);
 
         // Procedure outputs are scalar values, not node/edge IDs
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         Ok((operator, output_columns))
@@ -1268,7 +1246,7 @@ impl super::Planner {
 
         // Static result outputs are scalar values, not node/edge IDs
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         Ok((operator, output_columns))
@@ -1380,7 +1358,7 @@ impl super::Planner {
 
         // Procedure outputs are scalar values, not node/edge IDs
         for col in &output_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
+            self.set_column_entity(col, None);
         }
 
         Ok((operator, output_columns))
@@ -1567,33 +1545,16 @@ impl super::Planner {
         let output_schema = self.derive_schema_from_columns(&columns);
         let output_columns = columns.clone();
 
-        // Determine if this is a node or edge using tracked edge columns
-        let is_edge = set_prop.is_edge || self.edge_columns.borrow().contains(&set_prop.variable);
-        let operator: Box<dyn Operator> = if is_edge {
-            Box::new(
-                SetPropertyOperator::new_for_edge(
-                    self.graph_writer()?,
-                    actual_input,
-                    entity_column,
-                    properties,
-                    output_schema,
-                )
-                .with_replace(set_prop.replace),
-            )
-        } else {
-            Box::new(
-                SetPropertyOperator::new_for_node(
-                    self.graph_writer()?,
-                    actual_input,
-                    entity_column,
-                    properties,
-                    output_schema,
-                )
-                .with_replace(set_prop.replace),
-            )
-        };
+        let operator = SetPropertyOperator::new(
+            self.graph_writer()?,
+            actual_input,
+            entity_column,
+            properties,
+            output_schema,
+        )
+        .with_replace(set_prop.replace);
 
-        Ok((operator, output_columns))
+        Ok((Box::new(operator), output_columns))
     }
 
     /// Lowers an ON CREATE / ON MATCH SET expression for a MERGE clause.
@@ -1834,14 +1795,27 @@ impl super::Planner {
 /// ([`PropertyDataType::convert`](grafeo_common::types::PropertyDataType::convert),
 /// ISO's store assignment): a null or a value of that type as it is, an
 /// integer for a `FLOAT` when the float is exact, a number for a `DECIMAL`, a
-/// zoned datetime for a `DATETIME` as its instant. A type name the catalog
-/// does not know takes any value.
+/// zoned datetime for a `DATETIME` as its instant. A `POINT` takes a point or
+/// a null, and any other type name the catalog does not know takes any value.
 ///
 /// # Errors
 ///
 /// A semantic error (42) for a value the type does not take.
 #[cfg(stored_procedures)]
 fn bind_argument(procedure: &str, parameter: &str, type_name: &str, value: Value) -> Result<Value> {
+    let not_of_type = |value: &Value| {
+        Error::from(QueryError::semantic(format!(
+            "argument '{parameter}' of procedure '{procedure}' is {}, not {type_name}",
+            value.type_name()
+        )))
+    };
+    // No property type, so the catalog does not know the name
+    if type_name.eq_ignore_ascii_case("POINT") {
+        return match value {
+            Value::Null | Value::Point(_) => Ok(value),
+            other => Err(not_of_type(&other)),
+        };
+    }
     let Some(declared) = grafeo_common::types::PropertyDataType::from_known_type_name(type_name)
     else {
         return Ok(value);
@@ -1849,12 +1823,7 @@ fn bind_argument(procedure: &str, parameter: &str, type_name: &str, value: Value
     if declared.matches(&value) {
         return Ok(value);
     }
-    declared.convert(&value).ok_or_else(|| {
-        Error::from(QueryError::semantic(format!(
-            "argument '{parameter}' of procedure '{procedure}' is {}, not {type_name}",
-            value.type_name()
-        )))
-    })
+    declared.convert(&value).ok_or_else(|| not_of_type(&value))
 }
 
 /// Whether any property value must be computed per input row.
@@ -1892,6 +1861,15 @@ pub(super) fn read_first_after_a_write(
 }
 
 impl super::Planner {
+    /// Plans an `Eager`: its input, read whole before the first row comes out.
+    pub(super) fn plan_eager(
+        &self,
+        eager: &crate::query::plan::EagerOp,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (op, columns) = self.plan_operator(&eager.input)?;
+        Ok((Box::new(EagerOperator::new(op)), columns))
+    }
+
     /// Plans `input`, the input of a write (a `CREATE`, `SET`, `REMOVE`,
     /// `DELETE` or label change), read whole before the write's first row
     /// when it is not one pass (see [`read_before_writing`]), then given to
@@ -1921,17 +1899,16 @@ impl super::Planner {
 /// Whether `op` is a write that resolves and writes its rows one at a time
 /// from a whole input: the ones [`Planner::plan_write_input`] plans.
 fn writes_row_by_row(op: &LogicalOperator) -> bool {
-    matches!(
-        op,
+    match op {
         LogicalOperator::CreateNode(_)
-            | LogicalOperator::CreateEdge(_)
-            | LogicalOperator::Create(_)
-            | LogicalOperator::DeleteNode(_)
-            | LogicalOperator::DeleteEdge(_)
-            | LogicalOperator::SetProperty(_)
-            | LogicalOperator::AddLabel(_)
-            | LogicalOperator::RemoveLabel(_)
-    )
+        | LogicalOperator::CreateEdge(_)
+        | LogicalOperator::Create(_)
+        | LogicalOperator::SetProperty(_)
+        | LogicalOperator::AddLabel(_)
+        | LogicalOperator::RemoveLabel(_) => true,
+        LogicalOperator::Delete(delete) => !super::after_write::deletes_at_the_end(delete),
+        _ => false,
+    }
 }
 
 /// The planned input `op` of a write (a `CREATE`, `SET`, `REMOVE` or

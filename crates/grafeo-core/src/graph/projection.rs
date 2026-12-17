@@ -30,7 +30,7 @@ use grafeo_common::utils::hash::FxHashMap;
 
 use super::Direction;
 use super::lpg::{CompareOp, Edge, Node};
-use super::traits::{GraphStore, Labels};
+use super::traits::{GraphStore, IdCursor, Labels};
 use crate::statistics::Statistics;
 
 /// Defines which nodes and edges are included in a projection.
@@ -253,31 +253,106 @@ impl GraphStore for GraphProjection {
         key: &PropertyKey,
         view: ReadView,
     ) -> Result<Vec<Option<Value>>> {
+        let mut values = Vec::with_capacity(ids.len());
+        self.node_property_batch_into(ids, key, view, &mut values)?;
+        Ok(values)
+    }
+
+    fn node_property_batch_into(
+        &self,
+        ids: &[NodeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
         // The nodes in the projection read through the inner store's batch;
         // the others have no value here.
         let mut included = Vec::with_capacity(ids.len());
+        let mut inside = Vec::with_capacity(ids.len());
         for &id in ids {
-            included.push(self.node_id_matches(id, view)?);
+            let matches = self.node_id_matches(id, view)?;
+            included.push(matches);
+            if matches {
+                inside.push(id);
+            }
         }
-        let inside: Vec<NodeId> = ids
-            .iter()
-            .zip(&included)
-            .filter_map(|(&id, &included)| included.then_some(id))
-            .collect();
-        let mut values = self
-            .inner
-            .node_property_batch(&inside, key, view)?
-            .into_iter();
-        Ok(included
-            .iter()
-            .map(|&included| {
-                if included {
-                    values.next().flatten()
-                } else {
-                    None
-                }
-            })
-            .collect())
+        if inside.len() == ids.len() {
+            return self.inner.node_property_batch_into(&inside, key, view, out);
+        }
+        if inside.is_empty() {
+            out.resize(ids.len(), None);
+            return Ok(());
+        }
+        self.inner
+            .node_property_batch_into(&inside, key, view, out)?;
+        let mut src = inside.len();
+        out.resize(ids.len(), None);
+        for dst in (0..ids.len()).rev() {
+            if included[dst] {
+                src -= 1;
+                out[dst] = out[src].take();
+            } else {
+                out[dst] = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn edge_property_batch(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+    ) -> Result<Vec<Option<Value>>> {
+        let mut values = Vec::with_capacity(ids.len());
+        self.edge_property_batch_into(ids, key, view, &mut values)?;
+        Ok(values)
+    }
+
+    fn edge_property_batch_into(
+        &self,
+        ids: &[EdgeId],
+        key: &PropertyKey,
+        view: ReadView,
+        out: &mut Vec<Option<Value>>,
+    ) -> Result<()> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut included = Vec::with_capacity(ids.len());
+        let mut inside = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let matches = self.edge_type(id, view)?.is_some();
+            included.push(matches);
+            if matches {
+                inside.push(id);
+            }
+        }
+        if inside.len() == ids.len() {
+            return self.inner.edge_property_batch_into(&inside, key, view, out);
+        }
+        if inside.is_empty() {
+            out.resize(ids.len(), None);
+            return Ok(());
+        }
+        self.inner
+            .edge_property_batch_into(&inside, key, view, out)?;
+        let mut src = inside.len();
+        out.resize(ids.len(), None);
+        for dst in (0..ids.len()).rev() {
+            if included[dst] {
+                src -= 1;
+                out[dst] = out[src].take();
+            } else {
+                out[dst] = None;
+            }
+        }
+        Ok(())
     }
 
     fn node_properties_batch(
@@ -400,6 +475,41 @@ impl GraphStore for GraphProjection {
         self.projected(ids, view)
     }
 
+    // The inner store's pages, filtered as the lists above filter them; a
+    // page the filter empties is followed by the next, so no call appends
+    // nothing while ids are left.
+    fn node_ids_after(
+        &self,
+        labels: &[&str],
+        view: ReadView,
+        cursor: &mut IdCursor,
+        want: usize,
+        into: &mut Vec<NodeId>,
+    ) -> Result<()> {
+        let unfiltered = !self.spec.filters_labels()
+            || (!labels.is_empty() && labels.iter().all(|label| self.label_is_projected(label)));
+        loop {
+            let from = into.len();
+            self.inner
+                .node_ids_after(labels, view, cursor, want, into)?;
+            if unfiltered || into.len() == from {
+                return Ok(());
+            }
+            let mut kept = from;
+            for index in from..into.len() {
+                let id = into[index];
+                if self.node_id_matches(id, view)? {
+                    into[kept] = id;
+                    kept += 1;
+                }
+            }
+            into.truncate(kept);
+            if kept > from {
+                return Ok(());
+            }
+        }
+    }
+
     // Exact for a label outside the spec as well: `count(n)` reads it, not
     // only the planner.
     fn nodes_by_label_count(&self, label: &str, view: ReadView) -> Result<usize> {
@@ -474,6 +584,10 @@ impl GraphStore for GraphProjection {
 
     fn index_serves(&self, labels: &[&str], property: &str) -> bool {
         self.inner.index_serves(labels, property)
+    }
+
+    fn index_waits(&self, labels: &[&str], property: &str) -> bool {
+        self.inner.index_waits(labels, property)
     }
 
     fn has_label_index(&self, label: &str, property: &str) -> bool {
@@ -720,6 +834,38 @@ mod tests {
         store.create_edge(alix, grafeo, "CONTRIBUTES_TO");
 
         store
+    }
+
+    /// A paged scan of a projection lists what its whole lists list, a page
+    /// at a time, though most of the inner store's nodes are outside the spec:
+    /// no page is empty while ids are left.
+    #[test]
+    fn a_paged_scan_lists_the_projected_nodes_a_page_at_a_time() {
+        use crate::graph::traits::paged_node_ids;
+
+        let store = Arc::new(RowGroupStore::new());
+        for index in 0..300 {
+            store.create_node(if index % 150 == 0 {
+                &["Person", "Admin"][..]
+            } else {
+                &["Admin"][..]
+            });
+        }
+        store.create_node(&["City"]);
+        let spec = ProjectionSpec::new().with_node_labels(["Person", "City"]);
+        let proj = GraphProjection::new(store, spec);
+        let view = ReadView::latest();
+        for labels in [&[][..], &["Admin"], &["Person"], &["Admin", "City"]] {
+            let (ids, pages) = paged_node_ids(&proj, labels, 1);
+            let whole = match labels {
+                [] => proj.node_ids(view),
+                [label] => proj.nodes_by_label(label, view),
+                labels => proj.nodes_with_any_label(labels, view),
+            }
+            .unwrap();
+            assert_eq!(ids, whole, "{labels:?}");
+            assert!(pages.len() > 1, "{labels:?}: one page: {pages:?}");
+        }
     }
 
     #[test]
@@ -1268,7 +1414,7 @@ mod tests {
         );
 
         assert!(store.delete_edge(edges[0]));
-        store.delete_node_edges(nodes[1]);
+        store.delete_node_edges(nodes[1]).unwrap();
         assert!(store.delete_node(nodes[1]));
         let epoch = store.current_epoch();
         assert!(
@@ -1428,6 +1574,46 @@ mod tests {
         assert_eq!(results[0], Some(Value::from("Alix"))); // Person: visible
         assert_eq!(results[1], None); // City: filtered out
         assert_eq!(results[2], Some(Value::from("Gus"))); // Person: visible
+    }
+
+    #[test]
+    fn edge_property_batch_mixed() {
+        let (store, _, edges) = setup_social_graph_with_ids();
+        let key = PropertyKey::from("since");
+
+        // A label filter leaves out edges[1], whose end Amsterdam is a City,
+        // though its type passes and it has a value (since: 2018).
+        let spec = ProjectionSpec::new().with_node_labels(["Person"]);
+        let proj = GraphProjection::new(store.clone(), spec);
+        let results = proj
+            .edge_property_batch(&[edges[0], edges[1], edges[0]], &key, ReadView::latest())
+            .unwrap();
+        assert_eq!(
+            results,
+            vec![Some(Value::Int64(2020)), None, Some(Value::Int64(2020))]
+        );
+
+        let spec = ProjectionSpec::new().with_edge_types(["KNOWS"]);
+        let proj = GraphProjection::new(store, spec);
+
+        // edges[0] = KNOWS (since: 2020), edges[1] = LIVES_IN (filtered out)
+        let ids = vec![edges[0], edges[1], edges[0]];
+        let results = proj
+            .edge_property_batch(&ids, &key, ReadView::latest())
+            .unwrap();
+        assert_eq!(
+            results,
+            vec![Some(Value::Int64(2020)), None, Some(Value::Int64(2020))]
+        );
+
+        // Reuse output buffer across calls via edge_property_batch_into.
+        let mut buf = vec![Some(Value::Int64(999))];
+        proj.edge_property_batch_into(&[edges[0]], &key, ReadView::latest(), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![Some(Value::Int64(2020))]);
+        proj.edge_property_batch_into(&[edges[1]], &key, ReadView::latest(), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![None]);
     }
 
     // 6. node_properties_batch and selective batch

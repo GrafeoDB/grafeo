@@ -112,6 +112,8 @@ impl Open {
     #[doc(hidden)]
     #[must_use]
     pub(crate) fn rdf_overlay_len(&self) -> usize {
+        // A snapshot restore waits for it, or it for the restore.
+        let _read = self.transaction_manager.hold_direct_read();
         self.rdf_store.overlay().len()
     }
 
@@ -120,6 +122,21 @@ impl Open {
     #[must_use]
     pub(crate) fn rdf_overlay_views_extended(&self) -> u64 {
         self.rdf_store.overlay().views_extended()
+    }
+}
+
+/// Refuses a triple of `triples` that is no RDF triple; `nothing_was` says what the call did
+/// not do (`inserted`).
+pub(crate) fn check_triples(
+    triples: &[grafeo_core::graph::rdf::Triple],
+    nothing_was: &str,
+) -> Result<()> {
+    match triples.iter().find(|triple| !triple.is_valid()) {
+        Some(triple) => Err(grafeo_common::utils::error::Error::InvalidValue(format!(
+            "{triple} is no RDF triple: a subject is an IRI or a blank node, a predicate \
+             an IRI; nothing was {nothing_was}"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -146,12 +163,7 @@ impl Open {
         triples: Vec<grafeo_core::graph::rdf::Triple>,
         graph: Option<&str>,
     ) -> Result<usize> {
-        if let Some(triple) = triples.iter().find(|triple| !triple.is_valid()) {
-            return Err(grafeo_common::utils::error::Error::InvalidValue(format!(
-                "{triple} is no RDF triple: a subject is an IRI or a blank node, a predicate \
-                 an IRI; nothing was inserted"
-            )));
-        }
+        check_triples(&triples, "inserted")?;
         // Their estimate is reserved first (refused before anything is
         // inserted, after the buffer manager made what room it could), and
         // the store takes it: the inserts grow its count within it.
@@ -174,7 +186,6 @@ impl Open {
         triples: &[grafeo_core::graph::rdf::Triple],
     ) -> Result<Option<grafeo_common::memory::buffer::MemoryGrant>> {
         use grafeo_common::memory::buffer::MemoryRegion;
-        use grafeo_common::utils::error::LimitBound;
 
         let Some(manager) = self.rdf_store.memory_manager() else {
             return Ok(None);
@@ -183,12 +194,7 @@ impl Open {
             .iter()
             .map(grafeo_core::graph::rdf::RdfStore::insert_bytes_estimate)
             .sum();
-        let mut grant = manager.empty_grant(MemoryRegion::GraphStorage);
-        if grant.try_grow(bytes) || (manager.make_room(bytes) && grant.try_grow(bytes)) {
-            Ok(Some(grant))
-        } else {
-            Err(manager.refusal(LimitBound::MemoryLimit, bytes).into())
-        }
+        Ok(Some(manager.reserve(bytes, MemoryRegion::GraphStorage)?))
     }
 
     pub(crate) fn load_rdf(
@@ -343,8 +349,36 @@ fn parse_rdf(
             .parse(text)
             .map_err(|error| Error::InvalidValue(format!("{source} is no Turtle: {error}"))),
         RdfFormat::NTriples => grafeo_core::graph::rdf::parse_ntriples_text(text)
+            .map(own_blank_nodes)
             .map_err(|error| Error::InvalidValue(format!("{source} is no N-Triples: {error}"))),
     }
+}
+
+/// `triples` with each blank node label given a prefix no other load has: a document scopes its
+/// labels (RDF 1.1 Concepts, 3.4), so its blank nodes are new ones on each load, as the Turtle
+/// parser makes them.
+fn own_blank_nodes(
+    triples: Vec<grafeo_core::graph::rdf::Triple>,
+) -> Vec<grafeo_core::graph::rdf::Triple> {
+    use grafeo_core::graph::rdf::{BlankNode, Term, Triple};
+
+    let blank =
+        |triple: &Triple| triple.subject().is_blank_node() || triple.object().is_blank_node();
+    if !triples.iter().any(blank) {
+        return triples;
+    }
+    let prefix = BlankNode::fresh_label();
+    let own = |term: Term| match term {
+        Term::BlankNode(node) => Term::blank(format!("{prefix}_{}", node.id())),
+        term => term,
+    };
+    triples
+        .into_iter()
+        .map(|triple| {
+            let (subject, predicate, object) = triple.into_parts();
+            Triple::new_unchecked(own(subject), predicate, own(object))
+        })
+        .collect()
 }
 
 /// Fails for an empty named graph: a graph IRI has text.
@@ -678,7 +712,7 @@ impl GrafeoDB {
     /// that part of the database alive past `close()`.
     #[deprecated(
         since = "0.6.3",
-        note = "writes through the RDF store bypass transactions, snapshots and the log; write with SPARQL updates in a session or transaction, or `batch_insert_rdf`; read with SPARQL in a session. Removed in 0.7.0"
+        note = "writes through the RDF store bypass transactions, snapshots and the log; write in a session or transaction with SPARQL updates, `Session::insert_triples` and `Session::delete_triples`, or with `batch_insert_rdf`; read with SPARQL in a session. Removed in 0.7.0"
     )]
     #[must_use]
     pub fn rdf_store(&self) -> Arc<RdfStore> {
@@ -731,8 +765,8 @@ impl GrafeoDB {
     /// # Errors
     ///
     /// Returns the read-only error on a read-only database, the
-    /// database-closed error after `close()`, and the incomplete-commit error after a commit
-    /// that did not complete.
+    /// database-closed error after `close()`, the incomplete-commit error after a commit
+    /// that did not complete, and an error when a triple is no RDF triple.
     pub fn batch_insert_rdf(
         &self,
         triples: impl IntoIterator<Item = grafeo_core::graph::rdf::Triple>,
@@ -751,6 +785,9 @@ impl GrafeoDB {
     /// inserted when a line does not parse. `format` names the syntax, or
     /// `None` for the one the file's extension names (`.ttl`, `.nt`). Returns
     /// how many triples were new.
+    ///
+    /// The document's blank nodes are new nodes on every load, stored under
+    /// labels of their own: `_:alix` in two loads names two nodes.
     ///
     /// [`load_rdf_into`](Self::load_rdf_into) loads into a named graph, and
     /// [`load_rdf_text`](Self::load_rdf_text) loads text.

@@ -120,6 +120,8 @@ impl Database {
             wal_records_at_checkpoint: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(all(feature = "wal", feature = "grafeo-file"))]
             wal_retention: Arc::default(),
+            #[cfg(feature = "grafeo-file")]
+            compacts: false,
         }
     }
 }
@@ -297,21 +299,24 @@ fn the_registered_consumers_report_the_store_and_its_indexes() {
     let database = Database::new();
     items(&database, None, 100);
     #[cfg(feature = "text-index")]
-    database.root.add_text_index(
-        "Item",
-        "name",
-        Arc::new(parking_lot::RwLock::new(
-            super::super::index::text_index_from_data(
-                &*database.root,
-                "Item",
-                "name",
-                &grafeo_core::index::text::TextIndexOptions::new(),
-            )
-            .unwrap(),
-        )),
-    );
+    database
+        .root
+        .add_text_index(
+            "Item",
+            "name",
+            Arc::new(parking_lot::RwLock::new(
+                super::super::index::text_index_from_data(
+                    &*database.root,
+                    "Item",
+                    "name",
+                    &grafeo_core::index::text::TextIndexOptions::new(),
+                )
+                .unwrap(),
+            )),
+        )
+        .unwrap();
     let manager = BufferManager::with_budget(1 << 30);
-    super::register_row_group_consumers(
+    let _consumers = super::register_row_group_consumers(
         &manager,
         &database.root,
         #[cfg(feature = "vector-index")]
@@ -371,14 +376,17 @@ mod consumers {
         assert!(database.root.create_graph("trips").unwrap());
         items(&database, Some("trips"), 300);
         for graph in [None, Some("trips")] {
-            database.store(graph).add_vector_index(
-                "Item",
-                "embedding",
-                Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
-                    2,
-                    DistanceMetric::Euclidean,
-                )))),
-            );
+            database
+                .store(graph)
+                .add_vector_index(
+                    "Item",
+                    "embedding",
+                    Arc::new(VectorIndexKind::Hnsw(HnswIndex::new(HnswConfig::new(
+                        2,
+                        DistanceMetric::Euclidean,
+                    )))),
+                )
+                .unwrap();
         }
         (database, ids)
     }
@@ -475,7 +483,7 @@ mod consumers {
         assert!(newest.iter().all(|id| id.as_u64() >= ROW_GROUP));
         assert_eq!(database.root.append_node_group(), Some(1));
         let manager = BufferManager::with_budget(1 << 20);
-        register_row_group_consumers(
+        let _consumers = register_row_group_consumers(
             &manager,
             &database.root,
             Some(std::sync::Arc::new(
@@ -632,7 +640,8 @@ mod file {
                         &database.catalog,
                         #[cfg(feature = "triple-store")]
                         &database.rdf_store,
-                    )?;
+                    )?
+                    .history;
                     assert_eq!(history, None, "no history is kept");
                     Ok(database)
                 })
@@ -640,7 +649,7 @@ mod file {
             database
                 .root
                 .sync_epoch(EpochId::new(fm.active_header().epoch));
-            continue_row_group_epochs(&database.root, &database.transaction_manager);
+            continue_row_group_epochs(&database.root, &database.transaction_manager).unwrap();
             Self { database, fm }
         }
 
@@ -697,7 +706,11 @@ mod file {
             .spill_node_property_column(&embedding(), &files)
             .1
             .unwrap();
-        let spilled = created.database.root.memory();
+        // A checkpoint collects first: the versions it settles are counted
+        // before it, so the figures compare the column alone.
+        let root = &created.database.root;
+        root.collect(root.current_epoch());
+        let spilled = root.memory();
         created.checkpoint().unwrap();
         assert_eq!(
             created.database.root.memory(),
@@ -733,13 +746,14 @@ mod file {
     feature = "vector-index",
     feature = "testing-crash-injection"
 ))]
-const CHECKPOINT_POINTS: [&str; 8] = [
+const CHECKPOINT_POINTS: [&str; 9] = [
     "flush:before_serialize",
     "flush:after_rotate",
     "flush:after_snapshot",
     "checkpoint:after_chunks",
     "checkpoint:after_data_sync",
     "checkpoint:after_header",
+    "checkpoint:read_back",
     "checkpoint:before_trim",
     "flush:after_write",
 ];

@@ -461,6 +461,111 @@ fn dotted_access_on_a_node_expression_reads_the_node() {
     );
 }
 
+/// A key read takes any expression whose value can be a node, an edge or a
+/// map: an item of joined, sliced or built lists, and the value a `CASE`,
+/// `coalesce` or `nullif` chooses.
+#[test]
+fn a_key_read_takes_every_expression_that_can_hold_an_element() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:City {n: 1})-[:ROAD {n: 2}]->(:City {n: 3})")
+        .unwrap();
+    let read = |cypher: bool, expression: &str| -> Value {
+        let query =
+            format!("MATCH p = (a:City)-[r:ROAD]->(b:City) RETURN {expression} AS x, count(*)");
+        let session = db.session();
+        let result = if cypher {
+            session.execute_cypher(&query)
+        } else {
+            session.execute(&query)
+        };
+        let result = result.unwrap_or_else(|error| panic!("{expression}: {error}"));
+        assert_eq!(result.rows().len(), 1, "{expression}");
+        result.rows()[0][0].clone()
+    };
+    let both = [
+        ("([a] + [1] + [r])[0].n", 1),
+        ("([a] + [1] + [r])[2].n", 2),
+        ("tail([a] + [b])[0].n", 3),
+        ("reverse([a] + [b])[0].n", 3),
+        ("head([a] + [b]).n", 1),
+        ("[a, r, b][1..][0].n", 2),
+        ("([[a]] + [[b]])[1][0].n", 3),
+        ("[x IN [a, b] | x][1].n", 3),
+        ("[x IN [a, b] WHERE x.n > 1][0].n", 3),
+        ("coalesce(null, r).n", 2),
+        ("coalesce(null, [a, b])[1].n", 3),
+        ("(CASE WHEN a.n = 1 THEN b ELSE a END).n", 3),
+        ("(CASE WHEN a.n = 1 THEN [b] ELSE [a] END)[0].n", 3),
+        ("nullif(a, b).n", 1),
+        ("reduce(last = a, x IN [r, b] | x).n", 3),
+    ];
+    for (expression, expected) in both {
+        for cypher in [false, true] {
+            assert_eq!(
+                read(cypher, expression),
+                Value::Int64(expected),
+                "{expression}, Cypher: {cypher}"
+            );
+        }
+    }
+    // openCypher's `+` appends a value that is no list; GQL's `+` is numeric or temporal.
+    for (expression, expected) in [("([1] + {n: 7})[1].n", 7), ("(nodes(p) + r)[2].n", 2)] {
+        assert_eq!(
+            read(true, expression),
+            Value::Int64(expected),
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("([1] || [{n: 7}])[1].n", 7),
+        ("([a] || [1] || [r])[0].n", 1),
+        ("([a] || [1] || [r])[2].n", 2),
+        ("(nodes(p) || [r])[2].n", 2),
+        ("(collect(a) || [1])[0].n", 1),
+        ("(VALUE { MATCH (z:City {n: 3}) RETURN z }).n", 3),
+    ] {
+        assert_eq!(
+            read(false, expression),
+            Value::Int64(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// An expression whose value is never a node, an edge or a map is refused
+/// before the query runs, also inside the forms that pass a value on.
+#[test]
+fn a_key_read_refuses_what_can_hold_no_element() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:City {n: 1})").unwrap();
+    for expression in [
+        "(1 + 2).n",
+        "('a' || 'b').n",
+        "('a' || 'b')[0].n",
+        "([a] || [a]).n",
+        "coalesce(1, 'x').n",
+        "(CASE WHEN a.n = 1 THEN 1 ELSE 'x' END).n",
+        "keys(a)[0].n",
+        "labels(a)[0].n",
+        "size([a]).n",
+        "(a = a).n",
+    ] {
+        let error = db
+            .execute(&format!("MATCH (a:City) RETURN {expression} AS x"))
+            .expect_err(expression)
+            .to_string();
+        assert!(
+            error.contains("is not a map value, a node or an edge"),
+            "{expression}: {error}"
+        );
+    }
+    let error = db
+        .execute("MATCH (a:City) WHERE ([1] || collect(a))[0].n = 1 RETURN a")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("aggregate"), "{error}");
+}
+
 /// The people of three cities, for the grouping cases: Amsterdam three,
 /// Berlin two, Paris one; `x` and `y` with `y = 2x`.
 fn cities() -> GrafeoDB {

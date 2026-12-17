@@ -1,5 +1,6 @@
 //! SPARQL Lexer.
 
+use grafeo_common::types::rdf::{is_name_char, is_name_start_char};
 use grafeo_common::utils::error::SourceSpan;
 
 use crate::query::limits::NameLimit;
@@ -483,7 +484,7 @@ impl<'a> Lexer<'a> {
             '?' => {
                 self.advance();
                 // Check if it's a variable or the ? path operator
-                if self.current_char().is_ascii_alphanumeric() || self.current_char() == '_' {
+                if Self::is_variable_start(self.current_char()) {
                     self.scan_variable_rest()
                 } else {
                     TokenKind::QuestionMark
@@ -491,7 +492,11 @@ impl<'a> Lexer<'a> {
             }
             '$' => {
                 self.advance();
-                self.scan_variable_rest()
+                if Self::is_variable_start(self.current_char()) {
+                    self.scan_variable_rest()
+                } else {
+                    TokenKind::Error
+                }
             }
             '_' => {
                 // Could be blank node label _:xxx or identifier
@@ -624,8 +629,7 @@ impl<'a> Lexer<'a> {
     fn scan_variable_rest(&mut self) -> TokenKind {
         // Already consumed ? or $
         while self.position < self.input.len() {
-            let ch = self.current_char();
-            if ch.is_ascii_alphanumeric() || ch == '_' {
+            if Self::is_variable_char(self.current_char()) {
                 self.advance();
             } else {
                 break;
@@ -634,19 +638,35 @@ impl<'a> Lexer<'a> {
         TokenKind::Variable
     }
 
+    /// A character that may start a variable's name (VARNAME): a name start or a digit.
+    fn is_variable_start(ch: char) -> bool {
+        is_name_start_char(ch) || ch.is_ascii_digit()
+    }
+
+    /// A character of a variable's name after the first (VARNAME): a name character but `-`.
+    fn is_variable_char(ch: char) -> bool {
+        is_name_char(ch) && ch != '-'
+    }
+
     fn scan_blank_node_label(&mut self) -> TokenKind {
         // Consume '_'
         self.advance();
         // Consume ':'
         self.advance();
 
-        // Label
-        while self.position < self.input.len() {
-            let ch = self.current_char();
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
-                self.advance();
-            } else {
+        // BLANK_NODE_LABEL: a name start or a digit, then name characters. Dots belong to the
+        // label only before more of it: the last one ends the statement.
+        if !self.input[self.position..].starts_with(Self::is_variable_start) {
+            return TokenKind::Error;
+        }
+        loop {
+            let rest = &self.input[self.position..];
+            let dots = rest.len() - rest.trim_start_matches('.').len();
+            if !rest[dots..].starts_with(is_name_char) {
                 break;
+            }
+            for _ in 0..=dots {
+                self.advance();
             }
         }
 

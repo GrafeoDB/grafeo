@@ -19,6 +19,7 @@ Where the series and the Grafeo AI memory demo (a replay of Richard founding and
   - Pied Piper's later offices are not modelled, so the Mountain View office is its base from 2014-09 on.
 - **Roles are condensed**: each person has the roles the story needs, not every title change in the series.
   - Jack Barker's Hooli roles are `Executive` until 2017-06 and `CEO` from 2017-06 to 2018-04; the start of his time at Hooli is not dated.
+  - Hoover's (`Head of Security`) and Denpok's (`Spiritual Advisor`) Hooli roles are not dated.
   - The Box is first pitched at Pied Piper under Jack Barker and later sold by Hooli as the Signature Edition, so the `the-box` product has `first_pitched_at` set to `Pied Piper`.
 - **Some details are kept vague or invented**:
   - Fiona's maker is described only as a robotics startup.

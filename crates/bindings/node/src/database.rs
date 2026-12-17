@@ -133,6 +133,7 @@ pub(crate) fn closed_error() -> NodeGrafeoError {
     .into()
 }
 
+/// Your connection to a Grafeo database.
 #[napi(js_name = "GrafeoDB")]
 pub struct JsGrafeoDB {
     inner: SharedDb,
@@ -264,8 +265,8 @@ pub struct CreateOptions {
     pub wal_segment_size: Option<i64>,
     /// How many bytes the database may hold: by default 75% of the memory
     /// the process may use (a container's limit included). A write past it
-    /// throws `GRAFEO-S001` and changes nothing; reads keep working. A file
-    /// opened over it opens, reads and lists `MEMORY_LIMIT_PASSED` in
+    /// throws `GRAFEO-S001` and changes nothing; reads keep working. An open
+    /// that holds more (a log it replayed) opens, reads and lists `MEMORY_LIMIT_PASSED` in
     /// `openWarnings()`. A database file stores an explicit limit.
     pub memory_limit: Option<i64>,
     /// How many bytes one statement's sorts, joins and aggregates may hold,
@@ -1016,10 +1017,15 @@ impl JsGrafeoDB {
     }
 
     /// What the open had to say: `{ code, message, context }` for each,
-    /// `MEMORY_LIMIT_PASSED` when the data passes the memory limit (reads
+    /// `MEMORY_LIMIT_PASSED` when what the open holds passes the memory limit
+    /// (a log it replayed; data it left in the file does not count; reads
     /// work, writes that need memory throw `GRAFEO-S001`),
-    /// `MEMORY_DETECTION_FALLBACK` and `GRAPH_TYPE_NOT_BOUND`. Empty for a
-    /// clean open.
+    /// `MEMORY_DETECTION_FALLBACK`, `GRAPH_TYPE_NOT_BOUND`,
+    /// `DELETED_EDGES_LEFT_OUT` (a file of 0.6.3 or earlier held deleted edges
+    /// in part, and the open repaired them), `DAMAGED_STATISTICS` (counts or
+    /// value ranges in the file are damaged; the data is whole) and
+    /// `UNREADABLE_CURSOR` (a salvaging open could not read a cursor of the WAL;
+    /// the log moved past it). Empty for a clean open.
     #[napi(js_name = "openWarnings", ts_return_type = "Array<OpenWarning>")]
     pub fn open_warnings(&self) -> Result<serde_json::Value> {
         let warnings = self
@@ -1606,6 +1612,10 @@ impl JsGrafeoDB {
     /// operators such as `{rank: {$gt: 19}}`): both the text and the vector
     /// search keep only matching nodes before fusion, so up to k matching
     /// nodes come back.
+    ///
+    /// `ef` is the search beam width of the vector half, as for vectorSearch
+    /// (default: the index's): higher finds more of the true neighbours and
+    /// is slower.
     #[napi(js_name = "hybridSearch")]
     #[allow(clippy::too_many_arguments)]
     // reason: f64->f32 is intentional: HNSW index uses f32 vectors
@@ -1623,6 +1633,7 @@ impl JsGrafeoDB {
         #[napi(ts_arg_type = "Record<string, any> | undefined | null")] filters: Option<
             types::Properties,
         >,
+        ef: Option<u32>,
     ) -> Result<Vec<Vec<f64>>> {
         let filter_map = convert_json_filters(filters)?;
         let db = self.inner.share()?;
@@ -1638,17 +1649,21 @@ impl JsGrafeoDB {
             let query_vec_f32: Option<Vec<f32>> =
                 query_vector.map(|v| v.iter().map(|&x| x as f32).collect());
 
+            let mut options = grafeo_engine::database::HybridSearchOptions::new();
+            options.query_vector = query_vec_f32.as_deref();
+            options.ef = ef.map(|ef| ef as usize);
+            options.fusion = fusion_method;
+            options.filters = filter_map.as_ref();
+
             let db = db.read()?;
             let results = db
-                .hybrid_search(
+                .hybrid_search_with(
                     &label,
                     &text_property,
                     &vector_property,
                     &query_text,
-                    query_vec_f32.as_deref(),
                     k as usize,
-                    fusion_method,
-                    filter_map.as_ref(),
+                    &options,
                 )
                 .map_err(NodeGrafeoError::from)
                 .map_err(napi::Error::from)?;
@@ -1689,15 +1704,20 @@ impl JsGrafeoDB {
 impl JsGrafeoDB {
     /// Enable CDC for all future sessions, and store the setting with the
     /// database: a reopen has it on. An in-memory database keeps it while it
-    /// is open. Throws when the setting cannot be stored (a read-only open,
-    /// a failed checkpoint); it stays as it was.
+    /// is open. While the setting is stored on, the database keeps its WAL
+    /// for the durable change feed, which only the Rust API reads in 0.6.4,
+    /// up to the retention limit (1 GiB by default): `<path>.wal` stays after
+    /// `close()`. `disableCdc()` releases that WAL at the next checkpoint.
+    /// Throws when the setting cannot be stored (a read-only open, a failed
+    /// checkpoint); it stays as it was.
     #[napi(js_name = "enableCdc")]
     pub fn enable_cdc(&self) -> Result<()> {
         self.set_cdc(true)
     }
 
     /// Disable CDC for all future sessions, and store the setting with the
-    /// database: a reopen has it off. Throws as `enableCdc` does.
+    /// database: a reopen has it off. The WAL kept for the change feed is
+    /// released at the next checkpoint. Throws as `enableCdc` does.
     #[napi(js_name = "disableCdc")]
     pub fn disable_cdc(&self) -> Result<()> {
         self.set_cdc(false)

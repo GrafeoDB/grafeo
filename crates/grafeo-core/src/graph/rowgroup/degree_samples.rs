@@ -1,8 +1,10 @@
 //! Degrees of a label's nodes, read from a sample and cached, for the planner.
 //!
 //! A sample reads the committed state only, so a plan does not depend on who plans
-//! first, and it is a function of the data only: the same ranks on every platform,
-//! whichever chunks are resident. It costs no write and no file format.
+//! first, and what it reads is a function of the data only: the same ranks on every
+//! platform. A sample never loads a part: while one it needs is only on file there is
+//! none, so a plan can depend on which parts are in memory, the rows never do. It costs
+//! no write and no file format.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +16,7 @@ use parking_lot::Mutex;
 
 use super::RowGroupStore;
 use crate::graph::Direction;
-use crate::graph::traits::{DEGREE_SAMPLE_NODES, GraphStore};
+use crate::graph::traits::DEGREE_SAMPLE_NODES;
 
 /// The most nodes a sample reads. A label of at most this many is read whole.
 const SAMPLE_NODES: usize = DEGREE_SAMPLE_NODES;
@@ -207,14 +209,15 @@ impl Sample {
 
 impl RowGroupStore {
     /// About [`SAMPLE_NODES`] committed nodes of `label`, and whether they are all of them (see
-    /// `sampled_nodes_with_label`): never the label's list.
-    fn sample_of_label(&self, label: &str, view: ReadView) -> (Vec<NodeId>, bool) {
+    /// `sampled_nodes_with_label`): never the label's list. `None` when a part it reads is on
+    /// file, as the estimates read a failed read.
+    fn sample_of_label(&self, label: &str, view: ReadView) -> Option<(Vec<NodeId>, bool)> {
         let inner = self.inner.read();
         match inner.label_id(label) {
-            Some(label) => {
-                inner.sampled_nodes_with_label(label, SAMPLE_NODES, super::Read::view(view))
-            }
-            None => (Vec::new(), true),
+            Some(label) => inner
+                .sampled_nodes_with_label(label, SAMPLE_NODES, super::Read::view(view))
+                .ok(),
+            None => Some((Vec::new(), true)),
         }
     }
 
@@ -370,7 +373,7 @@ impl RowGroupStore {
             return None;
         }
         let view = ReadView::latest();
-        let (sample, _) = self.sample_of_label(far_label, view);
+        let (sample, _) = self.sample_of_label(far_label, view)?;
         let reads = sample.len() as u64;
         if sample.is_empty() || *budget < reads {
             return None;
@@ -382,12 +385,12 @@ impl RowGroupStore {
         let names: Vec<ArcStr> = types.iter().map(|name| ArcStr::from(*name)).collect();
         let (mut entries, mut squares) = (0.0_f64, 0.0_f64);
         for node in &sample {
-            let length = self.inner.read().entries_of_types_at_most(
-                *node,
-                back,
-                &names,
-                super::Read::view(view),
-            )? as f64;
+            let length = self
+                .inner
+                .read()
+                .entries_of_types_at_most(*node, back, &names, super::Read::view(view))
+                .ok()
+                .flatten()? as f64;
             entries += length;
             squares += length * length;
         }
@@ -453,10 +456,14 @@ impl RowGroupStore {
         };
         let (via, on) = (types_of(&key.via_types), types_of(&key.on_types));
         let (starts, every_start_read) = match &key.start_label {
-            Some(label) => self.sample_of_label(label, view),
+            Some(label) => self.sample_of_label(label, view)?,
             // No label: every node is a start, sampled from the list of them.
             None => {
-                let nodes = self.node_ids(view).ok()?;
+                let nodes = self
+                    .inner
+                    .read()
+                    .visible_node_ids(super::Read::view(view))
+                    .ok()?;
                 if nodes.len() <= SAMPLE_NODES {
                     (nodes, true)
                 } else {
@@ -502,7 +509,7 @@ impl RowGroupStore {
                 let within = spare.saturating_mul(held as u64).max(held as u64);
                 let wanted = here[held - 1] - offset + 1;
                 let limit = usize::try_from(wanted.min(within)).unwrap_or(usize::MAX);
-                let list = self.first_ends(*start, key.via_direction, &via, limit, view);
+                let list = self.first_ends(*start, key.via_direction, &via, limit, view)?;
                 reads += list.len() as u64;
                 ends.extend(here.iter().filter_map(|position| {
                     let at = usize::try_from(position - offset).ok()? % limit;
@@ -537,7 +544,7 @@ impl RowGroupStore {
 
     /// How many edges `node` has of `types`, and the reads that took: a list longer than
     /// `within` is not gone through, and counts as the entries it holds. A store that keeps
-    /// no list to read counts them all, as one read.
+    /// no list to read counts them all, as one read. `None` when a part it reads is on file.
     fn count_within(
         &self,
         node: NodeId,
@@ -546,22 +553,29 @@ impl RowGroupStore {
         within: u64,
         view: ReadView,
     ) -> Option<(u64, u64)> {
-        let entries = self.inner.read().entries_of_types_at_most(
-            node,
-            direction,
-            types,
-            super::Read::view(view),
-        );
+        let inner = self.inner.read();
+        let read = super::Read::view(view);
+        let entries = inner
+            .entries_of_types_at_most(node, direction, types, read)
+            .ok()?;
         match entries.map(|entries| entries as u64) {
             Some(entries) if entries > within => Some((entries, 1)),
             entries => {
-                let count = self.count_edges(node, direction, types, &[], view).ok()? as u64;
+                let ids = inner.type_ids(types);
+                let count = if ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+                    0
+                } else {
+                    inner
+                        .count_seen(node, direction, ids.as_deref(), &[], read)
+                        .ok()? as u64
+                };
                 Some((count, entries.unwrap_or(1).max(1)))
             }
         }
     }
 
-    /// The other ends of the first `limit` edges of `node` of `types`.
+    /// The other ends of the first `limit` edges of `node` of `types`; `None` when a part it
+    /// reads is on file.
     fn first_ends(
         &self,
         node: NodeId,
@@ -569,10 +583,11 @@ impl RowGroupStore {
         types: &[ArcStr],
         limit: usize,
         view: ReadView,
-    ) -> Vec<NodeId> {
+    ) -> Option<Vec<NodeId>> {
         self.inner
             .read()
             .first_ends_seen(node, direction, types, limit, super::Read::view(view))
+            .ok()
     }
 
     /// The nodes of `label` and the edges of `edge_type`, as committed.
@@ -600,7 +615,7 @@ impl RowGroupStore {
             self.count_within(node, direction, &types, COUNTED_LIST, view)
                 .map(|(count, _)| count)
         };
-        let (sampled, _) = self.sample_of_label(label, view);
+        let (sampled, _) = self.sample_of_label(label, view)?;
         let (mut edges, mut max) = (0, 0);
         for node in &sampled {
             let counted = count(*node)?;

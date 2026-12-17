@@ -24,7 +24,7 @@ def fill(db):
 
 
 def count(db, label):
-    return len(list(db.execute(f"MATCH (n:{label}) RETURN n")))
+    return list(db.execute(f"MATCH (n:{label}) RETURN count(n) AS c"))[0]["c"]
 
 
 def test_the_settings_read_back():
@@ -32,6 +32,43 @@ def test_the_settings_read_back():
     usage = db.memory_usage()
     assert usage["limit_bytes"] == 64 * MIB
     assert usage["query_limit_bytes"] == 8 * MIB
+
+
+def test_the_report_has_every_part_and_its_fields():
+    """The dict is the engine's whole report, the parts that hold nothing included."""
+    usage = grafeo.GrafeoDB().memory_usage()
+    parts = {
+        "store": {
+            "total_bytes",
+            "clean_bytes",
+            "pinned_bytes",
+            "reclaimable_rows",
+            "reclaimable_bytes",
+        },
+        "indexes": {"total_bytes", "vector_indexes", "text_indexes"},
+        "mvcc": {"total_bytes", "average_chain_depth"},
+        "caches": {"total_bytes", "plan_cache_limit_bytes"},
+        "string_pool": {"total_bytes", "label_count"},
+        "buffer_manager": {"budget_bytes", "hard_limit_bytes"},
+        "rdf": {"total_bytes", "snapshot_bytes"},
+        "cdc": {"total_bytes", "event_count", "limit_bytes"},
+        "spill": {"total_bytes", "limit_bytes"},
+    }
+    limits = {"total_bytes", "limit_bytes", "query_limit_bytes", "reclaim_limit_bytes"}
+    assert usage.keys() == limits | parts.keys()
+    for part, fields in parts.items():
+        assert fields <= usage[part].keys(), part
+    assert isinstance(usage["mvcc"]["average_chain_depth"], float)
+    assert 0 < usage["reclaim_limit_bytes"] <= usage["limit_bytes"]
+
+
+def test_deleted_rows_wait_in_the_report():
+    db = grafeo.GrafeoDB()
+    db.execute("UNWIND range(1, 100) AS i INSERT (:Dev {id: i})")
+    db.execute("MATCH (d:Dev) WHERE d.id > 50 DELETE d")
+    assert db.memory_usage()["store"]["reclaimable_rows"] == 50
+    db.gc()
+    assert db.memory_usage()["store"]["reclaimable_rows"] == 0
 
 
 def test_the_defaults():
@@ -81,8 +118,7 @@ def test_an_in_memory_database_spills_nothing_whatever_the_settings():
     assert usage["spill"]["limit_bytes"] == 0
 
 
-# Distinct 1 KiB strings: data that stays past the limit once reloaded (a repeated string and
-# dense integers load back as small compressed columns).
+# Distinct 1 KiB strings: 20 MB of data, far past a 1 MiB limit once read.
 FILLER = (
     "UNWIND range(1, 20000) AS i INSERT (:Fill {i: i, text: CAST(i AS STRING) || '"
     + "x" * 1000
@@ -90,22 +126,35 @@ FILLER = (
 )
 
 
-def test_an_open_over_the_limit_warns_and_reads(tmp_path):
+def test_an_open_of_a_file_past_the_limit_leaves_it_on_file_and_reads(tmp_path):
+    """The open leaves the data in the file, so it holds less than the limit and does not
+    warn (MEMORY_LIMIT_PASSED comes from an open that replays a log past the limit); every
+    row reads."""
     path = str(tmp_path / "over.grafeo")
     db = grafeo.GrafeoDB(path)
     db.execute(FILLER)
     db.close()
 
-    with pytest.warns(UserWarning, match="MEMORY_LIMIT_PASSED"):
-        tight = grafeo.GrafeoDB(path, memory_limit=MIB)
-    assert count(tight, "Fill") == 20000, "reads work over the limit"
-    tight.close()
-
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        roomy = grafeo.GrafeoDB(path)
-    roomy.close()
+        tight = grafeo.GrafeoDB(path, memory_limit=MIB)
     assert not [w for w in caught if "MEMORY_LIMIT_PASSED" in str(w.message)]
+    assert count(tight, "Fill") == 20000, "reads work past the limit"
+    tight.close()
+
+
+def test_an_open_that_holds_more_than_the_limit_warns_and_reads(tmp_path):
+    """What an open keeps resident counts in grants of 4 KiB at least, so a 1 KiB limit is
+    passed at the open: it warns with MEMORY_LIMIT_PASSED, and reads."""
+    path = str(tmp_path / "small.grafeo")
+    db = grafeo.GrafeoDB(path)
+    db.execute("UNWIND range(1, 100) AS i INSERT (:Fill {i: i})")
+    db.close()
+
+    with pytest.warns(UserWarning, match="MEMORY_LIMIT_PASSED"):
+        tiny = grafeo.GrafeoDB(path, memory_limit=1024)
+    assert count(tiny, "Fill") == 100, "reads work past the limit"
+    tiny.close()
 
 
 def test_the_plan_cache_limit_reads_back():

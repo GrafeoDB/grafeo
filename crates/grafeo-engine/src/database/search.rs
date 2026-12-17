@@ -92,10 +92,10 @@ pub(crate) fn filter_allowlist(
             allowlist = kept;
         } else {
             // Equality: an indexed lookup when there is an index.
-            let matching: std::collections::HashSet<NodeId> = store
-                .find_nodes_by_property(key, filter_value, view)?
-                .into_iter()
-                .collect();
+            let found = super::index::with_logged_warnings(|| {
+                store.find_nodes_by_property(key, filter_value, view)
+            })?;
+            let matching: std::collections::HashSet<NodeId> = found.into_iter().collect();
             allowlist = allowlist.intersection(&matching).copied().collect();
         }
         if allowlist.is_empty() {
@@ -215,15 +215,13 @@ impl super::Open {
 
         // Step 2: The candidates' vectors at the view, for MMR's pairwise
         // comparison
-        let candidates: Vec<(grafeo_common::types::NodeId, f32, std::sync::Arc<[f32]>)> =
-            initial_results
-                .into_iter()
-                .filter_map(|(id, dist)| {
-                    store
-                        .vector_at(id, property, view)
-                        .map(|vec| (id, dist, vec))
-                })
-                .collect();
+        let mut candidates: Vec<(grafeo_common::types::NodeId, f32, std::sync::Arc<[f32]>)> =
+            Vec::with_capacity(initial_results.len());
+        for (id, dist) in initial_results {
+            if let Some(vec) = store.vector_at(id, property, view)? {
+                candidates.push((id, dist, vec));
+            }
+        }
 
         // Step 3: Build slice-based candidates for mmr_select
         let candidate_refs: Vec<(grafeo_common::types::NodeId, f32, &[f32])> = candidates
@@ -318,7 +316,7 @@ impl super::Open {
         // indexed, not because nothing matches: it fails, as vector and text
         // searches do. One index is enough.
         let vector_usable = query_vector.is_some() && vector_config.is_some();
-        if !vector_usable && store.get_text_index(label, text_property).is_none() {
+        if !vector_usable && !store.has_text_index(label, text_property) {
             return Err(Error::InvalidValue(format!(
                 "there is no text index on :{label}({text_property}){}; create one first",
                 if query_vector.is_some() {
@@ -582,6 +580,10 @@ impl super::GrafeoDB {
     ///
     /// As [`hybrid_search_with`](Self::hybrid_search_with).
     #[cfg(feature = "hybrid-search")]
+    #[deprecated(
+        since = "0.6.4",
+        note = "use `hybrid_search_with` with `HybridSearchOptions`; removed in 0.7.0"
+    )]
     #[allow(
         clippy::too_many_arguments,
         reason = "a stable signature; hybrid_search_with takes its options as one type"

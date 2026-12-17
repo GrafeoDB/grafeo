@@ -6,13 +6,13 @@ Demo datasets for Grafeo. Each dataset is hand-made, original text, and ships as
 
 - `silicon-valley/source.json`: the one source of truth for the Silicon Valley dataset.
 - `silicon-valley/notes.md`: notes on the content.
-- `silicon-valley/derived/`: files generated from the source (graph, timeline, GQL, Cypher, Turtle, vectors). Never edited by hand.
-- `tools/`: the validator, the emitters, `build.mjs` and `embed.mjs`.
+- `silicon-valley/derived/`: files generated from the source (graph, timeline, GQL, Cypher, Turtle, Turtle with its vocabulary in RDFS and in OWL, the `importLpg` and `importRdf` payloads of `@grafeo-db/wasm`, vectors). Never edited by hand.
+- `tools/`: the validator, the emitters, `build.ts` and `embed.ts`.
 - `tests/`: the Python engine checks (every format loads into Grafeo and answers the story's questions) and their fixtures.
 
 ## Commands
 
-Run these from this folder. Only `embed` needs `npm install`, which installs the model runtime (about 480 MB); the other commands run on Node alone.
+Run these from this folder, on Node 22.18 or later (the tools are TypeScript, which Node runs directly). Only `embed` needs `npm install`, which installs the model runtime (about 480 MB); the other commands run on Node alone.
 
 - `npm run build`: validates the source and rewrites everything in `derived/`.
 - `npm run check`: fails when a derived file is missing or stale.

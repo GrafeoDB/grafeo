@@ -440,9 +440,9 @@ impl PyQueryResult {
         let mut subject_index: HashMap<String, usize> = HashMap::new();
 
         for row in &self.rows {
-            let subj = Self::value_to_ntriples_term(&row[si])?;
-            let pred = Self::value_to_ntriples_term(&row[pi])?;
-            let obj = Self::value_to_ntriples_term(&row[oi])?;
+            let subj = Self::value_to_turtle_term(&row[si])?;
+            let pred = Self::value_to_turtle_term(&row[pi])?;
+            let obj = Self::value_to_turtle_term(&row[oi])?;
 
             if let Some(&idx) = subject_index.get(&subj) {
                 subjects[idx].1.push((pred, obj));
@@ -656,8 +656,26 @@ impl PyQueryResult {
         (si, pi, oi)
     }
 
-    /// A result's RDF term as N-Triples writes it, exactly: its kind,
-    /// lexical form, language tag and datatype.
+    /// A result's RDF term as a Turtle document writes it: as N-Triples does, a blank node
+    /// with its Turtle label.
+    ///
+    /// # Errors
+    ///
+    /// `ValueError` for a value that is no RDF term.
+    fn value_to_turtle_term(val: &Value) -> PyResult<String> {
+        match val {
+            // Turtle ends a label at a `:`, where N-Triples takes one.
+            Value::RdfTerm(term) if term.is_blank_node() => Ok(format!(
+                "_:{}",
+                grafeo_common::types::rdf::turtle_label(
+                    term.as_blank_node().map_or("", |node| node.id())
+                )
+            )),
+            other => Self::value_to_ntriples_term(other),
+        }
+    }
+
+    /// A result's RDF term as an N-Triples document writes it (see `Term::document_form`).
     ///
     /// # Errors
     ///
@@ -665,7 +683,7 @@ impl PyQueryResult {
     /// result holds only terms).
     fn value_to_ntriples_term(val: &Value) -> PyResult<String> {
         match val {
-            Value::RdfTerm(term) => Ok(term.to_ntriples()),
+            Value::RdfTerm(term) => Ok(term.document_form().to_string()),
             other => Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "to_ntriples()/to_turtle() take RDF terms, as a SPARQL CONSTRUCT \
                  result holds them; got {other:?}"

@@ -10,11 +10,12 @@ import { join } from 'node:path'
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, GrafeoError } from '../grafeo.js'
 
 const MIB = 1024 * 1024
 const BATCH = `UNWIND range(1, 1024) AS i INSERT (:Fill {text: '${'x'.repeat(1000)}'})`
 
-async function count(db, label) {
+async function count(db: Database, label: string) {
   return (await db.execute(`MATCH (n:${label}) RETURN count(n) AS c`)).toArray()[0].c
 }
 
@@ -39,24 +40,24 @@ describe('memory settings', () => {
 
   it('refuse a write past the limit and change nothing', async () => {
     const db = GrafeoDB.create(undefined, { memoryLimit: 64 * MIB })
-    let refusal
+    let refusal: GrafeoError | undefined
     for (let i = 0; i < 10000 && !refusal; i++) {
       try {
         await db.execute(BATCH)
       } catch (error) {
-        refusal = error
+        refusal = error as GrafeoError
       }
     }
     expect(refusal, 'the limit bound').toBeInstanceOf(Error)
-    expect(refusal.errorCode).toBe('GRAFEO-S001')
-    expect(refusal.message).toContain('memory limit')
+    expect(refusal?.errorCode).toBe('GRAFEO-S001')
+    expect(refusal?.message).toContain('memory limit')
     const held = await count(db, 'Fill')
     await expect(db.execute(BATCH)).rejects.toThrow()
     expect(await count(db, 'Fill')).toBe(held)
   })
 
   it('read the plan cache limit back, capped at the memory limit, 0 turning it off (#674)', async () => {
-    const caches = (db) => db.memoryUsage().caches
+    const caches = (db: Database) => db.memoryUsage().caches
     const db = GrafeoDB.create(undefined, { memoryLimit: 64 * MIB, planCacheLimit: 8 * MIB })
     expect(caches(db).planCacheLimitBytes).toBe(8 * MIB)
     const capped = GrafeoDB.create(undefined, { memoryLimit: 32 * MIB, planCacheLimit: 1024 * MIB })
@@ -71,7 +72,8 @@ describe('memory settings', () => {
   })
 
   it('read the CDC memory limit back, a sixteenth by default, capped, 0 refused (#679)', () => {
-    const cdc = (db) => db.memoryUsage().cdc
+    // cdc is in every build these tests run on
+const cdc = (db: Database) => db.memoryUsage().cdc!
     const db = GrafeoDB.create(undefined, { memoryLimit: 64 * MIB, cdcMemoryLimit: 512 * 1024 })
     expect(cdc(db).limitBytes).toBe(512 * 1024)
     expect(cdc(GrafeoDB.create(undefined, { memoryLimit: 64 * MIB })).limitBytes).toBe(4 * MIB)

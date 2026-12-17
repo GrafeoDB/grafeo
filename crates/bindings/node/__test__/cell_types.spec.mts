@@ -18,7 +18,7 @@ async function knows() {
 describe('cell types', () => {
   it('reads a map with the keys of a node as a map', async () => {
     const db = await knows()
-    for (const run of [(q) => db.execute(q), (q) => db.executeCypher(q)]) {
+    for (const run of [(q: string) => db.execute(q), (q: string) => db.executeCypher(q)]) {
       const result = await run(
         "MATCH (a:Person {name: 'Alix'}) RETURN a, {_id: 99, _labels: ['Person']} AS fake, " +
           "{_id: 98, _type: 'KNOWS', _source: 1, _target: 2} AS fakeEdge",

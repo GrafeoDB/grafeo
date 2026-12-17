@@ -12,19 +12,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
 // A batch writes about 35 KB of WAL, so each checkpoint's segment alone passes this limit: the
 // chain breaks after the first round, whatever the disk's speed, and three rounds leave room.
 const LIMIT = 16 * 1024
 const ROUNDS = 3
 
-async function writeBatch(db, start) {
+async function writeBatch(db: Database, start: number) {
   await db.execute(
     `UNWIND range(${start}, ${start + 99}) AS i INSERT (:Person {i: i, note: '${'x'.repeat(300)}'})`,
   )
 }
 
-async function chainBroken(db, backups) {
+async function chainBroken(db: Database, backups: string) {
   const error = await Promise.resolve()
     .then(() => db.backupIncremental(backups))
     .then(() => null, (e) => e)

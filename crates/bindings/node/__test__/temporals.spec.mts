@@ -4,8 +4,10 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
-const value = async (db, expression, params) =>
+// A cell of any type: each test checks the shape it expects
+const value = async (db: Database, expression: string, params?: Record<string, unknown>): Promise<any> =>
   (await db.execute(`RETURN ${expression} AS v`, params)).toArray()[0].v
 
 describe('temporals', () => {

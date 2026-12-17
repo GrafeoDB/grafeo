@@ -18,10 +18,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, GrafeoError, QueryResult, Session, Transaction } from '../grafeo.js'
 
 function files() {
   const dir = mkdtempSync(join(tmpdir(), 'grafeo-external-'))
-  const path = (name, text) => {
+  const path = (name: string, text?: string) => {
     const file = join(dir, name)
     if (text !== undefined) writeFileSync(file, text, 'utf8')
     return file.replaceAll('\\', '/')
@@ -35,13 +36,13 @@ function files() {
   }
 }
 
-const fileUrl = (path) => 'file:///' + path.replace(/^\/+/, '')
-const loadData = (path) => `LOAD DATA FROM '${path}' FORMAT CSV WITH HEADERS AS row RETURN row.name AS name`
-const loadProcedure = (path) => `CALL grafeo.load_nodes_csv({path: '${path}', labels: ['Person'], key: 'id'})`
+const fileUrl = (path: string) => 'file:///' + path.replace(/^\/+/, '')
+const loadData = (path: string) => `LOAD DATA FROM '${path}' FORMAT CSV WITH HEADERS AS row RETURN row.name AS name`
+const loadProcedure = (path: string) => `CALL grafeo.load_nodes_csv({path: '${path}', labels: ['Person'], key: 'id'})`
 
 // Each form: its name, the method, the query, and whether a default session
 // answers it. SPARQL LOAD is refused as not supported yet even with access.
-const FORMS = [
+const FORMS: [string, string, (f: ReturnType<typeof files>) => string, boolean][] = [
   ['GQL LOAD DATA', 'execute', (f) => loadData(f.csv), true],
   ['GQL LOAD DATA without headers', 'execute', (f) => `LOAD DATA FROM '${f.bareCsv}' FORMAT CSV AS row RETURN row[1] AS name`, true],
   ['GQL LOAD DATA from a file URL', 'execute', (f) => `LOAD DATA FROM '${fileUrl(f.csv)}' FORMAT CSV WITH HEADERS AS row RETURN row.name AS name`, true],
@@ -65,40 +66,41 @@ const FORMS = [
 
 // Runs `query` through `method` of a session, transaction or database and
 // reads every row, so a stream runs too.
-async function call(target, method, query) {
+async function call(target: Database | Session | Transaction, method: string, query: string): Promise<unknown[]> {
   if (method.startsWith('executeLanguage:')) {
-    return (await target.executeLanguage(method.split(':')[1], query)).toArray()
+    return (await (target as Database | Session).executeLanguage(method.split(':')[1] as string, query)).toArray()
   }
   if (method === 'executeStream') {
-    const stream = await target.executeStream(query)
-    const rows = []
+    const stream = await (target as Database | Session).executeStream(query)
+    const rows: unknown[] = []
     let row
     while ((row = await stream.next()) !== null) rows.push(row)
     return rows
   }
-  return (await target[method](query)).toArray()
+  // A language method by name: the form says which
+  return (await (target as unknown as Record<string, (query: string) => Promise<QueryResult>>)[method]!(query)).toArray()
 }
 
 // The error `run` throws or rejects with; fails the test when it succeeds.
-async function failure(run) {
+async function failure(run: () => unknown): Promise<GrafeoError> {
   try {
     await run()
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error('expected the call to fail')
 }
 
 // `run` fails with the external-access refusal, thrown or rejected: class 42,
 // naming external access.
-async function expectRefused(run) {
+async function expectRefused(run: () => unknown) {
   const error = await failure(run)
   expect(error, 'expected the external-access refusal').toBeInstanceOf(Error)
   expect(error.message).toContain('external access')
   expect(error.gqlStatus).toMatch(/^42/)
 }
 
-async function people(db) {
+async function people(db: Database) {
   return (await db.execute('MATCH (p:Person) RETURN p')).toArray().length
 }
 
@@ -166,7 +168,8 @@ describe('the session options', () => {
     ['read_only', { read_only: true }],
     ['a misspelt key next to a right one', { externalAccess: false, readonly: true }],
   ])('refuses the unknown option %s', (_name, options) => {
-    expect(() => GrafeoDB.create().session(options)).toThrow(/external|read_only|readonly|option/i)
+    // Not a session option, on purpose
+    expect(() => GrafeoDB.create().session(options as never)).toThrow(/external|read_only|readonly|option/i)
   })
 })
 

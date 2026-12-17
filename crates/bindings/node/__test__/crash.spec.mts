@@ -15,7 +15,7 @@ import { GrafeoDB } from '../grafeo.js'
 const here = dirname(fileURLToPath(import.meta.url))
 
 // Runs `body` in a child Node.js process that exits without close().
-function crashAfter(path, body) {
+function crashAfter(path: string, body: string) {
   const script = `
     const { GrafeoDB } = require(${JSON.stringify(join(here, '..', 'grafeo.js'))})
     const db = GrafeoDB.create(${JSON.stringify(path)})
@@ -26,7 +26,7 @@ function crashAfter(path, body) {
   expect(child.status, child.stderr).toBe(0)
 }
 
-async function titles(path) {
+async function titles(path: string) {
   const db = GrafeoDB.open(path)
   const result = await db.execute('MATCH (d:Document) RETURN d.title AS title ORDER BY title')
   const rows = result.toArray().map((row) => row.title)

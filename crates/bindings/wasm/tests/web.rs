@@ -1032,6 +1032,179 @@ fn hybrid_search_keeps_the_nodes_its_filters_match() {
     );
 }
 
+/// `hybridSearch` runs its vector half with `queryVector` (a `Float32Array`
+/// or an array of numbers) and fuses as `fusion` and `weights` say; without
+/// `queryVector` it searches the text only, as before. It used to read no
+/// query vector at all.
+#[cfg(feature = "hybrid-search")]
+#[wasm_bindgen_test]
+fn hybrid_search_runs_its_vector_half() {
+    let db = Database::new().expect("create db");
+    db.execute(
+        "INSERT (:Doc {owner: 'Alix', text: 'Alix rides along canals, canals and canals', emb: vector([0.0, 1.0])}), \
+         (:Doc {owner: 'Gus', text: 'Gus buys museum tickets', emb: vector([1.0, 0.0])}), \
+         (:Doc {owner: 'Vincent', text: 'Vincent paints canals', emb: vector([0.8, 0.6])})",
+    )
+    .expect("insert");
+    db.create_text_index("Doc", "text", None)
+        .expect("text index");
+    db.create_vector_index(
+        "Doc",
+        "emb",
+        js(serde_json::json!({ "dimensions": 2, "metric": "cosine" })),
+    )
+    .expect("vector index");
+    let owners = |results: wasm_bindgen::JsValue| -> Vec<String> {
+        json(&results)
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|hit| {
+                let rows = db
+                    .execute_with_params(
+                        "MATCH (d:Doc) WHERE id(d) = $id RETURN d.owner AS owner",
+                        js(serde_json::json!({ "id": hit["id"] })),
+                    )
+                    .expect("owner");
+                json(&rows)[0]["owner"].as_str().expect("a name").to_owned()
+            })
+            .collect()
+    };
+    let with_vector = |extra: serde_json::Value| {
+        let options = js(extra);
+        let vector = js_sys::Float32Array::from(&[1.0_f32, 0.0][..]);
+        js_sys::Reflect::set(&options, &"queryVector".into(), &vector).expect("set");
+        Some(options)
+    };
+
+    let text_only = db
+        .hybrid_search("Doc", "text", "emb", "canals", 3, None)
+        .expect("text only");
+    assert!(
+        !owners(text_only).contains(&"Gus".to_owned()),
+        "Gus has no canals"
+    );
+
+    let both = db
+        .hybrid_search(
+            "Doc",
+            "text",
+            "emb",
+            "canals",
+            3,
+            with_vector(serde_json::json!({})),
+        )
+        .expect("both halves");
+    assert!(
+        owners(both).contains(&"Gus".to_owned()),
+        "Gus is the nearest vector"
+    );
+
+    let array = db
+        .hybrid_search(
+            "Doc",
+            "text",
+            "emb",
+            "canals",
+            1,
+            Some(js(serde_json::json!({ "queryVector": [1.0, 0.0], "fusion": "weighted", "weights": [0.0, 1.0] }))),
+        )
+        .expect("weighted, an array vector");
+    assert_eq!(owners(array), ["Gus"], "all weight on the vector half");
+
+    for (fusion, extra) in [
+        ("rrf", serde_json::json!({ "fusion": "rrf", "ef": 50 })),
+        ("weighted", serde_json::json!({ "fusion": "weighted" })),
+    ] {
+        db.hybrid_search("Doc", "text", "emb", "canals", 3, with_vector(extra))
+            .unwrap_or_else(|_| panic!("fusion {fusion}"));
+    }
+    let unknown = db.hybrid_search(
+        "Doc",
+        "text",
+        "emb",
+        "canals",
+        3,
+        with_vector(serde_json::json!({ "fusion": "borda" })),
+    );
+    let message = error_text(unknown);
+    assert!(
+        message.contains("rrf") && message.contains("borda"),
+        "{message}"
+    );
+}
+
+/// `hybridSearch`'s `ef` is the vector half's beam: with no text match the
+/// result is the first `k` of `vectorSearch`'s `2k` at the same `ef`, and a
+/// narrow beam misses neighbours a wide one finds.
+#[cfg(feature = "hybrid-search")]
+#[wasm_bindgen_test]
+fn hybrid_search_takes_the_vector_beam() {
+    let db = Database::new().expect("create db");
+    let mut seed: u64 = 19;
+    let mut vector = || -> Vec<f32> {
+        (0..24)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                f32::from(u16::try_from(seed >> 48).expect("16 bits")) / 65_536.0 - 0.5
+            })
+            .collect()
+    };
+    for number in 0..1500 {
+        db.execute_with_params(
+            "INSERT (:Doc {text: $text, emb: vector($emb)})",
+            js(serde_json::json!({ "text": format!("page {number}"), "emb": vector() })),
+        )
+        .expect("insert");
+    }
+    db.create_text_index("Doc", "text", None)
+        .expect("text index");
+    db.create_vector_index(
+        "Doc",
+        "emb",
+        js(serde_json::json!({ "dimensions": 24, "metric": "cosine", "m": 4, "efConstruction": 16 })),
+    )
+    .expect("vector index");
+
+    let k = 5;
+    let ids = |results: &wasm_bindgen::JsValue| -> Vec<f64> {
+        js_sys::Array::from(results)
+            .iter()
+            .map(|row| field(&row, "id").as_f64().expect("a numeric id"))
+            .collect()
+    };
+    let (mut narrow, mut wide) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        let query = vector();
+        for (ef, found) in [(2 * k, &mut narrow), (1500, &mut wide)] {
+            let hybrid = db
+                .hybrid_search(
+                    "Doc",
+                    "text",
+                    "emb",
+                    "Reykjavik",
+                    k,
+                    Some(js(serde_json::json!({ "queryVector": &query, "ef": ef }))),
+                )
+                .expect("hybrid search");
+            let nearest = db
+                .vector_search(
+                    "Doc",
+                    "emb",
+                    &query,
+                    2 * k,
+                    js(serde_json::json!({ "ef": ef })),
+                )
+                .expect("vector search");
+            assert_eq!(ids(&hybrid), ids(&nearest)[..k].to_vec(), "ef {ef}");
+            found.push(ids(&hybrid));
+        }
+    }
+    assert_ne!(narrow, wide, "a beam of {} misses neighbours", 2 * k);
+}
+
 /// `createTextIndex` takes the BM25 parameters, the tokenizer and the stop
 /// words, and `textSearch` property filters (#351, #397).
 #[cfg(feature = "text-index")]
@@ -1102,7 +1275,7 @@ fn json(value: &wasm_bindgen::JsValue) -> serde_json::Value {
     serde_wasm_bindgen::from_value(value.clone()).unwrap()
 }
 
-#[cfg(feature = "direct-api")]
+#[cfg(any(feature = "direct-api", feature = "hybrid-search"))]
 fn error_text<E: Into<wasm_bindgen::JsValue>>(result: Result<wasm_bindgen::JsValue, E>) -> String {
     let error: wasm_bindgen::JsValue = result.expect_err("expected an error").into();
     js_sys::Error::from(error).message().into()
@@ -2202,6 +2375,41 @@ fn test_every_method_after_close_fails_with_t007() {
         ),
     ]);
     assert_eq!(calls_that_answered(rows), Vec::<String>::new());
+}
+
+/// `executeAsOf` takes its parameters as an optional last argument: without
+/// them it runs the query as is, with them it binds them, both at the past
+/// epoch.
+#[cfg(feature = "gql")]
+#[wasm_bindgen_test]
+fn test_execute_as_of_takes_optional_params() {
+    use wasm_bindgen::{JsCast, JsValue};
+    let options = to_js(&serde_json::json!({ "historyRetention": "forever" })).unwrap();
+    let db = Database::create(Some(options.unchecked_into())).unwrap();
+    db.execute("INSERT (:Person {name: 'Alix'})").unwrap();
+    let before_gus = JsValue::from(db.current_epoch().unwrap());
+    db.execute("INSERT (:Person {name: 'Gus'})").unwrap();
+
+    let names =
+        |rows: JsValue| -> serde_json::Value { serde_wasm_bindgen::from_value(rows).unwrap() };
+    let all = db
+        .execute_as_of(
+            "MATCH (p:Person) RETURN p.name AS name",
+            before_gus.clone(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(names(all), serde_json::json!([{ "name": "Alix" }]));
+
+    let params = to_js(&serde_json::json!({ "name": "Gus" })).unwrap();
+    let gus = db
+        .execute_as_of(
+            "MATCH (p:Person {name: $name}) RETURN p.name AS name",
+            before_gus,
+            Some(params),
+        )
+        .unwrap();
+    assert_eq!(names(gus), serde_json::json!([]));
 }
 
 /// A view held across `close()` fails every call with `GRAFEO-T007`, its

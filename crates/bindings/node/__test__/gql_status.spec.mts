@@ -5,24 +5,25 @@
 import { createRequire } from 'node:module'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoError } from '../grafeo.js'
 
 const require = createRequire(import.meta.url)
 const { MARKER, wrap } = require('../error-status.js')
 
-async function rejection(promise) {
+async function rejection(promise: Promise<unknown>): Promise<GrafeoError> {
   try {
     await promise
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error('expected the promise to reject')
 }
 
-function thrown(call) {
+function thrown(call: () => unknown): GrafeoError {
   try {
     call()
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error('expected the call to throw')
 }
@@ -111,6 +112,6 @@ describe('the status wrapper', () => {
     expect(thrown(wrap(() => {
       throw 'a string'
     }))).toBe('a string')
-    expect(wrap((a, b) => a + b)(2, 3)).toBe(5)
+    expect(wrap((a: number, b: number) => a + b)(2, 3)).toBe(5)
   })
 })

@@ -2,6 +2,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { OperatorProfile } from '../grafeo.js'
 
 async function people() {
   const db = GrafeoDB.create()
@@ -11,7 +12,7 @@ async function people() {
   return db
 }
 
-function* operators(node, depth = 0) {
+function* operators(node: OperatorProfile, depth = 0): Generator<[number, OperatorProfile]> {
   yield [depth, node]
   for (const child of node.children) yield* operators(child, depth + 1)
 }
@@ -20,10 +21,10 @@ describe('QueryResult.profile', () => {
   it('holds the tree of the PROFILE text', async () => {
     const db = await people()
     const result = await db.execute('PROFILE MATCH (p:Person) WHERE p.age > 28 RETURN p.name')
-    const profile = result.profile
+    const profile = result.profile!
     expect(Object.keys(profile).sort()).toEqual(['root', 'totalTimeMs'])
     expect(profile.root.rows).toBe(2)
-    expect(profile.totalTimeMs).toBeLessThanOrEqual(result.executionTimeMs)
+    expect(profile.totalTimeMs).toBeLessThanOrEqual(result.executionTimeMs!)
 
     const lines = String(result.scalar())
       .split('\n')
@@ -42,17 +43,17 @@ describe('QueryResult.profile', () => {
     const db = await people()
     const tx = db.beginTransaction()
     const result = await tx.execute('PROFILE MATCH (p:Person) RETURN count(p) AS c')
-    expect(result.profile.root.rows).toBe(1)
+    expect(result.profile!.root.rows).toBe(1)
     tx.rollback()
   })
 
   it('shows an ORDER BY with a LIMIT as the top-k that runs', async () => {
     const db = await people()
     const result = await db.execute('PROFILE MATCH (p:Person) RETURN p.name ORDER BY p.age LIMIT 2')
-    const names = [...operators(result.profile.root)].map(([, operator]) => operator.operator)
+    const names = [...operators(result.profile!.root)].map(([, operator]) => operator.operator)
     expect(names.filter((name) => name === 'TopK')).toHaveLength(1)
     expect(names).not.toContain('Sort')
-    const topK = [...operators(result.profile.root)].find(([, operator]) => operator.operator === 'TopK')[1]
+    const topK = [...operators(result.profile!.root)].find(([, operator]) => operator.operator === 'TopK')![1]
     expect(topK.detail).toContain('age')
     expect(topK.rows).toBe(2)
   })

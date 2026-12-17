@@ -7,25 +7,26 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, GrafeoError } from '../grafeo.js'
 
-const range = (n) => Array.from({ length: n }, (_, i) => i)
+const range = (n: number) => Array.from({ length: n }, (_, i) => i)
 
 // The seq of every Person and of every City, each sorted.
-async function committed(db) {
-  const seqs = async (label) =>
+async function committed(db: Database) {
+  const seqs = async (label: string) =>
     (await db.execute(`MATCH (n:${label}) RETURN n.seq AS s ORDER BY s`))
       .toArray()
       .map((row) => Number(row.s))
   return [await seqs('Person'), await seqs('City')]
 }
 
-async function people(db) {
+async function people(db: Database) {
   const result = await db.execute('MATCH (p:Person) RETURN p.name AS name ORDER BY name')
   return result.toArray().map((row) => row.name)
 }
 
 // Every file of `directory` with its bytes, sorted by name.
-function listing(directory) {
+function listing(directory: string) {
   return readdirSync(directory)
     .sort()
     .filter((name) => statSync(join(directory, name)).isFile())
@@ -94,7 +95,7 @@ describe('backups', () => {
     const dir = mkdtempSync(join(tmpdir(), 'grafeo-backup-'))
     const backups = join(dir, 'backups')
     const db = GrafeoDB.create(join(dir, 'lyon.grafeo'))
-    const insert = (seq) => db.execute(`INSERT (:Person {seq: ${seq}}), (:City {seq: ${seq}})`)
+    const insert = (seq: number) => db.execute(`INSERT (:Person {seq: ${seq}}), (:City {seq: ${seq}})`)
     for (let seq = 0; seq < 20; seq++) await insert(seq)
     const open = db.beginTransaction()
     await open.execute('INSERT (:Person {seq: -1})')
@@ -167,16 +168,16 @@ describe('backups', () => {
     rmSync(join(wal, `wal_${String(start).padStart(20, '0')}.log`))
     const before = listing(backups)
 
-    let error
+    let error: GrafeoError | undefined
     try {
       db.backupIncremental(backups)
     } catch (thrown) {
-      error = thrown
+      error = thrown as GrafeoError
     }
     expect(error, 'the chain cannot go on').toBeDefined()
-    expect(error.errorCode).toBe('GRAFEO-S005')
-    expect(error.isRetryable).toBe(false)
-    expect(error.message.toLowerCase()).toContain('full backup')
+    expect(error?.errorCode).toBe('GRAFEO-S005')
+    expect(error?.isRetryable).toBe(false)
+    expect(error?.message.toLowerCase()).toContain('full backup')
     expect(listing(backups)).toEqual(before)
 
     db.backupFull(backups)

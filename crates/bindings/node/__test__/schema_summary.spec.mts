@@ -17,7 +17,8 @@ async function seeded() {
   return db
 }
 
-const named = (entries, name) => entries.find((entry) => entry.name === name)
+// schema() is typed any: the summary is the Rust struct, serialized
+const named = (entries: { name: string }[], name: string): any => entries.find((entry) => entry.name === name)
 
 describe('schema summary (Node.js)', () => {
   it('lists the properties of a label with their types', async () => {
@@ -55,7 +56,7 @@ describe('schema summary (Node.js)', () => {
     const schema = db.schema()
     expect(JSON.parse(JSON.stringify(schema))).toEqual(schema)
     const labels = (await db.execute('CALL db.labels() YIELD label RETURN label')).toArray().map((row) => row.label)
-    expect(labels).toEqual(schema.labels.map((label) => label.name))
+    expect(labels).toEqual(schema.labels.map((label: { name: string }) => label.name))
     expect(schema.property_keys).toEqual(['age', 'name', 'note', 'since'])
   })
 })

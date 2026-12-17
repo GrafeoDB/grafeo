@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { ResultStream } from '../grafeo.js'
 
 function seedPeople() {
   const db = GrafeoDB.create()
@@ -15,8 +16,8 @@ function seedPeople() {
   return db
 }
 
-async function drainStream(stream) {
-  const rows = []
+async function drainStream(stream: ResultStream) {
+  const rows: Record<string, unknown>[] = []
   let row
   while ((row = await stream.next()) !== null) {
     rows.push(row)
@@ -33,7 +34,7 @@ describe('executeStream', () => {
       const streamed = await drainStream(await db.executeStream(query))
 
       expect(streamed.length).toBe(materialized.length)
-      const key = (r) =>
+      const key = (r: Record<string, unknown>) =>
         Object.keys(r)
           .sort()
           .map((k) => `${k}=${r[k]}`)
@@ -161,7 +162,7 @@ describe('executeStream', () => {
   it('supports async iteration via generator wrapper', async () => {
     const db = seedPeople()
     try {
-      async function* iterate(stream) {
+      async function* iterate(stream: ResultStream) {
         let row
         while ((row = await stream.next()) !== null) yield row
       }
@@ -238,7 +239,7 @@ describe('a session stream outside a transaction outlives the session', () => {
       expect(first).not.toBe(null)
       session.close()
       const rest = await drainStream(stream)
-      const names = [first, ...rest].map((row) => row.name).sort()
+      const names = [first!, ...rest].map((row) => row.name).sort()
       expect(names).toEqual(['Alix', 'Gus', 'Jules', 'Mia', 'Vincent'])
     } finally {
       db.close()

@@ -9,28 +9,29 @@
 import { execFileSync } from 'node:child_process'
 import { describe, it, expect, beforeEach } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, GrafeoError } from '../grafeo.js'
 
-let db
+let db: Database
 
 async function balances() {
   const rows = (await db.execute('MATCH (x:Account) RETURN x.id AS id, x.balance AS b ORDER BY id')).toArray()
   return Object.fromEntries(rows.map((row) => [row.id, row.b]))
 }
 
-function thrown(call) {
+function thrown(call: () => unknown): GrafeoError {
   try {
     call()
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error('expected the call to throw')
 }
 
-async function rejection(promise) {
+async function rejection(promise: Promise<unknown>): Promise<GrafeoError> {
   try {
     await promise
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error('expected the promise to reject')
 }
@@ -73,7 +74,7 @@ describe('persona Tom: transactions', () => {
       tx.commit()
     } catch (error) {
       tx.rollback()
-      expect(error.gqlStatus).toBe('42001')
+      expect((error as GrafeoError).gqlStatus).toBe('42001')
     }
     expect(await balances()).toEqual({ alix: 100, gus: 50 })
   })
@@ -93,7 +94,7 @@ describe('persona Tom: transactions', () => {
   })
 
   it('lets one of many concurrent increments win', async () => {
-    const stages = []
+    const stages: string[] = []
     const results = await Promise.allSettled(
       Array.from({ length: 10 }, async () => {
         const tx = db.beginTransaction()
@@ -131,7 +132,7 @@ describe('persona Tom: transactions', () => {
           return
         } catch (error) {
           if (tx.isActive) tx.rollback()
-          if (!String(error.gqlStatus).startsWith('40')) throw error
+          if (!String((error as GrafeoError).gqlStatus).startsWith('40')) throw error
         }
       }
     }
@@ -148,16 +149,16 @@ describe('persona Tom: transactions', () => {
     await first.execute("MATCH (x:Account {id: 'alix'}) SET x.balance = 1")
     first.commit()
     await second.execute("MATCH (x:Account {id: 'alix'}) SET x.balance = 2")
-    let caught
+    let caught: GrafeoError | undefined
     try {
       second.commit()
     } catch (error) {
-      caught = error
+      caught = error as GrafeoError
       expect(second.isActive).toBe(false)
       second.rollback()
     }
-    expect(caught.message).toContain('Write-write conflict')
-    expect(caught.gqlStatus).toMatch(/^40/)
+    expect(caught?.message).toContain('Write-write conflict')
+    expect(caught?.gqlStatus).toMatch(/^40/)
     expect((await balances()).alix).toBe(1)
   })
 

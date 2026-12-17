@@ -7,6 +7,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, GrafeoError } from '../grafeo.js'
 
 const CONSTRAINT = 'CREATE CONSTRAINT memory_key FOR (m:Memory) ON (m.key) UNIQUE'
 
@@ -16,16 +17,16 @@ async function keyed() {
   return db
 }
 
-async function count(db, key) {
+async function count(db: Database, key: string) {
   const rows = await db.execute(`MATCH (m:Memory {key: '${key}'}) RETURN count(m) AS c`)
   return Number(rows.toArray()[0].c)
 }
 
-async function rejection(promise) {
+async function rejection(promise: Promise<unknown>): Promise<GrafeoError> {
   try {
     await promise
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error('expected the promise to reject')
 }
@@ -65,7 +66,8 @@ describe('UNIQUE between concurrent transactions', () => {
     expect(results.filter((result) => result === 'committed')).toHaveLength(1)
     for (const result of results) {
       if (result instanceof Error) {
-        expect(result.message.includes('GRAFEO-T001') || result.gqlStatus === 'G2000').toBe(true)
+        const error: GrafeoError = result
+        expect(error.message.includes('GRAFEO-T001') || error.gqlStatus === 'G2000').toBe(true)
       } else {
         expect(['committed', 'found']).toContain(result)
       }

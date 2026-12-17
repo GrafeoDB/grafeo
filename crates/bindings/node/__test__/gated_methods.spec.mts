@@ -18,7 +18,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const NODE = join(HERE, '..')
 const PYTHON = join(NODE, '..', 'python')
 
-function rustFiles(dir) {
+function rustFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
     const path = join(dir, name)
     if (statSync(path).isDirectory()) return rustFiles(path)
@@ -27,13 +27,13 @@ function rustFiles(dir) {
 }
 
 /** Whether a `cfg(...)` expression of feature terms holds for `features`. */
-function cfgHolds(expression, features) {
+function cfgHolds(expression: string, features: Set<string>): boolean {
   const text = expression.trim()
   const term = text.match(/^feature\s*=\s*"([^"]+)"$/)
   if (term) return features.has(term[1])
   const call = text.match(/^(all|any|not)\s*\(([\s\S]*)\)$/)
   if (!call) throw new Error(`a cfg the test cannot read: ${text}`)
-  const parts = []
+  const parts: string[] = []
   let depth = 0
   let start = 0
   for (let i = 0; i < call[2].length; i++) {
@@ -51,29 +51,29 @@ function cfgHolds(expression, features) {
   return call[1] === 'all' ? values.every(Boolean) : values.some(Boolean)
 }
 
-function cfgFeatures(expression) {
-  return new Set([...expression.matchAll(/feature\s*=\s*"([^"]+)"/g)].map((m) => m[1]))
+function cfgFeatures(expression: string): Set<string> {
+  return new Set([...expression.matchAll(/feature\s*=\s*"([^"]+)"/g)].map((m) => m[1] as string))
 }
 
-function camelCase(name) {
-  return name.replace(/_([a-z0-9])/g, (_, char) => char.toUpperCase())
+function camelCase(name: string): string {
+  return name.replace(/_([a-z0-9])/g, (_, char: string) => char.toUpperCase())
 }
 
 /** Rust struct name to JavaScript class name, from `#[napi(js_name = ...)]`. */
-function classNames(source) {
-  const names = {}
+function classNames(source: string): Record<string, string> {
+  const names: Record<string, string> = {}
   const declaration = /#\[napi(?:\(([^\]]*)\))?\]\s*(?:#\[[^\]]*\]\s*)*pub struct (\w+)/g
   for (const match of source.matchAll(declaration)) {
     const rename = (match[1] || '').match(/js_name\s*=\s*"(\w+)"/)
-    names[match[2]] = rename ? rename[1] : match[2]
+    names[match[2] as string] = (rename ? rename[1] : match[2]) as string
   }
   return names
 }
 
 /** The JavaScript name a `#[napi(...)]` attribute gives the function after it. */
-function jsName(attributes, rustName) {
+function jsName(attributes: string, rustName: string): string {
   const rename = attributes.match(/js_name\s*=\s*"(\w+)"/)
-  if (rename) return rename[1]
+  if (rename) return rename[1] as string
   const getter = attributes.match(/#\[napi\([^\]]*\bgetter\b/)
   const name = getter ? rustName.replace(/^get_/, '') : rustName
   return camelCase(name)
@@ -84,20 +84,27 @@ function jsName(attributes, rustName) {
  * block (owner the class name) and every gated `#[napi]` free function (owner
  * null).
  */
-function gatedItems(source, names) {
-  const items = []
+/** A gated method or function: its class (null for a free function), JavaScript name and cfg. */
+interface GatedItem {
+  owner: string | null
+  name: string
+  cfg: string
+}
+
+function gatedItems(source: string, names: Record<string, string>): GatedItem[] {
+  const items: GatedItem[] = []
   const block = /^#\[cfg\((.*)\)\][ \t]*\n(?:\/\/[^\n]*\n|#\[[^\n]*\]\s*\n)*#\[napi\]\s*\nimpl (\w+) \{\n([\s\S]*?)^\}/gm
   for (const match of source.matchAll(block)) {
-    const owner = names[match[2]] || match[2]
-    let pending = []
-    for (const line of match[3].split('\n')) {
+    const owner = names[match[2] as string] || (match[2] as string)
+    let pending: string[] = []
+    for (const line of (match[3] as string).split('\n')) {
       const stripped = line.trim()
       const method = line.match(/^ {4}(?:pub(?:\(\w+\))?\s+)?(?:async\s+)?fn\s+(\w+)/)
       if (method) {
         const attributes = pending.join('\n')
         pending = []
         if (attributes.includes('#[napi')) {
-          items.push({ owner, name: jsName(attributes, method[1]), cfg: match[1] })
+          items.push({ owner, name: jsName(attributes, method[1] as string), cfg: match[1] as string })
         }
       } else if (/^ {4}[#/]/.test(line) || (pending.length && !line.startsWith('    }'))) {
         if (stripped) pending.push(stripped)
@@ -108,8 +115,8 @@ function gatedItems(source, names) {
   }
   const free = /^#\[cfg\((.*)\)\][ \t]*\n((?:#\[[^\n]*\]\s*\n|\/\/\/[^\n]*\n)*)pub (?:async )?fn (\w+)/gm
   for (const match of source.matchAll(free)) {
-    if (match[2].includes('#[napi')) {
-      items.push({ owner: null, name: jsName(match[2], match[3]), cfg: match[1] })
+    if ((match[2] as string).includes('#[napi')) {
+      items.push({ owner: null, name: jsName(match[2] as string, match[3] as string), cfg: match[1] as string })
     }
   }
   return items
@@ -131,26 +138,26 @@ function reportable() {
 }
 
 /** The body of a binding's `features()` function. */
-function featuresBody(binding) {
+function featuresBody(binding: string): string {
   const source = readFileSync(join(binding, 'src', 'lib.rs'), 'utf8').replace(/\r\n/g, '\n')
   const body = source.slice(source.indexOf('fn features()'))
   return body.slice(0, body.indexOf('\n}\n'))
 }
 
 /** A manifest's `[features]` table: each feature and what it turns on. */
-function featureTable(binding) {
+function featureTable(binding: string): Record<string, string[]> {
   const text = readFileSync(join(binding, 'Cargo.toml'), 'utf8').replace(/\r\n/g, '\n')
-  const section = text.split('\n[features]\n')[1].split('\n[')[0]
-  const table = {}
+  const section = (text.split('\n[features]\n')[1] as string).split('\n[')[0] as string
+  const table: Record<string, string[]> = {}
   for (const line of section.split('\n')) {
     const entry = line.match(/^([a-z0-9-]+)\s*=\s*\[([^\]]*)\]/)
-    if (entry) table[entry[1]] = [...entry[2].matchAll(/"([^"]+)"/g)].map((m) => m[1])
+    if (entry) table[entry[1] as string] = [...(entry[2] as string).matchAll(/"([^"]+)"/g)].map((m) => m[1] as string)
   }
   return table
 }
 
 /** The binding's own features a feature turns on, transitively. */
-function expand(table, feature, seen = new Set()) {
+function expand(table: Record<string, string[]>, feature: string, seen = new Set<string>()): Set<string> {
   for (const item of table[feature] || []) {
     if (item.includes('/') || seen.has(item)) continue
     seen.add(item)
@@ -163,22 +170,22 @@ function expand(table, feature, seen = new Set()) {
  * Every method of each `#[napi] impl` block, gated or not:
  * `Map<"Class.name", Set<feature>>`, the features its block's cfg reads.
  */
-function nodeMethods() {
-  const methods = new Map()
+function nodeMethods(): Map<string, Set<string>> {
+  const methods = new Map<string, Set<string>>()
   const texts = rustFiles(join(NODE, 'src')).map((path) => readFileSync(path, 'utf8'))
   const names = Object.assign({}, ...texts.map(classNames))
   const block = /^((?:#\[cfg\((.*)\)\][ \t]*\n)?)(?:\/\/[^\n]*\n|#\[(?!cfg)[^\n]*\]\s*\n)*#\[napi\]\s*\nimpl (\w+) \{\n([\s\S]*?)^\}/gm
   for (const text of texts) {
     for (const match of text.matchAll(block)) {
-      const owner = names[match[3]] || match[3]
-      const features = match[2] ? cfgFeatures(match[2]) : new Set()
-      let pending = []
-      for (const line of match[4].split('\n')) {
+      const owner = names[match[3] as string] || (match[3] as string)
+      const features = match[2] ? cfgFeatures(match[2]) : new Set<string>()
+      let pending: string[] = []
+      for (const line of (match[4] as string).split('\n')) {
         const method = line.match(/^ {4}(?:pub(?:\(\w+\))?\s+)?(?:async\s+)?fn\s+(\w+)/)
         if (method) {
           const attributes = pending.join('\n')
           pending = []
-          if (attributes.includes('#[napi')) methods.set(`${owner}.${jsName(attributes, method[1])}`, features)
+          if (attributes.includes('#[napi')) methods.set(`${owner}.${jsName(attributes, method[1] as string)}`, features)
         } else if (/^ {4}[#/]/.test(line)) {
           pending.push(line.trim())
         } else if (line.startsWith('    }')) {
@@ -195,23 +202,23 @@ function nodeMethods() {
  * in camel case: `Map<"Class.name", Set<feature>>`, the features its own cfgs
  * read (Python gates single methods).
  */
-function pythonMethods() {
-  const methods = new Map()
+function pythonMethods(): Map<string, Set<string>> {
+  const methods = new Map<string, Set<string>>()
   const texts = rustFiles(join(PYTHON, 'src')).map((path) => readFileSync(path, 'utf8'))
-  const names = {}
+  const names: Record<string, string> = {}
   for (const text of texts) {
     const declaration = /#\[pyclass(?:\(([^\]]*)\))?\]\s*(?:#\[[^\]]*\]\s*)*pub struct (\w+)/g
     for (const match of text.matchAll(declaration)) {
       const rename = (match[1] || '').match(/name\s*=\s*"(\w+)"/)
-      names[match[2]] = rename ? rename[1] : match[2]
+      names[match[2] as string] = (rename ? rename[1] : match[2]) as string
     }
   }
   const block = /^#\[pymethods\]\s*\nimpl (\w+) \{\n([\s\S]*?)^\}/gm
   for (const text of texts) {
     for (const match of text.matchAll(block)) {
-      const owner = names[match[1]] || match[1]
-      let pending = []
-      for (const line of match[2].split('\n')) {
+      const owner = names[match[1] as string] || (match[1] as string)
+      let pending: string[] = []
+      for (const line of (match[2] as string).split('\n')) {
         const method = line.match(/^ {4}(?:pub(?:\(\w+\))?\s+)?(?:async\s+)?fn\s+(\w+)/)
         if (method) {
           const attributes = pending.join('\n')
@@ -219,8 +226,8 @@ function pythonMethods() {
           if (attributes.includes('#[setter')) continue
           const rename = attributes.match(/#\[pyo3\([^\]]*?\bname\s*=\s*"(\w+)"/)
           const getter = attributes.match(/#\[getter(?:\((\w+)\))?\]/)
-          const name = rename ? rename[1] : getter ? getter[1] || method[1].replace(/^get_/, '') : method[1]
-          const cfgs = [...attributes.matchAll(/#\[cfg\((.*)\)\]/g)].map((m) => m[1])
+          const name = (rename ? rename[1] : getter ? getter[1] || (method[1] as string).replace(/^get_/, '') : method[1]) as string
+          const cfgs = [...attributes.matchAll(/#\[cfg\((.*)\)\]/g)].map((m) => m[1] as string)
           const key = `${owner}.${camelCase(name)}`
           const features = new Set(cfgs.flatMap((cfg) => [...cfgFeatures(cfg)]))
           // A method defined under a cfg and its not(): there either way.
@@ -302,7 +309,7 @@ describe('gated methods', () => {
     const features = new Set(grafeo.features())
     const wrong = []
     for (const { owner, name, cfg } of bindingItems()) {
-      const target = owner === null ? grafeo : grafeo[owner]
+      const target = owner === null ? grafeo : (grafeo as Record<string, any>)[owner]
       expect(target, `${owner} is exported`).toBeDefined()
       const there = owner === null ? name in target : name in target.prototype || name in target
       if (there !== cfgHolds(cfg, features)) {
@@ -324,7 +331,7 @@ describe('gated methods', () => {
     const profiles = ['default', 'lpg', 'rdf', 'ai', 'analytics', 'edge', 'embedded', 'full']
     for (const profile of profiles) {
       expect(profile in node, `node defines ${profile}`).toBe(profile in python)
-      const of = (table) => [...expand(table, profile)].filter((f) => known.has(f)).sort()
+      const of = (table: Record<string, string[]>) => [...expand(table, profile)].filter((f) => known.has(f)).sort()
       expect(of(node), `the ${profile} profile`).toEqual(of(python))
     }
   })
@@ -333,10 +340,10 @@ describe('gated methods', () => {
     const python = pythonMethods()
     expect(node.size).toBeGreaterThanOrEqual(100)
     expect(python.size).toBeGreaterThanOrEqual(100)
-    const sorted = (set) => [...set].sort().join(', ') || 'none'
+    const sorted = (set: Set<string>) => [...set].sort().join(', ') || 'none'
     const differ = [...node]
-      .filter(([key, features]) => python.has(key) && sorted(features) !== sorted(python.get(key)))
-      .map(([key, features]) => `${key}: Node ${sorted(features)}, Python ${sorted(python.get(key))}`)
+      .filter(([key, features]) => python.has(key) && sorted(features) !== sorted(python.get(key)!))
+      .map(([key, features]) => `${key}: Node ${sorted(features)}, Python ${sorted(python.get(key)!)}`)
     expect(differ).toEqual([])
   })
 })

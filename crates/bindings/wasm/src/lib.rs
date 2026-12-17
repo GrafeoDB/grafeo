@@ -917,23 +917,28 @@ impl Database {
     }
 
     /// Performs hybrid search combining text (BM25) and vector similarity.
+    /// Returns an array of `{id, score}` objects, best first.
     ///
-    /// Uses Reciprocal Rank Fusion to combine results from both indexes.
-    /// Returns an array of `{id, score}` objects.
-    ///
-    /// `options.filters` takes property filters as `vectorSearch()` does
-    /// (equality, or operators such as `{rank: {$gt: 19}}`): the search keeps
-    /// only matching nodes before fusion, so up to `k` matching nodes come
-    /// back.
+    /// The options, all optional:
+    /// - `queryVector` (a `Float32Array` or an array of numbers): the query
+    ///   of the vector half; without it only the text half runs.
+    /// - `fusion`: `"rrf"` (Reciprocal Rank Fusion, the default) or
+    ///   `"weighted"`, with `weights` as `[text, vector]` (default `[0.5, 0.5]`).
+    /// - `ef`: the beam width of the vector half, as for `vectorSearch()`
+    ///   (default: the index's).
+    /// - `filters`: property filters as `vectorSearch()` takes them (equality,
+    ///   or operators such as `{rank: {$gt: 19}}`); the search keeps only
+    ///   matching nodes before fusion, so up to `k` matching nodes come back.
     ///
     /// ```js
     /// const results = db.hybridSearch("Article", "content", "embedding", "graph databases", 10,
-    ///   { filters: { city: "Berlin" } });
+    ///   { queryVector: new Float32Array([0.1, 0.9, 0.3]), ef: 200, filters: { city: "Berlin" } });
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns `JsError` if `options` cannot be deserialised, or if the search fails.
+    /// Returns `JsError` if `options` cannot be deserialised, `fusion` names
+    /// another method, or the search fails.
     #[cfg(feature = "hybrid-search")]
     #[wasm_bindgen(js_name = "hybridSearch")]
     pub fn hybrid_search(
@@ -947,8 +952,29 @@ impl Database {
     ) -> Result<JsValue, JsValue> {
         let raw_options = options.unwrap_or(JsValue::UNDEFINED);
         let filters = search_filters(&raw_options)?;
+        let opts: HybridSearchOptionsJs = if raw_options.is_undefined() || raw_options.is_null() {
+            HybridSearchOptionsJs::default()
+        } else {
+            serde_wasm_bindgen::from_value(raw_options)
+                .map_err(|e| JsError::new(&format!("Invalid options: {e}")))?
+        };
+        let fusion = match opts.fusion.as_deref() {
+            None => None,
+            Some("rrf") => Some(grafeo_engine::FusionMethod::Rrf { k: 60 }),
+            Some("weighted") => Some(grafeo_engine::FusionMethod::Weighted {
+                weights: opts.weights.unwrap_or_else(|| vec![0.5, 0.5]),
+            }),
+            Some(other) => {
+                return Err(js_error(&format!(
+                    "fusion must be \"rrf\" or \"weighted\", got \"{other}\""
+                )));
+            }
+        };
 
         let mut options = grafeo_engine::database::HybridSearchOptions::new();
+        options.query_vector = opts.query_vector.as_deref();
+        options.ef = opts.ef;
+        options.fusion = fusion;
         options.filters = filters.as_ref();
 
         let results = self
@@ -2191,6 +2217,17 @@ struct VectorIndexOptions {
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VectorSearchOptions {
+    ef: Option<usize>,
+}
+
+/// Options for `hybridSearch()`; its `filters` are read by `search_filters`.
+#[cfg(feature = "hybrid-search")]
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HybridSearchOptionsJs {
+    query_vector: Option<Vec<f32>>,
+    fusion: Option<String>,
+    weights: Option<Vec<f64>>,
     ef: Option<usize>,
 }
 

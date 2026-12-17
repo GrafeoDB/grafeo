@@ -4,6 +4,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
 async function documents() {
   const db = GrafeoDB.create()
@@ -17,7 +18,7 @@ async function documents() {
   return db
 }
 
-async function owners(db, hits) {
+async function owners(db: Database, hits: number[][]) {
   const found = new Set()
   for (const [id] of hits) {
     const rows = (await db.execute(`MATCH (d:Doc) WHERE id(d) = ${id} RETURN d.owner AS o`)).toArray()

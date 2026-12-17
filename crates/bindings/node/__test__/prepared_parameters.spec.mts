@@ -5,6 +5,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
 const PEOPLE = [
   ['Alix', 30],
@@ -21,8 +22,8 @@ async function people() {
   return db
 }
 
-async function column(db, query, params, name) {
-  return (await db.execute(query, params)).toArray().map((row) => row[name])
+async function column(db: Database, query: string, params: Record<string, unknown>, name: string) {
+  return (await db.execute(query, params)).toArray().map((row) => row[name] as string)
 }
 
 describe('prepared parameters', () => {
@@ -61,7 +62,7 @@ describe('prepared parameters', () => {
       ['25', "'25'"],
       [25, '25'],
       [true, 'true'],
-    ]) {
+    ] as const) {
       const got = (await column(db, query, { age }, 'name')).sort()
       const expected = (await column(db, query.replace('$age', literal), {}, 'name')).sort()
       expect(got).toEqual(expected)

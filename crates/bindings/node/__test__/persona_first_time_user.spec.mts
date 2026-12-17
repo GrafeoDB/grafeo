@@ -25,14 +25,14 @@ afterAll(() => {
   rmSync(project, { recursive: true, force: true })
 })
 
-function firstExample(readme) {
+function firstExample(readme: string | URL) {
   const text = readFileSync(readme, 'utf8')
   // `\r?\n`: a Windows checkout ends the README's lines with CRLF.
   const blocks = [...text.matchAll(/```(?:javascript|js|typescript|ts)\r?\n([\s\S]*?)```/g)].map((m) => m[1])
   return blocks.find((block) => block.includes('GrafeoDB.create'))
 }
 
-function runAs(file, code) {
+function runAs(file: string, code: string) {
   writeFileSync(join(project, file), code)
   return execFileSync(process.execPath, [file], { cwd: project, encoding: 'utf8', stdio: 'pipe' })
 }
@@ -40,7 +40,7 @@ function runAs(file, code) {
 describe('persona first-time user (Node.js)', () => {
   it("runs the Node.js README's example as an ES module", () => {
     const code = firstExample(join(packageDir, 'README.md'))
-    const out = runAs('readme.mjs', code)
+    const out = runAs('readme.mjs', code!)
     expect(out).toContain("'p.name': 'Alix'")
     expect(out).toContain("'p.name': 'Gus'")
   })
@@ -48,7 +48,7 @@ describe('persona first-time user (Node.js)', () => {
   it("runs the project README's Node.js example as written", () => {
     const code = firstExample(join(root, 'README.md'))
     // A file named as the package would name it: index.js.
-    const out = runAs('index.js', code)
+    const out = runAs('index.js', code!)
     expect(out).toContain("'friend.name': 'Gus'")
   })
 })

@@ -5,23 +5,24 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { CreateOptions, GrafeoError } from '../grafeo.js'
 
 const STAR =
   "INSERT (c:Star {n: 0}), (c)-[:E]->(:Leaf {n: 1}), (c)-[:E]->(:Leaf {n: 2}), " +
   "(c)-[:E]->(:Leaf {n: 3}), (c)-[:E]->(:Leaf {n: 4}), (c)-[:E]->(:Leaf {n: 5})"
 const PATHS = 'MATCH (s:Star)-[:E*1..2]->(t) RETURN t.n AS n'
 
-async function star(options) {
+async function star(options: CreateOptions) {
   const db = GrafeoDB.create(undefined, options)
   await db.execute(STAR)
   return db
 }
 
-async function refused(db, query) {
+async function refused(db: { execute(query: string): Promise<unknown> }, query: string): Promise<GrafeoError> {
   try {
     await db.execute(query)
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error(`expected ${query} to be refused`)
 }

@@ -9,10 +9,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, AsOfView } from '../grafeo.js'
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function people(target) {
+async function people(target: Database | AsOfView) {
   const result = await target.execute('MATCH (p:Person) RETURN p.name AS name ORDER BY name')
   return result.toArray().map((row) => row.name)
 }
@@ -46,11 +47,11 @@ describe('time travel', () => {
 
   it('reads nodes and properties through the view', async () => {
     const db = await seeded()
-    const id = (await db.execute('MATCH (p:Person) RETURN id(p) AS id')).toArray()[0].id
+    const id = (await db.execute('MATCH (p:Person) RETURN id(p) AS id')).toArray()[0].id as number
     const then = db.currentEpoch()
     await db.execute("MATCH (p:Person) SET p.name = 'Alix B.'")
     const view = db.asOf(then)
-    expect(view.getNode(id).get('name')).toBe('Alix')
+    expect(view.getNode(id)!.get('name')).toBe('Alix')
     expect(view.getNodeProperty(id, 'name')).toBe('Alix')
     expect(view.getNode(id + 1000)).toBeNull()
     expect(view.getEdge(0)).toBeNull()
@@ -87,7 +88,8 @@ describe('time travel', () => {
   it('refuses a plain number and other values as a TypeError', () => {
     const db = GrafeoDB.create(undefined, { historyRetention: 'forever' })
     for (const point of [3, '3', null, true, {}, { ago: -1 }, { ago: '5' }, -1n, new Date(NaN)]) {
-      expect(() => db.epochAsOf(point), String(point)).toThrow(TypeError)
+      // Not a time point, on purpose
+      expect(() => db.epochAsOf(point as never), String(point)).toThrow(TypeError)
     }
   })
 
@@ -106,9 +108,10 @@ describe('time travel', () => {
   })
 
   it('takes the retention as off, forever or milliseconds', () => {
-    for (const historyRetention of ['off', 'forever', 3_600_000]) {
+    for (const historyRetention of ['off', 'forever', 3_600_000] as const) {
       GrafeoDB.create(undefined, { historyRetention })
     }
+    // @ts-expect-error: not a retention, refused at run time
     expect(() => GrafeoDB.create(undefined, { historyRetention: 'always' })).toThrow(/historyRetention/)
     expect(() => GrafeoDB.create(undefined, { historyRetention: -1 })).toThrow(/historyRetention/)
   })

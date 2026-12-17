@@ -13,8 +13,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it, expect, afterEach } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, GrafeoError, GraphHandle } from '../grafeo.js'
 
-const dirs = []
+const dirs: string[] = []
 
 afterEach(() => {
   for (const dir of dirs.splice(0)) {
@@ -28,7 +29,7 @@ function tempDir() {
   return dir
 }
 
-function openDatabase(kind, dir) {
+function openDatabase(kind: string, dir: string) {
   const db = kind === 'persistent' ? GrafeoDB.create(path.join(dir, 'amsterdam.grafeo')) : GrafeoDB.create()
   const alix = db.createNode(['Person'], { name: 'Alix' })
   const gus = db.createNode(['Person'], { name: 'Gus' })
@@ -37,19 +38,20 @@ function openDatabase(kind, dir) {
 }
 
 /** The public methods and getters of a class, as its prototype holds them. */
-function publicNames(cls) {
+function publicNames(cls: Function): Set<string> {
   return new Set(Object.getOwnPropertyNames(cls.prototype).filter((name) => name !== 'constructor'))
 }
 
 /** The rows whose call did not fail with `GRAFEO-T007`, by name. */
-async function failures(calls, available) {
-  const missed = []
+async function failures(calls: Record<string, () => unknown>, available: Set<string>) {
+  const missed: string[] = []
   for (const [name, call] of Object.entries(calls).sort(([a], [b]) => a.localeCompare(b))) {
     if (!available.has(name)) continue
     try {
       await call()
       missed.push(`${name}: answered`)
-    } catch (error) {
+    } catch (thrown) {
+      const error = thrown as GrafeoError | undefined
       if (error?.errorCode !== 'GRAFEO-T007') {
         missed.push(`${name}: ${error?.errorCode ?? ''} ${error?.message ?? error}`)
       }
@@ -58,7 +60,15 @@ async function failures(calls, available) {
   return missed
 }
 
-function databaseCalls(db, dir) {
+/** The embedding methods: only a build with the `embed` feature has them, so the package's declarations leave them out. */
+interface EmbedMethods {
+  registerEmbeddingModel(name: string, model: string, tokenizer: string): unknown
+  embedText(name: string, texts: string[]): unknown
+  vectorSearchText(label: string, property: string, model: string, text: string, k: number): unknown
+}
+
+function databaseCalls(db: Database, dir: string) {
+  const embed = db as Database & EmbedMethods
   const vector = [0.1, 0.2, 0.3, 0.4]
   const query = 'MATCH (p:Person) RETURN p.name'
   return {
@@ -125,9 +135,9 @@ function databaseCalls(db, dir) {
     textSearch: () => db.textSearch('Person', 'name', 'Alix', 1),
     hybridSearch: () => db.hybridSearch('Item', 'name', 'embedding', 'Alix', 1),
     registerEmbeddingModel: () =>
-      db.registerEmbeddingModel('model', path.join(dir, 'model.onnx'), path.join(dir, 'tokenizer.json')),
-    embedText: () => db.embedText('model', ['Amsterdam']),
-    vectorSearchText: () => db.vectorSearchText('Item', 'embedding', 'model', 'Amsterdam', 1),
+      embed.registerEmbeddingModel('model', path.join(dir, 'model.onnx'), path.join(dir, 'tokenizer.json')),
+    embedText: () => embed.embedText('model', ['Amsterdam']),
+    vectorSearchText: () => embed.vectorSearchText('Item', 'embedding', 'model', 'Amsterdam', 1),
     compact: () => db.compact(),
     enableCdc: () => db.enableCdc(),
     disableCdc: () => db.disableCdc(),
@@ -146,7 +156,7 @@ function databaseCalls(db, dir) {
   }
 }
 
-function graphHandleCalls(graph) {
+function graphHandleCalls(graph: GraphHandle) {
   const query = 'MATCH (p:Person) RETURN p.name'
   return {
     name: () => graph.name,
@@ -253,7 +263,7 @@ describe('what a closed database handed out', () => {
 
     const query = 'MATCH (p:Person) RETURN p.name'
     const sql = 'SELECT * FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.name AS name))'
-    const kinds = {
+    const kinds: Record<string, [object, Record<string, () => unknown>]> = {
       Session: [session, {
         execute: () => session.execute(query),
         executeLanguage: () => session.executeLanguage('gql', query),

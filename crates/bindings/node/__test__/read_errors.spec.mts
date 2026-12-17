@@ -4,6 +4,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoError } from '../grafeo.js'
 
 describe('read errors', () => {
   it('reads an absent node or edge as null', () => {
@@ -23,16 +24,16 @@ describe('read errors', () => {
     const trips = db.graph('trips')
     const berlin = trips.createNode(['City'], { name: 'Berlin' })
     expect(trips.getNode(424242)).toBeNull()
-    expect(trips.getNode(berlin.id).get('name')).toBe('Berlin')
+    expect(trips.getNode(berlin.id)!.get('name')).toBe('Berlin')
     await db.execute('DROP GRAPH trips')
-    let thrown
+    let thrown: GrafeoError | undefined
     try {
       trips.getNode(berlin.id)
     } catch (error) {
-      thrown = error
+      thrown = error as GrafeoError
     }
     expect(thrown).toBeDefined()
-    expect(typeof thrown.gqlStatus).toBe('string')
-    expect(thrown.gqlStatus).toHaveLength(5)
+    expect(typeof thrown?.gqlStatus).toBe('string')
+    expect(thrown?.gqlStatus).toHaveLength(5)
   })
 })

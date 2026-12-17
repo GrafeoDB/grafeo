@@ -5,14 +5,15 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
 /** Whether `$v` arrived as `gqlType`, and what came back. */
-async function typedBack(db, gqlType, value) {
+async function typedBack(db: Database, gqlType: string, value: unknown) {
   const [row] = (await db.execute(`RETURN $v IS TYPED ${gqlType} AS typed, $v AS back`, { v: value })).toArray()
   return row
 }
 
-const VALUES = [
+const VALUES: [string, unknown][] = [
   ['TIMESTAMP', new Date(Date.UTC(2024, 2, 5, 10, 30, 0, 123))],
   ['LOCAL DATETIME', new Date(Date.UTC(1969, 6, 20, 20, 17, 40, 654))],
   ['ZONED DATETIME', { $zoned_datetime: '2024-03-05T10:30:00.25+01:00' }],
@@ -82,7 +83,7 @@ describe('temporal values', () => {
     ).toArray()
     expect(again.same).toBe(true)
     const [whole] = (await db.execute("RETURN local_datetime('1969-12-31T23:59:59.999') AS t")).toArray()
-    expect(whole.t.getTime()).toBe(Date.UTC(1969, 11, 31, 23, 59, 59, 999))
+    expect((whole.t as Date).getTime()).toBe(Date.UTC(1969, 11, 31, 23, 59, 59, 999))
   })
 
   it('stored values come back typed from a node, a stream and an AsOf read', async () => {
@@ -99,7 +100,7 @@ describe('temporal values', () => {
       })
     ).toArray()
     const want = { born, wakes, seen }
-    const node = db.getNode(id).properties()
+    const node = db.getNode(id as number)!.properties() as Record<string, unknown>
     expect({ born: node.born, wakes: node.wakes, seen: node.seen }).toEqual(want)
 
     const stream = await db.executeStream('MATCH (p:Person) RETURN p.born AS born, p.wakes AS wakes')
@@ -108,9 +109,9 @@ describe('temporal values', () => {
 
     const view = db.asOf(db.currentEpoch())
     expect({
-      born: view.getNodeProperty(id, 'born'),
-      wakes: view.getNodeProperty(id, 'wakes'),
-      seen: view.getNodeProperty(id, 'seen'),
+      born: view.getNodeProperty(id as number, 'born'),
+      wakes: view.getNodeProperty(id as number, 'wakes'),
+      seen: view.getNodeProperty(id as number, 'seen'),
     }).toEqual(want)
   })
 })

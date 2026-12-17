@@ -4,12 +4,13 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoError } from '../grafeo.js'
 
-async function rejection(promise) {
+async function rejection(promise: Promise<unknown>): Promise<GrafeoError> {
   try {
     await promise
   } catch (error) {
-    return error
+    return error as GrafeoError
   }
   throw new Error('expected the promise to reject')
 }
@@ -20,7 +21,7 @@ describe('transaction statements through execute', () => {
       const db = GrafeoDB.create()
       const error = await rejection(db.execute(statement))
       expect(error.message).toMatch(/begin_?[tT]ransaction/)
-      expect(error.gqlStatus.startsWith('25')).toBe(true)
+      expect(error.gqlStatus?.startsWith('25')).toBe(true)
     })
   }
 

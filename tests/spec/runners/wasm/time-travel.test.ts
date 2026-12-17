@@ -58,7 +58,6 @@ describe.skipIf(!available)('time travel (WASM)', () => {
     const beforeGus = new Date()
     await sleep(5)
     db.execute("INSERT (:Person {name: 'Gus'})")
-    // @ts-expect-error: params is optional at run time, but the generated declaration requires it
     expect(db.executeAsOf('MATCH (p:Person) RETURN count(p) AS n', beforeGus)).toEqual([{ n: 1 }])
     expect(db.epochAsOf(new Date(Date.now() + 1000))).toBe(db.currentEpoch())
   })

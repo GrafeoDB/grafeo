@@ -15,13 +15,14 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database, QueryResult } from '../grafeo.js'
 
-const tempPath = (name) => join(mkdtempSync(join(tmpdir(), 'grafeo-node-')), name)
+const tempPath = (name: string) => join(mkdtempSync(join(tmpdir(), 'grafeo-node-')), name)
 const here = dirname(fileURLToPath(import.meta.url))
 
 // Opens `path` with `opener` ('open' or 'openReadOnly') in a child Node.js
 // process: its exit status and error output.
-function openInAnotherProcess(path, opener) {
+function openInAnotherProcess(path: string, opener: string) {
   const script = `
     const { GrafeoDB } = require(${JSON.stringify(join(here, '..', 'grafeo.js'))})
     const db = GrafeoDB.${opener}(${JSON.stringify(path)})
@@ -30,11 +31,12 @@ function openInAnotherProcess(path, opener) {
   return spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' })
 }
 
-async function rows(db, query) {
+// Rows whose cells the tests read as the nodes and edges they expect
+async function rows(db: Database, query: string): Promise<Record<string, any>[]> {
   return (await db.execute(query)).toArray()
 }
 
-async function names(db) {
+async function names(db: Database) {
   return (await rows(db, 'MATCH (p:Person) RETURN p.name AS n ORDER BY n')).map((row) => row.n)
 }
 
@@ -102,7 +104,7 @@ describe('nodes and edges in results (#268, #335)', () => {
   for (const [language, run] of [
     ['GQL', (db, query) => db.execute(query)],
     ['Cypher', (db, query) => db.executeCypher(query)],
-  ]) {
+  ] as [string, (db: Database, query: string) => Promise<QueryResult>][]) {
     for (const query of [
       "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) RETURN a, r, b",
       "MATCH (b)<-[r:KNOWS]-(a:Person {name: 'Alix'}) RETURN a, r, b",
@@ -112,7 +114,7 @@ describe('nodes and edges in results (#268, #335)', () => {
         await db.execute("INSERT (:Person {name: 'Alix'})-[:KNOWS {since: 2020}]->(:Person {name: 'Gus'})")
         const result = (await run(db, query)).toArray()
         expect(result).toHaveLength(1)
-        const { a, r, b } = result[0]
+        const { a, r, b } = result[0] as Record<string, any>
         expect([a.name, a._labels]).toEqual(['Alix', ['Person']])
         expect([b.name, b._labels]).toEqual(['Gus', ['Person']])
         expect([r._type, r.since]).toEqual(['KNOWS', 2020])

@@ -198,11 +198,16 @@ const results = db.hybridSearch(
     "embedding",                      // vector field
     "graph database",                 // text query
     10,                               // top-k
-    { filters: { city: "Berlin" } }   // optional: property filters, as in vectorSearch()
+    {
+        queryVector: queryEmbedding,  // the vector half's query (Float32Array or number[])
+        fusion: "rrf",                // or "weighted", with weights: [text, vector]
+        ef: 200,                      // the vector half's beam width, as in vectorSearch()
+        filters: { city: "Berlin" },  // property filters, as in vectorSearch()
+    }
 );
 ```
 
-With `filters`, the search keeps only the matching nodes before fusion, so up to `k` matching nodes come back.
+Every option is optional. Without `queryVector` only the text half runs. With `filters`, the search keeps only the matching nodes before fusion, so up to `k` matching nodes come back.
 
 !!! tip "Vector Index Creation"
     Vector indexes are in the full build (`@grafeo-db/wasm`): there both `createVectorIndex()` and GQL

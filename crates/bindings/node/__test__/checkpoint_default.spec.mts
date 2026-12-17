@@ -11,11 +11,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
 const MIB = 1024 * 1024
 
 // Every directory a test made, removed after it (its database closed by then).
-const made = []
+const made: string[] = []
 
 function temp() {
   const dir = mkdtempSync(join(tmpdir(), 'grafeo-checkpoint-'))
@@ -24,10 +25,10 @@ function temp() {
 }
 
 afterEach(() => {
-  while (made.length) rmSync(made.pop(), { recursive: true, force: true })
+  while (made.length) rmSync(made.pop() as string, { recursive: true, force: true })
 })
 
-async function waitUntil(what, condition) {
+async function waitUntil(what: string, condition: () => boolean) {
   const deadline = Date.now() + 10_000
   while (!condition()) {
     if (Date.now() > deadline) throw new Error(`never: ${what}`)
@@ -35,11 +36,11 @@ async function waitUntil(what, condition) {
   }
 }
 
-async function write(db, size = 64 * 1024) {
+async function write(db: Database, size = 64 * 1024) {
   await db.execute('INSERT (:Blob {b: $b})', { b: 'x'.repeat(size) })
 }
 
-function segments(path) {
+function segments(path: string) {
   const dir = `${path}.wal`
   return readdirSync(dir)
     .filter((name) => /^wal_\d+\.log$/.test(name))
@@ -66,13 +67,13 @@ describe('checkpoint default', () => {
     const db = GrafeoDB.create(join(temp(), 'lisbon.grafeo'), { checkpointWalSize: MIB })
     expect(db.checkpointStatus().walBytes).toBe(MIB)
     // The create checkpointed, in Unix seconds: the automatic checkpoint shows as a later second.
-    const created = db.checkpointStatus().lastCheckpoint
+    const created = db.checkpointStatus().lastCheckpoint as number
     await waitUntil('the next second', () => Date.now() / 1000 >= created + 1)
     // Past the mark with a count fixed up front: 18 nodes of 64 KiB are over 1 MiB of WAL.
     for (let i = 0; i < 18; i++) {
       await write(db)
     }
-    await waitUntil('the automatic checkpoint', () => db.checkpointStatus().lastCheckpoint > created)
+    await waitUntil('the automatic checkpoint', () => (db.checkpointStatus().lastCheckpoint as number) > created)
     expect(db.checkpointStatus().failures).toBe(0)
     db.close()
   })
@@ -99,14 +100,14 @@ describe('checkpoint default', () => {
     [{ checkpointWalSize: 0 }, ['checkpointWalSize', 'checkpoint_wal_size'], false],
   ])('refuses %o, naming the setting and its bounds', (options, names, upper) => {
     const path = join(temp(), 'antwerp.grafeo')
-    let error = null
+    let error: Error | null = null
     try {
       GrafeoDB.create(path, options)
     } catch (e) {
-      error = e
+      error = e as Error
     }
     expect(error).not.toBeNull()
-    const message = String(error.message)
+    const message = String(error?.message)
     expect(names.some((name) => message.includes(name))).toBe(true)
     expect(message).toContain('1 MiB')
     if (upper) {

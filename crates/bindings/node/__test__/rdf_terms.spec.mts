@@ -7,6 +7,9 @@ import { GrafeoDB } from '../grafeo.js'
 const XSD = 'http://www.w3.org/2001/XMLSchema#'
 const RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
 
+// Cells read as the RDF/JS terms they hold; the tests call equals with any value on purpose
+type Row = Record<string, any>
+
 async function fruit() {
   const db = GrafeoDB.create()
   await db.executeSparql(`INSERT DATA {
@@ -18,8 +21,8 @@ async function fruit() {
   return db
 }
 
-const namedNode = (value) => ({ termType: 'NamedNode', value })
-const literal = (value, language, datatype) => ({ termType: 'Literal', value, language, datatype: namedNode(datatype) })
+const namedNode = (value: string) => ({ termType: 'NamedNode', value })
+const literal = (value: string, language: string, datatype: string) => ({ termType: 'Literal', value, language, datatype: namedNode(datatype) })
 
 describe('RDF terms', () => {
   it('a SELECT holds every kind of term', async () => {
@@ -27,8 +30,8 @@ describe('RDF terms', () => {
     const result = await db.executeSparql('SELECT ?p ?o WHERE { <http://ex.org/apple> ?p ?o }')
     expect(result.kind).toBe('rows')
     expect(result.boolean).toBeNull()
-    const objects = Object.fromEntries(result.toArray().map((row) => [row.p.value, row.o]))
-    for (const row of result.toArray()) expect(row.p).toEqual(namedNode(row.p.value))
+    const objects = Object.fromEntries(result.toArray().map((row: Row) => [row.p.value, row.o]))
+    for (const row of result.toArray() as Row[]) expect(row.p).toEqual(namedNode(row.p.value))
     expect(objects['http://ex.org/label']).toEqual(literal('Pomme', 'fr', RDF_LANG_STRING))
     expect(objects['http://ex.org/price']).toEqual(literal('1.50', '', `${XSD}decimal`))
     expect(objects['http://ex.org/note']).toEqual(literal('fresh', '', `${XSD}string`))
@@ -71,10 +74,10 @@ describe('RDF terms', () => {
   it('a term has the RDF/JS equals, not enumerable', async () => {
     const db = await fruit()
     const result = await db.executeSparql('SELECT ?p ?o WHERE { <http://ex.org/apple> ?p ?o }')
-    const objects = Object.fromEntries(result.toArray().map((row) => [row.p.value, row.o]))
+    const objects = Object.fromEntries(result.toArray().map((row: Row) => [row.p.value, row.o]))
     const label = objects['http://ex.org/label']
     const price = objects['http://ex.org/price']
-    const predicate = result.toArray()[0].p
+    const predicate = (result.toArray()[0] as Row).p
     expect(typeof label.equals).toBe('function')
     expect(Object.keys(label).sort()).toEqual(['datatype', 'language', 'termType', 'value'])
     expect(JSON.parse(JSON.stringify(label))).toEqual(literal('Pomme', 'fr', RDF_LANG_STRING))
@@ -100,10 +103,11 @@ describe('RDF terms', () => {
     const db = GrafeoDB.create()
     // As N3.js makes them: termType and value are getters of a class.
     class N3Term {
-      constructor(id) { this.id = id }
+      id: string
+      constructor(id: string) { this.id = id }
       get termType() { return 'NamedNode' }
       get value() { return this.id }
-      equals(other) { return !!other && other.termType === this.termType && other.value === this.value }
+      equals(other: Row | null) { return !!other && other.termType === this.termType && other.value === this.value }
     }
     const fromClass = await db.execute('RETURN $t AS t', { t: new N3Term('http://ex.org/Berlin') })
     expect(fromClass.scalar()).toEqual(namedNode('http://ex.org/Berlin'))
@@ -111,7 +115,7 @@ describe('RDF terms', () => {
     const extra = { termType: 'NamedNode', value: 'http://ex.org/a', extra: 1, equals: () => true }
     expect((await db.execute('RETURN $t AS t', { t: extra })).scalar()).toEqual(namedNode('http://ex.org/a'))
     const tagged = { termType: 'Literal', value: 'Pomme', language: 'FR', datatype: { termType: 'NamedNode', value: RDF_LANG_STRING, equals() {} } }
-    const back = (await db.execute('RETURN $t AS t', { t: tagged })).scalar()
+    const back = (await db.execute('RETURN $t AS t', { t: tagged })).scalar() as Row
     expect(back).toEqual(literal('Pomme', 'fr', RDF_LANG_STRING))
     expect(back.equals(tagged)).toBe(true)
     // A literal without a datatype is the simple literal.
@@ -129,7 +133,7 @@ describe('RDF terms', () => {
     ]) {
       const back = await db.execute('RETURN $m AS m', { m: map })
       expect(back.scalar()).toEqual(map)
-      expect(back.scalar().equals).toBeUndefined()
+      expect((back.scalar() as Row).equals).toBeUndefined()
     }
   })
 
@@ -138,14 +142,14 @@ describe('RDF terms', () => {
     db.enableCdc()
     const term = literal('Pomme', 'fr', RDF_LANG_STRING)
     await db.execute('INSERT (:Concept {n: 1, term: $term, terms: [$term]})', { term })
-    const rows = []
+    const rows: Row[] = []
     const stream = await db.executeStream('MATCH (c:Concept) RETURN c.term AS term, c.terms AS terms')
     let row
     while ((row = await stream.next()) !== null) rows.push(row)
     expect(rows).toEqual([{ term, terms: [term] }])
     expect(rows[0].term.equals(term)).toBe(true)
     const [node] = (await db.execute('MATCH (c:Concept) RETURN id(c) AS id')).toArray()
-    const history = await db.nodeHistory(node.id)
+    const history = await db.nodeHistory(node.id as number)
     const created = history.find((event) => event.after && event.after.term)
     expect(created.after.term).toEqual(term)
     expect(created.after.term.equals(term)).toBe(true)
@@ -167,9 +171,9 @@ describe('RDF terms', () => {
     }
     // A stream takes no ORDER BY: both sides are sorted by n here.
     const query = 'MATCH (c:Concept) RETURN c.n AS n, c.term AS term'
-    const byN = (rows) => rows.sort((a, b) => a.n - b.n)
+    const byN = (rows: Row[]) => rows.sort((a, b) => a.n - b.n)
     const executed = byN((await db.execute(query)).toArray())
-    const streamed = []
+    const streamed: Row[] = []
     const stream = await db.executeStream(query)
     let row
     while ((row = await stream.next()) !== null) streamed.push(row)

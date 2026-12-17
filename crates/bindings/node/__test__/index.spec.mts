@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { GrafeoDB, version, simdSupport } from '../grafeo.js'
+import type { GrafeoDB as Database, GrafeoError, JsNode, QueryResult } from '../grafeo.js'
+
+// Rows, maps and property objects read in shapes the declarations leave open.
+type Row = Record<string, any>
 
 const packageVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 
@@ -156,7 +160,7 @@ describe('database lifecycle', () => {
 // ── Node CRUD ────────────────────────────────────────────────────────
 
 describe('node CRUD', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -187,7 +191,7 @@ describe('node CRUD', () => {
 
   it('should get a node by ID', () => {
     const created = db.createNode(['Person'], { name: 'Alix' })
-    const fetched = db.getNode(created.id)
+    const fetched = db.getNode(created.id)!
     expect(fetched).not.toBeNull()
     expect(fetched.id).toBe(created.id)
     expect(fetched.get('name')).toBe('Alix')
@@ -224,7 +228,7 @@ describe('node CRUD', () => {
 // ── Edge CRUD ────────────────────────────────────────────────────────
 
 describe('edge CRUD', () => {
-  let db, alix, gus
+  let db: Database, alix: JsNode, gus: JsNode
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -252,7 +256,7 @@ describe('edge CRUD', () => {
 
   it('should get an edge by ID', () => {
     const created = db.createEdge(alix.id, gus.id, 'KNOWS', { weight: 0.5 })
-    const fetched = db.getEdge(created.id)
+    const fetched = db.getEdge(created.id)!
     expect(fetched).not.toBeNull()
     expect(fetched.edgeType).toBe('KNOWS')
     expect(fetched.get('weight')).toBeCloseTo(0.5)
@@ -279,7 +283,7 @@ describe('edge CRUD', () => {
 // ── Properties ───────────────────────────────────────────────────────
 
 describe('properties', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -292,14 +296,14 @@ describe('properties', () => {
   it('should set and get node property', () => {
     const node = db.createNode(['Person'])
     db.setNodeProperty(node.id, 'name', 'Alix')
-    const updated = db.getNode(node.id)
+    const updated = db.getNode(node.id)!
     expect(updated.get('name')).toBe('Alix')
   })
 
   it('should overwrite node property', () => {
     const node = db.createNode(['Person'], { name: 'Alix' })
     db.setNodeProperty(node.id, 'name', 'Gus')
-    const updated = db.getNode(node.id)
+    const updated = db.getNode(node.id)!
     expect(updated.get('name')).toBe('Gus')
   })
 
@@ -308,7 +312,7 @@ describe('properties', () => {
     const b = db.createNode(['B'])
     const edge = db.createEdge(a.id, b.id, 'REL')
     db.setEdgeProperty(edge.id, 'weight', 3.14)
-    const updated = db.getEdge(edge.id)
+    const updated = db.getEdge(edge.id)!
     expect(updated.get('weight')).toBeCloseTo(3.14)
   })
 
@@ -335,7 +339,7 @@ describe('properties', () => {
 
   it('should return all properties as object', () => {
     const node = db.createNode(['Person'], { name: 'Alix', age: 30 })
-    const props = node.properties()
+    const props = node.properties() as Row
     expect(props.name).toBe('Alix')
     expect(props.age).toBe(30)
   })
@@ -676,7 +680,7 @@ describe('QueryResult metadata', () => {
 // ── Advanced type round-trips ───────────────────────────────────────
 
 describe('advanced type round-trips', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -689,7 +693,7 @@ describe('advanced type round-trips', () => {
   it('should round-trip array/list values', () => {
     const node = db.createNode(['Test'])
     db.setNodeProperty(node.id, 'tags', [1, 'two', true])
-    const fetched = db.getNode(node.id)
+    const fetched = db.getNode(node.id)!
     const tags = fetched.get('tags')
     expect(Array.isArray(tags)).toBe(true)
     expect(tags).toEqual([1, 'two', true])
@@ -698,8 +702,8 @@ describe('advanced type round-trips', () => {
   it('should round-trip nested object/map values', () => {
     const node = db.createNode(['Test'])
     db.setNodeProperty(node.id, 'meta', { a: 1, b: 'two' })
-    const fetched = db.getNode(node.id)
-    const meta = fetched.get('meta')
+    const fetched = db.getNode(node.id)!
+    const meta = fetched.get('meta') as Row
     expect(typeof meta).toBe('object')
     expect(meta.a).toBe(1)
     expect(meta.b).toBe('two')
@@ -709,8 +713,8 @@ describe('advanced type round-trips', () => {
     const node = db.createNode(['Test'])
     const date = new Date('2024-01-15T12:00:00.000Z')
     db.setNodeProperty(node.id, 'created', date)
-    const fetched = db.getNode(node.id)
-    const result = fetched.get('created')
+    const fetched = db.getNode(node.id)!
+    const result = fetched.get('created') as Date
     expect(result instanceof Date).toBe(true)
     // Millisecond precision
     expect(result.getTime()).toBe(date.getTime())
@@ -720,8 +724,8 @@ describe('advanced type round-trips', () => {
     const node = db.createNode(['Test'])
     const buf = Buffer.from([1, 2, 3, 4, 5])
     db.setNodeProperty(node.id, 'data', buf)
-    const fetched = db.getNode(node.id)
-    const result = fetched.get('data')
+    const fetched = db.getNode(node.id)!
+    const result = fetched.get('data') as Buffer
     expect(Buffer.isBuffer(result)).toBe(true)
     expect([...result]).toEqual([1, 2, 3, 4, 5])
   })
@@ -735,7 +739,7 @@ describe('advanced type round-trips', () => {
     const result = await db.execute('RETURN $v AS v, size($v) AS n', { v: vec })
     const row = result.toArray()[0]
     expect(row.n).toBe(3)
-    const v = row.v
+    const v = row.v as Float32Array
     expect(v).toBeInstanceOf(Float32Array)
     expect([...v]).toEqual([...new Float32Array([0.5, 0.1, 2])])
   })
@@ -744,8 +748,8 @@ describe('advanced type round-trips', () => {
     const node = db.createNode(['Test'])
     const vec = new Float32Array([1.0, 2.0, 3.0])
     db.setNodeProperty(node.id, 'embedding', vec)
-    const fetched = db.getNode(node.id)
-    const result = fetched.get('embedding')
+    const fetched = db.getNode(node.id)!
+    const result = fetched.get('embedding') as Float32Array
     // A vector, not the bytes of one (#586: Node-API calls every typed array
     // a buffer, and the property was stored as BYTES).
     expect(result).toBeInstanceOf(Float32Array)
@@ -760,13 +764,13 @@ describe('advanced type round-trips', () => {
     const row = result.toArray()[0]
     expect(row.isBytes).toBe(true)
     expect(Buffer.isBuffer(row.b)).toBe(true)
-    expect([...row.b]).toEqual([1, 2, 3])
+    expect([...(row.b as Buffer)]).toEqual([1, 2, 3])
   })
 
   it('should round-trip BigInt values', () => {
     const node = db.createNode(['Test'])
     db.setNodeProperty(node.id, 'big', 42n)
-    const fetched = db.getNode(node.id)
+    const fetched = db.getNode(node.id)!
     // BigInt gets truncated to i64, returned as number if in safe range
     expect(fetched.get('big')).toBe(42)
   })
@@ -774,7 +778,7 @@ describe('advanced type round-trips', () => {
   it('should handle MAX_SAFE_INTEGER boundary', () => {
     const node = db.createNode(['Test'])
     db.setNodeProperty(node.id, 'big', Number.MAX_SAFE_INTEGER)
-    const fetched = db.getNode(node.id)
+    const fetched = db.getNode(node.id)!
     expect(fetched.get('big')).toBe(Number.MAX_SAFE_INTEGER)
   })
 
@@ -782,7 +786,7 @@ describe('advanced type round-trips', () => {
     const a = db.createNode(['A'])
     const b = db.createNode(['B'])
     const edge = db.createEdge(a.id, b.id, 'REL', { w: 1.5, tag: 'x' })
-    const props = edge.properties()
+    const props = edge.properties() as Row
     expect(props.w).toBeCloseTo(1.5)
     expect(props.tag).toBe('x')
   })
@@ -887,11 +891,11 @@ describe('transaction edge cases', () => {
       const db = GrafeoDB.create()
       const tx = db.beginTransaction()
       const pending = tx.execute("INSERT (:Person {name: 'Vincent'})")
-      let commitError = null
+      let commitError: GrafeoError | null = null
       try {
         tx.commit()
       } catch (e) {
-        commitError = e
+        commitError = e as GrafeoError
       }
       if (commitError) {
         // The query held the session: commit refused instead of blocking.
@@ -908,7 +912,7 @@ describe('transaction edge cases', () => {
         // that a query never runs after its transaction ended.)
         const ran = await pending.then(
           () => true,
-          (e) => {
+          (e: GrafeoError) => {
             expect(e.message).toMatch(/no longer active/)
             return false
           },
@@ -928,7 +932,7 @@ describe('transaction edge cases', () => {
       try {
         tx.rollback()
       } catch (e) {
-        expect(e.message).toMatch(/still running/)
+        expect((e as GrafeoError).message).toMatch(/still running/)
         await pending
         tx.rollback()
       }
@@ -1393,8 +1397,8 @@ describe('vector operations', () => {
   })
 
   it.each([
-    ['Float32Array', (xs) => new Float32Array(xs)],
-    ['Float64Array', (xs) => new Float64Array(xs)],
+    ['Float32Array', (xs: number[]) => new Float32Array(xs)],
+    ['Float64Array', (xs: number[]) => new Float64Array(xs)],
   ])('indexes %s embeddings from createNode and setNodeProperty', async (_kind, make) => {
     // #586: a typed array embedding is a VECTOR, so the index finds it.
     const db = GrafeoDB.create()
@@ -1419,22 +1423,22 @@ describe('vector operations', () => {
     const gus = db.createNode(['Doc'], { name: 'Gus' })
     db.setNodeProperty(gus.id, 'embedding', [0, 0.5, 0])
     await db.execute("INSERT (:Doc {name: 'Vincent', embedding: $e})", { e: [1, 1, 0] })
-    const nearest = async (query) => {
+    const nearest = async (query: number[]) => {
       const [[id, distance]] = await db.vectorSearch('Doc', 'embedding', query, 1)
       expect(distance).toBeLessThan(1e-6)
-      return db.getNode(id).get('name')
+      return db.getNode(id)!.get('name')
     }
     expect(await nearest([1, 0, 0])).toBe('Alix')
     expect(await nearest([0, 1, 0])).toBe('Gus')
     expect(await nearest([1, 1, 0])).toBe('Vincent')
-    expect(db.getNode(alix.id).get('embedding')).toBeInstanceOf(Float32Array)
+    expect(db.getNode(alix.id)!.get('embedding')).toBeInstanceOf(Float32Array)
 
     expect(() => db.createNode(['Doc'], { name: 'Mia', embedding: [1, 0] })).toThrow(
       /has a vector index of 3 dimensions, got a vector of 2/
     )
     // Without a vector index an array stays a list.
     const draft = db.createNode(['Draft'], { embedding: [1, 0, 0] })
-    expect(db.getNode(draft.id).get('embedding')).toEqual([1, 0, 0])
+    expect(db.getNode(draft.id)!.get('embedding')).toEqual([1, 0, 0])
     db.close()
   })
 
@@ -1521,8 +1525,8 @@ describe('text search', () => {
     return db
   }
 
-  const noteOwners = (db, results) =>
-    results.map(([id]) => db.getNode(id).get('owner')).sort()
+  const noteOwners = (db: Database, results: number[][]) =>
+    results.map(([id]) => db.getNode(id)!.get('owner')).sort()
 
   it('should take BM25, tokenizer and stop word options', async () => {
     const db = notes()
@@ -1575,11 +1579,11 @@ describe('hybrid search', () => {
     await db.createVectorIndex('Doc', 'emb', 24, 'cosine', 4, 16)
 
     const k = 5
-    const nodes = (results) => results.map(([node]) => node)
-    const found = { narrow: [], wide: [] }
+    const nodes = (results: number[][]) => results.map(([node]) => node)
+    const found: Record<string, number[][]> = { narrow: [], wide: [] }
     for (let search = 0; search < 20; search += 1) {
       const query = vector()
-      for (const [beam, ef] of [['narrow', 2 * k], ['wide', 1500]]) {
+      for (const [beam, ef] of [['narrow', 2 * k], ['wide', 1500]] as const) {
         // No text matches, so the result is the vector half's: the first k of the 2k it takes.
         const hybrid = nodes(
           await db.hybridSearch('Doc', 'text', 'emb', 'Reykjavik', k, query, null, null, null, ef)
@@ -1652,7 +1656,7 @@ describe('hybrid search', () => {
       ['Jules', 'Berlin', 19, 'Jules swims past the old canals of Berlin at dawn', [0.6, 0.8]],
     ]
     // batchCreateNodes stores the embeddings as vectors.
-    const ids = await db.batchCreateNodes('Doc', 'emb', notes.map((note) => note[4]))
+    const ids = await db.batchCreateNodes('Doc', 'emb', notes.map((note) => note[4] as number[]))
     notes.forEach(([owner, city, rank, text], i) => {
       db.setNodeProperty(ids[i], 'owner', owner)
       db.setNodeProperty(ids[i], 'city', city)
@@ -1664,7 +1668,7 @@ describe('hybrid search', () => {
     return db
   }
 
-  const owners = (db, results) => results.map(([id]) => db.getNode(id).get('owner'))
+  const owners = (db: Database, results: number[][]) => results.map(([id]) => db.getNode(id)!.get('owner'))
 
   it('should narrow the text and the vector search with filters', async () => {
     const db = await cityNotes()
@@ -1761,7 +1765,7 @@ describe('CDC operations', () => {
     db.deleteNode(gus.id)
 
     const changes = await db.changesBetween(0, 1000)
-    const find = (type, kind, id) =>
+    const find = (type: string, kind: string, id: number) =>
       changes.find((c) => c.entity_type === type && c.kind === kind && c.entity_id === id)
     const edgeDeleted = find('edge', 'delete', edge.id)
     expect([edgeDeleted.edge_type, edgeDeleted.src_id, edgeDeleted.dst_id]).toEqual([
@@ -1781,7 +1785,7 @@ describe('CDC operations', () => {
 // ── Label management ────────────────────────────────────────────────
 
 describe('label management', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -1830,7 +1834,7 @@ describe('label management', () => {
 // ── Property removal ────────────────────────────────────────────────
 
 describe('property removal', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -1844,7 +1848,7 @@ describe('property removal', () => {
     const node = db.createNode(['Person'], { name: 'Alix', age: 30 })
     const removed = db.removeNodeProperty(node.id, 'age')
     expect(removed).toBe(true)
-    const fetched = db.getNode(node.id)
+    const fetched = db.getNode(node.id)!
     expect(fetched.get('name')).toBe('Alix')
     expect(fetched.get('age')).toBeUndefined()
   })
@@ -1861,7 +1865,7 @@ describe('property removal', () => {
     const edge = db.createEdge(a.id, b.id, 'REL', { weight: 1.5, tag: 'x' })
     const removed = db.removeEdgeProperty(edge.id, 'weight')
     expect(removed).toBe(true)
-    const fetched = db.getEdge(edge.id)
+    const fetched = db.getEdge(edge.id)!
     expect(fetched.get('tag')).toBe('x')
     expect(fetched.get('weight')).toBeUndefined()
   })
@@ -1963,7 +1967,7 @@ describe('admin operations', () => {
 // ── ID validation ───────────────────────────────────────────────────
 
 describe('ID validation', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -2026,7 +2030,7 @@ describe('concurrent instances', () => {
 // -- Upserts -----------------------------------------------------------
 
 describe('upserts', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -2072,7 +2076,7 @@ describe('upserts', () => {
 // -- Batch writes --------------------------------------------------------
 
 describe('batch writes', () => {
-  let db
+  let db: Database
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -2116,8 +2120,8 @@ describe('batch writes', () => {
 })
 
 describe('row order', () => {
-  const orders = async (db, query) => {
-    const seen = new Set()
+  const orders = async (db: Database, query: string) => {
+    const seen = new Set<string>()
     for (let i = 0; i < 5; i++) {
       const result = await db.execute(query)
       seen.add(JSON.stringify(result.toArray().map((row) => row.v)))
@@ -2149,14 +2153,14 @@ describe('row order', () => {
 // `_type`, the properties), as `RETURN n` gives them; they used to come back
 // as bare IDs. A path keeps its object shape, `{ nodes, edges }`.
 describe('values that hold nodes and edges', () => {
-  const props = (value) =>
+  const props = (value: Row) =>
     Object.fromEntries(Object.entries(value).filter(([key]) => !key.startsWith('_')))
-  const node = (value) => [value._labels, props(value)]
-  const edge = (value) => [value._type, props(value)]
+  const node = (value: Row) => [value._labels, props(value)]
+  const edge = (value: Row) => [value._type, props(value)]
   const ALIX = [['Person'], { name: 'Alix', age: 19 }]
   const GUS = [['Person'], { name: 'Gus', age: 88 }]
   const KNOWS = ['KNOWS', { w: 3 }]
-  let db
+  let db: Database
 
   beforeEach(async () => {
     db = GrafeoDB.create()
@@ -2170,7 +2174,7 @@ describe('values that hold nodes and edges', () => {
   it('should return the node and edge in a list literal', async () => {
     const [row] = (
       await db.execute("MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) RETURN [a, r, 3] AS l")
-    ).toArray()
+    ).toArray() as Row[]
     expect(node(row.l[0])).toEqual(ALIX)
     expect(edge(row.l[1])).toEqual(KNOWS)
     expect(row.l[2]).toBe(3)
@@ -2181,7 +2185,7 @@ describe('values that hold nodes and edges', () => {
       await db.execute(
         "MATCH (a:Person {name: 'Gus'}) WITH {msg: a, t: 19} AS x RETURN x, x.msg.name AS n"
       )
-    ).toArray()
+    ).toArray() as Row[]
     expect(node(row.x.msg)).toEqual(GUS)
     expect(row.x.t).toBe(19)
     expect(row.n).toBe('Gus')
@@ -2192,7 +2196,7 @@ describe('values that hold nodes and edges', () => {
       await db.execute(
         "MATCH p = (:Person {name: 'Alix'})-[:KNOWS]->() RETURN p, nodes(p) AS ns, relationships(p) AS rs"
       )
-    ).toArray()
+    ).toArray() as Row[]
     expect(Object.keys(row.p).sort()).toEqual(['edges', 'nodes'])
     expect(row.p.nodes.map(node)).toEqual([ALIX, GUS])
     expect(row.p.edges.map(edge)).toEqual([KNOWS])
@@ -2203,7 +2207,7 @@ describe('values that hold nodes and edges', () => {
   it('should return nodes from startNode and endNode', async () => {
     const [row] = (
       await db.executeCypher('MATCH ()-[r:KNOWS]->() RETURN startNode(r) AS s, endNode(r) AS e')
-    ).toArray()
+    ).toArray() as Row[]
     expect(node(row.s)).toEqual(ALIX)
     expect(node(row.e)).toEqual(GUS)
   })
@@ -2222,9 +2226,9 @@ describe('procedure arguments from parameters', () => {
     "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})" +
     "-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'}), " +
     "(a)-[:KNOWS]->(:Person {name: 'Jules'})"
-  const PAGERANK = (args) =>
+  const PAGERANK = (args: string) =>
     `CALL grafeo.pagerank(${args}) YIELD node_id, score RETURN node_id, score ORDER BY node_id`
-  const scores = (result) => result.toArray().map((row) => [row.node_id, row.score])
+  const scores = (result: QueryResult) => result.toArray().map((row) => [row.node_id, row.score])
 
   it('should run positional parameters like the same literals', async () => {
     const db = GrafeoDB.create()
@@ -2266,7 +2270,7 @@ describe('procedure arguments from parameters', () => {
 })
 
 describe('graph handles', () => {
-  let db
+  let db: Database
 
   beforeEach(async () => {
     db = GrafeoDB.create()
@@ -2290,9 +2294,9 @@ describe('graph handles', () => {
     expect([route.sourceId, route.targetId, route.edgeType]).toEqual([prague.id, berlin.id, 'ROUTE'])
 
     trips.setNodeProperty(prague.id, 'country', 'CZ')
-    expect(trips.getNode(prague.id).get('country')).toBe('CZ')
+    expect(trips.getNode(prague.id)!.get('country')).toBe('CZ')
     trips.setEdgeProperty(route.id, 'km', 349)
-    expect(trips.getEdge(route.id).get('km')).toBe(349)
+    expect(trips.getEdge(route.id)!.get('km')).toBe(349)
     expect(trips.addNodeLabel(prague.id, 'Capital')).toBe(true)
     expect(trips.addNodeLabel(prague.id, 'Capital')).toBe(false)
     expect(trips.removeNodeLabel(prague.id, 'Capital')).toBe(true)
@@ -2315,9 +2319,9 @@ describe('graph handles', () => {
   it('should batch, upsert and delete in its graph', async () => {
     const trips = db.graph('trips')
     const ids = await trips.batchCreateNodesWithProps(['City', 'Stop'], [{ name: 'Paris' }, { name: 'Amsterdam' }])
-    expect(trips.getNode(ids[1]).labels.sort()).toEqual(['City', 'Stop'])
+    expect(trips.getNode(ids[1])!.labels.sort()).toEqual(['City', 'Stop'])
     const edgeIds = await trips.batchCreateEdges([{ src: ids[0], dst: ids[1], type: 'ROUTE', properties: { km: 500 } }])
-    expect(trips.getEdge(edgeIds[0]).get('km')).toBe(500)
+    expect(trips.getEdge(edgeIds[0])!.get('km')).toBe(500)
     await expect(trips.batchCreateEdges([{ src: ids[0], dst: 88888, type: 'ROUTE' }])).rejects.toThrow()
 
     const upserted = await trips.upsertNodes(['City'], [{ name: 'Paris', country: 'FR' }, { country: 'NL' }], { key: 'name' })
@@ -2359,8 +2363,8 @@ describe('graph handles', () => {
 })
 
 describe('getNodeEdges', () => {
-  let db
-  let ids
+  let db: Database
+  let ids: Record<string, number>
 
   beforeEach(() => {
     db = GrafeoDB.create()
@@ -2382,7 +2386,7 @@ describe('getNodeEdges', () => {
     db.close()
   })
 
-  const sorted = (pairs) => [...pairs].sort((a, b) => a[1] - b[1])
+  const sorted = (pairs: number[][]) => [...pairs].sort((a, b) => a[1] - b[1])
 
   it('should list outgoing edges by default as [neighborId, edgeId] pairs', () => {
     const { alix, gus, vincent, knowsGus, knowsVincent, note } = ids

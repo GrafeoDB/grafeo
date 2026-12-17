@@ -1593,6 +1593,15 @@ jobs:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: cargo test -p grafeo-wasm --target wasm32-unknown-unknown --test web
 
+      # The same tests in the full build: the ones gated on a feature the edge
+      # build leaves off (search, the direct API, RDF) run only here.
+      - name: Test the WASM binding (wasm32, full)
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          cargo clippy -p grafeo-wasm --target wasm32-unknown-unknown --all-targets --features full -- -D warnings
+          cargo test -p grafeo-wasm --target wasm32-unknown-unknown --test web --features full
+
       # The facade for wasm32 outside our binding, as an application builds it:
       # it has no getrandom wasm_js backend (our binding and .cargo/config.toml
       # choose one), so grafeo-common's os-entropy stays off there and nothing

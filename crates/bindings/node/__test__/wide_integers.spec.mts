@@ -5,10 +5,11 @@
 
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
 const WIDE = [2n ** 63n, 2n ** 64n, -(2n ** 63n) - 1n, 10n ** 38n - 1n, -(10n ** 38n) + 1n]
 
-async function stored(db) {
+async function stored(db: Database) {
   const result = await db.execute(
     'MATCH (n:N) RETURN n.v AS v, n.v IS TYPED INT64 AS int, n.v IS TYPED DECIMAL AS decimal',
   )
@@ -65,7 +66,7 @@ describe('a BigInt property', () => {
 // to go through JSON, which made a BigInt past 64 bits a string and a whole
 // number past 2^32 a float).
 describe('a parameter', () => {
-  const typed = async (db, value) =>
+  const typed = async (db: Database, value: unknown) =>
     (
       await db.execute(
         'RETURN $x AS x, $x IS TYPED INT64 AS int, $x IS TYPED DECIMAL AS decimal, $x IS TYPED FLOAT64 AS float',
@@ -144,7 +145,7 @@ describe('a parameter', () => {
 // from the JavaScript value as createNode does (they used to go through JSON,
 // which made a BigInt past u64 a string and 5000000000 a float).
 describe('rows, edge properties and filters', () => {
-  const kinds = async (db, query) =>
+  const kinds = async (db: Database, query: string) =>
     (await db.execute(query)).toArray().map((row) => [row.int, row.decimal])
 
   it('batchCreateNodesWithProps and batchCreateEdges follow the rule', async () => {

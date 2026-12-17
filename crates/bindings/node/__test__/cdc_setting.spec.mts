@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
 
-function file(name) {
+function file(name: string) {
   return join(mkdtempSync(join(tmpdir(), 'grafeo-cdc-')), name)
 }
 

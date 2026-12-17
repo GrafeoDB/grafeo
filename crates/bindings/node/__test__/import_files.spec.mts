@@ -9,15 +9,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { GrafeoDB } from '../grafeo.js'
+import type { GrafeoDB as Database } from '../grafeo.js'
 
-function write(name, text) {
+function write(name: string, text: string) {
   const dir = mkdtempSync(join(tmpdir(), 'grafeo-import-'))
   const path = join(dir, name)
   writeFileSync(path, text, 'utf8')
   return path
 }
 
-async function nodes(db, label) {
+async function nodes(db: Database, label: string) {
   const quoted = label.replaceAll('`', '``')
   const result = await db.execute(`MATCH (n:\`${quoted}\`) RETURN properties(n) AS p`)
   return result.toArray().map((row) => row.p).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))

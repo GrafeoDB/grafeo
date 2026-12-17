@@ -13,15 +13,15 @@ import { GrafeoDB } from '../grafeo.js'
 const here = dirname(fileURLToPath(import.meta.url))
 const LIMIT = 128
 
-function nested(shape, depth) {
-  let value = 1
+function nested(shape: string, depth: number) {
+  let value: unknown = 1
   for (let i = 0; i < depth; i++) value = shape === 'array' ? [value] : { a: value }
   return value
 }
 
 // Runs the query with a `shape` parameter `depth` deep in a child process:
 // its exit status and output. 19: refused, and the database still answers.
-function inChild(shape, depth, query) {
+function inChild(shape: string, depth: number, query: string) {
   const script = `
     const { GrafeoDB } = require(${JSON.stringify(join(here, '..', 'grafeo.js'))})
     let value = 1

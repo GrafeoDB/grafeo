@@ -3384,6 +3384,22 @@ impl Columns {
         }
     }
 
+    /// Gives back the presence bits, and a boolean column's value bits, past each hot column's
+    /// last value (`reclaim`, after its clears).
+    pub(super) fn shrink_bits(&mut self) {
+        for column in self.by_key.values_mut() {
+            let Some(hot) = column.hot.get_mut() else {
+                continue;
+            };
+            let before = counts_of_hot(hot);
+            hot.present.shrink();
+            if let Data::Bool(bits) = &mut hot.data {
+                bits.shrink();
+            }
+            self.counted.moved(before, counts_of_hot(hot));
+        }
+    }
+
     /// The heap bytes of the update chains.
     pub(super) fn updates_bytes(&self) -> usize {
         self.by_key

@@ -646,7 +646,7 @@ impl GraphWriter {
             None => false,
         };
         self.claim(if claims_as_a_delete {
-            WriteClaim::NodeDelete(id)
+            WriteClaim::NodeLabelsRemoved(id)
         } else {
             WriteClaim::Node(id)
         })?;
@@ -1142,7 +1142,7 @@ impl GraphWriter {
     /// removes it, which its recorded before-image carries for change data
     /// capture.
     fn remove_edge(&self, id: EdgeId, deleted_with: Option<NodeId>) -> Result<bool, OperatorError> {
-        self.claim(WriteClaim::Edge(id))?;
+        self.claim(WriteClaim::EdgeDelete(id))?;
         let recording = &self.recording;
         let op = DataOp::DeleteEdge { id };
         let mut applied = recording

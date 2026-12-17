@@ -715,6 +715,8 @@ jobs:
           - profile: lpg
             features: "--features gql,cypher,gremlin,sql-pgq,spatial,spill,mmap,regex"
             engine_features: "--features gql,cypher,gremlin,sql-pgq,spatial,wal,grafeo-file,spill,mmap,regex"
+            # A procedure registered on the configuration is called and listed without `algos`.
+            facade_test: "--features lpg --test main registered_procedures_in_profiles::"
           # RDF persona: Knowledge Engineer (RDF model + SPARQL/GraphQL + SHACL)
           - profile: rdf
             features: "--features gql,sparql,graphql,triple-store,spill,mmap,regex"
@@ -733,6 +735,8 @@ jobs:
           - profile: edge
             features: "--features gql,regex-lite"
             engine_features: "--features gql,regex-lite"
+            # A procedure registered on the configuration is called and listed without `algos`.
+            facade_test: "--features edge --test main registered_procedures_in_profiles::"
           # Enterprise persona: Platform Operator (observability + async I/O)
           - profile: enterprise
             features: "--features tracing"

@@ -3282,6 +3282,9 @@ fn claim_error(error: grafeo_common::utils::error::Error) -> OperatorError {
         error @ grafeo_common::utils::error::Error::Transaction(
             grafeo_common::utils::error::TransactionError::WriteConflict(_),
         ) => OperatorError::Wrapped(Box::new(error)),
+        // The memory limit refused the claim's sets: not a conflict either, a retry would hit
+        // the same limit (#450).
+        error if error.limit_refusal().is_some() => OperatorError::Wrapped(Box::new(error)),
         error => OperatorError::WriteConflict(error.to_string()),
     }
 }
@@ -4023,6 +4026,43 @@ fn property_size_error(key: &str, size: usize, limit: usize) -> OperatorError {
 mod tests {
     use super::*;
     use std::thread;
+
+    /// A key or MERGE pattern claim the memory limit refuses (the claiming transaction's own
+    /// grant, with nothing to evict) reaches the writing operator as that refusal,
+    /// `GRAFEO-S001`, not as a write conflict a retry could pass (#450).
+    #[test]
+    fn a_key_claim_the_memory_limit_refuses_is_no_write_conflict() {
+        use grafeo_common::memory::buffer::{BufferManager, MemoryRegion};
+
+        let memory = BufferManager::with_budget(16 << 20);
+        let manager = crate::transaction::TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let _full = memory.reserve_forced(memory.hard_limit(), MemoryRegion::GraphStorage);
+        let transaction = manager.begin();
+        let key = crate::transaction::KeyClaim {
+            graph: None,
+            label: Arc::from("File"),
+            properties: vec!["path".to_string()],
+            values: vec![grafeo_common::types::HashableValue(Value::from(
+                "/srv/hooli",
+            ))],
+        };
+        let refusals = [
+            manager.record_key(transaction, key).unwrap_err(),
+            manager
+                .record_pattern(transaction, 7, &"(:File {path})")
+                .unwrap_err(),
+        ];
+        for refusal in refusals {
+            match claim_error(refusal) {
+                OperatorError::Wrapped(error) => {
+                    assert_eq!(error.error_code().as_str(), "GRAFEO-S001", "{error}");
+                    assert!(error.limit_refusal().is_some(), "{error}");
+                }
+                other => panic!("the memory refusal, not {other:?}"),
+            }
+        }
+    }
 
     /// A validator reads the graph's type when a write first asks, and keeps what it read: a change
     /// committed between the plan and the first check counts, and one after it does not, so the

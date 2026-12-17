@@ -539,6 +539,17 @@ impl NodeGroup {
             .sum()
     }
 
+    /// Gives back the label bits and the presence bits past the last row that has them, once
+    /// a reclamation cleared its rows (#450).
+    fn shrink_marks(&mut self) {
+        for rows in self.labels.values_mut().filter_map(Part::get_mut) {
+            let before = rows.heap_bytes();
+            rows.shrink();
+            self.label_bytes = sub_count(self.label_bytes, before - rows.heap_bytes());
+        }
+        self.columns.shrink_bits();
+    }
+
     /// Drops the bitmap of label `label`, for a label no row has.
     fn forget_label(&mut self, label: u32) {
         if let Some(rows) = self.labels.remove(&label)

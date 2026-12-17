@@ -743,6 +743,7 @@ impl Inner {
                 }
             }
             group.columns.rebuild_stale_bounds();
+            group.columns.shrink_bits();
             // Every part is in memory: the slice visits no other group.
             let _trimmed = group.trim_head();
             let estimate = fall(&mut group.dead_bytes, rows.len(), &group.dead);
@@ -764,6 +765,7 @@ impl Inner {
                 }
             }
             group.columns.rebuild_stale_bounds();
+            group.shrink_marks();
             // Every part is in memory: the slice visits no other group.
             let _trimmed = group.trim_head();
             let estimate = fall(&mut group.dead_bytes, rows.len(), &group.dead);

@@ -79,6 +79,10 @@ let config = Config::in_memory()
 let db = GrafeoDB::with_config(config)?;
 ```
 
+A transaction's conflict sets (what it wrote, deleted and claimed) count against the limit: a
+write whose sets the limit cannot hold fails with `GRAFEO-S001`. A delete is never refused for
+its sets: they may pass the limit until it commits.
+
 ### Query limits
 
 Four settings bound what one statement may cost. Each is set per open (never stored in the

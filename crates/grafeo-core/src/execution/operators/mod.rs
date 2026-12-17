@@ -201,8 +201,14 @@ pub enum WriteClaim {
     /// The delete of a node: a write, which also conflicts with another
     /// transaction's claim on the node as an endpoint of an edge it creates.
     NodeDelete(NodeId),
-    /// A write of an edge: its create, delete or properties.
+    /// A removal of labels that claims the node as a delete does, where an
+    /// edge type's rule on its endpoints applies: it conflicts as
+    /// [`NodeDelete`](Self::NodeDelete) does, and deletes nothing.
+    NodeLabelsRemoved(NodeId),
+    /// A write of an edge: its create or properties.
     Edge(EdgeId),
+    /// The delete of an edge: a write of it, as [`Edge`](Self::Edge).
+    EdgeDelete(EdgeId),
     /// The endpoints of an edge the transaction creates: they conflict only
     /// with another transaction's delete of either node.
     Endpoints(NodeId, NodeId),

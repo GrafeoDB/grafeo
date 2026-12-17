@@ -1004,7 +1004,13 @@ impl WriteClaims for TransactionClaims {
         match claim {
             WriteClaim::Node(id) => self.manager.record_write(transaction, self.entity(id)),
             WriteClaim::NodeDelete(id) => self.manager.record_delete(transaction, self.entity(id)),
+            WriteClaim::NodeLabelsRemoved(id) => self
+                .manager
+                .record_labels_removed(transaction, self.entity(id)),
             WriteClaim::Edge(id) => self.manager.record_write(transaction, self.entity(id)),
+            WriteClaim::EdgeDelete(id) => self
+                .manager
+                .record_edge_delete(transaction, self.entity(id)),
             WriteClaim::Endpoints(src, dst) => self
                 .manager
                 .record_endpoints(transaction, [self.entity(src), self.entity(dst)]),
@@ -1017,6 +1023,9 @@ impl WriteClaims for TransactionClaims {
             error @ Error::Transaction(
                 TransactionError::IncompleteCommit | TransactionError::WriteConflict(_),
             ) => OperatorError::Wrapped(Box::new(error)),
+            // The memory limit refused the claim's sets: not a conflict either, a retry
+            // would hit the same limit (#450).
+            error if error.limit_refusal().is_some() => OperatorError::Wrapped(Box::new(error)),
             error => OperatorError::WriteConflict(error.to_string()),
         })
     }
@@ -1800,6 +1809,74 @@ mod path_overlay_tests {
             // an error discards it and releases the borrowed changes lock.
             assert!(path.next().unwrap().is_none());
             assert!(changes.state.try_lock().is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+mod claim_refusal_tests {
+    use std::sync::Arc;
+
+    use grafeo_common::memory::buffer::{BufferManager, MemoryRegion};
+    use grafeo_common::types::{EdgeId, NodeId};
+    use grafeo_core::execution::operators::{OperatorError, WriteClaim, WriteClaims};
+
+    use super::{TransactionClaims, TransactionManager};
+
+    /// A full memory limit, nothing to evict, and the claims of a transaction of its own.
+    fn at_a_full_limit() -> (Arc<BufferManager>, Arc<TransactionManager>, impl Sized) {
+        let memory = BufferManager::with_budget(16 << 20);
+        let manager = Arc::new(TransactionManager::new());
+        manager.attach_memory(Arc::clone(&memory));
+        let full = memory.reserve_forced(memory.hard_limit(), MemoryRegion::GraphStorage);
+        (memory, manager, full)
+    }
+
+    /// A write claim the memory limit refuses (its sets' own grant, with nothing to evict)
+    /// reaches the writing operator as that refusal, `GRAFEO-S001`, not as a write conflict a
+    /// retry could pass (#450).
+    #[test]
+    fn a_write_claim_the_memory_limit_refuses_is_no_write_conflict() {
+        let (_memory, manager, _full) = at_a_full_limit();
+        for claim in [
+            WriteClaim::Node(NodeId::new(1)),
+            WriteClaim::NodeLabelsRemoved(NodeId::new(2)),
+            WriteClaim::Edge(EdgeId::new(3)),
+            WriteClaim::Endpoints(NodeId::new(4), NodeId::new(5)),
+        ] {
+            let claims = TransactionClaims::new(Arc::clone(&manager), manager.begin(), None);
+            match claims.claim(claim) {
+                Err(OperatorError::Wrapped(error)) => {
+                    assert_eq!(
+                        error.error_code().as_str(),
+                        "GRAFEO-S001",
+                        "{claim:?}: {error}"
+                    );
+                    assert!(error.limit_refusal().is_some(), "{claim:?}: {error}");
+                }
+                other => panic!("{claim:?}: the memory refusal, not {other:?}"),
+            }
+        }
+    }
+
+    /// The claim of a delete passes a full memory limit: its grant goes past the limit, so a
+    /// full database can still delete (#450).
+    #[test]
+    fn a_delete_claim_passes_a_full_memory_limit() {
+        let (memory, manager, _full) = at_a_full_limit();
+        for claim in [
+            WriteClaim::NodeDelete(NodeId::new(1)),
+            WriteClaim::EdgeDelete(EdgeId::new(2)),
+        ] {
+            let before = memory.allocated();
+            let claims = TransactionClaims::new(Arc::clone(&manager), manager.begin(), None);
+            claims
+                .claim(claim)
+                .unwrap_or_else(|error| panic!("{claim:?}: {error:?}"));
+            assert!(
+                memory.allocated() > before,
+                "{claim:?}: its grant past the limit"
+            );
         }
     }
 }

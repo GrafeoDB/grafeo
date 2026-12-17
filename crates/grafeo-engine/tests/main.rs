@@ -572,6 +572,7 @@ mod topk_rewrite;
 mod topological_cycles;
 mod transaction_changes;
 mod transaction_edge_reads;
+mod transaction_sets_memory;
 mod transaction_statements_per_call;
 mod transactions_across_failed_calls;
 mod two_label_seek;

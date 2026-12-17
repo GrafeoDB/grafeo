@@ -39,9 +39,6 @@ tests:
         - ["-9999-05-25"]
 
   - name: date_refuses_a_year_outside_every_type
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 1000000000, month: 5, day: 25})) AS t"
     expect:
       error: "year 1000000000"
@@ -49,9 +46,6 @@ tests:
 
   # never cast into range
   - name: date_refuses_a_year_past_32_bits
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 5000000000, month: 5, day: 25})) AS t"
     expect:
       error: "year 5000000000"
@@ -65,9 +59,6 @@ tests:
         - ["2020-12-25"]
 
   - name: date_refuses_a_month_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 2020, month: 13, day: 25})) AS t"
     expect:
       error: "month 13"
@@ -81,9 +72,6 @@ tests:
         - ["2020-05-31"]
 
   - name: date_refuses_a_day_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 2020, month: 5, day: 32})) AS t"
     expect:
       error: "day 32"
@@ -97,9 +85,6 @@ tests:
         - ["23:00"]
 
   - name: localtime_refuses_a_hour_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 24})) AS t"
     expect:
       error: "hour 24"
@@ -113,9 +98,6 @@ tests:
         - ["12:59"]
 
   - name: localtime_refuses_a_minute_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, minute: 60})) AS t"
     expect:
       error: "minute 60"
@@ -129,9 +111,6 @@ tests:
         - ["12:00:59"]
 
   - name: localtime_refuses_a_second_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, second: 60})) AS t"
     expect:
       error: "second 60"
@@ -139,9 +118,6 @@ tests:
 
   # millisecond up to 999
   - name: localtime_keeps_the_ms_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 999})) AS t"
     expect:
       rows:
@@ -149,9 +125,6 @@ tests:
 
   # never carried into the next field
   - name: localtime_refuses_a_ms_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -159,9 +132,6 @@ tests:
 
   # microsecond up to 999999
   - name: localtime_keeps_the_us_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, microsecond: 999999})) AS t"
     expect:
       rows:
@@ -169,9 +139,6 @@ tests:
 
   # never carried into the next field
   - name: localtime_refuses_a_us_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, microsecond: 1000000})) AS t"
     expect:
       error: "microsecond 1000000"
@@ -179,18 +146,12 @@ tests:
 
   # microsecond up to 999
   - name: localtime_keeps_the_us_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, microsecond: 999})) AS t"
     expect:
       rows:
         - ["12:00:00.005999"]
 
   - name: localtime_refuses_a_us_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -204,9 +165,6 @@ tests:
         - ["12:00:00.999999999"]
 
   - name: localtime_refuses_a_ns_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, nanosecond: 1000000000})) AS t"
     expect:
       error: "nanosecond 1000000000"
@@ -214,9 +172,6 @@ tests:
 
   # nanosecond up to 999999
   - name: localtime_keeps_the_ns_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, nanosecond: 999999})) AS t"
     expect:
       rows:
@@ -224,9 +179,6 @@ tests:
 
   # never carried into the next field
   - name: localtime_refuses_a_ns_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, nanosecond: 1000000})) AS t"
     expect:
       error: "nanosecond 1000000"
@@ -234,18 +186,12 @@ tests:
 
   # nanosecond up to 999
   - name: localtime_keeps_the_ns_top_after_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, microsecond: 7, nanosecond: 999})) AS t"
     expect:
       rows:
         - ["12:00:00.000007999"]
 
   - name: localtime_refuses_a_ns_past_its_top_after_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -253,27 +199,18 @@ tests:
 
   # nanosecond up to 999
   - name: localtime_keeps_the_ns_top_after_ms_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 999})) AS t"
     expect:
       rows:
         - ["12:00:00.005007999"]
 
   - name: localtime_refuses_a_ns_past_its_top_after_ms_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
       gql_status: "22008"
 
   - name: localtime_adds_a_nanosecond_to_a_millisecond
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, nanosecond: 1})) AS t"
     expect:
       rows:
@@ -287,9 +224,6 @@ tests:
         - ["23:00Z"]
 
   - name: time_refuses_a_hour_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 24})) AS t"
     expect:
       error: "hour 24"
@@ -303,9 +237,6 @@ tests:
         - ["12:59Z"]
 
   - name: time_refuses_a_minute_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, minute: 60})) AS t"
     expect:
       error: "minute 60"
@@ -319,9 +250,6 @@ tests:
         - ["12:00:59Z"]
 
   - name: time_refuses_a_second_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, second: 60})) AS t"
     expect:
       error: "second 60"
@@ -329,9 +257,6 @@ tests:
 
   # millisecond up to 999
   - name: time_keeps_the_ms_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 999})) AS t"
     expect:
       rows:
@@ -339,9 +264,6 @@ tests:
 
   # never carried into the next field
   - name: time_refuses_a_ms_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -349,9 +271,6 @@ tests:
 
   # microsecond up to 999999
   - name: time_keeps_the_us_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, microsecond: 999999})) AS t"
     expect:
       rows:
@@ -359,9 +278,6 @@ tests:
 
   # never carried into the next field
   - name: time_refuses_a_us_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, microsecond: 1000000})) AS t"
     expect:
       error: "microsecond 1000000"
@@ -369,18 +285,12 @@ tests:
 
   # microsecond up to 999
   - name: time_keeps_the_us_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 5, microsecond: 999})) AS t"
     expect:
       rows:
         - ["12:00:00.005999Z"]
 
   - name: time_refuses_a_us_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 5, microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -394,9 +304,6 @@ tests:
         - ["12:00:00.999999999Z"]
 
   - name: time_refuses_a_ns_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, nanosecond: 1000000000})) AS t"
     expect:
       error: "nanosecond 1000000000"
@@ -404,9 +311,6 @@ tests:
 
   # nanosecond up to 999999
   - name: time_keeps_the_ns_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 5, nanosecond: 999999})) AS t"
     expect:
       rows:
@@ -414,9 +318,6 @@ tests:
 
   # never carried into the next field
   - name: time_refuses_a_ns_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 5, nanosecond: 1000000})) AS t"
     expect:
       error: "nanosecond 1000000"
@@ -424,18 +325,12 @@ tests:
 
   # nanosecond up to 999
   - name: time_keeps_the_ns_top_after_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, microsecond: 7, nanosecond: 999})) AS t"
     expect:
       rows:
         - ["12:00:00.000007999Z"]
 
   - name: time_refuses_a_ns_past_its_top_after_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -443,27 +338,18 @@ tests:
 
   # nanosecond up to 999
   - name: time_keeps_the_ns_top_after_ms_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 999})) AS t"
     expect:
       rows:
         - ["12:00:00.005007999Z"]
 
   - name: time_refuses_a_ns_past_its_top_after_ms_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
       gql_status: "22008"
 
   - name: time_adds_a_nanosecond_to_a_millisecond
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(time({hour: 12, millisecond: 5, nanosecond: 1})) AS t"
     expect:
       rows:
@@ -482,9 +368,6 @@ tests:
         - ["-9999-05-25T12:00"]
 
   - name: localdatetime_refuses_a_year_outside_every_type
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 1000000000, month: 5, day: 25, hour: 12})) AS t"
     expect:
       error: "year 1000000000"
@@ -492,9 +375,6 @@ tests:
 
   # never cast into range
   - name: localdatetime_refuses_a_year_past_32_bits
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 5000000000, month: 5, day: 25, hour: 12})) AS t"
     expect:
       error: "year 5000000000"
@@ -508,9 +388,6 @@ tests:
         - ["2020-12-25T12:00"]
 
   - name: localdatetime_refuses_a_month_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 13, day: 25, hour: 12})) AS t"
     expect:
       error: "month 13"
@@ -524,9 +401,6 @@ tests:
         - ["2020-05-31T12:00"]
 
   - name: localdatetime_refuses_a_day_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 32, hour: 12})) AS t"
     expect:
       error: "day 32"
@@ -540,9 +414,6 @@ tests:
         - ["2020-05-25T23:00"]
 
   - name: localdatetime_refuses_a_hour_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 24})) AS t"
     expect:
       error: "hour 24"
@@ -556,9 +427,6 @@ tests:
         - ["2020-05-25T12:59"]
 
   - name: localdatetime_refuses_a_minute_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, minute: 60})) AS t"
     expect:
       error: "minute 60"
@@ -572,9 +440,6 @@ tests:
         - ["2020-05-25T12:00:59"]
 
   - name: localdatetime_refuses_a_second_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, second: 60})) AS t"
     expect:
       error: "second 60"
@@ -582,9 +447,6 @@ tests:
 
   # millisecond up to 999
   - name: localdatetime_keeps_the_ms_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 999})) AS t"
     expect:
       rows:
@@ -592,9 +454,6 @@ tests:
 
   # never carried into the next field
   - name: localdatetime_refuses_a_ms_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -602,9 +461,6 @@ tests:
 
   # microsecond up to 999999
   - name: localdatetime_keeps_the_us_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 999999})) AS t"
     expect:
       rows:
@@ -612,9 +468,6 @@ tests:
 
   # never carried into the next field
   - name: localdatetime_refuses_a_us_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 1000000})) AS t"
     expect:
       error: "microsecond 1000000"
@@ -622,18 +475,12 @@ tests:
 
   # microsecond up to 999
   - name: localdatetime_keeps_the_us_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 999})) AS t"
     expect:
       rows:
         - ["2020-05-25T12:00:00.005999"]
 
   - name: localdatetime_refuses_a_us_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -650,9 +497,6 @@ tests:
         - ["2020-05-25T12:00:00.999999999"]
 
   - name: localdatetime_refuses_a_ns_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, nanosecond: 1000000000})) AS t"
     expect:
       error: "nanosecond 1000000000"
@@ -670,9 +514,6 @@ tests:
 
   # never carried into the next field
   - name: localdatetime_refuses_a_ns_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 1000000})) AS t"
     expect:
       error: "nanosecond 1000000"
@@ -689,9 +530,6 @@ tests:
         - ["2020-05-25T12:00:00.000007999"]
 
   - name: localdatetime_refuses_a_ns_past_its_top_after_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -708,9 +546,6 @@ tests:
         - ["2020-05-25T12:00:00.005007999"]
 
   - name: localdatetime_refuses_a_ns_past_its_top_after_ms_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -738,9 +573,6 @@ tests:
         - ["-9999-05-25T12:00Z"]
 
   - name: datetime_refuses_a_year_outside_every_type
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 1000000000, month: 5, day: 25, hour: 12})) AS t"
     expect:
       error: "year 1000000000"
@@ -748,9 +580,6 @@ tests:
 
   # never cast into range
   - name: datetime_refuses_a_year_past_32_bits
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 5000000000, month: 5, day: 25, hour: 12})) AS t"
     expect:
       error: "year 5000000000"
@@ -764,9 +593,6 @@ tests:
         - ["2020-12-25T12:00Z"]
 
   - name: datetime_refuses_a_month_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 13, day: 25, hour: 12})) AS t"
     expect:
       error: "month 13"
@@ -780,9 +606,6 @@ tests:
         - ["2020-05-31T12:00Z"]
 
   - name: datetime_refuses_a_day_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 32, hour: 12})) AS t"
     expect:
       error: "day 32"
@@ -796,9 +619,6 @@ tests:
         - ["2020-05-25T23:00Z"]
 
   - name: datetime_refuses_a_hour_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 24})) AS t"
     expect:
       error: "hour 24"
@@ -812,9 +632,6 @@ tests:
         - ["2020-05-25T12:59Z"]
 
   - name: datetime_refuses_a_minute_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, minute: 60})) AS t"
     expect:
       error: "minute 60"
@@ -828,9 +645,6 @@ tests:
         - ["2020-05-25T12:00:59Z"]
 
   - name: datetime_refuses_a_second_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, second: 60})) AS t"
     expect:
       error: "second 60"
@@ -838,9 +652,6 @@ tests:
 
   # millisecond up to 999
   - name: datetime_keeps_the_ms_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 999})) AS t"
     expect:
       rows:
@@ -848,9 +659,6 @@ tests:
 
   # never carried into the next field
   - name: datetime_refuses_a_ms_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -858,9 +666,6 @@ tests:
 
   # microsecond up to 999999
   - name: datetime_keeps_the_us_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 999999})) AS t"
     expect:
       rows:
@@ -868,9 +673,6 @@ tests:
 
   # never carried into the next field
   - name: datetime_refuses_a_us_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 1000000})) AS t"
     expect:
       error: "microsecond 1000000"
@@ -878,18 +680,12 @@ tests:
 
   # microsecond up to 999
   - name: datetime_keeps_the_us_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 999})) AS t"
     expect:
       rows:
         - ["2020-05-25T12:00:00.005999Z"]
 
   - name: datetime_refuses_a_us_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -906,9 +702,6 @@ tests:
         - ["2020-05-25T12:00:00.999999999Z"]
 
   - name: datetime_refuses_a_ns_past_its_top
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, nanosecond: 1000000000})) AS t"
     expect:
       error: "nanosecond 1000000000"
@@ -926,9 +719,6 @@ tests:
 
   # never carried into the next field
   - name: datetime_refuses_a_ns_past_its_top_after_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, nanosecond: 1000000})) AS t"
     expect:
       error: "nanosecond 1000000"
@@ -945,9 +735,6 @@ tests:
         - ["2020-05-25T12:00:00.000007999Z"]
 
   - name: datetime_refuses_a_ns_past_its_top_after_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -964,9 +751,6 @@ tests:
         - ["2020-05-25T12:00:00.005007999Z"]
 
   - name: datetime_refuses_a_ns_past_its_top_after_ms_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime({year: 2020, month: 5, day: 25, hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -982,18 +766,12 @@ tests:
         - ["2020-05-25T12:00:00.005000001Z"]
 
   - name: localtime_with_ms_sets_the_value
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5})) AS t"
     expect:
       rows:
         - ["12:00:00.005"]
 
   - name: localtime_with_us_sets_the_value
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, microsecond: 7})) AS t"
     expect:
       rows:
@@ -1006,99 +784,66 @@ tests:
         - ["12:00:00.000000001"]
 
   - name: localtime_with_ms_us_sets_the_value
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, microsecond: 7})) AS t"
     expect:
       rows:
         - ["12:00:00.005007"]
 
   - name: localtime_with_us_ns_sets_the_value
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, microsecond: 7, nanosecond: 1})) AS t"
     expect:
       rows:
         - ["12:00:00.000007001"]
 
   - name: localtime_with_ms_us_ns_sets_the_value
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 5, microsecond: 7, nanosecond: 1})) AS t"
     expect:
       rows:
         - ["12:00:00.005007001"]
 
   - name: localtime_refuses_a_negative_hour
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: -1})) AS t"
     expect:
       error: "hour -1"
       gql_status: "22008"
 
   - name: localtime_refuses_a_negative_minute
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, minute: -1})) AS t"
     expect:
       error: "minute -1"
       gql_status: "22008"
 
   - name: localtime_refuses_a_negative_second
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, second: -1})) AS t"
     expect:
       error: "second -1"
       gql_status: "22008"
 
   - name: localtime_refuses_a_negative_ms
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: -1})) AS t"
     expect:
       error: "millisecond -1"
       gql_status: "22008"
 
   - name: localtime_refuses_a_negative_us
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, microsecond: -1})) AS t"
     expect:
       error: "microsecond -1"
       gql_status: "22008"
 
   - name: localtime_refuses_a_negative_ns
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, nanosecond: -1})) AS t"
     expect:
       error: "nanosecond -1"
       gql_status: "22008"
 
   - name: date_refuses_a_month_of_0
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 2020, month: 0, day: 25})) AS t"
     expect:
       error: "month 0"
       gql_status: "22008"
 
   - name: date_refuses_a_day_of_0
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 2020, month: 5, day: 0})) AS t"
     expect:
       error: "day 0"
@@ -1111,64 +856,56 @@ tests:
         - ["2020-02-29"]
 
   - name: date_refuses_a_leap_day_in_a_common_year
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 2021, month: 2, day: 29})) AS t"
     expect:
       error: "day 29"
       gql_status: "22008"
 
   - name: date_refuses_a_day_31_in_april
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 2020, month: 4, day: 31})) AS t"
     expect:
       error: "day 31"
       gql_status: "22008"
 
   - name: date_names_the_month_before_the_day
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(date({year: 2020, month: 13, day: 32})) AS t"
     expect:
       error: "month 13"
       gql_status: "22008"
 
   - name: localtime_names_the_hour_before_the_minute
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 24, minute: 60})) AS t"
     expect:
       error: "hour 24"
       gql_status: "22008"
 
   - name: localtime_names_the_second_before_a_sub_second_field
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, second: 60, millisecond: 1000})) AS t"
     expect:
       error: "second 60"
       gql_status: "22008"
 
   - name: localtime_names_the_millisecond_before_the_microsecond
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime({hour: 12, millisecond: 1000, microsecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
       gql_status: "22008"
 
   - name: localdatetime_names_a_date_field_before_a_time_field
-    xfail:
-      spec: "openCypher temporal constructors with a map of fields: the range of each field"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime({year: 2020, month: 5, day: 32, hour: 24})) AS t"
     expect:
       error: "day 32"
+      gql_status: "22008"
+
+  # The epoch form's nanosecond is 0 to 999,999,999 too: it never carries into the seconds.
+  - name: an_epoch_nanosecond_outside_its_range_is_refused
+    query: "RETURN localdatetime({epochSeconds: 0, nanosecond: 1000000000}) AS t"
+    expect:
+      error: "nanosecond 1000000000"
+      gql_status: "22008"
+
+  - name: a_negative_epoch_nanosecond_is_refused
+    query: "RETURN localdatetime({epochSeconds: 0, nanosecond: -1}) AS t"
+    expect:
+      error: "nanosecond -1"
       gql_status: "22008"

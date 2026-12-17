@@ -620,6 +620,16 @@ pub struct OutsideReach {
     pub how: ExternalAccess,
 }
 
+/// `child` with `f` applied, in the same box: a rewrite pass allocates no box per operator.
+fn rebox(
+    mut child: Box<LogicalOperator>,
+    f: &mut impl FnMut(LogicalOperator) -> LogicalOperator,
+) -> Box<LogicalOperator> {
+    let taken = std::mem::replace(&mut *child, LogicalOperator::Empty);
+    *child = f(taken);
+    child
+}
+
 impl LogicalOperator {
     /// The first part of this plan that reaches outside the database, if any: a `LOAD DATA` (and
     /// Cypher's `LOAD CSV`), a SPARQL `LOAD`, or a procedure call `call` answers for (a built-in
@@ -998,185 +1008,185 @@ impl LogicalOperator {
         match self {
             // Optional single input
             Self::NodeScan(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::NodeScan(op)
             }
             Self::EdgeScan(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::EdgeScan(op)
             }
             Self::TripleScan(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::TripleScan(op)
             }
             Self::VectorScan(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::VectorScan(op)
             }
             Self::CreateNode(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::CreateNode(op)
             }
             Self::Create(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::Create(op)
             }
             Self::InsertTriple(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::InsertTriple(op)
             }
             Self::DeleteTriple(mut op) => {
-                op.input = op.input.map(|i| Box::new(f(*i)));
+                op.input = op.input.map(|i| rebox(i, &mut f));
                 Self::DeleteTriple(op)
             }
 
             // Single required input
             Self::Expand(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Expand(op)
             }
             Self::Filter(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Filter(op)
             }
             Self::Project(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Project(op)
             }
             Self::Aggregate(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Aggregate(op)
             }
             Self::InNamedGraph(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::InNamedGraph(op)
             }
             Self::Limit(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Limit(op)
             }
             Self::Skip(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Skip(op)
             }
             Self::Sort(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Sort(op)
             }
             Self::Distinct(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Distinct(op)
             }
             Self::Eager(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Eager(op)
             }
             Self::Return(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Return(op)
             }
             Self::Unwind(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Unwind(op)
             }
             Self::Bind(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Bind(op)
             }
             Self::Construct(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Construct(op)
             }
             Self::MapCollect(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::MapCollect(op)
             }
             Self::ShortestPath(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::ShortestPath(op)
             }
             Self::Merge(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Merge(op)
             }
             Self::MergeRelationship(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::MergeRelationship(op)
             }
             Self::CreateEdge(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::CreateEdge(op)
             }
             Self::Delete(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::Delete(op)
             }
             Self::SetProperty(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::SetProperty(op)
             }
             Self::AddLabel(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::AddLabel(op)
             }
             Self::RemoveLabel(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::RemoveLabel(op)
             }
             Self::HorizontalAggregate(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::HorizontalAggregate(op)
             }
             Self::VectorJoin(mut op) => {
-                op.input = Box::new(f(*op.input));
+                op.input = rebox(op.input, &mut f);
                 Self::VectorJoin(op)
             }
             Self::Modify(mut op) => {
-                op.where_clause = Box::new(f(*op.where_clause));
+                op.where_clause = rebox(op.where_clause, &mut f);
                 Self::Modify(op)
             }
 
             // Two children (left + right)
             Self::Join(mut op) => {
-                op.left = Box::new(f(*op.left));
-                op.right = Box::new(f(*op.right));
+                op.left = rebox(op.left, &mut f);
+                op.right = rebox(op.right, &mut f);
                 Self::Join(op)
             }
             Self::LeftJoin(mut op) => {
-                op.left = Box::new(f(*op.left));
-                op.right = Box::new(f(*op.right));
+                op.left = rebox(op.left, &mut f);
+                op.right = rebox(op.right, &mut f);
                 Self::LeftJoin(op)
             }
             Self::AntiJoin(mut op) => {
-                op.left = Box::new(f(*op.left));
-                op.right = Box::new(f(*op.right));
+                op.left = rebox(op.left, &mut f);
+                op.right = rebox(op.right, &mut f);
                 Self::AntiJoin(op)
             }
             Self::MarkJoin(mut op) => {
-                op.left = Box::new(f(*op.left));
-                op.right = Box::new(f(*op.right));
+                op.left = rebox(op.left, &mut f);
+                op.right = rebox(op.right, &mut f);
                 Self::MarkJoin(op)
             }
             Self::Except(mut op) => {
-                op.left = Box::new(f(*op.left));
-                op.right = Box::new(f(*op.right));
+                op.left = rebox(op.left, &mut f);
+                op.right = rebox(op.right, &mut f);
                 Self::Except(op)
             }
             Self::Intersect(mut op) => {
-                op.left = Box::new(f(*op.left));
-                op.right = Box::new(f(*op.right));
+                op.left = rebox(op.left, &mut f);
+                op.right = rebox(op.right, &mut f);
                 Self::Intersect(op)
             }
             Self::Otherwise(mut op) => {
-                op.left = Box::new(f(*op.left));
-                op.right = Box::new(f(*op.right));
+                op.left = rebox(op.left, &mut f);
+                op.right = rebox(op.right, &mut f);
                 Self::Otherwise(op)
             }
 
             // Two children (input + subplan)
             Self::Apply(mut op) => {
-                op.input = Box::new(f(*op.input));
-                op.subplan = Box::new(f(*op.subplan));
+                op.input = rebox(op.input, &mut f);
+                op.subplan = rebox(op.subplan, &mut f);
                 Self::Apply(op)
             }
 
@@ -5088,6 +5098,11 @@ pub enum BinaryOp {
     /// value, or an element of the other kind, is refused (22G12), where `=` would
     /// find them apart or read an integer as an id; a null matches nothing.
     SameElement,
+    /// Whether a comparison of the two values may raise under SQL/PGQ (two kinds, or a list or
+    /// map): a planner check, no language writes it. The early guard of a comparison that may
+    /// raise is `OfTwoKinds(x, y) OR x < y`, which keeps the rows the comparison would raise on
+    /// and drops those it drops without an error (see `optimizer::kinds_guards`).
+    OfTwoKinds,
 }
 
 /// Unary operator.
@@ -7263,7 +7278,7 @@ mod catalogue {
     catalogue!(
         binary_op_name,
         BINARY_OP_NAMES,
-        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow, SameElement
+        BinaryOp: Eq, Ne, Lt, Le, Gt, Ge, And, Or, Xor, Add, Sub, Mul, Div, Mod, Concat, StartsWith, EndsWith, Contains, In, Like, Regex, Pow, SameElement, OfTwoKinds
     );
 
     catalogue!(

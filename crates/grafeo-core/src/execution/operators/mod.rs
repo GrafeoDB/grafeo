@@ -665,6 +665,17 @@ impl OperatorError {
         )
     }
 
+    /// A field of a temporal value outside its range (GQLSTATUS 22008): the
+    /// message names the field, the value given and the range, as in
+    /// "millisecond 1000 is outside 0 to 999".
+    #[must_use]
+    pub fn datetime_field_overflow(field: &str, value: i64, low: i64, high: i64) -> Self {
+        Self::query_data(
+            grafeo_common::utils::error::QueryErrorKind::DatetimeFieldOverflow,
+            format!("{field} {value} is outside {low} to {high}"),
+        )
+    }
+
     /// Two values a comparison cannot compare, such as a node and a number
     /// in GQL (GQLSTATUS 22G04); `message` says which.
     #[must_use]

@@ -323,7 +323,8 @@ impl super::Planner {
     /// values of the keys, meet the nodes whose keys are equal (see
     /// [`HashJoinOperator::with_value_equality_keys`]), in the order of the
     /// scan. Without the key columns, the rows are those of the scan per row
-    /// that may pass, in its order, and the filter on top decides each.
+    /// that may pass, in its order, and the filter on top decides each; where
+    /// `=` raises across kinds (SQL/PGQ), also those it raises on.
     pub(super) fn plan_filter_with_value_join(
         &self,
         filter: &FilterOp,
@@ -383,7 +384,8 @@ impl super::Planner {
             PhysicalJoinType::Inner,
             schema,
         )
-        .with_value_equality_keys_in(self.session_context.temporal_comparison);
+        .with_value_equality_keys_in(self.session_context.temporal_comparison)
+        .with_equal_across_kinds(self.equal_across_kinds());
         // The columns of the scan per row: the input's, then the node.
         let kept = (0..width)
             .chain([width + key_count])

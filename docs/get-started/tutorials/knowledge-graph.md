@@ -202,7 +202,7 @@ report = db.validate_shacl("http://example.org/shapes")
 if report["conforms"]:
     print("All data conforms to the shapes.")
 else:
-    print(f"Validation failed with {len(report['results'])} violations:")
+    print(f"Validation failed with {len(report['results'])} results:")
     print(report["results_text"])
 ```
 

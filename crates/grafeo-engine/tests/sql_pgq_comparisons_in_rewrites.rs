@@ -6,7 +6,11 @@
 //!
 //! Errors may disappear, never appear: with a rewrite on and off (or optimized against written),
 //! a statement gives the same rows, or rows where the other raises; never an error where the
-//! other gives rows. GQL and Cypher keep their moves.
+//! other gives rows. The one exception is a part row: a comparison that no written check of
+//! another relation precedes may run where its relation is matched, before the rest of the
+//! pattern, as a check below an expand may, so it can raise on a part row the whole pattern never
+//! matches (`the_join_search_starts_at_no_comparison_written_second`). It never raises on a row
+//! that fails a check written before it. GQL and Cypher keep their moves.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main sql_pgq_comparisons_in_rewrites::
@@ -499,8 +503,8 @@ fn a_key_column_read_raises_as_the_scan_does() {
 }
 
 /// The planner's per-row key seek through an index answers as the scan's filter does: the odd
-/// person's string `id`, in the index, raises. (With the seek off, the hash join on `p.id = b.n`
-/// gives rows: an error that disappears, which the rule allows.)
+/// person's string `id`, in the index, raises; so does the hash join on `p.id = b.n` with the seek
+/// off.
 #[test]
 fn a_key_seek_raises_as_the_scan_does() {
     let db = squares();
@@ -513,6 +517,7 @@ fn a_key_seek_raises_as_the_scan_does() {
     assert!(!seek(&without(&db, PlannerRule::KeySeek)), "the route off");
     for (route, session) in [
         ("planner", db.session()),
+        ("hash join", without(&db, PlannerRule::KeySeek)),
         ("plain", with_rules(&db, PlannerRules::plain())),
     ] {
         assert_eq!(
@@ -521,4 +526,552 @@ fn a_key_seek_raises_as_the_scan_does() {
             "{route}"
         );
     }
+}
+
+// 6. A join on an equality of two values answers as the comparison of every pair does.
+
+/// The answer of `query` under every plan: all rules, each rule a value join can give way to off,
+/// and none. They agree, and one of them joins by hash.
+fn every_plan_answers(db: &GrafeoDB, query: &str, want: &Answer) {
+    let hashed = without(db, PlannerRule::KeySeek);
+    let plan = explain(&hashed, Language::Sql, query);
+    assert!(plan.contains("[hash join"), "the route under test:\n{plan}");
+    for (route, session) in [
+        ("all rules", db.session()),
+        ("hash join", hashed),
+        ("no hash join", without(db, PlannerRule::ValueJoin)),
+        ("plain", with_rules(db, PlannerRules::plain())),
+    ] {
+        assert_eq!(
+            &run(&session, Language::Sql, query),
+            want,
+            "{route}: {query}"
+        );
+    }
+}
+
+/// Files and their readers, joined by values: `f.k` against `r.k`.
+fn joined(condition: &str) -> String {
+    format!(
+        "SELECT * FROM GRAPH_TABLE (MATCH (f:File), (r:Reader) WHERE {condition} \
+         COLUMNS (f.id AS f, r.id AS r))"
+    )
+}
+
+/// Two kinds meet in one pair: the join raises, whichever side holds the other kind, and
+/// wherever in its rows; numbers of two numeric kinds are one kind, and a null meets nothing.
+#[test]
+fn a_hash_join_raises_where_two_kinds_meet() {
+    let raises = || Err(NOT_COMPARABLE.to_string());
+    let files = "(:File {id: 1, k: 1}), (:File {id: 2, k: 2.0})";
+    let readers = "(:Reader {id: 1, k: 1.0}), (:Reader {id: 2, k: 2}), (:Reader {id: 3})";
+    for (graph, want) in [
+        (format!("{files}, {readers}"), pairs(&[(1, 1), (2, 2)])),
+        (
+            format!("{files}, {readers}, (:File {{id: 3, k: 'x'}})"),
+            raises(),
+        ),
+        (
+            format!("{files}, {readers}, (:Reader {{id: 4, k: true}})"),
+            raises(),
+        ),
+        (
+            format!("{files}, (:File {{id: 3, k: 'x'}}), (:Reader {{id: 3}})"),
+            pairs(&[]),
+        ),
+        (
+            "(:File {id: 1, k: 'x'}), (:Reader {id: 1, k: 'x'}), (:Reader {id: 2, k: 'y'})"
+                .to_string(),
+            pairs(&[(1, 1)]),
+        ),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(&format!("INSERT {graph}")).unwrap();
+        every_plan_answers(&db, &joined("f.k = r.k"), &want);
+    }
+}
+
+/// A check written before the equality, on either side, on both or beside another key, rejects
+/// the pairs of two kinds first, as the comparison of every pair does: the join raises no new
+/// error. Written after it, it comes too late.
+#[test]
+fn a_check_written_before_the_key_comes_first() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:File {id: 1, k: 1, s: 1, t: 1}), (:File {id: 2, k: 'x', s: 2, t: 2}), \
+                (:Reader {id: 1, k: 1, s: 1, t: 0}), (:Reader {id: 2, k: 'x', s: 2, t: 2})",
+    )
+    .unwrap();
+    for (condition, want) in [
+        ("f.s = 1 AND r.s = 1 AND f.k = r.k", pairs(&[(1, 1)])),
+        ("f.s = r.s AND f.k = r.k", pairs(&[(1, 1), (2, 2)])),
+        ("f.s + r.s <> 3 AND f.k = r.k", pairs(&[(1, 1), (2, 2)])),
+        ("f.t > r.t AND f.s = r.s AND f.k = r.k", pairs(&[(1, 1)])),
+        ("f.k = r.k AND f.s = r.s", Err(NOT_COMPARABLE.to_string())),
+    ] {
+        every_plan_answers(&db, &joined(condition), &want);
+    }
+}
+
+/// GQL and Cypher find two kinds unequal: their joins keep the rows they had.
+#[test]
+fn gql_and_cypher_join_two_kinds_without_an_error() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:File {id: 1, k: 1}), (:File {id: 2, k: 'x'}), \
+                (:Reader {id: 1, k: 1.0}), (:Reader {id: 2, k: 'x'})",
+    )
+    .unwrap();
+    for language in NOT_SQL {
+        let query = "MATCH (f:File), (r:Reader) WHERE f.k = r.k RETURN f.id, r.id";
+        for session in [db.session(), with_rules(&db, PlannerRules::plain())] {
+            assert_eq!(
+                run(&session, language, query),
+                pairs(&[(1, 1), (2, 2)]),
+                "{language:?}"
+            );
+        }
+    }
+}
+
+// 7. A comparison never overtakes a check written before it.
+
+/// Mia knows Alix and Gus; Gus, who is no `active` person and no `Member`, has a string `k`.
+fn members() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (mia:Person {id: 0, k: 'm', active: 1}), \
+                (alix:Person&Member {id: 1, k: 5, active: 1}), \
+                (gus:Person {id: 2, k: 'x', active: 0}), \
+                (mia)-[:KNOWS]->(alix), (mia)-[:KNOWS]->(gus), \
+                (alix)-[:KNOWS]->(mia), (gus)-[:KNOWS]->(mia)",
+    )
+    .unwrap();
+    db
+}
+
+/// A comparison that meets two kinds only on rows a check before it rejects answers the rows:
+/// the check on the same node, on the other end of the hop, the pattern's own label at the far
+/// end, and a check of a node three hops on.
+#[test]
+fn a_comparison_stays_behind_the_checks_written_before_it() {
+    let db = members();
+    for (pattern, condition, columns, want) in [
+        (
+            "(a:Person)-[:KNOWS]->(b:Person)",
+            "b.active = 1 AND b.id > 0 AND b.k = 5",
+            ["a", "b"],
+            pairs(&[(0, 1)]),
+        ),
+        (
+            "(a:Person)-[:KNOWS]->(b:Person)",
+            "b.id = 0 AND a.active = 1 AND a.k = 5",
+            ["a", "b"],
+            pairs(&[(1, 0)]),
+        ),
+        (
+            "(a:Person {id: 0})-[:KNOWS]->(b:Member)",
+            "b.k = 5",
+            ["a", "b"],
+            pairs(&[(0, 1)]),
+        ),
+        (
+            "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)",
+            "c.id > 0 AND c.active = 1 AND c.k = 5",
+            ["b", "c"],
+            pairs(&[(0, 1), (0, 1)]),
+        ),
+    ] {
+        let query = statement(Language::Sql, pattern, condition, &columns);
+        for (route, session) in [
+            ("all rules", db.session()),
+            ("plain", with_rules(&db, PlannerRules::plain())),
+        ] {
+            assert_eq!(
+                run(&session, Language::Sql, &query),
+                want,
+                "{route}: {query}"
+            );
+        }
+    }
+}
+
+/// In a cycle whose second relation is the cheap one, a comparison on that relation is written
+/// after a check of the first: the search may not start there when it would meet the odd kind
+/// the check rejects. A lone comparison, on the first relation, keeps its place at the start.
+/// With `c.n >= 0 AND b.id = 3` both checks sit on the hop from `b` to `c`, which no written check
+/// of another relation precedes: it may start there, and so compare the odd person's id on a part
+/// row the whole pattern never matches, as a check below an expand may. That statement gives its
+/// rows or 22G04.
+#[test]
+fn the_join_search_starts_at_no_comparison_written_second() {
+    let db = squares();
+    let cycle = "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a:Person)";
+    let gql = statement(
+        Language::Gql,
+        cycle,
+        "c.n >= 0 AND b.id = 3",
+        &["a", "b", "c"],
+    );
+    let want = run(&db.session(), Language::Gql, &gql);
+    let query = statement(
+        Language::Sql,
+        cycle,
+        "c.n >= 0 AND b.id = 3",
+        &["a", "b", "c"],
+    );
+    let on = run(&db.session(), Language::Sql, &query);
+    assert!(
+        on == want || on == Err(NOT_COMPARABLE.to_string()),
+        "{on:?}, GQL {want:?}"
+    );
+    for condition in [
+        "a.n >= 0 AND b.id = 3",
+        "c.n >= 0 AND b.n >= 0 AND a.id < 9",
+    ] {
+        let gql = statement(Language::Gql, cycle, condition, &["a", "b", "c"]);
+        let want = run(&db.session(), Language::Gql, &gql);
+        let query = statement(Language::Sql, cycle, condition, &["a", "b", "c"]);
+        let plain = run(
+            &with_rules(&db, PlannerRules::plain()),
+            Language::Sql,
+            &query,
+        );
+        let on = run(&db.session(), Language::Sql, &query);
+        assert!(
+            no_error_appears(&on, &plain),
+            "{condition}: {on:?}, plain {plain:?}"
+        );
+        assert!(
+            on == want || on.is_err(),
+            "{condition}: {on:?}, GQL {want:?}"
+        );
+    }
+}
+
+/// graph-bench's SQL/PGQ triangle (`early_checks.rs`'s `sql_cycles_keep_their_pinned_start`),
+/// with `b` and `c` as written in `nodes`, under `condition`.
+fn triangle(nodes: [&str; 2], condition: &str) -> String {
+    let [b, c] = nodes;
+    format!(
+        "SELECT count(*) AS triangles FROM GRAPH_TABLE (\
+         MATCH (a:Person)-[k1:KNOWS]-({b})-[k2:KNOWS]-({c})-[k3:KNOWS]-(a:Person) \
+         WHERE {condition} COLUMNS (c.id AS cid))"
+    )
+}
+
+/// The plan of `query` with `$personId` 3.
+fn explain_pinned(session: &Session, query: &str) -> String {
+    let params = HashMap::from([("personId".to_string(), Value::Int64(3))]);
+    plan_text(
+        &session
+            .execute_sql_with_params(&format!("EXPLAIN {query}"), params)
+            .unwrap_or_else(|error| panic!("EXPLAIN {query}: {error}")),
+    )
+}
+
+/// Where `check` is evaluated in `plan`, in the order the plan runs: lower lines first, and
+/// within a line, left first.
+fn run_place(plan: &str, check: &str) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = plan.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .find_map(|(at, line)| line.find(check).map(|column| (lines.len() - at, column)))
+}
+
+/// Whether the filter on `check` reads `variable` right off its scan, by its key: the pinned start.
+fn starts_pinned(plan: &str, check: &str, variable: &str) -> bool {
+    let scan = format!("NodeScan ({variable}:Person)");
+    plan.lines().collect::<Vec<_>>().windows(2).any(|pair| {
+        pair[0].contains(check)
+            && (pair[0].contains("[key column") || pair[0].contains("[index"))
+            && pair[1].contains(&scan)
+    })
+}
+
+/// A pin at `a` written after a check of another node, in `WHERE` or as the inline property map
+/// of `b` or `c` (written checks both; labels and the pattern's shape are none), may raise under
+/// SQL/PGQ, so it runs after that check: the search does not start at `a` with it. The lone pin
+/// keeps its start, as `sql_cycles_keep_their_pinned_start` pins.
+#[test]
+fn a_pin_written_after_another_check_does_not_lead() {
+    let db = squares();
+    let plain = ["b:Person", "c:Person"];
+    for (nodes, condition, first) in [
+        (plain, "b.code = 5 AND a.id = $personId", "b.code Eq 5"),
+        (
+            ["b:Person {active: 1}", "c:Person"],
+            "a.id = $personId",
+            "b.active Eq 1",
+        ),
+        (
+            ["b:Person", "c:Person {active: 1}"],
+            "a.id = $personId",
+            "c.active Eq 1",
+        ),
+    ] {
+        let query = triangle(nodes, condition);
+        for session in [db.session(), without(&db, PlannerRule::EarlyChecks)] {
+            let plan = explain_pinned(&session, &query);
+            let pin = run_place(&plan, "a.id Eq 3").expect(&plan);
+            let check = run_place(&plan, first).expect(&plan);
+            assert!(check < pin, "{first} runs before the pin:\n{plan}");
+            assert!(!starts_pinned(&plan, "a.id Eq 3", "a"), "{plan}");
+        }
+    }
+}
+
+/// A lone pin on a node the pattern reaches later is written before every other check: the search
+/// may start there, read by its key, as GQL does.
+#[test]
+fn a_lone_pin_on_a_later_node_keeps_its_start() {
+    let db = squares();
+    let query = triangle(["b:Person", "c:Person"], "c.id = $personId");
+    let gql = "MATCH (a:Person)-[k1:KNOWS]-(b:Person)-[k2:KNOWS]-(c:Person)-[k3:KNOWS]-(a:Person) \
+         WHERE c.id = 3 RETURN count(*)";
+    let oracle = explain(&db.session(), Language::Gql, gql);
+    assert!(starts_pinned(&oracle, "c.id Eq 3", "c"), "GQL:\n{oracle}");
+    for session in [db.session(), without(&db, PlannerRule::EarlyChecks)] {
+        let plan = explain_pinned(&session, &query);
+        assert!(starts_pinned(&plan, "c.id Eq 3", "c"), "{plan}");
+    }
+}
+
+/// The check written first on a hop holds for the comparison after it on that hop, wherever the
+/// search starts: Mia's string id meets `b.id = 3` only on her triangle, whose `c` (Butch, n -1)
+/// fails `c.n >= 0`. Every plan gives Jules's row and no error.
+#[test]
+fn a_check_written_first_on_a_hop_still_guards_the_comparison_after_it() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (alix:Person {id: 1, n: 1}), (mia:Person {id: 'm', n: 2}), \
+                (butch:Person {id: 4, n: -1}), \
+                (alix)-[:KNOWS]->(mia), (mia)-[:KNOWS]->(butch), (butch)-[:KNOWS]->(alix), \
+                (gus:Person {id: 5, n: 5}), (jules:Person {id: 3, n: 3}), \
+                (vincent:Person {id: 6, n: 6}), \
+                (gus)-[:KNOWS]->(jules), (jules)-[:KNOWS]->(vincent), (vincent)-[:KNOWS]->(gus)",
+    )
+    .unwrap();
+    let cycle = "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a:Person)";
+    let query = statement(
+        Language::Sql,
+        cycle,
+        "c.n >= 0 AND b.id = 3",
+        &["a", "b", "c"],
+    );
+    let want = Ok(vec![format!(
+        "{:?}",
+        [Value::Int64(5), Value::Int64(3), Value::Int64(6)]
+    )]);
+    for (route, session) in [
+        ("all rules", db.session()),
+        ("no early checks", without(&db, PlannerRule::EarlyChecks)),
+        ("plain", with_rules(&db, PlannerRules::plain())),
+    ] {
+        assert_eq!(run(&session, Language::Sql, &query), want, "{route}");
+    }
+}
+
+/// A check that may raise stays behind a check written before it on another node, in every
+/// language: Vincent's `k` is 0, and his one friend, Gus, fails the inline `{active: 1}`, so the
+/// written statement never divides by it. Jules's row, and no error.
+#[test]
+fn a_division_stays_behind_an_inline_check_of_another_node() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (vincent:Person {id: 1, k: 0}), (gus:Person {id: 2, active: 0}), \
+                (jules:Person {id: 3, k: 5}), (mia:Person {id: 4, active: 1}), \
+                (vincent)-[:KNOWS]->(gus), (jules)-[:KNOWS]->(mia)",
+    )
+    .unwrap();
+    for language in LANGUAGES {
+        let query = statement(
+            language,
+            "(a:Person)-[:KNOWS]->(b:Person {active: 1})",
+            "10 / a.k > 0",
+            &["a", "b"],
+        );
+        for (route, session) in [
+            ("all rules", db.session()),
+            ("plain", with_rules(&db, PlannerRules::plain())),
+        ] {
+            assert_eq!(
+                run(&session, language, &query),
+                pairs(&[(3, 4)]),
+                "{language:?}, {route}"
+            );
+        }
+    }
+}
+
+// 4. The early guard of a comparison that may raise.
+
+/// The routes every guard test runs: the guard is the optimizer's, so the plain plan is the
+/// written statement.
+fn routes(db: &GrafeoDB) -> [(&'static str, Session); 3] {
+    [
+        ("all rules", db.session()),
+        ("no early checks", without(db, PlannerRule::EarlyChecks)),
+        ("plain", with_rules(db, PlannerRules::plain())),
+    ]
+}
+
+/// Mia's string id meets Butch's integer one at the written `b.id < c.id`: the early guard keeps
+/// a row of two kinds, so the comparison in its written place still raises, on every route.
+#[test]
+fn a_row_of_two_kinds_still_raises_at_the_written_comparison() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (alix:Person {id: 1}), (mia:Person {id: 'm'}), (butch:Person {id: 4}), \
+                (alix)-[:KNOWS]->(mia), (mia)-[:KNOWS]->(butch), (butch)-[:KNOWS]->(alix)",
+    )
+    .unwrap();
+    let cycle = "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a:Person)";
+    let query = statement(
+        Language::Sql,
+        cycle,
+        "a.id = 1 AND b.id < c.id",
+        &["a", "b", "c"],
+    );
+    for (route, session) in routes(&db) {
+        assert_eq!(
+            run(&session, Language::Sql, &query),
+            Err(NOT_COMPARABLE.to_string()),
+            "{route}"
+        );
+    }
+}
+
+/// Vincent's `k` is 0, so the division written first raises on his row, where `a.n < b.n`
+/// is false. A guard cannot keep the rows a division raises on, so `a.n < b.n` gets none and
+/// waits in its written place: the statement raises the division's error (22012) on every
+/// route, as with the rules off.
+#[test]
+fn a_division_written_first_still_raises_where_the_comparison_is_false() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (gus:Person {id: 1, n: 5}), (mia:Person {id: 2, n: 1}), \
+                (vincent:Person {id: 3, k: 0}), \
+                (gus)-[:KNOWS]->(mia), (mia)-[:KNOWS]->(vincent), \
+                (jules:Person {id: 4, n: 1}), (butch:Person {id: 5, n: 2}), \
+                (django:Person {id: 6, k: 5}), \
+                (jules)-[:KNOWS]->(butch), (butch)-[:KNOWS]->(django)",
+    )
+    .unwrap();
+    let path = "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)";
+    let query = statement(
+        Language::Sql,
+        path,
+        "10 / c.k > 0 AND a.n < b.n",
+        &["a", "b", "c"],
+    );
+    for (route, session) in routes(&db) {
+        let answer = run(&session, Language::Sql, &query);
+        assert_eq!(answer, Err("22012".to_string()), "{route}");
+    }
+}
+
+/// Mia's integer id meets Vincent's string `k` at `b.id < c.k`, written first, on the row where
+/// `a.n < b.n` is false. The guard of `a.n < b.n` keeps the rows the comparison written before
+/// it raises on, so the statement raises 22G04 on every route instead of giving no rows.
+#[test]
+fn a_comparison_of_two_kinds_written_first_still_raises_where_the_later_one_is_false() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (gus:Person {id: 1, n: 5}), (mia:Person {id: 2, n: 1}), \
+                (vincent:Person {id: 3, k: 'x'}), \
+                (gus)-[:KNOWS]->(mia), (mia)-[:KNOWS]->(vincent)",
+    )
+    .unwrap();
+    let path = "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)";
+    let query = statement(
+        Language::Sql,
+        path,
+        "b.id < c.k AND a.n < b.n",
+        &["a", "b", "c"],
+    );
+    for (route, session) in routes(&db) {
+        let answer = run(&session, Language::Sql, &query);
+        assert_eq!(answer, Err("22G04".to_string()), "{route}");
+    }
+}
+
+/// `rand() < 0`, written first, is false on every row and stays where it is written (a volatile
+/// call), so Gus's string `k` never reaches `b.k = 5`: SQL/PGQ gives no rows on every route. A
+/// call may raise, so no guard is made after it and the comparison waits in place; the test pins
+/// that order should a guard ever be made after a check that stays in place.
+#[test]
+fn a_comparison_stays_behind_a_volatile_check_written_before_it() {
+    let db = members();
+    let query = statement(
+        Language::Sql,
+        "(a:Person)-[:KNOWS]->(b:Person)",
+        "rand() < 0 AND b.k = 5",
+        &["a", "b"],
+    );
+    for (route, session) in routes(&db) {
+        assert_eq!(
+            run(&session, Language::Sql, &query),
+            Ok(Vec::new()),
+            "{route}"
+        );
+    }
+}
+
+/// Gus has no `n`: `a.n < b.n` is null on his rows. The comparison waits behind
+/// `c.k IS NOT NULL`, written before it, which cannot raise, while its guard drops Gus's rows
+/// right after `b`'s hop; the comparison would drop them in place. SQL/PGQ gives GQL's rows on
+/// every route.
+#[test]
+fn a_null_is_dropped_by_the_guard_and_by_the_comparison() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (alix:Person {id: 1, n: 1}), (gus:Person {id: 2}), (mia:Person {id: 3, k: 1}), \
+                (jules:Person {id: 4, n: 2}), (butch:Person {id: 5, k: 1}), \
+                (alix)-[:KNOWS]->(gus), (gus)-[:KNOWS]->(mia), \
+                (alix)-[:KNOWS]->(jules), (jules)-[:KNOWS]->(butch)",
+    )
+    .unwrap();
+    let path = "(a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)";
+    let condition = "c.k IS NOT NULL AND a.n < b.n";
+    let want = run(
+        &db.session(),
+        Language::Gql,
+        &statement(Language::Gql, path, condition, &["a", "b", "c"]),
+    );
+    assert_eq!(
+        want,
+        Ok(vec![format!(
+            "{:?}",
+            [Value::Int64(1), Value::Int64(4), Value::Int64(5)]
+        )])
+    );
+    let query = statement(Language::Sql, path, condition, &["a", "b", "c"]);
+    for (route, session) in routes(&db) {
+        assert_eq!(run(&session, Language::Sql, &query), want, "{route}");
+    }
+    let plan = explain(&db.session(), Language::Sql, &query);
+    let guard = run_place(&plan, "a.n OfTwoKinds b.n").expect(&plan);
+    let check = run_place(&plan, "IsNotNull c.k").expect(&plan);
+    assert!(guard < check, "the guard runs before c's check:\n{plan}");
+}
+
+/// graph-bench's SQL/PGQ square: `b.id < d.id` may raise, so it waits for the checks written
+/// before it, while its guard runs as soon as `b` and `d` are bound, as GQL runs the comparison,
+/// and the search closes the square on `c` by intersection, as GQL does.
+#[test]
+fn the_square_guards_its_comparison_before_the_intersection() {
+    let db = squares();
+    let query = "SELECT count(*) AS cycles FROM GRAPH_TABLE (\
+         MATCH (a:Person)-[k1:KNOWS]-(b:Person)-[k2:KNOWS]-(c:Person)-[k3:KNOWS]-(d:Person)-[k4:KNOWS]-(a:Person) \
+         WHERE a.id = $personId AND b.id < d.id AND c.id <> $personId COLUMNS (c.id AS cid))";
+    let plan = explain_pinned(&db.session(), query);
+    let mark = run_place(&plan, MARK).expect(&plan);
+    let guard = run_place(&plan, "b.id OfTwoKinds d.id").expect(&plan);
+    assert!(
+        guard < mark,
+        "the guard runs before the intersection:\n{plan}"
+    );
+    assert!(starts_pinned(&plan, "a.id Eq 3", "a"), "{plan}");
 }

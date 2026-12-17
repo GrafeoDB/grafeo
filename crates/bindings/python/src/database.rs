@@ -1261,6 +1261,7 @@ impl PyGrafeoDB {
     /// Validate the default graph against SHACL shapes in a named graph.
     ///
     /// Returns a dict with ``conforms`` (bool), ``results`` (list), and ``results_text`` (str).
+    /// ``conforms`` is true only when validation gave no result, whatever its severity.
     ///
     /// Example:
     ///     report = db.validate_shacl("http://example.org/shapes")

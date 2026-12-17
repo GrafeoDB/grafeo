@@ -103,6 +103,7 @@ GQLSTATUS says what kind of condition it is, as SQL's SQLSTATE does:
 | GQLSTATUS | Condition                      | Example                                          |
 | --------- | ------------------------------ | ------------------------------------------------ |
 | `22003`   | numeric value out of range     | `RETURN 9223372036854775807 + 1`, an integer `sum` past 64 bits, a decimal `sum` past 38 digits, `CAST(1.0e19 AS INT64)`, `toInteger(Infinity)` |
+| `22008`   | datetime field overflow        | `localtime.truncate('second', t, {millisecond: 1000})` in Cypher: a field of a temporal value outside its range; the message names the field, the value and the range |
 | `22009`   | invalid time zone displacement value | `SESSION SET TIME ZONE 'Europe/Amsterdam'`: a time zone that is not a UTC offset, or one past 14 hours |
 | `22012`   | division by zero               | `RETURN 10 / 0`, `RETURN 10 % 0`                 |
 | `22018`   | invalid character value for cast | `CAST('Alix' AS INT64)`: text that spells no number, cast to an integer, a float or a decimal (`toInteger('Alix')` is null instead) |

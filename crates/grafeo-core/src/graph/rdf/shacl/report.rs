@@ -12,14 +12,15 @@ use super::shape::{PropertyPath, RDF, SH, Severity};
 /// A SHACL validation report.
 #[derive(Debug, Clone)]
 pub struct ValidationReport {
-    /// Whether the data conforms to all shapes (`true` = no violations).
+    /// Whether the data conforms to all shapes: `true` only when validation gave no result,
+    /// whatever its severity (SHACL 1.0, 3.6.1).
     pub conforms: bool,
     /// Individual validation results.
     pub results: Vec<ValidationResult>,
 }
 
 impl ValidationReport {
-    /// Creates a conforming report (no violations).
+    /// Creates a conforming report (no results).
     #[must_use]
     pub fn conforming() -> Self {
         Self {
@@ -28,10 +29,11 @@ impl ValidationReport {
         }
     }
 
-    /// Creates a report from a set of results. Conforms if no violations.
+    /// Creates a report from a set of results. Conforms only when there are none: a warning or
+    /// an info makes it not conform, as a violation does.
     #[must_use]
     pub fn from_results(results: Vec<ValidationResult>) -> Self {
-        let conforms = results.iter().all(|r| r.severity != Severity::Violation);
+        let conforms = results.is_empty();
         Self { conforms, results }
     }
 }
@@ -340,6 +342,26 @@ mod tests {
             value: None,
             message: None,
         }
+    }
+
+    /// A report conforms only without results: one result of any severity makes it not conform,
+    /// and its `sh:conforms` triple says so (SHACL 1.0, 3.6.1).
+    #[test]
+    fn a_result_of_any_severity_makes_a_report_not_conform() {
+        for severity in [Severity::Violation, Severity::Warning, Severity::Info] {
+            let result = ValidationResult {
+                severity,
+                ..result_with_path(PropertyPath::Predicate(Term::iri("http://ex.org/city")))
+            };
+            let report = ValidationReport::from_results(vec![result]);
+            assert!(!report.conforms, "{severity:?}");
+            let conforms = Term::typed_literal("false", "http://www.w3.org/2001/XMLSchema#boolean");
+            assert!(
+                has_triple_po(&report.to_triples(), SH::CONFORMS, &conforms),
+                "{severity:?}"
+            );
+        }
+        assert!(ValidationReport::from_results(Vec::new()).conforms);
     }
 
     /// Returns true if any triple in `triples` has the given predicate and object.

@@ -22,8 +22,8 @@ use super::closing_hops::compared_variables;
 use super::cost::measured;
 use super::cycles::{FreshNames, same};
 use super::{
-    IncomingEdges, Optimizer, PlannerRule, any_operator, cannot_raise, cannot_raise_in,
-    movable_variables,
+    IncomingEdges, Optimizer, PlannerRule, any_operator, cannot_raise, is_written_check,
+    movable_variables, stays_in_place, writes_a_check,
 };
 use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
 use grafeo_core::graph::Direction;
@@ -47,6 +47,9 @@ struct Relation {
     binds: u64,
     /// The relation as a single hop, when it is one.
     hop: Option<Hop>,
+    /// The relations, as bits, that hold a check written before a check of this one that may
+    /// raise: they run below it, so it overtakes none of them.
+    after: usize,
 }
 
 /// A relation that is one hop from a node scan.
@@ -74,6 +77,9 @@ struct Hop {
     /// read before them, in the order they run: where the hop runs from its source,
     /// they keep their written place below the expand.
     source_raising: Vec<LogicalExpression>,
+    /// The same of the target, with nothing but the target read before them: where the hop runs
+    /// from its target, they run at its start.
+    target_raising: Vec<LogicalExpression>,
     /// The other checks that may raise, in the order they run.
     raising: Vec<LogicalExpression>,
     /// What a source row makes.
@@ -169,7 +175,8 @@ struct Search<'a> {
 /// - a relation other than scans, expands and joins, or one that writes;
 /// - a condition that reads anything but variables and properties;
 /// - a filter that must stay where it is (see `stays_in_place`);
-/// - a filter that may raise inside a relation that is no hop;
+/// - a filter that may raise inside a relation that is no hop, when an earlier relation holds
+///   a written check (see `is_written_check`);
 /// - a filter that may raise when `stops_early`: the written order may stop before
 ///   the row that raises;
 /// - no connected way to join every relation, or too many relations.
@@ -181,7 +188,7 @@ pub(super) fn best_order(
 ) -> Option<LogicalOperator> {
     let closing_names = plan_names.closing;
     let kinds = optimizer.equal_across_kinds;
-    if stops_early && holds_raising_filter(op, closing_names) {
+    if stops_early && holds_raising_filter(op, closing_names, kinds) {
         return None;
     }
     let mut inputs: Vec<LogicalOperator> = Vec::new();
@@ -208,6 +215,16 @@ pub(super) fn best_order(
     let mut variables: Vec<String> = Vec::new();
     let mut lifted = Vec::new();
     let mut relations = Vec::with_capacity(inputs.len());
+    // The earlier relations that hold a written check: what may raise in a later one runs after
+    // them. The relations of a comma pattern each run whole in the written plan.
+    let mut written_before = 0_usize;
+    // The comparisons whose guard (see `kinds_guards`) runs somewhere in the pattern.
+    let mut guarded = Vec::new();
+    if kinds == EqualAcrossKinds::Raises {
+        for input in &inputs {
+            guarded_comparisons(input, &mut guarded);
+        }
+    }
     for (position, input) in inputs.into_iter().enumerate() {
         let bound = super::bound_columns(&input)?;
         if input.has_mutations() || bound.len() > 64 {
@@ -224,14 +241,28 @@ pub(super) fn best_order(
             }
             binds |= 1_u64.checked_shl(u32::try_from(id).ok()?)?;
         }
-        let (hop, kept) = parse_hop(&input, is_comma_pattern || position == 0, &mut lifted)?;
-        if hop.is_none() && !runs_anywhere(&input) {
+        let (hop, kept) = parse_hop(&input, kinds, &mut lifted, &guarded, written_before != 0)?;
+        if hop.is_none() && !runs_anywhere(&input, (written_before != 0).then_some(kinds)) {
             return None;
+        }
+        let raises = hop.as_ref().is_some_and(|hop| {
+            !(hop.source_raising.is_empty()
+                && hop.target_raising.is_empty()
+                && hop.raising.is_empty())
+        });
+        let after = if raises && !is_comma_pattern {
+            written_before
+        } else {
+            0
+        };
+        if writes_a_check(&input) {
+            written_before |= 1_usize.checked_shl(u32::try_from(position).ok()?)?;
         }
         relations.push(Relation {
             operator: kept,
             binds,
             hop,
+            after,
         });
     }
 
@@ -330,7 +361,7 @@ fn early_checks(
     let moves = only_steps(&tree);
     let mut above = Vec::new();
     for check in checks {
-        let reads = movable_variables(&check).filter(|_| moves && cannot_raise_in(&check, kinds));
+        let reads = movable_variables(&check).filter(|_| moves && cannot_raise(&check, kinds));
         let Some(reads) = reads else {
             above.push(check);
             continue;
@@ -571,9 +602,10 @@ fn cycle_hops(
                 if filter.pushdown_hint.is_some() {
                     return None;
                 }
+                // In the order they run: a lower filter's first.
                 let mut conjuncts = Vec::new();
                 split_conjuncts(&filter.predicate, &mut conjuncts);
-                above.extend(conjuncts.into_iter().cloned());
+                above.splice(0..0, conjuncts.into_iter().cloned());
                 at = &filter.input;
             }
             LogicalOperator::Expand(expand) => {
@@ -686,9 +718,30 @@ fn foreign_condition(
     })
 }
 
+/// Adds to `found` each comparison whose guard (see `kinds_guards`) a filter in `op` holds.
+fn guarded_comparisons(op: &LogicalOperator, found: &mut Vec<LogicalExpression>) {
+    if let LogicalOperator::Filter(filter) = op {
+        let mut conjuncts = Vec::new();
+        split_conjuncts(&filter.predicate, &mut conjuncts);
+        found.extend(
+            conjuncts
+                .into_iter()
+                .filter_map(super::kinds_guards::guarded)
+                .cloned(),
+        );
+    }
+    for child in op.children() {
+        guarded_comparisons(child, found);
+    }
+}
+
 /// Whether a filter in `op` may raise, the checks made to close a cycle aside: they
 /// compare an element the pattern finds with one bound before.
-fn holds_raising_filter(op: &LogicalOperator, closing_names: &HashSet<String>) -> bool {
+fn holds_raising_filter(
+    op: &LogicalOperator,
+    closing_names: &HashSet<String>,
+    kinds: EqualAcrossKinds,
+) -> bool {
     let closes_a_cycle = |conjunct: &LogicalExpression| {
         compared_variables(conjunct)
             .is_some_and(|(a, b)| closing_names.contains(a) || closing_names.contains(b))
@@ -701,35 +754,44 @@ fn holds_raising_filter(op: &LogicalOperator, closing_names: &HashSet<String>) -
         split_conjuncts(&filter.predicate, &mut conjuncts);
         conjuncts
             .into_iter()
-            .any(|conjunct| !cannot_raise(conjunct) && !closes_a_cycle(conjunct))
+            .any(|conjunct| !cannot_raise(conjunct, kinds) && !closes_a_cycle(conjunct))
     })
 }
 
-/// Whether `op` is made of scans, expands, joins and checks that cannot raise, so
-/// it may run ahead of the checks of other relations.
-fn runs_anywhere(op: &LogicalOperator) -> bool {
+/// Whether `op` is made of scans, expands, joins and checks that may move, so it may run ahead
+/// of other relations. With `written_before`, the comparison rule of a statement whose earlier
+/// relations hold written checks, no check of `op` may raise: it would overtake those.
+fn runs_anywhere(op: &LogicalOperator, written_before: Option<EqualAcrossKinds>) -> bool {
+    let runs = |op: &LogicalOperator| runs_anywhere(op, written_before);
     match op {
-        LogicalOperator::NodeScan(scan) => scan.input.as_deref().is_none_or(runs_anywhere),
-        LogicalOperator::EdgeScan(scan) => scan.input.as_deref().is_none_or(runs_anywhere),
-        LogicalOperator::Expand(expand) => runs_anywhere(&expand.input),
+        LogicalOperator::NodeScan(scan) => scan.input.as_deref().is_none_or(runs),
+        LogicalOperator::EdgeScan(scan) => scan.input.as_deref().is_none_or(runs),
+        LogicalOperator::Expand(expand) => runs(&expand.input),
         LogicalOperator::Filter(filter) => {
-            cannot_raise(&filter.predicate) && runs_anywhere(&filter.input)
+            !stays_in_place(&filter.predicate)
+                && written_before.is_none_or(|kinds| cannot_raise(&filter.predicate, kinds))
+                && runs(&filter.input)
         }
-        LogicalOperator::Join(join) => runs_anywhere(&join.left) && runs_anywhere(&join.right),
+        LogicalOperator::Join(join) => runs(&join.left) && runs(&join.right),
         _ => false,
     }
 }
 
 /// `op` as a hop and as it runs alone, when it is one hop from a scan without
 /// input: its checks sorted by what they read, and those that cannot stay with it
-/// added to `lifted` in the order they run: what reads other relations, and with
-/// `keeps_raising` false what may raise. What may raise and comes after a lifted check
-/// goes too, so it overtakes none. `Some((None, op))` for another relation, and `None`
-/// for a check that must stay where it is.
+/// added to `lifted` in the order they run: what reads other relations, and what may raise
+/// and comes after a lifted check, so it overtakes none. What else may raise stays, and the
+/// search runs the hop after the relations whose written checks come before it (see
+/// `Relation::after`), unless it has a guard in `guarded` and comes after a written check
+/// (`follows_written` for one in an earlier relation): its guard runs in its place, and it is
+/// lifted. `Some((None, op))` for another relation, and `None` for a check that must stay where
+/// it is.
 fn parse_hop(
     op: &LogicalOperator,
-    keeps_raising: bool,
+    kinds: EqualAcrossKinds,
     lifted: &mut Vec<LogicalExpression>,
+    guarded: &[LogicalExpression],
+    follows_written: bool,
 ) -> Option<(Option<Hop>, LogicalOperator)> {
     let mut above = Vec::new();
     let mut below = op;
@@ -772,6 +834,7 @@ fn parse_hop(
         target_checks: Vec::new(),
         hop_checks: Vec::new(),
         source_raising: Vec::new(),
+        target_raising: Vec::new(),
         raising: Vec::new(),
         forward_factor: PerRow {
             calls: 1.0,
@@ -789,22 +852,33 @@ fn parse_hop(
         split_conjuncts(predicate, &mut conjuncts);
     }
     let mut any_lifted = false;
-    let mut only_source_read = true;
+    let mut written_seen = follows_written;
+    let (mut only_source_read, mut only_target_read) = (true, true);
     for conjunct in conjuncts {
         let reads = movable_variables(conjunct)?;
         let on_source = reads.iter().all(|name| *name == hop.source);
+        let on_target = !reads.is_empty() && reads.iter().all(|name| *name == hop.target);
         let reads_others = !reads.iter().all(|name| {
             *name == hop.source || *name == hop.target || hop.edge.as_ref() == Some(name)
         });
-        let raises = !cannot_raise(conjunct);
+        let raises = !cannot_raise(conjunct, kinds);
         only_source_read &= on_source;
-        if reads_others || (raises && (!keeps_raising || any_lifted)) {
+        only_target_read &= on_target;
+        let guard_runs = raises
+            && written_seen
+            && guarded
+                .iter()
+                .any(|comparison| super::kinds_guards::same_comparison(comparison, conjunct));
+        written_seen |= is_written_check(conjunct);
+        if reads_others || (raises && any_lifted) || guard_runs {
             // It runs above them all.
             any_lifted = true;
             lifted.push(conjunct.clone());
         } else if raises {
             if only_source_read {
                 hop.source_raising.push(conjunct.clone());
+            } else if only_target_read {
+                hop.target_raising.push(conjunct.clone());
             } else {
                 hop.raising.push(conjunct.clone());
             }
@@ -860,18 +934,15 @@ fn filtered(input: LogicalOperator, checks: Vec<LogicalExpression>) -> LogicalOp
     }
 }
 
-/// `input` under `checks`, then under each of `raising` in its own filter, so a row a
-/// check leaves null goes no further.
+/// `input` under `checks`, then under `raising` in one filter of its own, in written
+/// order: a row a check leaves null goes no further, and the conjunction stops at the
+/// first raising check that is false, as the written `WHERE` does.
 fn checked(
     input: LogicalOperator,
     checks: Vec<LogicalExpression>,
     raising: &[LogicalExpression],
 ) -> LogicalOperator {
-    raising
-        .iter()
-        .fold(filtered(input, checks), |input, check| {
-            filtered(input, vec![check.clone()])
-        })
+    filtered(filtered(input, checks), raising.to_vec())
 }
 
 /// Whether the hop checks a label on the far end it reaches, from its target when
@@ -1025,7 +1096,11 @@ impl Hop {
         backward: bool,
         with_label: bool,
     ) -> LogicalOperator {
-        let raising: &[LogicalExpression] = if backward { &[] } else { &self.source_raising };
+        let raising = if backward {
+            &self.target_raising
+        } else {
+            &self.source_raising
+        };
         checked(input, self.checks_of_end(backward, with_label), raising)
     }
 
@@ -1043,13 +1118,13 @@ impl Hop {
         // A far end has no scan of its own to read its label, bound or not.
         after.extend(self.checks_of_end(!backward, far_label));
         after.extend(self.hop_checks.iter().cloned());
-        let source_raising: &[LogicalExpression] =
-            if backward { &self.source_raising } else { &[] };
-        checked(
-            checked(expanded, after, source_raising),
-            Vec::new(),
-            &self.raising,
-        )
+        let far_raising = if backward {
+            &self.source_raising
+        } else {
+            &self.target_raising
+        };
+        let raising: Vec<_> = far_raising.iter().chain(&self.raising).cloned().collect();
+        checked(expanded, after, &raising)
     }
 
     /// The hop as it runs first.
@@ -1112,7 +1187,8 @@ impl Search<'_> {
         }
         let mut memo: Vec<Option<Plan>> = vec![None; sets];
         for (index, relation) in self.relations.iter().enumerate() {
-            memo[1 << index] = Some(self.leaf_plan(index, relation, optimizer));
+            memo[1 << index] =
+                (relation.after == 0).then(|| self.leaf_plan(index, relation, optimizer));
         }
         for set in 1..sets {
             if set.count_ones() < 2 || !connected[set] {
@@ -1122,13 +1198,17 @@ impl Search<'_> {
             let mut left = (set - 1) & set;
             while left > 0 {
                 let right = set ^ left;
-                if let (Some(left_plan), Some(right_plan)) = (memo[left], memo[right])
+                // A step needs no plan of the relation alone: one that may not run first
+                // has none.
+                if let Some(left_plan) = memo[left]
                     && (binds[left] & binds[right] != 0 || self.foreign_between(left, right))
                 {
-                    keep_cheaper(
-                        &mut best,
-                        self.hash(left, right, left_plan, right_plan, &binds),
-                    );
+                    if let Some(right_plan) = memo[right] {
+                        keep_cheaper(
+                            &mut best,
+                            self.hash(left, right, left_plan, right_plan, &binds),
+                        );
+                    }
                     if right.is_power_of_two() {
                         let relation = right.trailing_zeros() as usize;
                         for step in self.steps(left, left_plan, relation, &binds, &memo) {
@@ -1280,7 +1360,8 @@ impl Search<'_> {
         let Some(hop) = &self.relations[relation].hop else {
             return Vec::new();
         };
-        if self.foreign_between(input, 1 << relation)
+        if self.relations[relation].after & !input != 0
+            || self.foreign_between(input, 1 << relation)
             || hop
                 .edge
                 .as_ref()
@@ -1401,11 +1482,23 @@ impl Search<'_> {
         let near = self.relations[relation].hop.as_ref()?;
         let meets_source = if backward { &near.source } else { &near.target } == &hop.source;
         let meets_target = if backward { &near.source } else { &near.target } == &hop.target;
+        // What may raise between the two hops: after the near hop, and at the closing hop's
+        // start. What runs at the near hop's start runs below both.
+        let near_after = if backward {
+            &near.source_raising
+        } else {
+            &near.target_raising
+        };
+        let hop_start = if meets_source {
+            &hop.source_raising
+        } else {
+            &hop.target_raising
+        };
         if !self.intersects
             || !(meets_source || meets_target)
             || !near.raising.is_empty()
-            || !near.source_raising.is_empty()
-            || !hop.source_raising.is_empty()
+            || !near_after.is_empty()
+            || !hop_start.is_empty()
         {
             return None;
         }
@@ -1504,5 +1597,201 @@ impl Search<'_> {
 fn keep_cheaper(best: &mut Option<Plan>, plan: Plan) {
     if best.is_none_or(|kept| plan.cost < kept.cost) {
         *best = Some(plan);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use grafeo_common::types::Value;
+    use grafeo_core::graph::rowgroup::RowGroupStore;
+
+    use super::super::cycles::close_cycles_naming;
+    use super::*;
+    use crate::query::plan::BinaryOp;
+
+    fn property(variable: &str, name: &str) -> LogicalExpression {
+        LogicalExpression::Property {
+            variable: variable.to_string(),
+            property: name.to_string(),
+        }
+    }
+
+    /// `variable.name > 0`: a written check that cannot raise.
+    fn positive(variable: &str, name: &str) -> LogicalExpression {
+        LogicalExpression::Binary {
+            left: Box::new(property(variable, name)),
+            op: BinaryOp::Gt,
+            right: Box::new(LogicalExpression::Literal(Value::Int64(0))),
+        }
+    }
+
+    /// `1 / variable.name > 0`: a check that may raise (a division by zero).
+    fn divides(variable: &str, name: &str) -> LogicalExpression {
+        LogicalExpression::Binary {
+            left: Box::new(LogicalExpression::Binary {
+                left: Box::new(LogicalExpression::Literal(Value::Int64(1))),
+                op: BinaryOp::Div,
+                right: Box::new(property(variable, name)),
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(LogicalExpression::Literal(Value::Int64(0))),
+        }
+    }
+
+    fn has_label(variable: &str, label: &str) -> LogicalExpression {
+        LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(BuiltinFunction::HasLabel),
+            name: "hasLabel".to_string(),
+            args: vec![
+                LogicalExpression::Variable(variable.to_string()),
+                LogicalExpression::Literal(Value::from(label)),
+            ],
+            distinct: false,
+        }
+    }
+
+    fn filter(predicate: LogicalExpression, input: LogicalOperator) -> LogicalOperator {
+        LogicalOperator::Filter(FilterOp {
+            predicate,
+            pushdown_hint: None,
+            input: Box::new(input),
+        })
+    }
+
+    /// `(from)-[:R]->(to)` over `input`.
+    fn hop(from: &str, to: &str, input: LogicalOperator) -> LogicalOperator {
+        LogicalOperator::Expand(ExpandOp {
+            quantified: false,
+            from_variable: from.to_string(),
+            to_variable: to.to_string(),
+            edge_variable: None,
+            direction: ExpandDirection::Outgoing,
+            edge_types: vec!["R".to_string()],
+            min_hops: 1,
+            max_hops: Some(1),
+            input: Box::new(input),
+            path_alias: None,
+            path_mode: PathMode::Walk,
+        })
+    }
+
+    fn scan(variable: &str, label: Option<&str>) -> LogicalOperator {
+        LogicalOperator::NodeScan(NodeScanOp {
+            variable: variable.to_string(),
+            label: label.map(str::to_string),
+            input: None,
+        })
+    }
+
+    /// Whether `a` and `b` are the same expression (it has no `PartialEq`).
+    fn same(a: &LogicalExpression, b: &LogicalExpression) -> bool {
+        format!("{a:?}") == format!("{b:?}")
+    }
+
+    /// Whether a filter in `op` holds `check` as a conjunct.
+    fn checks(op: &LogicalOperator, check: &LogicalExpression) -> bool {
+        if let LogicalOperator::Filter(filter) = op {
+            let mut conjuncts = Vec::new();
+            split_conjuncts(&filter.predicate, &mut conjuncts);
+            if conjuncts.iter().any(|conjunct| same(conjunct, check)) {
+                return true;
+            }
+        }
+        op.children().into_iter().any(|child| checks(child, check))
+    }
+
+    /// The highest operator of `op` whose filter holds `check`.
+    fn filter_of<'a>(
+        op: &'a LogicalOperator,
+        check: &LogicalExpression,
+    ) -> Option<&'a LogicalOperator> {
+        if let LogicalOperator::Filter(filter) = op {
+            let mut conjuncts = Vec::new();
+            split_conjuncts(&filter.predicate, &mut conjuncts);
+            if conjuncts.iter().any(|conjunct| same(conjunct, check)) {
+                return Some(op);
+            }
+        }
+        op.children()
+            .into_iter()
+            .find_map(|child| filter_of(child, check))
+    }
+
+    /// Two filters stacked over one hop of a cycle stay in the order they run: the lower one's
+    /// checks first, so a check that may raise in the upper one never meets a row the lower one
+    /// drops.
+    #[test]
+    fn stacked_filters_over_a_hop_keep_their_run_order() {
+        let lower = positive("b", "x");
+        let upper = divides("b", "y");
+        let written = hop(
+            "c",
+            "a",
+            hop(
+                "b",
+                "c",
+                filter(
+                    upper.clone(),
+                    filter(lower.clone(), hop("a", "b", scan("a", None))),
+                ),
+            ),
+        );
+        let (closed, names) = close_cycles_naming(written);
+        let relations = cycle_hops(&closed, names.made()).expect("a closed cycle of three hops");
+        let LogicalOperator::Filter(first) = &relations[0] else {
+            panic!("the first hop keeps its checks: {:?}", relations[0]);
+        };
+        let want = LogicalExpression::conjunction([lower, upper]).expect("two checks");
+        assert!(
+            same(&first.predicate, &want),
+            "the lower filter's check runs first: {:?}",
+            first.predicate
+        );
+    }
+
+    /// A hop whose check may raise joins after the hop that holds a check written before it,
+    /// even where starting at the raising hop is cheaper: it never meets a row that check drops.
+    #[test]
+    fn a_raising_hop_joins_after_an_earlier_written_check() {
+        let store = RowGroupStore::new();
+        let rare = store.create_node(&["Rare"]);
+        let big: Vec<_> = (0..500).map(|_| store.create_node(&["Big"])).collect();
+        for pair in big.windows(2) {
+            store.create_edge(pair[0], pair[1], "R");
+        }
+        for &node in big.iter().step_by(50) {
+            store.create_edge(node, rare, "R");
+            store.create_edge(rare, node, "R");
+        }
+        let optimizer = Optimizer::from_graph_store(&store);
+
+        let written_check = positive("b", "x");
+        let raising = divides("c", "k");
+        let written = filter(
+            raising.clone(),
+            hop(
+                "c",
+                "a",
+                filter(
+                    has_label("c", "Rare"),
+                    hop(
+                        "b",
+                        "c",
+                        filter(written_check.clone(), hop("a", "b", scan("a", Some("Big")))),
+                    ),
+                ),
+            ),
+        );
+        let (closed, fresh) = close_cycles_naming(written);
+        let closing = fresh.made().clone();
+        let names = PlanNames::new(&closing, fresh);
+        let ordered =
+            best_order(&optimizer, &closed, &names, false).expect("the search orders the cycle");
+        let raising_filter = filter_of(&ordered, &raising).expect("the raising check is kept");
+        assert!(
+            checks(raising_filter, &written_check),
+            "the raising check runs above the written check: {}",
+            ordered.explain_tree()
+        );
     }
 }

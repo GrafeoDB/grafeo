@@ -62,34 +62,78 @@ fn timestamp_of(
         .then(|| grafeo_common::types::Timestamp::from_date_time(date, time))
 }
 
+/// The time of day a temporal map names: `{hour, minute, second}` and the
+/// sub-second fields `millisecond`, `microsecond` and `nanosecond`, each 0
+/// when not given. `None` for a field that is no integer, and an error for
+/// one outside its range (see [`temporal::time_of_fields`]).
+fn time_of_map(
+    m: &BTreeMap<PropertyKey, Value>,
+) -> Option<Result<grafeo_common::types::Time, OperatorError>> {
+    let given = |key: &str| match map_int_checked(m, key) {
+        MapIntResult::Absent => Some(None),
+        MapIntResult::Valid(number) => Some(Some(number)),
+        MapIntResult::Invalid => None,
+    };
+    let fields = temporal::time_of_fields(
+        map_int_or(m, "hour", 0)?,
+        map_int_or(m, "minute", 0)?,
+        map_int_or(m, "second", 0)?,
+        [
+            given("millisecond")?,
+            given("microsecond")?,
+            given("nanosecond")?,
+        ],
+    );
+    Some(match fields {
+        Ok(nanos) => Ok(grafeo_common::types::Time::from_nanos(
+            u64::try_from(nanos).ok()?,
+        )?),
+        Err(error) => Err(error),
+    })
+}
+
 /// The LOCAL DATETIME a map names: `{epochMillis: n}` and `{epochSeconds: n,
 /// nanosecond: m}` the instant that long after 1970-01-01T00:00:00Z, and
-/// `{year, month, day, hour, minute, second, nanosecond}` that date and time.
+/// `{year, month, day}` with the fields of [`time_of_map`] that date and
+/// time. `None` for a field that is no integer, and an error for one outside
+/// its range.
 fn local_datetime_of_map(
     m: &BTreeMap<PropertyKey, Value>,
-) -> Option<grafeo_common::types::Timestamp> {
-    use grafeo_common::types::{Date, Time, Timestamp};
+) -> Option<Result<grafeo_common::types::Timestamp, OperatorError>> {
+    use grafeo_common::types::Timestamp;
     if m.contains_key(&PropertyKey::from("epochMillis")) {
         let micros = map_int(m, "epochMillis")?.checked_mul(1_000)?;
-        return Some(Timestamp::from_micros(micros));
+        return Some(Ok(Timestamp::from_micros(micros)));
     }
     if m.contains_key(&PropertyKey::from("epochSeconds")) {
         let nanosecond = map_int_or(m, "nanosecond", 0)?;
+        if !(0..=999_999_999).contains(&nanosecond) {
+            return Some(Err(OperatorError::datetime_field_overflow(
+                "nanosecond",
+                nanosecond,
+                0,
+                999_999_999,
+            )));
+        }
         let micros = map_int(m, "epochSeconds")?
             .checked_mul(1_000_000)?
             .checked_add(nanosecond.div_euclid(1_000))?;
-        return Some(Timestamp::from_micros(micros));
+        return Some(Ok(Timestamp::from_micros(micros)));
     }
-    let year = i32::try_from(map_int(m, "year")?).ok()?;
-    let month = u32::try_from(map_int_or(m, "month", 1)?).ok()?;
-    let day = u32::try_from(map_int_or(m, "day", 1)?).ok()?;
-    let hour = u32::try_from(map_int_or(m, "hour", 0)?).ok()?;
-    let minute = u32::try_from(map_int_or(m, "minute", 0)?).ok()?;
-    let second = u32::try_from(map_int_or(m, "second", 0)?).ok()?;
-    let nanosecond = u32::try_from(map_int_or(m, "nanosecond", 0)?).ok()?;
-    let date = Date::from_ymd(year, month, day)?;
-    let time = Time::from_hms_nano(hour, minute, second, nanosecond)?;
-    timestamp_of(date, time)
+    let date = temporal::date_of_fields(
+        temporal::Kind::LocalDatetime,
+        map_int(m, "year")?,
+        map_int_or(m, "month", 1)?,
+        map_int_or(m, "day", 1)?,
+    );
+    let date = match date {
+        Ok(date) => date,
+        Err(error) => return Some(Err(error)),
+    };
+    match time_of_map(m)? {
+        Ok(time) => timestamp_of(date, time).map(Ok),
+        Err(error) => Some(Err(error)),
+    }
 }
 
 /// The ZONED DATETIME a map names: as [`local_datetime_of_map`], in the
@@ -97,12 +141,15 @@ fn local_datetime_of_map(
 /// epoch map names an instant, which the offset does not move.
 fn zoned_datetime_of_map(
     m: &BTreeMap<PropertyKey, Value>,
-) -> Option<grafeo_common::types::ZonedDatetime> {
-    use grafeo_common::types::{Time, Timestamp, ZonedDatetime};
-    let local = local_datetime_of_map(m)?;
+) -> Option<Result<grafeo_common::types::ZonedDatetime, OperatorError>> {
+    use grafeo_common::types::{Timestamp, ZonedDatetime};
+    let local = match local_datetime_of_map(m)? {
+        Ok(local) => local,
+        Err(error) => return Some(Err(error)),
+    };
     let offset = match m.get(&PropertyKey::from("timezone")) {
         None => 0,
-        Some(Value::String(zone)) => Time::parse(&format!("00:00:00{zone}"))?.offset_seconds()?,
+        Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
         Some(_) => return None,
     };
     let epoch = m.contains_key(&PropertyKey::from("epochMillis"))
@@ -112,10 +159,10 @@ fn zoned_datetime_of_map(
     } else {
         local.as_micros() - i64::from(offset) * 1_000_000
     };
-    Some(ZonedDatetime::from_timestamp_offset(
+    Some(Ok(ZonedDatetime::from_timestamp_offset(
         Timestamp::from_micros(utc_micros),
         offset,
-    ))
+    )))
 }
 
 /// The node a node record names: the `_id` of a map that has `_labels`, as
@@ -1333,6 +1380,9 @@ pub enum BinaryFilterOp {
     /// (the right) holds: a value, or an element of the other kind, is refused (22G12), and a
     /// null meets nothing.
     SameElement,
+    /// Whether a comparison of the two values may raise under SQL/PGQ: they are of two kinds, or
+    /// one is a list or map, whose items may be. Never raises; false on a null.
+    OfTwoKinds,
 }
 
 /// Unary operators for filter expressions.
@@ -2472,6 +2522,14 @@ impl ExpressionPredicate {
                     && super::value_utils::of_two_kinds(left, right) =>
             {
                 self.fail(not_comparable(left, right))
+            }
+            BinaryFilterOp::OfTwoKinds => {
+                let composite = |value: &Value| matches!(value, Value::List(_) | Value::Map(_));
+                Some(Value::Bool(
+                    super::value_utils::of_two_kinds(left, right)
+                        || composite(left)
+                        || composite(right),
+                ))
             }
             // `same_element_again` reads the columns' kinds; two values alone compare as `=`.
             BinaryFilterOp::Eq | BinaryFilterOp::SameElement => {
@@ -4437,12 +4495,15 @@ impl ExpressionPredicate {
                     // The date where the value's offset puts it.
                     Value::ZonedDatetime(zoned) => Some(Value::Date(zoned.to_local_date())),
                     Value::Date(_) => Some(val),
-                    Value::Map(m) => {
-                        let year = i32::try_from(map_int(&m, "year")?).ok()?;
-                        let month = u32::try_from(map_int_or(&m, "month", 1)?).ok()?;
-                        let day = u32::try_from(map_int_or(&m, "day", 1)?).ok()?;
-                        grafeo_common::types::Date::from_ymd(year, month, day).map(Value::Date)
-                    }
+                    Value::Map(m) => match temporal::date_of_fields(
+                        temporal::Kind::Date,
+                        map_int(&m, "year")?,
+                        map_int_or(&m, "month", 1)?,
+                        map_int_or(&m, "day", 1)?,
+                    ) {
+                        Ok(date) => Some(Value::Date(date)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4458,14 +4519,10 @@ impl ExpressionPredicate {
                     // the offset.
                     Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
                     Value::Time(_) => Some(val),
-                    Value::Map(m) => {
-                        let hour = u32::try_from(map_int_or(&m, "hour", 0)?).ok()?;
-                        let minute = u32::try_from(map_int_or(&m, "minute", 0)?).ok()?;
-                        let second = u32::try_from(map_int_or(&m, "second", 0)?).ok()?;
-                        let nanosecond = u32::try_from(map_int_or(&m, "nanosecond", 0)?).ok()?;
-                        grafeo_common::types::Time::from_hms_nano(hour, minute, second, nanosecond)
-                            .map(Value::Time)
-                    }
+                    Value::Map(m) => match time_of_map(&m)? {
+                        Ok(time) => Some(Value::Time(time)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4479,7 +4536,10 @@ impl ExpressionPredicate {
                     Value::Timestamp(_) => Some(val),
                     // The instant, as `datetime('...+01:00')` reads one.
                     Value::ZonedDatetime(zoned) => Some(Value::Timestamp(zoned.as_timestamp())),
-                    Value::Map(m) => local_datetime_of_map(&m).map(Value::Timestamp),
+                    Value::Map(m) => match local_datetime_of_map(&m)? {
+                        Ok(timestamp) => Some(Value::Timestamp(timestamp)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4536,7 +4596,10 @@ impl ExpressionPredicate {
                         .map(Value::ZonedDatetime),
                     Value::Timestamp(ts) => Some(Value::ZonedDatetime(utc(ts))),
                     Value::ZonedDatetime(_) => Some(val),
-                    Value::Map(ref m) => zoned_datetime_of_map(m).map(Value::ZonedDatetime),
+                    Value::Map(ref m) => match zoned_datetime_of_map(m)? {
+                        Ok(zoned) => Some(Value::ZonedDatetime(zoned)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4562,20 +4625,15 @@ impl ExpressionPredicate {
                     Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
                     Value::Timestamp(ts) => Some(Value::Time(utc(ts.to_time()))),
                     Value::Map(m) => {
-                        let hour = u32::try_from(map_int_or(&m, "hour", 0)?).ok()?;
-                        let minute = u32::try_from(map_int_or(&m, "minute", 0)?).ok()?;
-                        let second = u32::try_from(map_int_or(&m, "second", 0)?).ok()?;
-                        let nanosecond = u32::try_from(map_int_or(&m, "nanosecond", 0)?).ok()?;
                         let offset = match m.get(&PropertyKey::from("timezone")) {
                             None => 0,
-                            Some(Value::String(zone)) => {
-                                grafeo_common::types::Time::parse(&format!("00:00:00{zone}"))?
-                                    .offset_seconds()?
-                            }
+                            Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
                             Some(_) => return None,
                         };
-                        grafeo_common::types::Time::from_hms_nano(hour, minute, second, nanosecond)
-                            .map(|time| Value::Time(time.with_offset(offset)))
+                        match time_of_map(&m)? {
+                            Ok(time) => Some(Value::Time(time.with_offset(offset))),
+                            Err(error) => self.fail(error),
+                        }
                     }
                     _ => None,
                 }
@@ -4638,7 +4696,10 @@ impl ExpressionPredicate {
                     Some(Value::Map(overrides)) => overrides.as_ref(),
                     Some(_) => return None,
                 };
-                temporal::truncate(kind, unit, value, overrides)
+                match temporal::truncate(kind, unit, value, overrides)? {
+                    Ok(value) => Some(value),
+                    Err(error) => self.fail(error),
+                }
             }
             BuiltinFunction::DurationBetween
             | BuiltinFunction::DurationInMonths
@@ -8540,6 +8601,47 @@ mod tests {
             Value::String(" world".into()),
         ));
         assert_eq!(result, Some(Value::String("hello world".into())));
+    }
+
+    /// The guard of a comparison under SQL/PGQ, `OfTwoKinds(x, y) OR x < y`, never raises: it
+    /// keeps the values the comparison would raise on (two kinds, a list or a map), drops a
+    /// null, and answers as the comparison otherwise.
+    #[test]
+    fn test_the_guard_of_a_comparison_keeps_what_it_may_raise_on() {
+        let eval = |left: Value, right: Value| {
+            let store: Arc<dyn GraphStore> = Arc::new(crate::graph::rowgroup::RowGroupStore::new());
+            let guard = FilterExpression::Binary {
+                left: Box::new(binary(
+                    left.clone(),
+                    BinaryFilterOp::OfTwoKinds,
+                    right.clone(),
+                )),
+                op: BinaryFilterOp::Or,
+                right: Box::new(binary(left, BinaryFilterOp::Lt, right)),
+            };
+            let pred = ExpressionPredicate::new(guard, HashMap::new(), store, ReadView::latest())
+                .with_session_context(SessionContext {
+                    language: StatementLanguage::SqlPgq,
+                    ..SessionContext::default()
+                });
+            let chunk = DataChunkBuilder::new(&[LogicalType::Int64]).finish();
+            pred.eval_at(&chunk, 0).unwrap()
+        };
+        let list = || Value::List(vec![Value::Int64(1)].into());
+        assert_eq!(
+            eval(Value::Int64(1), Value::from("m")),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(eval(list(), list()), Some(Value::Bool(true)));
+        assert_eq!(
+            eval(Value::Int64(1), Value::Int64(2)),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            eval(Value::Int64(2), Value::Int64(1)),
+            Some(Value::Bool(false))
+        );
+        assert_eq!(eval(Value::Null, Value::Int64(1)), Some(Value::Null));
     }
 
     /// `||` joins strings, and a list with a list: a string beside a value of any other kind

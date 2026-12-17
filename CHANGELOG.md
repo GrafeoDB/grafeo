@@ -272,6 +272,7 @@ Performance and memory release, in progress (this section lists what has landed 
 - **`size()` of a Cypher pattern is refused** ([#795](https://github.com/GrafeoDB/grafeo/issues/795)): `size((n)-->())` is refused, as openCypher does. A pattern condition that names a new variable (`WHERE (a)-->(b)`) and a pattern returned, passed on or set as a value still run, and are refused from 0.7.0.
 - **An offset without a colon is read**: a time or a datetime in text may end in `+0100`, ISO 8601's basic form, as well as `+01:00`; it was not read.
 - **A year beyond the range of a date is no value**: `date('+999999999-12-31')` gave a wrong date, and a local datetime more than about 292,000 years from 1970 overflowed; both are now null.
+- **The cloud deployment guides keep the database on a disk**: the Azure, AWS and Google Cloud guides put the database on a VM's data disk or a `ReadWriteOnce` Kubernetes volume, with one instance; their serverless options hold a temporary database only. Deployments that followed the earlier guides should run one instance and move the database file to a disk.
 
 ### Security
 

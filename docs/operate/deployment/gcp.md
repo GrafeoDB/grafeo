@@ -1,155 +1,109 @@
-# Google Cloud Run
+# Google Cloud
 
-Run grafeo-server on Cloud Run with automatic scaling and scale-to-zero. The most straightforward serverless option of the three major clouds.
+Run grafeo-server on Google Cloud: on a Compute Engine VM with a persistent disk, on GKE, or on Cloud Run for a temporary database.
 
-## Architecture
+## Storage
 
-```
-Internet → Cloud Run (auto-scaled, scale-to-zero) → GCS / Filestore
-```
+- **Database file**: on a block disk, a Persistent Disk or Hyperdisk. One grafeo-server process opens a database, so run one instance, and stop the old one before the new one starts when you update.
+- **Not supported for the database file**: network file shares, such as Filestore, and Cloud Storage volume mounts.
+- **Cloud Storage**: for backups only, never for a live database. Copy backups made with [`grafeo backup`](../../get-started/cli.md#backup-restore) there.
 
-- **Compute**: Cloud Run (~$0.000024/vCPU-second, scales to zero)
-- **Storage**: Cloud Storage (~$0.020/GB/month) or Filestore (~$0.20/GB/month)
-- **Networking**: built-in HTTPS with managed certificates
+## Option 1: a Compute Engine VM with a persistent disk
 
-## Prerequisites
-
-- Google Cloud CLI (`gcloud`) installed and authenticated
-- A GCP project with billing enabled
-
-## Deploy
-
-### 1. Deploy to Cloud Run
+### 1. Create the VM with a data disk
 
 ```bash
+gcloud compute instances create grafeo-vm \
+  --zone europe-west4-a \
+  --machine-type e2-small \
+  --image-family ubuntu-2204-lts \
+  --image-project ubuntu-os-cloud \
+  --create-disk name=grafeo-data,size=32GB,type=pd-balanced,auto-delete=no \
+  --tags grafeo
+
+gcloud compute firewall-rules create allow-grafeo \
+  --allow tcp:7474 \
+  --target-tags grafeo
+```
+
+`auto-delete=no` keeps the disk, and the database on it, when the VM is deleted.
+
+### 2. Format and mount the disk
+
+On the VM, format the disk and mount it at `/datadrive`, with an `/etc/fstab` line so it is mounted after a reboot: follow [Format and mount a non-boot disk on a Linux VM](https://cloud.google.com/compute/docs/disks/format-mount-disk-linux).
+
+### 3. Run grafeo-server
+
+Install Docker on the VM ([Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)), then:
+
+```bash
+sudo mkdir -p /datadrive/grafeo
+
+sudo docker run -d --name grafeo --restart unless-stopped --stop-signal SIGINT --stop-timeout 60 \
+  -p 7474:7474 \
+  -v /datadrive/grafeo:/data \
+  -e GRAFEO_AUTH_TOKEN=$GRAFEO_AUTH_TOKEN \
+  -e GRAFEO_LOG_FORMAT=json \
+  grafeo/grafeo-server:full
+```
+
+The server is at `http://<vm-external-ip>:7474/`. For HTTPS, pass `--tls-cert` and `--tls-key` (see [Docker](docker.md#production-example)) or put a load balancer in front.
+
+### Updating
+
+```bash
+sudo docker pull grafeo/grafeo-server:full
+sudo docker stop grafeo && sudo docker rm grafeo
+# then the docker run command from step 3
+```
+
+The database is unavailable from the stop until the new container has opened it. `--stop-signal SIGINT` makes `docker stop` ask the server to close the database, and `--stop-timeout 60` gives it up to a minute to do so.
+
+## Option 2: GKE
+
+Run the [Kubernetes](kubernetes.md) manifests on GKE. Its default storage class, `standard-rwo`, gives a `ReadWriteOnce` volume on a Persistent Disk, which is what the database file needs. Do not use a Filestore storage class for it.
+
+```bash
+gcloud container clusters create grafeo-cluster --zone europe-west4-a --num-nodes 1
+gcloud container clusters get-credentials grafeo-cluster --zone europe-west4-a
+```
+
+## Option 3: Cloud Run, for a temporary database
+
+Cloud Run scales to zero, but it has no block disk to mount. The server writes its database to the instance's in-memory file system, which counts against the instance's memory, and **the data is lost whenever the instance stops**: on scale to zero, on a restart and on every deployment. Use it to try Grafeo, or for data you load again at each start. Never mount a Cloud Storage bucket or a Filestore share for the database.
+
+```bash
+printf %s "$GRAFEO_AUTH_TOKEN" | gcloud secrets create grafeo-auth-token --data-file=-
+
 gcloud run deploy grafeo-server \
-  --image grafeo/grafeo-server:full \
+  --image docker.io/grafeo/grafeo-server:full \
   --port 7474 \
   --region europe-west4 \
   --min-instances 0 \
-  --max-instances 3 \
+  --max-instances 1 \
   --cpu 1 \
   --memory 2Gi \
+  --set-secrets "GRAFEO_AUTH_TOKEN=grafeo-auth-token:latest" \
   --set-env-vars "GRAFEO_LOG_FORMAT=json" \
   --allow-unauthenticated
-```
 
-Key flags:
-
-- `--min-instances 0`: enables scale-to-zero
-- `--max-instances 3`: auto-scales under load
-- `--allow-unauthenticated`: makes the endpoint public (use `--no-allow-unauthenticated` + IAM for private access)
-
-### 2. Get the Endpoint
-
-```bash
 gcloud run services describe grafeo-server \
   --region europe-west4 \
   --format 'value(status.url)'
 ```
 
-Your instance is at `https://grafeo-server-xxx.a.run.app`.
+The service's account needs the Secret Manager Secret Accessor role (`roles/secretmanager.secretAccessor`) on the secret. `--max-instances 1` keeps one database: a second instance would start with its own, empty one. `--allow-unauthenticated` lets requests reach the server, which still asks for the token. For a private service, deploy with `--no-allow-unauthenticated` and grant `roles/run.invoker` to the users and service accounts that may call it.
 
-## Persistence
+## Cost
 
-Cloud Run containers are ephemeral by default. For durable storage:
-
-### Option A: Cloud Storage Volume Mount
-
-```bash
-# Create a bucket
-gsutil mb -l europe-west4 gs://grafeo-data-$PROJECT_ID
-
-# Deploy with volume mount (Cloud Run v2)
-gcloud run deploy grafeo-server \
-  --image grafeo/grafeo-server:full \
-  --port 7474 \
-  --region europe-west4 \
-  --min-instances 0 \
-  --max-instances 3 \
-  --cpu 1 \
-  --memory 2Gi \
-  --set-env-vars "GRAFEO_DATA_DIR=/data,GRAFEO_LOG_FORMAT=json" \
-  --add-volume name=grafeo-data,type=cloud-storage,bucket=grafeo-data-$PROJECT_ID \
-  --add-volume-mount volume=grafeo-data,mount-path=/data
-```
-
-### Option B: Filestore (NFS)
-
-Lower latency, higher cost. Requires a VPC connector:
-
-```bash
-# Create Filestore instance
-gcloud filestore instances create grafeo-nfs \
-  --zone europe-west4-a \
-  --file-share name=grafeo_data,capacity=10GB \
-  --network name=default
-
-# Create VPC connector for Cloud Run
-gcloud compute networks vpc-access connectors create grafeo-connector \
-  --region europe-west4 \
-  --network default \
-  --range 10.8.0.0/28
-```
-
-Then deploy with `--vpc-connector grafeo-connector` and NFS volume mount.
-
-## Authentication
-
-### Public with API Key (via Grafeo)
-
-Use the `GRAFEO_AUTH_TOKEN` environment variable (full tier):
-
-```bash
-gcloud run deploy grafeo-server \
-  --image grafeo/grafeo-server:full \
-  --set-env-vars "GRAFEO_AUTH_TOKEN=$API_TOKEN,GRAFEO_LOG_FORMAT=json" \
-  ...
-```
-
-### Private with IAM
-
-```bash
-gcloud run deploy grafeo-server \
-  --no-allow-unauthenticated \
-  ...
-
-# Grant access to specific users/service accounts
-gcloud run services add-iam-policy-binding grafeo-server \
-  --region europe-west4 \
-  --member "user:dev@example.com" \
-  --role "roles/run.invoker"
-```
-
-Clients authenticate with `gcloud auth print-identity-token` in the `Authorization` header.
-
-## Cost Estimate
-
-| Usage | Compute | Storage (10 GB GCS) | Total |
-|-------|---------|---------------------|-------|
-| Idle (scale-to-zero) | $0.00 | ~$0.20 | ~$0.20/mo |
-| Light (1 hr/day queries) | ~$2.60 | ~$0.20 | ~$2.80/mo |
-| Moderate (8 hrs/day) | ~$20.70 | ~$0.20 | ~$20.90/mo |
+Prices depend on region and size: see the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
 
 ## Monitoring
 
 ```bash
-# View logs
-gcloud logging read "resource.type=cloud_run_revision AND resource.labels.service_name=grafeo-server" \
-  --limit 50
-
-# Stream logs
+# Cloud Run logs
 gcloud run services logs tail grafeo-server --region europe-west4
+
+# On the VM
+sudo docker logs grafeo
 ```
-
-Cloud Run automatically exports metrics to Cloud Monitoring: request count, latency, instance count, CPU/memory utilization.
-
-## Updating
-
-```bash
-gcloud run deploy grafeo-server \
-  --image grafeo/grafeo-server:full \
-  --region europe-west4
-```
-
-Cloud Run performs a rolling update. The previous revision stays available until the new one passes health checks.

@@ -1,126 +1,51 @@
 # graph-bench
 
-Comprehensive benchmark suite for comparing graph database performance.
+A head-to-head benchmark of embedded graph databases, Grafeo among them.
 
 [:octicons-mark-github-16: GitHub](https://github.com/GrafeoDB/graph-bench){ .md-button }
 
-## Overview
+## How it measures
 
-graph-bench provides standardized, reproducible performance testing across multiple graph database engines. It measures 25 benchmarks organized into 7 categories.
+- Every database runs in its own process, on the same generated data, single-threaded.
+- Every query answer is checked against a reference before any time counts. A wrong answer is shown as wrong and
+  never ranked.
+- Algorithms use each database's own implementation; a database without one is marked as not available.
+- The rules every database is measured under are in the repository's `FAIRNESS.md`.
 
-## Supported Databases
+## What it covers
 
-| Type | Databases |
-|------|-----------|
-| **Embedded** | Grafeo (GQL), LadybugDB (Cypher) |
-| **Server** | Neo4j, Memgraph, ArangoDB, FalkorDB, NebulaGraph |
+The results are a matrix with one column per database and one table per category, never one combined score.
+Each benchmark belongs to one data model (property graph, SQL/PGQ or RDF), which decides the databases that take
+part. The categories:
 
-## Benchmark Categories
+| Category | What it runs |
+| --- | --- |
+| Load | bulk loads of the LDBC SNB and Graphalytics datasets, and of SNB as RDF triples |
+| Scans | label scans, property filters, aggregation, order plus limit |
+| Hops | 1 and 2 hop expansion, variable length paths, shortest path |
+| Pattern matching | triangles, 4-cycles, common friends, multi-pattern joins |
+| Complex queries | LDBC SNB Interactive short reads and complex reads |
+| Algorithms | Graphalytics BFS, WCC and PageRank, with more to come |
+| RDF/SPARQL | SNB queries in SPARQL |
+| SQL/PGQ | SNB queries in SQL/PGQ |
 
-### Storage (4 benchmarks)
-- `node_insertion`: Bulk node creation
-- `edge_insertion`: Bulk edge creation
-- `single_read`: Individual node lookup
-- `batch_read`: Batch node retrieval
+Memory and disk use are recorded beside the matrix: the resident memory of each load at its peak, and the size of
+the store's files after the database has closed. Batch writes, vector and hybrid search, crash and restore, and
+more are planned; the repository's README has the current status of each category.
 
-### Traversal (5 benchmarks)
-- `hop_1` / `hop_2`: N-hop neighbor traversal
-- `bfs` / `dfs`: Breadth/depth-first search
-- `shortest_path`: Dijkstra shortest path
-
-### Algorithms (4 benchmarks)
-- `pagerank`: PageRank centrality
-- `community_detection`: Louvain community detection
-- `betweenness_centrality`: Betweenness centrality
-- `closeness_centrality`: Closeness centrality
-
-### Query (3 benchmarks)
-- `aggregation_count`: Count aggregations
-- `filter_equality`: Equality filtering
-- `filter_range`: Range filtering
-
-### Pattern Matching (2 benchmarks)
-- `triangle_count`: Triangle enumeration
-- `common_neighbors`: Common neighbor queries
-
-### Graph Structure (4 benchmarks)
-- `connected_components`: Component detection
-- `degree_distribution`: Degree statistics
-- `graph_density`: Density calculation
-- `reachability`: Path existence queries
-
-### Write Operations (3 benchmarks)
-- `property_update`: Property modifications
-- `edge_add_existing`: Edge creation between existing nodes
-- `mixed_workload`: Combined read/write operations
-
-## Test Scales
-
-| Scale | Nodes | Edges | Warmup | Iterations |
-|-------|-------|-------|--------|------------|
-| small | 10K | 50K | 2 | 5 |
-| medium | 100K | 500K | 3 | 10 |
-| large | 1M | 5M | 5 | 10 |
-
-## Installation
+## Running it
 
 ```bash
-uv add graph-bench
-```
-
-## Usage
-
-### CLI
-
-```bash
-# Run all benchmarks for Grafeo at small scale
-uv run graph-bench run -d grafeo -s small --verbose
-
-# Run specific benchmark
-uv run graph-bench run -d grafeo -b traversal.bfs -s medium
-
-# Compare multiple databases
-uv run graph-bench run -d grafeo,neo4j,duckdb -s small
-```
-
-### Python API
-
-```python
-from graph_bench import BenchmarkRunner
-from graph_bench.adapters import GrafeoAdapter
-
-adapter = GrafeoAdapter()
-runner = BenchmarkRunner(adapter, scale="small")
-results = runner.run_all()
-
-for result in results:
-    print(f"{result.name}: {result.mean_ms:.2f}ms")
-```
-
-## Server Setup
-
-For server-based databases, use Docker Compose:
-
-```bash
+git clone https://github.com/GrafeoDB/graph-bench
 cd graph-bench
-docker compose up -d
+uv sync --extra embedded --extra bench --extra dev
+
+# Generate the datasets and reference answers, then run and report
+uv run --no-sync graph-bench data prepare --selection push
+uv run --no-sync graph-bench bench --selection push --out out
+uv run --no-sync graph-bench report --format readme --in out/results.json
 ```
 
-## Metrics Collected
-
-Each benchmark captures:
-
-- **Timing**: mean, median, min, max (nanoseconds)
-- **Throughput**: operations per second
-- **Percentiles**: 95th, 99th percentile latencies
-- **Stability**: standard deviation, coefficient of variation
-
-## Requirements
-
-- Python 3.12+
-- Docker (for server databases)
-- 8GB+ RAM recommended for large scale
-
-## License
-
-Apache-2.0
+`uv sync` installs Grafeo from PyPI; `graph-bench setup --grafeo path/to/grafeo` measures another build, such as a
+local checkout. The `push` selection runs the core categories at small scale, and `full` runs every category at
+medium scale. graph-bench runs in its own CI on [CodSpeed](https://codspeed.io/) on every push.

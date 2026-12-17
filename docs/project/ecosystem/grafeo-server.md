@@ -266,7 +266,7 @@ grafeo-server supports two binary wire protocols for high-performance client-ser
 
 ### GWP (GQL Wire Protocol)
 
-[:octicons-mark-github-16: GitHub](https://github.com/GrafeoDB/gql-wire-protocol){ .md-button }
+[:octicons-mark-github-16: GitHub](https://github.com/GrafeoDB/gwp){ .md-button }
 [:material-package-variant: crates.io](https://crates.io/crates/gwp){ .md-button }
 
 A pure Rust gRPC wire protocol for [GQL (ISO/IEC 39075)](https://www.iso.org/standard/76120.html), the international standard query language for property graphs. GWP is the primary wire protocol for grafeo-server, available on port 7688 by default.
@@ -288,7 +288,7 @@ A pure Rust gRPC wire protocol for [GQL (ISO/IEC 39075)](https://www.iso.org/sta
 | Rust | [gwp](https://crates.io/crates/gwp) | `cargo add gwp` |
 | Python | [gwp-py](https://pypi.org/project/gwp-py/) | `uv add gwp-py` |
 | JavaScript | [gwp-js](https://www.npmjs.com/package/gwp-js) | `npm install gwp-js` |
-| Go | [gwp/go](https://github.com/GrafeoDB/gql-wire-protocol) | `go get github.com/GrafeoDB/gwp/go` |
+| Go | [gwp/go](https://github.com/GrafeoDB/gwp/tree/main/go) | `go get github.com/GrafeoDB/gql-wire-protocol/go` |
 | Java | [dev.grafeo:gwp](https://central.sonatype.com/) | Maven Central |
 
 **Status:** v0.4.0, active development. The type system and service architecture are stable.

@@ -1,194 +1,114 @@
-# AWS (App Runner / Fargate)
+# AWS
 
-Run grafeo-server on AWS with two options: App Runner (simpler, scale-to-zero) or Fargate (more control).
+Run grafeo-server on AWS: on an EC2 instance with an EBS volume, on EKS, or on App Runner for a temporary database.
 
-## Option 1: AWS App Runner (Recommended)
+## Storage
 
-Simplest path. Supports scale-to-zero, automatic TLS, and managed networking.
+- **Database file**: on a block disk, an EBS volume. One grafeo-server process opens a database, so run one instance, and stop the old one before the new one starts when you update.
+- **Not supported for the database file**: network file shares, such as EFS.
+- **S3**: for backups only, never for a live database. Copy backups made with [`grafeo backup`](../../get-started/cli.md#backup-restore) there.
 
-### Architecture
+## Option 1: an EC2 instance with an EBS volume
 
+### 1. Launch the instance with a data volume
+
+```bash
+aws ec2 run-instances \
+  --image-id $UBUNTU_AMI_ID \
+  --instance-type t3.small \
+  --key-name $KEY_NAME \
+  --security-group-ids $SG_ID \
+  --subnet-id $SUBNET_ID \
+  --block-device-mappings '[{"DeviceName":"/dev/sdf","Ebs":{"VolumeSize":32,"VolumeType":"gp3","DeleteOnTermination":false}}]' \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=grafeo}]'
 ```
-Internet → App Runner (auto-scaled) → EFS / S3
+
+`DeleteOnTermination: false` keeps the volume, and the database on it, when the instance is terminated. The security group must allow inbound TCP on port 7474.
+
+### 2. Format and mount the volume
+
+On the instance, format the volume and mount it at `/datadrive`, with an `/etc/fstab` line so it is mounted after a reboot: follow [Make an Amazon EBS volume available for use](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-using-volumes.html). On Nitro instances the volume appears as an NVMe device, not as `/dev/sdf`.
+
+### 3. Run grafeo-server
+
+Install Docker on the instance ([Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)), then:
+
+```bash
+sudo mkdir -p /datadrive/grafeo
+
+sudo docker run -d --name grafeo --restart unless-stopped --stop-signal SIGINT --stop-timeout 60 \
+  -p 7474:7474 \
+  -v /datadrive/grafeo:/data \
+  -e GRAFEO_AUTH_TOKEN=$GRAFEO_AUTH_TOKEN \
+  -e GRAFEO_LOG_FORMAT=json \
+  grafeo/grafeo-server:full
 ```
 
-- **Compute**: App Runner (~$0.064/vCPU-hour, pauses when idle)
-- **Storage**: EFS (~$0.30/GB/month) or S3 (~$0.023/GB/month)
+The server is at `http://<instance-public-ip>:7474/`. For HTTPS, pass `--tls-cert` and `--tls-key` (see [Docker](docker.md#production-example)) or put a load balancer in front.
 
-### Prerequisites
+### Updating
 
-- AWS CLI (`aws`) installed and authenticated
-- ECR repository or public Docker Hub image
+```bash
+sudo docker pull grafeo/grafeo-server:full
+sudo docker stop grafeo && sudo docker rm grafeo
+# then the docker run command from step 3
+```
 
-### Deploy
+The database is unavailable from the stop until the new container has opened it. `--stop-signal SIGINT` makes `docker stop` ask the server to close the database, and `--stop-timeout 60` gives it up to a minute to do so.
 
-#### 1. Push Image to ECR (Optional)
+## Option 2: EKS
 
-If using a private registry:
+Run the [Kubernetes](kubernetes.md) manifests on EKS, with the Amazon EBS CSI driver installed and a storage class that uses it (`ebs.csi.aws.com`), so the claim gets a `ReadWriteOnce` EBS volume. A new EKS cluster may have no default storage class: mark that class as the default, or name it in the claim's `storageClassName`. Do not use an EFS storage class for it.
+
+```bash
+eksctl create cluster --name grafeo-cluster --region eu-west-1 --nodes 1
+```
+
+## Option 3: App Runner, for a temporary database
+
+App Runner keeps an instance ready while the service is idle, but it has no volume to mount. The server writes its database to the instance's own temporary storage, and **the data is lost whenever the instance is replaced**: on a deployment, a restart, or when the service is paused. Use it to try Grafeo, or for data you load again at each start.
+
+App Runner pulls images from Amazon ECR, so copy the image to a repository of your own first:
 
 ```bash
 aws ecr create-repository --repository-name grafeo-server
-
 aws ecr get-login-password | docker login --username AWS --password-stdin $ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com
-
+docker pull grafeo/grafeo-server:full
 docker tag grafeo/grafeo-server:full $ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/grafeo-server:full
 docker push $ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/grafeo-server:full
 ```
 
-#### 2. Create the Service
+Then create a scaling configuration with one instance at most, since a second instance would hold a second database with its own data, and the service:
 
 ```bash
+aws apprunner create-auto-scaling-configuration \
+  --auto-scaling-configuration-name grafeo-one \
+  --max-size 1
+
 aws apprunner create-service \
   --service-name grafeo-server \
   --source-configuration '{
     "ImageRepository": {
-      "ImageIdentifier": "grafeo/grafeo-server:full",
-      "ImageRepositoryType": "ECR_PUBLIC",
+      "ImageIdentifier": "'$ACCOUNT_ID'.dkr.ecr.'$REGION'.amazonaws.com/grafeo-server:full",
+      "ImageRepositoryType": "ECR",
       "ImageConfiguration": {
         "Port": "7474",
         "RuntimeEnvironmentVariables": {
-          "GRAFEO_DATA_DIR": "/data",
           "GRAFEO_LOG_FORMAT": "json",
           "GRAFEO_AUTH_TOKEN": "'$GRAFEO_AUTH_TOKEN'"
         }
       }
     },
+    "AuthenticationConfiguration": {"AccessRoleArn": "'$ECR_ACCESS_ROLE_ARN'"},
     "AutoDeploymentsEnabled": false
   }' \
-  --instance-configuration '{
-    "Cpu": "1 vCPU",
-    "Memory": "2 GB"
-  }' \
-  --health-check-configuration '{
-    "Protocol": "HTTP",
-    "Path": "/health",
-    "Interval": 10,
-    "Timeout": 5,
-    "HealthyThreshold": 1,
-    "UnhealthyThreshold": 3
-  }'
+  --instance-configuration '{"Cpu": "1 vCPU", "Memory": "2 GB"}' \
+  --health-check-configuration '{"Protocol": "HTTP", "Path": "/health"}' \
+  --auto-scaling-configuration-arn $GRAFEO_ONE_ARN
 ```
 
-#### 3. Get the Endpoint
+`$ECR_ACCESS_ROLE_ARN` is a role that lets App Runner read the repository, and `$GRAFEO_ONE_ARN` the ARN that `create-auto-scaling-configuration` returned. The server is at the service URL that `aws apprunner describe-service` reports.
 
-```bash
-aws apprunner describe-service \
-  --service-arn $SERVICE_ARN \
-  --query 'Service.ServiceUrl' \
-  --output text
-```
+## Cost
 
-Your instance is at `https://<service-url>/`.
-
-### Persistence with EFS
-
-App Runner supports EFS volumes for durable storage:
-
-```bash
-# Create EFS filesystem
-aws efs create-file-system --creation-token grafeo-data --tags Key=Name,Value=grafeo-data
-
-# Associate with App Runner VPC connector (required for EFS)
-aws apprunner create-vpc-connector \
-  --vpc-connector-name grafeo-vpc \
-  --subnets $SUBNET_IDS \
-  --security-groups $SG_ID
-```
-
----
-
-## Option 2: ECS Fargate
-
-More control over networking, placement, and task configuration. No scale-to-zero (minimum 1 task).
-
-### Architecture
-
-```
-ALB → ECS Fargate Task → EFS / S3
-```
-
-### Deploy with Fargate
-
-#### 1. Task Definition
-
-```json
-{
-  "family": "grafeo-server",
-  "networkMode": "awsvpc",
-  "requiresCompatibilities": ["FARGATE"],
-  "cpu": "1024",
-  "memory": "2048",
-  "containerDefinitions": [
-    {
-      "name": "grafeo",
-      "image": "grafeo/grafeo-server:full",
-      "portMappings": [
-        { "containerPort": 7474, "protocol": "tcp" }
-      ],
-      "environment": [
-        { "name": "GRAFEO_DATA_DIR", "value": "/data" },
-        { "name": "GRAFEO_LOG_FORMAT", "value": "json" }
-      ],
-      "healthCheck": {
-        "command": ["CMD-SHELL", "curl -sf http://localhost:7474/health || exit 1"],
-        "interval": 30,
-        "timeout": 5,
-        "retries": 3
-      },
-      "logConfiguration": {
-        "logDriver": "awslogs",
-        "options": {
-          "awslogs-group": "/ecs/grafeo-server",
-          "awslogs-region": "eu-west-1",
-          "awslogs-stream-prefix": "grafeo"
-        }
-      }
-    }
-  ]
-}
-```
-
-#### 2. Create Service
-
-```bash
-aws ecs create-service \
-  --cluster grafeo \
-  --service-name grafeo-server \
-  --task-definition grafeo-server \
-  --desired-count 1 \
-  --launch-type FARGATE \
-  --network-configuration '{
-    "awsvpcConfiguration": {
-      "subnets": ["subnet-xxx"],
-      "securityGroups": ["sg-xxx"],
-      "assignPublicIp": "ENABLED"
-    }
-  }'
-```
-
-## Cost Estimate
-
-| Setup | Compute | Storage (10 GB EFS) | Total |
-|-------|---------|---------------------|-------|
-| App Runner (idle, paused) | ~$0.00 | ~$3.00 | ~$3.00/mo |
-| App Runner (1 hr/day) | ~$1.90 | ~$3.00 | ~$4.90/mo |
-| Fargate (always on, 1 task) | ~$46.00 | ~$3.00 | ~$49.00/mo |
-
-App Runner is significantly cheaper for intermittent workloads due to pause-when-idle.
-
-## Updating
-
-```bash
-# App Runner
-aws apprunner update-service \
-  --service-arn $SERVICE_ARN \
-  --source-configuration '{
-    "ImageRepository": {
-      "ImageIdentifier": "grafeo/grafeo-server:full",
-      "ImageRepositoryType": "ECR_PUBLIC"
-    }
-  }'
-
-# Fargate
-aws ecs update-service --cluster grafeo --service grafeo-server --force-new-deployment
-```
+Prices depend on region and size: see the [AWS Pricing Calculator](https://calculator.aws/).

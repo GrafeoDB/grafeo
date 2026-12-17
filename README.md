@@ -431,7 +431,7 @@ grafeo info ./mydb --format table # Human-readable table (default)
 |---------|-------------|
 | [**grafeo-server**](https://github.com/GrafeoDB/grafeo-server) | HTTP server & web UI: REST API, transactions, single binary (about 48 MB Docker image) |
 | [**grafeo-web**](https://github.com/GrafeoDB/grafeo-web) | Browser-based Grafeo via WebAssembly with IndexedDB persistence |
-| [**gwp**](https://github.com/GrafeoDB/gql-wire-protocol) | GQL Wire Protocol: gRPC wire protocol for GQL (ISO/IEC 39075) with client bindings in 5 languages |
+| [**gwp**](https://github.com/GrafeoDB/gwp) | GQL Wire Protocol: gRPC wire protocol for GQL (ISO/IEC 39075) with client bindings in 5 languages |
 | [**boltr**](https://github.com/GrafeoDB/boltr) | Bolt Wire Protocol: pure Rust Bolt v5.x implementation, so Bolt drivers connect to Grafeo |
 | [**grafeo-langchain**](https://github.com/GrafeoDB/grafeo-langchain) | LangChain integration: graph store, vector store, Graph RAG retrieval |
 | [**grafeo-llamaindex**](https://github.com/GrafeoDB/grafeo-llamaindex) | LlamaIndex integration: PropertyGraphStore, vector search, knowledge graphs |
@@ -439,11 +439,13 @@ grafeo info ./mydb --format table # Human-readable table (default)
 | [**grafeo-memory**](https://github.com/GrafeoDB/grafeo-memory) | AI memory layer for LLM applications: fact extraction, deduplication, semantic search |
 | [**anywidget-graph**](https://github.com/GrafeoDB/anywidget-graph) | Interactive graph visualization for Python notebooks (Marimo, Jupyter, VS Code, Colab) |
 | [**anywidget-vector**](https://github.com/GrafeoDB/anywidget-vector) | 3D vector/embedding visualization for Python notebooks |
+| [**grafeo-ui**](https://github.com/GrafeoDB/grafeo-ui) | `@grafeo-db/ui`: the Grafeo apps' React parts: the workbench, the query editor and the graph in 2D and 3D |
+| [**kosmeo**](https://github.com/GrafeoDB/kosmeo) | Force-directed graph layout for node-link views in 2D, 2.5D and 3D, in Rust, WebAssembly and Python; kosmeo-view draws it in React in 2D and 3D, with a legend and controls |
+| [**grafeo-cuda**](https://github.com/GrafeoDB/grafeo-cuda) | GPU graph algorithms for Grafeo on NVIDIA GPUs (PageRank, BFS, triangle counting, k-truss), in Rust with Python bindings |
 | [**playground**](https://playground.grafeo.dev/) | Interactive browser playground: query in 6 languages, visualize graphs, explore schemas |
 | [**IDE**](https://ide.grafeo.dev/) | Graph database IDE in the browser: query tabs, transactions, vector search and 3D views; the data stays on the machine |
 | [**Grafeo AI**](https://grafeo.ai) | Agent memory, MCP tools and LangChain and LlamaIndex stores on Grafeo, in one file |
-| [**graph-bench**](https://github.com/GrafeoDB/graph-bench) | Benchmark suite comparing graph databases across 65 LDBC-inspired and custom benchmarks |
-| [**ann-benchmarks**](https://github.com/GrafeoDB/ann-benchmarks) | Fork of ann-benchmarks with a Grafeo HNSW adapter for vector search benchmarking |
+| [**graph-bench**](https://github.com/GrafeoDB/graph-bench) | Head-to-head benchmark of embedded graph databases: the same data, one process each, every answer checked before it is timed |
 
 ## Documentation
 

@@ -12,7 +12,7 @@
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
 use grafeo_common::types::{PropertyKey, Value};
-use grafeo_engine::{Config, GrafeoDB};
+use grafeo_engine::GrafeoDB;
 
 /// The rows of a batch.
 const BATCH: usize = 2048;
@@ -28,8 +28,7 @@ const HOUSED_BATCHES: usize = 2500;
 /// `(:Person {i})`, the last `housed` of which `-[:LIVES_IN {i, name}]->
 /// (:City {i, name})-[:PART_OF]->(:Country)`.
 fn people(housed: usize) -> GrafeoDB {
-    // A bound edge is matched by a scan per row, so the query timeout would fire on the null rows.
-    let db = GrafeoDB::with_config(Config::in_memory().without_query_timeout()).unwrap();
+    let db = GrafeoDB::new_in_memory();
     for query in [
         format!("UNWIND range(1, {HOMELESS}) AS i CREATE (:Person {{i: i}})"),
         format!(

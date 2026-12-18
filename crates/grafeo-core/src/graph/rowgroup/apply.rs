@@ -411,7 +411,7 @@ impl Inner {
             let (group, row) = locate(node);
             let group = self
                 .node_group_mut(group)
-                .ok_or(ApplyError::Missing(Entity::Node(NodeId::new(node))))?;
+                .ok_or_else(|| ApplyError::Missing(Entity::Node(NodeId::new(node))))?;
             group.adjacency_mut(outgoing)?.push(row, adjacent);
             if mode.stamped() {
                 group.marks.mark_adjacency(outgoing);
@@ -446,9 +446,9 @@ impl Inner {
         } else {
             None
         };
-        let (group, row) = self
-            .node_mut(raw)?
-            .ok_or(ApplyError::Missing(Entity::Node(id)))?;
+        let Some((group, row)) = self.node_mut(raw)? else {
+            return Err(ApplyError::Missing(Entity::Node(id)));
+        };
         group.versions_mut()?.set_deleted(row, mode.stamp);
         group.marks.rows |= mode.stamped();
         if mode.stamped() {
@@ -481,9 +481,9 @@ impl Inner {
         } else {
             None
         };
-        let (group, row) = self
-            .edge_mut(raw)?
-            .ok_or(ApplyError::Missing(Entity::Edge(id)))?;
+        let Some((group, row)) = self.edge_mut(raw)? else {
+            return Err(ApplyError::Missing(Entity::Edge(id)));
+        };
         group.versions_mut()?.set_deleted(row, mode.stamp);
         if mode.stamped() {
             self.counts.edges -= 1;
@@ -656,9 +656,10 @@ impl Inner {
                     nodes: [Some(index), None],
                     edge: None,
                 });
+                // Only ends `create_edge` saw are in a chunk: a missing group is a corrupt store.
                 let group = self
                     .node_group_mut(index)
-                    .ok_or(ApplyError::Missing(Entity::Node(NodeId::new(run[0].0))))?;
+                    .ok_or_else(|| ApplyError::Missing(Entity::Node(NodeId::new(run[0].0))))?;
                 rows.clear();
                 rows.extend(run.iter().map(|(node, entry)| (locate(*node).1, *entry)));
                 group.adjacency_mut(outgoing)?.push_run(&rows);
@@ -887,16 +888,17 @@ impl RowGroupStore {
     /// before. Bounded: a part a concurrent eviction drops again after its
     /// load costs one more try, and a write that keeps losing its parts is
     /// refused instead of running on. `room` says whether the memory limit
-    /// may refuse a load.
+    /// may refuse a load; it is asked only when a part loads, so a write
+    /// that finds its parts in memory pays nothing for it.
     fn with_parts<T>(
         &self,
-        room: Room,
+        room: impl Fn() -> Room,
         attempt: impl Fn() -> Result<Attempt<T>, ApplyError>,
     ) -> Result<T, ApplyError> {
         for _ in 0..MAX_PART_LOADS {
             match attempt()? {
                 Attempt::Done(done) => return Ok(done),
-                Attempt::Load(missing) => self.load_for_write(missing, room)?,
+                Attempt::Load(missing) => self.load_for_write(missing, room())?,
             }
         }
         Err(ApplyError::Refused(format!(
@@ -924,7 +926,7 @@ impl RowGroupStore {
     /// forced for a delete, which the limit never refuses (see `account`).
     fn with_room<T>(
         &self,
-        retry: Room,
+        retry: impl Fn() -> Room,
         attempt: impl Fn(Room) -> Result<T, ApplyError>,
     ) -> Result<T, ApplyError> {
         match attempt(Room::Refusable) {
@@ -932,6 +934,9 @@ impl RowGroupStore {
                 let Some(manager) = self.memory_manager() else {
                     return Err(ApplyError::Memory(needed));
                 };
+                // Asked only after a refusal: a write the limit admits pays
+                // nothing for it.
+                let retry = retry();
                 if !manager.make_room(needed) && retry == Room::Refusable {
                     return Err(memory_refused(manager, needed));
                 }
@@ -1074,7 +1079,7 @@ impl GraphBackend for RowGroupStore {
     /// more (see `account`). A delete is never refused: its part loads and
     /// its retry take what it needs past the limit, after asking for room.
     fn apply(&self, op: &DataOp, writer: Writer) -> Result<Applied, ApplyError> {
-        let room = match op {
+        let room = || match op {
             DataOp::DeleteNode { .. } | DataOp::DeleteEdge { .. } => Room::Forced,
             _ => Room::of(writer),
         };
@@ -1102,9 +1107,10 @@ impl GraphBackend for RowGroupStore {
                 check_bulk_row(op, writer)?;
             }
         }
-        self.with_parts(Room::of(writer), || {
-            self.with_room(Room::Refusable, |_| self.apply_chunk_once(ops, writer))
-        })?;
+        self.with_parts(
+            || Room::of(writer),
+            || self.with_room(|| Room::Refusable, |_| self.apply_chunk_once(ops, writer)),
+        )?;
         if ops.iter().any(DataOp::holds_point) {
             self.mark_points();
         }
@@ -1238,7 +1244,7 @@ impl RowGroupStore {
     ) -> Result<(), ApplyError> {
         let pending = pending_stamp(transaction)?;
         let entries: Vec<&Change> = entries.collect();
-        self.with_parts(Room::Forced, || self.undo_once(pending, &entries))
+        self.with_parts(|| Room::Forced, || self.undo_once(pending, &entries))
     }
 
     /// Undoes `entries` once, or names a part on file and changes nothing.
@@ -1283,18 +1289,19 @@ impl Inner {
         &mut self,
         entity: Entity,
     ) -> Result<(&mut Columns, usize, u64, &mut Marks), ApplyError> {
+        // Commit and undo call it on rows their transaction wrote: `Missing` is a corrupt store.
         match entity {
             Entity::Node(id) => {
-                let (group, row) = self
-                    .node_mut(id.as_u64())?
-                    .ok_or(ApplyError::Missing(entity))?;
+                let Some((group, row)) = self.node_mut(id.as_u64())? else {
+                    return Err(ApplyError::Missing(entity));
+                };
                 let created = group.version(row)?.created;
                 Ok((&mut group.columns, row, created, &mut group.marks))
             }
             Entity::Edge(id) => {
-                let (group, row) = self
-                    .edge_mut(id.as_u64())?
-                    .ok_or(ApplyError::Missing(entity))?;
+                let Some((group, row)) = self.edge_mut(id.as_u64())? else {
+                    return Err(ApplyError::Missing(entity));
+                };
                 let created = group.version(row)?.created;
                 Ok((&mut group.columns, row, created, &mut group.marks))
             }
@@ -1407,9 +1414,9 @@ impl Inner {
                 label_id
             }
         };
-        let (group, row) = self
-            .node_mut(raw)?
-            .ok_or(ApplyError::Missing(Entity::Node(id)))?;
+        let Some((group, row)) = self.node_mut(raw)? else {
+            return Err(ApplyError::Missing(Entity::Node(id)));
+        };
         let version = match mode.keeps(created) {
             Some((stamp, snapshot)) => {
                 let labels = &group.labels;
@@ -1706,9 +1713,10 @@ impl Inner {
             ) => {
                 let entity = Entity::Node(*id);
                 let label_ids = self.known_label_ids(labels)?;
-                let (group, row) = self
-                    .node_mut(id.as_u64())?
-                    .ok_or(ApplyError::Missing(entity))?;
+                // Undo runs newest first, so a node the transaction created is still here.
+                let Some((group, row)) = self.node_mut(id.as_u64())? else {
+                    return Err(ApplyError::Missing(entity));
+                };
                 // A replaced version keeps its node: the before-image is
                 // the transaction's own labels. A created one gives back
                 // what its node kept, unless the transaction created the
@@ -1843,16 +1851,19 @@ mod tests {
         refusals: usize,
     ) -> (Result<(), ApplyError>, Vec<Room>) {
         let admissions = RefCell::new(Vec::new());
-        let result = store.with_room(retry, |admission| {
-            let mut seen = admissions.borrow_mut();
-            assert!(seen.len() < 2, "a third try of one write");
-            seen.push(admission);
-            if seen.len() <= refusals {
-                Err(ApplyError::Memory(needed))
-            } else {
-                Ok(())
-            }
-        });
+        let result = store.with_room(
+            || retry,
+            |admission| {
+                let mut seen = admissions.borrow_mut();
+                assert!(seen.len() < 2, "a third try of one write");
+                seen.push(admission);
+                if seen.len() <= refusals {
+                    Err(ApplyError::Memory(needed))
+                } else {
+                    Ok(())
+                }
+            },
+        );
         (result, admissions.into_inner())
     }
 

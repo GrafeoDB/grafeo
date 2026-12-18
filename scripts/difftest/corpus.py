@@ -1070,6 +1070,11 @@ case("K40", "MATCH (a:N) WHERE a.i < 3 MATCH (b:N) WHERE b.i >= 4990 RETURN a.i 
 case("K41", "MATCH (a:N) WHERE a.i < 1 MATCH (b:N) RETURN count(*) AS n, sum(b.i) AS s", fixture="chain")
 case("K42", "MATCH ()-[r:NEXT]->() WHERE r.k < 3 MATCH (b:N) WHERE b.i < 2 RETURN r.k AS k, r.i AS ri, b.i AS i", fixture="chain")
 case("K43", "MATCH ()-[r:NEXT]->() WHERE r.k < 2100 MATCH (b:N {i: 7}) RETURN count(r.k) AS n, sum(r.k) AS s, count(r.i) AS ri", fixture="chain")
+# A null bound edge, node or edge list matches nothing, and OPTIONAL MATCH keeps its row
+case("K44", "MATCH (a:Person) OPTIONAL MATCH (a)-[r:LIVES_IN]->() MATCH (x)-[r]-(y) RETURN a.name AS a, x.name AS x, y.name AS y")
+case("K45", "MATCH (a:Person) OPTIONAL MATCH (a)-[r:LIVES_IN]->() OPTIONAL MATCH (x)-[r]->(y) RETURN a.name AS a, y.name AS y")
+case("K46", "MATCH (a:Person) OPTIONAL MATCH (a)-[:LIVES_IN]->(c) MATCH (x)-[:LIVES_IN]->(c) RETURN a.name AS a, x.name AS x")
+case("K47", "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS*2]->() MATCH (x)-[r:KNOWS*2]->(y) RETURN a.name AS a, y.name AS y")
 
 # L: ORDER BY across types, NaN and nulls, top-K and percentiles
 for case_id, query, languages, fixture in [

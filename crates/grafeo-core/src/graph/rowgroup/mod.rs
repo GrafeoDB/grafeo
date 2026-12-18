@@ -608,7 +608,7 @@ impl NodeGroup {
 
     /// The row's newest label ids, ascending.
     fn labels_of(&self, row: usize) -> Result<Vec<u32>, Missing> {
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(self.labels.len().min(LABELS_RESERVED));
         for (&label, part) in &self.labels {
             let rows = part
                 .get()
@@ -1177,6 +1177,21 @@ struct Inner {
 /// How often a read loads the same part again before it reports a bug: an
 /// eviction between the load and the read costs one more.
 const READ_RELOADS: u32 = 64;
+
+/// The most label ids a row's label list reserves room for up front: a row
+/// holds few labels, however many its group has, and one with more grows.
+const LABELS_RESERVED: usize = 8;
+
+/// The most values a row's value list reserves room for up front: a row of a
+/// wide, sparse group holds few of its group's columns, and one with more grows.
+const VALUES_RESERVED: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// What a test runs after each load of a read, before the read runs again.
+    static AFTER_READ_LOAD: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// The row groups a bracket holds at most: an op touches three at most (an
 /// edge's row group and its ends'), and the writes of one row or one
@@ -1804,24 +1819,27 @@ impl Inner {
             .collect()
     }
 
-    /// The newest values of a row's columns, sorted by key name.
+    /// The newest values of a row's columns, sorted by key name. Reserves
+    /// nothing: a delete keeps them as its image, counted by capacity.
     fn values(&self, columns: &Columns, row: usize) -> Result<Properties, Missing> {
-        self.named(columns.row(row))
+        self.named(columns.row(row), 0)
     }
 
     /// The values of a row's columns as `read` sees them, sorted by key
     /// name.
     fn values_at(&self, columns: &Columns, row: usize, read: Read) -> Result<Properties, Missing> {
-        self.named(columns.row_at(row, read))
+        self.named(columns.row_at(row, read), VALUES_RESERVED)
     }
 
-    /// Values by key id as values by key name, sorted by it; the first chunk
-    /// on file stops it.
+    /// Values by key id as values by key name, sorted by it, with room for at
+    /// most `room` of them up front; the first chunk on file stops it.
     fn named(
         &self,
         values: impl Iterator<Item = Result<(u32, Value), Missing>>,
+        room: usize,
     ) -> Result<Properties, Missing> {
-        let mut named = Properties::new();
+        let room = values.size_hint().1.unwrap_or(0).min(room);
+        let mut named = Properties::with_capacity(room);
         for found in values {
             let (key, value) = found?;
             if let Some(name) = self.keys.get_name(key) {
@@ -2151,6 +2169,12 @@ impl RowGroupStore {
                 )));
             }
             self.load(missing, part_load::Room::Forced)?;
+            #[cfg(test)]
+            AFTER_READ_LOAD.with_borrow_mut(|hook| {
+                if let Some(hook) = hook {
+                    hook();
+                }
+            });
             let next = read(&self.inner.read());
             missing = match next {
                 Ok(value) => return Ok(value),
@@ -2334,6 +2358,53 @@ impl RowGroupStore {
 #[cfg(test)]
 mod tests {
     use super::{ABSENT, PENDING, Read, RowVersion, locate};
+
+    /// A node read in a wide, sparse group reserves room for a few values and labels, not one
+    /// per key or label of the group.
+    #[test]
+    fn a_read_in_a_wide_sparse_group_reserves_a_few_entries() {
+        use grafeo_common::types::{PropertyKey, Value};
+
+        let store = super::RowGroupStore::new();
+        for i in 0..1_000_i64 {
+            store.create_node_with_props(
+                &[format!("Label{}", i % 100).as_str()],
+                &[(PropertyKey::new(format!("key{i}")), Value::Int64(i))],
+            );
+        }
+        let mia = store.create_node_with_props(
+            &["Person"],
+            &[
+                (PropertyKey::new("name"), Value::from("Mia")),
+                (PropertyKey::new("age"), Value::Int64(3)),
+            ],
+        );
+        let inner = store.inner.read();
+        let (group, row) = inner.node(mia.as_u64()).unwrap().unwrap();
+        assert!(group.labels.len() > 100, "the group has many labels");
+        let values = inner
+            .values_at(&group.columns, row, super::Read::At(u64::MAX))
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values.capacity() < 100,
+            "{} values reserved for 2 of 1,002 keys",
+            values.capacity()
+        );
+        let image = inner.node_image(mia.as_u64()).unwrap().unwrap();
+        assert!(
+            image.properties.capacity() < 8,
+            "{} values reserved in the image of 2",
+            image.properties.capacity()
+        );
+        let labels = group.labels_of(row).unwrap();
+        assert_eq!(labels.len(), 1);
+        assert!(
+            labels.capacity() < 50,
+            "{} labels reserved for 1 of 101",
+            labels.capacity()
+        );
+    }
 
     /// A row `collect` takes out leaves no label, value or adjacency entry
     /// in its row group, nor does its edge.

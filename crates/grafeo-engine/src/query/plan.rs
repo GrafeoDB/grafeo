@@ -12,9 +12,7 @@ use grafeo_common::types::Value;
 use crate::auth::ExternalAccess;
 pub use grafeo_core::execution::operators::BuiltinFunction;
 
-#[cfg(any(feature = "sparql", feature = "triple-store"))]
 mod always_bound;
-#[cfg(any(feature = "sparql", feature = "triple-store"))]
 pub(crate) use always_bound::always_bound;
 
 pub(crate) mod subqueries;

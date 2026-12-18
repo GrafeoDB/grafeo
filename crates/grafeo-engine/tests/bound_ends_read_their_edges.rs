@@ -221,7 +221,7 @@ fn cases() -> Vec<Case> {
             rest: "MATCH (p:Person)-[:LIVES_IN]->(x)",
             count: half,
             edges: half,
-            scans_today: true,
+            scans_today: false,
         },
         Case {
             name: "edge after an OPTIONAL MATCH and a sort",

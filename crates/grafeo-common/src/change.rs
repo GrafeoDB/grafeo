@@ -275,6 +275,7 @@ impl DataOp {
     /// Whether a value the op writes is or holds a point (see
     /// [`Value::holds_point`]).
     #[must_use]
+    #[inline]
     pub fn holds_point(&self) -> bool {
         match self {
             Self::CreateNode { properties, .. } | Self::CreateEdge { properties, .. } => {

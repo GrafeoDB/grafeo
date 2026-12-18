@@ -23,7 +23,8 @@ pub struct EagerOperator {
     /// What it holds under the statement's memory, captured at construction
     /// (see [`capture`](crate::execution::memory::capture)); it counts nothing
     /// outside a budgeted statement. It cannot spill: past the query memory limit or the
-    /// memory limit it fails with `GRAFEO-S001`.
+    /// memory limit it fails with `GRAFEO-S001`, except a delete's (see
+    /// [`forced`](Self::forced)), which passes the memory limit.
     memory: crate::execution::memory::OperatorMemory,
 }
 
@@ -34,6 +35,16 @@ impl EagerOperator {
             input,
             chunks: None,
             memory: crate::execution::memory::capture(),
+        }
+    }
+
+    /// Creates an eager operator over `input`, the rows of a delete: they bind at the query
+    /// memory limit and pass the memory limit, so a full database can still delete (#450).
+    pub fn forced(input: Box<dyn Operator>) -> Self {
+        Self {
+            input,
+            chunks: None,
+            memory: crate::execution::memory::capture().forced(),
         }
     }
 }

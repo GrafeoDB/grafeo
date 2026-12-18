@@ -2954,7 +2954,8 @@ fn run_order<'a>(
 
 /// Of the conjuncts of `predicate` in the order they run: `Some(true)` at a written check (see
 /// [`is_written_check`](crate::query::optimizer::is_written_check)) before the first that
-/// `is_key`, `Some(false)` at that key, `None` past both.
+/// `is_key`, `Some(false)` at that key, `None` past both. A union of label checks is the
+/// pattern's shape here, as one label check is.
 fn written_before_key(
     predicate: &LogicalExpression,
     is_key: &impl Fn(&LogicalExpression) -> bool,
@@ -2966,7 +2967,24 @@ fn written_before_key(
             right,
         } => written_before_key(left, is_key).or_else(|| written_before_key(right, is_key)),
         conjunct if is_key(conjunct) => Some(false),
+        conjunct if label_union_variable(conjunct).is_some() => None,
         conjunct => crate::query::optimizer::is_written_check(conjunct).then_some(true),
+    }
+}
+
+/// The variable whose labels `expression` checks, when it is label checks of that one variable
+/// joined by `OR` (`(p:Person|Member)`), or one such check.
+fn label_union_variable(expression: &LogicalExpression) -> Option<&str> {
+    match expression {
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => {
+            let variable = label_union_variable(left)?;
+            (label_union_variable(right)? == variable).then_some(variable)
+        }
+        check => super::scan::label_checked(check).map(|(variable, _)| variable),
     }
 }
 
@@ -3109,4 +3127,98 @@ pub(super) struct RangeBounds {
     pub(super) min_inclusive: bool,
     /// Whether the upper bound is included.
     pub(super) max_inclusive: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_label(variable: &str, label: &str) -> LogicalExpression {
+        LogicalExpression::FunctionCall {
+            callee: Callee::named("hasLabel"),
+            name: "hasLabel".to_string(),
+            args: vec![
+                LogicalExpression::Variable(variable.to_string()),
+                LogicalExpression::Literal(Value::String(label.into())),
+            ],
+            distinct: false,
+        }
+    }
+
+    fn id_is(variable: &str, id: i64) -> LogicalExpression {
+        LogicalExpression::Binary {
+            left: Box::new(LogicalExpression::Property {
+                variable: variable.to_string(),
+                property: "id".to_string(),
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(LogicalExpression::Literal(Value::Int64(id))),
+        }
+    }
+
+    fn joined(
+        left: LogicalExpression,
+        op: BinaryOp,
+        right: LogicalExpression,
+    ) -> LogicalExpression {
+        LogicalExpression::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        }
+    }
+
+    /// `p:Person OR p:Member OR p:Guest`, as a pattern's label union plans.
+    fn union_of_p() -> LogicalExpression {
+        joined(
+            joined(
+                has_label("p", "Person"),
+                BinaryOp::Or,
+                has_label("p", "Member"),
+            ),
+            BinaryOp::Or,
+            has_label("p", "Guest"),
+        )
+    }
+
+    #[test]
+    fn a_union_of_label_checks_of_one_variable_is_the_shape() {
+        assert_eq!(label_union_variable(&union_of_p()), Some("p"));
+        assert_eq!(label_union_variable(&has_label("p", "Person")), Some("p"));
+    }
+
+    #[test]
+    fn a_mixed_or_a_second_variable_or_a_property_is_written() {
+        let mixed = joined(has_label("p", "Person"), BinaryOp::Or, id_is("p", 3));
+        let two_variables = joined(
+            has_label("p", "Person"),
+            BinaryOp::Or,
+            has_label("q", "Member"),
+        );
+        let both = joined(
+            has_label("p", "Person"),
+            BinaryOp::And,
+            has_label("p", "Member"),
+        );
+        for expression in [mixed, two_variables, both, id_is("p", 3)] {
+            assert_eq!(label_union_variable(&expression), None, "{expression:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_after_a_label_union_comes_first_and_after_a_mixed_or_does_not() {
+        // The key is `p.id = 3`; the mixed OR holds `p.id = 5`.
+        let is_key = |conjunct: &LogicalExpression| {
+            matches!(
+                conjunct,
+                LogicalExpression::Binary { right, .. }
+                    if matches!(right.as_ref(), LogicalExpression::Literal(Value::Int64(3)))
+            )
+        };
+        let after_union = joined(union_of_p(), BinaryOp::And, id_is("p", 3));
+        assert_eq!(written_before_key(&after_union, &is_key), Some(false));
+        let mixed = joined(has_label("p", "Person"), BinaryOp::Or, id_is("p", 5));
+        let after_mixed = joined(mixed, BinaryOp::And, id_is("p", 3));
+        assert_eq!(written_before_key(&after_mixed, &is_key), Some(true));
+    }
 }

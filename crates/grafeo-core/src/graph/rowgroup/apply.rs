@@ -732,7 +732,12 @@ fn refuse_the_largest_id(op: &DataOp) -> Result<(), ApplyError> {
 impl RowGroupStore {
     /// Applies `op` as `writer` once: admitted first (a refusal changes
     /// nothing), counted, and the account settled after.
-    fn apply_once(&self, op: &DataOp, writer: Writer) -> Result<Attempt<Applied>, ApplyError> {
+    fn apply_once(
+        &self,
+        op: &DataOp,
+        writer: Writer,
+        admission: Room,
+    ) -> Result<Attempt<Applied>, ApplyError> {
         let mode = Mode::of(writer, self.keeps_history())?;
         self.refuse_if_dropped()?;
         refuse_the_largest_id(op)?;
@@ -750,7 +755,7 @@ impl RowGroupStore {
                 let indexes = inner.may_grow_indexes(op);
                 inner
                     .account
-                    .admit(payload, thaw, indexes)
+                    .admit(payload, thaw, indexes, admission)
                     .map_err(|Needed(bytes)| ApplyError::Memory(bytes))?;
             }
             // Counted when the bracket closes: at the commit or the rollback
@@ -834,7 +839,7 @@ impl RowGroupStore {
                 let (payload, thaw, indexes) = inner.chunk_admission(ops);
                 inner
                     .account
-                    .admit(payload, thaw, indexes)
+                    .admit(payload, thaw, indexes, Room::Refusable)
                     .map_err(|Needed(bytes)| ApplyError::Memory(bytes))?;
             }
             let inner = &mut *inner;
@@ -924,19 +929,24 @@ impl RowGroupStore {
             })
     }
 
-    /// Runs `attempt`; when the memory limit refuses it before any change,
-    /// frees what it can outside the store's lock and runs it once more
-    /// (see `account`).
-    fn with_room<T>(&self, attempt: impl Fn() -> Result<T, ApplyError>) -> Result<T, ApplyError> {
-        match attempt() {
+    /// Runs `attempt` with a refusable admission; when the memory limit
+    /// refuses it before any change, frees what it can outside the store's
+    /// lock and runs it once more, with `retry`'s admission: refusable, or
+    /// forced for a delete, which the limit never refuses (see `account`).
+    fn with_room<T>(
+        &self,
+        retry: Room,
+        attempt: impl Fn(Room) -> Result<T, ApplyError>,
+    ) -> Result<T, ApplyError> {
+        match attempt(Room::Refusable) {
             Err(ApplyError::Memory(needed)) => {
                 let Some(manager) = self.memory_manager() else {
                     return Err(ApplyError::Memory(needed));
                 };
-                if !manager.make_room(needed) {
+                if !manager.make_room(needed) && retry == Room::Refusable {
                     return Err(memory_refused(manager, needed));
                 }
-                match attempt() {
+                match attempt(retry) {
                     Err(ApplyError::Memory(needed)) => Err(memory_refused(manager, needed)),
                     applied => applied,
                 }
@@ -983,10 +993,15 @@ impl GraphBackend for RowGroupStore {
 
     /// Applies `op` once; when the memory limit refuses it before any
     /// change, frees what it can outside the store's lock and applies it once
-    /// more (see `account`).
+    /// more (see `account`). A delete is never refused: its part loads and
+    /// its retry take what it needs past the limit, after asking for room.
     fn apply(&self, op: &DataOp, writer: Writer) -> Result<Applied, ApplyError> {
-        let applied = self.with_parts(Room::of(writer), || {
-            self.with_room(|| self.apply_once(op, writer))
+        let room = match op {
+            DataOp::DeleteNode { .. } | DataOp::DeleteEdge { .. } => Room::Forced,
+            _ => Room::of(writer),
+        };
+        let applied = self.with_parts(room, || {
+            self.with_room(room, |admission| self.apply_once(op, writer, admission))
         })?;
         if op.holds_point() {
             self.mark_points();
@@ -1008,7 +1023,7 @@ impl GraphBackend for RowGroupStore {
             }
         }
         self.with_parts(Room::of(writer), || {
-            self.with_room(|| self.apply_chunk_once(ops, writer))
+            self.with_room(Room::Refusable, |_| self.apply_chunk_once(ops, writer))
         })?;
         if ops.iter().any(DataOp::holds_point) {
             self.mark_points();

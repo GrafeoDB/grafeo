@@ -203,7 +203,7 @@ impl super::Planner {
         let (input_op, columns) = if at_the_end {
             self.plan_operator(&delete.input)?
         } else {
-            self.plan_write_input(&delete.input)?
+            self.plan_write_input_with(&delete.input, self.eager_step())?
         };
         let deleted = delete
             .variables
@@ -224,6 +224,9 @@ impl super::Planner {
         );
         if at_the_end {
             operator = operator.deleting_at_the_end();
+        }
+        if !self.only_deletes() {
+            operator = operator.refusing_past_the_limit();
         }
         Ok((Box::new(operator), columns))
     }
@@ -1867,7 +1870,26 @@ impl super::Planner {
         eager: &crate::query::plan::EagerOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (op, columns) = self.plan_operator(&eager.input)?;
-        Ok((Box::new(EagerOperator::new(op)), columns))
+        Ok((Box::new(self.eager_step()(op)), columns))
+    }
+
+    /// Whether every write of the statement being planned is a delete (see
+    /// [`writes_only_deletes`](super::value_join::writes_only_deletes)).
+    fn only_deletes(&self) -> bool {
+        self.statement_writes
+            .get()
+            .is_some_and(|writes| writes.only_deletes)
+    }
+
+    /// The step that reads a write's input whole: in a statement made only of
+    /// deletes its rows pass the memory limit, so a full database can still
+    /// delete (#450); otherwise they are refused past it.
+    fn eager_step(&self) -> fn(Box<dyn Operator>) -> EagerOperator {
+        if self.only_deletes() {
+            EagerOperator::forced
+        } else {
+            EagerOperator::new
+        }
     }
 
     /// Plans `input`, the input of a write (a `CREATE`, `SET`, `REMOVE`,
@@ -1883,8 +1905,19 @@ impl super::Planner {
         &self,
         input: &LogicalOperator,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        self.plan_write_input_with(input, EagerOperator::new)
+    }
+
+    /// Plans `input` as [`plan_write_input`](Self::plan_write_input) does,
+    /// reading it whole with the step `eager` builds: a delete's passes the
+    /// memory limit ([`EagerOperator::forced`]).
+    fn plan_write_input_with(
+        &self,
+        input: &LogicalOperator,
+        eager: fn(Box<dyn Operator>) -> EagerOperator,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (op, columns) = self.plan_operator(input)?;
-        let op = read_before_writing(op, input);
+        let op = read_before_writing(op, input, eager);
         Ok(if writes_row_by_row(input) {
             (op, columns)
         } else {
@@ -1917,12 +1950,16 @@ fn writes_row_by_row(op: &LogicalOperator) -> bool {
 /// [`read_in_one_pass`](super::after_write::read_in_one_pass)): a join, an
 /// expand or a lookup per row would otherwise see the rows the write
 /// already changed, created or deleted, and match them again or not at all
-/// (#677).
-fn read_before_writing(op: Box<dyn Operator>, input: &LogicalOperator) -> Box<dyn Operator> {
+/// (#677). The step `eager` builds reads it whole.
+fn read_before_writing(
+    op: Box<dyn Operator>,
+    input: &LogicalOperator,
+    eager: fn(Box<dyn Operator>) -> EagerOperator,
+) -> Box<dyn Operator> {
     if super::after_write::read_in_one_pass(input) {
         op
     } else {
-        Box::new(EagerOperator::new(op))
+        Box::new(eager(op))
     }
 }
 

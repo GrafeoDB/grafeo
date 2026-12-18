@@ -1120,7 +1120,9 @@ pub struct DeleteOperator {
     /// Its rows, once it read them all and deleted what they name.
     rows: Option<VecDeque<DataChunk>>,
     /// What those rows and the deletes they name hold under the statement's
-    /// memory (see [`capture`](crate::execution::memory::capture)).
+    /// memory (see [`capture`](crate::execution::memory::capture)): bound at
+    /// the query memory limit, past the memory limit, so a full database can
+    /// still delete (#450), unless [`refusing_past_the_limit`](Self::refusing_past_the_limit).
     memory: crate::execution::memory::OperatorMemory,
 }
 
@@ -1141,7 +1143,7 @@ impl DeleteOperator {
             detach,
             at_the_end: false,
             rows: None,
-            memory: crate::execution::memory::capture(),
+            memory: crate::execution::memory::capture().forced(),
         }
     }
 
@@ -1151,6 +1153,14 @@ impl DeleteOperator {
     #[must_use]
     pub fn deleting_at_the_end(mut self) -> Self {
         self.at_the_end = true;
+        self
+    }
+
+    /// Counts its rows under the memory limit, refused past it: the delete of
+    /// a statement that also writes otherwise (#450).
+    #[must_use]
+    pub fn refusing_past_the_limit(mut self) -> Self {
+        self.memory = crate::execution::memory::capture();
         self
     }
 

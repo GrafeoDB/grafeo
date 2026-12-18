@@ -1110,9 +1110,6 @@ struct Lookup {
     /// The hint `EXPLAIN` shows for the route (another equality written first may be the key it
     /// reads).
     hint: &'static str,
-    /// Whether a key written first raises as the scan does; the read of indexes and remainder
-    /// lets that error disappear.
-    raises_first: bool,
 }
 
 const PEOPLE: &str = "SELECT * FROM GRAPH_TABLE (MATCH (p:Person) WHERE {} COLUMNS (p.n AS n))";
@@ -1124,7 +1121,6 @@ const LOOKUPS: [Lookup; 7] = [
         shape: PEOPLE,
         key: "p.id = 3",
         hint: "[key column:",
-        raises_first: true,
     },
     Lookup {
         name: "key column of a list",
@@ -1132,7 +1128,6 @@ const LOOKUPS: [Lookup; 7] = [
         shape: PEOPLE,
         key: "p.id IN [3]",
         hint: "[key column:",
-        raises_first: true,
     },
     Lookup {
         name: "index",
@@ -1140,7 +1135,6 @@ const LOOKUPS: [Lookup; 7] = [
         shape: PEOPLE,
         key: "p.id = 3",
         hint: "[index:",
-        raises_first: true,
     },
     Lookup {
         name: "index of a list",
@@ -1148,7 +1142,6 @@ const LOOKUPS: [Lookup; 7] = [
         shape: PEOPLE,
         key: "p.id IN [3]",
         hint: "[index:",
-        raises_first: true,
     },
     Lookup {
         name: "indexes and remainder",
@@ -1156,7 +1149,6 @@ const LOOKUPS: [Lookup; 7] = [
         shape: "SELECT * FROM GRAPH_TABLE (MATCH (p:Person|Member) WHERE {} COLUMNS (p.n AS n))",
         key: "p.id = 3",
         hint: "[indexes and remainder:",
-        raises_first: false,
     },
     Lookup {
         name: "expand to key",
@@ -1165,7 +1157,6 @@ const LOOKUPS: [Lookup; 7] = [
                 COLUMNS (p.n AS n))",
         key: "p.id = 3",
         hint: "[expand to key:",
-        raises_first: true,
     },
     Lookup {
         name: "seek",
@@ -1174,7 +1165,6 @@ const LOOKUPS: [Lookup; 7] = [
                 WHERE {} COLUMNS (p.n AS n, b.n AS b))",
         key: "p.id = b.n",
         hint: "[index:",
-        raises_first: true,
     },
 ];
 
@@ -1198,10 +1188,13 @@ const CHECKS_BESIDE_THE_KEY: [(&str, bool); 4] = [
     ("10 / p.n > 0", true),
     ("p.s > 0", true),
     (ANOTHER_EQUALITY, true),
-    ("false IS NOT NULL", false),
+    (ALWAYS_TRUE, false),
 ];
 
 const ANOTHER_EQUALITY: &str = "p.s = 1";
+
+/// The check beside the key that reads no variable, and holds everywhere.
+const ALWAYS_TRUE: &str = "false IS NOT NULL";
 
 /// A written check before the key on the same node runs first in the written plan: where it drops
 /// the odd person, every route answers the written rows, never the key's 22G04; where it keeps
@@ -1251,7 +1244,7 @@ fn a_check_written_before_the_key_runs_before_its_lookup() {
 /// one before it.
 #[test]
 fn a_key_written_first_still_raises_on_every_lookup() {
-    for lookup in LOOKUPS.iter().filter(|lookup| lookup.raises_first) {
+    for lookup in LOOKUPS {
         let db = keyed(lookup.indexed);
         // Another equality after the key may be the key read instead: an index declines on two
         // kinds, and an equality outranks a list.
@@ -1263,18 +1256,76 @@ fn a_key_written_first_still_raises_on_every_lookup() {
         );
         for condition in conditions {
             let query = lookup.statement(&db, &condition);
+            let written = run(
+                &with_rules(&db, PlannerRules::plain()),
+                Language::Sql,
+                &query,
+            );
+            assert_eq!(
+                written,
+                Err(NOT_COMPARABLE.to_string()),
+                "{}, plain: {query}",
+                lookup.name
+            );
+            // The planner places a condition that reads no variable first on the label-union
+            // shape, so it comes before the key there and the error may only disappear.
+            let first_there = lookup.shape.contains('|') && condition.ends_with(ALWAYS_TRUE);
             for (route, session) in [
                 ("all rules", db.session()),
                 ("no early checks", without(&db, PlannerRule::EarlyChecks)),
-                ("plain", with_rules(&db, PlannerRules::plain())),
             ] {
-                assert_eq!(
-                    run(&session, Language::Sql, &query),
-                    Err(NOT_COMPARABLE.to_string()),
-                    "{}, {route}: {query}",
-                    lookup.name
-                );
+                let on = run(&session, Language::Sql, &query);
+                if first_there {
+                    assert!(
+                        no_error_appears(&on, &written),
+                        "{}, {route}: {query}\n  on {on:?}",
+                        lookup.name
+                    );
+                } else {
+                    assert_eq!(on, written, "{}, {route}: {query}", lookup.name);
+                }
             }
+        }
+    }
+}
+
+/// [`keyed`], but with the one odd `id` on a node no pattern reads: Vincent's `id` is an integer,
+/// and `(:Other {id: 'x'})` is outside every pattern, the label union included.
+fn keyed_apart(indexed: bool) -> GrafeoDB {
+    let db = keyed(indexed);
+    db.execute("MATCH (p:Person {n: 100}) SET p.id = 9")
+        .unwrap();
+    db.execute("INSERT (:Other {id: 'x', n: 1, s: 1})").unwrap();
+    db
+}
+
+/// With the key first and the only odd `id` on a node outside the pattern, every route answers
+/// the written plan's rows: a lookup that checks kinds meets only the nodes the pattern reads.
+#[test]
+fn a_key_written_first_raises_on_no_node_outside_the_pattern() {
+    for lookup in LOOKUPS {
+        let db = keyed_apart(lookup.indexed);
+        let query = lookup.statement(&db, lookup.key);
+        let written = run(
+            &with_rules(&db, PlannerRules::plain()),
+            Language::Sql,
+            &query,
+        );
+        assert!(
+            written.is_ok(),
+            "{}: the written plan answers: {written:?}",
+            lookup.name
+        );
+        for (route, session) in [
+            ("all rules", db.session()),
+            ("no early checks", without(&db, PlannerRule::EarlyChecks)),
+        ] {
+            assert_eq!(
+                run(&session, Language::Sql, &query),
+                written,
+                "{}, {route}: {query}",
+                lookup.name
+            );
         }
     }
 }

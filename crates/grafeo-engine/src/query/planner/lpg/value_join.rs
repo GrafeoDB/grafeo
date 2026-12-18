@@ -67,6 +67,8 @@ pub(crate) struct StatementWrites {
     /// Whether a write of it sees what its own earlier rows wrote while it
     /// runs (see [`writes_per_row`]).
     pub per_row: bool,
+    /// Whether every write of it is a delete (see [`writes_only_deletes`]).
+    pub only_deletes: bool,
 }
 
 /// How the statement being planned writes, from its root: the operator
@@ -82,9 +84,11 @@ impl<'a> StatementScope<'a> {
         if writes.get().is_some() {
             return Self(None);
         }
+        let mutates = op.has_mutations();
         writes.set(Some(StatementWrites {
-            writes: op.has_mutations(),
+            writes: mutates,
             per_row: writes_per_row(op),
+            only_deletes: mutates && writes_only_deletes(op),
         }));
         Self(Some(writes))
     }
@@ -126,6 +130,29 @@ pub(crate) fn writes_per_row(op: &LogicalOperator) -> bool {
         LogicalOperator::CallProcedure(call) => call.writes(),
         other => other.children().into_iter().any(writes_per_row),
     }
+}
+
+/// Whether every write of the statement `op` is a delete, above, below and
+/// in its subqueries: then the rows its deletes read pass the memory limit
+/// (#450). A write of another kind, or one this does not name, is not.
+pub(crate) fn writes_only_deletes(op: &LogicalOperator) -> bool {
+    if let LogicalOperator::Delete(delete) = op {
+        return writes_only_deletes(&delete.input);
+    }
+    let children = op.children();
+    let writes_itself = matches!(
+        op,
+        LogicalOperator::CreateNode(_)
+            | LogicalOperator::CreateEdge(_)
+            | LogicalOperator::Create(_)
+            | LogicalOperator::SetProperty(_)
+            | LogicalOperator::AddLabel(_)
+            | LogicalOperator::RemoveLabel(_)
+            | LogicalOperator::Merge(_)
+            | LogicalOperator::MergeRelationship(_)
+    ) || (op.has_mutations()
+        && !children.iter().any(|child| child.has_mutations()));
+    !writes_itself && children.into_iter().all(writes_only_deletes)
 }
 
 impl Drop for StatementScope<'_> {
@@ -473,11 +500,68 @@ mod tests {
 
     use grafeo_common::types::{Date, Duration, PropertyKey, Time, Value, ZonedDatetime};
 
-    use super::{ENABLED, value_join};
+    use super::{ENABLED, value_join, writes_only_deletes};
     use crate::GrafeoDB;
     use crate::query::plan::{
-        BinaryOp, CreateNodeOp, FilterOp, LogicalExpression, LogicalOperator, NodeScanOp,
+        ApplyOp, BinaryOp, CallProcedureOp, CreateNodeOp, DeleteOp, FilterOp, LogicalExpression,
+        LogicalOperator, NodeScanOp, SetPropertyOp,
     };
+
+    fn scan(variable: &str) -> LogicalOperator {
+        LogicalOperator::NodeScan(NodeScanOp {
+            variable: variable.to_string(),
+            label: None,
+            input: None,
+        })
+    }
+
+    fn delete(input: LogicalOperator) -> LogicalOperator {
+        LogicalOperator::Delete(DeleteOp {
+            variables: vec!["n".to_string()],
+            detach: true,
+            input: Box::new(input),
+        })
+    }
+
+    /// Only a statement whose every write is a delete counts as one, with a write the list does
+    /// not name (a procedure that writes) and a write in a subquery or above the delete
+    /// counting against it (#450).
+    #[test]
+    fn only_a_statement_of_deletes_writes_only_deletes() {
+        assert!(writes_only_deletes(&delete(scan("n"))));
+        let load = LogicalOperator::CallProcedure(CallProcedureOp {
+            name: vec!["grafeo".to_string(), "load_nodes_csv".to_string()],
+            arguments: vec![],
+            yield_items: None,
+        });
+        assert!(
+            !writes_only_deletes(&delete(load)),
+            "a procedure that writes"
+        );
+        let create = LogicalOperator::Apply(ApplyOp {
+            input: Box::new(scan("n")),
+            subplan: Box::new(LogicalOperator::CreateNode(CreateNodeOp {
+                variable: "t".to_string(),
+                labels: vec!["Tmp".to_string()],
+                properties: vec![],
+                input: None,
+            })),
+            shared_variables: vec!["n".to_string()],
+            optional: false,
+            unit: true,
+        });
+        assert!(
+            !writes_only_deletes(&delete(create)),
+            "a write in a subquery"
+        );
+        let set = LogicalOperator::SetProperty(SetPropertyOp {
+            variable: "m".to_string(),
+            properties: vec![("x".to_string(), LogicalExpression::Literal(Value::Int64(1)))],
+            replace: false,
+            input: Box::new(delete(scan("n"))),
+        });
+        assert!(!writes_only_deletes(&set), "a write above the delete");
+    }
 
     fn property(variable: &str, name: &str) -> LogicalExpression {
         LogicalExpression::Property {

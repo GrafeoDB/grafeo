@@ -523,6 +523,33 @@ fn a_write_whose_load_is_refused_changes_nothing() {
     );
 }
 
+/// A delete whose parts are on file loads them past a limit full to the last byte and commits:
+/// a delete is never refused, its loads included (#450).
+#[test]
+fn a_delete_at_the_limit_loads_its_parts_past_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let (db, _full) = at_the_limit(&path);
+    let manager = db.buffer_manager();
+    let rest = manager.hard_limit().saturating_sub(manager.allocated());
+    let _rest = manager.reserve_forced(rest, MemoryRegion::ExecutionBuffers);
+    let store = db.store().unwrap();
+    store.drop_clean_parts();
+    let refused = store.residency_counts().loads_refused;
+    db.execute("MATCH (c:City {id: 40000}) DETACH DELETE c")
+        .expect("the delete passes the limit");
+    assert_eq!(
+        store.residency_counts().loads_refused,
+        refused,
+        "no load of the delete was refused"
+    );
+    assert_eq!(
+        rows(&db, "MATCH (c:City {id: 40000}) RETURN count(c) AS n"),
+        format!("{:?}", [[Value::Int64(0)]]),
+        "the city is deleted"
+    );
+}
+
 /// A write past the limit after the parts were dropped (rows it adds, not a load) fails with
 /// `GRAFEO-S001` and changes nothing.
 #[test]

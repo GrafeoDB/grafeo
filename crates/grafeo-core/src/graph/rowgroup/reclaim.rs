@@ -330,6 +330,13 @@ impl NodeGroup {
         self.dead.get(row) || self.parked.get(row)
     }
 
+    /// Whether `row` is taken: it exists in some version, or waits. A create
+    /// of it is refused (ids are never given twice, so no create reaches
+    /// one; a broken id counter would write over it).
+    pub(super) fn taken(&self, row: usize) -> Result<bool, Missing> {
+        Ok(self.versions()?.exists(row) || self.waits(row))
+    }
+
     /// Whether any row waits.
     pub(super) fn has_waiting(&self) -> bool {
         !self.dead.is_empty() || !self.parked.is_empty()
@@ -403,6 +410,13 @@ impl EdgeGroup {
     /// Whether `row` waits: dead or parked.
     pub(super) fn waits(&self, row: usize) -> bool {
         self.dead.get(row) || self.parked.get(row)
+    }
+
+    /// Whether `row` is taken: it exists in some version, or waits. A create
+    /// of it is refused (ids are never given twice, so no create reaches
+    /// one; a broken id counter would write over it).
+    pub(super) fn taken(&self, row: usize) -> Result<bool, Missing> {
+        Ok(self.versions()?.exists(row) || self.waits(row))
     }
 
     /// Whether any row waits.
@@ -840,21 +854,17 @@ impl Inner {
         Ok((group.versions()?.exists(row) || group.dead.get(row)).then_some((group, row)))
     }
 
-    /// Whether row `raw` of `table` is taken: it exists in some version, or
-    /// waits. A create of it is refused (ids are never given twice, so no
-    /// create reaches one; a broken id counter would write over it).
+    /// Whether row `raw` of `table` is taken (see [`NodeGroup::taken`]).
     pub(super) fn row_taken(&self, table: Table, raw: u64) -> Result<bool, Missing> {
         let (index, row) = super::locate(raw);
-        Ok(match table {
-            Table::Nodes => {
-                self.node(raw)?.is_some()
-                    || self.node_group(index).is_some_and(|group| group.waits(row))
-            }
-            Table::Edges => {
-                self.edge(raw)?.is_some()
-                    || self.edge_group(index).is_some_and(|group| group.waits(row))
-            }
-        })
+        match table {
+            Table::Nodes => self
+                .node_group(index)
+                .map_or(Ok(false), |group| group.taken(row)),
+            Table::Edges => self
+                .edge_group(index)
+                .map_or(Ok(false), |group| group.taken(row)),
+        }
     }
 }
 

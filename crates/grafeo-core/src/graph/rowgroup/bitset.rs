@@ -50,7 +50,10 @@ impl Bitset {
 
     /// Grows to `words` words: doubling up to a vector of rows, then a vector at a time, so a
     /// set regrown after [`shrink`](Self::shrink) holds less than a vector of words past its
-    /// end, where doubling would hold as many as it uses.
+    /// end, where doubling would hold as many as it uses. Out of line: a set grows once per 64
+    /// rows, and inlined it keeps [`set`](Self::set) from inlining into every write.
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self, words: usize) {
         const VECTOR_WORDS: usize = VECTOR_ROWS / 64;
         if words > self.words.capacity() && words > VECTOR_WORDS {

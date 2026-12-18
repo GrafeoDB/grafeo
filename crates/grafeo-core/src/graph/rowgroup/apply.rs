@@ -22,6 +22,8 @@
 //! write (`collect`). A property set to
 //! null removes the property: the store holds no null (#412 decision Q8).
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,7 +36,7 @@ use grafeo_common::types::{ArcStr, EdgeId, EpochId, NodeId, PropertyKey, Transac
 use grafeo_common::utils::error::LimitBound;
 use grafeo_common::utils::hash::FxHashSet;
 
-use super::account::{Line, Needed};
+use super::account::{Line, Needed, StoreAccount};
 use super::checkpoint::Marks;
 use super::column::Columns;
 use super::part_load::Room;
@@ -47,6 +49,7 @@ use super::{
 use crate::graph::apply::{
     Applied, ApplyError, BackendTransaction, GraphBackend, Writer, check_bulk_row, check_chunk,
 };
+use crate::graph::lpg::dictionary::NameDictionary;
 
 /// How a write is applied.
 #[derive(Debug, Clone, Copy)]
@@ -264,30 +267,6 @@ fn refuse_triple(op: &DataOp) -> ApplyError {
 }
 
 impl Inner {
-    /// Label ids for `labels`, ascending without repeats, created as needed.
-    fn label_ids_for(&mut self, labels: &Labels) -> Vec<u32> {
-        let mut grown = 0;
-        let mut ids: Vec<u32> = labels
-            .iter()
-            .map(|label| {
-                let (id, bytes) = self.labels.get_or_create_counted(label);
-                grown += bytes;
-                id
-            })
-            .collect();
-        self.account.grown(Line::Labels, grown);
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
-    /// The id of key `name`, created as needed; a new name is counted.
-    fn key_id_for(&mut self, name: &str) -> u32 {
-        let (id, grown) = self.keys.get_or_create_counted(name);
-        self.account.grown(Line::Keys, grown);
-        id
-    }
-
     /// Moves label id `label`'s count by `delta`, counting what its list grew
     /// by.
     fn count_label(&mut self, label: u32, delta: i64) {
@@ -300,23 +279,6 @@ impl Inner {
     fn count_edge_type(&mut self, edge_type: u32, delta: i64) {
         let grown = self.counts.edge_type(edge_type, delta);
         self.account.grown(Line::EdgeTypes, grown);
-    }
-
-    /// Key ids for `properties`, created as needed; a null is no value
-    /// (#412 decision Q8), so it is left out.
-    fn key_ids_for<'a>(&mut self, properties: &'a Properties) -> Vec<(u32, &'a Value)> {
-        let mut grown = 0;
-        let ids = properties
-            .iter()
-            .filter(|(_, value)| !value.is_null())
-            .map(|(key, value)| {
-                let (id, bytes) = self.keys.get_or_create_counted(key.as_str());
-                grown += bytes;
-                (id, value)
-            })
-            .collect();
-        self.account.grown(Line::Keys, grown);
-        ids
     }
 
     /// The ids of label names the dictionary holds (it forgets none).
@@ -342,16 +304,27 @@ impl Inner {
         mode: Mode,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.row_taken(Table::Nodes, raw)? {
-            return Err(ApplyError::Exists(Entity::Node(id)));
-        }
-        let label_ids = self.label_ids_for(labels);
-        let values = self.key_ids_for(properties);
         let (index, row) = locate(raw);
-        let group = self
-            .nodes
-            .entry(index)
-            .or_insert_with(|| NodeGroup::new(index));
+        let Self {
+            nodes,
+            labels: label_names,
+            keys,
+            account,
+            ..
+        } = &mut *self;
+        // One lookup of the row group for the check and the write; a row is
+        // taken when it exists in some version or waits (`NodeGroup::taken`).
+        let entry = nodes.entry(index);
+        if let Entry::Occupied(group) = &entry {
+            let group = group.get();
+            debug_assert_eq!(group.index, index, "a node group under another key");
+            if group.taken(row)? {
+                return Err(ApplyError::Exists(Entity::Node(id)));
+            }
+        }
+        let label_ids = label_ids_in(label_names, account, labels);
+        let values = key_ids_in(keys, account, properties);
+        let group = entry.or_insert_with(|| NodeGroup::new(index));
         group.versions_mut()?.set_created(row, mode.stamp);
         // Stamped at once, readers see it now: the next checkpoint writes
         // it (a transaction's write is marked when `stamp` commits it).
@@ -359,7 +332,7 @@ impl Inner {
         group.set_labels(row, &label_ids)?;
         for (key, value) in values {
             if group.columns.set(key, row, value)? {
-                self.account.column_made(Table::Nodes, key);
+                account.column_made(Table::Nodes, key);
             }
         }
         if mode.stamped() {
@@ -384,28 +357,44 @@ impl Inner {
         mut chunk: Option<&mut ChunkEntries>,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.row_taken(Table::Edges, raw)? {
-            return Err(ApplyError::Exists(Entity::Edge(id)));
-        }
+        // The ends are looked up first, so the edge's row group is looked up
+        // once; a taken id is still refused before a missing end.
+        let mut missing_end = None;
         for end in [src, dst] {
             if !self.node_visible(end.as_u64(), mode.read)? {
-                return Err(ApplyError::Missing(Entity::Node(end)));
+                missing_end = Some(end);
+                break;
             }
         }
-        let (type_id, grown) = self.edge_types.get_or_create_counted(edge_type);
-        self.account.grown(Line::EdgeTypes, grown);
-        let values = self.key_ids_for(properties);
         let (index, row) = locate(raw);
-        let group = self
-            .edges
-            .entry(index)
-            .or_insert_with(|| EdgeGroup::new(index));
+        let Self {
+            edges,
+            edge_types,
+            keys,
+            account,
+            ..
+        } = &mut *self;
+        let entry = edges.entry(index);
+        if let Entry::Occupied(group) = &entry {
+            let group = group.get();
+            debug_assert_eq!(group.index, index, "an edge group under another key");
+            if group.taken(row)? {
+                return Err(ApplyError::Exists(Entity::Edge(id)));
+            }
+        }
+        if let Some(end) = missing_end {
+            return Err(ApplyError::Missing(Entity::Node(end)));
+        }
+        let (type_id, grown) = edge_types.get_or_create_counted(edge_type);
+        account.grown(Line::EdgeTypes, grown);
+        let values = key_ids_in(keys, account, properties);
+        let group = entry.or_insert_with(|| EdgeGroup::new(index));
         group.versions_mut()?.set_created(row, mode.stamp);
         group.marks.rows |= mode.stamped();
         group.set_ends(row, src.as_u64(), dst.as_u64(), type_id)?;
         for (key, value) in values {
             if group.columns.set(key, row, value)? {
-                self.account.column_made(Table::Edges, key);
+                account.column_made(Table::Edges, key);
             }
         }
         for (node, other, outgoing) in self.kept_ends(src.as_u64(), dst.as_u64()) {
@@ -974,6 +963,95 @@ fn memory_refused(manager: &BufferManager, needed: usize) -> ApplyError {
     ApplyError::Limit(Box::new(manager.refusal(LimitBound::MemoryLimit, needed)))
 }
 
+/// Label ids for `labels` in `dictionary`, ascending without repeats,
+/// created as needed; what the dictionary grew by goes to `account`. Takes
+/// the fields, not the store, so a create can name its labels while it
+/// holds its row group.
+fn label_ids_in(
+    dictionary: &mut NameDictionary,
+    account: &mut StoreAccount,
+    labels: &Labels,
+) -> Vec<u32> {
+    let mut grown = 0;
+    let mut ids: Vec<u32> = labels
+        .iter()
+        .map(|label| {
+            let (id, bytes) = dictionary.get_or_create_counted(label);
+            grown += bytes;
+            id
+        })
+        .collect();
+    account.grown(Line::Labels, grown);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Key ids for `properties` in `dictionary`, created as needed (see
+/// [`label_ids_in`]); a null is no value (#412 decision Q8), so it is left
+/// out.
+fn key_ids_in<'a>(
+    dictionary: &mut NameDictionary,
+    account: &mut StoreAccount,
+    properties: &'a Properties,
+) -> Vec<(u32, &'a Value)> {
+    let mut grown = 0;
+    let ids = properties
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| {
+            let (id, bytes) = dictionary.get_or_create_counted(key.as_str());
+            grown += bytes;
+            (id, value)
+        })
+        .collect();
+    account.grown(Line::Keys, grown);
+    ids
+}
+
+/// The parts of one row group a value write changes: the columns, the row,
+/// the creator's stamp and the checkpoint marks.
+type ValueTarget<'a> = (&'a mut Columns, usize, u64, &'a mut Marks);
+
+/// The columns, the row, the creator's stamp and the checkpoint marks of
+/// the node or edge `read` sees, in one lookup of its row group; `None`
+/// when `read` does not see it. Takes the tables, not the store, so a write
+/// can name its key while it holds them.
+fn seen_columns<'a>(
+    nodes: &'a mut BTreeMap<u64, NodeGroup>,
+    edges: &'a mut BTreeMap<u64, EdgeGroup>,
+    entity: Entity,
+    read: Read,
+) -> Result<Option<ValueTarget<'a>>, ApplyError> {
+    grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
+    match entity {
+        Entity::Node(id) => {
+            let (index, row) = locate(id.as_u64());
+            let Some(group) = nodes.get_mut(&index) else {
+                return Ok(None);
+            };
+            debug_assert_eq!(group.index, index, "a node group under another key");
+            if !group.versions()?.visible(row, read) {
+                return Ok(None);
+            }
+            let created = group.version(row)?.created;
+            Ok(Some((&mut group.columns, row, created, &mut group.marks)))
+        }
+        Entity::Edge(id) => {
+            let (index, row) = locate(id.as_u64());
+            let Some(group) = edges.get_mut(&index) else {
+                return Ok(None);
+            };
+            debug_assert_eq!(group.index, index, "an edge group under another key");
+            if !group.versions()?.visible(row, read) {
+                return Ok(None);
+            }
+            let created = group.version(row)?.created;
+            Ok(Some((&mut group.columns, row, created, &mut group.marks)))
+        }
+    }
+}
+
 /// The table of `entity`.
 fn table_of(entity: Entity) -> Table {
     match entity {
@@ -1002,11 +1080,13 @@ impl GraphBackend for RowGroupStore {
         };
         let applied = self.with_parts(room, || {
             self.with_room(room, |admission| self.apply_once(op, writer, admission))
-        })?;
-        if op.holds_point() {
+        });
+        // Returned as it is: an `Applied` moved out and wrapped again costs
+        // every write a copy of it (Callgrind, store_apply rows).
+        if applied.is_ok() && op.holds_point() {
             self.mark_points();
         }
-        Ok(applied)
+        applied
     }
 
     /// Checks every row and admits the whole chunk before its first write,
@@ -1234,27 +1314,34 @@ impl Inner {
     ) -> Result<Applied, ApplyError> {
         let set = value.is_some();
         let value = value.filter(|value| !value.is_null());
-        let seen = match entity {
-            Entity::Node(id) => self.node_visible(id.as_u64(), mode.read)?,
-            Entity::Edge(id) => self.edge_visible(id.as_u64(), mode.read)?,
-        };
-        if !seen {
+        // A node's indexes need the value the write replaces.
+        let indexed = matches!(entity, Entity::Node(_)) && !self.indexes.is_empty();
+        let Self {
+            nodes,
+            edges,
+            keys,
+            account,
+            ..
+        } = &mut *self;
+        let Some((columns, row, created, marks)) = seen_columns(nodes, edges, entity, mode.read)?
+        else {
             return mode.writer.unseen(entity);
-        }
+        };
         let absent = || match mode.writer {
             Writer::Replay { .. } if set => Ok(Applied::Committed),
             _ => mode.writer.no_op(ApplyError::Missing(entity)),
         };
         let key = match value {
-            Some(_) => self.key_id_for(key.as_str()),
-            None => match self.keys.get_id(key.as_str()) {
+            Some(_) => {
+                let (key, grown) = keys.get_or_create_counted(key.as_str());
+                account.grown(Line::Keys, grown);
+                key
+            }
+            None => match keys.get_id(key.as_str()) {
                 Some(key) => key,
                 None => return absent(),
             },
         };
-        // A node's indexes need the value the write replaces.
-        let indexed = matches!(entity, Entity::Node(_)) && !self.indexes.is_empty();
-        let (columns, row, created, marks) = self.columns_mut(entity)?;
         if mode.stamped() {
             marks.keys.mark(key, row);
         }
@@ -1268,7 +1355,7 @@ impl Inner {
         }
         let (version, made) = columns.write(key, row, value, mode.keeps(created))?;
         if made {
-            self.account.column_made(table_of(entity), key);
+            account.column_made(table_of(entity), key);
         }
         if let (true, Entity::Node(id)) = (indexed, entity) {
             self.index_value(id.as_u64(), key, old.as_ref())?;
@@ -1285,23 +1372,19 @@ impl Inner {
         mode: Mode,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if !self.node_visible(raw, mode.read)? {
+        // One lookup for the checks; a label is named only once they pass.
+        let Some((group, row)) = self.node_seen(raw, mode.read)? else {
             return mode.writer.unseen(Entity::Node(id));
-        }
-        let label_id = if add {
-            let (id, grown) = self.labels.get_or_create_counted(label);
-            self.account.grown(Line::Labels, grown);
-            id
-        } else {
-            match self.label_id(label) {
-                Some(label_id) => label_id,
-                None => return mode.writer.no_op(ApplyError::Missing(Entity::Node(id))),
-            }
         };
-        let (group, row) = self
-            .node(raw)?
-            .ok_or(ApplyError::Missing(Entity::Node(id)))?;
-        let has = group.label(label_id)?.is_some_and(|rows| rows.get(row));
+        debug_assert!(group.versions()?.exists(row), "a row a reader sees exists");
+        let named = self.label_id(label);
+        if named.is_none() && !add {
+            return mode.writer.no_op(ApplyError::Missing(Entity::Node(id)));
+        }
+        let has = match named {
+            Some(label_id) => group.label(label_id)?.is_some_and(|rows| rows.get(row)),
+            None => false,
+        };
         if has == add {
             let error = if add {
                 ApplyError::Exists(Entity::Node(id))
@@ -1315,6 +1398,14 @@ impl Inner {
             self.label_names(&group.labels_of(row)?)
         } else {
             Labels::new()
+        };
+        let label_id = match named {
+            Some(label_id) => label_id,
+            None => {
+                let (label_id, grown) = self.labels.get_or_create_counted(label);
+                self.account.grown(Line::Labels, grown);
+                label_id
+            }
         };
         let (group, row) = self
             .node_mut(raw)?
@@ -1734,5 +1825,83 @@ impl Inner {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A write the memory limit refuses `refusals` times, then applies; a
+    /// third try fails the test, so a retry that never stops cannot hang it.
+    fn tries(
+        store: &RowGroupStore,
+        retry: Room,
+        needed: usize,
+        refusals: usize,
+    ) -> (Result<(), ApplyError>, Vec<Room>) {
+        let admissions = RefCell::new(Vec::new());
+        let result = store.with_room(retry, |admission| {
+            let mut seen = admissions.borrow_mut();
+            assert!(seen.len() < 2, "a third try of one write");
+            seen.push(admission);
+            if seen.len() <= refusals {
+                Err(ApplyError::Memory(needed))
+            } else {
+                Ok(())
+            }
+        });
+        (result, admissions.into_inner())
+    }
+
+    fn with_limit() -> RowGroupStore {
+        let store = RowGroupStore::new();
+        store.attach_memory(BufferManager::with_budget(64 << 20));
+        store
+    }
+
+    /// Room exists: 1 byte; none can be made: more than the budget.
+    const FITS: usize = 1;
+    const NEVER_FITS: usize = usize::MAX / 4;
+
+    /// A refused write is tried at most twice, whatever the manager answers,
+    /// and a refusal of the second try is the limit's.
+    #[test]
+    fn a_write_refused_by_the_memory_limit_is_tried_at_most_twice() {
+        use Room::{Forced, Refusable};
+        let store = with_limit();
+        let limit = |result: &Result<(), ApplyError>| matches!(result, Err(ApplyError::Limit(_)));
+
+        // Room was made, and the retry is refused again.
+        let (result, seen) = tries(&store, Refusable, FITS, usize::MAX);
+        assert!(limit(&result), "{result:?}");
+        assert_eq!(seen, [Refusable, Refusable]);
+
+        // A forced retry without room, refused again.
+        let (result, seen) = tries(&store, Forced, NEVER_FITS, usize::MAX);
+        assert!(limit(&result), "{result:?}");
+        assert_eq!(seen, [Refusable, Forced]);
+
+        // No room for a refusable write: no retry.
+        let (result, seen) = tries(&store, Refusable, NEVER_FITS, usize::MAX);
+        assert!(limit(&result), "{result:?}");
+        assert_eq!(seen, [Refusable]);
+
+        // A retry that fits applies, with the retry's admission.
+        for retry in [Refusable, Forced] {
+            let (result, seen) = tries(&store, retry, FITS, 1);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(seen, [Refusable, retry]);
+        }
+
+        // Without a manager there is nothing to free: the refusal as it came.
+        let (result, seen) = tries(&RowGroupStore::new(), Forced, FITS, usize::MAX);
+        assert!(
+            matches!(result, Err(ApplyError::Memory(FITS))),
+            "{result:?}"
+        );
+        assert_eq!(seen, [Refusable]);
     }
 }

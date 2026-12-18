@@ -2315,7 +2315,20 @@ impl Columns {
 
     /// The miss of the chunk that holds row `row` of a column only the file
     /// holds; nothing for a row in none, and for a key with a column in memory.
+    /// The check is inline, for [`get`](Self::get) and the reads of a key with
+    /// no column; the search of the chunks is out of line.
+    #[inline]
     pub(super) fn refuse_row(&self, key: u32, row: usize) -> std::result::Result<(), Missing> {
+        if self.on_file.of(key).is_empty() {
+            return Ok(());
+        }
+        self.refuse_row_on_file(key, row)
+    }
+
+    /// [`refuse_row`](Self::refuse_row) for a key the file holds chunks of.
+    #[cold]
+    #[inline(never)]
+    fn refuse_row_on_file(&self, key: u32, row: usize) -> std::result::Result<(), Missing> {
         let base = self.base();
         match self
             .on_file
@@ -2891,7 +2904,10 @@ impl Columns {
         (!chunks.is_empty()).then_some(ColumnRead::Cold(chunks))
     }
 
-    /// The value of key `key` at `row`.
+    /// The value of key `key` at `row`. Inlined: not inlined, its result
+    /// returns through memory, and a write that reads the value it replaces
+    /// costs about 28 instructions more per read (Callgrind, store_apply rows).
+    #[inline]
     pub(super) fn get(&self, key: u32, row: usize) -> std::result::Result<Option<Value>, Missing> {
         match self.by_key.get(&key) {
             Some(column) => column.get(row).map_err(|chunk| self.missing(key, chunk)),

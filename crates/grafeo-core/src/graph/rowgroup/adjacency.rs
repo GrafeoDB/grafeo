@@ -214,6 +214,8 @@ pub(super) struct Adjacency {
     delta_len: usize,
     /// The heap bytes of the lists in `delta`, kept as they change.
     delta_bytes: usize,
+    /// The heap bytes of `pages` and of every page's ends, kept as they change.
+    offsets_bytes: usize,
     /// The waiting dead edges (`reclaim`) whose entry is in `delta`: their
     /// reclamation takes it out at once, so it never enters `removed`.
     delta_dead: usize,
@@ -247,11 +249,14 @@ impl OffsetsPage {
 }
 
 /// Sets row `row`'s list to `sorted[from..end]`, rows set ascending: the
-/// rows of its vector below it with no list yet get empty ones.
-fn set_list(pages: &mut Vec<OffsetsPage>, row: usize, from: usize, end: usize) {
+/// rows of its vector below it with no list yet get empty ones. Adds what
+/// the page list and the page grow by to `bytes`.
+fn set_list(pages: &mut Vec<OffsetsPage>, bytes: &mut usize, row: usize, from: usize, end: usize) {
     let (vector, at) = (row / VECTOR_ROWS, row % VECTOR_ROWS);
     if pages.len() <= vector {
+        let before = pages.capacity();
         pages.resize_with(vector + 1, OffsetsPage::default);
+        *bytes += (pages.capacity() - before) * std::mem::size_of::<OffsetsPage>();
     }
     let page = &mut pages[vector];
     let filler = match page.end() {
@@ -265,8 +270,10 @@ fn set_list(pages: &mut Vec<OffsetsPage>, row: usize, from: usize, end: usize) {
         }
     };
     debug_assert!(at >= page.ends.len(), "rows set ascending");
+    let before = page.ends.capacity();
     page.ends.resize(at, filler);
     page.ends.push(end);
+    *bytes += (page.ends.capacity() - before) * std::mem::size_of::<usize>();
 }
 
 /// The heap bytes of a list of adjacency entries.
@@ -375,9 +382,9 @@ impl Adjacency {
     }
 
     /// The heap bytes of the rows' offsets into the sorted lists, the page
-    /// list and each page's ends: the one figure of the offsets' size the
-    /// walk and the account read.
-    fn offsets_bytes(&self) -> usize {
+    /// list and each page's ends, by a walk of the pages: the oracle of the
+    /// count the account reads (`offsets_bytes`).
+    fn walked_offsets_bytes(&self) -> usize {
         self.pages.capacity() * std::mem::size_of::<OffsetsPage>()
             + self
                 .pages
@@ -396,7 +403,13 @@ impl Adjacency {
         );
         let from = self.sorted.len();
         self.sorted.extend(list);
-        set_list(&mut self.pages, row, from, self.sorted.len());
+        set_list(
+            &mut self.pages,
+            &mut self.offsets_bytes,
+            row,
+            from,
+            self.sorted.len(),
+        );
     }
 
     /// Adds `list` at the end of the last row's sorted list: the next piece
@@ -460,10 +473,15 @@ impl Adjacency {
     /// Gives back the room the sorted lists grew past their entries, once a
     /// load set every row.
     pub(super) fn shrink_to_fit(&mut self) {
+        let before = self.pages.capacity();
         self.pages.shrink_to_fit();
+        let mut freed = (before - self.pages.capacity()) * std::mem::size_of::<OffsetsPage>();
         for page in &mut self.pages {
+            let before = page.ends.capacity();
             page.ends.shrink_to_fit();
+            freed += (before - page.ends.capacity()) * std::mem::size_of::<usize>();
         }
+        self.offsets_bytes = super::sub_count(self.offsets_bytes, freed);
         self.sorted.shrink_to_fit();
     }
 
@@ -685,6 +703,7 @@ impl Adjacency {
             (None, None) => (0, 0),
         };
         let mut pages = Vec::new();
+        let mut offsets_bytes = 0;
         // The removed edges are entries of the sorted lists (`remove` and `clear` take only
         // those), so the merged lists hold at most the rest and the delta: exactly, unless a
         // freed page's entries were among the rest.
@@ -714,13 +733,14 @@ impl Adjacency {
             // A row without a list needs no offset: the rows of a vector
             // below its first list, and past its last, read as empty.
             if sorted.len() > before {
-                set_list(&mut pages, row, before, sorted.len());
+                set_list(&mut pages, &mut offsets_bytes, row, before, sorted.len());
             }
         }
         if sorted.capacity() > sorted.len() {
             sorted.shrink_to_fit();
         }
         self.pages = pages;
+        self.offsets_bytes = offsets_bytes;
         self.sorted = sorted;
         // New, empty: a clear would keep the room the removed edges and the delta took.
         self.removed = FxHashSet::default();
@@ -743,9 +763,10 @@ impl Adjacency {
     /// their sorted entries go at the next merge, as a removed edge's do.
     /// Returns the heap bytes freed.
     pub(super) fn free_pages(&mut self, vectors: u32) -> usize {
-        let before = self.offsets_bytes();
+        let mut freed = 0;
         for (vector, page) in self.pages.iter_mut().enumerate() {
             if vector < u32::BITS as usize && vectors & (1 << vector) != 0 {
+                freed += page.ends.capacity() * std::mem::size_of::<usize>();
                 *page = OffsetsPage::default();
             }
         }
@@ -753,22 +774,26 @@ impl Adjacency {
             self.pages.pop();
         }
         if self.pages.is_empty() {
+            freed += self.pages.capacity() * std::mem::size_of::<OffsetsPage>();
             self.pages = Vec::new();
         }
-        before - self.offsets_bytes()
+        self.offsets_bytes = super::sub_count(self.offsets_bytes, freed);
+        freed
     }
 
     /// The heap bytes it holds: its offsets, sorted lists, removed edges,
     /// the delta's lists, map and rows. A walk of the delta's lists, for
     /// the oracle.
     pub(super) fn heap_bytes(&self) -> usize {
-        self.fixed_bytes() + self.delta.values().map(list_bytes).sum::<usize>()
+        self.walked_offsets_bytes()
+            + self.fixed_bytes()
+            + self.delta.values().map(list_bytes).sum::<usize>()
     }
 
     /// [`heap_bytes`](Self::heap_bytes) from what it keeps as the delta
     /// changes: a few loads.
     pub(super) fn counted_bytes(&self) -> usize {
-        self.fixed_bytes() + self.delta_bytes
+        self.offsets_bytes + self.fixed_bytes() + self.delta_bytes
     }
 
     /// Sets its count to what the delta's lists take: after a load that
@@ -777,10 +802,9 @@ impl Adjacency {
         self.delta_bytes = self.delta.values().map(list_bytes).sum();
     }
 
-    /// Its heap bytes but the delta's lists.
+    /// Its heap bytes but the offsets and the delta's lists.
     fn fixed_bytes(&self) -> usize {
-        self.offsets_bytes()
-            + self.sorted.capacity() * std::mem::size_of::<Adjacent>()
+        self.sorted.capacity() * std::mem::size_of::<Adjacent>()
             + self.removed.capacity() * std::mem::size_of::<u64>()
             // The table's allocation, not its capacity: a removed row's slot
             // may stay a tombstone, which takes capacity depending on where
@@ -1211,13 +1235,11 @@ mod tests {
             .map(|(row, list)| (*row, list.clone()))
             .collect();
         assert_eq!(listed, expected, "{what}: sorted_rows");
-        let walked = adjacency.pages.capacity() * std::mem::size_of::<super::OffsetsPage>()
-            + adjacency
-                .pages
-                .iter()
-                .map(|page| page.ends.capacity() * std::mem::size_of::<usize>())
-                .sum::<usize>();
-        assert_eq!(adjacency.offsets_bytes(), walked, "{what}: offsets bytes");
+        assert_eq!(
+            adjacency.offsets_bytes,
+            adjacency.walked_offsets_bytes(),
+            "{what}: offsets bytes"
+        );
         assert_eq!(adjacency.heap_bytes(), adjacency.counted_bytes(), "{what}");
     }
 
@@ -1252,10 +1274,10 @@ mod tests {
         ];
         for (what, vectors, freed) in cases {
             let (mut adjacency, mut oracle) = loaded(&EDGE_ROWS);
-            let before = adjacency.offsets_bytes();
+            let before = adjacency.walked_offsets_bytes();
             let gave = adjacency.free_pages(vectors);
             oracle.retain(|row, _| !freed.contains(&(row / VECTOR_ROWS)));
-            assert_eq!(before - adjacency.offsets_bytes(), gave, "{what}");
+            assert_eq!(before - adjacency.walked_offsets_bytes(), gave, "{what}");
             assert_eq!(gave > 0, !freed.is_empty(), "{what}");
             assert_reads(&adjacency, &oracle, what);
             if what == "every" {
@@ -1289,6 +1311,74 @@ mod tests {
             .collect();
         assert_eq!(held, [0, 3, 7]);
         assert_eq!(adjacency.pages[7].ends.len(), 1, "its first row");
+    }
+
+    /// The offsets' count equals the walk of the page list and every page's ends after each
+    /// op that changes them: a load's rows in one vector past several regrowths of its ends
+    /// (a push that reallocates changes the capacity silently) and in a far vector (the page
+    /// list grows), a list continued, a shrink, merges from pushes, runs both ways, removes,
+    /// clears and dropped edges, frees of one page and of all, and a load after them.
+    #[test]
+    fn the_offsets_count_equals_the_walk_after_every_change_of_the_pages() {
+        fn check(adjacency: &Adjacency, step: &str) {
+            assert_eq!(
+                adjacency.offsets_bytes,
+                adjacency.walked_offsets_bytes(),
+                "{step}: offsets count"
+            );
+            assert_eq!(adjacency.heap_bytes(), adjacency.counted_bytes(), "{step}");
+        }
+        let mut adjacency = Adjacency::default();
+        check(&adjacency, "empty");
+        let mut id = 0_u64;
+        let mut next = || {
+            id += 1;
+            edge(0, id, id)
+        };
+        for row in 0..40 {
+            adjacency.push_sorted(row, [next()]);
+            check(&adjacency, &format!("load, row {row}"));
+        }
+        adjacency.push_sorted(4 * VECTOR_ROWS + 3, [next(), next()]);
+        check(&adjacency, "load, a far vector");
+        adjacency.extend_last_sorted([next()]);
+        check(&adjacency, "a list continued");
+        adjacency.shrink_to_fit();
+        check(&adjacency, "shrunk");
+        for at in 0..=MERGE_MIN {
+            adjacency.push(VECTOR_ROWS + at % 50, next());
+        }
+        check(&adjacency, "pushes past a merge");
+        adjacency.merge();
+        check(&adjacency, "merged");
+        let past_the_end = run(&[(6 * VECTOR_ROWS, next()), (6 * VECTOR_ROWS + 9, next())]);
+        adjacency.push_run(&past_the_end);
+        check(&adjacency, "a run past the end");
+        adjacency.push_run(&run(&[(2, next()), (VECTOR_ROWS + 1, next())]));
+        check(&adjacency, "a run into the delta");
+        adjacency.merge();
+        check(&adjacency, "merged again");
+        let listed: Vec<u64> = adjacency
+            .sorted_rows()
+            .filter(|(row, _)| row % 3 == 0)
+            .flat_map(|(_, list)| list.iter().map(|entry| entry.edge).collect::<Vec<_>>())
+            .collect();
+        adjacency.remove(0, listed[0]);
+        adjacency.clear(VECTOR_ROWS + 4);
+        adjacency.merge_if_removed_dominate();
+        check(&adjacency, "a remove and a clear");
+        adjacency.drop_listed(listed);
+        check(&adjacency, "dropped edges");
+        adjacency.free_pages(1 << 1);
+        check(&adjacency, "one page freed");
+        adjacency.merge();
+        check(&adjacency, "merged after a free");
+        adjacency.free_pages(u32::MAX);
+        check(&adjacency, "every page freed");
+        adjacency.push_sorted(VECTOR_ROWS + 2, [next()]);
+        check(&adjacency, "a load after every page went");
+        adjacency.merge();
+        check(&adjacency, "the last merge");
     }
 
     /// Two adjacencies that took the same pushes and removes report the same

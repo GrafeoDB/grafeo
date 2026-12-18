@@ -547,8 +547,10 @@ impl Value {
     }
 
     /// Whether the value is a point or holds one in a list, map or path, at
-    /// any depth.
+    /// any depth. Inlined: every write of a value asks, and most values are
+    /// neither a point nor a container (Callgrind, store_apply rows).
     #[must_use]
+    #[inline]
     pub fn holds_point(&self) -> bool {
         match self {
             Value::Point(_) => true,

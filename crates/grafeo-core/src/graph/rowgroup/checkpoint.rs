@@ -716,12 +716,15 @@ impl Inner {
                     else {
                         continue;
                     };
-                    for (row, _) in versions.rows() {
-                        let id = base + row as u64;
-                        if range.ids.contains(&id) {
-                            let (src, dst, _) = group_ends.at(row);
-                            ends.push((src, dst));
-                        }
+                    // The range's rows only: a transaction of several bulk writes into one
+                    // group walks each row once, not the whole group per write.
+                    let start = range.ids.start.max(base) - base;
+                    let end = range.ids.end.min(base + ROWS_PER_GROUP) - base;
+                    let rows = usize::try_from(start).expect("a row below 65,536")
+                        ..usize::try_from(end).expect("a row count up to 65,536");
+                    for row in rows.filter(|row| versions.exists(*row)) {
+                        let (src, dst, _) = group_ends.at(row);
+                        ends.push((src, dst));
                     }
                 }
                 for (src, dst) in ends {

@@ -1002,7 +1002,13 @@ impl Inner {
                     ColumnRead::Cold(_) => cold_found.as_ref().map_or(0, |found| found[word]),
                 };
                 answer.compared += always.count_ones() as usize;
-                let mut rows = versions.visible_word(word, found, read) | always;
+                // Most words find nothing, and the call is not inlined into this loop.
+                let seen = if found == 0 {
+                    0
+                } else {
+                    versions.visible_word(word, found, read)
+                };
+                let mut rows = seen | always;
                 while rows != 0 {
                     let bit = rows.trailing_zeros() as usize;
                     rows &= rows - 1;
@@ -2288,5 +2294,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The nodes of a whole read of `query`, as `view` sees them, as raw ids.
+    fn read_at(store: &RowGroupStore, query: &mut KeyColumnQuery, view: ReadView) -> Vec<u64> {
+        let mut found = Vec::new();
+        let mut from = Some(0);
+        while let Some(at) = from {
+            let group = store.key_column_group(query, at, view).unwrap();
+            found.extend(group.nodes.iter().map(|id| id.as_u64()));
+            from = group.end;
+        }
+        found
+    }
+
+    /// A row that matches in a word with other matches is read only by the views that see it: a
+    /// reader before its delete still finds it, a later one does not.
+    #[test]
+    fn a_matching_row_deleted_after_a_snapshot_is_found_by_that_snapshot_only() {
+        let store = RowGroupStore::new();
+        store.reserve_node_ids(8).unwrap();
+        create_at(&store, &[1, 2, 3], &["A"], &[("k", Value::Int64(5))]);
+        let before = store.committed_epoch();
+        apply_all(
+            &store,
+            &[DataOp::DeleteNode { id: NodeId::new(2) }],
+            Writer::Replay {
+                epoch: next_epoch(&store),
+            },
+        )
+        .unwrap();
+        let mut query = KeyColumnQuery::new(&["A"], &[], &[], "k", [Value::Int64(5)]);
+        assert_eq!(
+            read_at(&store, &mut query, ReadView::committed(before)),
+            [1, 2, 3]
+        );
+        assert_eq!(read_at(&store, &mut query, ReadView::latest()), [1, 3]);
+    }
+
+    /// A matching row written after a reader's snapshot is not returned to it, in a word that has
+    /// a match it sees and in a word whose only match it does not see.
+    #[test]
+    fn a_matching_row_written_after_a_snapshot_is_not_returned_to_it() {
+        let store = RowGroupStore::new();
+        store.reserve_node_ids(80).unwrap();
+        create_at(&store, &[1], &["A"], &[("k", Value::Int64(5))]);
+        let before = store.committed_epoch();
+        create_at(&store, &[2, 70], &["A"], &[("k", Value::Int64(5))]);
+        let mut query = KeyColumnQuery::new(&["A"], &[], &[], "k", [Value::Int64(5)]);
+        assert_eq!(
+            read_at(&store, &mut query, ReadView::committed(before)),
+            [1]
+        );
+        assert_eq!(read_at(&store, &mut query, ReadView::latest()), [1, 2, 70]);
     }
 }

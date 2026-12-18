@@ -240,46 +240,87 @@ fn index_heap_bytes_of(data: &Bytes, codec: u8, row_count: u32) -> Result<usize>
     Ok(ranks + starts * std::mem::size_of::<usize>())
 }
 
-/// A chunk's [`PointView`], built at its first read, so an open or a load walks no chunk for it.
-/// What the view holds once built is known from the start, so the account counts the same before
-/// and after a read builds it.
+/// A chunk's [`PointView`]. A dense chunk of fixed-size values builds it at its load, where it
+/// reads the header and shares the body; a dictionary, a body of encoded values or a sparse chunk
+/// builds it at its first read, so an open or a load walks none of their entries or presence
+/// words. What a view holds once built is known from the start, so the account counts the same
+/// before and after a read builds it.
 #[derive(Debug)]
-pub(crate) struct LazyPointView {
-    view: OnceLock<PointView>,
-    /// [`PointView::index_heap_bytes`] of the view to come.
-    index_bytes: usize,
+pub(crate) enum LazyPointView {
+    /// Built at the load: a read finds it without a check.
+    Built(PointView),
+    /// Built at the first read.
+    Lazy {
+        view: OnceLock<PointView>,
+        /// [`PointView::index_heap_bytes`] of the view to come.
+        index_bytes: usize,
+    },
 }
 
 impl LazyPointView {
-    /// The view to come of `data`, a chunk its load or its encoder checked.
+    /// The view of `data`, a chunk its load or its encoder checked: built now for a dense chunk
+    /// of fixed-size values, to come for the others.
     ///
     /// # Errors
     ///
     /// Returns corruption when the counts of the layout cannot be read.
     pub(crate) fn new(data: &Bytes, codec: u8, row_count: u32) -> Result<Self> {
-        Ok(Self {
-            view: OnceLock::new(),
-            index_bytes: index_heap_bytes_of(data, codec, row_count)?,
+        let header = checked_header(data, codec, row_count)?;
+        let fixed_size = matches!(
+            header.codec,
+            ChunkCodec::BitPacked
+                | ChunkCodec::Bitmap
+                | ChunkCodec::Float64
+                | ChunkCodec::RawI64
+                | ChunkCodec::Decimal64
+                | ChunkCodec::Float32Vector
+        );
+        Ok(if fixed_size && !header.sparse {
+            Self::Built(PointView::from_validated(data, codec, row_count)?)
+        } else {
+            Self::Lazy {
+                view: OnceLock::new(),
+                index_bytes: index_heap_bytes_of(data, codec, row_count)?,
+            }
         })
+    }
+
+    /// [`heap_bytes`](Self::heap_bytes) of the view of `data` (a checked chunk), read from the
+    /// counts of its layout, with no view built.
+    ///
+    /// # Errors
+    ///
+    /// Returns corruption when the counts of the layout cannot be read.
+    pub(crate) fn heap_bytes_of(data: &Bytes, codec: u8, row_count: u32) -> Result<usize> {
+        Ok(std::mem::size_of::<Self>() + index_heap_bytes_of(data, codec, row_count)?)
     }
 
     /// The heap bytes it holds with its view, built or not, besides the bytes the view shares.
     pub(crate) fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.index_bytes
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Built(view) => view.index_heap_bytes(),
+                Self::Lazy { index_bytes, .. } => *index_bytes,
+            }
     }
 
-    /// The view of `data`, the bytes it was made for, built at the first call.
+    /// The view of `data`, the bytes it was made for, built at the first call if the load did
+    /// not build it.
     ///
     /// # Panics
     ///
     /// When the bytes build no view, which a chunk its load decoded or its encoder wrote does.
+    #[inline]
     pub(crate) fn get(&self, data: &Bytes, codec: u8, row_count: u32) -> &PointView {
-        self.view.get_or_init(|| {
-            let view = PointView::from_validated(data, codec, row_count)
-                .expect("a chunk its load or its encoder checked builds a point view");
-            debug_assert_eq!(view.index_heap_bytes(), self.index_bytes);
-            view
-        })
+        match self {
+            Self::Built(view) => view,
+            Self::Lazy { view, index_bytes } => view.get_or_init(|| {
+                let view = PointView::from_validated(data, codec, row_count)
+                    .expect("a chunk its load or its encoder checked builds a point view");
+                debug_assert_eq!(view.index_heap_bytes(), *index_bytes);
+                view
+            }),
+        }
     }
 }
 
@@ -935,6 +976,118 @@ mod tests {
             }
         }
         parity(1_025, &values, None);
+    }
+
+    /// A dense chunk of fixed-size values builds its view at load, so its first read builds
+    /// nothing; a dictionary, values of several kinds and sparse chunks wait for their first
+    /// read, so a load walks no entry. Built at load or not, the view reads every row as one
+    /// built at its read does, and counts the same heap before and after that read.
+    #[test]
+    fn dense_fixed_size_chunks_build_their_view_at_load() {
+        let all = |rows: u32, value: &dyn Fn(u32) -> Value| rows_of(rows, |_| true, value);
+        let every_third =
+            |rows: u32, value: &dyn Fn(u32) -> Value| rows_of(rows, |row| row % 3 == 0, value);
+        let decimal = |row: u32| Value::Decimal(Decimal::new(i128::from(row) * 7, 2).unwrap());
+        let names = ["Gilfoyle", "Dinesh", "Jared"];
+        let cases: [(&str, u32, Vec<(u32, Value)>, ChunkCodec, bool); 10] = [
+            (
+                "packed",
+                300,
+                all(300, &|row| Value::Int64(i64::from(row))),
+                ChunkCodec::BitPacked,
+                true,
+            ),
+            (
+                "raw",
+                2,
+                vec![(0, Value::Int64(i64::MIN)), (1, Value::Int64(i64::MAX))],
+                ChunkCodec::RawI64,
+                true,
+            ),
+            (
+                "float",
+                300,
+                all(300, &|row| Value::Float64(f64::from(row) / 3.0)),
+                ChunkCodec::Float64,
+                true,
+            ),
+            (
+                "bool",
+                300,
+                all(300, &|row| Value::Bool(row % 5 == 0)),
+                ChunkCodec::Bitmap,
+                true,
+            ),
+            (
+                "decimal",
+                300,
+                all(300, &decimal),
+                ChunkCodec::Decimal64,
+                true,
+            ),
+            (
+                "vector",
+                300,
+                all(300, &|row| {
+                    vector(&[f32::from(u16::try_from(row).unwrap()), -1.0])
+                }),
+                ChunkCodec::Float32Vector,
+                true,
+            ),
+            (
+                "dict",
+                300,
+                all(300, &|row| Value::from(names[row as usize % 3])),
+                ChunkCodec::Dict,
+                false,
+            ),
+            (
+                "values",
+                300,
+                all(300, &|row| {
+                    if row % 2 == 0 {
+                        Value::Int64(i64::from(row))
+                    } else {
+                        Value::from(format!("Hooli {row}").as_str())
+                    }
+                }),
+                ChunkCodec::Values,
+                false,
+            ),
+            (
+                "sparse packed",
+                300,
+                every_third(300, &|row| Value::Int64(i64::from(row))),
+                ChunkCodec::BitPacked,
+                false,
+            ),
+            (
+                "sparse float",
+                300,
+                every_third(300, &|row| Value::Float64(f64::from(row))),
+                ChunkCodec::Float64,
+                false,
+            ),
+        ];
+        for (name, rows, values, codec, at_load) in cases {
+            let (chosen, encoded) = encode_column_chunk(rows, &values, None).unwrap();
+            assert_eq!(chosen, codec, "{name}");
+            let data = Bytes::from(encoded);
+            let lazy = LazyPointView::new(&data, codec.to_byte(), rows).unwrap();
+            assert_eq!(matches!(lazy, LazyPointView::Built(_)), at_load, "{name}");
+            let counted = lazy.heap_bytes();
+            assert_eq!(
+                LazyPointView::heap_bytes_of(&data, codec.to_byte(), rows).unwrap(),
+                counted,
+                "{name}: counted without a view"
+            );
+            let built = PointView::from_validated(&data, codec.to_byte(), rows).unwrap();
+            let view = lazy.get(&data, codec.to_byte(), rows);
+            for row in 0..=rows {
+                assert_eq!(view.get(row), built.get(row), "{name}: row {row}");
+            }
+            assert_eq!(lazy.heap_bytes(), counted, "{name}: counted as built");
+        }
     }
 
     fn vector(components: &[f32]) -> Value {

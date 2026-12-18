@@ -6,8 +6,11 @@
 //! The file is parsed here (the quoting rules of `LOAD CSV`: quoted fields
 //! with the delimiter, escaped quotes and line breaks inside, a BOM, `\r\n`),
 //! each field converted straight to its column's value, and the rows go to
-//! the store's bulk write (see [`GraphWriter::create_nodes`]): one write of
-//! the whole file, in one transaction, all or nothing.
+//! the store's bulk write (see [`GraphWriter::create_nodes`]) in chunks of
+//! [`LOAD_CHUNK_ROWS`] records, all in one transaction: all or nothing. The
+//! file's text is read whole; the parsed rows are held a chunk at a time,
+//! except that with a write-ahead log or change data capture each chunk's
+//! writes are kept for the log until the commit.
 //!
 //! The same load runs from Rust and Python (`GrafeoDB::load_nodes_csv`,
 //! `load_edges_csv`, and on sessions in their transaction) and from any
@@ -201,6 +204,10 @@ impl Default for EdgeLoad {
     }
 }
 
+/// The records a load parses before it writes them (one bulk write each),
+/// so the rows it holds are bounded by this, not by the file (#450).
+pub const LOAD_CHUNK_ROWS: usize = 16_384;
+
 /// What a load did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LoadReport {
@@ -213,7 +220,8 @@ pub struct LoadReport {
 }
 
 /// Loads the nodes of the file at `path` as `spec` describes, through
-/// `writer` (one bulk write, in the writer's transaction).
+/// `writer` (a bulk write per [`LOAD_CHUNK_ROWS`] records, in the writer's
+/// transaction).
 ///
 /// # Errors
 ///
@@ -234,7 +242,7 @@ pub(crate) fn load_nodes(
         .transpose()?;
     let mut seen_keys: FxHashMap<ExactKey, u64> = FxHashMap::default();
     let mut rows = Vec::new();
-    let mut count = 0_u64;
+    let (mut count, mut created) = (0_u64, 0_u64);
     // A load in a query stops at the query's deadline, a record at a time.
     let mut ticker = deadline::Ticker::new();
     while let Some((line, fields)) = records.next_record()? {
@@ -255,17 +263,21 @@ pub(crate) fn load_nodes(
             }
         }
         rows.push(layout.properties(values, &[]));
+        if rows.len() == LOAD_CHUNK_ROWS {
+            created += write_chunk(writer.create_nodes(&spec.labels, std::mem::take(&mut rows))?);
+        }
     }
-    let created = writer.create_nodes(&spec.labels, rows)?;
+    created += write_chunk(writer.create_nodes(&spec.labels, rows)?);
     Ok(LoadReport {
         rows: count,
-        created: created.len() as u64,
+        created,
         skipped: 0,
     })
 }
 
 /// Loads the edges of the file at `path` as `spec` describes, through
-/// `writer` (one bulk write, in the writer's transaction). The ends are
+/// `writer` (a bulk write per [`LOAD_CHUNK_ROWS`] records, in the writer's
+/// transaction). The ends are
 /// found in a map of each end's keys, built once from its label's nodes at
 /// the writer's view.
 ///
@@ -294,7 +306,7 @@ pub(crate) fn load_edges(
     };
     let target_keys = target_keys.as_ref().unwrap_or(&source_keys);
     let mut edges = Vec::new();
-    let (mut count, mut skipped) = (0_u64, 0_u64);
+    let (mut count, mut created, mut skipped) = (0_u64, 0_u64, 0_u64);
     while let Some((line, fields)) = records.next_record()? {
         ticker.tick()?;
         count += 1;
@@ -310,12 +322,17 @@ pub(crate) fn load_edges(
                 .ok_or((position, end))
         });
         match ends {
-            [Ok(src), Ok(dst)] => edges.push(NewEdge {
-                src,
-                dst,
-                edge_type: spec.edge_type.clone(),
-                properties: layout.properties(values, &[source_column, target_column]),
-            }),
+            [Ok(src), Ok(dst)] => {
+                edges.push(NewEdge {
+                    src,
+                    dst,
+                    edge_type: spec.edge_type.clone(),
+                    properties: layout.properties(values, &[source_column, target_column]),
+                });
+                if edges.len() == LOAD_CHUNK_ROWS {
+                    created += write_chunk(writer.create_edges(std::mem::take(&mut edges))?);
+                }
+            }
             [Err((position, end)), _] | [_, Err((position, end))] => {
                 if spec.missing == MissingEnd::Skip {
                     skipped += 1;
@@ -332,12 +349,19 @@ pub(crate) fn load_edges(
             }
         }
     }
-    let created = writer.create_edges(edges)?;
+    created += write_chunk(writer.create_edges(edges)?);
     Ok(LoadReport {
         rows: count,
-        created: created.len() as u64,
+        created,
         skipped,
     })
+}
+
+/// The entities a chunk's bulk write created, counted (their ids are not
+/// kept). A crash test stops a load here, between two chunks.
+fn write_chunk<T>(created: Vec<T>) -> u64 {
+    grafeo_common::testing::crash::maybe_crash("load:after_chunk");
+    created.len() as u64
 }
 
 /// The nodes of `end`'s label that the writer sees, by their value of its

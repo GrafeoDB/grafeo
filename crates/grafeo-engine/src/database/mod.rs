@@ -4165,9 +4165,14 @@ fn type_at<'a>(
 pub(crate) fn record_shape(
     column: &grafeo_common::types::LogicalType,
 ) -> grafeo_common::types::LogicalType {
+    shape_of(column).clone()
+}
+
+/// [`record_shape`] without the copy.
+fn shape_of(column: &grafeo_common::types::LogicalType) -> &grafeo_common::types::LogicalType {
     match column {
-        grafeo_common::types::LogicalType::Records(shape) => (**shape).clone(),
-        other => other.clone(),
+        grafeo_common::types::LogicalType::Records(shape) => shape,
+        other => other,
     }
 }
 
@@ -4361,10 +4366,12 @@ impl QueryResult {
     /// Notes the column types of the rows pushed from now on, a chunk's:
     /// record columns report the shape of their records. The first types
     /// noted are `column_types`; later ones that differ start a run.
-    pub(crate) fn note_types(&mut self, types: &[grafeo_common::types::LogicalType]) {
-        let types: Vec<_> = types.iter().map(record_shape).collect();
+    pub(crate) fn note_types<'a>(
+        &mut self,
+        types: impl Iterator<Item = &'a grafeo_common::types::LogicalType> + Clone,
+    ) {
         if self.rows.is_empty() && self.type_runs.is_empty() {
-            self.column_types = types;
+            self.column_types = types.map(record_shape).collect();
             return;
         }
         // A run that has no rows yet is replaced.
@@ -4379,8 +4386,15 @@ impl QueryResult {
             .type_runs
             .last()
             .map_or(&self.column_types, |(_, types)| types);
-        if *current != types {
-            self.type_runs.push((self.rows.len(), types));
+        // Compared in place: a chunk of the same types allocates nothing.
+        let same = current.len() == types.clone().count()
+            && current
+                .iter()
+                .zip(types.clone())
+                .all(|(noted, column)| noted == shape_of(column));
+        if !same {
+            self.type_runs
+                .push((self.rows.len(), types.map(record_shape).collect()));
         }
     }
 
@@ -5859,6 +5873,72 @@ impl GrafeoDB {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grafeo_common::types::{LogicalType, Value};
+
+    /// `note_types` as it was before it compared in place, on a vector of
+    /// shaped types: the oracle for the version that does.
+    fn noted_before(
+        column_types: &mut Vec<LogicalType>,
+        type_runs: &mut Vec<(usize, Vec<LogicalType>)>,
+        rows: usize,
+        types: &[LogicalType],
+    ) {
+        let types: Vec<_> = types.iter().map(record_shape).collect();
+        if rows == 0 && type_runs.is_empty() {
+            *column_types = types;
+            return;
+        }
+        if type_runs.last().is_some_and(|(first, _)| *first == rows) {
+            type_runs.pop();
+        }
+        let current = type_runs.last().map_or(&*column_types, |(_, types)| types);
+        if *current != types {
+            type_runs.push((rows, types));
+        }
+    }
+
+    /// Every sequence of up to five chunks and row pushes notes the same
+    /// types and runs as before: a column that is null in one chunk and an
+    /// integer in the next, record columns, a run that gets no rows, and a
+    /// chunk of another width.
+    #[test]
+    fn noted_types_are_the_same_whatever_the_chunks() {
+        let records = |shape| LogicalType::Records(Box::new(shape));
+        let chunks: Vec<Vec<LogicalType>> = vec![
+            vec![LogicalType::Null, LogicalType::String],
+            vec![LogicalType::Int64, LogicalType::String],
+            vec![records(LogicalType::Node), LogicalType::String],
+            vec![LogicalType::Node, LogicalType::String],
+            vec![LogicalType::Int64],
+        ];
+        // 0..chunks.len() notes that chunk's types; chunks.len() pushes a row.
+        let steps = chunks.len() + 1;
+        let mut sequences = 0;
+        for length in 1..=5u32 {
+            for code in 0..steps.pow(length) {
+                let mut result = QueryResult::empty();
+                let (mut column_types, mut type_runs) = (Vec::new(), Vec::new());
+                let mut rest = code;
+                for _ in 0..length {
+                    let step = rest % steps;
+                    rest /= steps;
+                    if let Some(types) = chunks.get(step) {
+                        result.note_types(types.iter());
+                        noted_before(&mut column_types, &mut type_runs, result.rows.len(), types);
+                    } else {
+                        result.push_row(vec![Value::Null]);
+                    }
+                    assert_eq!(
+                        result.column_types, column_types,
+                        "sequence {code} of {length}"
+                    );
+                    assert_eq!(result.type_runs, type_runs, "sequence {code} of {length}");
+                }
+                sequences += 1;
+            }
+        }
+        assert_eq!(sequences, 6 + 36 + 216 + 1296 + 7776);
+    }
 
     /// The 0.5.x loader gives the store the vector and text indexes of a
     /// 0.5.44 file: their first use builds them.

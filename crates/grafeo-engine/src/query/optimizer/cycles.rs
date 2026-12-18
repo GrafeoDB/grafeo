@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use grafeo_common::collections::GrafeoSet;
+
 use crate::query::plan::{BinaryOp, CreateElement, FilterOp, LogicalExpression, LogicalOperator};
 
 /// Rewrites every expand that binds a variable its input already binds: a
@@ -29,7 +31,7 @@ pub(super) fn close_cycles_naming(op: LogicalOperator) -> (LogicalOperator, Fres
 /// `_bound_edge_N` for an edge, skipping the ones the plan already uses: a
 /// user may name a variable `_cycle_end_0` too.
 pub(super) struct FreshNames {
-    taken: HashSet<String>,
+    taken: GrafeoSet<String>,
     next: usize,
     /// The names it has given.
     made: HashSet<String>,
@@ -44,7 +46,7 @@ impl FreshNames {
     /// Names for a plan that follows no edge, whose search makes none.
     pub(super) fn none() -> Self {
         Self {
-            taken: HashSet::new(),
+            taken: GrafeoSet::default(),
             next: 0,
             made: HashSet::new(),
         }
@@ -52,7 +54,7 @@ impl FreshNames {
 
     /// Names that no variable of `op` has.
     pub(super) fn for_plan(op: &LogicalOperator) -> Self {
-        let mut taken = HashSet::new();
+        let mut taken = GrafeoSet::default();
         plan_names(op, &mut taken);
         Self {
             taken,
@@ -142,7 +144,7 @@ pub(super) fn same(fresh: &str, bound: String) -> LogicalExpression {
 }
 
 /// Adds every name that `op` or an operator below it binds.
-pub(crate) fn plan_names(op: &LogicalOperator, names: &mut HashSet<String>) {
+pub(crate) fn plan_names(op: &LogicalOperator, names: &mut GrafeoSet<String>) {
     let bound: Vec<&String> = match op {
         LogicalOperator::NodeScan(scan) => vec![&scan.variable],
         LogicalOperator::EdgeScan(scan) => vec![&scan.variable],

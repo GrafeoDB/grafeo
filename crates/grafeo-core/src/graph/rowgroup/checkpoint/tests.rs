@@ -519,6 +519,57 @@ fn labels_and_creates_write_their_row_group_only() {
     assert_eq!(committed(&loaded(&third.image)), committed(&*root));
 }
 
+/// A bulk range marks the adjacency of its own edges' ends only, not of every edge of the
+/// groups it touches: of two edges in one edge group, one between the first node group's
+/// people and one between the second's, each range marks its own node group.
+#[test]
+fn a_bulk_range_marks_only_its_own_edges_ends() {
+    use grafeo_common::change::{BulkRange, ChangeSet, DataModel, GraphRef, Table};
+
+    let (root, vincent, jules) = people_in_two_groups();
+    let gus = NodeId::new(1);
+    let alix = NodeId::new(0);
+    let ids = root.reserve_edge_ids(2).unwrap();
+    for (id, src, dst) in [(ids.start, gus, alix), (ids.start + 1, vincent, jules)] {
+        immediately(
+            &root,
+            &DataOp::CreateEdge {
+                id: EdgeId::new(id),
+                src,
+                dst,
+                edge_type: ArcStr::from("KNOWS"),
+                properties: properties(&[]),
+            },
+        );
+    }
+    let graph = ChangeSet::new()
+        .slot(GraphRef {
+            model: DataModel::Lpg,
+            key: None,
+        })
+        .unwrap();
+    let marked = |id: u64| {
+        let mut inner = root.inner.write();
+        for group in inner.nodes.values_mut() {
+            group.marks = Marks::default();
+        }
+        inner.mark_bulk(&BulkRange {
+            graph,
+            table: Table::Edges,
+            ids: id..id + 1,
+        });
+        inner
+            .nodes
+            .iter()
+            .map(|(index, group)| (*index, group.marks.adjacency))
+            .filter(|(_, adjacency)| *adjacency != super::AdjacencyMarks::default())
+            .map(|(index, adjacency)| (index, adjacency.outgoing, adjacency.incoming))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(marked(ids.start), [(0, true, true)], "Gus to Alix");
+    assert_eq!(marked(ids.start + 1), [(1, true, true)], "Vincent to Jules");
+}
+
 /// An edge created between the groups writes the edge group, Gus's
 /// outgoing adjacency in the first node group and Jules's incoming one in
 /// the second, and none of the nodes' columns.

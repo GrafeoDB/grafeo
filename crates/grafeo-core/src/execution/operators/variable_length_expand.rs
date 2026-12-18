@@ -1284,10 +1284,10 @@ impl Operator for VariableLengthExpandOperator {
             schema.push(LogicalType::Any); // Value::Path (first-class path)
         }
 
-        let mut chunk = DataChunk::with_capacity(&schema, self.chunk_capacity);
-
-        // Take up to chunk_capacity rows from buffer
+        // Take up to chunk_capacity rows from buffer, in a chunk of room for those
+        // (an input row of an Apply yields a few)
         let take_count = self.output_buffer.len().min(self.chunk_capacity);
+        let mut chunk = DataChunk::with_capacity(&schema, take_count);
         let to_output: Vec<_> = self.output_buffer.drain(..take_count).collect();
         let taken_ids: usize = to_output.iter().map(OutputRow::path_ids).sum();
         self.buffered_ids -= taken_ids;
@@ -4111,5 +4111,46 @@ mod tests {
             (search.segments.held_bytes(), expand.path_budget.used()),
             (2 * block + 2 * slot, 2_736)
         );
+    }
+
+    /// A chunk holds room for the rows it takes, not for a full chunk: an input
+    /// row of one path (a row of an Apply) allocates one row, and one of none
+    /// gives no chunk.
+    #[test]
+    fn a_chunk_is_as_large_as_the_rows_it_takes() {
+        let store = fans(1, 1);
+        let mut expand = from_sources(&store, 1, 1);
+        let chunk = expand.next().unwrap().expect("one path");
+        assert_eq!((chunk.row_count(), chunk.capacity()), (1, 1));
+        assert!(expand.next().unwrap().is_none());
+
+        let store = fans(1, 0);
+        let mut expand = from_sources(&store, 1, 1);
+        assert!(expand.next().unwrap().is_none(), "no path, no chunk");
+    }
+
+    /// More paths than a chunk holds come out in chunks of at most its
+    /// capacity, each as large as its rows, every path once, in the order of
+    /// one chunk that holds them all.
+    #[test]
+    fn more_paths_than_a_chunk_holds_come_out_in_order() {
+        let store = fans(1, 3_000);
+        let targets = |chunk: &DataChunk| -> Vec<Option<grafeo_common::types::Value>> {
+            (0..chunk.row_count())
+                .map(|row| chunk.column(2).unwrap().get_value(row))
+                .collect()
+        };
+        let mut expand = from_sources(&store, 1, 1);
+        let (mut sizes, mut reached) = (Vec::new(), Vec::new());
+        while let Some(chunk) = expand.next().unwrap() {
+            sizes.push((chunk.row_count(), chunk.capacity()));
+            reached.extend(targets(&chunk));
+        }
+        assert_eq!(sizes, [(2048, 2048), (952, 952)]);
+
+        let mut at_once = from_sources(&store, 1, 1).with_chunk_capacity(1 << 20);
+        let chunk = at_once.next().unwrap().expect("every path");
+        assert!(at_once.next().unwrap().is_none());
+        assert_eq!(reached, targets(&chunk));
     }
 }

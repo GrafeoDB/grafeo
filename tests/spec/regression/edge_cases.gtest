@@ -185,6 +185,18 @@ tests:
       rows:
         - [Jules]
 
+  - name: merge_of_a_named_edge_between_bound_nodes
+    # A bound node is merged through a pattern around it; the edge is made once.
+    setup:
+      - "INSERT (:Person {name: 'Vincent'}), (:Person {name: 'Jules'})"
+    statements:
+      - "MATCH (a:Person {name: 'Vincent'}), (b:Person {name: 'Jules'}) MERGE (a)-[r:KNOWS]->(b)"
+      - "MATCH (a:Person {name: 'Vincent'}), (b:Person {name: 'Jules'}) MERGE (a)-[r:KNOWS]->(b)"
+      - "MATCH (:Person {name: 'Vincent'})-[r:KNOWS]->(:Person {name: 'Jules'}) RETURN count(r) AS n"
+    expect:
+      rows:
+        - [1]
+
   - name: standalone_merge_unaffected
     # Basic MERGE without any NULL context should work.
     query: MERGE (:Person {name: 'Mia'}) RETURN 1 AS ok

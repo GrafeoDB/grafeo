@@ -909,3 +909,9 @@ tests:
     expect:
       error: "nanosecond -1"
       gql_status: "22008"
+
+  - name: a_field_reads_from_a_temporal_function_result
+    query: "RETURN date('2020-05-25').year AS y, datetime('2024-06-15T14:30:00').month AS m"
+    expect:
+      rows:
+        - [2020, 6]

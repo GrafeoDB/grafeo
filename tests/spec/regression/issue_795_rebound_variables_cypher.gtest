@@ -111,6 +111,18 @@ tests:
         - [Alix, true]
         - [Gus, false]
 
+  # Runs in 0.6; refused from 0.7.0.
+  - name: a_pattern_set_as_a_value_stores_its_truth_value
+    setup:
+      - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
+      - "MATCH (n:P) SET n.c = (n)-->()"
+    query: "MATCH (n:P) RETURN n.name AS n, n.c AS c ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, true]
+        - [Gus, false]
+
   - name: a_pattern_passed_on_by_with_is_its_truth_value
     setup:
       - "CREATE (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Gus'})"
@@ -242,6 +254,15 @@ tests:
     query: "MATCH (n:P) WHERE NOT n RETURN n"
     expect:
       error: "Variable 'n' is a node, which is not a condition"
+      gql_status: "42000"
+
+  - name: a_node_is_no_condition
+    setup:
+      - "CREATE (:P)"
+    query: "MATCH (n) WHERE n RETURN n"
+    expect:
+      error: "Variable 'n' is a node, which is not a condition"
+      gql_status: "42000"
 
   - name: a_node_beside_and_is_no_condition
     setup:

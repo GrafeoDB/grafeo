@@ -3132,6 +3132,7 @@ pub(super) struct RangeBounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::plan::Callee;
 
     fn has_label(variable: &str, label: &str) -> LogicalExpression {
         LogicalExpression::FunctionCall {

@@ -1129,14 +1129,20 @@ jobs:
         continue-on-error: true
         run: python scripts/check_docs_examples.py docs
 
-  # Python tests on a reduced build: the wheel with the `lpg` profile (GQL, Cypher, Gremlin and
-  # SQL/PGQ with storage; no algorithms, no vector or text index, no RDF) runs the whole suite,
-  # which must pass or skip. A test that assumes a feature the build lacks (an expectation without
-  # its feature check, or a catalogue read at import) fails here instead of in a user's build.
-  python-test-lpg:
-    name: Python Test (lpg profile)
+  # Python tests on reduced builds: the wheel of each profile runs the whole suite, which must
+  # pass or skip. A test that assumes a feature the build lacks (an expectation without its
+  # feature check, or a catalogue read at import) fails here instead of in a user's build.
+  # `lpg`: GQL, Cypher, Gremlin and SQL/PGQ with storage; no algorithms, no vector or text index,
+  # no RDF. `rdf`: RDF with SPARQL, GraphQL and SHACL, so the SHACL tests, which the release
+  # wheel's `full` leaves out, run here.
+  python-test-profiles:
+    name: Python Test (${{ matrix.profile }} profile)
     needs: [python-spec]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [lpg, rdf]
     steps:
       - uses: actions/checkout@v7
 
@@ -1158,16 +1164,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-python-lpg-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-python-${{ matrix.profile }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-python-lpg-
+            ${{ runner.os }}-cargo-python-${{ matrix.profile }}-
 
       # --features replaces pyproject.toml's list, so the PyO3 features are named again.
-      - name: Build the lpg wheel
+      - name: Build the ${{ matrix.profile }} wheel
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --out dist -m crates/bindings/python/Cargo.toml --no-default-features --features pyo3/extension-module,pyo3/abi3-py312,lpg
+          args: --release --out dist -m crates/bindings/python/Cargo.toml --no-default-features --features pyo3/extension-module,pyo3/abi3-py312,${{ matrix.profile }}
           sccache: 'true'
 
       - name: Install Python package and test dependencies
@@ -1175,6 +1181,11 @@ jobs:
         run: |
           uv pip install --system dist/*.whl
           uv pip install --system pytest pytest-asyncio networkx numpy scipy solvor pandas pyarrow polars tzdata
+
+      # The SHACL tests skip in a build without it, so the rdf run checks it has it.
+      - name: Check the rdf wheel has SHACL
+        if: matrix.profile == 'rdf'
+        run: python -c "import grafeo; assert 'shacl' in grafeo.features(), grafeo.features()"
 
       - name: Run Python tests
         run: pytest crates/bindings/python/tests/ -v --ignore=crates/bindings/python/tests/benchmark_phases.py
@@ -1879,7 +1890,7 @@ jobs:
       - work-per-query
       - miri
       - python-test
-      - python-test-lpg
+      - python-test-profiles
       - datasets
       - node-test
       - go-test

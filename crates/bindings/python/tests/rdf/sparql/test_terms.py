@@ -321,6 +321,7 @@ PEOPLE_QUERY = """
 """
 
 
+@pytest.mark.requires("arrow-export")
 def test_terms_export_to_arrow_as_native_values_or_text(db):
     pa = pytest.importorskip("pyarrow")
     db.execute_sparql(PEOPLE)

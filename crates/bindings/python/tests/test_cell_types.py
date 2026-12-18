@@ -20,7 +20,9 @@ def knows():
     return db
 
 
-@pytest.mark.parametrize("language", ["gql", "cypher"])
+@pytest.mark.parametrize(
+    "language", ["gql", pytest.param("cypher", marks=pytest.mark.requires("cypher"))]
+)
 def test_a_map_with_the_keys_of_a_node_is_a_map(knows, language):
     run = knows.execute if language == "gql" else knows.execute_cypher
     result = run(

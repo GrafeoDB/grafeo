@@ -139,7 +139,7 @@ def catalogs(kind):
 
 
 # The kinds a build may leave out, and the feature each needs: stored procedures need the
-# procedures (algos).
+# procedures (algos), and a kind run with `execute_cypher` needs Cypher.
 KIND_FEATURES = {
     "create_text_index": "text-index",
     "drop_text_index": "text-index",
@@ -148,12 +148,21 @@ KIND_FEATURES = {
     "create_procedure": "algos",
     "drop_procedure": "algos",
 }
-KIND_CASES = [
-    pytest.param(kind, marks=pytest.mark.requires(KIND_FEATURES[kind]))
-    if kind in KIND_FEATURES
-    else kind
-    for kind in KINDS
-]
+
+
+def kind_cases(kinds):
+    """Each kind, marked with the features its build needs."""
+    cases = []
+    for kind, (method, *_) in kinds.items():
+        needs = ("cypher" if method == "execute_cypher" else None, KIND_FEATURES.get(kind))
+        features = [feature for feature in needs if feature]
+        cases.append(
+            pytest.param(kind, marks=pytest.mark.requires(*features)) if features else kind
+        )
+    return cases
+
+
+KIND_CASES = kind_cases(KINDS)
 
 
 @pytest.mark.parametrize("kind", KIND_CASES)
@@ -267,7 +276,7 @@ def people():
     return db
 
 
-@pytest.mark.parametrize("kind", REFUSING)
+@pytest.mark.parametrize("kind", kind_cases(REFUSING))
 def test_a_write_in_the_transaction_reads_the_new_schema(kind):
     method, statement, write = REFUSING[kind]
     db = people()
@@ -278,7 +287,7 @@ def test_a_write_in_the_transaction_reads_the_new_schema(kind):
     tx.rollback()
 
 
-@pytest.mark.parametrize("kind", REFUSING)
+@pytest.mark.parametrize("kind", kind_cases(REFUSING))
 def test_a_rolled_back_constraint_refuses_no_later_write(kind):
     method, statement, write = REFUSING[kind]
     db = people()
@@ -288,7 +297,7 @@ def test_a_rolled_back_constraint_refuses_no_later_write(kind):
     db.execute(write)
 
 
-@pytest.mark.parametrize("kind", REFUSING)
+@pytest.mark.parametrize("kind", kind_cases(REFUSING))
 def test_a_committed_constraint_refuses_a_later_write(kind):
     method, statement, write = REFUSING[kind]
     db = people()
@@ -401,6 +410,7 @@ def test_gp18_a_commit_keeps_the_schema_and_the_data_together():
         db.execute("INSERT (:City {size: 3})")
 
 
+@pytest.mark.requires("cypher")
 def test_the_issues_rolled_back_rule_refuses_no_later_write(tmp_path):
     """A draft in a transaction, rolled back, leaves no rule: the way it was first met."""
     path = str(tmp_path / "rule.grafeo")

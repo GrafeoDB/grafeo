@@ -25,7 +25,10 @@ def in_a_transaction(db):
         lambda db: db.execute("CREATE (:City {name: 'Amsterdam'})"),
         lambda db: db.execute("INSERT (:City {name: $name})", {"name": "Amsterdam"}),
         lambda db: db.execute_language("gql", "INSERT (:City {name: 'Amsterdam'})"),
-        lambda db: db.execute_cypher("CREATE (:City {name: 'Amsterdam'})"),
+        pytest.param(
+            lambda db: db.execute_cypher("CREATE (:City {name: 'Amsterdam'})"),
+            marks=pytest.mark.requires("cypher"),
+        ),
         in_a_transaction,
     ],
     ids=["execute", "create", "parameters", "execute_language", "cypher", "transaction"],

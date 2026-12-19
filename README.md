@@ -102,7 +102,26 @@ Grafeo supports both **Labeled Property Graph (LPG)** and **Resource Description
 Measured with [graph-bench](https://github.com/GrafeoDB/graph-bench), which includes workloads inspired by the [LDBC Social Network Benchmark](https://ldbcouncil.org/benchmarks/snb/). These are not official LDBC Benchmark results (see [disclaimer](https://github.com/GrafeoDB/graph-bench#ldbc-disclaimer)).
 
 <!-- graph-bench:start -->
-Full results per category, with every database named: [graph-bench results](https://github.com/GrafeoDB/graph-bench/blob/main/docs/results.md)
+**graph-bench** · Grafeo 0.6.4 (69c0dba) · AMD Ryzen 7 7800X3D 8-Core Processor, 8 cores, 16 threads, Windows-11-10.0.26200-SP0 · 2026-12-19 · 10 embedded databases
+
+| Category | DBs | Grafeo fastest | Grafeo median rank |
+|---|---|---|---|
+| Startup | 8 | 0 / 1 | 2 |
+| Load | 9 | 0 / 3 | 2 |
+| Scans | 8 | 6 / 15 | 2 |
+| Hops | 7 | 6 / 9 | 1 |
+| Pattern matching | 7 | 13 / 17 | 1 |
+| Complex queries | 7 | 1 / 9 | 2 |
+| Algorithms | 7 | 2 / 3 | 1 |
+| RDF/SPARQL | 2 | 0 / 3 | 2 |
+
+Single-threaded, medium scale; answers checked; wrong answers not ranked.
+
+⊘ not available · ✗ failing · ≠ wrong answer · ⏱ beyond 10x the top-3 average, over 60 s, load over 5 min or not started by the run deadline: 48 min
+
+Full results, with every database named: https://github.com/GrafeoDB/graph-bench#results
+
+Every database's version, source and run: https://github.com/GrafeoDB/graph-bench/blob/main/docs/results.md
 <!-- graph-bench:end -->
 
 </details>

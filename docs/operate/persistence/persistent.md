@@ -134,7 +134,7 @@ Read-only mode takes a shared file lock instead of an exclusive one, so several 
 
 ## One Writer at a Time
 
-A persistent database can be open for writing by one `GrafeoDB` instance at a time, in one process. Opening it again, from the same process or another one, fails with `GRAFEO-S004` (GQLSTATUS `08000`, Python `GrafeoLockedError`) until the first instance calls `close()` or is dropped. The message says whether a handle of this process holds the file ("already open in this process") or another process does ("held by another process").
+A persistent database can be open for writing by one `GrafeoDB` instance at a time, in one process. Opening it again, from the same process or another one, fails with `GRAFEO-S004` (GQLSTATUS `08000`, Python `GrafeoLockedError`) until the first instance calls `close()` or is dropped and nothing it handed out still reads through the file (see [After `close()`](#after-close)). The message says whether a handle of this process holds the file ("already open in this process") or another process does ("held by another process").
 
 To share a database between processes, run it behind [Grafeo Server](https://github.com/GrafeoDB/grafeo-server). [Read-only mode](#read-only-mode) lets several processes read a database that no process is writing.
 
@@ -146,7 +146,7 @@ A transaction still open when `close()` runs is rolled back and left out of the 
 
 What deleting data removes from the file and from memory, and when, is in [Deleting Data](../security.md#deleting-data).
 
-In Rust, the methods of `GrafeoDB` that return no `Result` (`node_count()`, `memory_usage()`, `list_graphs()` and the like) answer an empty value after `close()` instead of an error; they return a `Result` from 0.7.0. Dropping a `GrafeoDB` without `close()` saves it as `close()` does, releases the file and refuses writes; a session, stream or view still held reads on until it is dropped. One exception to "every call fails" in Rust, until 0.7.0: a `Snapshot` taken before `close()` (from `snapshot()`, `projection()`, a graph handle's or a time-travel view's `snapshot()`, and the store its `shared()` hands out) and the iterators of `iter_nodes()` and `iter_edges()` read on, keeping the graph in memory until they are dropped.
+In Rust, the methods of `GrafeoDB` that return no `Result` (`node_count()`, `memory_usage()`, `list_graphs()` and the like) answer an empty value after `close()` instead of an error; they return a `Result` from 0.7.0. Dropping a `GrafeoDB` without `close()` saves it as `close()` does and refuses writes; a session, stream or view still held reads on through the file and keeps it locked until it is dropped (a write through a held session fails with `GRAFEO-T007`). One exception to "every call fails" in Rust, until 0.7.0: a `Snapshot` taken before `close()` (from `snapshot()`, `projection()`, a graph handle's or a time-travel view's `snapshot()`, and the store its `shared()` hands out), the iterators of `iter_nodes()` and `iter_edges()` and a clone of the store from `store()` read on through the file, keeping it locked until they are dropped. A session held past `close()` lets go of the file: its calls fail with `GRAFEO-T007`, and the database opens again while the session is still held.
 
 ## Reopening a Database
 

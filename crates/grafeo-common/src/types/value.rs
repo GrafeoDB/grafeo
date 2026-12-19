@@ -196,7 +196,7 @@ pub enum Value {
     /// An edge, by id only, as [`NodeRef`](Self::NodeRef) is a node.
     EdgeRef(EdgeId),
     /// A spatial point: WGS84 or Cartesian, 2D or 3D. After `EdgeRef`, for
-    /// the same reason.
+    /// the same reason. Experimental, as [`Point`]'s stability section says.
     Point(Point),
 }
 

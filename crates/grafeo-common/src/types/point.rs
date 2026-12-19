@@ -17,6 +17,10 @@ use super::{PropertyKey, Value};
 pub const EARTH_RADIUS_METRES: f64 = 6_371_008.8;
 
 /// The coordinate reference system of a [`Point`].
+///
+/// # Stability: Experimental
+///
+/// New in 0.6.4; the types and their methods may change in a 0.6.x release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum Crs {
@@ -112,6 +116,10 @@ impl fmt::Display for Crs {
 }
 
 /// Why a point cannot be built.
+///
+/// # Stability: Experimental
+///
+/// New in 0.6.4; the types and their methods may change in a 0.6.x release.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PointError {
@@ -203,6 +211,10 @@ pub enum PointError {
 /// longitude within -180 to 180. Equality compares the system and the
 /// coordinates (`-0.0` equals `0.0`). Points have no natural `<`; [`Ord`]
 /// is the total order `ORDER BY` and grouping use: SRID, then x, y and z.
+///
+/// # Stability: Experimental
+///
+/// New in 0.6.4; the types and their methods may change in a 0.6.x release.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "PointRepr", into = "PointRepr")]
 pub struct Point {

@@ -647,13 +647,14 @@ impl Inner {
     }
 
     /// Puts a chunk's adjacency entries in its nodes' lists: per direction,
-    /// sorted, one run per node row group, each group taken into the bracket
-    /// right before its lists change (see [`Adjacency::push_run`]).
+    /// ordered by [`order_entries`], one run per node row group, each group
+    /// taken into the bracket right before its lists change (see
+    /// [`Adjacency::push_run`]).
     fn push_chunk(&mut self, chunk: &mut ChunkEntries, mode: Mode) -> Result<(), ApplyError> {
         let mut rows = Vec::new();
         for (direction, entries) in chunk.iter_mut().enumerate() {
             let outgoing = direction == 1;
-            entries.sort_unstable();
+            let sorted = order_entries(entries);
             for run in entries.chunk_by(|a, b| locate(a.0).0 == locate(b.0).0) {
                 let index = locate(run[0].0).0;
                 self.touch(Touched {
@@ -666,7 +667,7 @@ impl Inner {
                     .ok_or_else(|| ApplyError::Missing(Entity::Node(NodeId::new(run[0].0))))?;
                 rows.clear();
                 rows.extend(run.iter().map(|(node, entry)| (locate(*node).1, *entry)));
-                group.adjacency_mut(outgoing)?.push_run(&rows);
+                group.adjacency_mut(outgoing)?.push_run(&rows, sorted);
                 if mode.stamped() {
                     group.marks.mark_adjacency(outgoing);
                 }
@@ -705,6 +706,26 @@ pub(super) fn structure_bytes(op: &DataOp) -> usize {
 /// A chunk's adjacency entries, (node, entry), incoming at 0 and outgoing
 /// at 1: written to the lists at the chunk's end, a run per row group.
 type ChunkEntries = [Vec<(u64, Adjacent)>; 2];
+
+/// Orders one direction's entries of a chunk for [`Adjacency::push_run`], and says
+/// whether they are now sorted by node and then by entry. Entries already in node order
+/// sort each node's run, a degree's worth. Entries of one node row group in any other
+/// order stay as they are: they go to the delta, whose merge sorts each row itself.
+/// Entries across groups are sorted whole, which groups them.
+fn order_entries(entries: &mut [(u64, Adjacent)]) -> bool {
+    if entries.is_sorted_by_key(|(node, _)| *node) {
+        for run in entries.chunk_by_mut(|a, b| a.0 == b.0) {
+            run.sort_unstable();
+        }
+        return true;
+    }
+    let first = locate(entries[0].0).0;
+    if entries.iter().all(|(node, _)| locate(*node).0 == first) {
+        return false;
+    }
+    entries.sort_unstable();
+    true
+}
 
 /// Refuses a create at the largest id: the next id is one past the largest,
 /// and the last id has none, so it is refused before anything of it is
@@ -1918,5 +1939,256 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(seen, [Refusable]);
+    }
+
+    mod chunk_order {
+        use std::collections::BTreeMap;
+
+        use super::super::super::adjacency::Adjacency;
+        use super::*;
+        use crate::graph::conformance::Rng;
+
+        fn entry(edge_type: u32, other: u64, edge: u64) -> Adjacent {
+            Adjacent {
+                edge_type,
+                other,
+                edge,
+            }
+        }
+
+        /// Pushes one direction's entries of a chunk as `push_chunk` does: ordered, then
+        /// a run per node row group into that group's adjacency. Whether they were
+        /// sorted, and the groups in the order taken.
+        fn push_ordered(
+            groups: &mut BTreeMap<u64, Adjacency>,
+            entries: &mut [(u64, Adjacent)],
+        ) -> (bool, Vec<u64>) {
+            let sorted = order_entries(entries);
+            let mut taken = Vec::new();
+            for run in entries.chunk_by(|a, b| locate(a.0).0 == locate(b.0).0) {
+                let index = locate(run[0].0).0;
+                taken.push(index);
+                let rows: Vec<(usize, Adjacent)> = run
+                    .iter()
+                    .map(|(node, entry)| (locate(*node).1, *entry))
+                    .collect();
+                groups.entry(index).or_default().push_run(&rows, sorted);
+            }
+            (sorted, taken)
+        }
+
+        /// The same entries a row at a time.
+        fn push_each(groups: &mut BTreeMap<u64, Adjacency>, entries: &[(u64, Adjacent)]) {
+            for (node, entry) in entries {
+                let (index, row) = locate(*node);
+                groups.entry(index).or_default().push(row, *entry);
+            }
+        }
+
+        /// Each node's list as `of` reads it, sorted first when `as_sets`.
+        fn read(
+            groups: &BTreeMap<u64, Adjacency>,
+            nodes: &[u64],
+            as_sets: bool,
+        ) -> Vec<Vec<Adjacent>> {
+            nodes
+                .iter()
+                .map(|node| {
+                    let (index, row) = locate(*node);
+                    let mut list: Vec<Adjacent> = groups
+                        .get(&index)
+                        .map_or_default(|adjacency| adjacency.of(row).collect());
+                    if as_sets {
+                        list.sort_unstable();
+                    }
+                    list
+                })
+                .collect()
+        }
+
+        fn merge(groups: &mut BTreeMap<u64, Adjacency>) {
+            for adjacency in groups.values_mut() {
+                adjacency.merge();
+            }
+        }
+
+        /// Both directions' entries of edges (source, target, type), ids from `first`.
+        fn directions(edges: &[(u64, u64, u32)], first: u64) -> [Vec<(u64, Adjacent)>; 2] {
+            let mut incoming = Vec::new();
+            let mut outgoing = Vec::new();
+            for (id, &(src, dst, edge_type)) in (first..).zip(edges) {
+                outgoing.push((src, entry(edge_type, dst, id)));
+                incoming.push((dst, entry(edge_type, src, id)));
+            }
+            [incoming, outgoing]
+        }
+
+        /// Pushes both directions of `edges` ordered and a row at a time, checks the
+        /// lists agree as sets before a merge, and returns whether each direction was
+        /// sorted and stayed merged (took the direct path), incoming first.
+        fn push_both(
+            chunked: &mut [BTreeMap<u64, Adjacency>; 2],
+            rows: &mut [BTreeMap<u64, Adjacency>; 2],
+            edges: &[(u64, u64, u32)],
+            first: u64,
+            nodes: &[u64],
+            what: &str,
+        ) -> [(bool, bool); 2] {
+            let mut entries = directions(edges, first);
+            let mut found = [(false, false); 2];
+            for direction in 0..2 {
+                push_each(&mut rows[direction], &entries[direction]);
+                let (sorted, _) = push_ordered(&mut chunked[direction], &mut entries[direction]);
+                let merged = chunked[direction].values().all(Adjacency::is_merged);
+                found[direction] = (sorted, merged);
+                assert_eq!(
+                    read(&chunked[direction], nodes, true),
+                    read(&rows[direction], nodes, true),
+                    "{what}, direction {direction}: the lists as sets"
+                );
+            }
+            found
+        }
+
+        /// Merges both and checks the lists agree entry for entry.
+        fn merged_agree(
+            chunked: &mut [BTreeMap<u64, Adjacency>; 2],
+            rows: &mut [BTreeMap<u64, Adjacency>; 2],
+            nodes: &[u64],
+            what: &str,
+        ) {
+            for direction in 0..2 {
+                merge(&mut chunked[direction]);
+                merge(&mut rows[direction]);
+                assert_eq!(
+                    read(&chunked[direction], nodes, false),
+                    read(&rows[direction], nodes, false),
+                    "{what}, direction {direction}: the merged lists"
+                );
+            }
+        }
+
+        /// A chunk in order of source and random by target: the outgoing side is
+        /// sorted and goes straight to the lists, the incoming side goes to the delta;
+        /// both read as a row at a time does, as sets before a merge and entry for
+        /// entry after.
+        #[test]
+        fn a_chunk_in_source_order_lists_both_directions_as_rows_do() {
+            let mut rng = Rng::new(450);
+            let nodes: Vec<u64> = (0..64).collect();
+            let mut edges = Vec::new();
+            for src in 0..64 {
+                for _ in 0..=rng.below(4) {
+                    let dst = rng.below(64) as u64;
+                    edges.push((src, dst, u32::from(rng.below(2) == 1)));
+                }
+            }
+            let mut chunked: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let mut rows: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let what = "source order";
+            let [incoming, outgoing] = push_both(&mut chunked, &mut rows, &edges, 1, &nodes, what);
+            assert_eq!(outgoing, (true, true), "outgoing: sorted, the direct path");
+            assert_eq!(incoming, (false, false), "incoming: grouped, the delta");
+            merged_agree(&mut chunked, &mut rows, &nodes, what);
+        }
+
+        /// A chunk in node order whose entries are out of order inside each node (two
+        /// edge types, other ends descending) has each node's run sorted, goes
+        /// straight to the lists, and `of_type` finds each entry.
+        #[test]
+        fn a_chunk_in_node_order_sorts_each_node_onto_the_lists() {
+            let mut entries = Vec::new();
+            for node in [3, 5] {
+                for (edge_type, other) in [(1, 9), (0, 8), (1, 4), (0, 2)] {
+                    entries.push((node, entry(edge_type, other, node * 10 + other)));
+                }
+            }
+            let mut groups = BTreeMap::new();
+            let (sorted, taken) = push_ordered(&mut groups, &mut entries);
+            assert!(sorted, "node order: sorted");
+            assert_eq!(taken, [0]);
+            assert!(entries.is_sorted(), "each node's run sorted by entry");
+            let adjacency = &groups[&0];
+            assert!(adjacency.is_merged(), "the direct path");
+            for node in [3, 5] {
+                let row = usize::try_from(node).unwrap();
+                let others = |edge_type| -> Vec<u64> {
+                    adjacency.of_type(row, edge_type).map(|a| a.other).collect()
+                };
+                assert_eq!(others(0), [2, 8], "node {node}, type 0");
+                assert_eq!(others(1), [4, 9], "node {node}, type 1");
+            }
+        }
+
+        /// A random chunk across two node row groups is sorted, each group taken once
+        /// and straight to its lists, and both groups read as a row at a time does.
+        #[test]
+        fn a_random_chunk_across_two_groups_takes_each_group_once() {
+            let mut rng = Rng::new(451);
+            let node = |rng: &mut Rng| {
+                let row = rng.below(32) as u64;
+                if rng.below(2) == 0 {
+                    row
+                } else {
+                    ROWS_PER_GROUP + row
+                }
+            };
+            let edges: Vec<(u64, u64, u32)> = (0..300)
+                .map(|_| (node(&mut rng), node(&mut rng), u32::from(rng.below(2) == 1)))
+                .collect();
+            let nodes: Vec<u64> = (0..32).chain(ROWS_PER_GROUP..ROWS_PER_GROUP + 32).collect();
+            for (direction, mut entries) in directions(&edges, 1).into_iter().enumerate() {
+                let mut chunked = BTreeMap::new();
+                let mut rows = BTreeMap::new();
+                push_each(&mut rows, &entries);
+                let (sorted, taken) = push_ordered(&mut chunked, &mut entries);
+                assert!(sorted, "direction {direction}: across groups, sorted");
+                assert_eq!(taken, [0, 1], "direction {direction}: each group once");
+                assert!(
+                    chunked.values().all(Adjacency::is_merged),
+                    "direction {direction}: the direct path"
+                );
+                assert_eq!(read(&chunked, &nodes, true), read(&rows, &nodes, true));
+                merge(&mut chunked);
+                merge(&mut rows);
+                assert_eq!(read(&chunked, &nodes, false), read(&rows, &nodes, false));
+            }
+        }
+
+        /// Chunks below the last list and then past it: a sorted chunk past the end of
+        /// a merged adjacency goes straight to the lists, one below it goes to the
+        /// delta, and every step reads as a row at a time does.
+        #[test]
+        fn chunks_below_and_past_the_last_list_read_as_rows_do() {
+            let mut rng = Rng::new(452);
+            let nodes: Vec<u64> = (0..48).collect();
+            let sorted_chunk = |rng: &mut Rng, sources: Range<u64>| -> Vec<(u64, u64, u32)> {
+                sources
+                    .flat_map(|src| [(src, 40 + src % 8, 0), (src, rng.below(48) as u64, 1)])
+                    .collect()
+            };
+            let mut chunked: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let mut rows: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let past = sorted_chunk(&mut rng, 10..20);
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &past, 1, &nodes, "first");
+            assert_eq!(outgoing, (true, true), "first: the direct path");
+            let below = sorted_chunk(&mut rng, 0..5);
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &below, 100, &nodes, "below");
+            assert_eq!(outgoing, (true, false), "below the last list: the delta");
+            merged_agree(&mut chunked, &mut rows, &nodes, "below");
+            let later = sorted_chunk(&mut rng, 30..40);
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &later, 200, &nodes, "past");
+            assert_eq!(
+                outgoing,
+                (true, true),
+                "past the last list: the direct path"
+            );
+            let random: Vec<(u64, u64, u32)> = (0..40)
+                .map(|_| (rng.below(48) as u64, rng.below(48) as u64, 0))
+                .collect();
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &random, 300, &nodes, "random");
+            assert!(!outgoing.0, "random: not sorted");
+            merged_agree(&mut chunked, &mut rows, &nodes, "random");
+        }
     }
 }

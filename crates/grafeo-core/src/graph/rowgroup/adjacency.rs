@@ -498,13 +498,14 @@ impl Adjacency {
         }
     }
 
-    /// Adds `run`, the entries of a chunk of creates sorted by row and then
-    /// by entry. Straight to the sorted lists, one copy each, when the
-    /// adjacency is merged (no delta, nothing removed) and the run starts
-    /// past the last row with a sorted list, or at it without going below
-    /// its last entry; otherwise into the delta, a row's entries at once,
-    /// under the merge rule of [`push`](Self::push).
-    pub(super) fn push_run(&mut self, run: &[(usize, Adjacent)]) {
+    /// Adds `run`, the entries of a chunk of creates, `sorted` when in order
+    /// of row and then of entry. A sorted run goes straight to the sorted
+    /// lists, one copy each, when the adjacency is merged (no delta, nothing
+    /// removed) and the run starts past the last row with a sorted list, or
+    /// at it without going below its last entry; any other run goes into the
+    /// delta, a row's consecutive entries at once, under the merge rule of
+    /// [`push`](Self::push).
+    pub(super) fn push_run(&mut self, run: &[(usize, Adjacent)], sorted: bool) {
         let Some(&(start, first)) = run.first() else {
             return;
         };
@@ -528,7 +529,8 @@ impl Adjacency {
         fn entries(row: &[(usize, Adjacent)]) -> impl Iterator<Item = Adjacent> + '_ {
             row.iter().map(|(_, entry)| *entry)
         }
-        if self.is_merged() && past_the_end {
+        if sorted && self.is_merged() && past_the_end {
+            debug_assert!(run.is_sorted(), "a run on the direct path is sorted");
             for row in rows {
                 if Some(row[0].0) == last_row {
                     self.extend_last_sorted(entries(row));
@@ -980,7 +982,7 @@ mod tests {
             for (row, entry) in &entries {
                 pushed.push(*row, *entry);
             }
-            chunked.push_run(&run(&entries));
+            chunked.push_run(&run(&entries), true);
             assert_eq!(lists(&chunked, 0..12), lists(&pushed, 0..12), "{what}");
             if straight {
                 assert_eq!(chunked.delta_len, 0, "{what}: no delta");
@@ -1033,7 +1035,7 @@ mod tests {
             for (row, entry) in entries {
                 pushed.push(row, entry);
             }
-            chunked.push_run(&run(&entries));
+            chunked.push_run(&run(&entries), true);
             let expected_delta = if straight { 0 } else { entries.len() };
             assert_eq!(chunked.delta_len, expected_delta, "{what}");
             assert_eq!(
@@ -1067,7 +1069,7 @@ mod tests {
         adjacency.push(0, edge(0, 2, 2));
         adjacency.merge();
         adjacency.remove(0, 1);
-        adjacency.push_run(&run(&[(3, edge(0, 0, 5))]));
+        adjacency.push_run(&run(&[(3, edge(0, 0, 5))]), true);
         assert_eq!(edges(&adjacency, 0), [2]);
         assert_eq!(edges(&adjacency, 3), [5]);
         assert_eq!(adjacency.delta_len, 1, "removed edges wait: to the delta");
@@ -1080,7 +1082,7 @@ mod tests {
         let entries: Vec<(usize, Adjacent)> = (0..=MERGE_MIN as u64)
             .map(|id| (0, edge(0, 1, 100 + id)))
             .collect();
-        large.push_run(&run(&entries));
+        large.push_run(&run(&entries), true);
         assert_eq!(large.delta_len, 0, "the run past the minimum merged");
         assert_eq!(large.sorted.len(), MERGE_MIN + 3);
     }
@@ -1352,9 +1354,9 @@ mod tests {
         adjacency.merge();
         check(&adjacency, "merged");
         let past_the_end = run(&[(6 * VECTOR_ROWS, next()), (6 * VECTOR_ROWS + 9, next())]);
-        adjacency.push_run(&past_the_end);
+        adjacency.push_run(&past_the_end, true);
         check(&adjacency, "a run past the end");
-        adjacency.push_run(&run(&[(2, next()), (VECTOR_ROWS + 1, next())]));
+        adjacency.push_run(&run(&[(2, next()), (VECTOR_ROWS + 1, next())]), true);
         check(&adjacency, "a run into the delta");
         adjacency.merge();
         check(&adjacency, "merged again");

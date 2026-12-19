@@ -393,19 +393,9 @@ impl Targets {
 
     /// Whether `text` is one of the string keys, or starts with the prefix.
     fn is_a_key(&self, text: &[u8]) -> bool {
-        if let Some(prefix) = &self.prefix {
-            return text.starts_with(prefix.as_bytes());
-        }
-        match self.strings() {
-            [] => false,
-            // Keys that share their start, as ids do, differ at their end.
-            [key] => {
-                let key = key.as_bytes();
-                key.last() == text.last() && key == text
-            }
-            keys => keys
-                .binary_search_by(|key| key.as_bytes().cmp(text))
-                .is_ok(),
+        match &self.prefix {
+            Some(prefix) => text.starts_with(prefix.as_bytes()),
+            None => is_among(self.strings(), text),
         }
     }
 
@@ -512,19 +502,17 @@ impl Targets {
                 found
             }
             HotValues::String(values) => {
-                let mut found = 0;
-                let mut rows = to_compare;
-                while rows != 0 {
-                    let bit = rows.trailing_zeros() as usize;
-                    rows &= rows - 1;
-                    if values
-                        .get(word * 64 + bit)
-                        .is_some_and(|value| self.is_a_key(value.as_bytes()))
-                    {
-                        found |= 1 << bit;
+                let rest = values.run_from(word * 64);
+                let run = &rest[..rest.len().min(64)];
+                match &self.prefix {
+                    Some(prefix) => {
+                        found_in_run(run, to_compare, |text| text.starts_with(prefix.as_bytes()))
+                    }
+                    None => {
+                        let keys = self.strings();
+                        found_in_run(run, to_compare, |text| is_among(keys, text))
                     }
                 }
-                found
             }
             HotValues::Other => {
                 let mut found = 0;
@@ -735,6 +723,36 @@ fn words_to_read(within: Option<&[&Bitset]>, words: Range<usize>, mut read: impl
             }
         }
     }
+}
+
+/// Whether `text` is one of `keys`, sorted.
+fn is_among(keys: &[ArcStr], text: &[u8]) -> bool {
+    match keys {
+        [] => false,
+        // Keys that share their start, as ids do, differ at their end.
+        [key] => {
+            let key = key.as_bytes();
+            key.last() == text.last() && key == text
+        }
+        keys => keys
+            .binary_search_by(|key| key.as_bytes().cmp(text))
+            .is_ok(),
+    }
+}
+
+/// The bits of `to_compare` whose string in `run`, a word's rows, `is_found` takes; a bit past the
+/// run holds no value.
+fn found_in_run(run: &[ArcStr], to_compare: u64, is_found: impl Fn(&[u8]) -> bool) -> u64 {
+    let mut found = 0;
+    let mut rows = to_compare;
+    while rows != 0 {
+        let bit = rows.trailing_zeros() as usize;
+        rows &= rows - 1;
+        if run.get(bit).is_some_and(|value| is_found(value.as_bytes())) {
+            found |= 1 << bit;
+        }
+    }
+    found
 }
 
 /// The bits of word `word` of `values` whose key is among `targets`, sorted. A column's values
@@ -1769,6 +1787,118 @@ mod tests {
                         assert_eq!(set_rows(&words), wanted, "hot: {name}");
                         assert!(exact, "hot, exact: {name}");
                     }
+                }
+            }
+        }
+    }
+
+    /// A hot string column read a word at a time, keys and prefixes alike, past the first page: a
+    /// short last page, vectors without a page, a later page, and found rows at bit 63.
+    #[test]
+    fn a_hot_string_read_finds_its_rows_on_every_page() {
+        const PAGE: usize = super::super::versions::VECTOR_ROWS;
+        let pool: Vec<Value> = ["name-1", "name-12", "name", "Zürich", "東京", "", "names"]
+            .map(string)
+            .to_vec();
+        let layouts = [
+            ("a page and a short one", vec![chunk(0, 2_085, 1)]),
+            ("only the second vector", vec![chunk(PAGE + 5, 100, 1)]),
+            (
+                "pages apart",
+                vec![chunk(0, 64, 1), chunk(3 * PAGE + 60, 4, 1)],
+            ),
+            ("every bit 63", vec![chunk(63, 4_096, 64)]),
+            ("a page ending in a word", vec![chunk(PAGE - 10, 10, 1)]),
+        ];
+        let of = |rows: &[usize]| {
+            let mut words = vec![0_u64; GROUP_WORDS];
+            for row in rows {
+                words[row / 64] |= 1 << (row % 64);
+            }
+            words
+        };
+        let scopes = [
+            ("all", vec![u64::MAX; GROUP_WORDS]),
+            (
+                "few",
+                of(&[
+                    0,
+                    63,
+                    PAGE - 1,
+                    PAGE,
+                    PAGE + 36,
+                    PAGE + 37,
+                    PAGE + 63,
+                    3 * PAGE + 63,
+                ]),
+            ),
+        ];
+        let prefixes = ["", "name", "name-1", "name-12", "Zü", "東", "x"];
+        let keys: [&[&str]; 5] = [
+            &["name-1"],
+            &["name"],
+            &["Zürich", "name-12"],
+            &["", "東京", "names"],
+            &["x"],
+        ];
+        let mut lookups: Vec<(String, Targets, Box<dyn Fn(&str) -> bool>)> = Vec::new();
+        for prefix in prefixes {
+            lookups.push((
+                format!("prefix {prefix:?}"),
+                Targets::starting_with(super::ArcStr::from(prefix)),
+                Box::new(move |text: &str| text.starts_with(prefix)),
+            ));
+        }
+        for list in keys {
+            lookups.push((
+                format!("keys {list:?}"),
+                Targets::new(list.iter().map(|key| string(key)).collect()).unwrap(),
+                Box::new(move |text: &str| list.contains(&text)),
+            ));
+        }
+        for (layout_name, layout) in &layouts {
+            let rows = rows_of(&pool, layout);
+            let columns = hot(&pool, layout);
+            let Some(ColumnRead::Hot(hot)) = columns.read(KEY) else {
+                panic!("{layout_name}: a hot column");
+            };
+            for (scope_name, scope) in &scopes {
+                for (lookup, targets, wanted_by) in &lookups {
+                    let name = format!("{layout_name}, {scope_name}, {lookup}");
+                    let wanted: Vec<usize> = rows
+                        .iter()
+                        .filter(|(row, value)| {
+                            scope[row / 64] & (1 << (row % 64)) != 0
+                                && value.as_str().is_some_and(wanted_by)
+                        })
+                        .map(|(row, _)| *row)
+                        .collect();
+                    let mut words = vec![0_u64; GROUP_WORDS];
+                    let mut exact = true;
+                    if targets.may_be_in(&hot) {
+                        for word in 0..GROUP_WORDS {
+                            let to_compare = scope[word] & hot.present().word(word);
+                            words[word] = targets.found_in_word(&hot, word, to_compare, &mut exact);
+                        }
+                    }
+                    if *layout_name == "a page and a short one" {
+                        // The second page holds 37 rows: the rest of its first word, the words after
+                        // it, and a vector without a page find nothing, whatever is asked.
+                        for (word, asked) in [
+                            (PAGE / 64, !((1_u64 << 37) - 1)),
+                            (PAGE / 64 + 1, u64::MAX),
+                            (2 * PAGE / 64 - 1, u64::MAX),
+                            (2 * PAGE / 64, u64::MAX),
+                        ] {
+                            assert_eq!(
+                                targets.found_in_word(&hot, word, asked, &mut exact),
+                                0,
+                                "{name}: past the run, word {word}"
+                            );
+                        }
+                    }
+                    assert_eq!(set_rows(&words), wanted, "{name}");
+                    assert!(exact, "exact: {name}");
                 }
             }
         }

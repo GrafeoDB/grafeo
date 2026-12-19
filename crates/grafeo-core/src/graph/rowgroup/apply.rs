@@ -540,7 +540,13 @@ impl Inner {
     /// meet, and the lock is held from here to the last write.
     fn check_chunk_rows(&self, ops: &[DataOp], read: Read) -> Result<(), ApplyError> {
         let mut ids = Vec::with_capacity(ops.len());
-        let mut seen_ends = FxHashSet::default();
+        // A chunk of edges names about as many ends as edges: room for them at once.
+        let ends = if matches!(ops.first(), Some(DataOp::CreateEdge { .. })) {
+            ops.len()
+        } else {
+            0
+        };
+        let mut seen_ends = FxHashSet::with_capacity_and_hasher(ends, Default::default());
         for op in ops {
             refuse_the_largest_id(op)?;
             match op {
@@ -555,11 +561,9 @@ impl Inner {
                         return Err(ApplyError::Exists(Entity::Edge(*id)));
                     }
                     for end in [src, dst] {
-                        if !seen_ends.contains(end) {
-                            if !self.node_visible(end.as_u64(), read)? {
-                                return Err(ApplyError::Missing(Entity::Node(*end)));
-                            }
-                            seen_ends.insert(*end);
+                        // Seen first here: on `Err` the set goes with the chunk.
+                        if seen_ends.insert(*end) && !self.node_visible(end.as_u64(), read)? {
+                            return Err(ApplyError::Missing(Entity::Node(*end)));
                         }
                     }
                     ids.push(id.as_u64());

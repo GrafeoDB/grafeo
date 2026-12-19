@@ -532,15 +532,27 @@ impl Value {
     }
 
     /// Whether this value is or holds (in a list, a map or a path) a
-    /// [`NodeRef`](Self::NodeRef) or an [`EdgeRef`](Self::EdgeRef).
+    /// [`NodeRef`](Self::NodeRef) or an [`EdgeRef`](Self::EdgeRef). Inlined,
+    /// as [`holds_point`](Self::holds_point) is: every checked write of a
+    /// value asks, and most values are neither.
     #[must_use]
+    #[inline]
     pub fn holds_reference(&self) -> bool {
         match self {
             Value::NodeRef(_) | Value::EdgeRef(_) => true,
+            Value::List(_) | Value::Map(_) | Value::Path { .. } => self.holds_nested_reference(),
+            _ => false,
+        }
+    }
+
+    /// [`holds_reference`](Self::holds_reference) of a list, map or path:
+    /// whether any value inside it holds a reference.
+    fn holds_nested_reference(&self) -> bool {
+        match self {
             Value::List(items) => items.iter().any(Value::holds_reference),
             Value::Map(map) => map.values().any(Value::holds_reference),
             Value::Path { nodes, edges } => {
-                nodes.iter().any(Value::holds_reference) || edges.iter().any(Value::holds_reference)
+                nodes.iter().chain(edges.iter()).any(Value::holds_reference)
             }
             _ => false,
         }
@@ -2683,6 +2695,74 @@ mod tests {
         ];
         for (name, value, expected) in rows {
             assert_eq!(value.holds_point(), expected, "{name}");
+        }
+    }
+
+    /// A node or edge reference counts, by itself or at any depth in a list,
+    /// a map, a path's nodes or a path's edges; nothing else does.
+    #[test]
+    fn holds_reference_finds_a_reference_at_any_depth() {
+        let richard = Value::NodeRef(crate::types::NodeId::new(7));
+        let founded = Value::EdgeRef(crate::types::EdgeId::new(3));
+        let list = |items: Vec<Value>| Value::List(items.into());
+        let map = |key: &str, value: Value| {
+            let mut entries = BTreeMap::new();
+            entries.insert(PropertyKey::new(key), value);
+            Value::Map(Arc::new(entries))
+        };
+        let path = |nodes: Vec<Value>, edges: Vec<Value>| Value::Path {
+            nodes: nodes.into(),
+            edges: edges.into(),
+        };
+        let dinesh = map("name", Value::String("Dinesh".into()));
+        let gilfoyle = map("name", Value::String("Gilfoyle".into()));
+        let rows = [
+            ("a node reference", richard.clone(), true),
+            ("an edge reference", founded.clone(), true),
+            (
+                "a list of a node reference",
+                list(vec![richard.clone()]),
+                true,
+            ),
+            (
+                "a map holding a list holding an edge reference",
+                map("by", list(vec![Value::Int64(1), founded.clone()])),
+                true,
+            ),
+            (
+                "a path whose node holds a reference",
+                path(vec![dinesh.clone(), map("boss", richard)], vec![]),
+                true,
+            ),
+            (
+                "a path whose edge holds a reference",
+                path(
+                    vec![dinesh.clone(), gilfoyle.clone()],
+                    vec![map("via", founded)],
+                ),
+                true,
+            ),
+            ("null", Value::Null, false),
+            ("an integer", Value::Int64(2014), false),
+            ("a string", Value::String("Pied Piper".into()), false),
+            ("an empty list", list(vec![]), false),
+            ("an empty map", Value::Map(Arc::new(BTreeMap::new())), false),
+            (
+                "a list of lists of strings",
+                list(vec![list(vec![Value::String("Hooli".into())])]),
+                false,
+            ),
+            (
+                "a path without a reference",
+                path(
+                    vec![dinesh, gilfoyle],
+                    vec![map("since", Value::Int64(2014))],
+                ),
+                false,
+            ),
+        ];
+        for (name, value, expected) in rows {
+            assert_eq!(value.holds_reference(), expected, "{name}");
         }
     }
 }

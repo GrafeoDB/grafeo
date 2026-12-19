@@ -25,6 +25,13 @@ use std::fmt;
 pub struct Date(i32);
 
 impl Date {
+    /// The number of days in `month` (1-12) of `year`; 0 for a month outside
+    /// 1 to 12.
+    #[must_use]
+    pub fn days_in_month(year: i32, month: u32) -> u32 {
+        days_in_month(year, month)
+    }
+
     /// Creates a date from year, month (1-12), and day (1-31).
     ///
     /// Returns `None` if the components are out of range.

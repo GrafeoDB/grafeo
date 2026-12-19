@@ -321,6 +321,7 @@ PEOPLE_QUERY = """
 """
 
 
+@pytest.mark.requires("arrow-export")
 def test_terms_export_to_arrow_as_native_values_or_text(db):
     pa = pytest.importorskip("pyarrow")
     db.execute_sparql(PEOPLE)
@@ -371,7 +372,9 @@ def test_both_exports_of_a_construct_load_back_as_its_graph(db):
     turtle = graph.to_turtle()
     assert f"<{EX}a\\u003Eb> <{EX}p\\u0020q> _:" in ntriples, ntriples
     labels = {word for word in ntriples.split() if word.startswith("_:")}
-    assert len(labels) == 1 and labels.pop().endswith("a:b"), ntriples
+    assert len(labels) == 1, ntriples
+    label = next(iter(labels))
+    assert label.endswith("a:b"), ntriples
     labels = {word for word in turtle.split() if word.startswith("_:")}
     assert len(labels) == 1, turtle
     label = labels.pop()
@@ -382,6 +385,7 @@ def test_both_exports_of_a_construct_load_back_as_its_graph(db):
     }}"""
     for text, form in [(ntriples, "ntriples"), (turtle, "turtle")]:
         copy = GrafeoDB()
-        assert copy.load_rdf_text(text, format=form) == 2, text
+        loaded = copy.load_rdf_text(text, format=form)
+        assert loaded == 2, text
         names = [row["n"] for row in copy.execute_sparql(query)]
         assert names == [Literal("Erlich")], text

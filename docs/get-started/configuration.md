@@ -79,6 +79,16 @@ let config = Config::in_memory()
 let db = GrafeoDB::with_config(config)?;
 ```
 
+A transaction's conflict sets (what it wrote, deleted and claimed) count against the limit: a
+write whose sets the limit cannot hold fails with `GRAFEO-S001`. A statement made only of
+deletes is never refused for the memory its deletes take: the rows they read and hold to delete
+them, their conflict sets and their changes may pass the limit until it commits and its deleted
+rows are collected. Memory the statement takes for anything else can be refused: a sort,
+`DISTINCT`, an aggregate other than one count, or a read of the graph after its first delete (a
+`MATCH`, or a `WITH`, `WHERE`, `UNWIND` or `RETURN` that reads values). A statement that also
+sets, creates, merges or removes can be refused as any write. The query memory limit, when one is
+set, still binds the rows a delete reads.
+
 ### Query limits
 
 Four settings bound what one statement may cost. Each is set per open (never stored in the

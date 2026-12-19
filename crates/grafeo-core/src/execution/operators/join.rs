@@ -15,6 +15,7 @@ use arcstr::ArcStr;
 use grafeo_common::types::rdf::Term;
 use grafeo_common::types::{Decimal, HashableValue, LogicalType, TemporalComparison, Value};
 
+use super::value_utils::{EqualAcrossKinds, ValueKinds};
 use super::{IdKind, Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::{
     ColumnTypes, DEFAULT_CHUNK_SIZE, DataChunkBuilder, copied_column_types,
@@ -353,6 +354,14 @@ enum KeyMatch {
     ValueEquality(TemporalComparison),
 }
 
+/// The kind of the value a key column holds in `row`; no kind for a null.
+fn key_kind(chunk: &DataChunk, column: usize, row: usize) -> ValueKinds {
+    chunk
+        .column(column)
+        .and_then(|column| column.kept_value(row))
+        .map_or_else(ValueKinds::default, |value| ValueKinds::of(&value))
+}
+
 /// How a [`HashJoinOperator`] reads its probe side.
 enum ProbeInput {
     /// Chunk by chunk, after the build side.
@@ -411,6 +420,9 @@ pub struct HashJoinOperator {
     current_probe_kept: bool,
     /// How keys match.
     keys: KeyMatch,
+    /// Under a `=` that raises across kinds, the kinds each build key holds (see
+    /// [`with_equal_across_kinds`](Self::with_equal_across_kinds)); else empty.
+    build_kinds: Vec<ValueKinds>,
     /// Whether the probe side is read chunk by chunk or whole first.
     probe_input: ProbeInput,
     /// Whether we're in the emit unmatched phase (for outer joins).
@@ -465,6 +477,7 @@ impl HashJoinOperator {
             residual: None,
             current_probe_kept: false,
             keys: KeyMatch::Exact,
+            build_kinds: Vec::new(),
             probe_input: ProbeInput::Streamed,
             emitting_unmatched: false,
             unmatched_chunk_idx: 0,
@@ -504,6 +517,19 @@ impl HashJoinOperator {
         self
     }
 
+    /// Sets what `=` gives two values of two kinds, for keys by value equality. Where it raises
+    /// (SQL/PGQ), a probe row with a key of another kind than one the build side holds meets
+    /// every build row: the filter above the join then compares the pairs in written order, and
+    /// raises as it would without the join.
+    #[must_use]
+    pub fn with_equal_across_kinds(mut self, equal: EqualAcrossKinds) -> Self {
+        self.build_kinds = match equal {
+            EqualAcrossKinds::Raises => vec![ValueKinds::default(); self.build_keys.len()],
+            EqualAcrossKinds::False => Vec::new(),
+        };
+        self
+    }
+
     /// Reads the whole probe side before the build side, so that the build
     /// side sees what the probe side wrote: in `UNWIND ... CREATE (:N {k: i})
     /// WITH i OPTIONAL MATCH (t:N {k: 301 - i})` the first rows look for
@@ -523,6 +549,12 @@ impl HashJoinOperator {
             // Initialize match tracking for outer joins
             if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                 self.build_matched.push(vec![false; chunk.row_count()]);
+            }
+
+            for (kinds, &column) in self.build_kinds.iter_mut().zip(&self.build_keys) {
+                for row in chunk.selected_indices() {
+                    *kinds = kinds.union(key_kind(&chunk, column, row));
+                }
             }
 
             // Add each row to the hash table
@@ -652,6 +684,18 @@ impl HashJoinOperator {
                 .collect();
             Ok(HashKey::Composite(keys))
         }
+    }
+
+    /// Whether `=` raises for a key of this probe row and one of the build side (see
+    /// [`with_equal_across_kinds`](Self::with_equal_across_kinds)).
+    fn meets_another_kind(&self, chunk: &DataChunk, row: usize) -> bool {
+        self.build_kinds
+            .iter()
+            .zip(&self.probe_keys)
+            .any(|(held, &column)| {
+                let kind = key_kind(chunk, column, row);
+                kind != ValueKinds::default() && !held.within(kind)
+            })
     }
 
     /// Refuses a probe row that holds anything but a node or an edge where a
@@ -862,6 +906,10 @@ impl Operator for HashJoinOperator {
         if matches!(self.keys, KeyMatch::ValueEquality(_))
             && self.join_type == JoinType::Inner
             && self.hash_table.is_empty()
+            && self
+                .build_kinds
+                .iter()
+                .all(|held| *held == ValueKinds::default())
         {
             return Ok(None);
         }
@@ -908,9 +956,20 @@ impl Operator for HashJoinOperator {
                         crate::execution::deadline::check()?;
                     }
                     let key = self.extract_key(probe_chunk, probe_row, &self.probe_keys)?;
+                    let every_row: Vec<(usize, usize)>;
                     // A NULL value-equality key meets nothing, not even the
                     // NULL keys an outer join keeps on the build side.
-                    let candidates = if matches!(self.keys, KeyMatch::ValueEquality(_))
+                    let candidates = if self.meets_another_kind(probe_chunk, probe_row) {
+                        every_row = self
+                            .build_chunks
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(chunk, rows)| {
+                                rows.selected_indices().map(move |row| (chunk, row))
+                            })
+                            .collect();
+                        Some(&every_row)
+                    } else if matches!(self.keys, KeyMatch::ValueEquality(_))
                         && key == HashKey::Null
                     {
                         None

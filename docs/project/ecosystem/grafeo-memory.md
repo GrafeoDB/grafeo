@@ -168,6 +168,8 @@ A `db_path` is always a single file. While it is open, Grafeo keeps its write-ah
 
 grafeo-memory 0.3 and later run on grafeo 0.6, which stores databases in a new format. The first open with grafeo 0.6 migrates a grafeo 0.5 database at the same path, and keeps the old one next to it as `<path>.pre-0.6`. grafeo 0.5 cannot open the migrated database, so stop every process that uses it and back it up first. To go back, stop the grafeo 0.6 processes, move the migrated file away, rename the `.pre-0.6` copy to the original path, and run `uv add "grafeo-memory<0.3" "grafeo<0.6"`; changes made after the migration are only in the migrated file. Memories need no migration step of their own. See [Upgrading to 0.6](../../get-started/upgrading/0.6.md) and the [grafeo-memory README](https://github.com/GrafeoDB/grafeo-memory#upgrading-grafeo-05-to-06).
 
+grafeo 0.6.4 also stores the graph in a new layout: a file it has written needs grafeo 0.6.4 or later, so keep every process on 0.6.4 once one has written the file. The first checkpoint keeps the earlier file as `<path>.pre-0.6.4` (see [the 0.6.4 note](../../get-started/upgrading/0.6.md#064-a-file-064-has-written-needs-064)).
+
 ## API Reference
 
 ### MemoryManager

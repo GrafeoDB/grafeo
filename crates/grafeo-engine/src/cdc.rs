@@ -579,46 +579,6 @@ const ENTRY_SLOT_BYTES: usize = std::mem::size_of::<(EntityKey, VecDeque<ChangeE
 /// value inline, and its control byte.
 const PROPERTY_SLOT_BYTES: usize = std::mem::size_of::<(String, Value)>() + 1;
 
-/// The bytes an event's property map of `capacity` takes with buckets of
-/// `slot` bytes: its buckets, by hashbrown's own rounding from a capacity
-/// (4 below 4, 8 below 8, else the power of two at or above eight sevenths
-/// of it), and the group of control bytes past them. Exact for a map built
-/// by inserts; a removal that leaves a tombstone lowers the capacity, which
-/// the rounding takes back up to the buckets. An empty map allocates nothing.
-fn table_bytes(capacity: usize, slot: usize) -> usize {
-    /// The control bytes past the buckets: hashbrown's group (`Group::WIDTH`),
-    /// 16 where it scans with SSE2 or LSX, 8 with NEON on aarch64, and
-    /// otherwise the generic group's word, u64 or u32 as in its
-    /// `control/group/generic.rs`.
-    const GROUP_BYTES: usize = if cfg!(all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "sse2",
-        not(miri)
-    )) || cfg!(all(
-        target_arch = "loongarch64",
-        target_feature = "lsx",
-        not(miri)
-    )) {
-        16
-    } else if cfg!(any(
-        target_pointer_width = "64",
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        target_arch = "wasm32"
-    )) {
-        8
-    } else {
-        4
-    };
-    let buckets = match capacity {
-        0 => return 0,
-        1..4 => 4,
-        4..8 => 8,
-        _ => (capacity * 8 / 7).next_power_of_two(),
-    };
-    buckets * slot + GROUP_BYTES
-}
-
 /// The bytes a key takes in a commit's list, besides its heap bytes.
 const KEY_BYTES: usize = std::mem::size_of::<EntityKey>();
 
@@ -656,7 +616,7 @@ fn event_heap_bytes(event: &ChangeEvent) -> usize {
     };
     let properties = |properties: &Option<HashMap<String, Value>>| {
         properties.as_ref().map_or(0, |properties| {
-            table_bytes(properties.capacity(), PROPERTY_SLOT_BYTES)
+            crate::memory_usage::table_bytes(properties.capacity(), PROPERTY_SLOT_BYTES)
                 + properties
                     .iter()
                     .map(|(key, value)| key.capacity() + value.estimated_size_bytes())

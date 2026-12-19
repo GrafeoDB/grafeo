@@ -10,7 +10,7 @@ use crate::graph::rdf::{GraphAt, Literal, Term, TriplePattern};
 
 use super::path::evaluate_path;
 use super::report::ValidationResult;
-use super::shape::{Constraint, NodeKindValue, PropertyPath, SH, Severity, Shape};
+use super::shape::{Constraint, NodeKindValue, PropertyPath, SH, Shape};
 
 /// Context for constraint evaluation.
 pub struct EvalContext<'a> {
@@ -553,11 +553,10 @@ fn eval_less_than(
 // Logical constraints
 // =========================================================================
 
-/// Whether `node` conforms to `shape`: validating it reports no violation.
+/// Whether `node` conforms to `shape`: validating it reports no result, whatever its severity
+/// (SHACL 1.0, 3.4).
 fn conforms(shape: &Shape, node: &Term, ctx: &mut EvalContext<'_>) -> bool {
-    evaluate_shape_for_node(shape, node, ctx)
-        .iter()
-        .all(|r| r.severity != Severity::Violation)
+    evaluate_shape_for_node(shape, node, ctx).is_empty()
 }
 
 // Each logical constraint tests every value node: in a node shape the focus node, in a property

@@ -1,17 +1,23 @@
-//! The variables a SPARQL plan binds in every row it produces.
+//! The variables a plan binds in every row it produces, none of them null.
 //!
 //! Two SPARQL solutions are compatible when they agree on the variables both
 //! bind (SPARQL 1.1 sec 18.3): a variable one side may leave unbound (the
 //! right side of an OPTIONAL, one UNION branch, a BIND whose expression can
 //! fail) agrees with any value. A join hashes on the shared variables both
-//! sides always bind and checks the others per pair.
+//! sides always bind and checks the others per pair. The check that a bound
+//! element is not null (`optimizer::cycles`) leaves out the variables proven
+//! here.
+//!
+//! For an operator this does not know the answer is `None`, which each caller
+//! reads its own way: a SPARQL join takes the variables as always bound, the
+//! null check as possibly null.
 
 use std::collections::HashSet;
 
 use super::{LogicalExpression, LogicalOperator, NamedGraph, TripleComponent};
 
 /// The variables every row of `op` binds, or `None` for an operator this does
-/// not know, whose variables are then taken as always bound.
+/// not know.
 pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
     Some(match op {
         LogicalOperator::TripleScan(scan) => {
@@ -21,6 +27,37 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
             };
             let components = [&scan.subject, &scan.predicate, &scan.object];
             bound.extend(variables(components.into_iter().chain(&scan.graph)));
+            bound
+        }
+        LogicalOperator::NodeScan(scan) => {
+            let mut bound = match &scan.input {
+                Some(input) => always_bound(input)?,
+                None => HashSet::new(),
+            };
+            bound.insert(scan.variable.clone());
+            bound
+        }
+        LogicalOperator::EdgeScan(scan) => {
+            let mut bound = match &scan.input {
+                Some(input) => always_bound(input)?,
+                None => HashSet::new(),
+            };
+            bound.insert(scan.variable.clone());
+            bound
+        }
+        LogicalOperator::Expand(expand) => {
+            let mut bound = always_bound(&expand.input)?;
+            bound.insert(expand.to_variable.clone());
+            // A path of zero hops (`->?`, `*0..`) binds its edge as null.
+            if expand.min_hops >= 1 {
+                bound.extend(
+                    expand
+                        .edge_variable
+                        .iter()
+                        .chain(&expand.path_alias)
+                        .cloned(),
+                );
+            }
             bound
         }
         LogicalOperator::PropertyPath(path) => {
@@ -66,7 +103,7 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
         }
         LogicalOperator::Bind(bind) => {
             let mut bound = always_bound(&bind.input)?;
-            if matches!(bind.expression, LogicalExpression::Literal(_)) {
+            if matches!(&bind.expression, LogicalExpression::Literal(value) if !value.is_null()) {
                 bound.insert(bind.variable.clone());
             }
             bound

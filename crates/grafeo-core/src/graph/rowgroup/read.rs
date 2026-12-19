@@ -46,6 +46,10 @@ use crate::statistics::{EdgeTypeStatistics, LabelStatistics, Statistics};
 
 pub(super) use crate::graph::traits::compare_for_range;
 
+/// The entries an incoming scan tests at once (`each_incoming_by_scan`); a block holds a
+/// match rarely.
+const SCAN_BLOCK: usize = 16;
+
 /// A count kept as a signed total, as a size.
 fn size(count: i64) -> usize {
     usize::try_from(count.max(0)).unwrap_or(usize::MAX)
@@ -173,6 +177,22 @@ impl<'a> HopSides<'a> {
 }
 
 impl Inner {
+    /// The nodes of `ids` that `read` sees, in their order: one body for the
+    /// loop, which the first try and the retry of a read both call.
+    fn seen_node_ids(
+        &self,
+        ids: &[NodeId],
+        read: Read,
+    ) -> std::result::Result<Vec<NodeId>, Missing> {
+        let mut seen = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if self.node_visible(id.as_u64(), read)? {
+                seen.push(id);
+            }
+        }
+        Ok(seen)
+    }
+
     /// The value of `key` at a row of `columns` as `read` sees it.
     fn value_at(
         &self,
@@ -1466,13 +1486,24 @@ impl Inner {
             let base = index * ROWS_PER_GROUP;
             let (versions, ends) = (group.versions()?, group.all_ends()?);
             for (first, page) in ends.dst.pages() {
-                for (offset, &dst) in page.iter().enumerate() {
-                    let row = first + offset;
-                    if dst == raw && versions.visible(row, read) {
-                        seen(
-                            NodeId::new(*ends.src.at(row)),
-                            EdgeId::new(base + row as u64),
-                        );
+                // Most entries point elsewhere: a block is passed over on one test of all its
+                // entries, a branch-free fold per chunk of 16, which the compiler may vectorise.
+                for (block, entries) in page.chunks(SCAN_BLOCK).enumerate() {
+                    if entries
+                        .iter()
+                        .fold(0_u8, |any, &dst| any | u8::from(dst == raw))
+                        == 0
+                    {
+                        continue;
+                    }
+                    for (offset, &dst) in entries.iter().enumerate() {
+                        let row = first + block * SCAN_BLOCK + offset;
+                        if dst == raw && versions.visible(row, read) {
+                            seen(
+                                NodeId::new(*ends.src.at(row)),
+                                EdgeId::new(base + row as u64),
+                            );
+                        }
                     }
                 }
             }
@@ -1671,15 +1702,7 @@ impl GraphStore for RowGroupStore {
 
     fn filter_visible_node_ids(&self, ids: &[NodeId], view: ReadView) -> Result<Vec<NodeId>> {
         let read = Read::view(view);
-        self.read_with(|inner| {
-            let mut seen = Vec::with_capacity(ids.len());
-            for &id in ids {
-                if inner.node_visible(id.as_u64(), read)? {
-                    seen.push(id);
-                }
-            }
-            Ok(seen)
-        })
+        self.read_with(|inner| inner.seen_node_ids(ids, read))
     }
 
     fn node_property(&self, id: NodeId, key: &str, view: ReadView) -> Result<Option<Value>> {
@@ -3373,5 +3396,40 @@ mod tests {
             );
             tx.roll_back().unwrap();
         }
+    }
+
+    /// A store without backward edges reads a node's incoming edges by a scan of the
+    /// edge table: every edge into it, ascending, across pages and row groups, the
+    /// first and last row of a page among them, two in one block of the scan (rows 0
+    /// and 1, rows 2,040 and 2,047), and none it deleted.
+    #[test]
+    fn an_incoming_scan_finds_every_edge_across_pages_and_groups() {
+        use grafeo_common::types::EdgeId;
+
+        let store = RowGroupStore::with_backward_edges(false);
+        let target = store.create_node(&["Person"]);
+        let other = store.create_node(&["Person"]);
+        let rows = [0, 1, 2_040, 2_047, 2_048, 4_095, 65_535, 65_536, 65_600];
+        let mut into = Vec::new();
+        for row in 0..=65_600_u64 {
+            if rows.contains(&row) {
+                let edge = store.create_edge(other, target, "KNOWS");
+                assert_eq!(edge.as_u64(), row, "an edge's id is its row");
+                into.push(edge);
+            } else {
+                store.create_edge(other, other, "KNOWS");
+            }
+        }
+        assert!(store.delete_edge(into.remove(4)));
+        let found: Vec<EdgeId> = store
+            .edges(target, Direction::Incoming, &[], ReadView::latest())
+            .unwrap()
+            .into_iter()
+            .map(|(from, edge)| {
+                assert_eq!(from, other);
+                edge
+            })
+            .collect();
+        assert_eq!(found, into);
     }
 }

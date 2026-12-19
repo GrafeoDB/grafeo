@@ -637,6 +637,11 @@ fn an_open_that_cannot_remove_a_leftover_cursor_opens() {
     db.close().unwrap();
     drop(db);
     for count in 1..=64 {
+        // A failed open leaves the sidecar as it found it, plus the segment it had begun (#846):
+        // each count starts from the clean close.
+        if sidecar(&path).exists() {
+            std::fs::remove_dir_all(sidecar(&path)).unwrap();
+        }
         leave_a_cursor(&path);
         let opened = with_failure_at(count, || GrafeoDB::open(&path));
         if fired_failure().as_deref() == Some("cdc:cursor_remove") {

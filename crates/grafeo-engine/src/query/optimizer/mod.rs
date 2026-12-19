@@ -19,6 +19,7 @@ mod degrees;
 mod delim;
 mod intersect_hops;
 mod join_search;
+mod kinds_guards;
 mod pinned_far_end;
 pub(crate) use pinned_far_end::far_end_variable;
 mod identity_return;
@@ -460,8 +461,20 @@ impl Optimizer {
             (root, cycles::FreshNames::none())
         };
 
+        // Only a plan whose written checks may hold a comparison back gets guards.
+        #[cfg(feature = "sql-pgq")]
+        let may_guard = self.enable_filter_pushdown
+            && self.equal_across_kinds == EqualAcrossKinds::Raises
+            && kinds_guards::may_guard(&root);
+
         // Apply optimization rules
         if self.enable_filter_pushdown {
+            // A comparison that may raise waits for the checks written before it; its guard,
+            // which cannot raise, moves down with the rest.
+            #[cfg(feature = "sql-pgq")]
+            if may_guard {
+                root = kinds_guards::add_kinds_guards(root);
+            }
             // Propagate filters across LeftJoin shared variables BEFORE
             // pushdown, so OPTIONAL MATCH right-side subtrees pick up
             // the same WHERE constraints the main MATCH applies.
@@ -510,6 +523,10 @@ impl Optimizer {
         }
         if self.rules.has(PlannerRule::ProjectAfterTopK) {
             Self::project_after_top_k(&mut root);
+        }
+        #[cfg(feature = "sql-pgq")]
+        if may_guard {
+            root = kinds_guards::drop_idle_guards(root);
         }
 
         Ok(LogicalPlan {
@@ -1439,8 +1456,20 @@ impl Optimizer {
         op: LogicalOperator,
     ) -> LogicalOperator {
         // Subquery and volatile conjuncts stay above `op`, where they were
-        // written; only the others move down.
-        let (movable, pinned) = keeping_written_order(conjuncts(predicate), stays_in_place);
+        // written, and so does a comparison whose guard moves down for it (see
+        // `kinds_guards`); only the others move down.
+        let all = conjuncts(predicate);
+        let guarded: Vec<LogicalExpression> = all
+            .iter()
+            .filter_map(kinds_guards::guarded)
+            .cloned()
+            .collect();
+        let (movable, pinned) = self.keeping_written_order(all, |conjunct| {
+            stays_in_place(conjunct)
+                || guarded
+                    .iter()
+                    .any(|comparison| kinds_guards::same_comparison(comparison, conjunct))
+        });
         let predicate = match (conjunction(pinned), conjunction(movable)) {
             (Some(pinned), movable) => {
                 let input = match movable {
@@ -1520,7 +1549,7 @@ impl Optimizer {
                 // `id(s) = $s AND id(d) = $d` the first pins `s` before the
                 // expand walks its edges.
                 let introduced: HashSet<String> = introduced_vars.into_iter().cloned().collect();
-                let (below, after) = keeping_written_order(conjuncts(predicate), |conjunct| {
+                let (below, after) = self.keeping_written_order(conjuncts(predicate), |conjunct| {
                     !self.extract_variables(conjunct).is_disjoint(&introduced)
                 });
                 if let Some(below) = conjunction(below) {
@@ -1557,7 +1586,7 @@ impl Optimizer {
                 let (mut to_left, mut to_right, mut above) = (Vec::new(), Vec::new(), Vec::new());
                 for conjunct in conjuncts(predicate) {
                     let vars = self.extract_variables(&conjunct);
-                    let raises = !cannot_raise(&conjunct);
+                    let raises = !cannot_raise(&conjunct, self.equal_across_kinds);
                     let (in_left, in_right) = sides
                         .as_ref()
                         .filter(|_| !raises || above.is_empty())
@@ -1630,7 +1659,7 @@ impl Optimizer {
                 let (mut to_left, mut to_right, mut above) = (Vec::new(), Vec::new(), Vec::new());
                 for conjunct in conjuncts(predicate) {
                     let vars = self.extract_variables(&conjunct);
-                    let raises = !cannot_raise(&conjunct);
+                    let raises = !cannot_raise(&conjunct, self.equal_across_kinds);
                     let (in_left, in_right) = sides
                         .as_ref()
                         .filter(|_| !raises || above.is_empty())
@@ -1766,8 +1795,11 @@ impl Optimizer {
             // predicate against rows where those columns aren't bound and
             // every row would be filtered out.
             //
-            // What may raise does not commute with a check of what it reads, which was
-            // written before it: `FILTER a.k <> 0 FILTER 100 / a.k > 0`.
+            // What may raise does not commute with a check written before it:
+            // `FILTER a.k <> 0 FILTER 100 / a.k > 0`, or `FILTER b.k <> 0 FILTER 100 / a.k > 0`,
+            // nor with a label check of what it reads that no scan below reads:
+            // `(b:Member) WHERE b.k = 5` compares no `k` of another node. A cycle's closing check
+            // is the pattern's shape alone.
             LogicalOperator::Filter(inner_filter) => {
                 let predicate_vars = self.extract_variables(&predicate);
                 let inner_input_vars = self.collect_output_variables(&inner_filter.input);
@@ -1779,10 +1811,32 @@ impl Optimizer {
                         input: Box::new(LogicalOperator::Filter(inner_filter)),
                     });
                 }
-                let checked = self.extract_variables(&inner_filter.predicate);
-                let (below, above) = keeping_written_order(conjuncts(predicate), |conjunct| {
-                    !cannot_raise(conjunct)
-                        && !self.extract_variables(conjunct).is_disjoint(&checked)
+                let mut checks = Vec::new();
+                seek::split_conjuncts(&inner_filter.predicate, &mut checks);
+                let written = checks.iter().any(|check| is_written_check(check));
+                // The labels no scan below checks matter only to a check that may raise.
+                let raising = !written && !cannot_raise(&predicate, self.equal_across_kinds);
+                let labelled: HashSet<&str> = checks
+                    .iter()
+                    .filter(|_| raising)
+                    .filter_map(|check| {
+                        let (variable, label) =
+                            crate::query::planner::lpg::scan::label_checked(check)?;
+                        let scanned = any_operator(&inner_filter.input, &|op| {
+                            matches!(op, LogicalOperator::NodeScan(scan)
+                                if scan.variable == variable && scan.label.as_deref() == Some(label))
+                        });
+                        (!scanned).then_some(variable)
+                    })
+                    .collect();
+                let (below, above) = self.keeping_written_order(conjuncts(predicate), |conjunct| {
+                    !cannot_raise(conjunct, self.equal_across_kinds)
+                        && (written
+                            || (!labelled.is_empty()
+                                && self
+                                    .extract_variables(conjunct)
+                                    .iter()
+                                    .any(|variable| labelled.contains(variable.as_str()))))
                 });
                 let mut inner_filter = inner_filter;
                 if let Some(below) = conjunction(below) {
@@ -1807,6 +1861,27 @@ impl Optimizer {
                 input: Box::new(other),
             }),
         }
+    }
+
+    /// The `conjuncts` that may move on and those that stay, each in order: those `stays`
+    /// picks, and what may raise after any of them. A check that cannot raise may run
+    /// earlier; what may raise runs after every check written before it.
+    fn keeping_written_order(
+        &self,
+        conjuncts: Vec<LogicalExpression>,
+        stays: impl Fn(&LogicalExpression) -> bool,
+    ) -> (Vec<LogicalExpression>, Vec<LogicalExpression>) {
+        let (mut moving, mut staying) = (Vec::new(), Vec::new());
+        for conjunct in conjuncts {
+            if stays(&conjunct)
+                || (!staying.is_empty() && !cannot_raise(&conjunct, self.equal_across_kinds))
+            {
+                staying.push(conjunct);
+            } else {
+                moving.push(conjunct);
+            }
+        }
+        (moving, staying)
     }
 
     /// Starts each single-hop expand whose target a filter pins by a key,
@@ -2333,7 +2408,17 @@ struct JoinPlace {
     stops_early: bool,
 }
 
-/// Whether evaluating `expr` can never raise a condition, on any row: label
+/// Whether evaluating `expr` can never raise a condition, on any row, under `kinds`, the
+/// statement language's rule for comparing two kinds: [`raises_nothing`], and where a comparison
+/// of two kinds raises ([`EqualAcrossKinds::Raises`]: SQL/PGQ, 22G04), no comparison but of two
+/// literals of one kind.
+pub(crate) fn cannot_raise(expr: &LogicalExpression, kinds: EqualAcrossKinds) -> bool {
+    kinds_guards::is_guard(expr)
+        || raises_nothing(expr)
+            && (kinds == EqualAcrossKinds::False || compares_literals_of_one_kind(expr))
+}
+
+/// Whether evaluating `expr` can never raise, where values of two kinds compare: label
 /// checks, null checks, a property or `id(variable)` (null on what is no node or
 /// edge) against a literal or parameter, the string predicates (null on a
 /// non-string), the vector and text functions over such values (null on what
@@ -2341,12 +2426,12 @@ struct JoinPlace {
 /// list, the first version of what can raise: anything else may, such as
 /// arithmetic, a cast, a function, or a comparison of two variables (a node
 /// against an edge).
-pub(crate) fn cannot_raise(expr: &LogicalExpression) -> bool {
+fn raises_nothing(expr: &LogicalExpression) -> bool {
     let is_value = reads_a_value;
     match expr {
         LogicalExpression::Binary { left, op, right } => match op {
             BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => {
-                cannot_raise(left) && cannot_raise(right)
+                raises_nothing(left) && raises_nothing(right)
             }
             BinaryOp::Eq
             | BinaryOp::Ne
@@ -2360,7 +2445,7 @@ pub(crate) fn cannot_raise(expr: &LogicalExpression) -> bool {
             _ => false,
         },
         LogicalExpression::Unary { op, operand } => match op {
-            UnaryOp::Not => cannot_raise(operand),
+            UnaryOp::Not => raises_nothing(operand),
             UnaryOp::IsNull | UnaryOp::IsNotNull => {
                 is_value(operand) || matches!(operand.as_ref(), LogicalExpression::Variable(_))
             }
@@ -2377,15 +2462,49 @@ pub(crate) fn cannot_raise(expr: &LogicalExpression) -> bool {
     }
 }
 
-/// [`cannot_raise`] under `kinds`, the statement language's rule for comparing two kinds.
-/// Under [`EqualAcrossKinds::Raises`] (SQL/PGQ) a comparison of two kinds raises (22G04), so
-/// a comparison cannot raise only between two literals of one kind; label and null checks
-/// and the string predicates are as `cannot_raise` says. The check placement of the join
-/// search reads it; the other rewrites read `cannot_raise`.
-pub(crate) fn cannot_raise_in(expr: &LogicalExpression, kinds: EqualAcrossKinds) -> bool {
-    match kinds {
-        EqualAcrossKinds::False => cannot_raise(expr),
-        EqualAcrossKinds::Raises => cannot_raise(expr) && compares_literals_of_one_kind(expr),
+/// Whether `conjunct` is a check the statement writes, in `WHERE`, `FILTER` or an inline property
+/// map, and not the pattern's shape: a label check, or the check that a node met again is the one
+/// bound before (`SameElement`, which no language writes). What may raise never overtakes a
+/// written check; it may overtake the shape, and so meet rows the pattern does not match.
+pub(crate) fn is_written_check(conjunct: &LogicalExpression) -> bool {
+    // The pattern's shape and the guard of a comparison (see `kinds_guards`) are the planner's.
+    if kinds_guards::is_guard(conjunct)
+        || matches!(
+            conjunct,
+            LogicalExpression::Binary {
+                op: BinaryOp::SameElement,
+                ..
+            }
+        )
+    {
+        return false;
+    }
+    crate::query::planner::lpg::scan::label_checked(conjunct).is_none()
+}
+
+/// Whether a conjunct of `predicate` is a written check (see [`is_written_check`]).
+fn holds_a_written_check(predicate: &LogicalExpression) -> bool {
+    match predicate {
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => holds_a_written_check(left) || holds_a_written_check(right),
+        check => is_written_check(check),
+    }
+}
+
+/// Whether a filter in `op`, a pattern's plan, holds a written check: in `WHERE`, `FILTER` or
+/// an inline property map (see [`is_written_check`]).
+pub(crate) fn writes_a_check(op: &LogicalOperator) -> bool {
+    match op {
+        LogicalOperator::Filter(filter) => {
+            holds_a_written_check(&filter.predicate) || writes_a_check(&filter.input)
+        }
+        LogicalOperator::Expand(expand) => writes_a_check(&expand.input),
+        LogicalOperator::NodeScan(scan) => scan.input.as_deref().is_some_and(writes_a_check),
+        LogicalOperator::EdgeScan(scan) => scan.input.as_deref().is_some_and(writes_a_check),
+        other => other.children().into_iter().any(writes_a_check),
     }
 }
 
@@ -2612,24 +2731,6 @@ pub(crate) fn movable_variables(expr: &LogicalExpression) -> Option<HashSet<Stri
     let mut vars = HashSet::new();
     Optimizer::collect_variables(expr, &mut vars);
     Some(vars)
-}
-
-/// The `conjuncts` that may move on and those that stay, each in order: those `stays`
-/// picks, and what may raise after any of them. A check that cannot raise may run
-/// earlier; what may raise runs after every check written before it.
-fn keeping_written_order(
-    conjuncts: Vec<LogicalExpression>,
-    stays: impl Fn(&LogicalExpression) -> bool,
-) -> (Vec<LogicalExpression>, Vec<LogicalExpression>) {
-    let (mut moving, mut staying) = (Vec::new(), Vec::new());
-    for conjunct in conjuncts {
-        if stays(&conjunct) || (!staying.is_empty() && !cannot_raise(&conjunct)) {
-            staying.push(conjunct);
-        } else {
-            moving.push(conjunct);
-        }
-    }
-    (moving, staying)
 }
 
 /// A side of a join.

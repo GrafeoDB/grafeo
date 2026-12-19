@@ -108,6 +108,8 @@ fn features() -> Vec<&'static str> {
 /// - `version`: the package version.
 /// - `commit`: the full git commit hash the module was built from, or `None`
 ///   when it was built outside a git checkout (for example from an sdist).
+///   A build that sets `GRAFEO_BUILD_COMMIT` to a full hash names that commit,
+///   as the Linux wheels do.
 /// - `dirty`: whether tracked files had uncommitted changes at build time,
 ///   or `None` when `commit` is `None`.
 /// - `features`: the same list as `grafeo.features()`.

@@ -98,7 +98,7 @@ Generated queries run under the database's query timeout, 30 seconds by default.
 
 ## The Silicon Valley dataset
 
-`grafeo-datasets` ships the Pied Piper story as a graph of 64 nodes and 149 edges (`uv add "grafeo-datasets[grafeo]"`). Load it into a store and ask away:
+`grafeo-datasets` ships the Pied Piper story as a graph of 64 nodes and 153 edges (`uv add "grafeo-datasets[grafeo]"`). Load it into a store and ask away:
 
 ```python
 from grafeo_datasets import silicon_valley
@@ -155,6 +155,8 @@ store.as_retriever(search_type="mmr").invoke("smart appliances")
 ## Upgrading from 0.2
 
 grafeo-langchain 0.3 runs on grafeo 0.6, which migrates a grafeo 0.5 database to its single-file format the first time it opens it, and keeps the old files as `<path>.pre-0.6`. grafeo 0.5 cannot open the migrated database, so back it up first. To go back, delete the migrated file (and the `<path>.wal` directory next to it, if there is one), rename the `.pre-0.6` copy to the original path, and run `uv add "grafeo-langchain<0.3" "grafeo<0.6"`: grafeo-langchain 0.2 does not cap grafeo, so without the second pin it would install grafeo 0.6 and migrate the database again. See [Upgrading to 0.6](../../get-started/upgrading/0.6.md); the [README](https://github.com/GrafeoDB/grafeo-langchain#upgrading-from-grafeo-05-grafeo-langchain-02) has the steps, and the [changelog](https://github.com/GrafeoDB/grafeo-langchain/blob/main/CHANGELOG.md) lists what else changes.
+
+grafeo 0.6.4 also stores the graph in a new layout: a file it has written needs grafeo 0.6.4 or later, so keep every process on 0.6.4 once one has written the file. The first checkpoint keeps the earlier file as `<path>.pre-0.6.4` (see [the 0.6.4 note](../../get-started/upgrading/0.6.md#064-a-file-064-has-written-needs-064)).
 
 ## Requirements
 

@@ -680,6 +680,13 @@ impl OnFile {
     }
 }
 
+/// [`OnFile`] of the chunk at `index`: the cold case of a point read, out of its line.
+#[cold]
+#[inline(never)]
+fn on_file(index: usize) -> OnFile {
+    OnFile::at(index)
+}
+
 /// The first of `chunks` only the file holds.
 fn first_on_file(chunks: &[ColdChunk]) -> Option<OnFile> {
     chunks
@@ -1367,9 +1374,9 @@ impl SpillChunks {
         let mut held = self.places.len() * std::mem::size_of::<ColdChunk>() + bytes.len();
         for place in &self.places {
             let chunk = bytes.slice(place.range.clone());
-            held += LazyPointView::new(&chunk, place.codec, place.row_count)?.heap_bytes();
+            held += LazyPointView::heap_bytes_of(&chunk, place.codec, place.row_count)?;
         }
-        // The views are gone, so the bytes are the plan's alone again.
+        // The slices are gone, so the bytes are the plan's alone again.
         self.bytes = Vec::from(bytes);
         Ok(held)
     }
@@ -2051,7 +2058,9 @@ impl Column {
         self.is_cold() && self.cold.lock().iter().any(ColdChunk::is_spilled)
     }
 
-    /// Reads a value from its chunk's point view, decoding only that value.
+    /// Reads a value from its chunk's point view, decoding only that value. A chunk in memory
+    /// or mapped is read in place; one only the file holds is the cold case.
+    #[inline]
     fn get(&self, row: usize) -> std::result::Result<Option<Value>, OnFile> {
         if let Some(hot) = self.hot.get() {
             return Ok(hot.get(row));
@@ -2060,13 +2069,19 @@ impl Column {
         if let Some(hot) = self.hot.get() {
             return Ok(hot.get(row));
         }
-        let Some(index) = cold.iter().position(|chunk| chunk.holds(row)) else {
+        let Some((index, chunk)) = cold.iter().enumerate().find(|(_, chunk)| chunk.holds(row))
+        else {
             return Ok(None);
         };
-        let point = cold[index].point(index)?;
-        Ok(u32::try_from(row - cold[index].first_row)
-            .ok()
-            .and_then(|offset| point.get(offset)))
+        match &chunk.body {
+            Body::Memory { bytes, point } | Body::Spilled { bytes, point } => {
+                let point = point.get(bytes, chunk.codec, chunk.row_count);
+                Ok(u32::try_from(row - chunk.first_row)
+                    .ok()
+                    .and_then(|offset| point.get(offset)))
+            }
+            Body::OnFile { .. } => Err(on_file(index)),
+        }
     }
 
     /// The decoded values, to change; [`OnFile`] for a chunk only the file
@@ -2300,7 +2315,20 @@ impl Columns {
 
     /// The miss of the chunk that holds row `row` of a column only the file
     /// holds; nothing for a row in none, and for a key with a column in memory.
+    /// The check is inline, for [`get`](Self::get) and the reads of a key with
+    /// no column; the search of the chunks is out of line.
+    #[inline]
     pub(super) fn refuse_row(&self, key: u32, row: usize) -> std::result::Result<(), Missing> {
+        if self.on_file.of(key).is_empty() {
+            return Ok(());
+        }
+        self.refuse_row_on_file(key, row)
+    }
+
+    /// [`refuse_row`](Self::refuse_row) for a key the file holds chunks of.
+    #[cold]
+    #[inline(never)]
+    fn refuse_row_on_file(&self, key: u32, row: usize) -> std::result::Result<(), Missing> {
         let base = self.base();
         match self
             .on_file
@@ -2758,6 +2786,9 @@ impl Columns {
         refs
     }
 
+    /// What to load for chunk `chunk` of key `key`'s column: the cold case of every read.
+    #[cold]
+    #[inline(never)]
     pub(super) fn missing(&self, key: u32, chunk: OnFile) -> Missing {
         Missing::new(
             self.table,
@@ -2873,7 +2904,10 @@ impl Columns {
         (!chunks.is_empty()).then_some(ColumnRead::Cold(chunks))
     }
 
-    /// The value of key `key` at `row`.
+    /// The value of key `key` at `row`. Inlined: not inlined, its result
+    /// returns through memory, and a write that reads the value it replaces
+    /// costs about 28 instructions more per read (Callgrind, store_apply rows).
+    #[inline]
     pub(super) fn get(&self, key: u32, row: usize) -> std::result::Result<Option<Value>, Missing> {
         match self.by_key.get(&key) {
             Some(column) => column.get(row).map_err(|chunk| self.missing(key, chunk)),
@@ -3090,6 +3124,7 @@ impl Columns {
     }
 
     /// The value of key `key` at `row` as `read` sees it.
+    #[inline]
     pub(super) fn get_at(
         &self,
         key: u32,
@@ -3381,6 +3416,22 @@ impl Columns {
             .filter_map(|column| column.hot.get_mut())
         {
             hot.rebuild_stale_bound();
+        }
+    }
+
+    /// Gives back the presence bits, and a boolean column's value bits, past each hot column's
+    /// last value (`reclaim`, after its clears).
+    pub(super) fn shrink_bits(&mut self) {
+        for column in self.by_key.values_mut() {
+            let Some(hot) = column.hot.get_mut() else {
+                continue;
+            };
+            let before = counts_of_hot(hot);
+            hot.present.shrink();
+            if let Data::Bool(bits) = &mut hot.data {
+                bits.shrink();
+            }
+            self.counted.moved(before, counts_of_hot(hot));
         }
     }
 

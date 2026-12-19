@@ -26,8 +26,16 @@ def knows():
     [
         ("gql", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) RETURN a, r, b"),
         ("gql", "MATCH (b)<-[r:KNOWS]-(a:Person {name: 'Alix'}) RETURN a, r, b"),
-        ("cypher", "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) RETURN a, r, b"),
-        ("cypher", "MATCH (b)<-[r:KNOWS]-(a:Person {name: 'Alix'}) RETURN a, r, b"),
+        pytest.param(
+            "cypher",
+            "MATCH (a:Person {name: 'Alix'})-[r:KNOWS]->(b) RETURN a, r, b",
+            marks=pytest.mark.requires("cypher"),
+        ),
+        pytest.param(
+            "cypher",
+            "MATCH (b)<-[r:KNOWS]-(a:Person {name: 'Alix'}) RETURN a, r, b",
+            marks=pytest.mark.requires("cypher"),
+        ),
     ],
 )
 def test_an_edge_names_its_type_and_endpoints(knows, language, query):
@@ -41,7 +49,9 @@ def test_an_edge_names_its_type_and_endpoints(knows, language, query):
     assert (r["_source"], r["_target"]) == (a["_id"], b["_id"]), "the stored direction"
 
 
-@pytest.mark.parametrize("language", ["gql", "cypher"])
+@pytest.mark.parametrize(
+    "language", ["gql", pytest.param("cypher", marks=pytest.mark.requires("cypher"))]
+)
 def test_order_by_limit_returns_the_node(language):
     db = GrafeoDB()
     db.execute(

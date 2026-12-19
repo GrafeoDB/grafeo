@@ -14,10 +14,14 @@
 use grafeo_common::types::{PropertyKey, Value};
 use grafeo_engine::GrafeoDB;
 
-/// More rows than a batch of 2048, none of which finds a city.
-const HOMELESS: usize = 2500;
-/// The people after them, each with a city.
-const HOUSED: usize = 500;
+/// The rows of a batch.
+const BATCH: usize = 2048;
+/// More rows than a batch, none of which finds a city.
+const HOMELESS: usize = 2100;
+const _: () = assert!(HOMELESS > BATCH);
+/// The people after them, each with a city. Few: re-matching a bound edge reads every edge for
+/// each row.
+const HOUSED: usize = 100;
 /// As many that a batch of nulls and cities is followed by one of cities alone.
 const HOUSED_BATCHES: usize = 2500;
 
@@ -81,6 +85,29 @@ fn rows(db: &GrafeoDB, language: &str, query: &str) -> Vec<Vec<Value>> {
         .unwrap_or_else(|error| panic!("{language}: {query}: {error}"))
         .rows()
         .to_vec()
+}
+
+/// Each source gives more null rows than a batch holds, beside its elements.
+#[test]
+fn each_source_holds_more_nulls_than_a_batch() {
+    let db = people(HOUSED);
+    for language in ["gql", "cypher"] {
+        for (_, source) in sources() {
+            let counted = format!("{source} RETURN count(*) AS rows, count(x) AS elements");
+            let counts = rows(&db, language, &counted);
+            let [total, elements] = counts[0].as_slice() else {
+                panic!("{language}: {counted}: {counts:?}");
+            };
+            assert_eq!(
+                (total, elements),
+                (
+                    &Value::Int64(i64::try_from(HOMELESS + HOUSED).unwrap()),
+                    &housed()
+                ),
+                "{language}: {counted}"
+            );
+        }
+    }
 }
 
 #[test]

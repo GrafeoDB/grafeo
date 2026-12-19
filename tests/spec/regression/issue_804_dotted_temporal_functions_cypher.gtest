@@ -67,10 +67,25 @@ tests:
       rows:
         - ["2015-07-21T21:40:32.142+01:00", "16:30+01:00"]
 
-  # A year that a date or a local datetime cannot hold is no value, where it
-  # wrapped around before (or overflowed in a debug build).
+  # A year that a date or a local datetime cannot hold is no value in a text,
+  # where it wrapped around before (or overflowed in a debug build).
   - name: a_year_beyond_the_range_of_a_date_is_no_value
-    query: "RETURN date('+999999999-12-31') IS NULL AS date, localdatetime('-999999999-01-01') IS NULL AS local, localdatetime({year: 300000}) IS NULL AS map, date({year: 300000}) IS NULL AS wide"
+    query: "RETURN date('+999999999-12-31') IS NULL AS date, localdatetime('-999999999-01-01') IS NULL AS local, date({year: 300000}) IS NULL AS wide"
     expect:
       rows:
-        - [true, true, true, false]
+        - [true, true, false]
+
+  # In a map it is refused by name (#847).
+  - name: a_year_beyond_what_a_local_datetime_holds_is_refused
+    query: "RETURN localdatetime({year: 300000}) AS map"
+    expect:
+      error: "year 300000"
+      gql_status: "22008"
+
+  # A fraction of a second is written in groups of three digits, as java.time
+  # writes it.
+  - name: a_fraction_of_a_second_is_written_in_groups_of_three
+    query: "RETURN toString(localtime('12:00:00.5')) AS a, toString(localtime('12:00:00.0005')) AS b, toString(time('12:00:00.12345+01:00')) AS c"
+    expect:
+      rows:
+        - ["12:00:00.500", "12:00:00.000500", "12:00:00.123450+01:00"]

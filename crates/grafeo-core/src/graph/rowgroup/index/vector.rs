@@ -316,18 +316,27 @@ impl Inner {
     /// value or a label removed leaves the index at once
     /// (`sync_vector_entry`). Besides the rows that wait for a reclamation,
     /// only a row with a stamp or a chain can (see
-    /// [`unsettled_rows`](Self::unsettled_rows)).
+    /// [`unsettled_rows`](Self::unsettled_rows)). A deleted row is listed only
+    /// when `holds` says the index has it: one the index never held, such as
+    /// a node without the label, has nothing there to take out.
     pub(in crate::graph::rowgroup) fn rows_changed_after(
         &self,
         property: &str,
         epoch: u64,
+        holds: &dyn Fn(NodeId) -> bool,
     ) -> Vec<NodeId> {
         let key = self.keys.get_id(property);
         let after = |stamp: u64| stamp != ABSENT && (stamp & PENDING != 0 || stamp > epoch);
         let mut rows = Vec::new();
         for (index, group) in &self.nodes {
             let base = index * ROWS_PER_GROUP;
-            rows.extend(group.dead.rows().map(|row| NodeId::new(base + row as u64)));
+            rows.extend(
+                group
+                    .dead
+                    .rows()
+                    .map(|row| NodeId::new(base + row as u64))
+                    .filter(|&id| holds(id)),
+            );
             // Versions on file hold no stamp, and a chain keeps its group's
             // parts in memory (it lists the group): nothing there changed.
             let Some(versions) = group.versions.get() else {
@@ -337,7 +346,7 @@ impl Inner {
             for row in unsettled {
                 let version = versions.get(row);
                 let changed = after(version.created)
-                    || version.deleted != ABSENT
+                    || (version.deleted != ABSENT && holds(NodeId::new(base + row as u64)))
                     || key.is_some_and(|key| {
                         group.columns.kept(key, row).any(|(stamp, _)| after(stamp))
                     })
@@ -1005,7 +1014,7 @@ impl RowGroupStore {
     pub fn nodes_changed_after(&self, property: &str, epoch: EpochId) -> Vec<NodeId> {
         self.inner
             .read()
-            .rows_changed_after(property, epoch.as_u64())
+            .rows_changed_after(property, epoch.as_u64(), &|_| true)
     }
 
     /// Retrieves the vector index for a label and a property, built now if it

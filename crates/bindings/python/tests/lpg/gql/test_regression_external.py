@@ -1580,6 +1580,7 @@ class TestMultiMatchCreateEdge:
         assert nodes[0]["cnt"] == 2, "Should still have 2 nodes"
         assert edges[0]["cnt"] == 1, "Should have 1 edge"
 
+    @pytest.mark.requires("cypher")
     def test_two_match_clauses_then_create_in_cypher(self, db):
         """The user's form (#181): two MATCH clauses, then a CREATE."""
         db.execute_cypher("CREATE (:A {id: '1'})")
@@ -1730,6 +1731,7 @@ class TestAggregationWithFunctions:
 class TestOrderByLimitReturnsTheNode:
     """`RETURN n ORDER BY n.title LIMIT 50` returns the node, not its id (#335)."""
 
+    @pytest.mark.requires("cypher")
     def test_order_by_limit_returns_node(self, db):
         db.execute("INSERT (:Article {title: 'A2', body: 'attention mechanisms'})")
         db.execute("INSERT (:Article {title: 'A1', body: 'rust database internals'})")

@@ -2,7 +2,12 @@
 
 use std::collections::HashSet;
 
-use crate::query::plan::{BinaryOp, CreateElement, FilterOp, LogicalExpression, LogicalOperator};
+use grafeo_common::collections::GrafeoSet;
+
+use crate::query::plan::{
+    BinaryOp, CreateElement, FilterOp, LogicalExpression, LogicalOperator, NodeScanOp, UnaryOp,
+    always_bound,
+};
 
 /// Rewrites every expand that binds a variable its input already binds: a
 /// target node, such as the last hop of `(a)-->(b)-->(a)` or of
@@ -29,7 +34,7 @@ pub(super) fn close_cycles_naming(op: LogicalOperator) -> (LogicalOperator, Fres
 /// `_bound_edge_N` for an edge, skipping the ones the plan already uses: a
 /// user may name a variable `_cycle_end_0` too.
 pub(super) struct FreshNames {
-    taken: HashSet<String>,
+    taken: GrafeoSet<String>,
     next: usize,
     /// The names it has given.
     made: HashSet<String>,
@@ -44,7 +49,7 @@ impl FreshNames {
     /// Names for a plan that follows no edge, whose search makes none.
     pub(super) fn none() -> Self {
         Self {
-            taken: HashSet::new(),
+            taken: GrafeoSet::default(),
             next: 0,
             made: HashSet::new(),
         }
@@ -52,7 +57,7 @@ impl FreshNames {
 
     /// Names that no variable of `op` has.
     pub(super) fn for_plan(op: &LogicalOperator) -> Self {
-        let mut taken = HashSet::new();
+        let mut taken = GrafeoSet::default();
         plan_names(op, &mut taken);
         Self {
             taken,
@@ -93,9 +98,33 @@ fn close(
     let Some(bound) = expand.input.bound_variables(imports) else {
         return LogicalOperator::Expand(expand);
     };
+    // A null never is the same element: a row that holds one is dropped before the scan
+    // it would run (pushdown moves the check there, see `scanned_per_row`). A variable the
+    // scan's input binds in every row, such as a node of an earlier MATCH, needs no check.
+    let per_row = scanned_per_row(&expand.input).and_then(|scan| {
+        let input = scan.input.as_deref()?;
+        let columns = super::bound_columns(input)?;
+        Some((
+            scan.variable.clone(),
+            columns,
+            always_bound(input).unwrap_or_default(),
+        ))
+    });
+    let mut nulls = Vec::new();
+    let mut check_null = |name: &String| {
+        if per_row.as_ref().is_some_and(|(scanned, columns, proven)| {
+            name != scanned && columns.contains(name) && !proven.contains(name)
+        }) {
+            nulls.push(LogicalExpression::Unary {
+                op: UnaryOp::IsNotNull,
+                operand: Box::new(LogicalExpression::Variable(name.clone())),
+            });
+        }
+    };
     let mut checks = Vec::new();
     if bound.contains(&expand.to_variable) {
         let target = std::mem::replace(&mut expand.to_variable, fresh.next("_cycle_end"));
+        check_null(&target);
         checks.push(same(&expand.to_variable, target));
     }
     // A variable-length hop binds a list of edges, which compares as a list.
@@ -104,6 +133,7 @@ fn close(
         && bound.contains(edge.as_str())
     {
         let bound_edge = std::mem::replace(edge, fresh.next("_bound_edge"));
+        check_null(&bound_edge);
         checks.push(LogicalExpression::Binary {
             left: Box::new(LogicalExpression::Variable(edge.clone())),
             op: if edge_list {
@@ -114,6 +144,7 @@ fn close(
             right: Box::new(LogicalExpression::Variable(bound_edge)),
         });
     }
+    checks.append(&mut nulls);
     let Some(predicate) = checks
         .into_iter()
         .reduce(|left, right| LogicalExpression::Binary {
@@ -131,6 +162,18 @@ fn close(
     })
 }
 
+/// The node scan that `op` runs, below expands and filters only; it runs once per row of
+/// its input, if it has one. Pushdown moves a filter on the input's columns into that input
+/// (see `bound_columns`).
+fn scanned_per_row(op: &LogicalOperator) -> Option<&NodeScanOp> {
+    match op {
+        LogicalOperator::Expand(expand) => scanned_per_row(&expand.input),
+        LogicalOperator::Filter(filter) => scanned_per_row(&filter.input),
+        LogicalOperator::NodeScan(scan) => Some(scan),
+        _ => None,
+    }
+}
+
 /// The fresh variable is the node bound before ([`BinaryOp::SameElement`]): a value bound
 /// there is refused, never read as the id of a node.
 pub(super) fn same(fresh: &str, bound: String) -> LogicalExpression {
@@ -142,7 +185,7 @@ pub(super) fn same(fresh: &str, bound: String) -> LogicalExpression {
 }
 
 /// Adds every name that `op` or an operator below it binds.
-pub(crate) fn plan_names(op: &LogicalOperator, names: &mut HashSet<String>) {
+pub(crate) fn plan_names(op: &LogicalOperator, names: &mut GrafeoSet<String>) {
     let bound: Vec<&String> = match op {
         LogicalOperator::NodeScan(scan) => vec![&scan.variable],
         LogicalOperator::EdgeScan(scan) => vec![&scan.variable],

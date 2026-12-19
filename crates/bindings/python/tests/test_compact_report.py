@@ -1,6 +1,7 @@
 """What compact() reports: the checkpoint, the versions dropped and the rows
 whose property values it compressed, in memory and in a database file."""
 
+import pytest
 from grafeo import GrafeoDB
 
 
@@ -60,6 +61,7 @@ def edges_from_a(db):
     return [(row["t"], row["n"]) for row in rows]
 
 
+@pytest.mark.requires("cypher")
 def test_compact_with_several_edge_types_in_memory():
     db = GrafeoDB()
     for statement in SEVERAL_EDGE_TYPES:
@@ -68,6 +70,7 @@ def test_compact_with_several_edge_types_in_memory():
     assert edges_from_a(db) == [("CALLS", "b"), ("USES_TYPE", "c")]
 
 
+@pytest.mark.requires("cypher")
 def test_compact_with_several_edge_types_survives_a_reopen(tmp_path):
     path = str(tmp_path / "calls.grafeo")
     db = GrafeoDB(path)

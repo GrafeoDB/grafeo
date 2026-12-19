@@ -378,6 +378,36 @@ fn equal_rows_before_a_union_stay_apart() {
     }
 }
 
+/// Each row before a set union keeps its own matches: two rows that reach the
+/// same end both keep it, and a row whose matches are all those of the row
+/// before keeps every one.
+#[test]
+fn rows_before_a_set_union_that_reach_the_same_end_both_keep_it() {
+    let db = people();
+    assert_rows(
+        &db,
+        "MATCH (s:Person) MATCH (s)-[:KNOWS]->(b) | (s)-[:LIKES]->(b) RETURN s.name, b.name",
+        &[
+            &["\"Alix\"", "\"Gus\""],
+            &["\"Alix\"", "\"Gus\""],
+            &["\"Gus\"", "\"Alix\""],
+            &["\"Gus\"", "\"Vincent\""],
+            &["\"Vincent\"", "\"Vincent\""],
+        ],
+    );
+    assert_rows(
+        &db,
+        "UNWIND [1, 1] AS i MATCH (s {name: 'Alix'}) \
+         MATCH (s)-[:KNOWS]->(b) | (s)-[:KNOWS]->(b) RETURN i, b.name",
+        &[
+            &["1", "\"Gus\""],
+            &["1", "\"Gus\""],
+            &["1", "\"Gus\""],
+            &["1", "\"Gus\""],
+        ],
+    );
+}
+
 #[test]
 fn a_union_inside_a_union_is_one_set() {
     let db = people();

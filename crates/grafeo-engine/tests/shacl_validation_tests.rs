@@ -949,3 +949,169 @@ fn closed_shape_integration() {
         "Should have a Closed violation"
     );
 }
+
+// =========================================================================
+// Conformance and severity (SHACL 1.0 sections 2.1.5, 3.4 and 3.6.1)
+// =========================================================================
+
+/// Alix has no city, Gus has one; the shapes graph holds `shapes`, written with the `sh:` and
+/// `ex:` prefixes.
+fn alix_and_gus_with(shapes: &str) -> GrafeoDB {
+    setup_validation(
+        r#"INSERT DATA {
+            <http://ex.org/alix> a <http://ex.org/Person> ; <http://ex.org/name> "Alix" .
+            <http://ex.org/gus> a <http://ex.org/Person> ; <http://ex.org/name> "Gus" ;
+                <http://ex.org/city> "Amsterdam" .
+        }"#,
+        &format!(
+            "PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX ex: <http://ex.org/> \
+             INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{ {shapes} }} }}"
+        ),
+    )
+}
+
+/// A shape that every person without a city fails, with `severity`.
+fn city_required(severity: &str) -> String {
+    format!(
+        "ex:CityShape a sh:NodeShape ; sh:targetClass ex:Person ; sh:property [ \
+         sh:path ex:city ; sh:minCount 1 ; sh:severity sh:{severity} ] ."
+    )
+}
+
+/// Data conforms only when validation gives no result at all, whatever its severity.
+#[test]
+fn a_report_conforms_only_without_any_result() {
+    use grafeo_core::graph::rdf::shacl::Severity;
+    for (severity, expected) in [
+        ("Warning", Severity::Warning),
+        ("Info", Severity::Info),
+        ("Violation", Severity::Violation),
+    ] {
+        let db = alix_and_gus_with(&city_required(severity));
+        let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+        assert_eq!(
+            report
+                .results
+                .iter()
+                .map(|r| (r.focus_node.to_string(), r.severity))
+                .collect::<Vec<_>>(),
+            [("<http://ex.org/alix>".to_string(), expected)],
+            "{severity}"
+        );
+        assert!(!report.conforms, "{severity}: {report}");
+    }
+    let db = alix_and_gus_with(
+        "ex:NameShape a sh:NodeShape ; sh:targetClass ex:Person ; sh:property [ \
+         sh:path ex:name ; sh:minCount 1 ; sh:severity sh:Warning ] .",
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    assert!(report.results.is_empty(), "{report}");
+    assert!(report.conforms, "{report}");
+}
+
+/// A value node conforms to a shape only when validating it gives no result, so an inner shape
+/// that fails with a warning or an info makes `sh:node` fail and `sh:not` pass.
+#[test]
+fn an_inner_shape_failing_with_a_warning_does_not_conform() {
+    for severity in ["Warning", "Info"] {
+        let inner = format!(
+            "ex:HasCity a sh:NodeShape ; sh:property [ \
+             sh:path ex:city ; sh:minCount 1 ; sh:severity sh:{severity} ] ."
+        );
+        let db = alix_and_gus_with(&format!(
+            "{inner} ex:S a sh:NodeShape ; sh:targetClass ex:Person ; sh:node ex:HasCity ."
+        ));
+        let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+        let failing: Vec<String> = report
+            .results
+            .iter()
+            .filter(|r| r.source_constraint_component.contains("Node"))
+            .map(|r| r.focus_node.to_string())
+            .collect();
+        assert_eq!(
+            failing,
+            ["<http://ex.org/alix>"],
+            "sh:node, {severity}: {report}"
+        );
+
+        let db = alix_and_gus_with(&format!(
+            "{inner} ex:S a sh:NodeShape ; sh:targetClass ex:Person ; sh:not ex:HasCity ."
+        ));
+        let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+        let failing: Vec<String> = report
+            .results
+            .iter()
+            .map(|r| r.focus_node.to_string())
+            .collect();
+        assert_eq!(
+            failing,
+            ["<http://ex.org/gus>"],
+            "sh:not, {severity}: {report}"
+        );
+    }
+}
+
+/// A qualified value shape counts the value nodes that give no result against it.
+#[test]
+fn a_qualified_value_shape_does_not_count_a_value_with_a_warning() {
+    let db = setup_validation(
+        r#"INSERT DATA {
+            <http://ex.org/alix> a <http://ex.org/Person> ;
+                <http://ex.org/knows> <http://ex.org/gus>, <http://ex.org/vincent> .
+            <http://ex.org/gus> <http://ex.org/city> "Amsterdam" .
+        }"#,
+        &format!(
+            "PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX ex: <http://ex.org/> \
+             INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{ \
+             ex:S a sh:NodeShape ; sh:targetClass ex:Person ; sh:property [ \
+             sh:path ex:knows ; sh:qualifiedMinCount 2 ; sh:qualifiedValueShape [ \
+             sh:property [ sh:path ex:city ; sh:minCount 1 ; sh:severity sh:Warning ] ] ] . \
+             }} }}"
+        ),
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|r| r.source_constraint_component.contains("QualifiedMinCount")),
+        "only Gus has a city: {report}"
+    );
+    assert!(!report.conforms, "{report}");
+}
+
+/// The W3C SHACL test suite's `core/misc/severity-001`: a shape with `sh:severity sh:Warning`
+/// whose target node, the string "Hello", is no integer. The file is both the data graph and the
+/// shapes graph. The expected report does not conform and holds the one warning.
+#[test]
+fn w3c_severity_001_a_warning_does_not_conform() {
+    use grafeo_core::graph::rdf::Term;
+    use grafeo_core::graph::rdf::shacl::Severity;
+
+    let shape = r#"ex:TestShape rdf:type sh:NodeShape ; sh:datatype xsd:integer ;
+        sh:severity sh:Warning ; sh:targetNode "Hello" ."#;
+    let prefixes = "PREFIX ex: <http://datashapes.org/sh/tests/core/misc/severity-001.test#> \
+         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+         PREFIX sh: <http://www.w3.org/ns/shacl#> \
+         PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    let db = setup_validation(
+        &format!("{prefixes} INSERT DATA {{ {shape} }}"),
+        &format!("{prefixes} INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{ {shape} }} }}"),
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    assert!(!report.conforms, "{report}");
+    let [result] = report.results.as_slice() else {
+        panic!("one result: {report}");
+    };
+    assert_eq!(result.focus_node, Term::literal("Hello"));
+    assert_eq!(result.severity, Severity::Warning);
+    assert_eq!(
+        result.source_constraint_component,
+        "http://www.w3.org/ns/shacl#DatatypeConstraintComponent"
+    );
+    assert_eq!(
+        result.source_shape,
+        Term::iri("http://datashapes.org/sh/tests/core/misc/severity-001.test#TestShape")
+    );
+    assert_eq!(result.value, Some(Term::literal("Hello")));
+}

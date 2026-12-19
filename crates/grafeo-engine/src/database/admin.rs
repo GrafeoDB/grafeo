@@ -114,9 +114,11 @@ impl super::Open {
         use crate::memory_usage::{BufferManagerMemory, CacheMemory, MemoryUsage};
         use grafeo_common::memory::MemoryRegion;
 
-        let (store, indexes, mvcc, string_pool) = self
+        let (store, indexes, mut mvcc, string_pool) = self
             .root_store()
             .map_or_default(|store| store.counted_breakdown());
+        mvcc.transaction_sets_bytes = self.transaction_manager.transaction_sets_bytes();
+        mvcc.compute_total();
 
         let (parsed_bytes, optimized_bytes, cached_plan_count) =
             self.query_cache.heap_memory_bytes();

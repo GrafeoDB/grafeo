@@ -112,6 +112,36 @@ def test_ordered_rows_compare_in_order():
     assert difftest.canonical(first) != difftest.canonical(second)
 
 
+def blank(label):
+    return {"term": "blank", "value": label}
+
+
+def test_blank_labels_count_only_by_which_terms_share_one():
+    """A store makes blank labels up per run: two runs that differ only in the labels
+    are equal, ordered or not, but a result where two terms share a label differs from
+    one where they do not."""
+    for ordered in (True, False):
+        first = rows(
+            [blank("g1a_b1"), 1], [blank("g1a_b2"), blank("g1a_b1")], ordered=ordered
+        )
+        second = rows(
+            [blank("g9f_b1"), 1], [blank("g9f_b2"), blank("g9f_b1")], ordered=ordered
+        )
+        shared = rows(
+            [blank("g9f_b1"), 1], [blank("g9f_b1"), blank("g9f_b1")], ordered=ordered
+        )
+        assert difftest.fingerprint(first) == difftest.fingerprint(second)
+        assert difftest.fingerprint(first) != difftest.fingerprint(shared)
+    # Unordered rows are sorted with the labels left out, so the store's row order does
+    # not decide the names.
+    assert difftest.canonical(
+        rows([blank("x"), 2], [blank("y"), 1])
+    ) == difftest.canonical(rows([blank("p"), 1], [blank("q"), 2]))
+    # A blank node and an IRI with the same text still differ.
+    iri = {"term": "iri", "value": "b1"}
+    assert difftest.canonical(rows([blank("b1")])) != difftest.canonical(rows([iri]))
+
+
 def test_an_ask_result_is_its_boolean():
     """An ASK that gives a boolean (no rows) compares and prints by it, and differs
     from the row an older build gave."""

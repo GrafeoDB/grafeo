@@ -166,6 +166,10 @@ RETURN year(dt), month(dt), day(dt),
        hour(dt), minute(dt), second(dt)
 -- 2024, 6, 15, 14, 30, 45
 
+-- A field of a function's result
+RETURN date('2020-05-25').year, datetime('2024-06-15T14:30:00').month
+-- 2020, 6
+
 -- Practical: group events by month
 MATCH (e:Event)
 RETURN year(e.created_at) AS yr,
@@ -234,6 +238,8 @@ ORDER BY month
 ```
 
 Supported units: `year`, `month`, `day`, `hour`, `minute`, `second`.
+
+Cypher also has dotted temporal functions, such as `date.truncate`, `duration.between` and `datetime.fromepoch`, with more truncation units; GQL has no dotted function call. See [Coming from Cypher](../comparisons/coming-from-cypher.md#temporal-functions-and-their-text) for the list and the GQL forms.
 
 ## Local and Zoned Constructors
 

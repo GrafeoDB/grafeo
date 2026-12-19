@@ -63,7 +63,7 @@ impl Optimizer {
         };
         let mut below = closing.input.as_ref();
         while let LogicalOperator::Filter(check) = below {
-            if !cannot_raise(&check.predicate) {
+            if !cannot_raise(&check.predicate, self.equal_across_kinds) {
                 return filter;
             }
             below = &check.input;

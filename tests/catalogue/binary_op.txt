@@ -24,3 +24,4 @@ Like
 Regex
 Pow
 SameElement
+OfTwoKinds

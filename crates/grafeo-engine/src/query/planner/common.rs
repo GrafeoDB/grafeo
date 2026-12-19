@@ -917,6 +917,8 @@ fn binary_op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::Regex => "=~",
         BinaryOp::Pow => "^",
         BinaryOp::SameElement => "=",
+        // A planner check: no column is named after it.
+        BinaryOp::OfTwoKinds => "OF TWO KINDS",
     }
 }
 

@@ -76,6 +76,9 @@ impl GqlStatus {
     /// `22018` - invalid character value for cast.
     pub const DATA_INVALID_CHARACTER_VALUE_FOR_CAST: Self = Self::from_bytes(*b"22018");
 
+    /// `22008` - datetime field overflow.
+    pub const DATA_DATETIME_FIELD_OVERFLOW: Self = Self::from_bytes(*b"22008");
+
     /// `22009` - invalid time zone displacement value.
     pub const DATA_INVALID_TIME_ZONE_DISPLACEMENT: Self = Self::from_bytes(*b"22009");
 
@@ -253,6 +256,7 @@ impl From<&super::error::Error> for GqlStatus {
                 QueryErrorKind::InvalidTimeZoneDisplacement => {
                     GqlStatus::DATA_INVALID_TIME_ZONE_DISPLACEMENT
                 }
+                QueryErrorKind::DatetimeFieldOverflow => GqlStatus::DATA_DATETIME_FIELD_OVERFLOW,
                 QueryErrorKind::ValuesNotComparable => GqlStatus::DATA_VALUES_NOT_COMPARABLE,
                 QueryErrorKind::InvalidParameterValue => GqlStatus::DATA_INVALID_PARAMETER_VALUE,
                 // GQL defines no class for a feature an implementation lacks.
@@ -500,6 +504,7 @@ mod tests {
                 QueryErrorKind::InvalidValueType => ("22G03", ErrorCode::QueryExecution),
                 QueryErrorKind::WrongKind => ("22G12", ErrorCode::QueryExecution),
                 QueryErrorKind::InvalidTimeZoneDisplacement => ("22009", ErrorCode::QueryExecution),
+                QueryErrorKind::DatetimeFieldOverflow => ("22008", ErrorCode::QueryExecution),
                 QueryErrorKind::ValuesNotComparable => ("22G04", ErrorCode::QueryExecution),
                 QueryErrorKind::InvalidParameterValue => ("22023", ErrorCode::QueryExecution),
                 QueryErrorKind::PermissionDenied => ("42501", ErrorCode::QueryPermissionDenied),
@@ -530,7 +535,8 @@ mod tests {
                 Some(K::NegativeLimit) => Some(K::InvalidValueType),
                 Some(K::InvalidValueType) => Some(K::WrongKind),
                 Some(K::WrongKind) => Some(K::InvalidTimeZoneDisplacement),
-                Some(K::InvalidTimeZoneDisplacement) => Some(K::ValuesNotComparable),
+                Some(K::InvalidTimeZoneDisplacement) => Some(K::DatetimeFieldOverflow),
+                Some(K::DatetimeFieldOverflow) => Some(K::ValuesNotComparable),
                 Some(K::ValuesNotComparable) => Some(K::InvalidParameterValue),
                 Some(K::InvalidParameterValue) => Some(K::PermissionDenied),
                 Some(K::PermissionDenied) => Some(K::ExternalAccessDenied),
@@ -546,7 +552,7 @@ mod tests {
             kinds.push(kind);
             at = next(Some(kind));
         }
-        assert_eq!(kinds.len(), 20, "{kinds:?}");
+        assert_eq!(kinds.len(), 21, "{kinds:?}");
         for kind in kinds {
             let (status, code) = decided(kind);
             let error = QueryError::new(kind, "message");

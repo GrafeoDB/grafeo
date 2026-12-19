@@ -207,8 +207,10 @@ impl WriteClaims for Recorder {
             ));
         }
         let state = match claim {
-            WriteClaim::Node(id) | WriteClaim::NodeDelete(id) => self.node_state(id),
-            WriteClaim::Edge(id) => self.edge_state(id),
+            WriteClaim::Node(id)
+            | WriteClaim::NodeDelete(id)
+            | WriteClaim::NodeLabelsRemoved(id) => self.node_state(id),
+            WriteClaim::Edge(id) | WriteClaim::EdgeDelete(id) => self.edge_state(id),
             WriteClaim::Endpoints(..) => String::new(),
         };
         self.events.lock().push(Event::Claim(claim, state));
@@ -680,10 +682,15 @@ fn the_claim_precedes_the_store_change() {
             }
             let claimed = |claim: &WriteClaim| match (claim, entity) {
                 (
-                    WriteClaim::Node(id) | WriteClaim::NodeDelete(id),
+                    WriteClaim::Node(id)
+                    | WriteClaim::NodeDelete(id)
+                    | WriteClaim::NodeLabelsRemoved(id),
                     grafeo_common::change::Entity::Node(node),
                 ) => *id == node,
-                (WriteClaim::Edge(id), grafeo_common::change::Entity::Edge(edge)) => *id == edge,
+                (
+                    WriteClaim::Edge(id) | WriteClaim::EdgeDelete(id),
+                    grafeo_common::change::Entity::Edge(edge),
+                ) => *id == edge,
                 _ => false,
             };
             let claim = events[..at]
@@ -804,7 +811,7 @@ fn an_edge_claims_its_endpoints_and_a_delete_is_claimed_as_one() {
             WriteClaim::Endpoints(people.gus, people.alix),
             WriteClaim::Edge(merged),
             WriteClaim::NodeDelete(people.vincent),
-            WriteClaim::Edge(knows),
+            WriteClaim::EdgeDelete(knows),
         ]
     );
 }

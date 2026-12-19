@@ -1167,6 +1167,9 @@ impl CardinalityEstimator {
             }
             // Collection membership
             BinaryOp::In => self.selectivity_config.membership,
+            // Values of two kinds in one comparison are rare: a comparison's guard (see
+            // `kinds_guards`) is as selective as the comparison.
+            BinaryOp::OfTwoKinds => 0.0,
             // Other operations
             _ => self.default_selectivity,
         }

@@ -224,11 +224,6 @@ JAVASCRIPT_KEPT = frozenset(
         "docs/javascripts/mathjax.js",  # served to the browser, no build step
     }
 )
-# Folders still being converted to TypeScript; each leaves the list once it is converted.
-JAVASCRIPT_CONVERTING = (
-    "crates/bindings/node/__test__/",
-    "crates/bindings/node/vitest.config.mjs",
-)
 JAVASCRIPT_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx")
 TYPESCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
@@ -1833,8 +1828,8 @@ def include_pattern(glob: str) -> re.Pattern[str]:
 
 
 def javascript_findings(files: list[str], configs: list[TsConfig]) -> list[Finding]:
-    """T15: tracked JavaScript outside JAVASCRIPT_KEPT and the folders still converting, and
-    tracked TypeScript (declarations aside) that no tsconfig includes without excluding it."""
+    """T15: tracked JavaScript outside JAVASCRIPT_KEPT, and tracked TypeScript
+    (declarations aside) that no tsconfig includes without excluding it."""
     compiled = [
         (
             [include_pattern(glob) for glob in config.include],
@@ -1853,7 +1848,7 @@ def javascript_findings(files: list[str], configs: list[TsConfig]) -> list[Findi
     findings = []
     for rel in files:
         if rel.endswith(JAVASCRIPT_SUFFIXES):
-            if rel not in JAVASCRIPT_KEPT and not rel.startswith(JAVASCRIPT_CONVERTING):
+            if rel not in JAVASCRIPT_KEPT:
                 findings.append(finding("T15", rel, None, "JavaScript file"))
         elif rel.endswith(TYPESCRIPT_SUFFIXES) and not rel.endswith(
             DECLARATION_SUFFIXES

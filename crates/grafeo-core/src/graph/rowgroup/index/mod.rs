@@ -361,13 +361,17 @@ impl Indexes {
 
     /// Whether the writes keep a text or a vector index, or note the rows they change for one.
     fn searches(&self) -> bool {
+        // Each test reads its map only when it has entries: a store with no
+        // search index answers from the lengths, on every write.
         [
             #[cfg(feature = "text-index")]
-            self.kept_text().next().is_some(),
+            (!self.text.is_empty() && self.kept_text().next().is_some()),
             #[cfg(feature = "vector-index")]
-            self.vector
-                .values()
-                .any(|entry| !entry.waits || entry.saved.is_some()),
+            (!self.vector.is_empty()
+                && self
+                    .vector
+                    .values()
+                    .any(|entry| !entry.waits || entry.saved.is_some())),
         ]
         .contains(&true)
     }

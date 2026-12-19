@@ -201,8 +201,14 @@ pub enum WriteClaim {
     /// The delete of a node: a write, which also conflicts with another
     /// transaction's claim on the node as an endpoint of an edge it creates.
     NodeDelete(NodeId),
-    /// A write of an edge: its create, delete or properties.
+    /// A removal of labels that claims the node as a delete does, where an
+    /// edge type's rule on its endpoints applies: it conflicts as
+    /// [`NodeDelete`](Self::NodeDelete) does, and deletes nothing.
+    NodeLabelsRemoved(NodeId),
+    /// A write of an edge: its create or properties.
     Edge(EdgeId),
+    /// The delete of an edge: a write of it, as [`Edge`](Self::Edge).
+    EdgeDelete(EdgeId),
     /// The endpoints of an edge the transaction creates: they conflict only
     /// with another transaction's delete of either node.
     Endpoints(NodeId, NodeId),
@@ -308,6 +314,18 @@ pub trait ChangeRecorder: WriteClaims {
         Err(OperatorError::Execution(
             "this change recorder takes no bulk writes".to_string(),
         ))
+    }
+
+    /// Counts `rows` against the memory limit before a bulk write applies them, when it keeps
+    /// them ([`BulkRows::Keep`]): refusable, so a refusal comes before the store holds them, and
+    /// the statement's undo takes back the chunks applied before. The default counts nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the memory-limit error when the rows do not fit.
+    fn reserve_bulk_rows(&self, rows: &[DataOp]) -> Result<(), OperatorError> {
+        let _ = rows;
+        Ok(())
     }
 
     /// The position after the transaction's last change, from which
@@ -662,6 +680,17 @@ impl OperatorError {
         Self::query_data(
             grafeo_common::utils::error::QueryErrorKind::WrongKind,
             message,
+        )
+    }
+
+    /// A field of a temporal value outside its range (GQLSTATUS 22008): the
+    /// message names the field, the value given and the range, as in
+    /// "millisecond 1000 is outside 0 to 999".
+    #[must_use]
+    pub fn datetime_field_overflow(field: &str, value: i64, low: i64, high: i64) -> Self {
+        Self::query_data(
+            grafeo_common::utils::error::QueryErrorKind::DatetimeFieldOverflow,
+            format!("{field} {value} is outside {low} to {high}"),
         )
     }
 

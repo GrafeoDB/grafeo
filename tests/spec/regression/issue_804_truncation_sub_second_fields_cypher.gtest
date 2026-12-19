@@ -159,9 +159,6 @@ tests:
 
   # nanosecond 1000000000 is past 999999999
   - name: after_second_with_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {nanosecond: 1000000000})) AS t"
     expect:
       error: "nanosecond 1000000000"
@@ -169,9 +166,6 @@ tests:
 
   # microsecond up to 999999
   - name: after_second_with_us_the_us_top_is_kept
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {microsecond: 999999})) AS t"
     expect:
       rows:
@@ -179,9 +173,6 @@ tests:
 
   # microsecond 1000000 is past 999999
   - name: after_second_with_us_the_us_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {microsecond: 1000000})) AS t"
     expect:
       error: "microsecond 1000000"
@@ -196,9 +187,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_second_with_us_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -213,9 +201,6 @@ tests:
 
   # millisecond 1000 is past 999
   - name: after_second_with_ms_the_ms_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {millisecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -223,9 +208,6 @@ tests:
 
   # nanosecond up to 999999
   - name: after_second_with_ms_ns_the_ns_top_is_kept
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {millisecond: 5, nanosecond: 999999})) AS t"
     expect:
       rows:
@@ -233,9 +215,6 @@ tests:
 
   # nanosecond 1000000 is past 999999
   - name: after_second_with_ms_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {millisecond: 5, nanosecond: 1000000})) AS t"
     expect:
       error: "nanosecond 1000000"
@@ -250,9 +229,6 @@ tests:
 
   # microsecond 1000 is past 999
   - name: after_second_with_ms_us_the_us_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {millisecond: 5, microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -267,9 +243,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_second_with_ms_us_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {millisecond: 5, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -277,9 +250,6 @@ tests:
 
   # nanosecond up to 999999
   - name: after_millisecond_with_ns_the_ns_top_is_kept
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {nanosecond: 999999})) AS t"
     expect:
       rows:
@@ -287,9 +257,6 @@ tests:
 
   # nanosecond 1000000 is past 999999
   - name: after_millisecond_with_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {nanosecond: 1000000})) AS t"
     expect:
       error: "nanosecond 1000000"
@@ -304,9 +271,6 @@ tests:
 
   # microsecond 1000 is past 999
   - name: after_millisecond_with_us_the_us_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -321,9 +285,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_millisecond_with_us_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -338,9 +299,6 @@ tests:
 
   # millisecond 1000 is past 999
   - name: after_millisecond_with_ms_the_ms_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {millisecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -348,9 +306,6 @@ tests:
 
   # nanosecond up to 999999
   - name: after_millisecond_with_ms_ns_the_ns_top_is_kept
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {millisecond: 5, nanosecond: 999999})) AS t"
     expect:
       rows:
@@ -358,9 +313,6 @@ tests:
 
   # nanosecond 1000000 is past 999999
   - name: after_millisecond_with_ms_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {millisecond: 5, nanosecond: 1000000})) AS t"
     expect:
       error: "nanosecond 1000000"
@@ -375,9 +327,6 @@ tests:
 
   # microsecond 1000 is past 999
   - name: after_millisecond_with_ms_us_the_us_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {millisecond: 5, microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -392,9 +341,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_millisecond_with_ms_us_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {millisecond: 5, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -409,9 +355,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_microsecond_with_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('microsecond', localtime('12:00:00.123456789'), {nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -426,9 +369,6 @@ tests:
 
   # microsecond 1000 is past 999
   - name: after_microsecond_with_us_the_us_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('microsecond', localtime('12:00:00.123456789'), {microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -443,9 +383,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_microsecond_with_us_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('microsecond', localtime('12:00:00.123456789'), {microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -460,9 +397,6 @@ tests:
 
   # millisecond 1000 is past 999
   - name: after_microsecond_with_ms_the_ms_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('microsecond', localtime('12:00:00.123456789'), {millisecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -477,9 +411,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_microsecond_with_ms_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('microsecond', localtime('12:00:00.123456789'), {millisecond: 5, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -494,9 +425,6 @@ tests:
 
   # microsecond 1000 is past 999
   - name: after_microsecond_with_ms_us_the_us_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('microsecond', localtime('12:00:00.123456789'), {millisecond: 5, microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -511,9 +439,6 @@ tests:
 
   # nanosecond 1000 is past 999
   - name: after_microsecond_with_ms_us_ns_the_ns_past_its_top_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('microsecond', localtime('12:00:00.123456789'), {millisecond: 5, microsecond: 7, nanosecond: 1000})) AS t"
     expect:
       error: "nanosecond 1000"
@@ -527,9 +452,6 @@ tests:
 
   # millisecond -1 is below 0
   - name: after_second_a_negative_ms_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {millisecond: -1})) AS t"
     expect:
       error: "millisecond -1"
@@ -537,9 +459,6 @@ tests:
 
   # microsecond -1 is below 0
   - name: after_second_a_negative_us_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {microsecond: -1})) AS t"
     expect:
       error: "microsecond -1"
@@ -547,9 +466,6 @@ tests:
 
   # nanosecond -1 is below 0
   - name: after_second_a_negative_ns_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {nanosecond: -1})) AS t"
     expect:
       error: "nanosecond -1"
@@ -557,9 +473,6 @@ tests:
 
   # nanosecond -1 is below 0
   - name: after_millisecond_a_negative_ns_is_refused
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('millisecond', localtime('12:00:00.123456789'), {nanosecond: -1})) AS t"
     expect:
       error: "nanosecond -1"
@@ -567,9 +480,6 @@ tests:
 
   # millisecond and microsecond both past 999
   - name: after_second_the_coarser_field_past_its_range_is_named
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localtime.truncate('second', localtime('12:00:00.123456789'), {millisecond: 1000, microsecond: 1000})) AS t"
     expect:
       error: "millisecond 1000"
@@ -631,9 +541,6 @@ tests:
 
   # microsecond up to 999999
   - name: a_datetime_after_second_keeps_the_microsecond_top
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime.truncate('second', datetime('2020-05-25T12:00:00.123456789Z'), {microsecond: 999999})) AS t"
     expect:
       rows:
@@ -641,9 +548,6 @@ tests:
 
   # microsecond 1000 is past 999
   - name: a_datetime_after_millisecond_refuses_a_microsecond_past_its_top
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(datetime.truncate('millisecond', datetime('2020-05-25T12:00:00.123456789Z'), {microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"
@@ -657,9 +561,6 @@ tests:
 
   # microsecond up to 999999
   - name: a_localdatetime_after_second_keeps_the_microsecond_top
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime.truncate('second', localdatetime('2020-05-25T12:00:00.123456789'), {microsecond: 999999})) AS t"
     expect:
       rows:
@@ -667,9 +568,6 @@ tests:
 
   # microsecond 1000 is past 999
   - name: a_localdatetime_after_millisecond_refuses_a_microsecond_past_its_top
-    xfail:
-      spec: "openCypher temporal truncation with a map of fields: the range and value of sub-second fields"
-      issue: "fix in 0.6.4"
     query: "RETURN toString(localdatetime.truncate('millisecond', localdatetime('2020-05-25T12:00:00.123456789'), {microsecond: 1000})) AS t"
     expect:
       error: "microsecond 1000"

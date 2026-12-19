@@ -190,6 +190,20 @@ pub struct KeyClaim {
     pub values: Vec<HashableValue>,
 }
 
+impl KeyClaim {
+    /// Its heap bytes besides its slot in a set: the property names and the values (#450).
+    fn heap_bytes(&self) -> usize {
+        self.properties.capacity() * std::mem::size_of::<String>()
+            + self.properties.iter().map(String::capacity).sum::<usize>()
+            + self.values.capacity() * std::mem::size_of::<HashableValue>()
+            + self
+                .values
+                .iter()
+                .map(|value| value.0.estimated_size_bytes())
+                .sum::<usize>()
+    }
+}
+
 impl std::fmt::Display for KeyClaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, ":{}(", self.label)?;
@@ -315,6 +329,17 @@ impl PatternSet {
         }
     }
 
+    /// The heap bytes of its spilled fingerprints.
+    fn heap_bytes(&self) -> usize {
+        self.spilled.as_ref().map_or(0, |spilled| {
+            std::mem::size_of_val(&**spilled)
+                + crate::memory_usage::table_bytes(
+                    spilled.capacity(),
+                    std::mem::size_of::<u64>() + 1,
+                )
+        })
+    }
+
     /// How many fingerprints the set holds.
     fn len(&self) -> usize {
         self.len + self.spilled.as_ref().map_or(0, |spilled| spilled.len())
@@ -381,11 +406,129 @@ pub struct TransactionInfo {
     /// Inverses of new claims since the first savepoint or statement mark.
     /// Direct writes and auto-commit transactions never allocate this log.
     claim_undo: Option<Vec<ClaimUndo>>,
+    /// The heap bytes of its key claims besides their slots (see [`KeyClaim::heap_bytes`]).
+    key_heap: usize,
+    /// What its conflict sets hold, counted and granted (#450).
+    sets: SetsMemory,
     /// Its snapshot as a reader of the read horizon (see [`SnapshotReader`]).
     reader: Arc<SnapshotReader>,
     /// Its commit epoch, from the start of its commit until the commit is taken back
     /// ([`CommitGuard::abort`]) or published.
     pub(crate) commit_epoch: Option<EpochId>,
+}
+
+/// The heap bytes of conflict sets: the tables of `entities`, those of `keys` with
+/// `key_heap`, the bytes of their key claims besides their slots, and `patterns`.
+fn claim_bytes<const N: usize>(
+    entities: [&FxHashSet<GraphEntity>; N],
+    keys: &FxHashSet<KeyClaim>,
+    key_heap: usize,
+    patterns: &PatternSet,
+) -> usize {
+    use crate::memory_usage::table_bytes;
+    let entity = std::mem::size_of::<GraphEntity>() + 1;
+    entities
+        .iter()
+        .map(|set| table_bytes(set.capacity(), entity))
+        .sum::<usize>()
+        + table_bytes(keys.capacity(), std::mem::size_of::<KeyClaim>() + 1)
+        + key_heap
+        + patterns.heap_bytes()
+}
+
+/// What a transaction's conflict sets hold on the heap, counted for the memory report and
+/// covered by a grant from the buffer manager (#450): the grant grows by the manager's grant
+/// step as the sets grow, and may be refused while the transaction is open; it stays with the
+/// commit's entry while that is kept for older transactions, and goes when the sets do.
+#[derive(Default)]
+struct SetsMemory {
+    /// What the sets held when last measured.
+    bytes: usize,
+    /// The manager's count of every transaction's and kept commit's set bytes, from the
+    /// first measure on.
+    counted: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Its grant, from the first growth past the floor.
+    grant: Option<grafeo_common::memory::buffer::MemoryGrant>,
+}
+
+impl SetsMemory {
+    /// Counts `bytes`, what the sets hold now, in `counted`; whether its grant falls short of
+    /// them.
+    fn measure(&mut self, bytes: usize, counted: &Arc<std::sync::atomic::AtomicUsize>) -> bool {
+        if bytes != self.bytes {
+            let counted = self.counted.get_or_insert_with(|| Arc::clone(counted));
+            if bytes > self.bytes {
+                counted.fetch_add(bytes - self.bytes, Ordering::Relaxed);
+            } else {
+                counted.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+            }
+            self.bytes = bytes;
+        }
+        bytes > self.grant.as_ref().map_or(0, |grant| grant.size())
+    }
+
+    /// Grows its grant from `manager` to cover what the sets hold; the growth the memory
+    /// limit refused, 0 when it had room (at most one grant step past what the grant holds).
+    /// Runs no eviction, so it is safe under the registry's lock.
+    fn grow(&mut self, manager: &Arc<grafeo_common::memory::buffer::BufferManager>) -> usize {
+        let held = self.grant.as_ref().map_or(0, |grant| grant.size());
+        if self.bytes <= held {
+            return 0;
+        }
+        let growth = manager.grant_size(self.bytes) - held;
+        let grown = self
+            .grant
+            .get_or_insert_with(|| {
+                manager.empty_grant(grafeo_common::memory::buffer::MemoryRegion::GraphStorage)
+            })
+            .try_grow(growth);
+        if grown { 0 } else { growth }
+    }
+
+    /// Grows its grant from `manager` to cover what the sets hold, past the memory limit if
+    /// need be: for a delete's claims, which its commit pays back. Atomics only, so safe under
+    /// the registry's lock.
+    fn grow_forced(&mut self, manager: &Arc<grafeo_common::memory::buffer::BufferManager>) {
+        let held = self.grant.as_ref().map_or(0, |grant| grant.size());
+        if self.bytes > held {
+            let growth = manager.grant_size(self.bytes) - held;
+            self.grant
+                .get_or_insert_with(|| {
+                    manager.empty_grant(grafeo_common::memory::buffer::MemoryRegion::GraphStorage)
+                })
+                .grow_forced(growth);
+        }
+    }
+
+    /// Keeps `bytes`, what a commit keeps of the sets: the count and the grant come down to
+    /// them, and grow no more.
+    fn keep(&mut self, bytes: usize) {
+        if let Some(counted) = &self.counted {
+            counted.fetch_sub(self.bytes.saturating_sub(bytes), Ordering::Relaxed);
+        }
+        self.bytes = self.bytes.min(bytes);
+        if let Some(grant) = &mut self.grant {
+            grant.shrink(grant.size().saturating_sub(bytes));
+        }
+    }
+}
+
+impl Drop for SetsMemory {
+    fn drop(&mut self) {
+        if let Some(counted) = &self.counted {
+            counted.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How a claim's sets settle against the memory limit (#450).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// Past the limit, once the buffer manager made what room it could, the claim fails.
+    Refusable,
+    /// The claim of a delete passes the limit: a full database can still delete, and the
+    /// commit frees more than the claim holds.
+    Forced,
 }
 
 /// A claim-log position inside one active transaction.
@@ -424,9 +567,29 @@ impl TransactionInfo {
             #[cfg(feature = "triple-store")]
             rdf_writes: None,
             claim_undo: None,
+            key_heap: 0,
+            sets: SetsMemory::default(),
             reader,
             commit_epoch: None,
         }
+    }
+
+    /// The heap bytes of its conflict sets and claim log.
+    fn sets_bytes(&self) -> usize {
+        claim_bytes(
+            [
+                &self.write_set,
+                &self.read_set,
+                &self.delete_set,
+                &self.endpoint_set,
+            ],
+            &self.key_set,
+            self.key_heap,
+            &self.pattern_set,
+        ) + self
+            .claim_undo
+            .as_ref()
+            .map_or(0, |undo| undo.capacity() * std::mem::size_of::<ClaimUndo>())
     }
 
     /// Whether `claim` of `entity` by another transaction conflicts with
@@ -619,6 +782,8 @@ struct CommittedEntry {
     endpoints: FxHashSet<GraphEntity>,
     keys: FxHashSet<KeyClaim>,
     patterns: PatternSet,
+    /// What the sets hold, counted and granted while kept.
+    memory: SetsMemory,
     /// Its RDF writes, in the memory report while kept.
     #[cfg(feature = "triple-store")]
     rdf: Option<KeptRdfWrites>,
@@ -627,16 +792,25 @@ struct CommittedEntry {
 impl CommittedEntry {
     /// The claims of `info`, a transaction published at `epoch`, moved out of it.
     fn of(epoch: u64, info: &mut TransactionInfo) -> Self {
-        Self {
+        let mut entry = Self {
             epoch,
             writes: std::mem::take(&mut info.write_set),
             deletes: std::mem::take(&mut info.delete_set),
             endpoints: std::mem::take(&mut info.endpoint_set),
             keys: std::mem::take(&mut info.key_set),
             patterns: std::mem::take(&mut info.pattern_set),
+            memory: std::mem::take(&mut info.sets),
             #[cfg(feature = "triple-store")]
             rdf: info.rdf_writes.take(),
-        }
+        };
+        let kept = claim_bytes(
+            [&entry.writes, &entry.deletes, &entry.endpoints],
+            &entry.keys,
+            std::mem::take(&mut info.key_heap),
+            &entry.patterns,
+        );
+        entry.memory.keep(kept);
+        entry
     }
 
     /// Whether it claims nothing.
@@ -686,20 +860,118 @@ struct Claims {
     /// The commits published while another transaction was open, in epoch order, each with
     /// what it claimed: the trim pops them in order, so it is O(what it drops).
     log: VecDeque<CommittedEntry>,
+    /// The heap bytes of the keys in `open_keys`, each counted at its insert and taken back at
+    /// its removal (see [`KeyClaim::heap_bytes`]).
+    open_key_heap: usize,
+    /// The heap bytes of the keys in `committed_keys`, as `open_key_heap` counts them.
+    committed_key_heap: usize,
+    /// The heap bytes of the six claim maps above by their capacities, and of the keys they
+    /// hold, as last counted (see [`recount_indexes`](Self::recount_indexes)).
+    index_bytes: usize,
+    /// The manager's count of the conflict sets' heap bytes, which the memory report reads:
+    /// the maps count into it too.
+    sets_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// The buffer manager the maps' grant comes from, once the database attaches it.
+    memory: std::sync::Weak<grafeo_common::memory::buffer::BufferManager>,
+    /// The maps' grant (#450). Forced: the claim that grew them passed its own grant, and a
+    /// publish after the log write must not fail.
+    index_grant: Option<grafeo_common::memory::buffer::MemoryGrant>,
 }
 
 impl Claims {
+    /// Records that `holder` holds `key` in `open_keys`, counting the key's heap when it is new
+    /// there.
+    fn hold_key(&mut self, key: KeyClaim, holder: TransactionId) {
+        match self.open_keys.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(mut held) => held.get_mut().add(holder),
+            hashbrown::hash_map::Entry::Vacant(slot) => {
+                self.open_key_heap += slot.key().heap_bytes();
+                slot.insert(Holders {
+                    first: holder,
+                    rest: Vec::new(),
+                });
+            }
+        }
+        self.recount_indexes();
+    }
+
+    /// Records that `holder` no longer holds `key` in `open_keys`, taking the key's heap back
+    /// with its entry.
+    fn release_key(&mut self, key: &KeyClaim, holder: TransactionId) {
+        if self
+            .open_keys
+            .get_mut(key)
+            .is_some_and(|holders| holders.remove(holder))
+            && let Some((held, _)) = self.open_keys.remove_entry(key)
+        {
+            self.open_key_heap -= held.heap_bytes();
+            self.recount_indexes();
+        }
+    }
+
+    /// Counts the claim maps' heap bytes into the manager's count and brings their grant to
+    /// them, when they changed since the last count: after every insert, key removal and new
+    /// map.
+    fn recount_indexes(&mut self) {
+        use crate::memory_usage::table_bytes;
+        use std::mem::size_of;
+
+        let bytes = table_bytes(
+            self.open.capacity(),
+            size_of::<(GraphEntity, Holders)>() + 1,
+        ) + table_bytes(
+            self.open_keys.capacity(),
+            size_of::<(KeyClaim, Holders)>() + 1,
+        ) + table_bytes(
+            self.open_patterns.capacity(),
+            size_of::<(u64, Holders)>() + 1,
+        ) + table_bytes(
+            self.committed.capacity(),
+            size_of::<(GraphEntity, CommittedClaims)>() + 1,
+        ) + table_bytes(
+            self.committed_keys.capacity(),
+            size_of::<(KeyClaim, u64)>() + 1,
+        ) + table_bytes(
+            self.committed_patterns.capacity(),
+            size_of::<(u64, u64)>() + 1,
+        ) + self.open_key_heap
+            + self.committed_key_heap;
+        if bytes == self.index_bytes {
+            return;
+        }
+        if bytes > self.index_bytes {
+            self.sets_bytes
+                .fetch_add(bytes - self.index_bytes, Ordering::Relaxed);
+        } else {
+            self.sets_bytes
+                .fetch_sub(self.index_bytes - bytes, Ordering::Relaxed);
+        }
+        self.index_bytes = bytes;
+        if bytes == 0 {
+            // No grant kept past the maps: it holds the buffer manager, whose consumers hold
+            // this manager.
+            self.index_grant = None;
+        } else if let Some(memory) = self.memory.upgrade() {
+            memory.settle_forced(
+                &mut self.index_grant,
+                grafeo_common::memory::buffer::MemoryRegion::GraphStorage,
+                bytes,
+            );
+        }
+    }
+
     /// Indexes every claim of `info`, open transaction `holder`'s.
     fn index(&mut self, holder: TransactionId, info: &TransactionInfo) {
         for entity in info.write_set.iter().chain(&info.endpoint_set) {
             hold(&mut self.open, entity.clone(), holder);
         }
         for key in &info.key_set {
-            hold(&mut self.open_keys, key.clone(), holder);
+            self.hold_key(key.clone(), holder);
         }
         for fingerprint in info.pattern_set.iter() {
             hold(&mut self.open_patterns, fingerprint, holder);
         }
+        self.recount_indexes();
     }
 
     /// Takes every claim of `info`, open transaction `holder`'s, out of the open index.
@@ -708,7 +980,7 @@ impl Claims {
             release(&mut self.open, entity, holder);
         }
         for key in &info.key_set {
-            release(&mut self.open_keys, key, holder);
+            self.release_key(key, holder);
         }
         for fingerprint in info.pattern_set.iter() {
             release(&mut self.open_patterns, &fingerprint, holder);
@@ -719,6 +991,7 @@ impl Claims {
     fn sync_entity(&mut self, holder: TransactionId, info: &TransactionInfo, entity: GraphEntity) {
         if info.write_set.contains(&entity) || info.endpoint_set.contains(&entity) {
             hold(&mut self.open, entity, holder);
+            self.recount_indexes();
         } else {
             release(&mut self.open, &entity, holder);
         }
@@ -749,7 +1022,12 @@ impl Claims {
             self.committed.entry(entity.clone()).or_default().endpoint = epoch;
         }
         for key in &entry.keys {
-            self.committed_keys.insert(key.clone(), epoch);
+            let key = key.clone();
+            let heap = key.heap_bytes();
+            // A key already there keeps its first copy: the new one is dropped.
+            if self.committed_keys.insert(key, epoch).is_none() {
+                self.committed_key_heap += heap;
+            }
         }
         for fingerprint in entry.patterns.iter() {
             self.committed_patterns.insert(fingerprint, epoch);
@@ -760,6 +1038,7 @@ impl Claims {
             self.committed_triples.recount(&self.kept_rdf_bytes);
         }
         self.log.push_back(entry);
+        self.recount_indexes();
     }
 
     /// Whether a trim to `horizon` would drop anything (see [`trim`](Self::trim)).
@@ -779,8 +1058,10 @@ impl Claims {
             self.indexed = false;
             self.open = FxHashMap::default();
             self.open_keys = FxHashMap::default();
+            self.open_key_heap = 0;
             self.open_patterns = FxHashMap::default();
             self.committing.clear();
+            self.recount_indexes();
         }
         let Some(horizon) = horizon else {
             if self.log.is_empty() {
@@ -789,12 +1070,14 @@ impl Claims {
             // New maps: a reader that held many commits gives their memory back.
             self.committed = FxHashMap::default();
             self.committed_keys = FxHashMap::default();
+            self.committed_key_heap = 0;
             self.committed_patterns = FxHashMap::default();
             #[cfg(feature = "triple-store")]
             {
                 self.committed_triples.clear();
                 self.committed_triples.recount(&self.kept_rdf_bytes);
             }
+            self.recount_indexes();
             return self.log.drain(..).collect();
         };
         let mut dropped = Vec::new();
@@ -820,8 +1103,9 @@ impl Claims {
                     .committed_keys
                     .get(key)
                     .is_some_and(|newest| *newest <= horizon)
+                    && let Some((held, _)) = self.committed_keys.remove_entry(key)
                 {
-                    self.committed_keys.remove(key);
+                    self.committed_key_heap -= held.heap_bytes();
                 }
             }
             for fingerprint in entry.patterns.iter() {
@@ -839,6 +1123,9 @@ impl Claims {
                 self.committed_triples.recount(&self.kept_rdf_bytes);
             }
             dropped.push(entry);
+        }
+        if !dropped.is_empty() {
+            self.recount_indexes();
         }
         dropped
     }
@@ -1139,6 +1426,9 @@ pub struct TransactionManager {
     /// manager (the vector consumer's collect horizon), and a strong handle
     /// would keep both, and the spill directory, past the database.
     memory: std::sync::OnceLock<std::sync::Weak<grafeo_common::memory::buffer::BufferManager>>,
+    /// The heap bytes of the conflict sets of the open transactions and of the commits kept
+    /// for older ones (see `SetsMemory`).
+    sets_bytes: Arc<std::sync::atomic::AtomicUsize>,
     /// The heap bytes of the RDF writes committed transactions keep for the
     /// conflict checks of older ones (see `KeptRdfWrites`).
     #[cfg(feature = "triple-store")]
@@ -2225,11 +2515,13 @@ impl TransactionManager {
     pub fn new() -> Self {
         #[cfg(feature = "triple-store")]
         let kept_rdf_bytes: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let sets_bytes: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let registry = Registry {
             open: FxHashMap::default(),
             claims: Claims {
                 #[cfg(feature = "triple-store")]
                 kept_rdf_bytes: Arc::clone(&kept_rdf_bytes),
+                sets_bytes: Arc::clone(&sets_bytes),
                 ..Claims::default()
             },
         };
@@ -2267,6 +2559,7 @@ impl TransactionManager {
             history: History::default(),
             spare_changes: Mutex::new(Vec::new()),
             memory: std::sync::OnceLock::new(),
+            sets_bytes,
             #[cfg(feature = "triple-store")]
             kept_rdf_bytes,
             snapshot_retention_limit: AtomicU64::new(u64::MAX),
@@ -2279,6 +2572,13 @@ impl TransactionManager {
     /// keep the first, so one call takes every store's work.
     pub(crate) fn on_reader_end(&self, work: impl Fn() + Send + Sync + 'static) {
         let _ = self.reads.reader_end.set(ReaderEnd(Box::new(work)));
+    }
+
+    /// The heap bytes of the conflict sets of the open transactions and of the commits kept
+    /// for the conflict checks of transactions that began before them.
+    #[must_use]
+    pub(crate) fn transaction_sets_bytes(&self) -> usize {
+        self.sets_bytes.load(Ordering::Relaxed)
     }
 
     /// The heap bytes of the RDF writes kept for the conflict checks of
@@ -2353,7 +2653,9 @@ impl TransactionManager {
     /// (see `TransactionChanges`). A manager keeps the first it gets.
     pub(crate) fn attach_memory(&self, manager: Arc<grafeo_common::memory::buffer::BufferManager>) {
         // A second attach changes nothing.
-        let _ = self.memory.set(Arc::downgrade(&manager));
+        if self.memory.set(Arc::downgrade(&manager)).is_ok() {
+            self.transactions.write().claims.memory = Arc::downgrade(&manager);
+        }
     }
 
     /// A manager whose commits take their times from `clock` (milliseconds
@@ -2854,14 +3156,21 @@ impl TransactionManager {
         transaction_id: TransactionId,
         entity: impl Into<GraphEntity>,
     ) -> Result<()> {
-        self.record_claims(transaction_id, Claim::Write, [entity.into()])
+        self.record_claims(
+            transaction_id,
+            Claim::Write,
+            Settle::Refusable,
+            [entity.into()],
+        )
     }
 
     /// Records the delete of a node: a write, as
     /// [`record_write`](Self::record_write) records one, that also conflicts
     /// with an open transaction that creates an edge to the node (see
     /// [`record_endpoints`](Self::record_endpoints)), first writer wins; at
-    /// commit, with one that did and committed after this one began.
+    /// commit, with one that did and committed after this one began. The
+    /// memory limit does not refuse it: its sets may pass the limit until the
+    /// commit frees the node.
     ///
     /// # Errors
     ///
@@ -2872,7 +3181,57 @@ impl TransactionManager {
         transaction_id: TransactionId,
         entity: impl Into<GraphEntity>,
     ) -> Result<()> {
-        self.record_claims(transaction_id, Claim::Delete, [entity.into()])
+        self.record_claims(
+            transaction_id,
+            Claim::Delete,
+            Settle::Forced,
+            [entity.into()],
+        )
+    }
+
+    /// Records a removal of labels that claims the node as a delete does
+    /// (an edge type's rule on its endpoints applies): it conflicts as
+    /// [`record_delete`](Self::record_delete) does, and deletes nothing, so
+    /// the memory limit refuses it as it does a write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction is not active, if another open
+    /// transaction wrote the node or claimed it as an edge's endpoint, or if
+    /// the memory limit refuses its sets.
+    pub fn record_labels_removed(
+        &self,
+        transaction_id: TransactionId,
+        entity: impl Into<GraphEntity>,
+    ) -> Result<()> {
+        self.record_claims(
+            transaction_id,
+            Claim::Delete,
+            Settle::Refusable,
+            [entity.into()],
+        )
+    }
+
+    /// Records the delete of an edge: a write of it, as
+    /// [`record_write`](Self::record_write) records one, that the memory
+    /// limit does not refuse: its sets may pass the limit until the commit
+    /// frees the edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction is not active, or if another open
+    /// transaction wrote the edge.
+    pub fn record_edge_delete(
+        &self,
+        transaction_id: TransactionId,
+        entity: impl Into<GraphEntity>,
+    ) -> Result<()> {
+        self.record_claims(
+            transaction_id,
+            Claim::Write,
+            Settle::Forced,
+            [entity.into()],
+        )
     }
 
     /// Claims the endpoints of an edge the transaction is about to create,
@@ -2892,7 +3251,12 @@ impl TransactionManager {
         transaction_id: TransactionId,
         endpoints: [GraphEntity; 2],
     ) -> Result<()> {
-        self.record_claims(transaction_id, Claim::Endpoint, endpoints)
+        self.record_claims(
+            transaction_id,
+            Claim::Endpoint,
+            Settle::Refusable,
+            endpoints,
+        )
     }
 
     /// Records `claim` of each of `entities` for `transaction_id`, after
@@ -2905,6 +3269,7 @@ impl TransactionManager {
         &self,
         transaction_id: TransactionId,
         claim: Claim,
+        settle: Settle,
         entities: [GraphEntity; N],
     ) -> Result<()> {
         self.check_no_incomplete_commit()?;
@@ -2953,6 +3318,7 @@ impl TransactionManager {
             for entity in &entities {
                 hold(&mut claims.open, entity.clone(), transaction_id);
             }
+            claims.recount_indexes();
         }
         for entity in entities {
             match claim {
@@ -2989,7 +3355,58 @@ impl TransactionManager {
                 }
             }
         }
-        Ok(())
+        self.settle_sets(registry, transaction_id, settle)
+    }
+
+    /// Counts what `transaction_id`'s sets hold after a claim, and grows their grant to it
+    /// (#450). Past the memory limit, once the buffer manager made what room it could, a
+    /// [refusable](Settle::Refusable) claim's statement fails with `GRAFEO-S001`; the claim
+    /// stays recorded, for the statement's undo or the rollback to take back. A
+    /// [forced](Settle::Forced) one takes its grant past the limit.
+    fn settle_sets(
+        &self,
+        mut registry: RwLockWriteGuard<'_, Registry>,
+        transaction_id: TransactionId,
+        settle: Settle,
+    ) -> Result<()> {
+        let Some(info) = registry.open.get_mut(&transaction_id) else {
+            return Ok(());
+        };
+        let bytes = info.sets_bytes();
+        if !info.sets.measure(bytes, &self.sets_bytes) {
+            return Ok(());
+        }
+        let Some(manager) = self.memory_manager() else {
+            return Ok(());
+        };
+        let growth = info.sets.grow(&manager);
+        if growth == 0 {
+            return Ok(());
+        }
+        drop(registry);
+        let refused = |growth: usize| -> Error {
+            manager
+                .refusal(grafeo_common::utils::error::LimitBound::MemoryLimit, growth)
+                .into()
+        };
+        // Room for the growth refused, not for the whole sets: the grant holds the rest.
+        if !manager.make_room(growth) && settle == Settle::Refusable {
+            return Err(refused(growth));
+        }
+        let mut registry = self.transactions.write();
+        let Some(info) = registry.open.get_mut(&transaction_id) else {
+            return Ok(());
+        };
+        match settle {
+            Settle::Refusable => match info.sets.grow(&manager) {
+                0 => Ok(()),
+                growth => Err(refused(growth)),
+            },
+            Settle::Forced => {
+                info.sets.grow_forced(&manager);
+                Ok(())
+            }
+        }
     }
 
     /// Claims `key`, a value the transaction writes under a UNIQUE, PRIMARY
@@ -3036,17 +3453,21 @@ impl TransactionManager {
             )));
         }
         Self::refuse_doomed(info, transaction_id)?;
+        let heap = key.heap_bytes();
         if info.claim_undo.is_none() && !claims.indexed {
-            info.key_set.insert(key);
+            if info.key_set.insert(key) {
+                info.key_heap += heap;
+            }
         } else if info.key_set.insert(key.clone()) {
+            info.key_heap += heap;
             if claims.indexed {
-                hold(&mut claims.open_keys, key.clone(), transaction_id);
+                claims.hold_key(key.clone(), transaction_id);
             }
             if let Some(undo) = &mut info.claim_undo {
                 undo.push(ClaimUndo::Key(key));
             }
         }
-        Ok(())
+        self.settle_sets(registry, transaction_id, Settle::Refusable)
     }
 
     /// Claims `fingerprint`, a MERGE pattern the transaction creates (the
@@ -3102,12 +3523,13 @@ impl TransactionManager {
         if info.pattern_set.insert(fingerprint) {
             if claims.indexed {
                 hold(&mut claims.open_patterns, fingerprint, transaction_id);
+                claims.recount_indexes();
             }
             if let Some(undo) = &mut info.claim_undo {
                 undo.push(ClaimUndo::Pattern(fingerprint));
             }
         }
-        Ok(())
+        self.settle_sets(registry, transaction_id, Settle::Refusable)
     }
 
     /// Records a read operation for the transaction (for serializable isolation).
@@ -3134,7 +3556,7 @@ impl TransactionManager {
         }
 
         info.read_set.insert(entity.into());
-        Ok(())
+        self.settle_sets(registry, transaction_id, Settle::Refusable)
     }
 
     /// Commits a transaction with conflict detection.
@@ -3660,9 +4082,11 @@ impl TransactionManager {
                     }
                 }
                 ClaimUndo::Key(key) => {
-                    info.key_set.remove(&key);
+                    if info.key_set.remove(&key) {
+                        info.key_heap = info.key_heap.saturating_sub(key.heap_bytes());
+                    }
                     if claims.indexed {
-                        release(&mut claims.open_keys, &key, transaction_id);
+                        claims.release_key(&key, transaction_id);
                     }
                 }
                 ClaimUndo::Pattern(fingerprint) => {
@@ -3816,6 +4240,7 @@ impl TransactionManager {
                     endpoints: FxHashSet::default(),
                     keys: FxHashSet::default(),
                     patterns: PatternSet::default(),
+                    memory: SetsMemory::default(),
                     rdf: Some(KeptRdfWrites::new(
                         writes,
                         bytes,
@@ -6703,5 +7128,436 @@ mod tests {
         drop(changes);
         drop(manager);
         assert_eq!(memory.allocated(), 0, "the grant went with the set");
+    }
+
+    /// The size of the claim maps' grant.
+    fn index_grant(manager: &TransactionManager) -> usize {
+        manager
+            .transactions
+            .read()
+            .claims
+            .index_grant
+            .as_ref()
+            .map_or(0, grafeo_common::memory::buffer::MemoryGrant::size)
+    }
+
+    /// The open claim index, kept while two transactions are open, is in the conflict sets'
+    /// figure and under a grant, and both go once neither is open (#450).
+    #[test]
+    fn the_open_claim_index_is_counted_while_two_transactions_are_open() {
+        use grafeo_common::memory::buffer::BufferManager;
+
+        const WRITES: u64 = 10_000;
+        let memory = BufferManager::with_budget(1 << 30);
+        let manager = TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let first = manager.begin();
+        for i in 0..WRITES {
+            manager.record_write(first, NodeId::new(i)).unwrap();
+        }
+        let alone = manager.transaction_sets_bytes();
+        assert_eq!(
+            index_grant(&manager),
+            0,
+            "one open transaction indexes nothing"
+        );
+
+        // The second begin indexes the first's claims.
+        let second = manager.begin();
+        let indexed = manager.transaction_sets_bytes();
+        let entry = std::mem::size_of::<(GraphEntity, Holders)>();
+        assert!(
+            indexed >= alone + usize::try_from(WRITES).unwrap() * entry,
+            "{indexed} counted with the index of {WRITES} claims, {alone} without"
+        );
+        assert!(
+            index_grant(&manager) >= indexed - alone,
+            "the index is granted"
+        );
+
+        // The index stays while one is open, the first's sets go with it.
+        manager.abort(first).unwrap();
+        assert!(manager.transaction_sets_bytes() >= indexed - alone);
+        manager.abort(second).unwrap();
+        assert_eq!(manager.transaction_sets_bytes(), 0, "none open");
+        assert_eq!(index_grant(&manager), 0, "the grant went with the index");
+    }
+
+    /// A commit beside an older open transaction keeps its claims in the committed index for
+    /// the older one's commit check: the conflict sets' figure counts those maps under a grant,
+    /// and goes back to its start once the older one ends and the claims are trimmed (#450).
+    #[test]
+    fn a_commit_beside_an_older_transaction_counts_the_committed_index_until_the_trim() {
+        use grafeo_common::memory::buffer::BufferManager;
+
+        const WRITES: u64 = 10_000;
+        let memory = BufferManager::with_budget(1 << 30);
+        let manager = TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let older = manager.begin();
+        let writer = manager.begin();
+        for i in 0..WRITES {
+            manager.record_write(writer, NodeId::new(i)).unwrap();
+        }
+        manager.commit(writer).unwrap();
+        let kept = manager.transaction_sets_bytes();
+        // The commit's write set, its committed-index entries and the open index's buckets
+        // the writer filled: each holds every write.
+        let per_write = std::mem::size_of::<GraphEntity>()
+            + std::mem::size_of::<(GraphEntity, CommittedClaims)>()
+            + std::mem::size_of::<(GraphEntity, Holders)>();
+        assert!(
+            kept >= usize::try_from(WRITES).unwrap() * per_write,
+            "{kept} counted for the {WRITES} writes a commit keeps"
+        );
+        assert!(index_grant(&manager) > 0, "the committed index is granted");
+        assert!(memory.allocated() >= kept, "the figure is under grants");
+
+        manager.abort(older).unwrap();
+        assert_eq!(manager.transaction_sets_bytes(), 0, "after the trim");
+        assert_eq!(index_grant(&manager), 0, "the grant went with the maps");
+    }
+
+    /// A delete's claims pass a full memory limit, and their grant goes back at its commit, at
+    /// its rollback, and at the trim of a commit kept for an older transaction (#450).
+    #[test]
+    fn a_deletes_grant_past_a_full_limit_goes_at_commit_rollback_and_trim() {
+        use grafeo_common::memory::buffer::{BufferManager, MemoryRegion};
+
+        const DELETES: u64 = 10_000;
+        let memory = BufferManager::with_budget(16 << 20);
+        let manager = TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let _full = memory.reserve_forced(memory.hard_limit(), MemoryRegion::GraphStorage);
+        let full = memory.allocated();
+        let deleter = |manager: &TransactionManager| {
+            let deleter = manager.begin();
+            for i in 0..DELETES {
+                manager.record_delete(deleter, NodeId::new(i)).unwrap();
+            }
+            assert!(
+                memory.allocated() > full,
+                "the deletes' grant past the limit"
+            );
+            deleter
+        };
+        let committed = deleter(&manager);
+        manager.commit(committed).unwrap();
+        assert_eq!(memory.allocated(), full, "after the commit");
+        let rolled_back = deleter(&manager);
+        manager.abort(rolled_back).unwrap();
+        assert_eq!(memory.allocated(), full, "after the rollback");
+        let older = manager.begin();
+        let kept = deleter(&manager);
+        manager.commit(kept).unwrap();
+        assert!(memory.allocated() > full, "kept for the older transaction");
+        manager.abort(older).unwrap();
+        assert_eq!(memory.allocated(), full, "after the trim");
+    }
+
+    /// In one transaction at a full memory limit, deletes pass and a write past their grant is
+    /// refused with `GRAFEO-S001` (#450).
+    #[test]
+    fn a_write_after_deletes_at_a_full_limit_is_refused() {
+        use grafeo_common::memory::buffer::{BufferManager, MemoryRegion};
+
+        let memory = BufferManager::with_budget(16 << 20);
+        let manager = TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let _full = memory.reserve_forced(memory.hard_limit(), MemoryRegion::GraphStorage);
+        let transaction = manager.begin();
+        for i in 0..1_000 {
+            manager.record_delete(transaction, NodeId::new(i)).unwrap();
+        }
+        let refused = (1_000..1_000_000)
+            .find_map(|i| manager.record_write(transaction, NodeId::new(i)).err())
+            .expect("a write past the deletes' grant is refused");
+        assert_eq!(refused.error_code().as_str(), "GRAFEO-S001", "{refused}");
+        assert!(refused.limit_refusal().is_some(), "{refused}");
+    }
+
+    /// The key claims in the claim indexes count their values once each: the open index while
+    /// the writer is open, the committed index after its commit beside an older transaction,
+    /// beside the writer's own set and then its commit's (#450).
+    #[test]
+    fn the_claim_indexes_count_the_values_of_their_keys() {
+        use grafeo_common::memory::buffer::BufferManager;
+
+        const KEYS: usize = 1_000;
+        // Long enough that the tables are small beside the values.
+        const LENGTH: usize = 4_000;
+        let key = |i: usize| KeyClaim {
+            graph: None,
+            label: Arc::from("File"),
+            properties: vec!["path".to_string()],
+            values: vec![HashableValue(grafeo_common::types::Value::from(format!(
+                "{i:0>LENGTH$}"
+            )))],
+        };
+        let memory = BufferManager::with_budget(1 << 30);
+        let manager = TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let older = manager.begin();
+        let writer = manager.begin();
+        for i in 0..KEYS {
+            manager.record_key(writer, key(i)).unwrap();
+        }
+        let values = KEYS * LENGTH;
+        let open = manager.transaction_sets_bytes();
+        assert!(
+            open >= 2 * values,
+            "{open} counted for {values} bytes of values in the set and the open index"
+        );
+        assert!(
+            open < 3 * values,
+            "{open}: each value counted twice, not more"
+        );
+        manager.commit(writer).unwrap();
+        let kept = manager.transaction_sets_bytes();
+        assert!(
+            kept >= 2 * values,
+            "{kept} counted for {values} bytes of values in the commit and the committed index"
+        );
+        assert!(
+            kept < 3 * values,
+            "{kept}: each value counted twice, not more"
+        );
+        manager.abort(older).unwrap();
+        assert_eq!(manager.transaction_sets_bytes(), 0, "after the trim");
+    }
+
+    /// A commit kept for an older transaction keeps its claims in the conflict sets' figure
+    /// and grant, not its reads: the figure is that of the same commit without reads (#450).
+    #[test]
+    fn a_kept_commit_counts_its_claims_and_not_its_reads() {
+        use grafeo_common::memory::buffer::BufferManager;
+
+        const READS: u64 = 100_000;
+        // The figure while the writer is open, and once its commit is kept: the figure and
+        // the buffer manager's grants.
+        let run = |reads: u64| {
+            let memory = BufferManager::with_budget(1 << 30);
+            let manager = TransactionManager::new();
+            manager.attach_memory(Arc::clone(&memory));
+            let older = manager.begin();
+            let writer = manager.begin();
+            manager.record_write(writer, NodeId::new(0)).unwrap();
+            for i in 1..=reads {
+                manager.record_read(writer, NodeId::new(i)).unwrap();
+            }
+            let open = manager.transaction_sets_bytes();
+            manager.commit(writer).unwrap();
+            let kept = (manager.transaction_sets_bytes(), memory.allocated());
+            manager.abort(older).unwrap();
+            assert_eq!(manager.transaction_sets_bytes(), 0, "after the trim");
+            (open, kept)
+        };
+        let (_, (claims, _)) = run(0);
+        let (open, (kept, granted)) = run(READS);
+        let reads = usize::try_from(READS).unwrap() * std::mem::size_of::<GraphEntity>();
+        assert!(
+            open >= claims + reads,
+            "{open} counted with {READS} reads open"
+        );
+        assert_eq!(kept, claims, "the kept commit counts its claims alone");
+        assert!(
+            granted < reads,
+            "{granted} granted: the reads' grant went at the commit"
+        );
+    }
+
+    /// A trim that drops some kept commits and keeps a later one takes the heap of the
+    /// dropped commits' key values out of the figure (#450).
+    #[test]
+    fn a_partial_trim_takes_the_values_of_its_keys_out_of_the_figure() {
+        use grafeo_common::memory::buffer::BufferManager;
+
+        const KEYS: usize = 1_000;
+        // Long enough that the tables are small beside the values.
+        const LENGTH: usize = 4_000;
+        let key = |i: usize| KeyClaim {
+            graph: None,
+            label: Arc::from("File"),
+            properties: vec!["path".to_string()],
+            values: vec![HashableValue(grafeo_common::types::Value::from(format!(
+                "{i:0>LENGTH$}"
+            )))],
+        };
+        let memory = BufferManager::with_budget(1 << 30);
+        let manager = TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let first_reader = manager.begin();
+        let keyed = manager.begin();
+        for i in 0..KEYS {
+            manager.record_key(keyed, key(i)).unwrap();
+        }
+        manager.commit(keyed).unwrap();
+        // Begins after the keyed commit, before the next one: the trim keeps that one for it.
+        let second_reader = manager.begin();
+        let writer = manager.begin();
+        manager.record_write(writer, NodeId::new(0)).unwrap();
+        manager.commit(writer).unwrap();
+        let values = KEYS * LENGTH;
+        let kept = manager.transaction_sets_bytes();
+        assert!(
+            kept >= 2 * values,
+            "{kept} counted for {values} bytes of values in the commit and the committed index"
+        );
+
+        manager.abort(first_reader).unwrap();
+        assert_eq!(
+            manager.transactions.read().claims.log.len(),
+            1,
+            "the later commit is kept for the second reader"
+        );
+        let trimmed = manager.transaction_sets_bytes();
+        assert!(
+            trimmed < values / 4,
+            "{trimmed} counted after the keyed commit is trimmed, {values} bytes of values"
+        );
+        manager.abort(second_reader).unwrap();
+        assert_eq!(manager.transaction_sets_bytes(), 0, "after the last trim");
+    }
+
+    /// A cache that frees what the eviction asks of it, for the room a claim makes.
+    struct Cache {
+        grant: Mutex<grafeo_common::memory::buffer::MemoryGrant>,
+        freed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl grafeo_common::memory::buffer::MemoryConsumer for Cache {
+        fn name(&self) -> &str {
+            "claims-test-cache"
+        }
+
+        fn memory_usage(&self) -> usize {
+            self.grant.lock().size()
+        }
+
+        fn eviction_priority(&self) -> u8 {
+            0
+        }
+
+        fn region(&self) -> grafeo_common::memory::buffer::MemoryRegion {
+            grafeo_common::memory::buffer::MemoryRegion::GraphStorage
+        }
+
+        fn can_evict(&self) -> bool {
+            true
+        }
+
+        fn evict(&self, target_bytes: usize) -> usize {
+            let mut grant = self.grant.lock();
+            let freed = target_bytes.min(grant.size());
+            grant.shrink(freed);
+            self.freed.fetch_add(freed, Ordering::Relaxed);
+            freed
+        }
+
+        fn current_tier(&self) -> grafeo_common::memory::StorageTier {
+            grafeo_common::memory::StorageTier::of(false, self.memory_usage())
+        }
+    }
+
+    /// What a claim past the memory limit did, beside an evictable cache.
+    struct PastTheLimit {
+        /// The claim that grew the sets past their grant.
+        result: Result<()>,
+        /// What the cache freed for it.
+        freed: usize,
+        /// What the sets' grant grew by.
+        growth: usize,
+        /// What the sets count after it.
+        sets: usize,
+    }
+
+    /// One transaction writes nodes until its sets' grant must grow while the memory limit
+    /// is reached, with a cache of `cache` bytes the eviction can free beside them.
+    fn claim_past_the_limit(cache: usize) -> PastTheLimit {
+        use grafeo_common::memory::buffer::{BufferManager, MemoryConsumer, MemoryRegion};
+
+        let memory = BufferManager::with_budget(16 << 20);
+        let manager = TransactionManager::new();
+        manager.attach_memory(Arc::clone(&memory));
+        let transaction = manager.begin();
+        let held = |manager: &TransactionManager| {
+            manager.transactions.read().open[&transaction]
+                .sets
+                .grant
+                .as_ref()
+                .map_or(0, grafeo_common::memory::buffer::MemoryGrant::size)
+        };
+        let mut next = 0;
+        for _ in 0..20_000 {
+            manager
+                .record_write(transaction, NodeId::new(next))
+                .unwrap();
+            next += 1;
+        }
+        let before = held(&manager);
+        let cache = Arc::new(Cache {
+            grant: Mutex::new(memory.reserve_forced(cache, MemoryRegion::GraphStorage)),
+            freed: std::sync::atomic::AtomicUsize::new(0),
+        });
+        memory.register_consumer(Arc::clone(&cache) as Arc<dyn MemoryConsumer>);
+        let _filler = memory.reserve_forced(
+            memory.hard_limit().saturating_sub(memory.allocated()),
+            MemoryRegion::GraphStorage,
+        );
+        assert_eq!(
+            memory.allocated(),
+            memory.hard_limit(),
+            "the limit is reached"
+        );
+        let result = loop {
+            let result = manager.record_write(transaction, NodeId::new(next));
+            next += 1;
+            if result.is_err() || held(&manager) > before {
+                break result;
+            }
+        };
+        PastTheLimit {
+            result,
+            freed: cache.freed.load(Ordering::Relaxed),
+            growth: held(&manager) - before,
+            sets: manager.transaction_sets_bytes(),
+        }
+    }
+
+    /// At the memory limit, a claim whose sets outgrow their grant makes room for the growth
+    /// alone, not for the whole sets (the grant holds the rest): it frees no more than that,
+    /// and passes beside a cache that holds more than the growth but less than the sets. With
+    /// nothing to free it is refused with `GRAFEO-S001` for that growth (#450).
+    #[test]
+    fn a_claim_at_the_memory_limit_makes_room_for_its_growth_alone() {
+        let roomy = claim_past_the_limit(8 << 20);
+        roomy.result.unwrap();
+        let growth = roomy.growth;
+        assert!(growth > 0, "the grant grew");
+        assert_eq!(roomy.freed, growth, "the cache freed the growth alone");
+        assert!(
+            roomy.sets > growth * 3 / 2,
+            "{} counted, more than the cache below holds: the case tells the two apart",
+            roomy.sets
+        );
+
+        let tight = claim_past_the_limit(growth * 3 / 2);
+        tight.result.unwrap();
+        assert_eq!(tight.growth, growth);
+        assert_eq!(tight.freed, growth);
+
+        let full = claim_past_the_limit(0);
+        let error = full.result.expect_err("nothing to free");
+        assert_eq!(error.error_code().as_str(), "GRAFEO-S001", "{error}");
+        match error.limit_refusal() {
+            Some(grafeo_common::utils::error::LimitRefusal::Memory { requested, .. }) => {
+                assert_eq!(
+                    *requested,
+                    u64::try_from(growth).unwrap(),
+                    "the growth asked"
+                );
+            }
+            other => panic!("a memory refusal, not {other:?}"),
+        }
     }
 }

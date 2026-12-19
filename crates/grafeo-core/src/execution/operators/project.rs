@@ -1132,19 +1132,23 @@ pub(super) fn reference_shape(value: &Value) -> LogicalType {
 /// The output types of `projections`: a projection that builds node and edge
 /// records types its column [`LogicalType::Records`] of the shape it builds,
 /// whatever `declared` says, so the records of a result are known by type.
-fn record_types(projections: &[ProjectExpr], declared: Vec<LogicalType>) -> Vec<LogicalType> {
-    projections
-        .iter()
-        .zip(declared)
-        .map(|(projection, declared)| match projection {
-            ProjectExpr::NodeResolve { .. } => LogicalType::Records(Box::new(LogicalType::Node)),
-            ProjectExpr::EdgeResolve { .. } => LogicalType::Records(Box::new(LogicalType::Edge)),
-            ProjectExpr::Entities { kind, .. } => {
-                LogicalType::Records(Box::new(kind.logical_type()))
+fn record_types(projections: &[ProjectExpr], mut declared: Vec<LogicalType>) -> Vec<LogicalType> {
+    // In place: a collected copy was one allocation per operator built.
+    for (projection, declared) in projections.iter().zip(declared.iter_mut()) {
+        match projection {
+            ProjectExpr::NodeResolve { .. } => {
+                *declared = LogicalType::Records(Box::new(LogicalType::Node));
             }
-            _ => declared,
-        })
-        .collect()
+            ProjectExpr::EdgeResolve { .. } => {
+                *declared = LogicalType::Records(Box::new(LogicalType::Edge));
+            }
+            ProjectExpr::Entities { kind, .. } => {
+                *declared = LogicalType::Records(Box::new(kind.logical_type()));
+            }
+            _ => {}
+        }
+    }
+    declared
 }
 
 /// Converts a [`Node`] to a `Value::Map` with metadata and properties.

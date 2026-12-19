@@ -1689,3 +1689,44 @@ fn a_chunk_that_fails_at_its_last_row_changes_nothing() {
     }
     tx.roll_back().unwrap();
 }
+
+/// A delete in a group of many keys counts what its image holds, as the same
+/// delete in a group of its own keys does: no room for the other keys.
+#[test]
+fn a_delete_in_a_wide_group_counts_what_its_image_holds() {
+    use grafeo_common::change::{Before, DataOp, superseded_bytes};
+    use grafeo_common::types::PropertyKey;
+
+    use crate::graph::apply::Applied;
+
+    let deleted_mia = |others: i64| -> Before {
+        let store = RowGroupStore::new();
+        for i in 0..others {
+            store.create_node_with_props(
+                &["Person"],
+                &[(PropertyKey::new(format!("key{i}")), Value::Int64(i))],
+            );
+        }
+        let mia = store.create_node_with_props(
+            &["Person"],
+            &[
+                (PropertyKey::new("name"), Value::from("Mia")),
+                (PropertyKey::new("age"), Value::Int64(3)),
+            ],
+        );
+        let mut tx = Tx::begin(&store, 10);
+        let before = match tx.apply(DataOp::DeleteNode { id: mia }) {
+            Ok(Applied::Changed { before, .. }) => before,
+            other => panic!("expected a change, got {other:?}"),
+        };
+        tx.roll_back().unwrap();
+        before
+    };
+    let (wide, narrow) = (deleted_mia(1_000), deleted_mia(0));
+    assert_eq!(wide, narrow, "the same image of Mia");
+    assert_eq!(
+        superseded_bytes(&wide),
+        superseded_bytes(&narrow),
+        "a delete among 1,002 keys counts what one among 2 does"
+    );
+}

@@ -51,6 +51,11 @@
 //! one commit each: what a checkpoint and an open hold does not depend on
 //! how many commits built the database (see [`BATCH`]).
 //!
+//! A CSV load (#450) holds the file's text and a chunk of parsed rows, not
+//! every row: `a_csv_edge_load_holds_a_chunk_of_rows_not_the_file` loads
+//! edge files four times apart and bounds the growth of the load's extra
+//! peak by the growth of the text.
+//!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test peak_memory -- --nocapture
 //! ```
@@ -66,6 +71,7 @@
 )]
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -73,6 +79,7 @@ use grafeo_common::storage::ChunkCaps;
 use grafeo_common::testing::chunk_caps::with_chunk_caps;
 use grafeo_common::types::{NodeId, PropertyKey, Value};
 use grafeo_engine::database::BatchEdge;
+use grafeo_engine::loader::{Column, ColumnKind, EdgeLoad, EndKey, LOAD_CHUNK_ROWS, NodeLoad};
 use grafeo_engine::{Config, DurabilityMode, GrafeoDB};
 use grafeo_storage::file::GrafeoFileManager;
 
@@ -642,8 +649,6 @@ fn checkpoint_and_open_memory_does_not_grow_with_a_text_index() {
             open: 16,
         },
         &|db, documents| {
-            use std::fmt::Write as _;
-
             let mut state = 19;
             in_batches(
                 (0..documents).map(|_| {
@@ -1243,6 +1248,148 @@ fn first_statement(mut body: &str) -> &str {
             return body;
         };
         body = &body[end + 1..];
+    }
+}
+
+// --- The CSV loader (#450) -------------------------------------------------------
+
+/// One edge load into an in-memory database of 2,000 people: its peak above
+/// what it leaves held grows with the file's text and not with its rows,
+/// which it parses and writes a chunk at a time. From three chunks of rows
+/// to twelve, the extra peak may grow by the text's growth plus a slack of
+/// 4 MiB; all rows held at once would hold about 100 bytes more per row,
+/// 14 MiB more for the larger file.
+#[test]
+fn a_csv_edge_load_holds_a_chunk_of_rows_not_the_file() {
+    let _turn = measuring();
+    csv_edge_load_peaks(false).assert_bounded();
+}
+
+/// The same into a database file, with its write-ahead log: each chunk's
+/// writes are kept for the log until the commit, so the load still holds
+/// every row, as writes, until then.
+#[test]
+fn a_csv_edge_load_into_a_file_holds_a_chunk_of_rows() {
+    let _turn = measuring();
+    // Measured outside the mark, so only the bound may be the expected failure.
+    let peaks = csv_edge_load_peaks(true);
+    xfail(
+        "a CSV load into a database with a write-ahead log holds a chunk of rows (#450)",
+        "fix in 0.6.5",
+        || peaks.assert_bounded(),
+    );
+}
+
+/// A strict expected failure: `body` must panic (the behavior `spec` names is
+/// not there yet, `issue` tracks it); if it passes, the test fails so the mark
+/// is removed.
+fn xfail(spec: &str, issue: &str, body: impl FnOnce()) {
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err();
+    assert!(
+        failed,
+        "XPASS: {spec} ({issue}) holds now; remove the xfail"
+    );
+}
+
+/// The extra peaks of edge loads of three and of twelve chunks of rows into a
+/// database of 2,000 people, and their files' sizes.
+#[derive(Debug, Clone, Copy)]
+struct CsvPeaks {
+    in_file: bool,
+    small: usize,
+    small_text: usize,
+    large: usize,
+    large_text: usize,
+}
+
+impl CsvPeaks {
+    /// The larger load's extra peak is at most the smaller's, plus the text's
+    /// growth and 4 MiB.
+    fn assert_bounded(self) {
+        let allowed = self.small + (self.large_text - self.small_text) + (4 << 20);
+        eprintln!(
+            "CSV edge load (in a file: {}): extra peak {} for {} of text, {} for {}; allowed {}",
+            self.in_file,
+            mib(self.small),
+            mib(self.small_text),
+            mib(self.large),
+            mib(self.large_text),
+            mib(allowed)
+        );
+        assert!(
+            self.large <= allowed,
+            "the load's extra peak grew from {} to {}, past {}",
+            mib(self.small),
+            mib(self.large),
+            mib(allowed)
+        );
+    }
+}
+
+/// [`CsvPeaks`] of loads into an in-memory database or into a file (`in_file`).
+fn csv_edge_load_peaks(in_file: bool) -> CsvPeaks {
+    let people_count = 2_000;
+    let int = |name: &str| Column {
+        name: name.to_string(),
+        kind: ColumnKind::Int64,
+    };
+    let end = |column: &str| EndKey {
+        label: "Person".to_string(),
+        property: "id".to_string(),
+        column: column.to_string(),
+    };
+    let people = NodeLoad {
+        labels: vec!["Person".to_string()],
+        columns: vec![int("id")],
+        ..NodeLoad::default()
+    };
+    let links = EdgeLoad {
+        edge_type: "LINKS".to_string(),
+        source: end("src"),
+        target: end("dst"),
+        columns: vec![int("src"), int("dst"), int("w")],
+        ..EdgeLoad::default()
+    };
+    // The extra peak of one load of `rows` edges, and the file's size.
+    let extra = |rows: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::from("id\n");
+        for id in 0..people_count {
+            writeln!(text, "{id}").unwrap();
+        }
+        let people_path = dir.path().join("people.csv");
+        std::fs::write(&people_path, &text).unwrap();
+        let mut text = String::from("src,dst,w\n");
+        for i in 0..rows {
+            writeln!(
+                text,
+                "{},{},{i}",
+                i % people_count,
+                (7 * i + 1) % people_count
+            )
+            .unwrap();
+        }
+        let links_path = dir.path().join("links.csv");
+        std::fs::write(&links_path, &text).unwrap();
+        let db = if in_file {
+            GrafeoDB::open(dir.path().join("loaded.grafeo")).unwrap()
+        } else {
+            GrafeoDB::new_in_memory()
+        };
+        db.load_nodes_csv(&people_path, &people).unwrap();
+        let (report, measured) = measure(|| db.load_edges_csv(&links_path, &links).unwrap());
+        assert_eq!(report.created, rows as u64);
+        db.close().unwrap();
+        (measured.above_after(), text.len())
+    };
+    let (small, small_text) = extra(3 * LOAD_CHUNK_ROWS);
+    let (large, large_text) = extra(12 * LOAD_CHUNK_ROWS);
+    CsvPeaks {
+        in_file,
+        small,
+        small_text,
+        large,
+        large_text,
     }
 }
 

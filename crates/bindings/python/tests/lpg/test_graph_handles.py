@@ -114,6 +114,7 @@ def test_a_transaction_on_a_handle_groups_writes(db):
     assert ids(db) == []
 
 
+@pytest.mark.requires("cypher")
 def test_cypher_runs_in_the_handle_graph(db):
     model = db.graph("model")
     model.execute_cypher("CREATE (:Component {id: 'ac::a'})")

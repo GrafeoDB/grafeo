@@ -124,6 +124,7 @@ use crate::query::plan::{
 };
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{VectorMetric, VectorScanOp};
+use grafeo_common::collections::{GrafeoMap, GrafeoSet};
 use grafeo_common::grafeo_debug_span;
 use grafeo_common::types::{EpochId, ReadView, TransactionId};
 use grafeo_common::types::{LogicalType, Value};
@@ -173,10 +174,10 @@ enum Delivery {
 /// records, edge IDs, lists of nodes or edges, or group lists.
 #[derive(Clone, Default)]
 struct ColumnKinds {
-    scalar: std::collections::HashSet<String>,
-    edge: std::collections::HashSet<String>,
-    entity_list: std::collections::HashMap<String, grafeo_core::execution::operators::EntityValue>,
-    group_list: std::collections::HashSet<String>,
+    scalar: GrafeoSet<String>,
+    edge: GrafeoSet<String>,
+    entity_list: GrafeoMap<String, grafeo_core::execution::operators::EntityValue>,
+    group_list: GrafeoSet<String>,
 }
 
 impl ColumnKinds {
@@ -234,7 +235,7 @@ pub struct Planner {
     pub(super) anon_edge_counter: std::cell::Cell<u32>,
     /// The names the plan being planned binds, which an anonymous edge's
     /// column name skips (a user variable `_anon_edge_0` stays the user's).
-    pub(super) plan_names: std::cell::RefCell<std::collections::HashSet<String>>,
+    pub(super) plan_names: std::cell::RefCell<GrafeoSet<String>>,
     /// Edge conditions a filter hands to the variable-length expand that
     /// binds their path, to check during its search (see
     /// `plan_filter_into_variable_length_expand`).
@@ -251,7 +252,7 @@ pub struct Planner {
     rules: crate::query::optimizer::PlannerRules,
     /// What a filter knows of the target of an expand below it, by the
     /// variable the expand binds: set by the filter, taken by the expand.
-    hop_targets: std::cell::RefCell<std::collections::HashMap<String, expand::HopTarget>>,
+    hop_targets: std::cell::RefCell<GrafeoMap<String, expand::HopTarget>>,
     /// Whether a plan without `ORDER BY` returns its rows in random order.
     shuffle_unordered: bool,
     /// Whether the rows are collected or streamed (a stream is shuffled per
@@ -268,18 +269,17 @@ pub struct Planner {
     pub(super) references: std::cell::Cell<bool>,
     /// Variables that hold scalar values (from UNWIND/FOR), not node/edge IDs.
     /// Used by plan_return to assign `LogicalType::Any` instead of `Node`.
-    pub(super) scalar_columns: std::cell::RefCell<std::collections::HashSet<String>>,
+    pub(super) scalar_columns: std::cell::RefCell<GrafeoSet<String>>,
     /// Variables that hold edge IDs (from MATCH edge patterns).
     /// Used by plan_return to emit `EdgeResolve` instead of `NodeResolve`.
-    pub(super) edge_columns: std::cell::RefCell<std::collections::HashSet<String>>,
+    pub(super) edge_columns: std::cell::RefCell<GrafeoSet<String>>,
     /// Columns that hold a list of node or edge ids (the variable of a
     /// variable-length edge pattern, a collected list) or a value with node
     /// or edge ids inside (a map or list literal, a path, see
     /// [`EntityValue::Nested`]), and WITH aliases of them. RETURN returns
     /// the nodes and edges in them as node and edge maps.
-    pub(super) entity_list_columns: std::cell::RefCell<
-        std::collections::HashMap<String, grafeo_core::execution::operators::EntityValue>,
-    >,
+    pub(super) entity_list_columns:
+        std::cell::RefCell<GrafeoMap<String, grafeo_core::execution::operators::EntityValue>>,
     /// Optional constraint validator for schema enforcement during mutations.
     pub(super) validator: Option<Arc<dyn ConstraintValidator>>,
     /// Catalog for user-defined procedure lookup.
@@ -309,7 +309,7 @@ pub struct Planner {
     >,
     /// Variables from variable-length expand patterns (group-list variables).
     /// Used by the aggregate planner to detect horizontal aggregation (GE09).
-    pub(super) group_list_variables: std::cell::RefCell<std::collections::HashSet<String>>,
+    pub(super) group_list_variables: std::cell::RefCell<GrafeoSet<String>>,
     /// How the statement being planned writes, known while its root is
     /// planned (see [`value_join::StatementScope`]).
     pub(super) statement_writes: std::cell::Cell<Option<value_join::StatementWrites>>,
@@ -385,22 +385,22 @@ impl Planner {
             transaction_id: None,
             viewing_epoch: epoch,
             anon_edge_counter: std::cell::Cell::new(0),
-            plan_names: std::cell::RefCell::new(std::collections::HashSet::new()),
+            plan_names: std::cell::RefCell::new(GrafeoSet::default()),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
             subquery_counter: std::cell::Cell::new(0),
             factorized_execution: true,
             rules: crate::query::optimizer::PlannerRules::all(),
-            hop_targets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            hop_targets: std::cell::RefCell::new(GrafeoMap::default()),
             shuffle_unordered: false,
             delivery: Delivery::Collected,
             #[cfg(any(lpg_language, rdf_language))]
             planned_for: super::PlannedFor::Standalone,
             references: std::cell::Cell::new(false),
-            scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
-            edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
-            entity_list_columns: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scalar_columns: std::cell::RefCell::new(GrafeoSet::default()),
+            edge_columns: std::cell::RefCell::new(GrafeoSet::default()),
+            entity_list_columns: std::cell::RefCell::new(GrafeoMap::default()),
             validator: None,
             catalog: None,
             lpg_store: None,
@@ -409,7 +409,7 @@ impl Planner {
             procedures: crate::procedures::RegisteredProcedures::default(),
             correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
-            group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
+            group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
@@ -467,22 +467,22 @@ impl Planner {
             transaction_id,
             viewing_epoch,
             anon_edge_counter: std::cell::Cell::new(0),
-            plan_names: std::cell::RefCell::new(std::collections::HashSet::new()),
+            plan_names: std::cell::RefCell::new(GrafeoSet::default()),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
             subquery_counter: std::cell::Cell::new(0),
             factorized_execution: true,
             rules: crate::query::optimizer::PlannerRules::all(),
-            hop_targets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            hop_targets: std::cell::RefCell::new(GrafeoMap::default()),
             shuffle_unordered: false,
             delivery: Delivery::Collected,
             #[cfg(any(lpg_language, rdf_language))]
             planned_for: super::PlannedFor::Standalone,
             references: std::cell::Cell::new(false),
-            scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
-            edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
-            entity_list_columns: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scalar_columns: std::cell::RefCell::new(GrafeoSet::default()),
+            edge_columns: std::cell::RefCell::new(GrafeoSet::default()),
+            entity_list_columns: std::cell::RefCell::new(GrafeoMap::default()),
             validator: None,
             catalog: None,
             lpg_store: None,
@@ -491,7 +491,7 @@ impl Planner {
             procedures: crate::procedures::RegisteredProcedures::default(),
             correlated_row: std::cell::RefCell::new(None),
             delim_buffers: std::cell::RefCell::new(Vec::new()),
-            group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
+            group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
@@ -912,21 +912,29 @@ impl Planner {
     /// edge, a node or edge list, a value with nodes or edges inside, or a
     /// scalar value (`None`).
     pub(super) fn set_column_entity(&self, name: &str, kind: Option<EntityValue>) {
-        let name = name.to_string();
-        self.scalar_columns.borrow_mut().remove(&name);
-        self.edge_columns.borrow_mut().remove(&name);
-        self.entity_list_columns.borrow_mut().remove(&name);
-        self.group_list_variables.borrow_mut().remove(&name);
+        // A remove hashes even on an empty set, and most of these are empty.
+        fn forget(set: &mut GrafeoSet<String>, name: &str) {
+            if !set.is_empty() {
+                set.remove(name);
+            }
+        }
+        forget(&mut self.scalar_columns.borrow_mut(), name);
+        forget(&mut self.edge_columns.borrow_mut(), name);
+        forget(&mut self.group_list_variables.borrow_mut(), name);
+        let mut entity_lists = self.entity_list_columns.borrow_mut();
+        if !entity_lists.is_empty() {
+            entity_lists.remove(name);
+        }
         match kind {
             Some(EntityValue::Node) => {}
             Some(EntityValue::Edge) => {
-                self.edge_columns.borrow_mut().insert(name);
+                self.edge_columns.borrow_mut().insert(name.to_string());
             }
             Some(nested) => {
-                self.entity_list_columns.borrow_mut().insert(name, nested);
+                entity_lists.insert(name.to_string(), nested);
             }
             None => {
-                self.scalar_columns.borrow_mut().insert(name);
+                self.scalar_columns.borrow_mut().insert(name.to_string());
             }
         }
     }

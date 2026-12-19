@@ -1,7 +1,9 @@
 //! #713, patch 1: what reads a database's file lazily holds the file's lock. A snapshot or a
-//! `store()` clone held past a drop or `close()` of its database, and a session held past a
-//! drop, keep the file locked, so a second open fails as locked until they drop, and they read
-//! on through the file (a write through a session held past a drop fails with `GRAFEO-T007`).
+//! `store()` clone held past a drop or `close()` of its database, the node and edge iterators
+//! held past `close()` (they borrow the database), and a session, a stream or a time-travel view
+//! held past a drop, keep the file locked, so a second open fails as locked until they drop, and
+//! they read on through the file (a write through a session held past a drop fails with
+//! `GRAFEO-T007`).
 //! A session held past `close()` lets go of the file: `close()` closes it with its database, its
 //! calls fail with `GRAFEO-T007` and a second open succeeds. What holds nothing lazily (an
 //! in-memory copy) blocks nothing.
@@ -26,12 +28,16 @@ use grafeo_engine::GrafeoDB;
 /// The names the fixture holds, sorted.
 const NAMES: [&str; 3] = ["Alix", "Gus", "Mia"];
 
-/// A closed database of three Persons at `dir`.
+/// A closed database of three Persons, Alix knowing Gus, at `dir`.
 fn fixture(dir: &Path) -> PathBuf {
     let path = dir.join("held.grafeo");
     let db = GrafeoDB::open(&path).unwrap();
     db.execute("INSERT (:Person {name: 'Alix'}), (:Person {name: 'Gus'}), (:Person {name: 'Mia'})")
         .unwrap();
+    db.execute(
+        "MATCH (a:Person {name: 'Alix'}), (g:Person {name: 'Gus'}) INSERT (a)-[:KNOWS]->(g)",
+    )
+    .unwrap();
     db.close().unwrap();
     path
 }
@@ -182,6 +188,64 @@ fn a_session_held_past_close_lets_go_of_the_file() {
     assert_eq!(error.error_code().as_str(), "GRAFEO-T007", "{error}");
 
     drop(session);
+    drop(db);
+}
+
+/// A stream not read to its end and a time-travel view, each held alone past a drop of their
+/// database, read on through the file and keep it locked until they drop.
+#[test]
+fn a_held_stream_or_view_keeps_the_file_locked_past_a_drop() {
+    type ReadOn = Box<dyn FnOnce() -> Vec<String>>;
+    let holders: [(&str, fn(&GrafeoDB) -> ReadOn); 2] = [
+        ("a stream", |db| {
+            let session = db.session();
+            let stream = session.execute_streaming_owned(NAMES_QUERY).unwrap();
+            Box::new(move || names_of(stream.collect().unwrap().rows()))
+        }),
+        ("a view", |db| {
+            let view = db.as_of(db.current_epoch()).unwrap();
+            Box::new(move || names_of(view.execute(NAMES_QUERY).unwrap().rows()))
+        }),
+    ];
+    for (held, hold) in holders {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let db = GrafeoDB::open(&path).unwrap();
+        let store = db.store().unwrap();
+        assert_on_file(&store);
+        drop(store);
+        let read_on = hold(&db);
+        drop(db);
+        assert_locked(&path, held);
+
+        assert_eq!(read_on(), NAMES, "{held}: a cold read through the file");
+        assert_reopens(&path);
+    }
+}
+
+/// The iterators of `iter_nodes()` and `iter_edges()`, held past `close()`, read on through the
+/// file and keep it locked until they drop.
+#[test]
+fn held_iterators_keep_the_file_locked_past_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let db = GrafeoDB::open(&path).unwrap();
+    let store = db.store().unwrap();
+    assert_on_file(&store);
+    drop(store);
+    let nodes = db.iter_nodes().unwrap();
+    let edges = db.iter_edges().unwrap();
+    db.close().unwrap();
+    assert_locked(&path, "the iterators");
+
+    assert_eq!(nodes.count(), NAMES.len(), "a cold read through the file");
+    assert_locked(&path, "the edge iterator");
+    assert_eq!(
+        edges.count(),
+        1,
+        "a cold read of the edges through the file"
+    );
+    assert_reopens(&path);
     drop(db);
 }
 

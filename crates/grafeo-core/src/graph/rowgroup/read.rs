@@ -97,7 +97,10 @@ fn for_each_row_with_labels(
                 continue;
             }
             for label in label_ids {
-                if group.has_label_at(row, *label, read)? {
+                if group
+                    .has_label_at(row, *label, read)
+                    .ok_or_else(|| group.label_missing(*label))?
+                {
                     rows.push(row);
                     break;
                 }
@@ -396,7 +399,11 @@ impl Inner {
             ranks.dedup();
             let base = index * ROWS_PER_GROUP;
             for row in group.without_waiting(rows).rows_at_ranks(&ranks) {
-                if group.version(row)?.visible(read) && group.has_label_at(row, label, read)? {
+                if group.version(row)?.visible(read)
+                    && group
+                        .has_label_at(row, label, read)
+                        .ok_or_else(|| group.label_missing(label))?
+                {
                     picked.push(NodeId::new(base + row as u64));
                 }
             }
@@ -1418,7 +1425,10 @@ impl Inner {
                 return Ok(false);
             }
             for &label in end_labels {
-                if !group.has_label_at(row, label, read)? {
+                if !group
+                    .has_label_at(row, label, read)
+                    .ok_or_else(|| group.label_missing(label))?
+                {
                     return Ok(false);
                 }
             }
@@ -1756,7 +1766,9 @@ impl GraphStore for RowGroupStore {
                 return Ok(None);
             }
             Ok(Some(match inner.label_id(label) {
-                Some(label) => group.has_label_at(row, label, read)?,
+                Some(label) => group
+                    .has_label_at(row, label, read)
+                    .ok_or_else(|| group.label_missing(label))?,
                 None => false,
             }))
         })

@@ -1124,7 +1124,9 @@ impl Inner {
                     let mut values: Vec<(u32, Value)> = Vec::new();
                     for (id, last) in rows {
                         if let Some((group, row)) = self.node(*id)?
-                            && group.has_label_at(row, label, Read::At(*last))?
+                            && group
+                                .has_label_at(row, label, Read::At(*last))
+                                .ok_or_else(|| group.label_missing(label))?
                         {
                             values.push((offset_in(*id, start), Value::Bool(true)));
                         }

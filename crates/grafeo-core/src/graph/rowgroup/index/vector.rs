@@ -538,7 +538,9 @@ impl Inner {
             return Ok(None);
         }
         if let Some(label) = label
-            && !group.has_label_at(row, label, read)?
+            && !group
+                .has_label_at(row, label, read)
+                .ok_or_else(|| group.label_missing(label))?
         {
             return Ok(None);
         }

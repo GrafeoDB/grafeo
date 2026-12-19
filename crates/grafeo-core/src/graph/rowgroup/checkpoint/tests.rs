@@ -1815,3 +1815,59 @@ fn a_point_read_loads_again_what_leaves_memory_before_it_runs_again() {
         }
     }
 }
+
+/// A label check whose node's label bitmap is on file loads it and answers as the store in memory
+/// does, yes and no, for a point check and for the end labels of an edge count: neither a miss
+/// read as "has it" nor one read as "has it not" passes.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_label_check_on_file_answers_as_in_memory() {
+    use crate::graph::Direction;
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+
+    let root = Arc::new(RowGroupStore::new());
+    let people = people(&*root).unwrap();
+    let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, None);
+    let view = ReadView::latest();
+    let dropped = || {
+        let store = opened(RowGroupStore::new(), &first.image, ChunkCaps::DEFAULT, None);
+        // Whatever the open read stays in the file only.
+        store.drop_every_part();
+        store
+    };
+    for (node, label, has) in [
+        (people.gus, "Employee", true),
+        (people.alix, "Employee", false),
+        (people.mia, "Person", true),
+        (people.mia, "Unknown", false),
+    ] {
+        let want = root.node_has_label(node, label, view).unwrap();
+        assert_eq!(want, Some(has), "{node:?} {label} in memory");
+        assert_eq!(
+            dropped().node_has_label(node, label, view).unwrap(),
+            want,
+            "{node:?} {label} on file"
+        );
+    }
+    let edge_type = [ArcStr::from("KNOWS")];
+    for (node, direction, types, end, count) in [
+        (people.alix, Direction::Outgoing, &[][..], "Employee", 1),
+        (people.gus, Direction::Outgoing, &[][..], "Employee", 0),
+        (people.gus, Direction::Incoming, &edge_type[..], "Person", 1),
+        (people.gus, Direction::Both, &edge_type[..], "Person", 2),
+    ] {
+        let end = [ArcStr::from(end)];
+        let want = root
+            .count_edges(node, direction, types, &end, view)
+            .unwrap();
+        assert_eq!(want, count, "{node:?} {direction:?} {end:?} in memory");
+        assert_eq!(
+            dropped()
+                .count_edges(node, direction, types, &end, view)
+                .unwrap(),
+            want,
+            "{node:?} {direction:?} {end:?} on file"
+        );
+    }
+}

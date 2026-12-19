@@ -203,7 +203,11 @@ impl Inner {
         let Some((group, row)) = self.node(raw)? else {
             return Ok(None);
         };
-        if !group.version(row)?.visible(read) || !group.has_label_at(row, label, read)? {
+        if !group.version(row)?.visible(read)
+            || !group
+                .has_label_at(row, label, read)
+                .ok_or_else(|| group.label_missing(label))?
+        {
             return Ok(None);
         }
         let Some(key) = key else {

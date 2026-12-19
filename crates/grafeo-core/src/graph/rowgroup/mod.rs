@@ -656,14 +656,27 @@ impl NodeGroup {
         Ok(Some(mask))
     }
 
-    /// Whether the row has label id `label` as `read` sees it.
-    fn has_label_at(&self, row: usize, label: u32, read: Read) -> Result<bool, Missing> {
+    /// Whether the row has label id `label` as `read` sees it: `None` when
+    /// the label's bitmap is on file, which [`label_missing`](Self::label_missing)
+    /// names. It builds no [`Missing`], so the check stays a leaf that
+    /// returns in one register (a hop count checks a label per edge).
+    fn has_label_at(&self, row: usize, label: u32, read: Read) -> Option<bool> {
         if !self.label_updates.is_empty()
             && let Some(kept) = self.label_updates.saved(row, read)
         {
-            return Ok(kept.binary_search(&label).is_ok());
+            return Some(kept.binary_search(&label).is_ok());
         }
-        Ok(self.label(label)?.is_some_and(|rows| rows.get(row)))
+        match self.labels.get(&label) {
+            None => Some(false),
+            Some(part) => part.get().map(|rows| rows.get(row)),
+        }
+    }
+
+    /// The miss of label `label`'s bitmap: what a [`has_label_at`](Self::has_label_at)
+    /// that answered `None` loads.
+    #[cold]
+    fn label_missing(&self, label: u32) -> Missing {
+        self.missing(PartKind::Label(label))
     }
 
     /// Gives the row exactly the labels `ids`.
@@ -2117,13 +2130,15 @@ impl RowGroupStore {
         &self,
         mut read: impl FnMut(&Inner) -> Result<T, Missing>,
     ) -> grafeo_common::utils::error::Result<T> {
-        // The first attempt inline, its lock released before a load.
-        let first = read(&self.inner.read());
-        match first {
-            Ok(value) => Ok(value),
-            Err(missing) => self.read_again(missing, |inner| {
-                read(inner).map_err(residency::ReadError::from)
-            }),
+        // `read` is called in one place, so it inlines here; the lock is
+        // released before a load, which one body does for every read.
+        let mut again = (None, 0);
+        loop {
+            let tried = read(&self.inner.read());
+            match tried {
+                Ok(value) => return Ok(value),
+                Err(missing) => self.reload(missing, &mut again)?,
+            }
         }
     }
 
@@ -2138,50 +2153,51 @@ impl RowGroupStore {
         &self,
         mut read: impl FnMut(&Inner) -> Result<T, residency::ReadError>,
     ) -> grafeo_common::utils::error::Result<T> {
-        let first = read(&self.inner.read());
-        match first {
-            Ok(value) => Ok(value),
-            Err(residency::ReadError::Failed(error)) => Err(error),
-            Err(residency::ReadError::OnFile(missing)) => self.read_again(missing, read),
+        let mut again = (None, 0);
+        loop {
+            let tried = read(&self.inner.read());
+            match tried {
+                Ok(value) => return Ok(value),
+                Err(residency::ReadError::Failed(error)) => return Err(error),
+                Err(residency::ReadError::OnFile(missing)) => self.reload(missing, &mut again)?,
+            }
         }
     }
 
-    /// Loads `missing` and runs `read` again, until it returns: the path of
-    /// a read that met a part on file.
+    /// Loads `missing`, which a read met on file, before the read runs
+    /// again: the path every read shares, out of their way. `again` holds
+    /// the read's last miss and how many times in a row it missed.
+    ///
+    /// # Errors
+    ///
+    /// The load's error, or an internal error when the same part misses
+    /// again after [`READ_RELOADS`] loads in a row.
     #[cold]
     #[inline(never)]
-    fn read_again<T>(
+    fn reload(
         &self,
-        mut missing: Missing,
-        mut read: impl FnMut(&Inner) -> Result<T, residency::ReadError>,
-    ) -> grafeo_common::utils::error::Result<T> {
+        missing: Missing,
+        again: &mut (Option<Missing>, u32),
+    ) -> grafeo_common::utils::error::Result<()> {
         // The same part missed again right after its load: an eviction took
         // it meanwhile, which a read survives; one that never stops is a bug.
-        let mut again = (None, 0_u32);
-        loop {
-            again = match again {
-                (Some(last), count) if last == missing => (Some(missing), count + 1),
-                _ => (Some(missing), 1),
-            };
-            if again.1 > READ_RELOADS {
-                return Err(grafeo_common::utils::error::Error::Internal(format!(
-                    "{missing}, again after {READ_RELOADS} loads"
-                )));
-            }
-            self.load(missing, part_load::Room::Forced)?;
-            #[cfg(test)]
-            AFTER_READ_LOAD.with_borrow_mut(|hook| {
-                if let Some(hook) = hook {
-                    hook();
-                }
-            });
-            let next = read(&self.inner.read());
-            missing = match next {
-                Ok(value) => return Ok(value),
-                Err(residency::ReadError::Failed(error)) => return Err(error),
-                Err(residency::ReadError::OnFile(missing)) => missing,
-            };
+        *again = match *again {
+            (Some(last), count) if last == missing => (Some(missing), count + 1),
+            _ => (Some(missing), 1),
+        };
+        if again.1 > READ_RELOADS {
+            return Err(grafeo_common::utils::error::Error::Internal(format!(
+                "{missing}, again after {READ_RELOADS} loads"
+            )));
         }
+        self.load(missing, part_load::Room::Forced)?;
+        #[cfg(test)]
+        AFTER_READ_LOAD.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        Ok(())
     }
 
     /// An empty store that keeps each node's incoming edges, or with

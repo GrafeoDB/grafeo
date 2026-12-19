@@ -102,7 +102,7 @@ Most entries change what 0.6.3 did: queries that now fail or answer differently,
 - **A document's blank nodes are new nodes on every load, in N-Triples too**: as Turtle loads already did, so `_:alix` in two loads names two nodes. Find a loaded blank node by a query, not by its label in the document.
 - **SPARQL's `STRLANG()` with a malformed language tag is unbound**: it gave a literal whose tag no loader reads back.
 - **Cypher writes temporals as openCypher does**: `toString()` leaves out zero seconds (`12:00`), writes fractions in groups of three digits and signs each part of a duration (`PT-1M-0.5S`). GQL and SQL/PGQ are unchanged.
-- **`MEMORY_LIMIT_PASSED` counts what an open holds** ([#713](https://github.com/GrafeoDB/grafeo/issues/713)): an open that leaves data on disk no longer warns for a file larger than the limit; the warning comes when the open replays a log past the limit or ends holding more than it.
+- **A database file larger than the memory limit is read up to the limit** ([#713](https://github.com/GrafeoDB/grafeo/issues/713)): what queries read stays in memory until close, so once memory reaches the limit, statements that need memory fail with `GRAFEO-S001` (0.6.3 kept answering reads). The open warns `MEMORY_LIMIT_PASSED` as in 0.6.3; raise `Config::with_memory_limit` or reopen the database.
 
 ### Performance
 

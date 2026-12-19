@@ -192,10 +192,10 @@ fn open_warning_codes(db: *mut GrafeoDatabase) -> Vec<String> {
         .collect()
 }
 
-/// A file whose data passes the limit it is opened with opens and reads. The open leaves the data
-/// in the file, so it holds less than the limit and lists no `MEMORY_LIMIT_PASSED`.
+/// A file whose data passes the limit it is opened with opens, reads, and says so in its open
+/// warnings; opened with room, it says nothing of the kind.
 #[test]
-fn an_open_of_a_file_past_the_limit_leaves_it_on_file_and_reads() {
+fn an_open_over_the_limit_warns_and_reads() {
     let dir = std::env::temp_dir().join(format!("grafeo-c-over-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -203,7 +203,8 @@ fn an_open_of_a_file_past_the_limit_leaves_it_on_file_and_reads() {
 
     let db = crate::database::grafeo_open(path.as_ptr());
     assert!(!db.is_null());
-    // Distinct 1 KiB strings: 20 MB of data, far past a 1 MiB limit once read.
+    // Distinct 1 KiB strings: data that stays past the limit once reloaded (a repeated string
+    // and dense integers load back as small compressed columns).
     let fill = CString::new(format!(
         "UNWIND range(1, 20000) AS i INSERT (:Fill {{i: i, text: CAST(i AS STRING) || '{}'}})",
         "x".repeat(1_000)
@@ -223,49 +224,18 @@ fn an_open_of_a_file_past_the_limit_leaves_it_on_file_and_reads() {
     let tight = grafeo_open_with_options(path.as_ptr(), options);
     grafeo_options_free(options);
     assert!(!tight.is_null(), "a database over its limit opens");
-    assert!(!open_warning_codes(tight).contains(&"MEMORY_LIMIT_PASSED".to_string()));
+    assert!(open_warning_codes(tight).contains(&"MEMORY_LIMIT_PASSED".to_string()));
     let read = CString::new("MATCH (f:Fill) RETURN count(f) AS c").unwrap();
     let result = grafeo_execute(tight, read.as_ptr());
     assert!(!result.is_null(), "and reads");
     grafeo_free_result(result);
     assert_eq!(crate::database::grafeo_close(tight), GrafeoStatus::Ok);
     grafeo_free_database(tight);
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// What an open keeps resident counts in grants of 4 KiB at least, so a 1 KiB limit is passed at
-/// the open: it lists `MEMORY_LIMIT_PASSED`, and reads.
-#[test]
-fn an_open_that_holds_more_than_the_limit_warns_and_reads() {
-    let dir = std::env::temp_dir().join(format!("grafeo-c-small-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = CString::new(dir.join("small.grafeo").to_string_lossy().into_owned()).unwrap();
-
-    let db = crate::database::grafeo_open(path.as_ptr());
-    assert!(!db.is_null());
-    let fill = CString::new("UNWIND range(1, 100) AS i INSERT (:Fill {i: i})").unwrap();
-    let result = grafeo_execute(db, fill.as_ptr());
-    assert!(!result.is_null());
-    grafeo_free_result(result);
-    assert_eq!(crate::database::grafeo_close(db), GrafeoStatus::Ok);
-    grafeo_free_database(db);
-
-    let options = grafeo_options_new();
-    assert_eq!(
-        grafeo_options_set_memory_limit(options, 1024),
-        GrafeoStatus::Ok
-    );
-    let tiny = grafeo_open_with_options(path.as_ptr(), options);
-    grafeo_options_free(options);
-    assert!(!tiny.is_null(), "a database past its limit opens");
-    assert!(open_warning_codes(tiny).contains(&"MEMORY_LIMIT_PASSED".to_string()));
-    let read = CString::new("MATCH (f:Fill) RETURN count(f) AS c").unwrap();
-    let result = grafeo_execute(tiny, read.as_ptr());
-    assert!(!result.is_null(), "and reads");
-    grafeo_free_result(result);
-    assert_eq!(crate::database::grafeo_close(tiny), GrafeoStatus::Ok);
-    grafeo_free_database(tiny);
+    let roomy = crate::database::grafeo_open(path.as_ptr());
+    assert!(!open_warning_codes(roomy).contains(&"MEMORY_LIMIT_PASSED".to_string()));
+    assert_eq!(crate::database::grafeo_close(roomy), GrafeoStatus::Ok);
+    grafeo_free_database(roomy);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

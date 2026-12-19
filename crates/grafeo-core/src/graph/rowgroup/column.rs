@@ -2750,6 +2750,32 @@ impl Columns {
         }
     }
 
+    /// The bytes of its chunks that are only on file: what a read of all of
+    /// them loads.
+    pub(super) fn bytes_on_file(&self) -> u64 {
+        let listed: u64 = self
+            .on_file
+            .columns()
+            .flatten()
+            .map(|chunk| chunk.file.place.length)
+            .sum();
+        let cold: u64 = self
+            .by_key
+            .values()
+            .map(|column| {
+                column
+                    .cold
+                    .lock()
+                    .iter()
+                    .filter(|cold| matches!(cold.body, Body::OnFile { .. }))
+                    .filter_map(|cold| cold.file)
+                    .map(|file| file.place.length)
+                    .sum::<u64>()
+            })
+            .sum();
+        listed + cold
+    }
+
     #[cfg(feature = "testing-residency")]
     /// Every chunk of its cold columns with the file chunk it is read from:
     /// `(key, chunk, ref, in memory)`.

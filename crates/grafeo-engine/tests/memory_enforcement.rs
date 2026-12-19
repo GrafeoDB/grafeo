@@ -511,14 +511,21 @@ fn over_the_limit_warning(db: &GrafeoDB) -> Option<(u64, u64)> {
     })
 }
 
-/// A database over its limit opens with the warning, reads, refuses writes that need memory,
-/// and a higher limit lets them through again.
+/// A database over its limit opens with the warning, counting what the open left in the file,
+/// reads, refuses writes that need memory once its reads hold the limit, and a higher limit
+/// lets them through again.
 #[test]
 fn a_database_over_its_limit_opens_and_reads() {
     let dir = tempfile::tempdir().unwrap();
     let path = file_with_data(dir.path(), true);
     let db = GrafeoDB::with_config(Config::persistent(&path).with_memory_limit(4 * MIB)).unwrap();
-    assert_eq!(over_the_limit_warning(&db), None, "an open reads no rows");
+    let (used, limit) = over_the_limit_warning(&db).expect("a file past the limit warns");
+    assert_eq!(limit, 4 * MIB as u64);
+    let on_file = db.store().unwrap().bytes_on_file();
+    assert!(
+        used > limit && used >= on_file && on_file > 0,
+        "what the open left in the file counts: {used}, {on_file} on file"
+    );
     assert_eq!(count(&db, "Fill"), 16 * 1_024, "reads work over the limit");
     assert_eq!(
         count_streamed(&db, "Fill"),
@@ -535,28 +542,6 @@ fn a_database_over_its_limit_opens_and_reads() {
         "under the limit, no warning"
     );
     insert_kib(&db, "More", 1_024).unwrap();
-    db.close().unwrap();
-}
-
-/// What a clean open holds before it reads a row passes a 1 KiB limit: the bindings' positive
-/// warning cases rest on this, so it is pinned here.
-#[test]
-fn a_clean_open_holds_more_than_one_kib_and_warns() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("amsterdam.grafeo");
-    let db = GrafeoDB::open(&path).unwrap();
-    db.execute("UNWIND range(1, 100) AS i INSERT (:Fill {i: i})")
-        .unwrap();
-    db.close().unwrap();
-    drop(db);
-    let db = GrafeoDB::with_config(Config::persistent(&path).with_memory_limit(1_024)).unwrap();
-    let (used, limit) = over_the_limit_warning(&db).expect("the open passes a 1 KiB limit");
-    assert_eq!(limit, 1_024);
-    assert!(
-        used >= 4_096,
-        "at least one grant floor is held, got {used}"
-    );
-    assert_eq!(count(&db, "Fill"), 100, "reads work under a 1 KiB limit");
     db.close().unwrap();
 }
 

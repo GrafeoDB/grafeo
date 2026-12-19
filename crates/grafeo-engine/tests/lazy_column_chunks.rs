@@ -820,7 +820,7 @@ fn assert_range_scans_load_only_what_they_overlap(key: &str, value_of: impl Fn(i
 fn a_range_scan_loads_only_the_chunks_it_overlaps() {
     xfail(
         "lazy column chunks: a range scan loads only the chunks it overlaps (#713, eviction)",
-        "fix in 0.6.4",
+        "fix in 0.6.5",
         || {
             #[expect(clippy::cast_precision_loss, reason = "city ids stay far below 2^52")]
             assert_range_scans_load_only_what_they_overlap("pop", |city| {
@@ -837,7 +837,7 @@ fn a_range_scan_loads_only_the_chunks_it_overlaps() {
 fn a_range_scan_over_integers_loads_only_the_chunks_it_overlaps() {
     xfail(
         "lazy column chunks: a range scan over integers loads only the chunks it overlaps (#713, eviction)",
-        "fix in 0.6.4",
+        "fix in 0.6.5",
         || assert_range_scans_load_only_what_they_overlap("id", |city| city.to_string()),
     );
 }
@@ -1063,7 +1063,7 @@ fn reads_under_a_small_limit_answer_as_in_memory() {
     // the next statement's admission refuses with S001 past the limit.
     xfail(
         "lazy column chunks: reads under a small limit answer as in memory, each round fetching again (#713, the limit for loads)",
-        "fix in 0.6.4",
+        "fix in 0.6.5",
         || {
             let dir = tempfile::tempdir().unwrap();
             let fixture = fixture(dir.path());

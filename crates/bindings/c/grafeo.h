@@ -517,8 +517,8 @@ char*        grafeo_info(GrafeoDatabase* db);
    parts, and spill (limit_bytes null for no limit). Free with grafeo_free_string. */
 char*        grafeo_memory_usage_json(GrafeoDatabase* db);
 /* What the open had to say, as a JSON list of {code, message, context}:
-   MEMORY_LIMIT_PASSED (reads work, writes that need memory fail with
-   GRAFEO-S001), MEMORY_DETECTION_FALLBACK, GRAPH_TYPE_NOT_BOUND,
+   MEMORY_LIMIT_PASSED (the file's data and a replayed WAL pass the memory
+   limit; what reads load stays until close), MEMORY_DETECTION_FALLBACK, GRAPH_TYPE_NOT_BOUND,
    DELETED_EDGES_LEFT_OUT (a file of 0.6.3 or earlier held deleted edges in
    part, and the open repaired them), DAMAGED_STATISTICS (counts or value
    ranges in the file are damaged; the data is whole), UNREADABLE_CURSOR (a

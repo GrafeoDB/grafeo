@@ -286,7 +286,7 @@ fn a_persistent_database_spills_vectors_at_its_limit() {
 fn a_persistent_database_spills_unindexed_vectors_at_its_limit() {
     xfail(
         "Config::with_memory_limit: a database file spills its vectors and cold columns",
-        "#713",
+        "fix in 0.6.5",
         || {
             let dir = tempfile::tempdir().unwrap();
             let (db, _, _, _) = spilled_across_row_groups(dir.path(), false);

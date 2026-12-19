@@ -1510,6 +1510,65 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// The bytes of its parts that are only on file: what a read of every
+    /// row loads.
+    fn bytes_on_file(&self) -> u64 {
+        fn length(refs: &ChunkRefs) -> u64 {
+            refs.iter().map(|chunk| chunk.place.length).sum()
+        }
+        fn on_file<T>(part: &super::residency::Part<T>) -> u64 {
+            if part.is_resident() {
+                0
+            } else {
+                length(part.refs())
+            }
+        }
+        let mut bytes = 0;
+        for group in self.nodes.values() {
+            if let Some(whole) = &group.whole {
+                if !group.versions.is_resident() {
+                    bytes += length(whole);
+                }
+                continue;
+            }
+            bytes += on_file(&group.versions)
+                + group.labels.values().map(on_file).sum::<u64>()
+                + on_file(&group.outgoing)
+                + on_file(&group.incoming)
+                + group.columns.bytes_on_file();
+        }
+        for group in self.edges.values() {
+            if let Some(whole) = &group.whole {
+                if !group.versions.is_resident() {
+                    bytes += length(whole);
+                }
+                continue;
+            }
+            bytes +=
+                on_file(&group.versions) + on_file(&group.ends) + group.columns.bytes_on_file();
+        }
+        bytes
+    }
+}
+
+impl RowGroupStore {
+    /// The bytes of the store's parts, and its named graphs', that are only
+    /// on file (#713): what a read of every row loads. An open adds them to
+    /// what it holds to tell whether the database passes its memory limit,
+    /// as a release up to 0.6.3, which read the file whole, did.
+    #[must_use]
+    pub fn bytes_on_file(&self) -> u64 {
+        let own = self.inner.read().bytes_on_file();
+        own + self
+            .graph_names()
+            .iter()
+            .filter_map(|name| self.graph(name))
+            .map(|graph| graph.inner.read().bytes_on_file())
+            .sum::<u64>()
+    }
+}
+
 #[cfg(feature = "testing-residency")]
 impl RowGroupStore {
     /// Drops every clean part of the store and its named graphs back to the

@@ -117,18 +117,18 @@ public sealed class MemorySettingsTests
     }
 
     /// <summary>
-    /// A file whose data passes the limit it is opened with opens and reads. The open leaves
-    /// the data in the file, so it holds less than the limit and lists no MEMORY_LIMIT_PASSED.
+    /// A file whose data passes the limit it is opened with opens, reads, and says so in its
+    /// open warnings; opened with room, it says nothing of the kind.
     /// </summary>
     [Fact]
-    public void AnOpenOfAFilePastTheLimitLeavesItOnFileAndReads()
+    public void AnOpenOverTheLimitWarnsAndReads()
     {
         var path = TempDbPath("over.grafeo");
         try
         {
             using (var db = GrafeoDB.Open(path))
             {
-                // Distinct 1 KiB strings: 20 MB of data, far past a 1 MiB limit once read.
+                // Distinct 1 KiB strings: data that stays past the limit once reloaded.
                 db.Execute("UNWIND range(1, 20000) AS i INSERT (:Fill {i: i, text: CAST(i AS STRING) || '" + new string('x', 1000) + "'})");
             }
 
@@ -136,36 +136,14 @@ public sealed class MemorySettingsTests
             {
                 options.SetMemoryLimit(MiB);
                 using var db = GrafeoDB.Open(path, options);
-                Assert.DoesNotContain(db.OpenWarnings(), w => (string?)w["code"] == "MEMORY_LIMIT_PASSED");
+                Assert.Contains(db.OpenWarnings(), w => (string?)w["code"] == "MEMORY_LIMIT_PASSED");
                 Assert.Equal(20000L, db.NodeCount);
             }
-        }
-        finally
-        {
-            Cleanup(path);
-        }
-    }
 
-    /// <summary>
-    /// What an open keeps resident counts in grants of 4 KiB at least, so a 1 KiB limit is
-    /// passed at the open: it lists MEMORY_LIMIT_PASSED, and reads.
-    /// </summary>
-    [Fact]
-    public void AnOpenThatHoldsMoreThanTheLimitWarnsAndReads()
-    {
-        var path = TempDbPath("small.grafeo");
-        try
-        {
             using (var db = GrafeoDB.Open(path))
             {
-                db.Execute("UNWIND range(1, 100) AS i INSERT (:Fill {i: i})");
+                Assert.DoesNotContain(db.OpenWarnings(), w => (string?)w["code"] == "MEMORY_LIMIT_PASSED");
             }
-
-            using var options = new GrafeoOptions();
-            options.SetMemoryLimit(1024);
-            using var tiny = GrafeoDB.Open(path, options);
-            Assert.Contains(tiny.OpenWarnings(), w => (string?)w["code"] == "MEMORY_LIMIT_PASSED");
-            Assert.Equal(100L, tiny.NodeCount);
         }
         finally
         {

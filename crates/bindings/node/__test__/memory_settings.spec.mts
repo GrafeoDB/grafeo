@@ -108,12 +108,10 @@ describe('spill settings', () => {
 })
 
 describe('open warnings', () => {
-  // Distinct 1 KiB strings: 20 MB of data, far past a 1 MiB limit once read.
+  // Distinct 1 KiB strings: data that stays past the limit once reloaded.
   const FILLER = `UNWIND range(1, 20000) AS i INSERT (:Fill {i: i, text: CAST(i AS STRING) || '${'x'.repeat(1000)}'})`
 
-  // The open leaves the data in the file, so it holds less than the limit and does not warn
-  // (MEMORY_LIMIT_PASSED comes from an open that replays a log past the limit); every row reads.
-  it('leave a file past the limit on file, and it reads', async () => {
+  it('name an open over the limit, which still reads', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'grafeo-memory-'))
     try {
       const path = join(dir, 'over.grafeo')
@@ -122,28 +120,13 @@ describe('open warnings', () => {
       db.close()
 
       const tight = GrafeoDB.create(path, { memoryLimit: MIB })
-      expect(tight.openWarnings().map((warning) => warning.code)).not.toContain('MEMORY_LIMIT_PASSED')
+      expect(tight.openWarnings().map((warning) => warning.code)).toContain('MEMORY_LIMIT_PASSED')
       expect(await count(tight, 'Fill')).toBe(20000)
       tight.close()
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
 
-  // What an open keeps resident counts in grants of 4 KiB at least, so a 1 KiB limit is passed
-  // at the open: it lists MEMORY_LIMIT_PASSED, and reads.
-  it('name an open that holds more than the limit, which still reads', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'grafeo-memory-'))
-    try {
-      const path = join(dir, 'small.grafeo')
-      const db = GrafeoDB.create(path)
-      await db.execute('UNWIND range(1, 100) AS i INSERT (:Fill {i: i})')
-      db.close()
-
-      const tiny = GrafeoDB.create(path, { memoryLimit: 1024 })
-      expect(tiny.openWarnings().map((warning) => warning.code)).toContain('MEMORY_LIMIT_PASSED')
-      expect(await count(tiny, 'Fill')).toBe(100)
-      tiny.close()
+      const roomy = GrafeoDB.create(path)
+      expect(roomy.openWarnings().map((warning) => warning.code)).not.toContain('MEMORY_LIMIT_PASSED')
+      roomy.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

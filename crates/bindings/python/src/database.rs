@@ -440,8 +440,8 @@ impl PyGrafeoDB {
 
     /// Warns of what the open found, each a `UserWarning` led by its code, which a build
     /// without a log would otherwise not tell (see `GrafeoDB::open_warnings`):
-    /// MEMORY_LIMIT_PASSED when what the open holds (a log it replayed, not data it left in the
-    /// file) passes the memory limit, MEMORY_DETECTION_FALLBACK,
+    /// MEMORY_LIMIT_PASSED when the file's data and a replayed WAL pass the memory limit
+    /// (what reads load stays until close), MEMORY_DETECTION_FALLBACK,
     /// DELETED_EDGES_LEFT_OUT for deleted edges a file of 0.6.3 or earlier held in part,
     /// DAMAGED_STATISTICS for damaged counts or value ranges (the data is whole),
     /// UNREADABLE_CURSOR for a cursor of the WAL a salvaging open could not read, and
@@ -627,8 +627,10 @@ impl PyGrafeoDB {
     /// memory_limit is how many bytes the database may hold: by default 75%
     /// of the memory the process may use (a container's limit included).
     /// A write past it raises GrafeoError GRAFEO-S001 and changes nothing;
-    /// reads keep working. An open that holds more (a log it replayed)
-    /// opens, reads, and warns with MEMORY_LIMIT_PASSED. A database file stores an explicit limit.
+    /// reads keep working. An open never refuses for memory: when the
+    /// file's data and a replayed WAL pass the memory limit, it opens and
+    /// lists MEMORY_LIMIT_PASSED in open_warnings(); what reads load stays
+    /// until close. A database file stores an explicit limit.
     ///
     /// query_memory_limit is how many bytes one statement's sorts, joins and
     /// aggregates may hold, never more than memory_limit (its default). Past

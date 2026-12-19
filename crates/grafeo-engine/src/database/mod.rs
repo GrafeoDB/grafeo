@@ -476,6 +476,11 @@ impl Open {
             }
         }));
         let used = self.buffer_manager.allocated();
+        // What the open left in the file counts, as when an open read it whole.
+        #[cfg(feature = "grafeo-file")]
+        let used = used.saturating_add(self.root_store().map_or(0, |store| {
+            usize::try_from(store.bytes_on_file()).unwrap_or(usize::MAX)
+        }));
         let limit = self.buffer_manager.hard_limit();
         if used > limit {
             warnings.push(crate::admin::OpenWarning::OverMemoryLimit {

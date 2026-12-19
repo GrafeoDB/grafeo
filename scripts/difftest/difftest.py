@@ -196,18 +196,39 @@ def load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def renamed_blanks(value, names: dict | None):
+    """`value` with each blank node's label replaced: through `names` by its order of
+    first appearance (b1, b2, ...), or by nothing when `names` is None. The store makes
+    the labels up per run, so only which terms share a label counts."""
+    if isinstance(value, list):
+        return [renamed_blanks(item, names) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if value.get("term") == "blank":
+        label = (
+            ""
+            if names is None
+            else names.setdefault(value["value"], f"b{len(names) + 1}")
+        )
+        return {**value, "value": label}
+    return {key: renamed_blanks(item, names) for key, item in value.items()}
+
+
 def canonical(result: dict):
     """What two results must share to count as equal: rows in order when the case is
-    ordered, otherwise as a multiset; for a failed query, its error; for an ASK that
-    gives a boolean, the boolean."""
+    ordered, otherwise as a multiset (sorted with blank labels left out); blank labels
+    renamed by first appearance; for a failed query, its error; for an ASK that gives
+    a boolean, the boolean."""
     if "error" in result:
         return ["error", result["error"]]
     if "boolean" in result:
         return ["boolean", result["boolean"]]
     rows = result["rows"]
     if not result.get("ordered"):
-        rows = sorted(rows, key=lambda row: json.dumps(row, sort_keys=True))
-    return ["rows", result.get("columns"), rows]
+        rows = sorted(
+            rows, key=lambda row: json.dumps(renamed_blanks(row, None), sort_keys=True)
+        )
+    return ["rows", result.get("columns"), renamed_blanks(rows, {})]
 
 
 def canonical_text(result: dict) -> str:

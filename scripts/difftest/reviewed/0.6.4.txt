@@ -27,7 +27,7 @@ CV2|cypher f55c986f9d Only the message's wording changed, to the form of the oth
 CV2|gql f55c986f9d Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
 CV3|cypher 9880e4d431 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
 CV3|gql 9880e4d431 Only the message's wording changed, to the form of the other type errors ("not a value of type X"); the code is GRAFEO-Q006 as before.
-DC26|sparql 4a9a7062fb A SPARQL CONSTRUCT applies its solution modifiers before its template: ORDER BY and OFFSET now shape the triples; 0.6.3 applied only LIMIT.
+DC26|sparql ae8bf30c26 A SPARQL CONSTRUCT applies its solution modifiers before its template: ORDER BY and OFFSET now shape the triples; 0.6.3 applied only LIMIT.
 DC27|sparql 7b59b81451 A SPARQL CONSTRUCT applies its solution modifiers before its template: GROUP BY and HAVING now shape the triples; 0.6.3 ignored them.
 DK5|gql c746b7b56d GQL refuses a path pattern that can match without end (42001, an unbounded quantifier needs a path mode or a selector, as ISO GQL requires); 0.6.3 ran it.
 DK6|gql c746b7b56d GQL refuses a path pattern that can match without end (42001, an unbounded quantifier needs a path mode or a selector, as ISO GQL requires); 0.6.3 ran it.

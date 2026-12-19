@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use grafeo_common::change::StandaloneOp;
 use grafeo_common::change::{
-    Before, BulkRange, Change, ChangeMark, ChangeSet, DataModel, DataOp, Entity, GraphRef,
-    GraphSlot, PendingVersion, Table,
+    Before, BulkRange, BulkRowsCount, Change, ChangeMark, ChangeSet, DataModel, DataOp, Entity,
+    GraphRef, GraphSlot, PendingVersion, Table,
 };
 use grafeo_common::memory::buffer::{BufferManager, MemoryGrant, MemoryRegion};
 use grafeo_common::types::{ArcStr, EpochId, NodeId, TransactionId};
@@ -98,6 +98,11 @@ struct State {
     /// leave a change the statement's undo cannot see), and given back when
     /// the transaction ends.
     grant: Option<MemoryGrant>,
+    /// What the rows a bulk write keeps hold, counted chunk by chunk as it reserves them, before
+    /// the rows reach the set ([`TransactionChanges::reserve_bulk_rows`]): settled with the set,
+    /// so no other entry's settle gives them back; handed to the set with the rows, or dropped
+    /// by a rollback.
+    bulk_count: Option<BulkRowsCount>,
     /// The reservation of what its triple writes will add to the RDF store
     /// at the commit (C7): taken as each is recorded, refusable, since the
     /// commit cannot fail; the store adopts it at the commit, and a
@@ -152,7 +157,10 @@ impl State {
     /// its bounds (see `BufferManager::settle_forced`).
     fn settle(&mut self, memory: Option<&Arc<BufferManager>>) {
         if let Some(manager) = memory {
-            let held = self.set.approx_bytes();
+            let held = self
+                .set
+                .approx_bytes()
+                .saturating_add(self.bulk_count.as_ref().map_or(0, BulkRowsCount::bytes));
             manager.settle_forced(&mut self.grant, MemoryRegion::ExecutionBuffers, held);
         }
     }
@@ -201,7 +209,7 @@ impl TransactionChanges {
         Self {
             id,
             snapshot,
-            keeps_bulk_rows: AtomicBool::new(true),
+            keeps_bulk_rows: AtomicBool::new(cfg!(any(feature = "wal", feature = "cdc"))),
             state: Mutex::new(State {
                 set,
                 targets: Vec::new(),
@@ -210,6 +218,7 @@ impl TransactionChanges {
                 triples: super::rdf::PendingTriples::default(),
                 schema: Vec::new(),
                 grant: None,
+                bulk_count: None,
                 #[cfg(feature = "triple-store")]
                 rdf: RdfReservation::default(),
                 #[cfg(feature = "triple-store")]
@@ -286,6 +295,7 @@ impl TransactionChanges {
         self.memory = None;
         let state = self.state.get_mut();
         state.grant = None;
+        state.bulk_count = None;
         #[cfg(feature = "triple-store")]
         {
             state.rdf = RdfReservation::default();
@@ -306,7 +316,7 @@ impl TransactionChanges {
     pub(crate) fn reuse(&mut self, id: TransactionId, snapshot: EpochId) {
         self.id = id;
         self.snapshot = snapshot;
-        *self.keeps_bulk_rows.get_mut() = true;
+        *self.keeps_bulk_rows.get_mut() = cfg!(any(feature = "wal", feature = "cdc"));
     }
 
     /// Whether the set's buffers are small enough to keep for another
@@ -326,8 +336,9 @@ impl TransactionChanges {
     /// Sets whether the rows of the transaction's bulk writes (batch calls)
     /// are kept with their ranges for the commit: they must be when its
     /// commit writes the WAL or reports change data capture events, which
-    /// read them. Kept until told otherwise, so a commit that reads them
-    /// never misses one.
+    /// read them. Kept until told otherwise in a build with a log or
+    /// capture, so a commit that reads them never misses one; a build with
+    /// neither has no such commit and keeps none.
     pub(crate) fn set_keeps_bulk_rows(&self, keep: bool) {
         self.keeps_bulk_rows.store(keep, Ordering::Release);
     }
@@ -349,9 +360,66 @@ impl TransactionChanges {
     /// recorded last.
     fn record_bulk_rows(&self, slot: GraphSlot, rows: Vec<DataOp>) -> Result<()> {
         let mut state = self.state.lock();
-        state.set.push_bulk_rows(slot, rows)?;
+        // The rows count in the set in place of what their chunks reserved.
+        match state
+            .bulk_count
+            .take()
+            .filter(|_| cfg!(any(feature = "wal", feature = "cdc")))
+        {
+            Some(count) => state.set.push_counted_bulk_rows(slot, rows, count)?,
+            None => state.set.push_bulk_rows(slot, rows)?,
+        }
         state.settle(self.memory.as_ref());
         Ok(())
+    }
+
+    /// Reserves what `rows` will add to the set once a bulk write keeps them, before it applies
+    /// them: refusable, since nothing of them is in the store yet. On a refusal the lock goes
+    /// while the buffer manager makes room, and the reservation is tried once more.
+    ///
+    /// # Errors
+    ///
+    /// The memory-limit error when the rows do not fit.
+    fn reserve_bulk_rows(&self, rows: &[DataOp]) -> Result<()> {
+        use grafeo_common::utils::error::LimitBound;
+
+        let Some(manager) = &self.memory else {
+            return Ok(());
+        };
+        let bytes = {
+            let mut state = self.state.lock();
+            let count = state.bulk_count.get_or_insert_with(BulkRowsCount::default);
+            let before = count.bytes();
+            count.add(rows);
+            count.bytes().saturating_sub(before)
+        };
+        if !self.try_reserve_bulk_rows(manager)
+            && (!manager.make_room(bytes) || !self.try_reserve_bulk_rows(manager))
+        {
+            return Err(manager.refusal(LimitBound::MemoryLimit, bytes).into());
+        }
+        Ok(())
+    }
+
+    /// Grows the set's grant to cover the set and the bulk rows counted, refusably; whether the
+    /// memory limit had room.
+    fn try_reserve_bulk_rows(&self, manager: &Arc<BufferManager>) -> bool {
+        let mut state = self.state.lock();
+        let wanted = state
+            .set
+            .approx_bytes()
+            .saturating_add(state.bulk_count.as_ref().map_or(0, BulkRowsCount::bytes));
+        let held = state.grant.as_ref().map_or(0, MemoryGrant::size);
+        if wanted > held {
+            let size = manager.grant_size(wanted);
+            let grant = state
+                .grant
+                .get_or_insert_with(|| manager.empty_grant(MemoryRegion::ExecutionBuffers));
+            if !grant.try_grow(size - held) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The epoch the transaction reads at.
@@ -480,6 +548,7 @@ impl TransactionChanges {
         let mut state = self.state.lock();
         // The transaction ends: its grants go back.
         state.grant = None;
+        state.bulk_count = None;
         #[cfg(feature = "triple-store")]
         {
             state.rdf = RdfReservation::default();
@@ -508,6 +577,8 @@ impl TransactionChanges {
     /// As [`rollback`](Self::rollback).
     pub(crate) fn rollback_to(&self, mark: ChangeMark) -> std::result::Result<(), ApplyError> {
         let mut state = self.state.lock();
+        // A refused bulk write's reservation goes with its rows.
+        state.bulk_count = None;
         let tail = state.set.split_off(mark);
         if tail.is_empty() {
             return Ok(());
@@ -1106,6 +1177,18 @@ impl ChangeRecorder for GraphRecorder {
         self.changes
             .record_bulk_rows(self.slot, rows)
             .map_err(|error| self.refused("the rows of a bulk write", &error))
+    }
+
+    fn reserve_bulk_rows(&self, rows: &[DataOp]) -> std::result::Result<(), OperatorError> {
+        // A build without a log or capture keeps no bulk rows (`reads_committed_rows`), and the
+        // writer reserves only rows it keeps: a keeper added there and not here fails its tests.
+        if !cfg!(any(feature = "wal", feature = "cdc")) {
+            debug_assert!(false, "bulk rows kept in a build without a log or capture");
+            return Ok(());
+        }
+        self.changes
+            .reserve_bulk_rows(rows)
+            .map_err(OperatorError::from)
     }
 
     fn change_mark(&self) -> Option<ChangeMark> {
@@ -1878,5 +1961,81 @@ mod claim_refusal_tests {
                 "{claim:?}: its grant past the limit"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bulk_reservation_tests {
+    use std::sync::Arc;
+
+    use grafeo_common::change::{BulkRowsCount, DataOp};
+    use grafeo_common::memory::buffer::{BufferManager, MemoryRegion};
+    use grafeo_common::types::{EpochId, NodeId, TransactionId, Value};
+
+    use super::{MemoryGrant, TransactionChanges};
+
+    /// A transaction's changes under a memory limit whose grants grow by 1 MiB steps.
+    fn changes_under(memory: &Arc<BufferManager>) -> TransactionChanges {
+        let mut changes = TransactionChanges::new(TransactionId::new(1), EpochId::new(1));
+        changes.memory = Some(Arc::clone(memory));
+        changes
+    }
+
+    /// A chunk of `rows` node creates from id `first`, each with a distinct text of 1,000 bytes.
+    fn chunk(first: u64, rows: u64) -> Vec<DataOp> {
+        (first..first + rows)
+            .map(|id| DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: std::iter::once("City".into()).collect(),
+                properties: vec![("note".into(), Value::from(format!("{id:0>1000}")))],
+            })
+            .collect()
+    }
+
+    fn held(changes: &TransactionChanges) -> usize {
+        changes
+            .state
+            .lock()
+            .grant
+            .as_ref()
+            .map_or(0, MemoryGrant::size)
+    }
+
+    /// Ten chunks of a thousand rows hold, after each chunk, the bytes reserved so far rounded
+    /// once to the step, not a step more for each chunk (#450).
+    #[test]
+    fn chunk_reservations_add_up_to_their_bytes_rounded_once() {
+        let memory = BufferManager::with_budget(64 << 20);
+        assert_eq!(memory.grant_step(), 1 << 20);
+        let changes = changes_under(&memory);
+        let mut all = BulkRowsCount::default();
+        for index in 0..10 {
+            let rows = chunk(index * 1_000, 1_000);
+            all.add(&rows);
+            changes.reserve_bulk_rows(&rows).unwrap();
+            let wanted = changes.state.lock().set.approx_bytes() + all.bytes();
+            assert_eq!(
+                held(&changes),
+                memory.grant_size(wanted),
+                "after chunk {index}"
+            );
+            assert_eq!(memory.allocated(), held(&changes), "after chunk {index}");
+        }
+        assert!(all.bytes() > 2 << 20, "{} bytes", all.bytes());
+    }
+
+    /// At a full memory limit a chunk's reservation is refused with the memory-limit error, and
+    /// the grant does not move.
+    #[test]
+    fn a_chunk_reservation_past_a_full_limit_is_refused() {
+        let memory = BufferManager::with_budget(64 << 20);
+        let changes = changes_under(&memory);
+        changes.reserve_bulk_rows(&chunk(0, 300)).unwrap();
+        let _full = memory.reserve_forced(memory.hard_limit(), MemoryRegion::GraphStorage);
+        let (before, grant) = (memory.allocated(), held(&changes));
+        let error = changes.reserve_bulk_rows(&chunk(300, 3_000)).unwrap_err();
+        assert_eq!(error.error_code().as_str(), "GRAFEO-S001", "{error}");
+        assert_eq!(memory.allocated(), before);
+        assert_eq!(held(&changes), grant);
     }
 }

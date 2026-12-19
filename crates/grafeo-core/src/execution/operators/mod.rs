@@ -316,6 +316,18 @@ pub trait ChangeRecorder: WriteClaims {
         ))
     }
 
+    /// Counts `rows` against the memory limit before a bulk write applies them, when it keeps
+    /// them ([`BulkRows::Keep`]): refusable, so a refusal comes before the store holds them, and
+    /// the statement's undo takes back the chunks applied before. The default counts nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the memory-limit error when the rows do not fit.
+    fn reserve_bulk_rows(&self, rows: &[DataOp]) -> Result<(), OperatorError> {
+        let _ = rows;
+        Ok(())
+    }
+
     /// The position after the transaction's last change, from which
     /// [`nodes_written_after`](Self::nodes_written_after) reads. `None`, the
     /// default, for a recorder that keeps no changes to read back: a reader

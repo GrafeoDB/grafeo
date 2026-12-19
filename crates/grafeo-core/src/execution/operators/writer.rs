@@ -1095,8 +1095,9 @@ impl GraphWriter {
     /// after a check of the query's deadline, as one write in progress (see
     /// [`WriteClaims::write_in_progress`]: a checkpoint waits for at most one
     /// chunk); counts its rows and moves them to `kept`, when the recorder
-    /// keeps them, leaving `chunk` empty. On `Err` the rows of the chunk are
-    /// not counted; the bulk range's rollback takes back what the store wrote.
+    /// keeps them, leaving `chunk` empty, after the recorder reserved their
+    /// memory. On `Err` the rows of the chunk are not counted; the bulk
+    /// range's rollback takes back what the store wrote.
     fn apply_bulk_chunk(
         &self,
         target: &Arc<dyn GraphBackend>,
@@ -1108,6 +1109,9 @@ impl GraphWriter {
             return Ok(());
         }
         crate::execution::deadline::check()?;
+        if kept.is_some() {
+            self.recording.recorder.reserve_bulk_rows(chunk)?;
+        }
         let writing = self.write_in_progress();
         target.apply_chunk(chunk, writer).map_err(store_refused)?;
         drop(writing);

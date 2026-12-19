@@ -47,6 +47,7 @@ mod bound_edges;
 mod bound_ends_read_their_edges;
 mod btree_index_refused;
 mod builtin_function_calls;
+mod bulk_rows_memory_limit;
 mod bulk_selector_plans;
 mod bulk_writes;
 mod call_body_set_operations;

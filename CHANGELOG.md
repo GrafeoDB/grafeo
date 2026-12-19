@@ -2,7 +2,7 @@
 
 All notable changes to Grafeo, for future reference (and enjoyment).
 
-## [0.6.4] - Unreleased
+## [0.6.4] - 2026-12-20
 
 Correctness, memory and performance release: a node, an edge and an id are kept apart in every value, queries stay within the memory limits, deleted data leaves memory and the file, and vector indexes reopen from the file instead of being built again. A file 0.6.4 has written opens in 0.6.4 or later only (its first checkpoint keeps the old file as `<path>.pre-0.6.4` for 0.6.3), the C# package needs .NET 10, and the Rust crate's default features now write a WAL beside the file. Some queries that ran on 0.6.3 now fail or answer differently, listed at the start of Changed; the most common are `||` with a value that is not a string (`CAST(x AS STRING)` keeps the text) and a value where a pattern needs a node (write `MATCH (x) WHERE id(x) = 1`).
 

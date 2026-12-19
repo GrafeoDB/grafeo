@@ -603,10 +603,13 @@ impl Inner {
                 .iter()
                 .map(|read_key| read_key.and_then(|read_key| group.columns.column(read_key)))
                 .collect();
+            // The rows ascend and only this visit moves `resume`, so the
+            // group's rows before it are those before its value now.
+            let from = resume.get();
             let mut on_file = None;
             for_each_row_with_labels(group, &[label], read, |row| {
                 let at = base + row as u64;
-                if stopped || on_file.is_some() || at < resume.get() {
+                if stopped || at < from {
                     return;
                 }
                 // A read counts once it found its chunk: a load between
@@ -615,18 +618,31 @@ impl Inner {
                     Ok(found) => found,
                     Err(chunk) => {
                         on_file = Some(group.columns.missing(key, chunk));
+                        stopped = true;
                         return;
                     }
                 };
                 count(Work::ColumnRead, 1);
-                let Some(value) = found.filter(|value| range.contains(value)) else {
-                    resume.set(at + 1);
-                    return;
+                let value = match found {
+                    Some(value) if range.contains(&value) => value,
+                    _ => {
+                        resume.set(at + 1);
+                        return;
+                    }
                 };
                 values.clear();
+                // The range's value moves to its first key; a repeat copies it.
+                let (mut value, mut first) = (Some(value), 0);
                 for (read_key, read_column) in keys.iter().zip(&columns) {
                     values.push(match (read_key, read_column) {
-                        (Some(read_key), _) if *read_key == key => Some(value.clone()),
+                        (Some(read_key), _) if *read_key == key => {
+                            if value.is_some() {
+                                first = values.len();
+                                value.take()
+                            } else {
+                                values[first].clone()
+                            }
+                        }
                         (Some(read_key), Some(read_column)) => {
                             match read_column.value_at(row, read) {
                                 Ok(value) => {
@@ -635,6 +651,7 @@ impl Inner {
                                 }
                                 Err(chunk) => {
                                     on_file = Some(group.columns.missing(*read_key, chunk));
+                                    stopped = true;
                                     return;
                                 }
                             }
@@ -642,6 +659,7 @@ impl Inner {
                         (Some(read_key), None) => {
                             if let Err(missing) = group.columns.refuse_row(*read_key, row) {
                                 on_file = Some(missing);
+                                stopped = true;
                                 return;
                             }
                             None
@@ -2954,6 +2972,57 @@ mod tests {
                 "indexed: {indexed}"
             );
         }
+    }
+
+    /// A range visit hands each row in range the values of the keys it
+    /// reads, in their order: the range's key read twice gives its value
+    /// twice, a key the row lacks and one the store never saw give none, and
+    /// a row of another label or out of range is not visited.
+    #[test]
+    fn a_range_visit_reads_the_range_key_as_often_as_it_is_named() {
+        let store = RowGroupStore::new();
+        let (k, q) = (PropertyKey::new("k"), PropertyKey::new("q"));
+        for value in 1..=5 {
+            store.create_node_with_props(
+                &["L"],
+                &[
+                    (k.clone(), Value::Int64(value)),
+                    (q.clone(), Value::Int64(value * 10)),
+                ],
+            );
+        }
+        store.create_node_with_props(&["L"], &[(k.clone(), Value::Int64(6))]);
+        store.create_node_with_props(&["Other"], &[(k.clone(), Value::Int64(9))]);
+        let range = ValueRange::new(
+            Some(&Value::Int64(3)),
+            None,
+            false,
+            true,
+            AcrossKinds::Apart,
+        );
+        let mut rows = Vec::new();
+        store
+            .visit_nodes_with_label_in_range(
+                "L",
+                "k",
+                &range,
+                &["q", "k", "unseen", "k"],
+                ReadView::latest(),
+                &mut |values| {
+                    rows.push(values.to_vec());
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let row = |k: i64, q: Option<i64>| {
+            vec![
+                q.map(Value::Int64),
+                Some(Value::Int64(k)),
+                None,
+                Some(Value::Int64(k)),
+            ]
+        };
+        assert_eq!(rows, [row(4, Some(40)), row(5, Some(50)), row(6, None)]);
     }
 
     /// The edges between two nodes are the ones the list holds, in its order,

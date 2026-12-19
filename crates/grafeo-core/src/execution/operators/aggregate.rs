@@ -469,13 +469,13 @@ impl AggregateState {
         if matches!(value, Some(Value::Null)) {
             return;
         }
-        // A node or an edge has no text, as for toString.
-        if let Some(operand) = &value
+        // A node or an edge has no text, as for toString. The state is tested
+        // first: it is the cheaper test, and most rows feed no group_concat.
+        if matches!(
+            self,
+            AggregateState::GroupConcat(..) | AggregateState::GroupConcatDistinct(..)
+        ) && let Some(operand) = &value
             && operand.holds_reference()
-            && matches!(
-                self,
-                AggregateState::GroupConcat(..) | AggregateState::GroupConcatDistinct(..)
-            )
         {
             *self = AggregateState::InvalidOperand(format!(
                 "group_concat takes no {}",

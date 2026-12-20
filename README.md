@@ -126,16 +126,12 @@ Every database's version, source and run: https://github.com/GrafeoDB/graph-benc
 
 </details>
 
-### Data Models
+### Data Model Support
 
 - **LPG (Labeled Property Graph)**: Nodes with labels and properties, edges with types and properties. Ideal for social networks, knowledge graphs and application data.
 - **RDF (Resource Description Framework)**: Triple-based storage (subject-predicate-object) with SPO/POS/OSP indexes. Ideal for semantic web, linked data and ontology-based applications.
 
-### Data Models
-
-- **LPG (Labeled Property Graph)**: Nodes with labels and properties, edges with types and properties. Ideal for social networks, knowledge graphs and application data.
-- **RDF (Resource Description Framework)**: Triple-based storage (subject-predicate-object) with SPO/POS/OSP indexes. Ideal for semantic web, linked data and ontology-based applications.
- Query Language & Data Model Support
+### Query Language Support
 
 | Query Language | LPG | RDF |
 |----------------|-----|-----|

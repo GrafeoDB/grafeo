@@ -1034,8 +1034,8 @@
       "visibility_tests": 10157
     },
     "reopened city_counts": {
-      "allocated_bytes": 2828514,
-      "allocations": 41546,
+      "allocated_bytes": 2268594,
+      "allocations": 11549,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 10000,

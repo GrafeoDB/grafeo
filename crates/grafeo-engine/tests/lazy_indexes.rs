@@ -1931,7 +1931,9 @@ fn lookups_at_the_limit_answer_without_the_index() {
 fn a_lookup_per_row_at_the_limit_tries_one_build() {
     let dir = tempfile::tempdir().unwrap();
     let path = repositories(dir.path());
-    let slugs: Vec<Value> = (0..200)
+    // Few rows: at the limit each row scans every repository.
+    const LOOKUPS: i64 = 20;
+    let slugs: Vec<Value> = (0..LOOKUPS)
         .map(|n| Value::from(format!("pied-piper/repo-{}", n * 100).as_str()))
         .collect();
     let run = |db: &GrafeoDB| {
@@ -1945,8 +1947,8 @@ fn a_lookup_per_row_at_the_limit_tries_one_build() {
             )
             .unwrap()
     };
-    let sum = 100 * (0..200).sum::<i64>();
-    let want = [vec![Value::from(200_i64), Value::from(sum)]];
+    let sum = 100 * (0..LOOKUPS).sum::<i64>();
+    let want = [vec![Value::from(LOOKUPS), Value::from(sum)]];
     let db = open(&path);
     assert_eq!(run(&db).rows(), want);
     assert_eq!(builds(&db), [1, 0], "it looks up by the index");

@@ -35,6 +35,7 @@ def test_numeric_errors_carry_their_status(db, query, status, message):
     assert message in str(error)
 
 
+@pytest.mark.requires("cypher")
 def test_the_status_reaches_cypher_too(db):
     with pytest.raises(grafeo.GrafeoError) as raised:
         db.execute_cypher("RETURN 10 / 0 AS x")

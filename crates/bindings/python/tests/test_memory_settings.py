@@ -118,7 +118,8 @@ def test_an_in_memory_database_spills_nothing_whatever_the_settings():
     assert usage["spill"]["limit_bytes"] == 0
 
 
-# Distinct 1 KiB strings: 20 MB of data, far past a 1 MiB limit once read.
+# Distinct 1 KiB strings: data that stays past the limit once reloaded (a repeated string and
+# dense integers load back as small compressed columns).
 FILLER = (
     "UNWIND range(1, 20000) AS i INSERT (:Fill {i: i, text: CAST(i AS STRING) || '"
     + "x" * 1000
@@ -126,35 +127,22 @@ FILLER = (
 )
 
 
-def test_an_open_of_a_file_past_the_limit_leaves_it_on_file_and_reads(tmp_path):
-    """The open leaves the data in the file, so it holds less than the limit and does not
-    warn (MEMORY_LIMIT_PASSED comes from an open that replays a log past the limit); every
-    row reads."""
+def test_an_open_over_the_limit_warns_and_reads(tmp_path):
     path = str(tmp_path / "over.grafeo")
     db = grafeo.GrafeoDB(path)
     db.execute(FILLER)
     db.close()
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with pytest.warns(UserWarning, match="MEMORY_LIMIT_PASSED"):
         tight = grafeo.GrafeoDB(path, memory_limit=MIB)
-    assert not [w for w in caught if "MEMORY_LIMIT_PASSED" in str(w.message)]
-    assert count(tight, "Fill") == 20000, "reads work past the limit"
+    assert count(tight, "Fill") == 20000, "reads work over the limit"
     tight.close()
 
-
-def test_an_open_that_holds_more_than_the_limit_warns_and_reads(tmp_path):
-    """What an open keeps resident counts in grants of 4 KiB at least, so a 1 KiB limit is
-    passed at the open: it warns with MEMORY_LIMIT_PASSED, and reads."""
-    path = str(tmp_path / "small.grafeo")
-    db = grafeo.GrafeoDB(path)
-    db.execute("UNWIND range(1, 100) AS i INSERT (:Fill {i: i})")
-    db.close()
-
-    with pytest.warns(UserWarning, match="MEMORY_LIMIT_PASSED"):
-        tiny = grafeo.GrafeoDB(path, memory_limit=1024)
-    assert count(tiny, "Fill") == 100, "reads work past the limit"
-    tiny.close()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        roomy = grafeo.GrafeoDB(path)
+    roomy.close()
+    assert not [w for w in caught if "MEMORY_LIMIT_PASSED" in str(w.message)]
 
 
 def test_the_plan_cache_limit_reads_back():

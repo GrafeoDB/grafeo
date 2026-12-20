@@ -190,6 +190,10 @@ const results = await db.vectorSearch('Document', 'embedding', queryVector, 10);
 - Async/await API backed by Rust + Tokio
 - TypeScript definitions included
 
+## Development
+
+The package runs on Node.js 20 and later. Its tests are TypeScript (`__test__/*.spec.mts`) and need Node.js 22.18 or later: build the addon with `npm run build`, then run `npm test`.
+
 ## Links
 
 - [Documentation](https://docs.grafeo.dev/)

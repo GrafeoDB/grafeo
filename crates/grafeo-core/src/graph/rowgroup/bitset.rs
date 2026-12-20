@@ -1,5 +1,7 @@
 //! A growable set of rows, one bit per row of a row group.
 
+use super::versions::VECTOR_ROWS;
+
 #[cfg(test)]
 thread_local! {
     /// The words and rows this thread read of sets (see [`take_reads`]).
@@ -41,9 +43,24 @@ impl Bitset {
     pub(super) fn set(&mut self, row: usize) {
         let word = row / 64;
         if word >= self.words.len() {
-            self.words.resize(word + 1, 0);
+            self.grow(word + 1);
         }
         self.words[word] |= 1 << (row % 64);
+    }
+
+    /// Grows to `words` words: doubling up to a vector of rows, then a vector at a time, so a
+    /// set regrown after [`shrink`](Self::shrink) holds less than a vector of words past its
+    /// end, where doubling would hold as many as it uses. Out of line: a set grows once per 64
+    /// rows, and inlined it keeps [`set`](Self::set) from inlining into every write.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, words: usize) {
+        const VECTOR_WORDS: usize = VECTOR_ROWS / 64;
+        if words > self.words.capacity() && words > VECTOR_WORDS {
+            let vectors = words.div_ceil(VECTOR_WORDS) * VECTOR_WORDS;
+            self.words.reserve_exact(vectors - self.words.len());
+        }
+        self.words.resize(words, 0);
     }
 
     /// Unsets `row`.
@@ -67,6 +84,16 @@ impl Bitset {
     pub(super) fn trim(&mut self) {
         while self.words.last() == Some(&0) {
             self.words.pop();
+        }
+    }
+
+    /// Drops the words past the last row set and gives back their capacity: after rows were
+    /// cleared for good (`reclaim`), so a group rewritten under new ids does not keep the marks
+    /// of the rows it took out (#450).
+    pub(super) fn shrink(&mut self) {
+        self.trim();
+        if self.words.capacity() > self.words.len() {
+            self.words.shrink_to_fit();
         }
     }
 
@@ -165,7 +192,36 @@ impl Bitset {
 
 #[cfg(test)]
 mod tests {
-    use super::Bitset;
+    use super::{Bitset, VECTOR_ROWS};
+
+    /// A set shrunk to one row and set again up to many vectors of rows holds less than a vector
+    /// of words past the words it uses, where doubling would hold up to as many again (#450).
+    #[test]
+    fn a_set_regrown_after_a_shrink_holds_less_than_a_vector_past_its_rows() {
+        let vector_bytes = VECTOR_ROWS / 8;
+        let mut bits = Bitset::default();
+        for rows in [
+            10 * VECTOR_ROWS + 1,
+            5 * VECTOR_ROWS + 70,
+            17 * VECTOR_ROWS - 3,
+        ] {
+            bits.set(0);
+            for row in 1..rows {
+                bits.set(row);
+            }
+            let used = rows.div_ceil(64) * 8;
+            assert!(
+                bits.heap_bytes() < used + vector_bytes,
+                "{rows} rows: {} bytes for {used}",
+                bits.heap_bytes()
+            );
+            for row in 1..rows {
+                bits.clear(row);
+            }
+            bits.shrink();
+            assert_eq!(bits.heap_bytes(), 8, "shrunk to row 0");
+        }
+    }
 
     #[test]
     fn rows_are_set_cleared_and_listed_in_order() {

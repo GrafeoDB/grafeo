@@ -148,7 +148,7 @@ use grafeo_storage::wal::{WalRecord, WalRecovery};
 
 use crate::catalog::Catalog;
 use crate::config::Config;
-use crate::query::cache::QueryCache;
+use crate::query::cache::{CacheStats, QueryCache};
 use crate::session::Session;
 use crate::transaction::TransactionManager;
 
@@ -192,6 +192,11 @@ pub(crate) struct Open {
     pub(super) commit_counter: Arc<AtomicUsize>,
     /// Whether the database is open.
     pub(super) is_open: RwLock<bool>,
+    /// Whether the open completed. A handle dropped before that, by an error of a step after
+    /// it was built, closes nothing: a failed open writes nothing (#846). So a step that starts
+    /// a thread or registers a strong hook comes after `opened = true`, or undoes it on its own
+    /// error path.
+    opened: bool,
     /// The sessions it handed out, which `close()` takes (#712).
     pub(crate) slots: Arc<crate::session::Slots>,
     /// Serializes backups, including their shared WAL cursor.
@@ -428,6 +433,13 @@ impl Open {
         Self::with_config(Config::in_memory()).expect("In-memory database creation should not fail")
     }
 
+    /// Fails the open after `step` when a test armed it (`testing-statement-injection`), so the
+    /// error path of a step after the handle was built runs.
+    fn injected_open_failure(step: &'static str) -> Result<()> {
+        grafeo_common::testing::statement_failure::maybe_fail_open_step(step)
+            .map_err(|error| Error::Internal(format!("{error} at {step}")))
+    }
+
     /// Refuses an open whose database holds a stored procedure (`CREATE
     /// PROCEDURE`) of a name the configuration registers a procedure under
     /// ([`Config::with_procedure`]): a call could not tell them apart. The
@@ -464,6 +476,11 @@ impl Open {
             }
         }));
         let used = self.buffer_manager.allocated();
+        // What the open left in the file counts, as when an open read it whole.
+        #[cfg(feature = "grafeo-file")]
+        let used = used.saturating_add(self.root_store().map_or(0, |store| {
+            usize::try_from(store.bytes_on_file()).unwrap_or(usize::MAX)
+        }));
         let limit = self.buffer_manager.hard_limit();
         if used > limit {
             warnings.push(crate::admin::OpenWarning::OverMemoryLimit {
@@ -1120,6 +1137,7 @@ impl Open {
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
             is_open: RwLock::new(true),
+            opened: false,
             slots: Arc::default(),
             #[cfg(feature = "wal")]
             backup_lock: parking_lot::Mutex::new(()),
@@ -1210,6 +1228,7 @@ impl Open {
             // must not bring the sidecar back with its backup cursor.
             flush::sync_parent_dir(&fm.sidecar_wal_path())?;
         }
+        Self::injected_open_failure("open:sidecar_retired")?;
 
         // The WAL continues after the replayed log, or, once the open removed
         // the sidecar, at the log position the file's checkpoint recorded.
@@ -1230,6 +1249,7 @@ impl Open {
                 over_older_image,
             )?;
         }
+        Self::injected_open_failure("open:wal_opened")?;
 
         // Embeddings an older build spilled come back into their columns
         // (#594), before the checkpoint timer could write the store. A 0.5.x
@@ -1244,6 +1264,7 @@ impl Open {
                 .collect::<Vec<_>>(),
             reads_a_0_5_database,
         )?;
+        Self::injected_open_failure("open:legacy_spill_folded")?;
 
         // A stored procedure the configuration registers a procedure in
         // place of fails the open, before it writes anything.
@@ -1263,6 +1284,7 @@ impl Open {
             // Commits raise the mark from here on.
             wal.set_mark(if stored { db.feed_events_end() } else { 0 });
         }
+        Self::injected_open_failure("open:cdc_cursor_followed")?;
 
         // Phase 8a: apply per-section ForceDisk overrides. Each section
         // type configured as ForceDisk triggers a targeted spill of its
@@ -1333,6 +1355,7 @@ impl Open {
                 .set_stored_config(Some(stored_config::record_of(&db.config, path)));
             db.checkpoint_to_file(&fm)?;
         }
+        Self::injected_open_failure("open:checkpointed")?;
 
         db.open_warnings = db.open_warnings_after_open(undetected_memory(budget, detected_memory));
         #[cfg(feature = "grafeo-file")]
@@ -1361,6 +1384,7 @@ impl Open {
             *db.checkpoint_triggers.lock() = db.config.checkpoint_triggers();
             db.start_checkpoint_timer();
         }
+        db.opened = true;
         Ok(db)
     }
 
@@ -1426,6 +1450,7 @@ impl Open {
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
             is_open: RwLock::new(true),
+            opened: false,
             slots: Arc::default(),
             #[cfg(feature = "wal")]
             backup_lock: parking_lot::Mutex::new(()),
@@ -1477,6 +1502,7 @@ impl Open {
         #[cfg(feature = "wal")]
         db.open_backend_wal(&store)?;
         db.refuse_stored_procedures_registered()?;
+        db.opened = true;
         Ok(db)
     }
 
@@ -1542,6 +1568,7 @@ impl Open {
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
             is_open: RwLock::new(true),
+            opened: false,
             slots: Arc::default(),
             #[cfg(feature = "wal")]
             backup_lock: parking_lot::Mutex::new(()),
@@ -1590,6 +1617,7 @@ impl Open {
         // What it holds besides the store reports to the buffer manager, as
         // on the built-in store.
         db.register_section_consumers();
+        db.opened = true;
         Ok(db)
     }
 
@@ -3940,6 +3968,9 @@ fn not_a_database(path: &std::path::Path) -> Error {
 
 impl Drop for Open {
     fn drop(&mut self) {
+        if !self.opened {
+            return;
+        }
         if let Err(e) = self.close() {
             grafeo_error!("Error closing database: {}", e);
         }
@@ -4139,9 +4170,14 @@ fn type_at<'a>(
 pub(crate) fn record_shape(
     column: &grafeo_common::types::LogicalType,
 ) -> grafeo_common::types::LogicalType {
+    shape_of(column).clone()
+}
+
+/// [`record_shape`] without the copy.
+fn shape_of(column: &grafeo_common::types::LogicalType) -> &grafeo_common::types::LogicalType {
     match column {
-        grafeo_common::types::LogicalType::Records(shape) => (**shape).clone(),
-        other => other.clone(),
+        grafeo_common::types::LogicalType::Records(shape) => shape,
+        other => other,
     }
 }
 
@@ -4335,10 +4371,12 @@ impl QueryResult {
     /// Notes the column types of the rows pushed from now on, a chunk's:
     /// record columns report the shape of their records. The first types
     /// noted are `column_types`; later ones that differ start a run.
-    pub(crate) fn note_types(&mut self, types: &[grafeo_common::types::LogicalType]) {
-        let types: Vec<_> = types.iter().map(record_shape).collect();
+    pub(crate) fn note_types<'a>(
+        &mut self,
+        types: impl Iterator<Item = &'a grafeo_common::types::LogicalType> + Clone,
+    ) {
         if self.rows.is_empty() && self.type_runs.is_empty() {
-            self.column_types = types;
+            self.column_types = types.map(record_shape).collect();
             return;
         }
         // A run that has no rows yet is replaced.
@@ -4353,8 +4391,15 @@ impl QueryResult {
             .type_runs
             .last()
             .map_or(&self.column_types, |(_, types)| types);
-        if *current != types {
-            self.type_runs.push((self.rows.len(), types));
+        // Compared in place: a chunk of the same types allocates nothing.
+        let same = current.len() == types.clone().count()
+            && current
+                .iter()
+                .zip(types.clone())
+                .all(|(noted, column)| noted == shape_of(column));
+        if !same {
+            self.type_runs
+                .push((self.rows.len(), types.map(record_shape).collect()));
         }
     }
 
@@ -5402,7 +5447,7 @@ impl GrafeoDB {
     #[must_use]
     #[deprecated(
         since = "0.6.4",
-        note = "hold the database, not its plan cache: `clear_plan_cache()` and `memory_usage()` reach it; removed in 0.7.0"
+        note = "hold the database, not its plan cache: `plan_cache_stats()` reports its counts and `clear_plan_cache()` clears it; removed in 0.7.0"
     )]
     pub fn query_cache(&self) -> Arc<QueryCache> {
         self.live_if().map_or_else(
@@ -5422,6 +5467,18 @@ impl GrafeoDB {
             || crate::query::cache::QueryCache::default().hold_puts(),
             |open| open.hold_plan_puts(),
         )
+    }
+
+    /// The plan cache's counts, read at the call: the plans each stage (parsed and optimized)
+    /// holds, its hits and misses, and how many times its plans were dropped as stale (for
+    /// example after a schema change, a restore, `compact()`, a large change in the data or
+    /// `clear_plan_cache()`). A value: it holds nothing of the database.
+    ///
+    /// # Errors
+    ///
+    /// The database-closed error after `close()`.
+    pub fn plan_cache_stats(&self) -> Result<CacheStats> {
+        Ok(self.live()?.query_cache().stats())
     }
 
     /// Clears all cached query plans. After `close()` it does nothing; it returns a `Result` from
@@ -5833,6 +5890,72 @@ impl GrafeoDB {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grafeo_common::types::{LogicalType, Value};
+
+    /// `note_types` as it was before it compared in place, on a vector of
+    /// shaped types: the oracle for the version that does.
+    fn noted_before(
+        column_types: &mut Vec<LogicalType>,
+        type_runs: &mut Vec<(usize, Vec<LogicalType>)>,
+        rows: usize,
+        types: &[LogicalType],
+    ) {
+        let types: Vec<_> = types.iter().map(record_shape).collect();
+        if rows == 0 && type_runs.is_empty() {
+            *column_types = types;
+            return;
+        }
+        if type_runs.last().is_some_and(|(first, _)| *first == rows) {
+            type_runs.pop();
+        }
+        let current = type_runs.last().map_or(&*column_types, |(_, types)| types);
+        if *current != types {
+            type_runs.push((rows, types));
+        }
+    }
+
+    /// Every sequence of up to five chunks and row pushes notes the same
+    /// types and runs as before: a column that is null in one chunk and an
+    /// integer in the next, record columns, a run that gets no rows, and a
+    /// chunk of another width.
+    #[test]
+    fn noted_types_are_the_same_whatever_the_chunks() {
+        let records = |shape| LogicalType::Records(Box::new(shape));
+        let chunks: Vec<Vec<LogicalType>> = vec![
+            vec![LogicalType::Null, LogicalType::String],
+            vec![LogicalType::Int64, LogicalType::String],
+            vec![records(LogicalType::Node), LogicalType::String],
+            vec![LogicalType::Node, LogicalType::String],
+            vec![LogicalType::Int64],
+        ];
+        // 0..chunks.len() notes that chunk's types; chunks.len() pushes a row.
+        let steps = chunks.len() + 1;
+        let mut sequences = 0;
+        for length in 1..=5u32 {
+            for code in 0..steps.pow(length) {
+                let mut result = QueryResult::empty();
+                let (mut column_types, mut type_runs) = (Vec::new(), Vec::new());
+                let mut rest = code;
+                for _ in 0..length {
+                    let step = rest % steps;
+                    rest /= steps;
+                    if let Some(types) = chunks.get(step) {
+                        result.note_types(types.iter());
+                        noted_before(&mut column_types, &mut type_runs, result.rows.len(), types);
+                    } else {
+                        result.push_row(vec![Value::Null]);
+                    }
+                    assert_eq!(
+                        result.column_types, column_types,
+                        "sequence {code} of {length}"
+                    );
+                    assert_eq!(result.type_runs, type_runs, "sequence {code} of {length}");
+                }
+                sequences += 1;
+            }
+        }
+        assert_eq!(sequences, 6 + 36 + 216 + 1296 + 7776);
+    }
 
     /// The 0.5.x loader gives the store the vector and text indexes of a
     /// 0.5.44 file: their first use builds them.

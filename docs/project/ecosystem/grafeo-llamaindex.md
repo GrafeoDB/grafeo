@@ -77,7 +77,7 @@ print(query_engine.query("Does Jian-Yang's fridge talk?"))
 # for example: Yes, Jian-Yang's fridge has a screen and a voice.
 ```
 
-The store keeps 147 relations of the dataset's 149 edges: a relation upsert updates the relation with the same source, label and target, so Richard Hendricks's three `WORKS_AT` edges to Pied Piper, one per role, become one relation that holds the last role.
+The store keeps 149 relations of the dataset's 153 edges: a relation upsert updates the relation with the same source, label and target, so a person's `WORKS_AT` edges to one company, one per role and period (Richard Hendricks's three to Pied Piper, Gavin Belson's two and Jack Barker's two to Hooli), become one relation that holds the last of them.
 
 Use a model alias such as `mistral-small-latest`: `llama-index-llms-mistralai` 0.12 checks model names against a fixed table and rejects dated IDs such as `mistral-small-2603` with `ValueError: Unknown model`. Without `Settings.llm` and `Settings.embed_model`, LlamaIndex falls back to OpenAI's models.
 
@@ -278,6 +278,8 @@ GraphQL, SPARQL and SQL/PGQ run through `store.client` (`execute_graphql`, `exec
 ## Upgrading from grafeo 0.5
 
 grafeo-llamaindex 0.3 requires grafeo 0.6, which stores databases in a new format. A database written by grafeo-llamaindex 0.2 on grafeo 0.5 migrates on the first read-write open, and the old database is kept next to it as `<path>.pre-0.6`. Back it up first and stop every process that opens it with grafeo 0.5. To go back, delete the migrated file (and the `<path>.wal` directory next to it, if there is one), rename the `.pre-0.6` copy to the original path, and run `uv add "grafeo-llamaindex==0.2.0" "grafeo<0.6"`: grafeo-llamaindex 0.2 does not cap grafeo, so without the second pin it would install grafeo 0.6 and migrate the database again. See [Upgrading to 0.6](../../get-started/upgrading/0.6.md) and the [grafeo-llamaindex README](https://github.com/GrafeoDB/grafeo-llamaindex#upgrading-from-grafeo-05).
+
+grafeo 0.6.4 also stores the graph in a new layout: a file it has written needs grafeo 0.6.4 or later, so keep every process on 0.6.4 once one has written the file. The first checkpoint keeps the earlier file as `<path>.pre-0.6.4` (see [the 0.6.4 note](../../get-started/upgrading/0.6.md#064-a-file-064-has-written-needs-064)).
 
 ## Requirements
 

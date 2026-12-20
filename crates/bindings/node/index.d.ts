@@ -303,9 +303,9 @@ export declare class GrafeoDB {
   memoryUsage(): MemoryUsage
   /**
    * What the open had to say: `{ code, message, context }` for each,
-   * `MEMORY_LIMIT_PASSED` when what the open holds passes the memory limit
-   * (a log it replayed; data it left in the file does not count; reads
-   * work, writes that need memory throw `GRAFEO-S001`),
+   * `MEMORY_LIMIT_PASSED` when the file's data and a replayed WAL pass the
+   * memory limit (an open never refuses for memory; what reads load stays
+   * until close),
    * `MEMORY_DETECTION_FALLBACK`, `GRAPH_TYPE_NOT_BOUND`,
    * `DELETED_EDGES_LEFT_OUT` (a file of 0.6.3 or earlier held deleted edges
    * in part, and the open repaired them), `DAMAGED_STATISTICS` (counts or
@@ -1040,8 +1040,10 @@ export interface CreateOptions {
    * How many bytes the database may hold: by default 75% of the memory
    * the process may use (a container's limit included). A write past it
    * throws `GRAFEO-S001` and changes nothing; reads keep working. An open
-   * that holds more (a log it replayed) opens, reads and lists `MEMORY_LIMIT_PASSED` in
-   * `openWarnings()`. A database file stores an explicit limit.
+   * never refuses for memory: when the file's data and a replayed WAL pass
+   * the memory limit, it opens and lists `MEMORY_LIMIT_PASSED` in
+   * `openWarnings()`; what reads load stays until close. A database file
+   * stores an explicit limit.
    */
   memoryLimit?: number
   /**

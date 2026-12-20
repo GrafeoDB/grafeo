@@ -569,6 +569,238 @@ pub(crate) fn replay_refuses_what_a_log_cannot_hold<S: Store>(make: &dyn Fn() ->
     Ok(())
 }
 
+/// A value or label write to a node or edge the writer cannot see (an id
+/// never given out, one a commit deleted, a node another open transaction
+/// created) changes nothing and adds no label or key name: `Unchanged` for
+/// a transaction and an immediate write, `Missing` for replay. Every kind
+/// of such write is refused alike: a new name or one in use, a set, a set
+/// to null, a remove of what the entity had or of a name never used.
+pub(crate) fn writes_to_what_the_writer_cannot_see_change_nothing<S: Store>(
+    make: &dyn Fn() -> S,
+) -> Outcome {
+    let store = make();
+    let people = people(&store)?;
+    let mut tx = Tx::begin(&store, 10);
+    tx.delete_edge(people.gus_mia)?;
+    tx.delete_node(people.mia)?;
+    tx.commit()?;
+    let mut open = Tx::begin(&store, 11);
+    let jules = open.create_node(&["Person"], &[("name", Value::from("Jules"))])?;
+    let never = NodeId::new(people.mia.as_u64() + 1_000);
+    let never_edge = EdgeId::new(people.gus_mia.as_u64() + 1_000);
+    let names = |store: &S| {
+        let mut labels = ok(store.all_labels(), "all_labels");
+        let mut keys = ok(store.all_property_keys(), "all_property_keys");
+        labels.sort();
+        keys.sort();
+        (labels, keys)
+    };
+    let names_before = names(&store);
+    let before = committed(&store);
+    let node_ops = |id: NodeId| {
+        let set = |key: &str, value: Value| DataOp::SetNodeProperty {
+            id,
+            key: PropertyKey::new(key),
+            value,
+        };
+        let remove = |key: &str| DataOp::RemoveNodeProperty {
+            id,
+            key: PropertyKey::new(key),
+        };
+        let label = |label: &str, add: bool| {
+            let label = ArcStr::from(label);
+            if add {
+                DataOp::AddNodeLabel { id, label }
+            } else {
+                DataOp::RemoveNodeLabel { id, label }
+            }
+        };
+        vec![
+            set("nickname", Value::from("Vince")),
+            set("name", Value::from("Vincent")),
+            set("name", Value::Null),
+            remove("name"),
+            remove("nickname"),
+            label("Traveller", true),
+            label("Person", true),
+            label("Person", false),
+            label("Traveller", false),
+        ]
+    };
+    let edge_ops = |id: EdgeId| {
+        vec![
+            DataOp::SetEdgeProperty {
+                id,
+                key: PropertyKey::new("nickname"),
+                value: Value::from("Vince"),
+            },
+            DataOp::SetEdgeProperty {
+                id,
+                key: PropertyKey::new("since"),
+                value: Value::Int64(2019),
+            },
+            DataOp::RemoveEdgeProperty {
+                id,
+                key: PropertyKey::new("since"),
+            },
+        ]
+    };
+    // Jules is pending, which a replay never meets: no replay of his.
+    let targets = [
+        ("an id never given out", node_ops(never), true),
+        ("a node a commit deleted", node_ops(people.mia), true),
+        ("a node an open transaction created", node_ops(jules), false),
+        ("an edge id never given out", edge_ops(never_edge), true),
+        ("an edge a commit deleted", edge_ops(people.gus_mia), true),
+    ];
+    let mut transaction = 20;
+    for (what, ops, replayed) in targets {
+        for op in ops {
+            transaction += 1;
+            let mut tx = Tx::begin(&store, transaction);
+            same(
+                &tx.apply(op.clone()),
+                &Ok(Applied::Unchanged),
+                &format!("{op:?} on {what} in a transaction"),
+            )?;
+            tx.commit()?;
+            for before_images in [true, false] {
+                let writer = Writer::Immediate {
+                    epoch: next_epoch(&store),
+                    before_images,
+                };
+                same(
+                    &store.apply(&op, writer),
+                    &Ok(Applied::Unchanged),
+                    &format!("{op:?} on {what} as {writer:?}"),
+                )?;
+            }
+            if replayed {
+                let applied = store.apply(
+                    &op,
+                    Writer::Replay {
+                        epoch: next_epoch(&store),
+                    },
+                );
+                ensure(matches!(applied, Err(ApplyError::Missing(_))), || {
+                    format!("replay of {op:?} on {what} gave {applied:?}")
+                })?;
+            }
+            same_data(
+                &committed(&store),
+                &before,
+                &format!("after {op:?} on {what}"),
+            )?;
+        }
+    }
+    open.roll_back()?;
+    same_data(&committed(&store), &before, "after the open transaction")?;
+    same(&names(&store), &names_before, "no name was added")
+}
+
+/// A transaction that began before a node's delete committed still sees the
+/// node, and its value and label writes to it apply (the engine's claims,
+/// not the store, keep two writers of one entity apart); rolled back, they
+/// leave the committed data as it was.
+pub(crate) fn a_write_from_before_a_delete_applies_to_what_it_sees<S: Store>(
+    make: &dyn Fn() -> S,
+) -> Outcome {
+    let store = make();
+    let people = people(&store)?;
+    let mut early = Tx::begin(&store, 11);
+    let mut tx = Tx::begin(&store, 10);
+    tx.delete_edge(people.gus_mia)?;
+    tx.delete_node(people.mia)?;
+    tx.commit()?;
+    let before = committed(&store);
+    for op in [
+        DataOp::SetNodeProperty {
+            id: people.mia,
+            key: PropertyKey::new("nickname"),
+            value: Value::from("Mimi"),
+        },
+        DataOp::AddNodeLabel {
+            id: people.mia,
+            label: ArcStr::from("Traveller"),
+        },
+    ] {
+        let applied = early.apply(op.clone());
+        ensure(matches!(applied, Ok(Applied::Changed { .. })), || {
+            format!("{op:?} from before the delete gave {applied:?}")
+        })?;
+    }
+    same_data(&committed(&store), &before, "a committed reader")?;
+    early.roll_back()?;
+    same_data(&committed(&store), &before, "after the rollback")
+}
+
+/// A create at an id in use is refused with `Exists` by every writer, before
+/// anything else is checked (an edge's missing end too), and changes nothing
+/// and adds no label, key or edge type name.
+pub(crate) fn a_create_at_an_id_in_use_changes_nothing<S: Store>(make: &dyn Fn() -> S) -> Outcome {
+    let store = make();
+    let people = people(&store)?;
+    let never = NodeId::new(people.mia.as_u64() + 1_000);
+    let names = |store: &S| {
+        let mut labels = ok(store.all_labels(), "all_labels");
+        let mut keys = ok(store.all_property_keys(), "all_property_keys");
+        let mut edge_types = ok(store.all_edge_types(), "all_edge_types");
+        labels.sort();
+        keys.sort();
+        edge_types.sort();
+        (labels, keys, edge_types)
+    };
+    let names_before = names(&store);
+    let before = committed(&store);
+    let edge = |dst: NodeId| DataOp::CreateEdge {
+        id: people.alix_gus,
+        src: people.alix,
+        dst,
+        edge_type: ArcStr::from("VISITED"),
+        properties: properties(&[("nickname", Value::from("Vince"))]),
+    };
+    let ops = [
+        DataOp::CreateNode {
+            id: people.gus,
+            labels: labels(&["Traveller"]),
+            properties: properties(&[("nickname", Value::from("Vince"))]),
+        },
+        edge(people.mia),
+        edge(never),
+    ];
+    let mut transaction = 20;
+    for op in &ops {
+        transaction += 1;
+        let mut tx = Tx::begin(&store, transaction);
+        let applied = tx.apply(op.clone());
+        ensure(matches!(applied, Err(ApplyError::Exists(_))), || {
+            format!("{op:?} in a transaction gave {applied:?}")
+        })?;
+        tx.roll_back()?;
+        let writers = [
+            Writer::Immediate {
+                epoch: next_epoch(&store),
+                before_images: true,
+            },
+            Writer::Immediate {
+                epoch: next_epoch(&store),
+                before_images: false,
+            },
+            Writer::Replay {
+                epoch: next_epoch(&store),
+            },
+        ];
+        for writer in writers {
+            let applied = store.apply(op, writer);
+            ensure(matches!(applied, Err(ApplyError::Exists(_))), || {
+                format!("{op:?} as {writer:?} gave {applied:?}")
+            })?;
+        }
+        same_data(&committed(&store), &before, &format!("after {op:?}"))?;
+    }
+    same(&names(&store), &names_before, "no name was added")
+}
+
 /// The committed transactions of a seeded workload, replayed into a new
 /// store at their commit epochs, give the same data and counts as the live
 /// store; the rolled-back ones and the undone savepoint tails leave no trace.

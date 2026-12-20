@@ -214,6 +214,8 @@ pub(super) struct Adjacency {
     delta_len: usize,
     /// The heap bytes of the lists in `delta`, kept as they change.
     delta_bytes: usize,
+    /// The heap bytes of `pages` and of every page's ends, kept as they change.
+    offsets_bytes: usize,
     /// The waiting dead edges (`reclaim`) whose entry is in `delta`: their
     /// reclamation takes it out at once, so it never enters `removed`.
     delta_dead: usize,
@@ -247,11 +249,14 @@ impl OffsetsPage {
 }
 
 /// Sets row `row`'s list to `sorted[from..end]`, rows set ascending: the
-/// rows of its vector below it with no list yet get empty ones.
-fn set_list(pages: &mut Vec<OffsetsPage>, row: usize, from: usize, end: usize) {
+/// rows of its vector below it with no list yet get empty ones. Adds what
+/// the page list and the page grow by to `bytes`.
+fn set_list(pages: &mut Vec<OffsetsPage>, bytes: &mut usize, row: usize, from: usize, end: usize) {
     let (vector, at) = (row / VECTOR_ROWS, row % VECTOR_ROWS);
     if pages.len() <= vector {
+        let before = pages.capacity();
         pages.resize_with(vector + 1, OffsetsPage::default);
+        *bytes += (pages.capacity() - before) * std::mem::size_of::<OffsetsPage>();
     }
     let page = &mut pages[vector];
     let filler = match page.end() {
@@ -265,8 +270,10 @@ fn set_list(pages: &mut Vec<OffsetsPage>, row: usize, from: usize, end: usize) {
         }
     };
     debug_assert!(at >= page.ends.len(), "rows set ascending");
+    let before = page.ends.capacity();
     page.ends.resize(at, filler);
     page.ends.push(end);
+    *bytes += (page.ends.capacity() - before) * std::mem::size_of::<usize>();
 }
 
 /// The heap bytes of a list of adjacency entries.
@@ -375,9 +382,9 @@ impl Adjacency {
     }
 
     /// The heap bytes of the rows' offsets into the sorted lists, the page
-    /// list and each page's ends: the one figure of the offsets' size the
-    /// walk and the account read.
-    fn offsets_bytes(&self) -> usize {
+    /// list and each page's ends, by a walk of the pages: the oracle of the
+    /// count the account reads (`offsets_bytes`).
+    fn walked_offsets_bytes(&self) -> usize {
         self.pages.capacity() * std::mem::size_of::<OffsetsPage>()
             + self
                 .pages
@@ -396,7 +403,13 @@ impl Adjacency {
         );
         let from = self.sorted.len();
         self.sorted.extend(list);
-        set_list(&mut self.pages, row, from, self.sorted.len());
+        set_list(
+            &mut self.pages,
+            &mut self.offsets_bytes,
+            row,
+            from,
+            self.sorted.len(),
+        );
     }
 
     /// Adds `list` at the end of the last row's sorted list: the next piece
@@ -460,10 +473,15 @@ impl Adjacency {
     /// Gives back the room the sorted lists grew past their entries, once a
     /// load set every row.
     pub(super) fn shrink_to_fit(&mut self) {
+        let before = self.pages.capacity();
         self.pages.shrink_to_fit();
+        let mut freed = (before - self.pages.capacity()) * std::mem::size_of::<OffsetsPage>();
         for page in &mut self.pages {
+            let before = page.ends.capacity();
             page.ends.shrink_to_fit();
+            freed += (before - page.ends.capacity()) * std::mem::size_of::<usize>();
         }
+        self.offsets_bytes = super::sub_count(self.offsets_bytes, freed);
         self.sorted.shrink_to_fit();
     }
 
@@ -480,13 +498,14 @@ impl Adjacency {
         }
     }
 
-    /// Adds `run`, the entries of a chunk of creates sorted by row and then
-    /// by entry. Straight to the sorted lists, one copy each, when the
-    /// adjacency is merged (no delta, nothing removed) and the run starts
-    /// past the last row with a sorted list, or at it without going below
-    /// its last entry; otherwise into the delta, a row's entries at once,
-    /// under the merge rule of [`push`](Self::push).
-    pub(super) fn push_run(&mut self, run: &[(usize, Adjacent)]) {
+    /// Adds `run`, the entries of a chunk of creates, `sorted` when in order
+    /// of row and then of entry. A sorted run goes straight to the sorted
+    /// lists, one copy each, when the adjacency is merged (no delta, nothing
+    /// removed) and the run starts past the last row with a sorted list, or
+    /// at it without going below its last entry; any other run goes into the
+    /// delta, a row's consecutive entries at once, under the merge rule of
+    /// [`push`](Self::push).
+    pub(super) fn push_run(&mut self, run: &[(usize, Adjacent)], sorted: bool) {
         let Some(&(start, first)) = run.first() else {
             return;
         };
@@ -510,7 +529,8 @@ impl Adjacency {
         fn entries(row: &[(usize, Adjacent)]) -> impl Iterator<Item = Adjacent> + '_ {
             row.iter().map(|(_, entry)| *entry)
         }
-        if self.is_merged() && past_the_end {
+        if sorted && self.is_merged() && past_the_end {
+            debug_assert!(run.is_sorted(), "a run on the direct path is sorted");
             for row in rows {
                 if Some(row[0].0) == last_row {
                     self.extend_last_sorted(entries(row));
@@ -535,6 +555,7 @@ impl Adjacency {
 
     /// Takes edge `edge` out of the row's adjacency.
     pub(super) fn remove(&mut self, row: usize, edge: u64) {
+        grafeo_common::work::count(grafeo_common::work::Work::AdjacencyRead, 1);
         if let Some(list) = self.delta.get_mut(&row)
             && let Some(index) = list.iter().position(|adjacent| adjacent.edge == edge)
         {
@@ -580,6 +601,40 @@ impl Adjacency {
         if self.delta_len < before {
             self.delta_dead = self.delta_dead.saturating_sub(1);
         }
+    }
+
+    /// [`remove_dead`](Self::remove_dead) of the edges `edges` of one row:
+    /// one walk of the row's delta and one of its sorted list, however many
+    /// edges leave it.
+    pub(super) fn remove_dead_from_row(&mut self, row: usize, edges: &[u64]) {
+        if let [edge] = edges {
+            self.remove_dead(row, *edge);
+            return;
+        }
+        grafeo_common::work::count(grafeo_common::work::Work::AdjacencyRead, 1);
+        let mut leaving: FxHashSet<u64> = edges.iter().copied().collect();
+        if let Some(list) = self.delta.get_mut(&row) {
+            let before = list.len();
+            list.retain(|adjacent| !leaving.remove(&adjacent.edge));
+            let taken = before - list.len();
+            self.delta_len -= taken;
+            self.delta_dead = self.delta_dead.saturating_sub(taken);
+            if list.is_empty() {
+                self.delta_bytes = super::sub_count(self.delta_bytes, list_bytes(list));
+                self.delta.remove(&row);
+                self.delta_rows.clear(row);
+            }
+        }
+        if leaving.is_empty() {
+            return;
+        }
+        let listed: Vec<u64> = self
+            .sorted_of(row)
+            .iter()
+            .map(|adjacent| adjacent.edge)
+            .filter(|edge| leaving.contains(edge))
+            .collect();
+        self.removed.extend(listed);
     }
 
     /// Merges once the removed edges are more than half the sorted lists (at
@@ -650,6 +705,7 @@ impl Adjacency {
             (None, None) => (0, 0),
         };
         let mut pages = Vec::new();
+        let mut offsets_bytes = 0;
         // The removed edges are entries of the sorted lists (`remove` and `clear` take only
         // those), so the merged lists hold at most the rest and the delta: exactly, unless a
         // freed page's entries were among the rest.
@@ -679,13 +735,14 @@ impl Adjacency {
             // A row without a list needs no offset: the rows of a vector
             // below its first list, and past its last, read as empty.
             if sorted.len() > before {
-                set_list(&mut pages, row, before, sorted.len());
+                set_list(&mut pages, &mut offsets_bytes, row, before, sorted.len());
             }
         }
         if sorted.capacity() > sorted.len() {
             sorted.shrink_to_fit();
         }
         self.pages = pages;
+        self.offsets_bytes = offsets_bytes;
         self.sorted = sorted;
         // New, empty: a clear would keep the room the removed edges and the delta took.
         self.removed = FxHashSet::default();
@@ -708,9 +765,10 @@ impl Adjacency {
     /// their sorted entries go at the next merge, as a removed edge's do.
     /// Returns the heap bytes freed.
     pub(super) fn free_pages(&mut self, vectors: u32) -> usize {
-        let before = self.offsets_bytes();
+        let mut freed = 0;
         for (vector, page) in self.pages.iter_mut().enumerate() {
             if vector < u32::BITS as usize && vectors & (1 << vector) != 0 {
+                freed += page.ends.capacity() * std::mem::size_of::<usize>();
                 *page = OffsetsPage::default();
             }
         }
@@ -718,22 +776,26 @@ impl Adjacency {
             self.pages.pop();
         }
         if self.pages.is_empty() {
+            freed += self.pages.capacity() * std::mem::size_of::<OffsetsPage>();
             self.pages = Vec::new();
         }
-        before - self.offsets_bytes()
+        self.offsets_bytes = super::sub_count(self.offsets_bytes, freed);
+        freed
     }
 
     /// The heap bytes it holds: its offsets, sorted lists, removed edges,
     /// the delta's lists, map and rows. A walk of the delta's lists, for
     /// the oracle.
     pub(super) fn heap_bytes(&self) -> usize {
-        self.fixed_bytes() + self.delta.values().map(list_bytes).sum::<usize>()
+        self.walked_offsets_bytes()
+            + self.fixed_bytes()
+            + self.delta.values().map(list_bytes).sum::<usize>()
     }
 
     /// [`heap_bytes`](Self::heap_bytes) from what it keeps as the delta
     /// changes: a few loads.
     pub(super) fn counted_bytes(&self) -> usize {
-        self.fixed_bytes() + self.delta_bytes
+        self.offsets_bytes + self.fixed_bytes() + self.delta_bytes
     }
 
     /// Sets its count to what the delta's lists take: after a load that
@@ -742,10 +804,9 @@ impl Adjacency {
         self.delta_bytes = self.delta.values().map(list_bytes).sum();
     }
 
-    /// Its heap bytes but the delta's lists.
+    /// Its heap bytes but the offsets and the delta's lists.
     fn fixed_bytes(&self) -> usize {
-        self.offsets_bytes()
-            + self.sorted.capacity() * std::mem::size_of::<Adjacent>()
+        self.sorted.capacity() * std::mem::size_of::<Adjacent>()
             + self.removed.capacity() * std::mem::size_of::<u64>()
             // The table's allocation, not its capacity: a removed row's slot
             // may stay a tombstone, which takes capacity depending on where
@@ -921,7 +982,7 @@ mod tests {
             for (row, entry) in &entries {
                 pushed.push(*row, *entry);
             }
-            chunked.push_run(&run(&entries));
+            chunked.push_run(&run(&entries), true);
             assert_eq!(lists(&chunked, 0..12), lists(&pushed, 0..12), "{what}");
             if straight {
                 assert_eq!(chunked.delta_len, 0, "{what}: no delta");
@@ -974,7 +1035,7 @@ mod tests {
             for (row, entry) in entries {
                 pushed.push(row, entry);
             }
-            chunked.push_run(&run(&entries));
+            chunked.push_run(&run(&entries), true);
             let expected_delta = if straight { 0 } else { entries.len() };
             assert_eq!(chunked.delta_len, expected_delta, "{what}");
             assert_eq!(
@@ -1008,7 +1069,7 @@ mod tests {
         adjacency.push(0, edge(0, 2, 2));
         adjacency.merge();
         adjacency.remove(0, 1);
-        adjacency.push_run(&run(&[(3, edge(0, 0, 5))]));
+        adjacency.push_run(&run(&[(3, edge(0, 0, 5))]), true);
         assert_eq!(edges(&adjacency, 0), [2]);
         assert_eq!(edges(&adjacency, 3), [5]);
         assert_eq!(adjacency.delta_len, 1, "removed edges wait: to the delta");
@@ -1021,7 +1082,7 @@ mod tests {
         let entries: Vec<(usize, Adjacent)> = (0..=MERGE_MIN as u64)
             .map(|id| (0, edge(0, 1, 100 + id)))
             .collect();
-        large.push_run(&run(&entries));
+        large.push_run(&run(&entries), true);
         assert_eq!(large.delta_len, 0, "the run past the minimum merged");
         assert_eq!(large.sorted.len(), MERGE_MIN + 3);
     }
@@ -1176,13 +1237,11 @@ mod tests {
             .map(|(row, list)| (*row, list.clone()))
             .collect();
         assert_eq!(listed, expected, "{what}: sorted_rows");
-        let walked = adjacency.pages.capacity() * std::mem::size_of::<super::OffsetsPage>()
-            + adjacency
-                .pages
-                .iter()
-                .map(|page| page.ends.capacity() * std::mem::size_of::<usize>())
-                .sum::<usize>();
-        assert_eq!(adjacency.offsets_bytes(), walked, "{what}: offsets bytes");
+        assert_eq!(
+            adjacency.offsets_bytes,
+            adjacency.walked_offsets_bytes(),
+            "{what}: offsets bytes"
+        );
         assert_eq!(adjacency.heap_bytes(), adjacency.counted_bytes(), "{what}");
     }
 
@@ -1217,10 +1276,10 @@ mod tests {
         ];
         for (what, vectors, freed) in cases {
             let (mut adjacency, mut oracle) = loaded(&EDGE_ROWS);
-            let before = adjacency.offsets_bytes();
+            let before = adjacency.walked_offsets_bytes();
             let gave = adjacency.free_pages(vectors);
             oracle.retain(|row, _| !freed.contains(&(row / VECTOR_ROWS)));
-            assert_eq!(before - adjacency.offsets_bytes(), gave, "{what}");
+            assert_eq!(before - adjacency.walked_offsets_bytes(), gave, "{what}");
             assert_eq!(gave > 0, !freed.is_empty(), "{what}");
             assert_reads(&adjacency, &oracle, what);
             if what == "every" {
@@ -1256,6 +1315,74 @@ mod tests {
         assert_eq!(adjacency.pages[7].ends.len(), 1, "its first row");
     }
 
+    /// The offsets' count equals the walk of the page list and every page's ends after each
+    /// op that changes them: a load's rows in one vector past several regrowths of its ends
+    /// (a push that reallocates changes the capacity silently) and in a far vector (the page
+    /// list grows), a list continued, a shrink, merges from pushes, runs both ways, removes,
+    /// clears and dropped edges, frees of one page and of all, and a load after them.
+    #[test]
+    fn the_offsets_count_equals_the_walk_after_every_change_of_the_pages() {
+        fn check(adjacency: &Adjacency, step: &str) {
+            assert_eq!(
+                adjacency.offsets_bytes,
+                adjacency.walked_offsets_bytes(),
+                "{step}: offsets count"
+            );
+            assert_eq!(adjacency.heap_bytes(), adjacency.counted_bytes(), "{step}");
+        }
+        let mut adjacency = Adjacency::default();
+        check(&adjacency, "empty");
+        let mut id = 0_u64;
+        let mut next = || {
+            id += 1;
+            edge(0, id, id)
+        };
+        for row in 0..40 {
+            adjacency.push_sorted(row, [next()]);
+            check(&adjacency, &format!("load, row {row}"));
+        }
+        adjacency.push_sorted(4 * VECTOR_ROWS + 3, [next(), next()]);
+        check(&adjacency, "load, a far vector");
+        adjacency.extend_last_sorted([next()]);
+        check(&adjacency, "a list continued");
+        adjacency.shrink_to_fit();
+        check(&adjacency, "shrunk");
+        for at in 0..=MERGE_MIN {
+            adjacency.push(VECTOR_ROWS + at % 50, next());
+        }
+        check(&adjacency, "pushes past a merge");
+        adjacency.merge();
+        check(&adjacency, "merged");
+        let past_the_end = run(&[(6 * VECTOR_ROWS, next()), (6 * VECTOR_ROWS + 9, next())]);
+        adjacency.push_run(&past_the_end, true);
+        check(&adjacency, "a run past the end");
+        adjacency.push_run(&run(&[(2, next()), (VECTOR_ROWS + 1, next())]), true);
+        check(&adjacency, "a run into the delta");
+        adjacency.merge();
+        check(&adjacency, "merged again");
+        let listed: Vec<u64> = adjacency
+            .sorted_rows()
+            .filter(|(row, _)| row % 3 == 0)
+            .flat_map(|(_, list)| list.iter().map(|entry| entry.edge).collect::<Vec<_>>())
+            .collect();
+        adjacency.remove(0, listed[0]);
+        adjacency.clear(VECTOR_ROWS + 4);
+        adjacency.merge_if_removed_dominate();
+        check(&adjacency, "a remove and a clear");
+        adjacency.drop_listed(listed);
+        check(&adjacency, "dropped edges");
+        adjacency.free_pages(1 << 1);
+        check(&adjacency, "one page freed");
+        adjacency.merge();
+        check(&adjacency, "merged after a free");
+        adjacency.free_pages(u32::MAX);
+        check(&adjacency, "every page freed");
+        adjacency.push_sorted(VECTOR_ROWS + 2, [next()]);
+        check(&adjacency, "a load after every page went");
+        adjacency.merge();
+        check(&adjacency, "the last merge");
+    }
+
     /// Two adjacencies that took the same pushes and removes report the same
     /// heap size, whatever the random hash state of their maps: a removed
     /// row's tombstone does not count.
@@ -1274,5 +1401,74 @@ mod tests {
         let sizes: std::collections::BTreeSet<usize> =
             (0..64).map(|_| build().heap_bytes()).collect();
         assert_eq!(sizes.len(), 1, "sizes {sizes:?}");
+    }
+
+    /// The edges of a row taken out in one walk leave the adjacency as their removes one by one
+    /// do, in the delta, the sorted lists and both, for some or all of a row's edges, with edges
+    /// the row does not hold among them, and with one edge.
+    #[test]
+    fn a_rows_edges_taken_out_at_once_leave_what_their_removes_leave() {
+        let rows = 0..3;
+        // The delta only, the sorted lists only, and sorted lists with a delta on top.
+        let layouts: [(&str, u64, u64); 3] =
+            [("delta", 0, 40), ("sorted", 40, 0), ("both", 30, 20)];
+        for (layout, sorted, delta) in layouts {
+            let build = || {
+                let mut adjacency = Adjacency::default();
+                for id in 0..sorted {
+                    adjacency.push(1, edge(1, id, id));
+                    adjacency.push(2, edge(1, id, 1_000 + id));
+                }
+                if sorted > 0 {
+                    adjacency.merge();
+                }
+                for id in sorted..sorted + delta {
+                    adjacency.push(1, edge(1, id, id));
+                    adjacency.push(2, edge(1, id, 1_000 + id));
+                }
+                adjacency.note_dead(1, |_| true);
+                adjacency
+            };
+            let all: Vec<u64> = (0..sorted + delta).collect();
+            let some: Vec<u64> = all.iter().copied().filter(|edge| edge % 3 != 1).collect();
+            let with_strangers: Vec<u64> = some.iter().copied().chain([5_000, 1_001]).collect();
+            for (what, leaving) in [
+                ("all", all.clone()),
+                ("some", some),
+                ("with edges the row does not hold", with_strangers),
+                ("one", vec![all[all.len() / 2]]),
+            ] {
+                let what = format!("{layout}, {what}");
+                let mut one_by_one = build();
+                for edge in &leaving {
+                    one_by_one.remove_dead(1, *edge);
+                }
+                let mut at_once = build();
+                at_once.remove_dead_from_row(1, &leaving);
+                assert_eq!(
+                    lists(&at_once, rows.clone()),
+                    lists(&one_by_one, rows.clone()),
+                    "{what}"
+                );
+                assert_eq!(at_once.delta_len, one_by_one.delta_len, "{what}");
+                assert_eq!(at_once.delta_dead, one_by_one.delta_dead, "{what}");
+                assert_eq!(at_once.delta_bytes, one_by_one.delta_bytes, "{what}");
+                assert_eq!(at_once.removed, one_by_one.removed, "{what}");
+                assert_eq!(at_once.has_delta(1), one_by_one.has_delta(1), "{what}");
+                assert_eq!(at_once.heap_bytes(), one_by_one.heap_bytes(), "{what}");
+                assert_eq!(
+                    at_once.counted_bytes(),
+                    one_by_one.counted_bytes(),
+                    "{what}"
+                );
+                at_once.merge();
+                one_by_one.merge();
+                assert_eq!(
+                    lists(&at_once, rows.clone()),
+                    lists(&one_by_one, rows.clone()),
+                    "{what}: merged"
+                );
+            }
+        }
     }
 }

@@ -7,8 +7,9 @@
 //! which holds everything else, and holds no store, view, transaction, memory or value. A plan
 //! with any other kind has no recipe and is planned per call as before.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use grafeo_common::collections::GrafeoSet;
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, Result};
 
@@ -46,7 +47,7 @@ pub(crate) const COVERED: [&str; 10] = [
 #[derive(Debug)]
 pub(crate) struct Recipe {
     root: Step,
-    names: HashSet<String>,
+    names: GrafeoSet<String>,
     /// The parameters the plan reads: in its filters (its seek's key among them) and its counts.
     parameters: Vec<String>,
     /// The parameters of its LIMIT and SKIP counts, which a call checks before it opens.
@@ -324,7 +325,7 @@ pub(crate) fn recipe_of(
         return Err(Uncovered { kind: "PlanGraph" });
     }
     let root = step_of(&plan.root, inputs)?;
-    let mut names = HashSet::new();
+    let mut names = GrafeoSet::default();
     crate::query::optimizer::plan_names(&plan.root, &mut names);
     let mut parameters = Vec::new();
     let mut counts = Vec::new();

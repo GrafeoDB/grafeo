@@ -52,6 +52,7 @@ def values(result):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_trail_gives_the_rows_cypher_gives(db):
     cypher = db.execute_cypher(
         "MATCH (a:Person {name: 'Alix'})-[:KNOWS*1..2]-(b) RETURN b.name AS b"
@@ -75,6 +76,7 @@ def test_persona_mila_the_cypher_quantifier_runs_in_gql(db):
         assert values(result) == want, pattern
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_a_path_length_in_both(db):
     gql = db.execute(
         "MATCH p = (a:Person {name: 'Alix'})-[:KNOWS]->{1,2}(b) RETURN length(p) AS l, b.name AS "
@@ -92,11 +94,13 @@ def test_persona_mila_a_path_length_in_both(db):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_a_number_with_a_point_is_exact_in_gql(db):
     assert rows(db.execute("RETURN 0.1 + 0.2 = 0.3 AS exact")) == [{"exact": True}]
     assert rows(db.execute_cypher("RETURN 0.1 + 0.2 = 0.3 AS exact")) == [{"exact": False}]
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_a_float_property_keeps_the_same_rows_in_both(db):
     for cutoff in ["0.77", "0.5", "0.9", "0.1"]:
         query = f"MATCH (n:Person) WHERE n.score > {cutoff} RETURN n.name AS n"
@@ -116,6 +120,7 @@ def test_persona_mila_writes_a_float_in_gql(db):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_with_and_let_give_the_same_rows(db):
     with_rows = db.execute(
         "MATCH (n:Person) WITH n, n.age * 2 AS doubled RETURN n.name AS n, doubled ORDER BY n"
@@ -134,6 +139,7 @@ def test_persona_mila_with_and_let_give_the_same_rows(db):
     assert rows(with_rows) == rows(let_rows) == rows(cypher) == want
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_unwind_and_for_give_the_same_rows(db):
     want = [("Alix", "chess"), ("Alix", "cycling")]
     assert values(db.execute("MATCH (p:Person) FOR h IN p.hobbies RETURN p.name AS p, h")) == want
@@ -159,6 +165,7 @@ def test_persona_mila_a_double_dash_comment_in_gql(db):
     assert rows(db.execute(query)) == [{"n": "Alix"}]
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_keeps_her_double_slash_comments(db):
     # Her Cypher habit: `//` starts a line comment in GQL too.
     query = (
@@ -170,6 +177,7 @@ def test_persona_mila_keeps_her_double_slash_comments(db):
     assert rows(db.execute_cypher(query)) == [{"n": "Alix"}]
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_quotes_a_reserved_word_in_backticks(db):
     assert rows(db.execute("MATCH (p:Person) RETURN count(p) AS `exists`")) == [{"exists": 3}]
     assert rows(
@@ -187,6 +195,7 @@ def test_persona_mila_quotes_a_reserved_word_in_backticks(db):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_sum_of_no_values(db):
     assert rows(db.execute("UNWIND [] AS x RETURN sum(x) AS total")) == [{"total": None}]
     assert rows(db.execute_cypher("UNWIND [] AS x RETURN sum(x) AS total")) == [{"total": 0}]
@@ -198,6 +207,7 @@ def test_persona_mila_sum_of_no_values(db):
     ) == [{"total": 0}]
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_zoned_against_local_datetimes(db):
     gql = db.execute(
         "RETURN zoned_datetime('2024-03-15T10:00:00+01:00') = "
@@ -244,6 +254,7 @@ SHADOW = [
 ]
 
 
+@pytest.mark.requires("cypher")
 @pytest.mark.parametrize("query", SHADOW)
 def test_persona_mila_shadow_comparison(db, query):
     # A result is read once: take its rows, then compare.
@@ -257,6 +268,7 @@ def test_persona_mila_shadow_comparison(db, query):
         ), query
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_shadow_comparison_with_parameters(db):
     query = "MATCH (p:Person) WHERE p.name IN $names AND p.age >= $min RETURN p.name AS n"
     params = {"names": ["Alix", "Gus", "Vincent"], "min": 26}
@@ -295,6 +307,7 @@ SELECTOR = (
 )
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_her_selector_gives_the_same_rows_in_both(code_graph):
     # m1: uses m2, contained in f1, not deprecated; f1: contains, in p1.
     # m2: deprecated; m3 and f2: inactive.
@@ -319,6 +332,7 @@ def test_persona_mila_her_selector_equals_the_union_of_its_labels(code_graph):
     assert values(code_graph.execute(union)) == values(code_graph.execute(SELECTOR))
 
 
+@pytest.mark.requires("cypher")
 def test_persona_mila_her_multi_label_patterns(code_graph):
     cypher = code_graph.execute_cypher("MATCH (n:Graph:Method) RETURN n.id AS id")
     gql = code_graph.execute("MATCH (n IS Graph & Method) RETURN n.id AS id")

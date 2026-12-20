@@ -517,9 +517,6 @@ tests:
 
   # [2] Should select local time #7
   - name: s2_should_select_local_time_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #7"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -712,9 +709,6 @@ tests:
 
   # [3] Should select time #6
   - name: s3_should_select_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -802,9 +796,6 @@ tests:
 
   # [3] Should select time #11
   - name: s3_should_select_time_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #11"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"

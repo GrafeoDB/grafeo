@@ -41,6 +41,8 @@ use grafeo_common::change::Table;
 use grafeo_common::memory::buffer::{BufferManager, MemoryGrant, MemoryRegion};
 use parking_lot::Mutex;
 
+use super::part_load::Room;
+
 /// Whether admission refuses an op whose bytes the memory limit does not
 /// fit (otherwise the grants grow whatever the limit).
 const ADMISSION_REFUSES: bool = true;
@@ -587,16 +589,19 @@ impl StoreAccount {
     /// `BufferManager::grant_size` of that. Two compares
     /// when the grants have room. When admission refuses, it gives back what
     /// it grew for the op, nothing changed, and the op needs the returned
-    /// bytes.
+    /// bytes. A forced admission (`room`, a delete's retry) grows the grants
+    /// past the limit and is never refused.
     pub(super) fn admit(
         &mut self,
         payload: usize,
         thaw: usize,
         indexes: bool,
+        room: Room,
     ) -> Result<(), Needed> {
         let need = payload.saturating_add(thaw);
+        let refuses = ADMISSION_REFUSES && room == Room::Refusable;
         #[cfg(test)]
-        if testing::refuses() {
+        if refuses && testing::refuses() {
             return Err(Needed(need.max(1)));
         }
         let Some(Manager(manager)) = &self.manager else {
@@ -631,7 +636,7 @@ impl StoreAccount {
             }
             let grow = manager.grant_size(wanted).saturating_sub(held);
             let grant = grant.get_or_insert_with(|| manager.empty_grant(region));
-            if ADMISSION_REFUSES && !grant.try_grow(grow) {
+            if refuses && !grant.try_grow(grow) {
                 // A refusal changes nothing: what this admission grew goes back.
                 if place == 1
                     && let Some(storage) = self.storage.as_mut()
@@ -640,7 +645,7 @@ impl StoreAccount {
                 }
                 return Err(Needed(grow));
             }
-            if !ADMISSION_REFUSES {
+            if !refuses {
                 grant.grow_forced(grow);
             }
             grown[place] = grow;
@@ -1016,6 +1021,44 @@ mod tests {
         assert_granted(&store, &manager, "after the collect");
     }
 
+    /// At a memory limit full to the last byte, with no write refused before
+    /// them, deletes pass: edges', a node's and detach deletes, counted past
+    /// the limit; a write past what their grant left over is refused, and the
+    /// account follows the walk through the commit and the collect (#450).
+    #[test]
+    fn a_delete_passes_a_limit_full_to_the_last_byte() {
+        let store = RowGroupStore::new();
+        let manager = BufferManager::with_budget(16 << 20);
+        store.attach_memory(Arc::clone(&manager));
+        let (nodes, edges) = write_chain(&store, 10, "Vincent", 2_000);
+        store.collect(store.current_epoch());
+        let rest = manager.hard_limit().saturating_sub(manager.allocated());
+        let _full = manager.reserve_forced(rest, MemoryRegion::ExecutionBuffers);
+        let mut tx = Tx::begin(&store, 11);
+        for edge in &edges[..500] {
+            tx.delete_edge(*edge).unwrap();
+        }
+        tx.delete_node(nodes[0]).unwrap();
+        for node in &nodes[1_000..1_100] {
+            tx.detach_delete(*node).unwrap();
+        }
+        // Writes fill what the deletes' grant left over, then one past it is refused.
+        let mark = tx.mark();
+        let note = Value::from("n".repeat(4_000));
+        let refused = nodes[1_500..]
+            .iter()
+            .find_map(|node| tx.set_node(*node, "note", note.clone()).err());
+        assert!(
+            refused.is_some(),
+            "a write past the deletes' grant is refused"
+        );
+        tx.roll_back_to(mark).unwrap();
+        tx.commit().unwrap();
+        assert_counted(&store, "the deletes past the limit");
+        store.collect(store.current_epoch());
+        assert_counted(&store, "the collect after the deletes");
+    }
+
     /// An op refused partway through a row (the third of five writes, refused
     /// again on its retry) changes nothing; the statement's undo restores
     /// the row, and the account equals the walk after it, and after the rest
@@ -1131,7 +1174,7 @@ mod tests {
             let mut changes = 0;
             let mut last = account.granted();
             for op in 0..200 {
-                account.admit(64, 0, false).unwrap();
+                account.admit(64, 0, false, super::Room::Refusable).unwrap();
                 let admitted = account.granted();
                 account.grown(super::Line::NodeColumns, 64);
                 account.settle();

@@ -14,7 +14,7 @@ Extend Grafeo with custom Rust code for maximum performance.
 
 - **Performance** - Native speed for computationally intensive operations
 - **Type Safety** - Compile-time guarantees
-- **Direct Access** - Access to internal Grafeo APIs
+- **Direct Access** - Read the graph store as a query does
 - **Integration** - Use any Rust crate
 
 ## Creating an Extension Crate
@@ -28,15 +28,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-grafeo-core = "0.6"
-grafeo-engine = "0.6"
+grafeo = "0.6"
 ```
 
 ### Extension Code
 
 ```rust
-use grafeo_common::utils::error::Result;
-use grafeo_engine::GrafeoDB;
+use grafeo::{GrafeoDB, Result};
 
 /// Custom graph analysis function
 pub fn analyze_connectivity(db: &GrafeoDB) -> Result<ConnectivityReport> {
@@ -64,14 +62,12 @@ pub struct ConnectivityReport {
 }
 ```
 
-## Accessing Internal APIs
+## Reading the Graph
 
-### Graph Store
 
 ```rust
-use grafeo_common::types::ReadView;
-use grafeo_common::utils::error::Result;
-use grafeo_core::graph::{Direction, GraphStore};
+use grafeo::Result;
+use grafeo::store::{Direction, GraphStore, ReadView};
 
 /// Every read names who reads (`view`): the nodes and edges that reader sees.
 fn process_graph(store: &dyn GraphStore, view: ReadView) -> Result<()> {
@@ -93,32 +89,6 @@ fn process_graph(store: &dyn GraphStore, view: ReadView) -> Result<()> {
 }
 ```
 
-### Index Access
-
-```rust
-use grafeo_core::index::HashIndex;
-
-fn query_index(index: &HashIndex<String, NodeId>) {
-    // Point lookup
-    if let Some(node_ids) = index.get("Alix") {
-        for node_id in node_ids {
-            println!("Found: {:?}", node_id);
-        }
-    }
-}
-```
-
-### Execution Engine
-
-```rust
-use grafeo_core::execution::{DataChunk, Pipeline};
-
-fn custom_operator(chunk: DataChunk) -> DataChunk {
-    // Process data chunk
-    chunk.filter(|row| row.get("age").as_int() > 30)
-}
-```
-
 ## Building and Using
 
 ### Build
@@ -132,36 +102,12 @@ cargo build --release
 ```rust
 use my_grafeo_extension::analyze_connectivity;
 
-let db = GrafeoDB::open("my_graph.db")?;
-let report = analyze_connectivity(&db);
+let db = GrafeoDB::open("my_graph.grafeo")?;
+let report = analyze_connectivity(&db)?;
 
 println!("Nodes: {}", report.nodes);
 println!("Edges: {}", report.edges);
 println!("Avg Degree: {:.2}", report.average_degree);
 ```
 
-## Exposing to Python
-
-Use PyO3 to expose Rust extensions to Python:
-
-```rust
-use pyo3::prelude::*;
-
-#[pyfunction]
-fn analyze_connectivity_py(db: &PyGrafeoDB) -> PyResult<PyDict> {
-    let report = analyze_connectivity(db.inner());
-
-    let dict = PyDict::new(py);
-    dict.set_item("nodes", report.nodes)?;
-    dict.set_item("edges", report.edges)?;
-    dict.set_item("average_degree", report.average_degree)?;
-
-    Ok(dict)
-}
-
-#[pymodule]
-fn my_extension(_py: Python, m: &PyModule) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(analyze_connectivity_py, m)?)?;
-    Ok(())
-}
-```
+To make such code callable from queries, register it as a [procedure](procedures.md).

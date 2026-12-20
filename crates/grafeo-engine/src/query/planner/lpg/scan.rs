@@ -350,6 +350,14 @@ pub(crate) fn label_check<'a>(
     expression: &'a LogicalExpression,
     variable: &str,
 ) -> Option<&'a str> {
+    label_checked(expression)
+        .filter(|(checked, _)| *checked == variable)
+        .map(|(_, label)| label)
+}
+
+/// The variable and the label of a `hasLabel(variable, 'Label')` check, or of
+/// its spelling `'Label' IN labels(variable)`.
+pub(crate) fn label_checked(expression: &LogicalExpression) -> Option<(&str, &str)> {
     match expression {
         LogicalExpression::FunctionCall {
             callee: Callee::Builtin(BuiltinFunction::HasLabel),
@@ -359,7 +367,7 @@ pub(crate) fn label_check<'a>(
             [
                 LogicalExpression::Variable(checked),
                 LogicalExpression::Literal(Value::String(label)),
-            ] if checked == variable => Some(label.as_str()),
+            ] => Some((checked.as_str(), label.as_str())),
             _ => None,
         },
         LogicalExpression::Binary {
@@ -374,9 +382,10 @@ pub(crate) fn label_check<'a>(
                     args,
                     ..
                 },
-            ) if matches!(args.as_slice(), [LogicalExpression::Variable(checked)] if checked == variable) => {
-                Some(label.as_str())
-            }
+            ) => match args.as_slice() {
+                [LogicalExpression::Variable(checked)] => Some((checked.as_str(), label.as_str())),
+                _ => None,
+            },
             _ => None,
         },
         _ => None,

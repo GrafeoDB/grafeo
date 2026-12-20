@@ -143,11 +143,11 @@ impl VectorIndexSection {
             ..
         } = planned;
         let index = &taken.index;
-        let listed = graph
-            .store
-            .inner
-            .read()
-            .rows_changed_after(&taken.property, self.snapshot.epoch().as_u64());
+        let listed = graph.store.inner.read().rows_changed_after(
+            &taken.property,
+            self.snapshot.epoch().as_u64(),
+            &|id| index.contains(id),
+        );
         let marks = &graph.marks;
         // What the index holds of a group (its members' saved forms, links,
         // vector hashes and codes) changed since the image followed exactly

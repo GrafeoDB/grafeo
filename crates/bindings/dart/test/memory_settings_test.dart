@@ -114,14 +114,12 @@ void main() {
       );
     });
 
-    // The open leaves the data in the file, so it holds less than the limit
-    // and lists no MEMORY_LIMIT_PASSED; every node reads.
-    test('an open of a file past the limit leaves it on file and reads', () {
+    test('an open over the limit warns and reads', () {
       final dir = Directory.systemTemp.createTempSync('grafeo-dart-');
       final path = '${dir.path}${Platform.pathSeparator}over.grafeo';
       try {
         final db = GrafeoDB.open(path);
-        // Distinct 1 KiB strings: 20 MB of data, far past a 1 MiB limit once read.
+        // Distinct 1 KiB strings: data that stays past the limit once reloaded.
         db.execute(
           "UNWIND range(1, 20000) AS i INSERT (:Fill {i: i, text: CAST(i AS STRING) || '${'x' * 1000}'})",
         );
@@ -132,39 +130,17 @@ void main() {
           GrafeoOptions(memoryLimit: mib),
         );
         try {
-          expect(_warns(tight, 'MEMORY_LIMIT_PASSED'), isFalse);
+          expect(_warns(tight, 'MEMORY_LIMIT_PASSED'), isTrue);
           expect(tight.nodeCount, equals(20000));
         } finally {
           tight.close();
         }
-      } finally {
-        try {
-          dir.deleteSync(recursive: true);
-        } catch (_) {
-          // Windows may hold file locks briefly after close.
-        }
-      }
-    });
 
-    // What an open keeps resident counts in grants of 4 KiB at least, so a
-    // 1 KiB limit is passed at the open: it lists MEMORY_LIMIT_PASSED, and reads.
-    test('an open that holds more than the limit warns and reads', () {
-      final dir = Directory.systemTemp.createTempSync('grafeo-dart-');
-      final path = '${dir.path}${Platform.pathSeparator}small.grafeo';
-      try {
-        final db = GrafeoDB.open(path);
-        db.execute('UNWIND range(1, 100) AS i INSERT (:Fill {i: i})');
-        db.close();
-
-        final tiny = GrafeoDB.openWithOptions(
-          path,
-          GrafeoOptions(memoryLimit: 1024),
-        );
+        final roomy = GrafeoDB.open(path);
         try {
-          expect(_warns(tiny, 'MEMORY_LIMIT_PASSED'), isTrue);
-          expect(tiny.nodeCount, equals(100));
+          expect(_warns(roomy, 'MEMORY_LIMIT_PASSED'), isFalse);
         } finally {
-          tiny.close();
+          roomy.close();
         }
       } finally {
         try {

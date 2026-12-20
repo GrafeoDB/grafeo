@@ -62,34 +62,78 @@ fn timestamp_of(
         .then(|| grafeo_common::types::Timestamp::from_date_time(date, time))
 }
 
+/// The time of day a temporal map names: `{hour, minute, second}` and the
+/// sub-second fields `millisecond`, `microsecond` and `nanosecond`, each 0
+/// when not given. `None` for a field that is no integer, and an error for
+/// one outside its range (see [`temporal::time_of_fields`]).
+fn time_of_map(
+    m: &BTreeMap<PropertyKey, Value>,
+) -> Option<Result<grafeo_common::types::Time, OperatorError>> {
+    let given = |key: &str| match map_int_checked(m, key) {
+        MapIntResult::Absent => Some(None),
+        MapIntResult::Valid(number) => Some(Some(number)),
+        MapIntResult::Invalid => None,
+    };
+    let fields = temporal::time_of_fields(
+        map_int_or(m, "hour", 0)?,
+        map_int_or(m, "minute", 0)?,
+        map_int_or(m, "second", 0)?,
+        [
+            given("millisecond")?,
+            given("microsecond")?,
+            given("nanosecond")?,
+        ],
+    );
+    Some(match fields {
+        Ok(nanos) => Ok(grafeo_common::types::Time::from_nanos(
+            u64::try_from(nanos).ok()?,
+        )?),
+        Err(error) => Err(error),
+    })
+}
+
 /// The LOCAL DATETIME a map names: `{epochMillis: n}` and `{epochSeconds: n,
 /// nanosecond: m}` the instant that long after 1970-01-01T00:00:00Z, and
-/// `{year, month, day, hour, minute, second, nanosecond}` that date and time.
+/// `{year, month, day}` with the fields of [`time_of_map`] that date and
+/// time. `None` for a field that is no integer, and an error for one outside
+/// its range.
 fn local_datetime_of_map(
     m: &BTreeMap<PropertyKey, Value>,
-) -> Option<grafeo_common::types::Timestamp> {
-    use grafeo_common::types::{Date, Time, Timestamp};
+) -> Option<Result<grafeo_common::types::Timestamp, OperatorError>> {
+    use grafeo_common::types::Timestamp;
     if m.contains_key(&PropertyKey::from("epochMillis")) {
         let micros = map_int(m, "epochMillis")?.checked_mul(1_000)?;
-        return Some(Timestamp::from_micros(micros));
+        return Some(Ok(Timestamp::from_micros(micros)));
     }
     if m.contains_key(&PropertyKey::from("epochSeconds")) {
         let nanosecond = map_int_or(m, "nanosecond", 0)?;
+        if !(0..=999_999_999).contains(&nanosecond) {
+            return Some(Err(OperatorError::datetime_field_overflow(
+                "nanosecond",
+                nanosecond,
+                0,
+                999_999_999,
+            )));
+        }
         let micros = map_int(m, "epochSeconds")?
             .checked_mul(1_000_000)?
             .checked_add(nanosecond.div_euclid(1_000))?;
-        return Some(Timestamp::from_micros(micros));
+        return Some(Ok(Timestamp::from_micros(micros)));
     }
-    let year = i32::try_from(map_int(m, "year")?).ok()?;
-    let month = u32::try_from(map_int_or(m, "month", 1)?).ok()?;
-    let day = u32::try_from(map_int_or(m, "day", 1)?).ok()?;
-    let hour = u32::try_from(map_int_or(m, "hour", 0)?).ok()?;
-    let minute = u32::try_from(map_int_or(m, "minute", 0)?).ok()?;
-    let second = u32::try_from(map_int_or(m, "second", 0)?).ok()?;
-    let nanosecond = u32::try_from(map_int_or(m, "nanosecond", 0)?).ok()?;
-    let date = Date::from_ymd(year, month, day)?;
-    let time = Time::from_hms_nano(hour, minute, second, nanosecond)?;
-    timestamp_of(date, time)
+    let date = temporal::date_of_fields(
+        temporal::Kind::LocalDatetime,
+        map_int(m, "year")?,
+        map_int_or(m, "month", 1)?,
+        map_int_or(m, "day", 1)?,
+    );
+    let date = match date {
+        Ok(date) => date,
+        Err(error) => return Some(Err(error)),
+    };
+    match time_of_map(m)? {
+        Ok(time) => timestamp_of(date, time).map(Ok),
+        Err(error) => Some(Err(error)),
+    }
 }
 
 /// The ZONED DATETIME a map names: as [`local_datetime_of_map`], in the
@@ -97,12 +141,15 @@ fn local_datetime_of_map(
 /// epoch map names an instant, which the offset does not move.
 fn zoned_datetime_of_map(
     m: &BTreeMap<PropertyKey, Value>,
-) -> Option<grafeo_common::types::ZonedDatetime> {
-    use grafeo_common::types::{Time, Timestamp, ZonedDatetime};
-    let local = local_datetime_of_map(m)?;
+) -> Option<Result<grafeo_common::types::ZonedDatetime, OperatorError>> {
+    use grafeo_common::types::{Timestamp, ZonedDatetime};
+    let local = match local_datetime_of_map(m)? {
+        Ok(local) => local,
+        Err(error) => return Some(Err(error)),
+    };
     let offset = match m.get(&PropertyKey::from("timezone")) {
         None => 0,
-        Some(Value::String(zone)) => Time::parse(&format!("00:00:00{zone}"))?.offset_seconds()?,
+        Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
         Some(_) => return None,
     };
     let epoch = m.contains_key(&PropertyKey::from("epochMillis"))
@@ -112,10 +159,10 @@ fn zoned_datetime_of_map(
     } else {
         local.as_micros() - i64::from(offset) * 1_000_000
     };
-    Some(ZonedDatetime::from_timestamp_offset(
+    Some(Ok(ZonedDatetime::from_timestamp_offset(
         Timestamp::from_micros(utc_micros),
         offset,
-    ))
+    )))
 }
 
 /// The node a node record names: the `_id` of a map that has `_labels`, as
@@ -199,7 +246,8 @@ pub trait Predicate: Send + Sync {
     /// the selection vector of rows that pass.
     ///
     /// Predicates that read entity properties from a store override this to
-    /// read each property once per chunk in a batch instead of once per row.
+    /// read each property in a batch, a window of rows at a time, instead of
+    /// once per row.
     ///
     /// # Errors
     ///
@@ -393,13 +441,18 @@ pub struct ExpressionPredicate {
     errors: Arc<ErrorSlot>,
     /// Precomputed unconditional `(column_index, property_key)` reads for each
     /// top-level `AND` conjunct of `expression`, used by [`Predicate::evaluate_batch`]
-    /// to read node and edge properties in one batch per chunk. Empty when the
+    /// to read node and edge properties in one batch per window of up to
+    /// [`BATCH_WINDOW_ROWS`] rows. Empty when the
     /// expression has no unconditional property reads.
     batch_plan: smallvec::SmallVec<[smallvec::SmallVec<[(usize, PropertyKey); 2]>; 2]>,
     /// Reusable scratch buffers for [`Predicate::evaluate_batch`], cleared
     /// between chunks so no values linger and dropped with the predicate.
     batch_scratch: parking_lot::Mutex<BatchScratch>,
 }
+
+/// The rows [`Predicate::evaluate_batch`] reads and evaluates at a time: a bigger
+/// chunk goes a window at a time, so the batch buffers hold at most this many rows.
+const BATCH_WINDOW_ROWS: usize = 256;
 
 /// Reusable chunk buffers owned by one [`ExpressionPredicate`].
 #[derive(Default)]
@@ -415,9 +468,12 @@ struct BatchScratch {
 }
 
 impl BatchScratch {
-    fn take_values(&mut self) -> Vec<Option<Value>> {
+    /// A cleared values buffer that holds `rows` without growing, so a store
+    /// read's own `reserve` cannot double it past one window.
+    fn take_values(&mut self, rows: usize) -> Vec<Option<Value>> {
         let mut buf = self.free_values.pop().unwrap_or_default();
         buf.clear();
+        buf.reserve_exact(rows);
         buf
     }
 
@@ -430,7 +486,7 @@ impl BatchScratch {
     fn recycle(&mut self, mut cache: BatchPropertyCache) {
         for (_, _, cached) in cache.columns.drain(..) {
             match cached {
-                CachedColumn::Dense(mut values) => {
+                CachedColumn::Dense { mut values, .. } => {
                     values.clear();
                     self.free_values.push(values);
                 }
@@ -450,8 +506,11 @@ impl BatchScratch {
 
 /// Property values pre-read for one `(column, property)` of the active chunk.
 enum CachedColumn {
-    /// Values indexed directly by `row` (`0..chunk.total_row_count()`).
-    Dense(Vec<Option<Value>>),
+    /// Values of the rows `first..first + values.len()`, indexed by `row - first`.
+    Dense {
+        first: usize,
+        values: Vec<Option<Value>>,
+    },
     /// Values for a sorted subset of rows (`rows.len() == values.len()`).
     Sparse {
         rows: Vec<usize>,
@@ -462,7 +521,11 @@ enum CachedColumn {
 impl CachedColumn {
     fn get(&self, row: usize) -> Option<Value> {
         match self {
-            Self::Dense(values) => values.get(row).cloned().flatten(),
+            Self::Dense { first, values } => row
+                .checked_sub(*first)
+                .and_then(|at| values.get(at))
+                .cloned()
+                .flatten(),
             Self::Sparse { rows, values } => rows
                 .binary_search(&row)
                 .ok()
@@ -1333,6 +1396,9 @@ pub enum BinaryFilterOp {
     /// (the right) holds: a value, or an element of the other kind, is refused (22G12), and a
     /// null meets nothing.
     SameElement,
+    /// Whether a comparison of the two values may raise under SQL/PGQ: they are of two kinds, or
+    /// one is a list or map, whose items may be. Never raises; false on a null.
+    OfTwoKinds,
 }
 
 /// Unary operators for filter expressions.
@@ -2472,6 +2538,14 @@ impl ExpressionPredicate {
                     && super::value_utils::of_two_kinds(left, right) =>
             {
                 self.fail(not_comparable(left, right))
+            }
+            BinaryFilterOp::OfTwoKinds => {
+                let composite = |value: &Value| matches!(value, Value::List(_) | Value::Map(_));
+                Some(Value::Bool(
+                    super::value_utils::of_two_kinds(left, right)
+                        || composite(left)
+                        || composite(right),
+                ))
             }
             // `same_element_again` reads the columns' kinds; two values alone compare as `=`.
             BinaryFilterOp::Eq | BinaryFilterOp::SameElement => {
@@ -4437,12 +4511,15 @@ impl ExpressionPredicate {
                     // The date where the value's offset puts it.
                     Value::ZonedDatetime(zoned) => Some(Value::Date(zoned.to_local_date())),
                     Value::Date(_) => Some(val),
-                    Value::Map(m) => {
-                        let year = i32::try_from(map_int(&m, "year")?).ok()?;
-                        let month = u32::try_from(map_int_or(&m, "month", 1)?).ok()?;
-                        let day = u32::try_from(map_int_or(&m, "day", 1)?).ok()?;
-                        grafeo_common::types::Date::from_ymd(year, month, day).map(Value::Date)
-                    }
+                    Value::Map(m) => match temporal::date_of_fields(
+                        temporal::Kind::Date,
+                        map_int(&m, "year")?,
+                        map_int_or(&m, "month", 1)?,
+                        map_int_or(&m, "day", 1)?,
+                    ) {
+                        Ok(date) => Some(Value::Date(date)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4458,14 +4535,10 @@ impl ExpressionPredicate {
                     // the offset.
                     Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
                     Value::Time(_) => Some(val),
-                    Value::Map(m) => {
-                        let hour = u32::try_from(map_int_or(&m, "hour", 0)?).ok()?;
-                        let minute = u32::try_from(map_int_or(&m, "minute", 0)?).ok()?;
-                        let second = u32::try_from(map_int_or(&m, "second", 0)?).ok()?;
-                        let nanosecond = u32::try_from(map_int_or(&m, "nanosecond", 0)?).ok()?;
-                        grafeo_common::types::Time::from_hms_nano(hour, minute, second, nanosecond)
-                            .map(Value::Time)
-                    }
+                    Value::Map(m) => match time_of_map(&m)? {
+                        Ok(time) => Some(Value::Time(time)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4479,7 +4552,10 @@ impl ExpressionPredicate {
                     Value::Timestamp(_) => Some(val),
                     // The instant, as `datetime('...+01:00')` reads one.
                     Value::ZonedDatetime(zoned) => Some(Value::Timestamp(zoned.as_timestamp())),
-                    Value::Map(m) => local_datetime_of_map(&m).map(Value::Timestamp),
+                    Value::Map(m) => match local_datetime_of_map(&m)? {
+                        Ok(timestamp) => Some(Value::Timestamp(timestamp)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4536,7 +4612,10 @@ impl ExpressionPredicate {
                         .map(Value::ZonedDatetime),
                     Value::Timestamp(ts) => Some(Value::ZonedDatetime(utc(ts))),
                     Value::ZonedDatetime(_) => Some(val),
-                    Value::Map(ref m) => zoned_datetime_of_map(m).map(Value::ZonedDatetime),
+                    Value::Map(ref m) => match zoned_datetime_of_map(m)? {
+                        Ok(zoned) => Some(Value::ZonedDatetime(zoned)),
+                        Err(error) => self.fail(error),
+                    },
                     _ => None,
                 }
             }
@@ -4562,20 +4641,15 @@ impl ExpressionPredicate {
                     Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
                     Value::Timestamp(ts) => Some(Value::Time(utc(ts.to_time()))),
                     Value::Map(m) => {
-                        let hour = u32::try_from(map_int_or(&m, "hour", 0)?).ok()?;
-                        let minute = u32::try_from(map_int_or(&m, "minute", 0)?).ok()?;
-                        let second = u32::try_from(map_int_or(&m, "second", 0)?).ok()?;
-                        let nanosecond = u32::try_from(map_int_or(&m, "nanosecond", 0)?).ok()?;
                         let offset = match m.get(&PropertyKey::from("timezone")) {
                             None => 0,
-                            Some(Value::String(zone)) => {
-                                grafeo_common::types::Time::parse(&format!("00:00:00{zone}"))?
-                                    .offset_seconds()?
-                            }
+                            Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
                             Some(_) => return None,
                         };
-                        grafeo_common::types::Time::from_hms_nano(hour, minute, second, nanosecond)
-                            .map(|time| Value::Time(time.with_offset(offset)))
+                        match time_of_map(&m)? {
+                            Ok(time) => Some(Value::Time(time.with_offset(offset))),
+                            Err(error) => self.fail(error),
+                        }
                     }
                     _ => None,
                 }
@@ -4638,7 +4712,10 @@ impl ExpressionPredicate {
                     Some(Value::Map(overrides)) => overrides.as_ref(),
                     Some(_) => return None,
                 };
-                temporal::truncate(kind, unit, value, overrides)
+                match temporal::truncate(kind, unit, value, overrides)? {
+                    Ok(value) => Some(value),
+                    Err(error) => self.fail(error),
+                }
             }
             BuiltinFunction::DurationBetween
             | BuiltinFunction::DurationInMonths
@@ -5742,17 +5819,17 @@ impl ItemScope {
 
 impl ExpressionPredicate {
     /// Pre-reads each `(col_idx, key)` of `props` not yet in `cache` for the
-    /// active rows (`None` means every row `0..chunk.total_row_count()`),
-    /// reusing buffers from `scratch`.
+    /// active rows (`None` means every row of `window`), reusing buffers from
+    /// `scratch`.
     fn prefetch_properties(
         &self,
         chunk: &DataChunk,
         props: &[(usize, PropertyKey)],
         active_rows: Option<&[usize]>,
+        window: std::ops::Range<usize>,
         scratch: &mut BatchScratch,
         cache: &mut BatchPropertyCache,
     ) -> Result<(), OperatorError> {
-        let total = chunk.total_row_count();
         for (col_idx, key) in props {
             if cache.contains(*col_idx, key) {
                 continue;
@@ -5761,10 +5838,10 @@ impl ExpressionPredicate {
                 continue;
             };
             if let Some(slice) = col.as_node_id_slice() {
-                if active_rows.is_none() && !col.has_validity() && slice.len() >= total {
-                    let mut values = scratch.take_values();
+                if active_rows.is_none() && !col.has_validity() && slice.len() >= window.end {
+                    let mut values = scratch.take_values(window.len());
                     if let Err(err) = self.store.node_property_batch_into(
-                        &slice[..total],
+                        &slice[window.clone()],
                         key,
                         self.view,
                         &mut values,
@@ -5773,15 +5850,20 @@ impl ExpressionPredicate {
                         scratch.free_values.push(values);
                         return Err(OperatorError::from(err));
                     }
-                    cache
-                        .columns
-                        .push((*col_idx, key.clone(), CachedColumn::Dense(values)));
+                    cache.columns.push((
+                        *col_idx,
+                        key.clone(),
+                        CachedColumn::Dense {
+                            first: window.start,
+                            values,
+                        },
+                    ));
                 } else {
                     let mut rows = scratch.take_rows();
                     scratch.node_ids.clear();
                     match active_rows {
                         Some(active) => {
-                            rows.reserve(active.len());
+                            rows.reserve_exact(active.len());
                             let mut sorted_unique = true;
                             let mut prev: Option<usize> = None;
                             for &row in active {
@@ -5795,7 +5877,7 @@ impl ExpressionPredicate {
                                 rows.sort_unstable();
                                 rows.dedup();
                             }
-                            scratch.node_ids.reserve(rows.len());
+                            scratch.node_ids.reserve_exact(rows.len());
                             let mut write = 0;
                             for read in 0..rows.len() {
                                 let row = rows[read];
@@ -5810,9 +5892,11 @@ impl ExpressionPredicate {
                             rows.truncate(write);
                         }
                         None => {
-                            rows.reserve(total);
-                            scratch.node_ids.reserve(total);
-                            for (row, &id) in slice.iter().enumerate().take(total) {
+                            rows.reserve_exact(window.len());
+                            scratch.node_ids.reserve_exact(window.len());
+                            for (row, &id) in
+                                slice.iter().enumerate().take(window.end).skip(window.start)
+                            {
                                 if !col.is_null(row) {
                                     rows.push(row);
                                     scratch.node_ids.push(id);
@@ -5820,7 +5904,7 @@ impl ExpressionPredicate {
                             }
                         }
                     }
-                    let mut values = scratch.take_values();
+                    let mut values = scratch.take_values(window.len());
                     if !scratch.node_ids.is_empty()
                         && let Err(err) = self.store.node_property_batch_into(
                             &scratch.node_ids,
@@ -5842,10 +5926,10 @@ impl ExpressionPredicate {
                     ));
                 }
             } else if let Some(slice) = col.as_edge_id_slice() {
-                if active_rows.is_none() && !col.has_validity() && slice.len() >= total {
-                    let mut values = scratch.take_values();
+                if active_rows.is_none() && !col.has_validity() && slice.len() >= window.end {
+                    let mut values = scratch.take_values(window.len());
                     if let Err(err) = self.store.edge_property_batch_into(
-                        &slice[..total],
+                        &slice[window.clone()],
                         key,
                         self.view,
                         &mut values,
@@ -5854,15 +5938,20 @@ impl ExpressionPredicate {
                         scratch.free_values.push(values);
                         return Err(OperatorError::from(err));
                     }
-                    cache
-                        .columns
-                        .push((*col_idx, key.clone(), CachedColumn::Dense(values)));
+                    cache.columns.push((
+                        *col_idx,
+                        key.clone(),
+                        CachedColumn::Dense {
+                            first: window.start,
+                            values,
+                        },
+                    ));
                 } else {
                     let mut rows = scratch.take_rows();
                     scratch.edge_ids.clear();
                     match active_rows {
                         Some(active) => {
-                            rows.reserve(active.len());
+                            rows.reserve_exact(active.len());
                             let mut sorted_unique = true;
                             let mut prev: Option<usize> = None;
                             for &row in active {
@@ -5876,7 +5965,7 @@ impl ExpressionPredicate {
                                 rows.sort_unstable();
                                 rows.dedup();
                             }
-                            scratch.edge_ids.reserve(rows.len());
+                            scratch.edge_ids.reserve_exact(rows.len());
                             let mut write = 0;
                             for read in 0..rows.len() {
                                 let row = rows[read];
@@ -5891,9 +5980,11 @@ impl ExpressionPredicate {
                             rows.truncate(write);
                         }
                         None => {
-                            rows.reserve(total);
-                            scratch.edge_ids.reserve(total);
-                            for (row, &id) in slice.iter().enumerate().take(total) {
+                            rows.reserve_exact(window.len());
+                            scratch.edge_ids.reserve_exact(window.len());
+                            for (row, &id) in
+                                slice.iter().enumerate().take(window.end).skip(window.start)
+                            {
                                 if !col.is_null(row) {
                                     rows.push(row);
                                     scratch.edge_ids.push(id);
@@ -5901,7 +5992,7 @@ impl ExpressionPredicate {
                             }
                         }
                     }
-                    let mut values = scratch.take_values();
+                    let mut values = scratch.take_values(window.len());
                     if !scratch.edge_ids.is_empty()
                         && let Err(err) = self.store.edge_property_batch_into(
                             &scratch.edge_ids,
@@ -5962,32 +6053,49 @@ impl Predicate for ExpressionPredicate {
         let mut scratch = self.batch_scratch.lock();
         let mut conjuncts = smallvec::SmallVec::new();
         flatten_and_conjuncts(&self.expression, &mut conjuncts);
+        // Positions in the selection, or rows without one.
+        let units = chunk
+            .selection()
+            .map_or_else(|| chunk.total_row_count(), SelectionVector::len);
+        let mut sel = SelectionVector::new_empty();
+        let mut start = 0;
+        while start < units {
+            let window = start..units.min(start + BATCH_WINDOW_ROWS);
+            start = window.end;
+            self.evaluate_window(chunk, &conjuncts, window, &mut scratch, &mut sel)?;
+        }
+        Ok(sel)
+    }
+}
+
+impl ExpressionPredicate {
+    /// [`Predicate::evaluate_batch`] for one window of `chunk`: positions in its
+    /// selection, or rows without one. Pushes the rows that pass onto `sel`.
+    fn evaluate_window(
+        &self,
+        chunk: &DataChunk,
+        conjuncts: &[&FilterExpression],
+        window: std::ops::Range<usize>,
+        scratch: &mut BatchScratch,
+        sel: &mut SelectionVector,
+    ) -> Result<(), OperatorError> {
         let mut cache = BatchPropertyCache::new(chunk);
 
         // Fast path: single conjunct (no top-level AND).
         if conjuncts.len() == 1 {
-            let has_selection = if let Some(existing) = chunk.selection() {
-                scratch.selected_rows.clear();
-                scratch.selected_rows.reserve(existing.len());
-                for pos in 0..existing.len() {
-                    if let Some(row) = existing.get(pos) {
-                        scratch.selected_rows.push(row);
-                    }
-                }
-                true
-            } else {
-                false
-            };
-            let active_slice = if has_selection {
-                Some(std::mem::take(&mut scratch.selected_rows))
-            } else {
-                None
-            };
+            let active_slice = chunk.selection().map(|existing| {
+                let mut rows = std::mem::take(&mut scratch.selected_rows);
+                rows.clear();
+                rows.reserve_exact(window.len());
+                rows.extend(window.clone().filter_map(|pos| existing.get(pos)));
+                rows
+            });
             let prefetch_result = self.prefetch_properties(
                 chunk,
                 &self.batch_plan[0],
                 active_slice.as_deref(),
-                &mut scratch,
+                window.clone(),
+                scratch,
                 &mut cache,
             );
             if let Err(err) = prefetch_result {
@@ -5998,7 +6106,6 @@ impl Predicate for ExpressionPredicate {
                 return Err(err);
             }
             let guard = BatchCacheGuard::enter(cache);
-            let mut sel = SelectionVector::new_empty();
             let mut eval_err = None;
             match &active_slice {
                 Some(rows) => {
@@ -6017,7 +6124,7 @@ impl Predicate for ExpressionPredicate {
                     }
                 }
                 None => {
-                    for row in 0..chunk.total_row_count() {
+                    for row in window {
                         let passes = matches!(
                             self.eval_expr(conjuncts[0], chunk, row),
                             Some(Value::Bool(true))
@@ -6036,7 +6143,7 @@ impl Predicate for ExpressionPredicate {
                 scratch.selected_rows = rows;
             }
             scratch.recycle(guard.into_cache());
-            return eval_err.map_or(Ok(sel), Err);
+            return eval_err.map_or(Ok(()), Err);
         }
 
         // Multi-conjunct top-level AND: evaluate left-to-right, dropping rows
@@ -6049,21 +6156,22 @@ impl Predicate for ExpressionPredicate {
         active_buf.clear();
         let mut use_active = false;
         if let Some(existing) = chunk.selection() {
-            active_buf.reserve(existing.len());
-            for pos in 0..existing.len() {
-                if let Some(row) = existing.get(pos) {
-                    active_buf.push((row, true));
-                }
-            }
+            active_buf.reserve_exact(window.len());
+            active_buf.extend(
+                window
+                    .clone()
+                    .filter_map(|pos| existing.get(pos))
+                    .map(|row| (row, true)),
+            );
             use_active = true;
         }
 
         let last = conjuncts.len() - 1;
-        let mut result: Result<SelectionVector, OperatorError> = Ok(SelectionVector::new_empty());
+        let mut result: Result<(), OperatorError> = Ok(());
         for (idx, conjunct) in conjuncts.iter().enumerate() {
             let active_slice = if use_active {
                 row_buf.clear();
-                row_buf.reserve(active_buf.len());
+                row_buf.reserve_exact(active_buf.len());
                 row_buf.extend(active_buf.iter().map(|&(r, _)| r));
                 Some(row_buf.as_slice())
             } else {
@@ -6073,7 +6181,8 @@ impl Predicate for ExpressionPredicate {
                 chunk,
                 &self.batch_plan[idx],
                 active_slice,
-                &mut scratch,
+                window.clone(),
+                scratch,
                 &mut cache,
             ) {
                 result = Err(err);
@@ -6081,7 +6190,6 @@ impl Predicate for ExpressionPredicate {
             }
             let guard = BatchCacheGuard::enter(cache);
             if idx == last {
-                let mut sel = SelectionVector::new_empty();
                 let mut eval_err = None;
                 if use_active {
                     for &(row, can_pass) in &active_buf {
@@ -6095,7 +6203,7 @@ impl Predicate for ExpressionPredicate {
                         }
                     }
                 } else {
-                    for row in 0..chunk.total_row_count() {
+                    for row in window.clone() {
                         let val = self.eval_expr(conjunct, chunk, row);
                         if let Some(err) = self.errors.take() {
                             eval_err = Some(err);
@@ -6107,11 +6215,14 @@ impl Predicate for ExpressionPredicate {
                     }
                 }
                 cache = guard.into_cache();
-                result = eval_err.map_or(Ok(sel), Err);
+                result = eval_err.map_or(Ok(()), Err);
                 break;
             }
 
             next_buf.clear();
+            // A conjunct keeps at most the window's rows; exact, so a buffer
+            // swapped in from a smaller window does not double past it.
+            next_buf.reserve_exact(window.len());
             let mut eval_err = None;
             if use_active {
                 for &(row, can_pass) in &active_buf {
@@ -6127,7 +6238,7 @@ impl Predicate for ExpressionPredicate {
                     }
                 }
             } else {
-                for row in 0..chunk.total_row_count() {
+                for row in window.clone() {
                     let val = self.eval_expr(conjunct, chunk, row);
                     if let Some(err) = self.errors.take() {
                         eval_err = Some(err);
@@ -6146,7 +6257,6 @@ impl Predicate for ExpressionPredicate {
                 break;
             }
             if next_buf.is_empty() {
-                result = Ok(SelectionVector::new_empty());
                 break;
             }
             std::mem::swap(&mut active_buf, &mut next_buf);
@@ -8542,6 +8652,47 @@ mod tests {
         assert_eq!(result, Some(Value::String("hello world".into())));
     }
 
+    /// The guard of a comparison under SQL/PGQ, `OfTwoKinds(x, y) OR x < y`, never raises: it
+    /// keeps the values the comparison would raise on (two kinds, a list or a map), drops a
+    /// null, and answers as the comparison otherwise.
+    #[test]
+    fn test_the_guard_of_a_comparison_keeps_what_it_may_raise_on() {
+        let eval = |left: Value, right: Value| {
+            let store: Arc<dyn GraphStore> = Arc::new(crate::graph::rowgroup::RowGroupStore::new());
+            let guard = FilterExpression::Binary {
+                left: Box::new(binary(
+                    left.clone(),
+                    BinaryFilterOp::OfTwoKinds,
+                    right.clone(),
+                )),
+                op: BinaryFilterOp::Or,
+                right: Box::new(binary(left, BinaryFilterOp::Lt, right)),
+            };
+            let pred = ExpressionPredicate::new(guard, HashMap::new(), store, ReadView::latest())
+                .with_session_context(SessionContext {
+                    language: StatementLanguage::SqlPgq,
+                    ..SessionContext::default()
+                });
+            let chunk = DataChunkBuilder::new(&[LogicalType::Int64]).finish();
+            pred.eval_at(&chunk, 0).unwrap()
+        };
+        let list = || Value::List(vec![Value::Int64(1)].into());
+        assert_eq!(
+            eval(Value::Int64(1), Value::from("m")),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(eval(list(), list()), Some(Value::Bool(true)));
+        assert_eq!(
+            eval(Value::Int64(1), Value::Int64(2)),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            eval(Value::Int64(2), Value::Int64(1)),
+            Some(Value::Bool(false))
+        );
+        assert_eq!(eval(Value::Null, Value::Int64(1)), Some(Value::Null));
+    }
+
     /// `||` joins strings, and a list with a list: a string beside a value of any other kind
     /// raises 22G12 on either side, in GQL and SQL/PGQ alike, and names the cast that keeps the
     /// text of a number, a boolean, a temporal value or a duration (`CAST(x AS VARCHAR)` in
@@ -9611,6 +9762,200 @@ mod tests {
         assert!(err.to_string().contains("injected edge batch failure"));
         assert_eq!(spy_edge.edge_batch_calls.load(Ordering::SeqCst), 1);
         assert_eq!(spy_edge.edge_point_reads.load(Ordering::SeqCst), 0);
+    }
+
+    /// A chunk of `rows` nodes, or edges, whose `age` is their row; with
+    /// `null_at`, that row's id is null; with `select_every` set to k, only
+    /// every k-th row is selected.
+    fn windowed_chunk(
+        store: &RowGroupStore,
+        rows: usize,
+        null_at: Option<usize>,
+        select_every: Option<usize>,
+        edges: bool,
+    ) -> DataChunk {
+        let kind = if edges {
+            LogicalType::Edge
+        } else {
+            LogicalType::Node
+        };
+        let mut builder = DataChunkBuilder::new(&[kind]);
+        let (from, to) = (store.create_node(&["End"]), store.create_node(&["End"]));
+        for row in 0..rows {
+            let age = Value::Int64(i64::try_from(row).unwrap());
+            let col = builder.column_mut(0).unwrap();
+            if edges {
+                let id = store.create_edge(from, to, "ROW");
+                store.set_edge_property(id, "age", age);
+                col.push_edge_id(id);
+            } else {
+                let id = store.create_node(&["Row"]);
+                store.set_node_property(id, "age", age);
+                col.push_node_id(id);
+            }
+            builder.advance_row();
+        }
+        if let Some(row) = null_at {
+            builder.column_mut(0).unwrap().set_null(row);
+        }
+        let mut chunk = builder.finish();
+        if let Some(step) = select_every {
+            let mut selection = SelectionVector::new_empty();
+            for row in (0..rows).step_by(step) {
+                selection.push(row);
+            }
+            chunk.set_selection(selection);
+        }
+        chunk
+    }
+
+    fn age(op: BinaryFilterOp, value: i64) -> FilterExpression {
+        FilterExpression::Binary {
+            left: Box::new(FilterExpression::Property {
+                variable: "n".to_string(),
+                property: "age".to_string(),
+            }),
+            op,
+            right: Box::new(FilterExpression::Literal(Value::Int64(value))),
+        }
+    }
+
+    /// `n.age IS NULL OR n.age <op> value`: true on a NULL age, so a row read
+    /// from the wrong window's cache, which gives NULL, shows as an extra row.
+    fn age_or_null(op: BinaryFilterOp, value: i64) -> FilterExpression {
+        FilterExpression::Binary {
+            left: Box::new(FilterExpression::Unary {
+                op: UnaryFilterOp::IsNull,
+                operand: Box::new(FilterExpression::Property {
+                    variable: "n".to_string(),
+                    property: "age".to_string(),
+                }),
+            }),
+            op: BinaryFilterOp::Or,
+            right: Box::new(age(op, value)),
+        }
+    }
+
+    #[test]
+    fn batch_filter_matches_per_row_on_every_window_split() {
+        let one = age(BinaryFilterOp::Ge, 100);
+        let two = FilterExpression::Binary {
+            left: Box::new(age(BinaryFilterOp::Ge, 100)),
+            op: BinaryFilterOp::And,
+            right: Box::new(age(BinaryFilterOp::Ne, 300)),
+        };
+        let one_or_null = age_or_null(BinaryFilterOp::Ge, 100);
+        let two_or_null = FilterExpression::Binary {
+            left: Box::new(age_or_null(BinaryFilterOp::Ge, 100)),
+            op: BinaryFilterOp::And,
+            right: Box::new(age_or_null(BinaryFilterOp::Ne, 300)),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+        let window = BATCH_WINDOW_ROWS;
+        for rows in [
+            2,
+            window - 1,
+            window,
+            window + 1,
+            2 * window + 3,
+            DEFAULT_CHUNK_SIZE,
+        ] {
+            for null_at in [None, Some(rows / 2)] {
+                for (select_every, edges) in [
+                    (None, false),
+                    (Some(3), false),
+                    (None, true),
+                    (Some(3), true),
+                ] {
+                    for expr in [&one, &two, &one_or_null, &two_or_null] {
+                        let store = Arc::new(RowGroupStore::new());
+                        let chunk = windowed_chunk(&store, rows, null_at, select_every, edges);
+                        let pred = ExpressionPredicate::new(
+                            expr.clone(),
+                            vars.clone(),
+                            store as Arc<dyn GraphStore>,
+                            ReadView::latest(),
+                        );
+                        let batched: Vec<usize> =
+                            pred.evaluate_batch(&chunk).unwrap().iter().collect();
+                        let per_row: Vec<usize> = chunk
+                            .selected_indices()
+                            .filter(|&row| pred.evaluate(&chunk, row).unwrap())
+                            .collect();
+                        assert_eq!(
+                            batched, per_row,
+                            "{rows} rows, null at {null_at:?}, every {select_every:?}, edges {edges}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_filter_buffers_hold_one_window_of_a_big_chunk() {
+        let two = FilterExpression::Binary {
+            left: Box::new(age(BinaryFilterOp::Ge, 100)),
+            op: BinaryFilterOp::And,
+            right: Box::new(age(BinaryFilterOp::Ne, 300)),
+        };
+        // The first conjunct keeps every row of the small chunk below, so the
+        // buffers swap there and come to the big chunk sized for 100 rows.
+        let swapped = FilterExpression::Binary {
+            left: Box::new(age(BinaryFilterOp::Ne, 300)),
+            op: BinaryFilterOp::And,
+            right: Box::new(age(BinaryFilterOp::Ge, 100)),
+        };
+        let mut vars = HashMap::new();
+        vars.insert("n".to_string(), 0);
+        let cases = [(None, None), (Some(7), None), (None, Some(1))];
+        for ((null_at, select_every), edges) in
+            cases.into_iter().flat_map(|c| [(c, false), (c, true)])
+        {
+            for expr in [age(BinaryFilterOp::Ge, 100), two.clone(), swapped.clone()] {
+                let store = Arc::new(RowGroupStore::new());
+                let small = windowed_chunk(&store, 100, None, Some(1), edges);
+                let chunk =
+                    windowed_chunk(&store, DEFAULT_CHUNK_SIZE, null_at, select_every, edges);
+                let pred = ExpressionPredicate::new(
+                    expr,
+                    vars.clone(),
+                    store as Arc<dyn GraphStore>,
+                    ReadView::latest(),
+                );
+                // A smaller chunk first, as a scan's last chunk or a sparse
+                // expand gives: its buffers are reused for the big one.
+                pred.evaluate_batch(&small).unwrap();
+                let per_row = chunk
+                    .selected_indices()
+                    .filter(|&row| pred.evaluate(&chunk, row).unwrap())
+                    .count();
+                assert_eq!(pred.evaluate_batch(&chunk).unwrap().len(), per_row);
+                let scratch = pred.batch_scratch.lock();
+                let capacities = scratch
+                    .free_values
+                    .iter()
+                    .map(Vec::capacity)
+                    .chain(scratch.free_rows.iter().map(Vec::capacity))
+                    .chain([
+                        scratch.node_ids.capacity(),
+                        scratch.edge_ids.capacity(),
+                        scratch.selected_rows.capacity(),
+                        scratch.active.capacity(),
+                        scratch.next_active.capacity(),
+                        scratch.row_scratch.capacity(),
+                    ]);
+                // The window the Work per Query baseline was measured with, as
+                // a literal so a wider window fails here, not only there.
+                for capacity in capacities {
+                    assert!(
+                        capacity <= 256,
+                        "a buffer of {capacity} rows, null at {null_at:?}, every {select_every:?}, edges {edges}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

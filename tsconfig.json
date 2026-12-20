@@ -13,13 +13,16 @@
     "skipLibCheck": true,
     "types": ["node"],
     "paths": {
-      // The Node runner has no vitest install of its own: type it with the WASM runner's (the same 5.1 line)
-      "vitest": ["./tests/spec/runners/wasm/node_modules/vitest/dist/index.d.ts"]
+      // The Node runner and the Node binding's tests are typed with the WASM runner's vitest install (the same 5.1 line)
+      "vitest": ["./tests/spec/runners/wasm/node_modules/vitest/dist/index.d.ts"],
+      "vitest/config": ["./tests/spec/runners/wasm/node_modules/vitest/dist/config.d.ts"]
     }
   },
   "include": [
     "datasets/tools/**/*.ts",
     "packages/grafeo-datasets-npm/test/**/*.ts",
-    "tests/spec/runners/node/*.ts"
+    "tests/spec/runners/node/*.ts",
+    "crates/bindings/node/__test__/*.mts",
+    "crates/bindings/node/vitest.config.mts"
   ]
 }

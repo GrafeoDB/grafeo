@@ -29,6 +29,7 @@ def text_of(db, v):
     return value(db, "toString($v)", {"v": v})
 
 
+@pytest.mark.requires("cypher")
 @pytest.mark.parametrize(
     ("expression", "text"),
     [
@@ -41,6 +42,7 @@ def test_a_returned_temporal_passes_back_unchanged(db, expression, text):
     assert text_of(db, value(db, expression)) == text
 
 
+@pytest.mark.requires("cypher")
 def test_a_time_with_nanoseconds_is_a_grafeo_time(db):
     v = value(db, "localtime('12:31:14.645876123')")
     assert isinstance(v, grafeo.Time)
@@ -59,12 +61,14 @@ def test_a_time_with_nanoseconds_is_a_grafeo_time(db):
     assert v != grafeo.Time("12:31:14.645876124")
 
 
+@pytest.mark.requires("cypher")
 def test_an_exact_time_stays_a_python_time(db):
     v = value(db, "localtime('12:31:14.645876')")
     assert type(v) is time
     assert v == time(12, 31, 14, 645876)
 
 
+@pytest.mark.requires("cypher")
 def test_an_aware_datetime_parameter_keeps_its_offset(db):
     plus_one = timezone(timedelta(hours=1))
     v = datetime(1984, 10, 11, 12, 31, 14, 645876, tzinfo=plus_one)
@@ -74,6 +78,7 @@ def test_an_aware_datetime_parameter_keeps_its_offset(db):
     assert back.utcoffset() == timedelta(hours=1)
 
 
+@pytest.mark.requires("cypher")
 def test_a_naive_datetime_parameter_is_utc_as_before(db):
     v = datetime(1984, 10, 11, 12, 31, 14, 645876)
     back = value(db, "$v", {"v": v})
@@ -81,6 +86,7 @@ def test_a_naive_datetime_parameter_is_utc_as_before(db):
     assert back.tzinfo is None
 
 
+@pytest.mark.requires("cypher")
 def test_a_timedelta_parameter_is_a_duration(db):
     assert text_of(db, timedelta(days=1, hours=2, microseconds=5)) == value(
         db, "toString(duration('P1DT2H0.000005S'))"
@@ -90,6 +96,7 @@ def test_a_timedelta_parameter_is_a_duration(db):
     assert text_of(db, timedelta(hours=-1)) == value(db, "toString(duration('PT-1H'))")
 
 
+@pytest.mark.requires("cypher")
 def test_a_date_outside_python_years_is_a_grafeo_date(db):
     v = value(db, "date('9999-12-31') + duration('P1D')")
     assert isinstance(v, grafeo.Date)
@@ -100,6 +107,7 @@ def test_a_date_outside_python_years_is_a_grafeo_date(db):
     assert value(db, "date('2024-02-29')") == date(2024, 2, 29)
 
 
+@pytest.mark.requires("cypher")
 def test_a_zoned_datetime_outside_python_years_is_a_grafeo_zoned_datetime(db):
     expression = "datetime('9999-12-31T23:00:00+01:00') + duration('PT2H')"
     v = value(db, expression)
@@ -107,6 +115,7 @@ def test_a_zoned_datetime_outside_python_years_is_a_grafeo_zoned_datetime(db):
     assert text_of(db, v) == value(db, f"toString({expression})")
 
 
+@pytest.mark.requires("cypher")
 def test_a_timestamp_outside_python_years_is_a_grafeo_timestamp(db):
     expression = "localdatetime('9999-12-31T23:00:00') + duration('PT2H')"
     v = value(db, expression)
@@ -114,6 +123,7 @@ def test_a_timestamp_outside_python_years_is_a_grafeo_timestamp(db):
     assert text_of(db, v) == value(db, f"toString({expression})")
 
 
+@pytest.mark.requires("cypher")
 @pytest.mark.parametrize(
     ("expression", "native"),
     [
@@ -130,6 +140,7 @@ def test_a_duration_a_timedelta_holds_is_a_timedelta(db, expression, native):
     assert text_of(db, v) == value(db, f"toString({expression})")
 
 
+@pytest.mark.requires("cypher")
 @pytest.mark.parametrize(
     "text",
     [
@@ -151,6 +162,7 @@ def test_a_duration_a_timedelta_cannot_hold_is_a_grafeo_duration(db, text):
     )
 
 
+@pytest.mark.requires("cypher")
 def test_a_grafeo_duration_with_months_has_no_native_form(db):
     v = value(db, "duration('P1Y2M10D')")
     assert (v.months, v.days, v.nanos) == (14, 10, 0)
@@ -161,6 +173,7 @@ def test_a_grafeo_duration_with_months_has_no_native_form(db):
 AMSTERDAM_1936 = timezone(timedelta(minutes=19, seconds=32))  # local mean time before 1937
 
 
+@pytest.mark.requires("cypher")
 @pytest.mark.parametrize(
     "v",
     [
@@ -175,12 +188,14 @@ def test_an_offset_that_is_not_whole_minutes_is_refused_with_22009(db, v):
     assert raised.value.gql_status == "22009"
 
 
+@pytest.mark.requires("cypher")
 def test_a_whole_minute_offset_is_kept(db):
     v = time(12, 0, tzinfo=timezone(timedelta(hours=5, minutes=45)))
     assert value(db, "$v", {"v": v}) == v
     assert text_of(db, v) == "12:00+05:45"
 
 
+@pytest.mark.requires("cypher")
 @pytest.mark.parametrize(
     "v",
     [timedelta.max, timedelta.min, timedelta(days=-1, microseconds=1)],
@@ -192,6 +207,7 @@ def test_a_timedelta_at_the_edges_passes_back_unchanged(db, v):
     assert back == v
 
 
+@pytest.mark.requires("cypher")
 def test_the_largest_timedelta_is_the_engine_duration_of_its_parts(db):
     assert text_of(db, timedelta.max) == value(
         db, "toString(duration('P999999999DT23H59M59.999999S'))"
@@ -205,6 +221,7 @@ def test_equal_temporals_hash_alike_whatever_their_offset(db):
     assert len({one, other}) == 1
 
 
+@pytest.mark.requires("cypher")
 def test_a_datetime_in_a_daylight_saving_gap_keeps_the_instant_python_gives_it(db):
     from zoneinfo import ZoneInfo
 
@@ -219,6 +236,7 @@ def test_a_datetime_in_a_daylight_saving_gap_keeps_the_instant_python_gives_it(d
     assert back.utcoffset() == timedelta(hours=1)
 
 
+@pytest.mark.requires("cypher")
 @pytest.mark.parametrize(
     "expression",
     [
@@ -232,6 +250,7 @@ def test_a_value_before_year_1_passes_back_unchanged(db, expression):
     assert text_of(db, v) == value(db, f"toString({expression})")
 
 
+@pytest.mark.requires("cypher")
 def test_a_negative_sub_microsecond_duration_is_a_grafeo_duration(db):
     v = value(db, "duration('PT-0.000000001S')")
     assert isinstance(v, grafeo.Duration)

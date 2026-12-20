@@ -223,7 +223,7 @@ The `validate_shacl()` method returns a report with these fields:
     report = db.validate_shacl("http://ex.org/shapes")
 
     # Top-level fields
-    report["conforms"]       # bool: True if no violations
+    report["conforms"]       # bool: True if validation gave no result
     report["results_text"]   # str: Human-readable summary
 
     # Individual results
@@ -251,10 +251,10 @@ Each shape can specify a severity level via `sh:severity`:
 | Level | IRI | Meaning |
 |-------|-----|---------|
 | Violation | `sh:Violation` | A constraint was violated (default) |
-| Warning | `sh:Warning` | Advisory, does not cause `conforms` to be `false` |
-| Info | `sh:Info` | Informational, does not cause `conforms` to be `false` |
+| Warning | `sh:Warning` | Advisory; still causes `conforms` to be `false` |
+| Info | `sh:Info` | Informational; still causes `conforms` to be `false` |
 
-Only `Violation`-level results cause `conforms` to be `false`.
+As SHACL 1.0 defines it, `conforms` is `true` only when validation gives no result at all, whatever its severity, and a value node conforms to a shape (for `sh:node`, `sh:not`, `sh:and`, `sh:or`, `sh:xone` and qualified value shapes) only when validating it gives no result. To accept warnings and infos, check `results` for a `Violation` instead of reading `conforms`.
 
 ## Target Declarations
 

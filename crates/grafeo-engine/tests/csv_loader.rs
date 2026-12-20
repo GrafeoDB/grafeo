@@ -12,7 +12,11 @@
 //!   missing end (an error naming the value, or skipped), edge properties;
 //! - a repeated `UNIQUE` key; one bad row loads nothing (one transaction),
 //!   also inside a session's transaction that rolls back;
-//! - the report: rows, created, skipped.
+//! - the report: rows, created, skipped;
+//! - chunks (#450): row counts either side of one and two chunks, a bad last
+//!   chunk that loads nothing (direct, in a session's transaction, through
+//!   `CALL`), a quoted line break at a chunk's end, an end claimed again in a
+//!   later chunk, and a crash between two chunks.
 //!
 //! The files are written by the test into its own temporary directory.
 //!
@@ -22,12 +26,13 @@
 
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use grafeo_common::types::Value;
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::loader::{
-    Column, ColumnKind, EdgeLoad, EndKey, LoadReport, MissingEnd, NodeLoad,
+    Column, ColumnKind, EdgeLoad, EndKey, LOAD_CHUNK_ROWS, LoadReport, MissingEnd, NodeLoad,
 };
 
 /// A file named `name` with `content`, in `dir`.
@@ -574,5 +579,364 @@ fn the_procedures_in_gql_and_cypher() {
             3,
             "{language}"
         );
+    }
+}
+
+// --- Chunks (#450) ---------------------------------------------------------------
+
+const CHUNK: usize = LOAD_CHUNK_ROWS;
+
+/// Row counts around the chunk size: none, one, and either side of one and
+/// of two chunks.
+const AROUND_CHUNKS: [usize; 6] = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK + 1];
+
+/// The people the edge files link.
+const ENDS: usize = 100;
+
+/// A people file of `n` rows, ids `0..n`; `last_id` replaces the last id.
+fn people_file(dir: &Path, n: usize, last_id: Option<usize>) -> PathBuf {
+    let mut text = String::from("id,name\n");
+    for i in 0..n {
+        let id = if i + 1 == n { last_id.unwrap_or(i) } else { i };
+        writeln!(text, "{id},Person {i}").unwrap();
+    }
+    file(dir, "people.csv", &text)
+}
+
+/// An edge file of `n` rows over the people `0..ENDS`: row `i` links
+/// `i % ENDS` to `(7 i + 1) % ENDS`, with `w = i`; `last_dst` replaces the
+/// last row's target.
+fn links_file(dir: &Path, n: usize, last_dst: Option<usize>) -> PathBuf {
+    let mut text = String::from("src,dst,w\n");
+    for i in 0..n {
+        let dst = match last_dst {
+            Some(dst) if i + 1 == n => dst,
+            _ => (7 * i + 1) % ENDS,
+        };
+        writeln!(text, "{},{dst},{i}", i % ENDS).unwrap();
+    }
+    file(dir, "links.csv", &text)
+}
+
+fn people_load() -> NodeLoad {
+    nodes(
+        &["Person"],
+        Some("id"),
+        vec![
+            column("id", ColumnKind::Int64),
+            column("name", ColumnKind::String),
+        ],
+    )
+}
+
+fn links_load() -> EdgeLoad {
+    edges(
+        "LINKS",
+        end("Person", "id", "src"),
+        end("Person", "id", "dst"),
+        vec![
+            column("src", ColumnKind::Int64),
+            column("dst", ColumnKind::Int64),
+            column("w", ColumnKind::Int64),
+        ],
+    )
+}
+
+/// The sum of `0..n`, as the database returns it.
+fn triangle(n: usize) -> Value {
+    Value::Int64(i64::try_from(n * n.saturating_sub(1) / 2).unwrap())
+}
+
+fn int(n: usize) -> Value {
+    Value::Int64(i64::try_from(n).unwrap())
+}
+
+/// Runs `load` on an in-memory database and on a file database, then `check`
+/// on each, the file database also after a reopen.
+fn in_each_mode(load: impl Fn(&GrafeoDB), check: impl Fn(&GrafeoDB, &str)) {
+    let db = GrafeoDB::new_in_memory();
+    load(&db);
+    check(&db, "in memory");
+    #[cfg(all(feature = "grafeo-file", feature = "wal"))]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loaded.grafeo");
+        let db = GrafeoDB::open(&path).unwrap();
+        load(&db);
+        check(&db, "in a file");
+        db.close().unwrap();
+        let db = GrafeoDB::open(&path).unwrap();
+        check(&db, "reopened");
+        db.close().unwrap();
+    }
+}
+
+/// Every row loads once whatever its chunk: the count, the distinct keys and
+/// their sum, either side of one and of two chunks.
+#[test]
+fn nodes_either_side_of_a_chunk() {
+    for n in AROUND_CHUNKS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = people_file(dir.path(), n, None);
+        in_each_mode(
+            |db| {
+                assert_eq!(
+                    db.load_nodes_csv(&path, &people_load()).unwrap(),
+                    report(n as u64, n as u64, 0),
+                    "{n} rows"
+                );
+            },
+            |db, mode| {
+                assert_eq!(
+                    rows(
+                        db,
+                        "MATCH (p:Person) RETURN count(p), count(DISTINCT p.id), coalesce(sum(p.id), 0)"
+                    ),
+                    [[int(n), int(n), triangle(n)]],
+                    "{n} rows, {mode}"
+                );
+            },
+        );
+    }
+}
+
+/// Every edge loads once whatever its chunk, between the ends its row names.
+#[test]
+fn edges_either_side_of_a_chunk() {
+    for n in AROUND_CHUNKS {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people_file(dir.path(), ENDS, None);
+        let links = links_file(dir.path(), n, None);
+        in_each_mode(
+            |db| {
+                db.load_nodes_csv(&people, &people_load()).unwrap();
+                assert_eq!(
+                    db.load_edges_csv(&links, &links_load()).unwrap(),
+                    report(n as u64, n as u64, 0),
+                    "{n} rows"
+                );
+            },
+            |db, mode| {
+                assert_eq!(
+                    rows(
+                        db,
+                        "MATCH (a:Person)-[r:LINKS]->(b:Person) \
+                         RETURN count(r), count(CASE WHEN a.id = r.w % 100 AND b.id = (7 * r.w + 1) % 100 THEN 1 END), \
+                         coalesce(sum(r.w), 0)"
+                    ),
+                    [[int(n), int(n), triangle(n)]],
+                    "{n} rows, {mode}"
+                );
+            },
+        );
+    }
+}
+
+/// A load whose last chunk fails, after earlier chunks were written, leaves
+/// nothing of the load: as a direct call, through `CALL`, and in a session's
+/// transaction, where the statement before it stays and the transaction
+/// commits. Nodes fail on a key the first chunk holds, edges on an end no
+/// node has.
+#[test]
+fn a_bad_last_chunk_loads_nothing() {
+    let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    for edge_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        // The edges link people loaded first; the people file repeats id 0.
+        let (people, path, call) = if edge_file {
+            let people = people_file(dir.path(), ENDS, None);
+            let path = links_file(dir.path(), 2 * CHUNK + 1, Some(777));
+            let call = format!(
+                "CALL grafeo.load_edges_csv({{path: '{}', type: 'LINKS', \
+                 source: {{label: 'Person', property: 'id', column: 'src'}}, \
+                 target: {{label: 'Person', property: 'id', column: 'dst'}}, \
+                 types: {{src: 'Int64', dst: 'Int64', w: 'Int64'}}}}) YIELD rows RETURN rows",
+                slash(&path)
+            );
+            (Some(people), path, call)
+        } else {
+            let path = people_file(dir.path(), CHUNK + 1, Some(0));
+            let call = format!(
+                "CALL grafeo.load_nodes_csv({{path: '{}', labels: ['Person'], key: 'id', \
+                 types: {{id: 'Int64'}}}}) YIELD rows RETURN rows",
+                slash(&path)
+            );
+            (None, path, call)
+        };
+        let load = |db: &GrafeoDB| {
+            if edge_file {
+                db.load_edges_csv(&path, &links_load()).map(|_| ())
+            } else {
+                db.load_nodes_csv(&path, &people_load()).map(|_| ())
+            }
+        };
+        in_each_mode(
+            |db| {
+                if let Some(people) = &people {
+                    db.load_nodes_csv(people, &people_load()).unwrap();
+                }
+                load(db).expect_err("the direct load");
+                db.execute(&call).expect_err("the procedure");
+                let mut session = db.session();
+                session.begin_transaction().unwrap();
+                session.execute("INSERT (:Marker)").unwrap();
+                let failed = if edge_file {
+                    session.load_edges_csv(&path, &links_load()).map(|_| ())
+                } else {
+                    session.load_nodes_csv(&path, &people_load()).map(|_| ())
+                };
+                failed.expect_err("the load in the transaction");
+                session.execute("INSERT (:Marker)").unwrap();
+                session.commit().unwrap();
+            },
+            |db, mode| {
+                let loaded_people = if edge_file { ENDS } else { 0 };
+                assert_eq!(
+                    rows(
+                        db,
+                        "MATCH (n) RETURN count(CASE WHEN n:Marker THEN 1 END), \
+                         count(CASE WHEN n:Person THEN 1 END)"
+                    ),
+                    [[int(2), int(loaded_people)]],
+                    "edges {edge_file}, {mode}"
+                );
+                assert_eq!(
+                    count(db, "MATCH ()-[r]->() RETURN count(r)"),
+                    0,
+                    "edges {edge_file}, {mode}"
+                );
+            },
+        );
+    }
+}
+
+/// A chunk that ends on a record whose quoted field holds a line break: the
+/// break stays in the value and the next chunk starts at the next record.
+#[test]
+fn a_quoted_line_break_at_the_end_of_a_chunk() {
+    let mut text = String::from("id,name\n");
+    for i in 0..=CHUNK {
+        if i + 1 == CHUNK {
+            writeln!(text, "{i},\"Butch\nCoolidge\"").unwrap();
+        } else {
+            writeln!(text, "{i},Person {i}").unwrap();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(dir.path(), "people.csv", &text);
+    let db = GrafeoDB::new_in_memory();
+    let n = CHUNK as u64 + 1;
+    assert_eq!(
+        db.load_nodes_csv(&path, &people_load()).unwrap(),
+        report(n, n, 0)
+    );
+    assert_eq!(
+        rows(
+            &db,
+            &format!(
+                "MATCH (p:Person) WHERE p.id >= {} RETURN p.id, p.name ORDER BY p.id",
+                CHUNK - 1
+            )
+        ),
+        [
+            [int(CHUNK - 1), Value::from("Butch\nCoolidge")],
+            [int(CHUNK), Value::from(format!("Person {CHUNK}").as_str())],
+        ]
+    );
+}
+
+/// An end that a later chunk claims again adds nothing to the transaction's
+/// conflict sets: one chunk and three chunks over the same ends leave them
+/// the same size.
+#[test]
+fn an_end_claimed_again_in_a_later_chunk_adds_nothing() {
+    let sets_after = |n: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people_file(dir.path(), ENDS, None);
+        let links = links_file(dir.path(), n, None);
+        let db = GrafeoDB::new_in_memory();
+        db.load_nodes_csv(&people, &people_load()).unwrap();
+        let mut session = db.session();
+        session.begin_transaction().unwrap();
+        session.load_edges_csv(&links, &links_load()).unwrap();
+        let bytes = db.memory_usage().mvcc.transaction_sets_bytes;
+        session.rollback().unwrap();
+        bytes
+    };
+    let one = sets_after(CHUNK - 1);
+    assert!(one > 0, "the ends are claimed");
+    assert_eq!(sets_after(2 * CHUNK + 1), one);
+}
+
+/// A process that stops between two chunks of a load leaves nothing of it
+/// after the reopen.
+#[cfg(all(
+    feature = "grafeo-file",
+    feature = "wal",
+    feature = "testing-crash-injection"
+))]
+mod a_stop_between_chunks {
+    use std::panic::AssertUnwindSafe;
+    use std::path::PathBuf;
+
+    use grafeo_common::testing::child_process;
+    use grafeo_common::testing::crash::{at_each_point, with_crash_at};
+    use grafeo_engine::GrafeoDB;
+
+    use super::{CHUNK, ENDS, count, links_file, links_load, people_file, people_load};
+
+    const DIR_VAR: &str = "GRAFEO_CSV_CHUNK_CRASH_DIR";
+    const STOPPED: i32 = 3;
+    const LOADED: i32 = 4;
+
+    /// Run only by the parent below: loads the edges and leaves the process
+    /// after the first chunk's write, so no database is dropped.
+    #[test]
+    fn chunk_crash_child() {
+        let Some(dir) = std::env::var_os(DIR_VAR) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let db = GrafeoDB::open(dir.join("loaded.grafeo")).unwrap();
+        let links = dir.join("links.csv");
+        let _hook = at_each_point(|point| {
+            if point == "load:after_chunk" {
+                std::process::exit(STOPPED);
+            }
+        });
+        let db = AssertUnwindSafe(&db);
+        let _ = with_crash_at(u64::MAX, move || db.load_edges_csv(&links, &links_load()));
+        std::process::exit(LOADED);
+    }
+
+    #[test]
+    fn a_stop_between_chunks_leaves_nothing_of_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loaded.grafeo");
+        let people = people_file(dir.path(), ENDS, None);
+        links_file(dir.path(), 2 * CHUNK + 1, None);
+        let db = GrafeoDB::open(&path).unwrap();
+        db.load_nodes_csv(&people, &people_load()).unwrap();
+        let wal = db.wal().unwrap().dir().to_path_buf();
+        db.close().unwrap();
+
+        let output = child_process::output(
+            grafeo_common::child_test!("chunk_crash_child").env(DIR_VAR, dir.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(STOPPED),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(wal.exists(), "the stopped process left its log");
+        let db = GrafeoDB::open(&path).unwrap();
+        assert_eq!(
+            count(&db, "MATCH (p:Person) RETURN count(p)"),
+            i64::try_from(ENDS).unwrap()
+        );
+        assert_eq!(count(&db, "MATCH ()-[r]->() RETURN count(r)"), 0);
+        db.close().unwrap();
     }
 }

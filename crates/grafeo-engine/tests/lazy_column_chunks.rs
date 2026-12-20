@@ -820,7 +820,7 @@ fn assert_range_scans_load_only_what_they_overlap(key: &str, value_of: impl Fn(i
 fn a_range_scan_loads_only_the_chunks_it_overlaps() {
     xfail(
         "lazy column chunks: a range scan loads only the chunks it overlaps (#713, eviction)",
-        "fix in 0.6.4",
+        "fix in 0.6.5",
         || {
             #[expect(clippy::cast_precision_loss, reason = "city ids stay far below 2^52")]
             assert_range_scans_load_only_what_they_overlap("pop", |city| {
@@ -837,7 +837,7 @@ fn a_range_scan_loads_only_the_chunks_it_overlaps() {
 fn a_range_scan_over_integers_loads_only_the_chunks_it_overlaps() {
     xfail(
         "lazy column chunks: a range scan over integers loads only the chunks it overlaps (#713, eviction)",
-        "fix in 0.6.4",
+        "fix in 0.6.5",
         || assert_range_scans_load_only_what_they_overlap("id", |city| city.to_string()),
     );
 }
@@ -1028,20 +1028,26 @@ fn a_writes_loads_are_its_ops_parts_and_the_ruled_superset() {
             row(65_560, 2.5, "city 65560", false),
         ]
     );
-    // The store's write of a vector-indexed key reports a commit and leaves the row without the
-    // value, with every part in memory too: not the lazy open's.
-    xfail(
-        "a store write of a vector-indexed key reads back",
-        "fix in 0.6.4",
-        || {
-            assert_eq!(
-                db.execute("MATCH (c:City {id: 20}) RETURN c.vec AS vec")
-                    .unwrap()
-                    .rows(),
-                [vec![vector()]]
-            );
-        },
+    // A store write is seen by the database's reads after its next commit (`store()`'s doc): the
+    // commit goes to a graph of its own, then the row and the vector index hold the value.
+    db.execute("CREATE GRAPH IF NOT EXISTS settle").unwrap();
+    db.execute("USE settle INSERT (:Tick)").unwrap();
+    assert_eq!(
+        db.execute("MATCH (c:City {id: 20}) RETURN c.vec AS vec")
+            .unwrap()
+            .rows(),
+        [vec![vector()]],
+        "a store write of a vector-indexed key reads back after the next commit"
     );
+    let searched = db
+        .vector_search("City", "vec", &[20.0, 1.0], 1, None, None)
+        .unwrap();
+    assert_eq!(
+        searched.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [ids[&20]],
+        "a vector search finds the store-written vector after the next commit"
+    );
+    assert!(searched[0].1.abs() < 1e-6, "at distance 0: {searched:?}");
     drop(store);
     db.close().unwrap();
 }
@@ -1063,7 +1069,7 @@ fn reads_under_a_small_limit_answer_as_in_memory() {
     // the next statement's admission refuses with S001 past the limit.
     xfail(
         "lazy column chunks: reads under a small limit answer as in memory, each round fetching again (#713, the limit for loads)",
-        "fix in 0.6.4",
+        "fix in 0.6.5",
         || {
             let dir = tempfile::tempdir().unwrap();
             let fixture = fixture(dir.path());

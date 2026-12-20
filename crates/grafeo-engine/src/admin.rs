@@ -529,13 +529,15 @@ pub enum OpenWarning {
         /// The memory limit in force, in bytes.
         budget: u64,
     },
-    /// The database holds `used` bytes, past its memory limit of `limit`:
-    /// reads work, and writes that need memory fail with `GRAFEO-S001`
-    /// until the limit is raised. An open never refuses; it counts what it
-    /// holds once done (a replayed WAL, a file it read whole), not what it
-    /// left in the file.
+    /// The database's data takes `used` bytes, past its memory limit of
+    /// `limit`: what it holds once open (a replayed WAL, a file it read
+    /// whole) and the parts its file still holds on disk, which the reads
+    /// that need them load and keep until close. Once memory reaches the
+    /// limit, statements that need memory fail with `GRAFEO-S001` until the
+    /// limit is raised. An open never refuses for memory.
     OverMemoryLimit {
-        /// The bytes the database holds after the open.
+        /// The bytes the database holds after the open, and those its
+        /// file's parts on disk take.
         used: u64,
         /// The memory limit, in bytes.
         limit: u64,
@@ -604,9 +606,10 @@ impl std::fmt::Display for OpenWarning {
             ),
             Self::OverMemoryLimit { used, limit } => write!(
                 f,
-                "the database holds {used} bytes, past its memory limit of {limit}: reads work, \
-                 writes that need memory fail with GRAFEO-S001 until Config::with_memory_limit \
-                 is raised"
+                "the database's data takes {used} bytes, past its memory limit of {limit}: what \
+                 reads load stays in memory until close, and once memory reaches the limit, \
+                 statements that need memory fail with GRAFEO-S001 until \
+                 Config::with_memory_limit is raised"
             ),
             Self::DeletedEdgesLeftOut {
                 edges,

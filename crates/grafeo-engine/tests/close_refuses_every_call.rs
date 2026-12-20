@@ -144,6 +144,7 @@ fn getters_answer_nothing_after_close() {
 
     assert_closed(db.node_count(), "node_count()");
     assert_closed(db.edge_count(), "edge_count()");
+    assert_closed(db.plan_cache_stats(), "plan_cache_stats()");
     assert_eq!(db.list_graphs(), Vec::<String>::new(), "list_graphs()");
     assert!(db.list_indexes().is_empty(), "list_indexes()");
     assert_eq!(db.memory_usage().total_bytes, 0, "memory_usage()");

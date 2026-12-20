@@ -77,7 +77,7 @@ use super::{BitPackedInts, BitVector, DictionaryBuilder, DictionaryEncoding};
 // Point views read one row of an encoded chunk: only the row-group store
 // reads them.
 mod point;
-pub(crate) use point::{DictView, LazyPointView, PointView, bits_among};
+pub(crate) use point::{DictCursor, DictView, LazyPointView, PointView, bits_among};
 
 /// The most bytes of each bound of a [`StringZoneMap`]: longer strings are
 /// cut to this many.

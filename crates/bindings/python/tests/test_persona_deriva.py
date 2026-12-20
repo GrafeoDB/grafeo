@@ -134,7 +134,9 @@ SELECTORS = [
 ]
 
 
-@pytest.mark.parametrize("language", ["gql", "cypher"])
+@pytest.mark.parametrize(
+    "language", ["gql", pytest.param("cypher", marks=pytest.mark.requires("cypher"))]
+)
 @pytest.mark.parametrize(
     ("name", "selector", "union", "reference"), SELECTORS, ids=[s[0] for s in SELECTORS]
 )

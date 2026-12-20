@@ -46,14 +46,80 @@ fn values_step(count: usize, bytes: usize) -> usize {
         .clamp(1, MOST_VALUES_PER_START)
 }
 
-/// How many of a dictionary's `entry_count` entries share one recorded start, by the rule of
-/// [`values_step`]: the entries are what `body` (the bytes after the entry count) holds before
-/// the code count and the `count` codes.
-fn dict_step(entry_count: usize, count: usize, body: usize) -> usize {
+/// The share of its whole chunk, a 64th (about 1.6%), up to which a dictionary keeps a start for
+/// every entry (see [`dict_step`]).
+const DICT_STARTS_SHARE: usize = 64;
+
+/// How many of a dictionary's `entry_count` entries share one recorded start: the fewest, a
+/// power of two, whose starts take about a [`DICT_STARTS_SHARE`]th of the whole `chunk` at most,
+/// codes included (the start of a last, shorter stretch can go one over), and never more than
+/// the rule of [`values_step`] gives the entries (what `body`, the bytes after the entry count,
+/// holds before the code count and the `count` codes). So a dictionary of few entries over many
+/// rows keeps a start for every entry and a read steps over none, and one just past that bound
+/// keeps a start for every other entry.
+fn dict_step(entry_count: usize, count: usize, body: usize, chunk: usize) -> usize {
+    let starts = entry_count
+        .saturating_mul(std::mem::size_of::<usize>())
+        .saturating_mul(DICT_STARTS_SHARE);
     values_step(
         entry_count,
         body.saturating_sub(count.saturating_mul(4).saturating_add(4)),
     )
+    .min(starts.div_ceil(chunk.max(1)).next_power_of_two())
+}
+
+/// The dictionary entry `skip` entries after the one that starts at `start` in `data` (each
+/// entry its u32 length, then its UTF-8): where it starts, and its UTF-8 bytes. One walk over the
+/// slice, each length read in place.
+fn dict_entry(data: &[u8], start: usize, skip: usize) -> Option<(usize, &[u8])> {
+    let mut rest = data.get(start..)?;
+    for _ in 0..skip {
+        let (length, after) = rest.split_first_chunk::<4>()?;
+        rest = after.get(u32::from_le_bytes(*length) as usize..)?;
+    }
+    #[cfg(test)]
+    ENTRIES_SKIPPED.with(|skipped| skipped.set(skipped.get() + skip));
+    let at = data.len() - rest.len();
+    let (length, after) = rest.split_first_chunk::<4>()?;
+    Some((at, after.get(..u32::from_le_bytes(*length) as usize)?))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many dictionary entries reads stepped over on this thread, for the tests of a
+    /// batch's walk.
+    static ENTRIES_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where a batch read is in one chunk's dictionary ([`PointView::get_in`]): the last entry it
+/// built, so a code at or after that one walks on from there and not from the start of its
+/// stretch, and the texts it built by code while the batch asks more rows than the dictionary
+/// has entries. It lives as long as its batch, and what it keeps goes with it.
+#[derive(Debug, Default)]
+pub(crate) struct DictCursor {
+    /// The code of the last entry built, where that entry starts and where the next one does.
+    last: Option<(usize, usize, usize)>,
+    /// The texts built, by code, each with the chunk it was built for.
+    texts: Vec<(u64, Option<ArcStr>)>,
+    /// The chunk read, counted over the batch: a text kept for another one is never read.
+    chunk: u64,
+    /// Whether this chunk's texts are kept.
+    keep: bool,
+}
+
+impl DictCursor {
+    /// Starts on `view`, a chunk of a batch that asks `rows` rows. Its texts are kept by code
+    /// only when its dictionary has fewer entries than that, so a batch keeps at most one text
+    /// per row it asks.
+    pub(crate) fn start(&mut self, view: &PointView, rows: usize) {
+        self.last = None;
+        self.chunk += 1;
+        let entry_count = view.dict_entry_count().unwrap_or(usize::MAX);
+        self.keep = entry_count < rows;
+        if self.keep && self.texts.len() < entry_count {
+            self.texts.resize(entry_count, (0, None));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -229,7 +295,12 @@ fn index_heap_bytes_of(data: &Bytes, codec: u8, row_count: u32) -> Result<usize>
     let starts = match header.codec {
         ChunkCodec::Dict => {
             let entries = read_u32(data, &mut pos).map_err(|error| corrupt(at, error))? as usize;
-            entries.div_ceil(dict_step(entries, count, data.len().saturating_sub(pos)))
+            entries.div_ceil(dict_step(
+                entries,
+                count,
+                data.len().saturating_sub(pos),
+                data.len(),
+            ))
         }
         ChunkCodec::Values => {
             // The values follow their u32 count.
@@ -240,46 +311,87 @@ fn index_heap_bytes_of(data: &Bytes, codec: u8, row_count: u32) -> Result<usize>
     Ok(ranks + starts * std::mem::size_of::<usize>())
 }
 
-/// A chunk's [`PointView`], built at its first read, so an open or a load walks no chunk for it.
-/// What the view holds once built is known from the start, so the account counts the same before
-/// and after a read builds it.
+/// A chunk's [`PointView`]. A dense chunk of fixed-size values builds it at its load, where it
+/// reads the header and shares the body; a dictionary, a body of encoded values or a sparse chunk
+/// builds it at its first read, so an open or a load walks none of their entries or presence
+/// words. What a view holds once built is known from the start, so the account counts the same
+/// before and after a read builds it.
 #[derive(Debug)]
-pub(crate) struct LazyPointView {
-    view: OnceLock<PointView>,
-    /// [`PointView::index_heap_bytes`] of the view to come.
-    index_bytes: usize,
+pub(crate) enum LazyPointView {
+    /// Built at the load: a read finds it without a check.
+    Built(PointView),
+    /// Built at the first read.
+    Lazy {
+        view: OnceLock<PointView>,
+        /// [`PointView::index_heap_bytes`] of the view to come.
+        index_bytes: usize,
+    },
 }
 
 impl LazyPointView {
-    /// The view to come of `data`, a chunk its load or its encoder checked.
+    /// The view of `data`, a chunk its load or its encoder checked: built now for a dense chunk
+    /// of fixed-size values, to come for the others.
     ///
     /// # Errors
     ///
     /// Returns corruption when the counts of the layout cannot be read.
     pub(crate) fn new(data: &Bytes, codec: u8, row_count: u32) -> Result<Self> {
-        Ok(Self {
-            view: OnceLock::new(),
-            index_bytes: index_heap_bytes_of(data, codec, row_count)?,
+        let header = checked_header(data, codec, row_count)?;
+        let fixed_size = matches!(
+            header.codec,
+            ChunkCodec::BitPacked
+                | ChunkCodec::Bitmap
+                | ChunkCodec::Float64
+                | ChunkCodec::RawI64
+                | ChunkCodec::Decimal64
+                | ChunkCodec::Float32Vector
+        );
+        Ok(if fixed_size && !header.sparse {
+            Self::Built(PointView::from_validated(data, codec, row_count)?)
+        } else {
+            Self::Lazy {
+                view: OnceLock::new(),
+                index_bytes: index_heap_bytes_of(data, codec, row_count)?,
+            }
         })
+    }
+
+    /// [`heap_bytes`](Self::heap_bytes) of the view of `data` (a checked chunk), read from the
+    /// counts of its layout, with no view built.
+    ///
+    /// # Errors
+    ///
+    /// Returns corruption when the counts of the layout cannot be read.
+    pub(crate) fn heap_bytes_of(data: &Bytes, codec: u8, row_count: u32) -> Result<usize> {
+        Ok(std::mem::size_of::<Self>() + index_heap_bytes_of(data, codec, row_count)?)
     }
 
     /// The heap bytes it holds with its view, built or not, besides the bytes the view shares.
     pub(crate) fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.index_bytes
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Built(view) => view.index_heap_bytes(),
+                Self::Lazy { index_bytes, .. } => *index_bytes,
+            }
     }
 
-    /// The view of `data`, the bytes it was made for, built at the first call.
+    /// The view of `data`, the bytes it was made for, built at the first call if the load did
+    /// not build it.
     ///
     /// # Panics
     ///
     /// When the bytes build no view, which a chunk its load decoded or its encoder wrote does.
+    #[inline]
     pub(crate) fn get(&self, data: &Bytes, codec: u8, row_count: u32) -> &PointView {
-        self.view.get_or_init(|| {
-            let view = PointView::from_validated(data, codec, row_count)
-                .expect("a chunk its load or its encoder checked builds a point view");
-            debug_assert_eq!(view.index_heap_bytes(), self.index_bytes);
-            view
-        })
+        match self {
+            Self::Built(view) => view,
+            Self::Lazy { view, index_bytes } => view.get_or_init(|| {
+                let view = PointView::from_validated(data, codec, row_count)
+                    .expect("a chunk its load or its encoder checked builds a point view");
+                debug_assert_eq!(view.index_heap_bytes(), *index_bytes);
+                view
+            }),
+        }
     }
 }
 
@@ -416,7 +528,12 @@ impl PointView {
             ChunkCodec::Dict => {
                 let bad = |error: &'static str| corrupt(at, error);
                 let entry_count = read_u32(data, &mut pos).map_err(bad)? as usize;
-                let step = dict_step(entry_count, count, data.len().saturating_sub(pos));
+                let step = dict_step(
+                    entry_count,
+                    count,
+                    data.len().saturating_sub(pos),
+                    data.len(),
+                );
                 // Every entry takes at least its 4-byte length.
                 let mut entries = Vec::with_capacity(
                     entry_count
@@ -574,14 +691,10 @@ impl PointView {
                 codes,
             } => {
                 let code = u32::from_le_bytes(*codes.as_chunks::<4>().0.get(index)?) as usize;
-                let mut pos = *entries.get(code / step)?;
-                for _ in 0..code % step {
-                    let length = read_u32(data, &mut pos).ok()? as usize;
-                    pos = end_of(data, pos, length)?;
-                }
-                let length = read_u32(data, &mut pos).ok()? as usize;
-                let entry = std::str::from_utf8(data.get(pos..end_of(data, pos, length)?)?).ok()?;
-                Some(Value::String(ArcStr::from(entry)))
+                let (_, entry) = dict_entry(data, *entries.get(code / step)?, code % step)?;
+                Some(Value::String(ArcStr::from(
+                    std::str::from_utf8(entry).ok()?,
+                )))
             }
             Body::Values {
                 data, starts, step, ..
@@ -600,6 +713,61 @@ impl PointView {
                 decode_value(data, &mut pos).ok()
             }
         }
+    }
+
+    /// [`get`](Self::get) for a batch that reads this chunk's rows one after the other, with
+    /// `cursor` started on this view: a dictionary's code at or after the last one built walks on
+    /// from there, and a text kept for its code is shared, not built again. Another body reads as
+    /// `get` does.
+    #[inline]
+    pub(crate) fn get_in(&self, row: u32, cursor: &mut DictCursor) -> Option<Value> {
+        let Body::Dict {
+            data,
+            entries,
+            step,
+            codes,
+        } = &self.body
+        else {
+            return self.get(row);
+        };
+        let index = self.index_of(row)?;
+        let code = u32::from_le_bytes(*codes.as_chunks::<4>().0.get(index)?) as usize;
+        if cursor.keep
+            && let Some((chunk, Some(text))) = cursor.texts.get(code)
+            && *chunk == cursor.chunk
+        {
+            return Some(Value::String(text.clone()));
+        }
+        let (start, skip) = match cursor.last {
+            Some((last, start, _)) if code == last => (start, 0),
+            // From the entry after the last one when that is no farther than its stretch's start.
+            Some((last, _, next)) if code > last && code - last - 1 <= code % step => {
+                (next, code - last - 1)
+            }
+            _ => (*entries.get(code / step)?, code % step),
+        };
+        let (start, entry) = dict_entry(data, start, skip)?;
+        cursor.last = Some((code, start, start + 4 + entry.len()));
+        let text = ArcStr::from(std::str::from_utf8(entry).ok()?);
+        if cursor.keep
+            && let Some(slot) = cursor.texts.get_mut(code)
+        {
+            *slot = (cursor.chunk, Some(text.clone()));
+        }
+        Some(Value::String(text))
+    }
+
+    /// How many entries its dictionary has; `None` for another body. The build records the
+    /// first entry's start right after the count, so the count is the u32 before it.
+    fn dict_entry_count(&self) -> Option<usize> {
+        let Body::Dict { data, entries, .. } = &self.body else {
+            return None;
+        };
+        let Some(&first) = entries.first() else {
+            return Some(0);
+        };
+        let count = data.get(first.checked_sub(4)?..first)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*count) as usize)
     }
 
     /// Finds the rows of `scope` (by the word of rows) holding one of `integers` or of the bits
@@ -937,6 +1105,118 @@ mod tests {
         parity(1_025, &values, None);
     }
 
+    /// A dense chunk of fixed-size values builds its view at load, so its first read builds
+    /// nothing; a dictionary, values of several kinds and sparse chunks wait for their first
+    /// read, so a load walks no entry. Built at load or not, the view reads every row as one
+    /// built at its read does, and counts the same heap before and after that read.
+    #[test]
+    fn dense_fixed_size_chunks_build_their_view_at_load() {
+        let all = |rows: u32, value: &dyn Fn(u32) -> Value| rows_of(rows, |_| true, value);
+        let every_third =
+            |rows: u32, value: &dyn Fn(u32) -> Value| rows_of(rows, |row| row % 3 == 0, value);
+        let decimal = |row: u32| Value::Decimal(Decimal::new(i128::from(row) * 7, 2).unwrap());
+        let names = ["Gilfoyle", "Dinesh", "Jared"];
+        let cases: [(&str, u32, Vec<(u32, Value)>, ChunkCodec, bool); 10] = [
+            (
+                "packed",
+                300,
+                all(300, &|row| Value::Int64(i64::from(row))),
+                ChunkCodec::BitPacked,
+                true,
+            ),
+            (
+                "raw",
+                2,
+                vec![(0, Value::Int64(i64::MIN)), (1, Value::Int64(i64::MAX))],
+                ChunkCodec::RawI64,
+                true,
+            ),
+            (
+                "float",
+                300,
+                all(300, &|row| Value::Float64(f64::from(row) / 3.0)),
+                ChunkCodec::Float64,
+                true,
+            ),
+            (
+                "bool",
+                300,
+                all(300, &|row| Value::Bool(row % 5 == 0)),
+                ChunkCodec::Bitmap,
+                true,
+            ),
+            (
+                "decimal",
+                300,
+                all(300, &decimal),
+                ChunkCodec::Decimal64,
+                true,
+            ),
+            (
+                "vector",
+                300,
+                all(300, &|row| {
+                    vector(&[f32::from(u16::try_from(row).unwrap()), -1.0])
+                }),
+                ChunkCodec::Float32Vector,
+                true,
+            ),
+            (
+                "dict",
+                300,
+                all(300, &|row| Value::from(names[row as usize % 3])),
+                ChunkCodec::Dict,
+                false,
+            ),
+            (
+                "values",
+                300,
+                all(300, &|row| {
+                    if row % 2 == 0 {
+                        Value::Int64(i64::from(row))
+                    } else {
+                        Value::from(format!("Hooli {row}").as_str())
+                    }
+                }),
+                ChunkCodec::Values,
+                false,
+            ),
+            (
+                "sparse packed",
+                300,
+                every_third(300, &|row| Value::Int64(i64::from(row))),
+                ChunkCodec::BitPacked,
+                false,
+            ),
+            (
+                "sparse float",
+                300,
+                every_third(300, &|row| Value::Float64(f64::from(row))),
+                ChunkCodec::Float64,
+                false,
+            ),
+        ];
+        for (name, rows, values, codec, at_load) in cases {
+            let (chosen, encoded) = encode_column_chunk(rows, &values, None).unwrap();
+            assert_eq!(chosen, codec, "{name}");
+            let data = Bytes::from(encoded);
+            let lazy = LazyPointView::new(&data, codec.to_byte(), rows).unwrap();
+            assert_eq!(matches!(lazy, LazyPointView::Built(_)), at_load, "{name}");
+            let counted = lazy.heap_bytes();
+            assert_eq!(
+                LazyPointView::heap_bytes_of(&data, codec.to_byte(), rows).unwrap(),
+                counted,
+                "{name}: counted without a view"
+            );
+            let built = PointView::from_validated(&data, codec.to_byte(), rows).unwrap();
+            let view = lazy.get(&data, codec.to_byte(), rows);
+            for row in 0..=rows {
+                assert_eq!(view.get(row), built.get(row), "{name}: row {row}");
+            }
+            assert_eq!(lazy.heap_bytes(), counted, "{name}: counted as built");
+        }
+    }
+
     fn vector(components: &[f32]) -> Value {
         Value::Vector(components.into())
     }
@@ -1078,6 +1358,331 @@ mod tests {
                 view.index_heap_bytes(),
                 bytes.len()
             );
+        }
+    }
+
+    /// The step and the starts of a dictionary view.
+    fn dict_index(view: &PointView) -> (usize, usize) {
+        let Body::Dict { entries, step, .. } = &view.body else {
+            panic!("a dictionary view");
+        };
+        (*step, entries.len())
+    }
+
+    /// A dictionary of few entries over many rows keeps a start for every entry, so a read steps
+    /// over none: 100 cities over 65,536 rows take 800 bytes of starts beside about 262 KB of
+    /// chunk. Every row reads its own text, the empty one and non-ASCII ones among them, and the
+    /// last entry too.
+    #[test]
+    fn a_small_dictionary_keeps_a_start_per_entry() {
+        let mut cities: Vec<String> = (0..94).map(|city| format!("city {city}")).collect();
+        cities.splice(0..0, [String::new(), "Kraków".into(), "Málaga".into()]);
+        cities.extend(["København", "Göteborg", "Zürich"].map(String::from));
+        assert_eq!(cities.len(), 100);
+        let city = |row: u32| Value::from(cities[row as usize % cities.len()].as_str());
+        let values = rows_of(65_536, |_| true, city);
+        let (codec, bytes) = encode_column_chunk(65_536, &values, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        let view = parity(65_536, &values, None);
+        assert_eq!(dict_index(&view), (1, 100));
+        assert_eq!(view.index_heap_bytes(), 100 * std::mem::size_of::<usize>());
+        assert!(view.index_heap_bytes() * 64 <= bytes.len());
+        assert_eq!(view.get(99), Some(Value::from("Zürich")));
+        assert_eq!(view.get(100), Some(Value::from("")));
+    }
+
+    /// The step of a dictionary is 1 exactly while a start per entry takes at most a 64th of the
+    /// whole chunk, codes included; just past that it is 2, the fewest entries per start that
+    /// keep the starts within that 64th, not the 32 of encoded values this short. The account
+    /// read from the layout matches the built view at every count. Across the boundary, the
+    /// entries within and after a step and the last one read their own text.
+    #[test]
+    fn a_dictionary_takes_a_start_per_entry_up_to_a_64th_of_its_chunk() {
+        let (mut per_entry, mut per_step) = (0, 0);
+        for count in (500..=560).step_by(4) {
+            let entry = |row: u32| Value::from(format!("Gus {:0>4}", row % count).as_str());
+            let values = rows_of(65_536, |_| true, entry);
+            let (codec, bytes) = encode_column_chunk(65_536, &values, None).unwrap();
+            assert_eq!(codec, ChunkCodec::Dict);
+            let view =
+                PointView::from_validated(&Bytes::from(bytes.clone()), codec.to_byte(), 65_536)
+                    .unwrap();
+            let (step, starts) = dict_index(&view);
+            assert_eq!(
+                index_heap_bytes_of(&Bytes::from(bytes.clone()), codec.to_byte(), 65_536).unwrap(),
+                view.index_heap_bytes(),
+                "{count} entries"
+            );
+            let fits = count as usize * std::mem::size_of::<usize>() * 64 <= bytes.len();
+            if fits {
+                per_entry += 1;
+                assert_eq!((step, starts), (1, count as usize), "{count} entries");
+            } else {
+                per_step += 1;
+                assert_eq!(
+                    (step, starts),
+                    (2, (count as usize).div_ceil(2)),
+                    "{count} entries"
+                );
+                assert!(
+                    starts * std::mem::size_of::<usize>() * 64 <= bytes.len(),
+                    "{count} entries"
+                );
+            }
+            let step = u32::try_from(step).unwrap();
+            let last = count - 1;
+            for row in [0, step - 1, step, step + 1, last, count + last] {
+                assert_eq!(
+                    view.get(row),
+                    Some(entry(row)),
+                    "{count} entries, row {row}"
+                );
+            }
+        }
+        assert!(per_entry > 0 && per_step > 0, "{per_entry} and {per_step}");
+    }
+
+    /// Past the bound, a dictionary's step is the fewer of two: the power of two (not just any
+    /// count) that brings its starts to about a 64th of the chunk, and the step of encoded values
+    /// as long as its entries. At a start each, 1,300 short entries over 65,536 rows would take
+    /// 2.4 times that 64th: step 4, where encoded values this short would give 32. 32,768 entries
+    /// of 128 bytes, each over two rows, would take 3.7 times it, so step 4 by the bound, but
+    /// encoded values that long give 2. Rows on either side of a step read their own text.
+    #[test]
+    fn a_dictionary_past_the_bound_takes_the_fewer_of_the_bound_and_the_values_step() {
+        let short = |row: u32| Value::from(format!("Gus {:0>4}", row % 1_300).as_str());
+        let long = |row: u32| Value::from(format!("Vincent {:0>120}", row % 32_768).as_str());
+        for (entry, entries, expected) in [
+            (&short as &dyn Fn(u32) -> Value, 1_300_usize, 4),
+            (&long as &dyn Fn(u32) -> Value, 32_768, 2),
+        ] {
+            let values = rows_of(65_536, |_| true, entry);
+            let (codec, bytes) = encode_column_chunk(65_536, &values, None).unwrap();
+            assert_eq!(codec, ChunkCodec::Dict);
+            let bytes = Bytes::from(bytes);
+            let view = PointView::from_validated(&bytes, codec.to_byte(), 65_536).unwrap();
+            assert_eq!(
+                dict_index(&view),
+                (expected, entries.div_ceil(expected)),
+                "{entries} entries"
+            );
+            assert_eq!(
+                index_heap_bytes_of(&bytes, codec.to_byte(), 65_536).unwrap(),
+                view.index_heap_bytes()
+            );
+            let step = u32::try_from(expected).unwrap();
+            for row in [step - 1, step, step + 1, 65_535] {
+                assert_eq!(
+                    view.get(row),
+                    Some(entry(row)),
+                    "{entries} entries, row {row}"
+                );
+            }
+        }
+    }
+
+    /// A view of `rows` rows of `value`, encoded as a dictionary.
+    fn dict_view(rows: u32, value: impl Fn(u32) -> Value) -> PointView {
+        let values = rows_of(rows, |_| true, value);
+        let (codec, bytes) = encode_column_chunk(rows, &values, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        PointView::from_validated(&Bytes::from(bytes), codec.to_byte(), rows).unwrap()
+    }
+
+    /// The dictionary entries stepped over on this thread while `read` runs.
+    fn skipped_by(read: impl FnOnce()) -> usize {
+        let before = ENTRIES_SKIPPED.with(std::cell::Cell::get);
+        read();
+        ENTRIES_SKIPPED.with(std::cell::Cell::get) - before
+    }
+
+    /// 100 cities, the empty text and non-ASCII ones among them, the last `Zürich`.
+    fn hundred_cities() -> Vec<String> {
+        let mut cities: Vec<String> = (0..94).map(|city| format!("city {city}")).collect();
+        cities.splice(0..0, [String::new(), "Kraków".into(), "Málaga".into()]);
+        cities.extend(["København", "Göteborg", "Zürich"].map(String::from));
+        cities
+    }
+
+    /// A batch that reads distinct texts in row order reads their codes ascending: each read goes
+    /// on from where the entry before it ends and steps over no entry, where a read on its own
+    /// steps over the entries before it in its stretch.
+    #[test]
+    fn a_batch_walks_on_from_the_last_code() {
+        let name = |row: u32| Value::from(format!("Mia {row:0>4}").as_str());
+        let view = dict_view(2_000, name);
+        let (step, _) = dict_index(&view);
+        assert!(step > 1, "distinct texts share a start: {step}");
+        let mut cursor = DictCursor::default();
+        cursor.start(&view, 2_000);
+        let walked = skipped_by(|| {
+            for row in 0..2_000 {
+                assert_eq!(view.get_in(row, &mut cursor), Some(name(row)), "row {row}");
+            }
+        });
+        assert_eq!(walked, 0);
+        let alone = skipped_by(|| {
+            for row in 0..2_000 {
+                assert_eq!(view.get(row), Some(name(row)), "row {row}");
+            }
+        });
+        assert_eq!(alone, (0..2_000).map(|row| row % step).sum::<usize>());
+        // A code in a later stretch walks from that stretch's start, and the same code again
+        // steps over nothing, with no texts kept (one row asked).
+        let step = u32::try_from(step).unwrap();
+        let mut cursor = DictCursor::default();
+        cursor.start(&view, 1);
+        assert_eq!(view.get_in(0, &mut cursor), Some(name(0)));
+        let jumped = skipped_by(|| {
+            assert_eq!(
+                view.get_in(2 * step + 1, &mut cursor),
+                Some(name(2 * step + 1))
+            );
+        });
+        assert_eq!(jumped, 1);
+        let again = skipped_by(|| {
+            assert_eq!(
+                view.get_in(2 * step + 1, &mut cursor),
+                Some(name(2 * step + 1))
+            );
+        });
+        assert_eq!(again, 0);
+    }
+
+    /// A batch reads its own text for codes in any order: descending, repeated, back within a
+    /// stretch and across stretches, the first and the last entry, the empty text and non-ASCII
+    /// ones, with texts kept and without; a row with no value or outside the chunk reads none,
+    /// and another body reads as a read on its own does.
+    #[test]
+    fn a_batch_reads_codes_in_any_order() {
+        let name = |row: u32| Value::from(format!("Mia {row:0>4}").as_str());
+        let cities = hundred_cities();
+        let city = |row: u32| Value::from(cities[row as usize % cities.len()].as_str());
+        let names = dict_view(2_000, name);
+        let (step, _) = dict_index(&names);
+        let step = u32::try_from(step).unwrap();
+        let orders: [Vec<u32>; 4] = [
+            (0..2_000).rev().collect(),
+            vec![5, 5, 5, 4, 4, 6, 6],
+            vec![
+                step + 3,
+                1,
+                step + 3,
+                step + 2,
+                step + 4,
+                2 * step - 1,
+                2 * step,
+                0,
+            ],
+            vec![0, 1_999, 1, 1_998, step * 3 + 1, step * 3, 1_999],
+        ];
+        let places = dict_view(1_000, city);
+        let sparse = rows_of(1_000, |row| row % 3 != 1, city);
+        let (codec, bytes) = encode_column_chunk(1_000, &sparse, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        let sparse =
+            PointView::from_validated(&Bytes::from(bytes), codec.to_byte(), 1_000).unwrap();
+        let numbers = rows_of(100, |_| true, |row| Value::Int64(i64::from(row) * 7));
+        let (codec, bytes) = encode_column_chunk(100, &numbers, None).unwrap();
+        let numbers = PointView::from_validated(&Bytes::from(bytes), codec.to_byte(), 100).unwrap();
+        // One row asked keeps no text; 4,000 keep them for every dictionary here.
+        for rows in [1, 4_000] {
+            for order in &orders {
+                let mut cursor = DictCursor::default();
+                cursor.start(&names, rows);
+                for &row in order {
+                    assert_eq!(names.get_in(row, &mut cursor), Some(name(row)), "row {row}");
+                }
+                assert_eq!(names.get_in(2_000, &mut cursor), None);
+            }
+            let mut cursor = DictCursor::default();
+            cursor.start(&places, rows);
+            for row in [0, 100, 1, 99, 199, 0, 999, 998, 2, 0] {
+                assert_eq!(
+                    places.get_in(row, &mut cursor),
+                    Some(city(row)),
+                    "row {row}"
+                );
+            }
+            cursor.start(&sparse, rows);
+            for row in [0, 1, 2, 4, 3, 999, 997, 1_000] {
+                let want = (row < 1_000 && row % 3 != 1).then(|| city(row));
+                assert_eq!(sparse.get_in(row, &mut cursor), want, "sparse row {row}");
+            }
+            cursor.start(&numbers, rows);
+            for row in [0, 99, 50, 50, 100] {
+                assert_eq!(
+                    numbers.get_in(row, &mut cursor),
+                    numbers.get(row),
+                    "number row {row}"
+                );
+            }
+        }
+    }
+
+    /// A batch keeps the texts it built by code only while it asks more rows than the dictionary
+    /// has entries: a repeated code then shares the text built first. Otherwise every read
+    /// builds its own text and nothing is kept.
+    #[test]
+    fn a_batch_keeps_texts_only_while_it_asks_more_rows_than_the_dictionary_has_entries() {
+        let cities = hundred_cities();
+        let city = |row: u32| Value::from(cities[row as usize % cities.len()].as_str());
+        let view = dict_view(1_000, city);
+        let text = |value: Option<Value>| match value {
+            Some(Value::String(text)) => text,
+            other => panic!("a text: {other:?}"),
+        };
+        let mut cursor = DictCursor::default();
+        cursor.start(&view, 100);
+        let (first, again) = (
+            text(view.get_in(99, &mut cursor)),
+            text(view.get_in(199, &mut cursor)),
+        );
+        assert_eq!((first.as_str(), again.as_str()), ("Zürich", "Zürich"));
+        assert!(
+            !ArcStr::ptr_eq(&first, &again),
+            "100 entries, 100 rows: built twice"
+        );
+        assert!(cursor.texts.is_empty(), "nothing kept");
+        cursor.start(&view, 101);
+        let (first, again) = (
+            text(view.get_in(1, &mut cursor)),
+            text(view.get_in(101, &mut cursor)),
+        );
+        assert_eq!((first.as_str(), again.as_str()), ("Kraków", "Kraków"));
+        assert!(
+            ArcStr::ptr_eq(&first, &again),
+            "100 entries, 101 rows: shared"
+        );
+        assert_eq!(cursor.texts.len(), 100);
+    }
+
+    /// What a batch kept or walked in one chunk is not read for another: the same codes read each
+    /// chunk's own texts, back on the first chunk too, with texts kept and without. Each chunk's
+    /// first read follows a lower code read in the chunk before, whose first text has another
+    /// length, so a walk left over from there would land inside an entry.
+    #[test]
+    fn a_batch_reads_nothing_of_another_chunk() {
+        let first = dict_view(8, |row| Value::from(["Kraków", "Málaga"][row as usize % 2]));
+        let second = dict_view(8, |row| {
+            Value::from(["Göteborg", "Zürich"][row as usize % 2])
+        });
+        for rows in [1, 64] {
+            let mut cursor = DictCursor::default();
+            for (view, texts) in [
+                (&first, ["Kraków", "Málaga"]),
+                (&second, ["Göteborg", "Zürich"]),
+                (&first, ["Kraków", "Málaga"]),
+            ] {
+                cursor.start(view, rows);
+                for row in [1, 0, 1, 2, 0] {
+                    assert_eq!(
+                        view.get_in(row, &mut cursor),
+                        Some(Value::from(texts[row as usize % 2])),
+                        "{rows} rows asked, row {row}"
+                    );
+                }
+            }
         }
     }
 

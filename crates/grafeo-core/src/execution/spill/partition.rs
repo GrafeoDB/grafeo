@@ -31,16 +31,17 @@ pub const DEFAULT_NUM_PARTITIONS: usize = 256;
 struct SerializedKey(Vec<u8>);
 
 impl SerializedKey {
-    /// The key's bytes; fails for a value the spill format refuses (nested
-    /// deeper than it writes, see [`serialize_row`]).
-    fn from_values(values: &[Value]) -> std::io::Result<Self> {
-        let mut buf = Vec::new();
-        serialize_row(values, &mut buf)?;
-        Ok(Self(buf))
-    }
-
     fn to_values(&self, num_columns: usize) -> std::io::Result<Vec<Value>> {
         deserialize_row(&mut self.0.as_slice(), num_columns)
+    }
+}
+
+/// A partition is looked up by the key's bytes alone (see
+/// [`PartitionedState::key_buffer`]): the derived `Hash` and `Eq` are those
+/// of the bytes, as `Borrow` requires.
+impl std::borrow::Borrow<[u8]> for SerializedKey {
+    fn borrow(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -76,6 +77,11 @@ pub struct PartitionedState<V> {
     timestamp: u64,
     /// The position the next new key gets (see [`PartitionEntry::first_seen`]).
     next_first_seen: u64,
+    /// The bytes of the key being looked up: each call clears it, then writes
+    /// its key into it (see [`serialize_key`](Self::serialize_key)), so a
+    /// lookup allocates nothing once it has room for the longest key. A new
+    /// group stores a copy of its exact size.
+    key_buffer: Vec<u8>,
     /// Serializer for V values.
     value_serializer: Box<dyn Fn(&V, &mut dyn Write) -> std::io::Result<()> + Send + Sync>,
     /// Deserializer for V values.
@@ -113,6 +119,7 @@ impl<V: Clone + Send + Sync + 'static> PartitionedState<V> {
             access_times,
             timestamp: 0,
             next_first_seen: 0,
+            key_buffer: Vec::new(),
             value_serializer: Box::new(value_serializer),
             value_deserializer: Box::new(value_deserializer),
         }
@@ -127,6 +134,14 @@ impl<V: Clone + Send + Sync + 'static> PartitionedState<V> {
         {
             hash as usize % self.num_partitions
         }
+    }
+
+    /// Writes `key`'s bytes into the key buffer, in place of the last key's;
+    /// fails for a value the spill format refuses (nested deeper than it
+    /// writes, see [`serialize_row`]).
+    fn serialize_key(&mut self, key: &[Value]) -> std::io::Result<()> {
+        self.key_buffer.clear();
+        serialize_row(key, &mut self.key_buffer).map(drop)
     }
 
     /// Updates access time for a partition.
@@ -366,18 +381,25 @@ impl<V: Clone + Send + Sync + 'static> PartitionedState<V> {
     /// # Errors
     ///
     /// Returns an error if loading from disk fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the partition just loaded is not in memory (invariant violation).
     pub fn insert(&mut self, key: Vec<Value>, value: V) -> std::io::Result<Option<V>> {
         let partition_idx = self.partition_for(&key);
         let num_key_columns = key.len();
-        let serialized_key = SerializedKey::from_values(&key)?;
+        self.serialize_key(&key)?;
         let first_seen = self.next_first_seen;
-        let partition = self.get_partition_mut(partition_idx)?;
+        self.get_partition_mut(partition_idx)?;
+        let partition = self.partitions[partition_idx]
+            .as_mut()
+            .expect("partition is Some: loaded on the line above");
 
-        if let Some(entry) = partition.get_mut(&serialized_key) {
+        if let Some(entry) = partition.get_mut(self.key_buffer.as_slice()) {
             return Ok(Some(std::mem::replace(&mut entry.value, value)));
         }
         partition.insert(
-            serialized_key,
+            SerializedKey(self.key_buffer.clone()),
             PartitionEntry {
                 num_key_columns,
                 first_seen,
@@ -394,11 +416,20 @@ impl<V: Clone + Send + Sync + 'static> PartitionedState<V> {
     /// # Errors
     ///
     /// Returns an error if loading from disk fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the partition just loaded is not in memory (invariant violation).
     pub fn get(&mut self, key: &[Value]) -> std::io::Result<Option<&V>> {
         let partition_idx = self.partition_for(key);
-        let serialized_key = SerializedKey::from_values(key)?;
-        let partition = self.get_partition_mut(partition_idx)?;
-        Ok(partition.get(&serialized_key).map(|e| &e.value))
+        self.serialize_key(key)?;
+        self.get_partition_mut(partition_idx)?;
+        let partition = self.partitions[partition_idx]
+            .as_ref()
+            .expect("partition is Some: loaded on the line above");
+        Ok(partition
+            .get(self.key_buffer.as_slice())
+            .map(|entry| &entry.value))
     }
 
     /// Gets a mutable value for a key, or inserts a default.
@@ -409,40 +440,37 @@ impl<V: Clone + Send + Sync + 'static> PartitionedState<V> {
     ///
     /// # Panics
     ///
-    /// Panics if the key was just inserted but cannot be found (invariant violation).
+    /// Panics if the partition just loaded is not in memory, or the key just
+    /// inserted cannot be found (invariant violation).
     pub fn get_or_insert_with<F>(&mut self, key: Vec<Value>, default: F) -> std::io::Result<&mut V>
     where
         F: FnOnce() -> V,
     {
         let partition_idx = self.partition_for(&key);
         let num_key_columns = key.len();
-        let serialized_key = SerializedKey::from_values(&key)?;
+        self.serialize_key(&key)?;
         let first_seen = self.next_first_seen;
+        self.get_partition_mut(partition_idx)?;
+        let partition = self.partitions[partition_idx]
+            .as_mut()
+            .expect("partition is Some: loaded on the line above");
 
-        let was_new;
-        {
-            let partition = self.get_partition_mut(partition_idx)?;
-            was_new = !partition.contains_key(&serialized_key);
-            if was_new {
-                partition.insert(
-                    serialized_key.clone(),
-                    PartitionEntry {
-                        num_key_columns,
-                        first_seen,
-                        value: default(),
-                    },
-                );
-            }
-        }
-        if was_new {
+        if !partition.contains_key(self.key_buffer.as_slice()) {
+            partition.insert(
+                SerializedKey(self.key_buffer.clone()),
+                PartitionEntry {
+                    num_key_columns,
+                    first_seen,
+                    value: default(),
+                },
+            );
             self.next_first_seen += 1;
             self.partition_sizes[partition_idx] += 1;
         }
 
-        let partition = self.get_partition_mut(partition_idx)?;
         // Invariant: key was either already present or inserted in the block above
         Ok(&mut partition
-            .get_mut(&serialized_key)
+            .get_mut(self.key_buffer.as_slice())
             .expect("key exists: just inserted or already present in partition")
             .value)
     }
@@ -1103,5 +1131,117 @@ mod tests {
         let at_bound = nested(MAX_VALUE_DEPTH);
         state.insert(at_bound.clone(), 70).unwrap();
         assert_eq!(state.get(&at_bound).unwrap(), Some(&70));
+    }
+
+    fn text(values: &[&str]) -> Vec<Value> {
+        values.iter().map(|&v| Value::String(v.into())).collect()
+    }
+
+    /// A key shorter than every key before it finds its group through `get`,
+    /// `get_or_insert_with` and `insert`: the longer keys leave nothing
+    /// behind in its bytes.
+    #[test]
+    fn a_shorter_key_after_longer_ones_finds_its_group() {
+        let (_temp_dir, manager) = create_manager();
+        let mut state = PartitionedState::new(manager, 4, serialize_i64, deserialize_i64);
+        let gus = text(&["Gus"]);
+        let longer = |width: usize| text(&[&format!("Vincent {:0>width$}", 7)]);
+        state.insert(gus.clone(), 1).unwrap();
+        state.insert(longer(40), 2).unwrap();
+        assert_eq!(state.get(&gus).unwrap(), Some(&1));
+        assert_eq!(state.get(&longer(80)).unwrap(), None);
+        assert_eq!(*state.get_or_insert_with(gus.clone(), || 99).unwrap(), 1);
+        assert_eq!(state.get(&longer(120)).unwrap(), None);
+        assert_eq!(state.insert(gus.clone(), 3).unwrap(), Some(1));
+        assert_eq!(state.total_size(), 2);
+    }
+
+    /// A key the spill format refuses leaves nothing behind for the next
+    /// key: after each refusal, the group stored before it is found again
+    /// through `get`, `get_or_insert_with` and `insert`.
+    #[test]
+    fn a_refused_key_leaves_nothing_for_the_next_key() {
+        use grafeo_common::storage::MAX_VALUE_DEPTH;
+
+        let too_deep = vec![(0..=MAX_VALUE_DEPTH).fold(Value::Int64(7), |inner, _| {
+            Value::List(Arc::from(vec![inner]))
+        })];
+        let (_temp_dir, manager) = create_manager();
+        let mut state = PartitionedState::new(manager, 4, serialize_i64, deserialize_i64);
+        let mia = text(&["Mia"]);
+        state.insert(mia.clone(), 1).unwrap();
+        assert!(state.get(&too_deep).is_err());
+        assert_eq!(state.get(&mia).unwrap(), Some(&1));
+        assert!(state.get_or_insert_with(too_deep.clone(), || 2).is_err());
+        assert_eq!(*state.get_or_insert_with(mia.clone(), || 99).unwrap(), 1);
+        assert!(state.insert(too_deep, 2).is_err());
+        assert_eq!(state.insert(mia, 3).unwrap(), Some(1));
+        assert_eq!(state.total_size(), 1);
+    }
+
+    /// A stored key holds its bytes and no spare room, whether its group
+    /// came through `get_or_insert_with` or `insert`, also after a longer key.
+    #[test]
+    fn stored_keys_are_exact_in_size() {
+        let (_temp_dir, manager) = create_manager();
+        let mut state = PartitionedState::new(manager, 4, serialize_i64, deserialize_i64);
+        state
+            .get_or_insert_with(text(&[&"Málaga ".repeat(20)]), || 1)
+            .unwrap();
+        state.get_or_insert_with(text(&["Gus"]), || 2).unwrap();
+        state.insert(text(&[&"Zürich ".repeat(20)]), 3).unwrap();
+        state.insert(text(&["Mia"]), 4).unwrap();
+        state.insert(key(&[42]), 5).unwrap();
+        let sizes: Vec<(usize, usize)> = state
+            .partitions
+            .iter()
+            .flatten()
+            .flat_map(Partition::keys)
+            .map(|key| (key.0.len(), key.0.capacity()))
+            .collect();
+        assert_eq!(sizes.len(), 5);
+        assert!(
+            sizes.iter().all(|(len, capacity)| len == capacity),
+            "{sizes:?}"
+        );
+    }
+
+    /// Groups of keys of many lengths are found again after every partition
+    /// went to disk, through `get_or_insert_with` (no new group), `get` and
+    /// `insert`.
+    #[test]
+    fn spilled_partitions_find_the_same_groups_after_the_reload() {
+        let (_temp_dir, manager) = create_manager();
+        let mut state = PartitionedState::new(manager, 4, serialize_i64, deserialize_i64);
+        let city = |i: i64| {
+            let name = ["Amsterdam", "Kraków", "", "Göteborg"][usize::try_from(i % 4).unwrap()];
+            text(&[&format!(
+                "{name} {}",
+                "x".repeat(usize::try_from(i).unwrap())
+            )])
+        };
+        let spill_all = |state: &mut PartitionedState<i64>| {
+            for partition in 0..4 {
+                state.spill_partition(partition).unwrap();
+            }
+            assert_eq!(state.in_memory_count(), 0);
+        };
+        for i in 0..40 {
+            *state.get_or_insert_with(city(i), || 0).unwrap() += i;
+        }
+        spill_all(&mut state);
+        for i in 0..40 {
+            assert_eq!(*state.get_or_insert_with(city(i), || -1).unwrap(), i);
+        }
+        assert_eq!(state.total_size(), 40);
+        spill_all(&mut state);
+        for i in (0..40).rev() {
+            assert_eq!(state.get(&city(i)).unwrap(), Some(&i));
+        }
+        spill_all(&mut state);
+        for i in 0..40 {
+            assert_eq!(state.insert(city(i), i + 1).unwrap(), Some(i));
+        }
+        assert_eq!(state.total_size(), 40);
     }
 }

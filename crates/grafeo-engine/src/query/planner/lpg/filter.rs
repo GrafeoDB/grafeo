@@ -1266,7 +1266,10 @@ impl super::Planner {
                 if !self.reads_the_store_as_planned() {
                     continue;
                 }
-                let Some(found) = self.find_maybe_equal(read, property, value)? else {
+                let kinds = self.key_equal_across_kinds(run_order(filter, checked), |conjunct| {
+                    is_key_equality(conjunct, &checked.scan.variable, property, value)
+                });
+                let Some(found) = self.find_maybe_equal(read, property, value, kinds)? else {
                     continue;
                 };
                 // Every lookup reads, also one whose set is not the smallest.
@@ -1561,7 +1564,11 @@ impl super::Planner {
             let columns = vec![scan_variable];
             let predicate = whole_predicate(filter, checked);
             let checks = KeyColumnChecks::Always(self.predicate_over(&columns, &predicate)?);
-            let scan = self.key_column_scan(read, property, values, scan_label.as_deref(), checks);
+            let kinds = self.key_equal_across_kinds(run_order(filter, checked), |conjunct| {
+                is_key_list(conjunct, &checked.scan.variable, property)
+            });
+            let scan =
+                self.key_column_scan(read, property, values, scan_label.as_deref(), checks, kinds);
             let Some(scan) = scan else {
                 return Ok(None);
             };
@@ -1577,8 +1584,11 @@ impl super::Planner {
         // don't want to emit it twice).
         let mut seen: GrafeoSet<_> = GrafeoSet::default();
         let mut matching_nodes = Vec::new();
+        let kinds = self.key_equal_across_kinds(run_order(filter, checked), |conjunct| {
+            is_key_list(conjunct, &checked.scan.variable, property)
+        });
         for value in values {
-            let Some(found) = self.find_maybe_equal(indexed, property, value)? else {
+            let Some(found) = self.find_maybe_equal(indexed, property, value, kinds)? else {
                 return Ok(None);
             };
             self.read_counter().add(found.len());
@@ -1854,6 +1864,7 @@ impl super::Planner {
         labels: &[String],
         property: &str,
         value: &Value,
+        kinds: grafeo_core::execution::operators::value_utils::EqualAcrossKinds,
     ) -> Result<Option<Vec<NodeId>>> {
         let Some(probes) = equality_probes(value, self.session_context.temporal_comparison) else {
             return Ok(None);
@@ -1872,7 +1883,7 @@ impl super::Planner {
                 property,
                 &probe,
                 self.read_view(),
-                self.equal_across_kinds(),
+                kinds,
             )?
             else {
                 return Ok(None);
@@ -1896,6 +1907,32 @@ impl super::Planner {
         } else {
             EqualAcrossKinds::False
         }
+    }
+
+    /// What a lookup of a key gives a value of another kind: the statement's rule (see
+    /// [`Self::equal_across_kinds`]) when no written check runs before the key's conjunct, the
+    /// first that `is_key`, in `run_order`, the predicates of a chain of filters as they run;
+    /// false otherwise. The written plan runs that check first, so a row it drops never meets
+    /// the key: a lookup that raised on it would raise where the written plan gives rows, one
+    /// that skips the other kinds only lets an error disappear.
+    pub(super) fn key_equal_across_kinds<'e>(
+        &self,
+        run_order: impl IntoIterator<Item = &'e LogicalExpression>,
+        is_key: impl Fn(&LogicalExpression) -> bool,
+    ) -> grafeo_core::execution::operators::value_utils::EqualAcrossKinds {
+        use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
+        let kinds = self.equal_across_kinds();
+        if kinds == EqualAcrossKinds::False {
+            return kinds;
+        }
+        for predicate in run_order {
+            match written_before_key(predicate, &is_key) {
+                Some(true) => return EqualAcrossKinds::False,
+                Some(false) => return kinds,
+                None => {}
+            }
+        }
+        kinds
     }
 
     /// Whether a rule lets a filter's equality on a key read other than its scan.
@@ -1944,12 +1981,16 @@ impl super::Planner {
                         rest,
                     }
                 };
+                let kinds = self.key_equal_across_kinds(run_order(filter, checked), |conjunct| {
+                    is_key_equality(conjunct, variable, property, value)
+                });
                 let scan = self.key_column_scan(
                     read,
                     property,
                     std::slice::from_ref(value),
                     checked.scan.label.as_deref(),
                     checks,
+                    kinds,
                 );
                 if let Some(scan) = scan {
                     self.record_absorbed_scan_entry("NodeScan", checked.operator);
@@ -1973,6 +2014,7 @@ impl super::Planner {
         values: &[Value],
         label: Option<&str>,
         checks: KeyColumnChecks,
+        kinds: grafeo_core::execution::operators::value_utils::EqualAcrossKinds,
     ) -> Option<Box<dyn Operator>> {
         let (indexed, required, one_of): (&[String], _, _) = match read {
             LookupRead::IndexesAndRemainder {
@@ -1997,7 +2039,7 @@ impl super::Planner {
             label: label.map(ToString::to_string),
         });
         let query = KeyColumnQuery::new(required, one_of, &except, property, probes)
-            .with_equal_across_kinds(self.equal_across_kinds());
+            .with_equal_across_kinds(kinds);
         let mut scan = self.key_column_operator(query, checks);
         if let Some(indexes) = indexes {
             scan = scan.with_indexes(indexes);
@@ -2897,14 +2939,96 @@ fn edge_condition_of(
         .then(|| (hop.clone(), predicate.as_ref().clone()))
 }
 
-/// The checks below a lookup and the filter's predicate, in the order the chain of filters runs
-/// them.
-fn whole_predicate(filter: &FilterOp, checked: &super::seek::CheckedScan<'_>) -> LogicalExpression {
+/// The predicates of the checks below a lookup, then the filter's: the order the chain of filters
+/// runs them in.
+fn run_order<'a>(
+    filter: &'a FilterOp,
+    checked: &CheckedScan<'a>,
+) -> impl Iterator<Item = &'a LogicalExpression> {
     checked
         .checks
         .iter()
-        .map(|(_, check)| (*check).clone())
-        .chain(std::iter::once(filter.predicate.clone()))
+        .map(|(_, check)| *check)
+        .chain(std::iter::once(&filter.predicate))
+}
+
+/// Of the conjuncts of `predicate` in the order they run: `Some(true)` at a written check (see
+/// [`is_written_check`](crate::query::optimizer::is_written_check)) before the first that
+/// `is_key`, `Some(false)` at that key, `None` past both. A union of label checks is the
+/// pattern's shape here, as one label check is.
+fn written_before_key(
+    predicate: &LogicalExpression,
+    is_key: &impl Fn(&LogicalExpression) -> bool,
+) -> Option<bool> {
+    match predicate {
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => written_before_key(left, is_key).or_else(|| written_before_key(right, is_key)),
+        conjunct if is_key(conjunct) => Some(false),
+        conjunct if label_union_variable(conjunct).is_some() => None,
+        conjunct => crate::query::optimizer::is_written_check(conjunct).then_some(true),
+    }
+}
+
+/// The variable whose labels `expression` checks, when it is label checks of that one variable
+/// joined by `OR` (`(p:Person|Member)`), or one such check.
+fn label_union_variable(expression: &LogicalExpression) -> Option<&str> {
+    match expression {
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => {
+            let variable = label_union_variable(left)?;
+            (label_union_variable(right)? == variable).then_some(variable)
+        }
+        check => super::scan::label_checked(check).map(|(variable, _)| variable),
+    }
+}
+
+/// Whether `conjunct` is the equality `variable.property = value`, either way round.
+fn is_key_equality(
+    conjunct: &LogicalExpression,
+    variable: &str,
+    property: &str,
+    value: &Value,
+) -> bool {
+    let LogicalExpression::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = conjunct
+    else {
+        return false;
+    };
+    let reads_the_key = |side: &LogicalExpression| {
+        matches!(side, LogicalExpression::Property { variable: v, property: p }
+            if v == variable && p == property)
+    };
+    let is_the_value = |side: &LogicalExpression| matches!(side, LogicalExpression::Literal(found) if found == value);
+    reads_the_key(left) && is_the_value(right) || reads_the_key(right) && is_the_value(left)
+}
+
+/// Whether `conjunct` is `variable.property IN list`.
+fn is_key_list(conjunct: &LogicalExpression, variable: &str, property: &str) -> bool {
+    matches!(
+        conjunct,
+        LogicalExpression::Binary { left, op: BinaryOp::In, .. }
+            if matches!(
+                left.as_ref(),
+                LogicalExpression::Property { variable: v, property: p }
+                    if v == variable && p == property
+            )
+    )
+}
+
+/// The checks below a lookup and the filter's predicate, in the order the chain of filters runs
+/// them.
+fn whole_predicate(filter: &FilterOp, checked: &super::seek::CheckedScan<'_>) -> LogicalExpression {
+    run_order(filter, checked)
+        .cloned()
         .reduce(|left, right| LogicalExpression::Binary {
             left: Box::new(left),
             op: BinaryOp::And,
@@ -3003,4 +3127,99 @@ pub(super) struct RangeBounds {
     pub(super) min_inclusive: bool,
     /// Whether the upper bound is included.
     pub(super) max_inclusive: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::plan::Callee;
+
+    fn has_label(variable: &str, label: &str) -> LogicalExpression {
+        LogicalExpression::FunctionCall {
+            callee: Callee::named("hasLabel"),
+            name: "hasLabel".to_string(),
+            args: vec![
+                LogicalExpression::Variable(variable.to_string()),
+                LogicalExpression::Literal(Value::String(label.into())),
+            ],
+            distinct: false,
+        }
+    }
+
+    fn id_is(variable: &str, id: i64) -> LogicalExpression {
+        LogicalExpression::Binary {
+            left: Box::new(LogicalExpression::Property {
+                variable: variable.to_string(),
+                property: "id".to_string(),
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(LogicalExpression::Literal(Value::Int64(id))),
+        }
+    }
+
+    fn joined(
+        left: LogicalExpression,
+        op: BinaryOp,
+        right: LogicalExpression,
+    ) -> LogicalExpression {
+        LogicalExpression::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        }
+    }
+
+    /// `p:Person OR p:Member OR p:Guest`, as a pattern's label union plans.
+    fn union_of_p() -> LogicalExpression {
+        joined(
+            joined(
+                has_label("p", "Person"),
+                BinaryOp::Or,
+                has_label("p", "Member"),
+            ),
+            BinaryOp::Or,
+            has_label("p", "Guest"),
+        )
+    }
+
+    #[test]
+    fn a_union_of_label_checks_of_one_variable_is_the_shape() {
+        assert_eq!(label_union_variable(&union_of_p()), Some("p"));
+        assert_eq!(label_union_variable(&has_label("p", "Person")), Some("p"));
+    }
+
+    #[test]
+    fn a_mixed_or_a_second_variable_or_a_property_is_written() {
+        let mixed = joined(has_label("p", "Person"), BinaryOp::Or, id_is("p", 3));
+        let two_variables = joined(
+            has_label("p", "Person"),
+            BinaryOp::Or,
+            has_label("q", "Member"),
+        );
+        let both = joined(
+            has_label("p", "Person"),
+            BinaryOp::And,
+            has_label("p", "Member"),
+        );
+        for expression in [mixed, two_variables, both, id_is("p", 3)] {
+            assert_eq!(label_union_variable(&expression), None, "{expression:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_after_a_label_union_comes_first_and_after_a_mixed_or_does_not() {
+        // The key is `p.id = 3`; the mixed OR holds `p.id = 5`.
+        let is_key = |conjunct: &LogicalExpression| {
+            matches!(
+                conjunct,
+                LogicalExpression::Binary { right, .. }
+                    if matches!(right.as_ref(), LogicalExpression::Literal(Value::Int64(3)))
+            )
+        };
+        let after_union = joined(union_of_p(), BinaryOp::And, id_is("p", 3));
+        assert_eq!(written_before_key(&after_union, &is_key), Some(false));
+        let mixed = joined(has_label("p", "Person"), BinaryOp::Or, id_is("p", 5));
+        let after_mixed = joined(mixed, BinaryOp::And, id_is("p", 3));
+        assert_eq!(written_before_key(&after_mixed, &is_key), Some(true));
+    }
 }

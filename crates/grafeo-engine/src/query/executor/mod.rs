@@ -426,14 +426,12 @@ fn note_column_types(chunk: &DataChunk, result: &mut QueryResult) {
     if chunk.column_count() == 0 {
         return;
     }
-    let types: Vec<LogicalType> = (0..chunk.column_count())
-        .map(|column| {
-            chunk
-                .column(column)
-                .map_or(LogicalType::Any, |vector| vector.data_type().clone())
-        })
-        .collect();
-    result.note_types(&types);
+    static ANY: LogicalType = LogicalType::Any;
+    result.note_types((0..chunk.column_count()).map(|column| {
+        chunk
+            .column(column)
+            .map_or(&ANY, |vector| vector.data_type())
+    }));
 }
 
 #[cfg(test)]

@@ -144,12 +144,18 @@ pub struct MvccMemory {
     pub average_chain_depth: f64,
     /// Maximum version chain depth seen.
     pub max_chain_depth: usize,
+    /// The conflict lists and their indexes: the sets of the open transactions (what each
+    /// wrote, deleted, read and claimed), those of commits kept while a transaction that began
+    /// before them is open, and the claim indexes conflict detection looks them up in.
+    pub transaction_sets_bytes: usize,
 }
 
 impl MvccMemory {
     /// Recomputes `total_bytes` from child values.
     pub fn compute_total(&mut self) {
-        self.total_bytes = self.node_version_chains_bytes + self.edge_version_chains_bytes;
+        self.total_bytes = self.node_version_chains_bytes
+            + self.edge_version_chains_bytes
+            + self.transaction_sets_bytes;
     }
 }
 

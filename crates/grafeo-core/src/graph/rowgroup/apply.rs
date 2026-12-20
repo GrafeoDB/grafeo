@@ -22,6 +22,8 @@
 //! write (`collect`). A property set to
 //! null removes the property: the store holds no null (#412 decision Q8).
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,7 +36,7 @@ use grafeo_common::types::{ArcStr, EdgeId, EpochId, NodeId, PropertyKey, Transac
 use grafeo_common::utils::error::LimitBound;
 use grafeo_common::utils::hash::FxHashSet;
 
-use super::account::{Line, Needed};
+use super::account::{Line, Needed, StoreAccount};
 use super::checkpoint::Marks;
 use super::column::Columns;
 use super::part_load::Room;
@@ -47,6 +49,7 @@ use super::{
 use crate::graph::apply::{
     Applied, ApplyError, BackendTransaction, GraphBackend, Writer, check_bulk_row, check_chunk,
 };
+use crate::graph::lpg::dictionary::NameDictionary;
 
 /// How a write is applied.
 #[derive(Debug, Clone, Copy)]
@@ -264,30 +267,6 @@ fn refuse_triple(op: &DataOp) -> ApplyError {
 }
 
 impl Inner {
-    /// Label ids for `labels`, ascending without repeats, created as needed.
-    fn label_ids_for(&mut self, labels: &Labels) -> Vec<u32> {
-        let mut grown = 0;
-        let mut ids: Vec<u32> = labels
-            .iter()
-            .map(|label| {
-                let (id, bytes) = self.labels.get_or_create_counted(label);
-                grown += bytes;
-                id
-            })
-            .collect();
-        self.account.grown(Line::Labels, grown);
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
-    /// The id of key `name`, created as needed; a new name is counted.
-    fn key_id_for(&mut self, name: &str) -> u32 {
-        let (id, grown) = self.keys.get_or_create_counted(name);
-        self.account.grown(Line::Keys, grown);
-        id
-    }
-
     /// Moves label id `label`'s count by `delta`, counting what its list grew
     /// by.
     fn count_label(&mut self, label: u32, delta: i64) {
@@ -300,23 +279,6 @@ impl Inner {
     fn count_edge_type(&mut self, edge_type: u32, delta: i64) {
         let grown = self.counts.edge_type(edge_type, delta);
         self.account.grown(Line::EdgeTypes, grown);
-    }
-
-    /// Key ids for `properties`, created as needed; a null is no value
-    /// (#412 decision Q8), so it is left out.
-    fn key_ids_for<'a>(&mut self, properties: &'a Properties) -> Vec<(u32, &'a Value)> {
-        let mut grown = 0;
-        let ids = properties
-            .iter()
-            .filter(|(_, value)| !value.is_null())
-            .map(|(key, value)| {
-                let (id, bytes) = self.keys.get_or_create_counted(key.as_str());
-                grown += bytes;
-                (id, value)
-            })
-            .collect();
-        self.account.grown(Line::Keys, grown);
-        ids
     }
 
     /// The ids of label names the dictionary holds (it forgets none).
@@ -342,16 +304,27 @@ impl Inner {
         mode: Mode,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.row_taken(Table::Nodes, raw)? {
-            return Err(ApplyError::Exists(Entity::Node(id)));
-        }
-        let label_ids = self.label_ids_for(labels);
-        let values = self.key_ids_for(properties);
         let (index, row) = locate(raw);
-        let group = self
-            .nodes
-            .entry(index)
-            .or_insert_with(|| NodeGroup::new(index));
+        let Self {
+            nodes,
+            labels: label_names,
+            keys,
+            account,
+            ..
+        } = &mut *self;
+        // One lookup of the row group for the check and the write; a row is
+        // taken when it exists in some version or waits (`NodeGroup::taken`).
+        let entry = nodes.entry(index);
+        if let Entry::Occupied(group) = &entry {
+            let group = group.get();
+            debug_assert_eq!(group.index, index, "a node group under another key");
+            if group.taken(row)? {
+                return Err(ApplyError::Exists(Entity::Node(id)));
+            }
+        }
+        let label_ids = label_ids_in(label_names, account, labels);
+        let values = key_ids_in(keys, account, properties);
+        let group = entry.or_insert_with(|| NodeGroup::new(index));
         group.versions_mut()?.set_created(row, mode.stamp);
         // Stamped at once, readers see it now: the next checkpoint writes
         // it (a transaction's write is marked when `stamp` commits it).
@@ -359,7 +332,7 @@ impl Inner {
         group.set_labels(row, &label_ids)?;
         for (key, value) in values {
             if group.columns.set(key, row, value)? {
-                self.account.column_made(Table::Nodes, key);
+                account.column_made(Table::Nodes, key);
             }
         }
         if mode.stamped() {
@@ -384,28 +357,44 @@ impl Inner {
         mut chunk: Option<&mut ChunkEntries>,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if self.row_taken(Table::Edges, raw)? {
-            return Err(ApplyError::Exists(Entity::Edge(id)));
-        }
+        // The ends are looked up first, so the edge's row group is looked up
+        // once; a taken id is still refused before a missing end.
+        let mut missing_end = None;
         for end in [src, dst] {
             if !self.node_visible(end.as_u64(), mode.read)? {
-                return Err(ApplyError::Missing(Entity::Node(end)));
+                missing_end = Some(end);
+                break;
             }
         }
-        let (type_id, grown) = self.edge_types.get_or_create_counted(edge_type);
-        self.account.grown(Line::EdgeTypes, grown);
-        let values = self.key_ids_for(properties);
         let (index, row) = locate(raw);
-        let group = self
-            .edges
-            .entry(index)
-            .or_insert_with(|| EdgeGroup::new(index));
+        let Self {
+            edges,
+            edge_types,
+            keys,
+            account,
+            ..
+        } = &mut *self;
+        let entry = edges.entry(index);
+        if let Entry::Occupied(group) = &entry {
+            let group = group.get();
+            debug_assert_eq!(group.index, index, "an edge group under another key");
+            if group.taken(row)? {
+                return Err(ApplyError::Exists(Entity::Edge(id)));
+            }
+        }
+        if let Some(end) = missing_end {
+            return Err(ApplyError::Missing(Entity::Node(end)));
+        }
+        let (type_id, grown) = edge_types.get_or_create_counted(edge_type);
+        account.grown(Line::EdgeTypes, grown);
+        let values = key_ids_in(keys, account, properties);
+        let group = entry.or_insert_with(|| EdgeGroup::new(index));
         group.versions_mut()?.set_created(row, mode.stamp);
         group.marks.rows |= mode.stamped();
         group.set_ends(row, src.as_u64(), dst.as_u64(), type_id)?;
         for (key, value) in values {
             if group.columns.set(key, row, value)? {
-                self.account.column_made(Table::Edges, key);
+                account.column_made(Table::Edges, key);
             }
         }
         for (node, other, outgoing) in self.kept_ends(src.as_u64(), dst.as_u64()) {
@@ -422,7 +411,7 @@ impl Inner {
             let (group, row) = locate(node);
             let group = self
                 .node_group_mut(group)
-                .ok_or(ApplyError::Missing(Entity::Node(NodeId::new(node))))?;
+                .ok_or_else(|| ApplyError::Missing(Entity::Node(NodeId::new(node))))?;
             group.adjacency_mut(outgoing)?.push(row, adjacent);
             if mode.stamped() {
                 group.marks.mark_adjacency(outgoing);
@@ -457,9 +446,9 @@ impl Inner {
         } else {
             None
         };
-        let (group, row) = self
-            .node_mut(raw)?
-            .ok_or(ApplyError::Missing(Entity::Node(id)))?;
+        let Some((group, row)) = self.node_mut(raw)? else {
+            return Err(ApplyError::Missing(Entity::Node(id)));
+        };
         group.versions_mut()?.set_deleted(row, mode.stamp);
         group.marks.rows |= mode.stamped();
         if mode.stamped() {
@@ -492,9 +481,9 @@ impl Inner {
         } else {
             None
         };
-        let (group, row) = self
-            .edge_mut(raw)?
-            .ok_or(ApplyError::Missing(Entity::Edge(id)))?;
+        let Some((group, row)) = self.edge_mut(raw)? else {
+            return Err(ApplyError::Missing(Entity::Edge(id)));
+        };
         group.versions_mut()?.set_deleted(row, mode.stamp);
         if mode.stamped() {
             self.counts.edges -= 1;
@@ -551,7 +540,13 @@ impl Inner {
     /// meet, and the lock is held from here to the last write.
     fn check_chunk_rows(&self, ops: &[DataOp], read: Read) -> Result<(), ApplyError> {
         let mut ids = Vec::with_capacity(ops.len());
-        let mut seen_ends = FxHashSet::default();
+        // A chunk of edges names about as many ends as edges: room for them at once.
+        let ends = if matches!(ops.first(), Some(DataOp::CreateEdge { .. })) {
+            ops.len()
+        } else {
+            0
+        };
+        let mut seen_ends = FxHashSet::with_capacity_and_hasher(ends, Default::default());
         for op in ops {
             refuse_the_largest_id(op)?;
             match op {
@@ -566,11 +561,9 @@ impl Inner {
                         return Err(ApplyError::Exists(Entity::Edge(*id)));
                     }
                     for end in [src, dst] {
-                        if !seen_ends.contains(end) {
-                            if !self.node_visible(end.as_u64(), read)? {
-                                return Err(ApplyError::Missing(Entity::Node(*end)));
-                            }
-                            seen_ends.insert(*end);
+                        // Seen first here: on `Err` the set goes with the chunk.
+                        if seen_ends.insert(*end) && !self.node_visible(end.as_u64(), read)? {
+                            return Err(ApplyError::Missing(Entity::Node(*end)));
                         }
                     }
                     ids.push(id.as_u64());
@@ -654,25 +647,27 @@ impl Inner {
     }
 
     /// Puts a chunk's adjacency entries in its nodes' lists: per direction,
-    /// sorted, one run per node row group, each group taken into the bracket
-    /// right before its lists change (see [`Adjacency::push_run`]).
+    /// ordered by [`order_entries`], one run per node row group, each group
+    /// taken into the bracket right before its lists change (see
+    /// [`Adjacency::push_run`]).
     fn push_chunk(&mut self, chunk: &mut ChunkEntries, mode: Mode) -> Result<(), ApplyError> {
         let mut rows = Vec::new();
         for (direction, entries) in chunk.iter_mut().enumerate() {
             let outgoing = direction == 1;
-            entries.sort_unstable();
+            let sorted = order_entries(entries);
             for run in entries.chunk_by(|a, b| locate(a.0).0 == locate(b.0).0) {
                 let index = locate(run[0].0).0;
                 self.touch(Touched {
                     nodes: [Some(index), None],
                     edge: None,
                 });
+                // Only ends `create_edge` saw are in a chunk: a missing group is a corrupt store.
                 let group = self
                     .node_group_mut(index)
-                    .ok_or(ApplyError::Missing(Entity::Node(NodeId::new(run[0].0))))?;
+                    .ok_or_else(|| ApplyError::Missing(Entity::Node(NodeId::new(run[0].0))))?;
                 rows.clear();
                 rows.extend(run.iter().map(|(node, entry)| (locate(*node).1, *entry)));
-                group.adjacency_mut(outgoing)?.push_run(&rows);
+                group.adjacency_mut(outgoing)?.push_run(&rows, sorted);
                 if mode.stamped() {
                     group.marks.mark_adjacency(outgoing);
                 }
@@ -712,6 +707,26 @@ pub(super) fn structure_bytes(op: &DataOp) -> usize {
 /// at 1: written to the lists at the chunk's end, a run per row group.
 type ChunkEntries = [Vec<(u64, Adjacent)>; 2];
 
+/// Orders one direction's entries of a chunk for [`Adjacency::push_run`], and says
+/// whether they are now sorted by node and then by entry. Entries already in node order
+/// sort each node's run, a degree's worth. Entries of one node row group in any other
+/// order stay as they are: they go to the delta, whose merge sorts each row itself.
+/// Entries across groups are sorted whole, which groups them.
+fn order_entries(entries: &mut [(u64, Adjacent)]) -> bool {
+    if entries.is_sorted_by_key(|(node, _)| *node) {
+        for run in entries.chunk_by_mut(|a, b| a.0 == b.0) {
+            run.sort_unstable();
+        }
+        return true;
+    }
+    let first = locate(entries[0].0).0;
+    if entries.iter().all(|(node, _)| locate(*node).0 == first) {
+        return false;
+    }
+    entries.sort_unstable();
+    true
+}
+
 /// Refuses a create at the largest id: the next id is one past the largest,
 /// and the last id has none, so it is refused before anything of it is
 /// stored.
@@ -732,7 +747,12 @@ fn refuse_the_largest_id(op: &DataOp) -> Result<(), ApplyError> {
 impl RowGroupStore {
     /// Applies `op` as `writer` once: admitted first (a refusal changes
     /// nothing), counted, and the account settled after.
-    fn apply_once(&self, op: &DataOp, writer: Writer) -> Result<Attempt<Applied>, ApplyError> {
+    fn apply_once(
+        &self,
+        op: &DataOp,
+        writer: Writer,
+        admission: Room,
+    ) -> Result<Attempt<Applied>, ApplyError> {
         let mode = Mode::of(writer, self.keeps_history())?;
         self.refuse_if_dropped()?;
         refuse_the_largest_id(op)?;
@@ -750,7 +770,7 @@ impl RowGroupStore {
                 let indexes = inner.may_grow_indexes(op);
                 inner
                     .account
-                    .admit(payload, thaw, indexes)
+                    .admit(payload, thaw, indexes, admission)
                     .map_err(|Needed(bytes)| ApplyError::Memory(bytes))?;
             }
             // Counted when the bracket closes: at the commit or the rollback
@@ -834,7 +854,7 @@ impl RowGroupStore {
                 let (payload, thaw, indexes) = inner.chunk_admission(ops);
                 inner
                     .account
-                    .admit(payload, thaw, indexes)
+                    .admit(payload, thaw, indexes, Room::Refusable)
                     .map_err(|Needed(bytes)| ApplyError::Memory(bytes))?;
             }
             let inner = &mut *inner;
@@ -893,16 +913,17 @@ impl RowGroupStore {
     /// before. Bounded: a part a concurrent eviction drops again after its
     /// load costs one more try, and a write that keeps losing its parts is
     /// refused instead of running on. `room` says whether the memory limit
-    /// may refuse a load.
+    /// may refuse a load; it is asked only when a part loads, so a write
+    /// that finds its parts in memory pays nothing for it.
     fn with_parts<T>(
         &self,
-        room: Room,
+        room: impl Fn() -> Room,
         attempt: impl Fn() -> Result<Attempt<T>, ApplyError>,
     ) -> Result<T, ApplyError> {
         for _ in 0..MAX_PART_LOADS {
             match attempt()? {
                 Attempt::Done(done) => return Ok(done),
-                Attempt::Load(missing) => self.load_for_write(missing, room)?,
+                Attempt::Load(missing) => self.load_for_write(missing, room())?,
             }
         }
         Err(ApplyError::Refused(format!(
@@ -924,19 +945,27 @@ impl RowGroupStore {
             })
     }
 
-    /// Runs `attempt`; when the memory limit refuses it before any change,
-    /// frees what it can outside the store's lock and runs it once more
-    /// (see `account`).
-    fn with_room<T>(&self, attempt: impl Fn() -> Result<T, ApplyError>) -> Result<T, ApplyError> {
-        match attempt() {
+    /// Runs `attempt` with a refusable admission; when the memory limit
+    /// refuses it before any change, frees what it can outside the store's
+    /// lock and runs it once more, with `retry`'s admission: refusable, or
+    /// forced for a delete, which the limit never refuses (see `account`).
+    fn with_room<T>(
+        &self,
+        retry: impl Fn() -> Room,
+        attempt: impl Fn(Room) -> Result<T, ApplyError>,
+    ) -> Result<T, ApplyError> {
+        match attempt(Room::Refusable) {
             Err(ApplyError::Memory(needed)) => {
                 let Some(manager) = self.memory_manager() else {
                     return Err(ApplyError::Memory(needed));
                 };
-                if !manager.make_room(needed) {
+                // Asked only after a refusal: a write the limit admits pays
+                // nothing for it.
+                let retry = retry();
+                if !manager.make_room(needed) && retry == Room::Refusable {
                     return Err(memory_refused(manager, needed));
                 }
-                match attempt() {
+                match attempt(retry) {
                     Err(ApplyError::Memory(needed)) => Err(memory_refused(manager, needed)),
                     applied => applied,
                 }
@@ -964,6 +993,95 @@ fn memory_refused(manager: &BufferManager, needed: usize) -> ApplyError {
     ApplyError::Limit(Box::new(manager.refusal(LimitBound::MemoryLimit, needed)))
 }
 
+/// Label ids for `labels` in `dictionary`, ascending without repeats,
+/// created as needed; what the dictionary grew by goes to `account`. Takes
+/// the fields, not the store, so a create can name its labels while it
+/// holds its row group.
+fn label_ids_in(
+    dictionary: &mut NameDictionary,
+    account: &mut StoreAccount,
+    labels: &Labels,
+) -> Vec<u32> {
+    let mut grown = 0;
+    let mut ids: Vec<u32> = labels
+        .iter()
+        .map(|label| {
+            let (id, bytes) = dictionary.get_or_create_counted(label);
+            grown += bytes;
+            id
+        })
+        .collect();
+    account.grown(Line::Labels, grown);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Key ids for `properties` in `dictionary`, created as needed (see
+/// [`label_ids_in`]); a null is no value (#412 decision Q8), so it is left
+/// out.
+fn key_ids_in<'a>(
+    dictionary: &mut NameDictionary,
+    account: &mut StoreAccount,
+    properties: &'a Properties,
+) -> Vec<(u32, &'a Value)> {
+    let mut grown = 0;
+    let ids = properties
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| {
+            let (id, bytes) = dictionary.get_or_create_counted(key.as_str());
+            grown += bytes;
+            (id, value)
+        })
+        .collect();
+    account.grown(Line::Keys, grown);
+    ids
+}
+
+/// The parts of one row group a value write changes: the columns, the row,
+/// the creator's stamp and the checkpoint marks.
+type ValueTarget<'a> = (&'a mut Columns, usize, u64, &'a mut Marks);
+
+/// The columns, the row, the creator's stamp and the checkpoint marks of
+/// the node or edge `read` sees, in one lookup of its row group; `None`
+/// when `read` does not see it. Takes the tables, not the store, so a write
+/// can name its key while it holds them.
+fn seen_columns<'a>(
+    nodes: &'a mut BTreeMap<u64, NodeGroup>,
+    edges: &'a mut BTreeMap<u64, EdgeGroup>,
+    entity: Entity,
+    read: Read,
+) -> Result<Option<ValueTarget<'a>>, ApplyError> {
+    grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
+    match entity {
+        Entity::Node(id) => {
+            let (index, row) = locate(id.as_u64());
+            let Some(group) = nodes.get_mut(&index) else {
+                return Ok(None);
+            };
+            debug_assert_eq!(group.index, index, "a node group under another key");
+            if !group.versions()?.visible(row, read) {
+                return Ok(None);
+            }
+            let created = group.version(row)?.created;
+            Ok(Some((&mut group.columns, row, created, &mut group.marks)))
+        }
+        Entity::Edge(id) => {
+            let (index, row) = locate(id.as_u64());
+            let Some(group) = edges.get_mut(&index) else {
+                return Ok(None);
+            };
+            debug_assert_eq!(group.index, index, "an edge group under another key");
+            if !group.versions()?.visible(row, read) {
+                return Ok(None);
+            }
+            let created = group.version(row)?.created;
+            Ok(Some((&mut group.columns, row, created, &mut group.marks)))
+        }
+    }
+}
+
 /// The table of `entity`.
 fn table_of(entity: Entity) -> Table {
     match entity {
@@ -983,15 +1101,22 @@ impl GraphBackend for RowGroupStore {
 
     /// Applies `op` once; when the memory limit refuses it before any
     /// change, frees what it can outside the store's lock and applies it once
-    /// more (see `account`).
+    /// more (see `account`). A delete is never refused: its part loads and
+    /// its retry take what it needs past the limit, after asking for room.
     fn apply(&self, op: &DataOp, writer: Writer) -> Result<Applied, ApplyError> {
-        let applied = self.with_parts(Room::of(writer), || {
-            self.with_room(|| self.apply_once(op, writer))
-        })?;
-        if op.holds_point() {
+        let room = || match op {
+            DataOp::DeleteNode { .. } | DataOp::DeleteEdge { .. } => Room::Forced,
+            _ => Room::of(writer),
+        };
+        let applied = self.with_parts(room, || {
+            self.with_room(room, |admission| self.apply_once(op, writer, admission))
+        });
+        // Returned as it is: an `Applied` moved out and wrapped again costs
+        // every write a copy of it (Callgrind, store_apply rows).
+        if applied.is_ok() && op.holds_point() {
             self.mark_points();
         }
-        Ok(applied)
+        applied
     }
 
     /// Checks every row and admits the whole chunk before its first write,
@@ -1007,9 +1132,10 @@ impl GraphBackend for RowGroupStore {
                 check_bulk_row(op, writer)?;
             }
         }
-        self.with_parts(Room::of(writer), || {
-            self.with_room(|| self.apply_chunk_once(ops, writer))
-        })?;
+        self.with_parts(
+            || Room::of(writer),
+            || self.with_room(|| Room::Refusable, |_| self.apply_chunk_once(ops, writer)),
+        )?;
         if ops.iter().any(DataOp::holds_point) {
             self.mark_points();
         }
@@ -1143,7 +1269,7 @@ impl RowGroupStore {
     ) -> Result<(), ApplyError> {
         let pending = pending_stamp(transaction)?;
         let entries: Vec<&Change> = entries.collect();
-        self.with_parts(Room::Forced, || self.undo_once(pending, &entries))
+        self.with_parts(|| Room::Forced, || self.undo_once(pending, &entries))
     }
 
     /// Undoes `entries` once, or names a part on file and changes nothing.
@@ -1188,18 +1314,19 @@ impl Inner {
         &mut self,
         entity: Entity,
     ) -> Result<(&mut Columns, usize, u64, &mut Marks), ApplyError> {
+        // Commit and undo call it on rows their transaction wrote: `Missing` is a corrupt store.
         match entity {
             Entity::Node(id) => {
-                let (group, row) = self
-                    .node_mut(id.as_u64())?
-                    .ok_or(ApplyError::Missing(entity))?;
+                let Some((group, row)) = self.node_mut(id.as_u64())? else {
+                    return Err(ApplyError::Missing(entity));
+                };
                 let created = group.version(row)?.created;
                 Ok((&mut group.columns, row, created, &mut group.marks))
             }
             Entity::Edge(id) => {
-                let (group, row) = self
-                    .edge_mut(id.as_u64())?
-                    .ok_or(ApplyError::Missing(entity))?;
+                let Some((group, row)) = self.edge_mut(id.as_u64())? else {
+                    return Err(ApplyError::Missing(entity));
+                };
                 let created = group.version(row)?.created;
                 Ok((&mut group.columns, row, created, &mut group.marks))
             }
@@ -1219,27 +1346,34 @@ impl Inner {
     ) -> Result<Applied, ApplyError> {
         let set = value.is_some();
         let value = value.filter(|value| !value.is_null());
-        let seen = match entity {
-            Entity::Node(id) => self.node_visible(id.as_u64(), mode.read)?,
-            Entity::Edge(id) => self.edge_visible(id.as_u64(), mode.read)?,
-        };
-        if !seen {
+        // A node's indexes need the value the write replaces.
+        let indexed = matches!(entity, Entity::Node(_)) && !self.indexes.is_empty();
+        let Self {
+            nodes,
+            edges,
+            keys,
+            account,
+            ..
+        } = &mut *self;
+        let Some((columns, row, created, marks)) = seen_columns(nodes, edges, entity, mode.read)?
+        else {
             return mode.writer.unseen(entity);
-        }
+        };
         let absent = || match mode.writer {
             Writer::Replay { .. } if set => Ok(Applied::Committed),
             _ => mode.writer.no_op(ApplyError::Missing(entity)),
         };
         let key = match value {
-            Some(_) => self.key_id_for(key.as_str()),
-            None => match self.keys.get_id(key.as_str()) {
+            Some(_) => {
+                let (key, grown) = keys.get_or_create_counted(key.as_str());
+                account.grown(Line::Keys, grown);
+                key
+            }
+            None => match keys.get_id(key.as_str()) {
                 Some(key) => key,
                 None => return absent(),
             },
         };
-        // A node's indexes need the value the write replaces.
-        let indexed = matches!(entity, Entity::Node(_)) && !self.indexes.is_empty();
-        let (columns, row, created, marks) = self.columns_mut(entity)?;
         if mode.stamped() {
             marks.keys.mark(key, row);
         }
@@ -1253,7 +1387,7 @@ impl Inner {
         }
         let (version, made) = columns.write(key, row, value, mode.keeps(created))?;
         if made {
-            self.account.column_made(table_of(entity), key);
+            account.column_made(table_of(entity), key);
         }
         if let (true, Entity::Node(id)) = (indexed, entity) {
             self.index_value(id.as_u64(), key, old.as_ref())?;
@@ -1270,23 +1404,19 @@ impl Inner {
         mode: Mode,
     ) -> Result<Applied, ApplyError> {
         let raw = id.as_u64();
-        if !self.node_visible(raw, mode.read)? {
+        // One lookup for the checks; a label is named only once they pass.
+        let Some((group, row)) = self.node_seen(raw, mode.read)? else {
             return mode.writer.unseen(Entity::Node(id));
-        }
-        let label_id = if add {
-            let (id, grown) = self.labels.get_or_create_counted(label);
-            self.account.grown(Line::Labels, grown);
-            id
-        } else {
-            match self.label_id(label) {
-                Some(label_id) => label_id,
-                None => return mode.writer.no_op(ApplyError::Missing(Entity::Node(id))),
-            }
         };
-        let (group, row) = self
-            .node(raw)?
-            .ok_or(ApplyError::Missing(Entity::Node(id)))?;
-        let has = group.label(label_id)?.is_some_and(|rows| rows.get(row));
+        debug_assert!(group.versions()?.exists(row), "a row a reader sees exists");
+        let named = self.label_id(label);
+        if named.is_none() && !add {
+            return mode.writer.no_op(ApplyError::Missing(Entity::Node(id)));
+        }
+        let has = match named {
+            Some(label_id) => group.label(label_id)?.is_some_and(|rows| rows.get(row)),
+            None => false,
+        };
         if has == add {
             let error = if add {
                 ApplyError::Exists(Entity::Node(id))
@@ -1301,9 +1431,17 @@ impl Inner {
         } else {
             Labels::new()
         };
-        let (group, row) = self
-            .node_mut(raw)?
-            .ok_or(ApplyError::Missing(Entity::Node(id)))?;
+        let label_id = match named {
+            Some(label_id) => label_id,
+            None => {
+                let (label_id, grown) = self.labels.get_or_create_counted(label);
+                self.account.grown(Line::Labels, grown);
+                label_id
+            }
+        };
+        let Some((group, row)) = self.node_mut(raw)? else {
+            return Err(ApplyError::Missing(Entity::Node(id)));
+        };
         let version = match mode.keeps(created) {
             Some((stamp, snapshot)) => {
                 let labels = &group.labels;
@@ -1600,9 +1738,10 @@ impl Inner {
             ) => {
                 let entity = Entity::Node(*id);
                 let label_ids = self.known_label_ids(labels)?;
-                let (group, row) = self
-                    .node_mut(id.as_u64())?
-                    .ok_or(ApplyError::Missing(entity))?;
+                // Undo runs newest first, so a node the transaction created is still here.
+                let Some((group, row)) = self.node_mut(id.as_u64())? else {
+                    return Err(ApplyError::Missing(entity));
+                };
                 // A replaced version keeps its node: the before-image is
                 // the transaction's own labels. A created one gives back
                 // what its node kept, unless the transaction created the
@@ -1719,5 +1858,337 @@ impl Inner {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A write the memory limit refuses `refusals` times, then applies; a
+    /// third try fails the test, so a retry that never stops cannot hang it.
+    fn tries(
+        store: &RowGroupStore,
+        retry: Room,
+        needed: usize,
+        refusals: usize,
+    ) -> (Result<(), ApplyError>, Vec<Room>) {
+        let admissions = RefCell::new(Vec::new());
+        let result = store.with_room(
+            || retry,
+            |admission| {
+                let mut seen = admissions.borrow_mut();
+                assert!(seen.len() < 2, "a third try of one write");
+                seen.push(admission);
+                if seen.len() <= refusals {
+                    Err(ApplyError::Memory(needed))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        (result, admissions.into_inner())
+    }
+
+    fn with_limit() -> RowGroupStore {
+        let store = RowGroupStore::new();
+        store.attach_memory(BufferManager::with_budget(64 << 20));
+        store
+    }
+
+    /// Room exists: 1 byte; none can be made: more than the budget.
+    const FITS: usize = 1;
+    const NEVER_FITS: usize = usize::MAX / 4;
+
+    /// A refused write is tried at most twice, whatever the manager answers,
+    /// and a refusal of the second try is the limit's.
+    #[test]
+    fn a_write_refused_by_the_memory_limit_is_tried_at_most_twice() {
+        use Room::{Forced, Refusable};
+        let store = with_limit();
+        let limit = |result: &Result<(), ApplyError>| matches!(result, Err(ApplyError::Limit(_)));
+
+        // Room was made, and the retry is refused again.
+        let (result, seen) = tries(&store, Refusable, FITS, usize::MAX);
+        assert!(limit(&result), "{result:?}");
+        assert_eq!(seen, [Refusable, Refusable]);
+
+        // A forced retry without room, refused again.
+        let (result, seen) = tries(&store, Forced, NEVER_FITS, usize::MAX);
+        assert!(limit(&result), "{result:?}");
+        assert_eq!(seen, [Refusable, Forced]);
+
+        // No room for a refusable write: no retry.
+        let (result, seen) = tries(&store, Refusable, NEVER_FITS, usize::MAX);
+        assert!(limit(&result), "{result:?}");
+        assert_eq!(seen, [Refusable]);
+
+        // A retry that fits applies, with the retry's admission.
+        for retry in [Refusable, Forced] {
+            let (result, seen) = tries(&store, retry, FITS, 1);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(seen, [Refusable, retry]);
+        }
+
+        // Without a manager there is nothing to free: the refusal as it came.
+        let (result, seen) = tries(&RowGroupStore::new(), Forced, FITS, usize::MAX);
+        assert!(
+            matches!(result, Err(ApplyError::Memory(FITS))),
+            "{result:?}"
+        );
+        assert_eq!(seen, [Refusable]);
+    }
+
+    mod chunk_order {
+        use std::collections::BTreeMap;
+
+        use super::super::super::adjacency::Adjacency;
+        use super::*;
+        use crate::graph::conformance::Rng;
+
+        fn entry(edge_type: u32, other: u64, edge: u64) -> Adjacent {
+            Adjacent {
+                edge_type,
+                other,
+                edge,
+            }
+        }
+
+        /// Pushes one direction's entries of a chunk as `push_chunk` does: ordered, then
+        /// a run per node row group into that group's adjacency. Whether they were
+        /// sorted, and the groups in the order taken.
+        fn push_ordered(
+            groups: &mut BTreeMap<u64, Adjacency>,
+            entries: &mut [(u64, Adjacent)],
+        ) -> (bool, Vec<u64>) {
+            let sorted = order_entries(entries);
+            let mut taken = Vec::new();
+            for run in entries.chunk_by(|a, b| locate(a.0).0 == locate(b.0).0) {
+                let index = locate(run[0].0).0;
+                taken.push(index);
+                let rows: Vec<(usize, Adjacent)> = run
+                    .iter()
+                    .map(|(node, entry)| (locate(*node).1, *entry))
+                    .collect();
+                groups.entry(index).or_default().push_run(&rows, sorted);
+            }
+            (sorted, taken)
+        }
+
+        /// The same entries a row at a time.
+        fn push_each(groups: &mut BTreeMap<u64, Adjacency>, entries: &[(u64, Adjacent)]) {
+            for (node, entry) in entries {
+                let (index, row) = locate(*node);
+                groups.entry(index).or_default().push(row, *entry);
+            }
+        }
+
+        /// Each node's list as `of` reads it, sorted first when `as_sets`.
+        fn read(
+            groups: &BTreeMap<u64, Adjacency>,
+            nodes: &[u64],
+            as_sets: bool,
+        ) -> Vec<Vec<Adjacent>> {
+            nodes
+                .iter()
+                .map(|node| {
+                    let (index, row) = locate(*node);
+                    let mut list: Vec<Adjacent> = groups
+                        .get(&index)
+                        .map_or_default(|adjacency| adjacency.of(row).collect());
+                    if as_sets {
+                        list.sort_unstable();
+                    }
+                    list
+                })
+                .collect()
+        }
+
+        fn merge(groups: &mut BTreeMap<u64, Adjacency>) {
+            for adjacency in groups.values_mut() {
+                adjacency.merge();
+            }
+        }
+
+        /// Both directions' entries of edges (source, target, type), ids from `first`.
+        fn directions(edges: &[(u64, u64, u32)], first: u64) -> [Vec<(u64, Adjacent)>; 2] {
+            let mut incoming = Vec::new();
+            let mut outgoing = Vec::new();
+            for (id, &(src, dst, edge_type)) in (first..).zip(edges) {
+                outgoing.push((src, entry(edge_type, dst, id)));
+                incoming.push((dst, entry(edge_type, src, id)));
+            }
+            [incoming, outgoing]
+        }
+
+        /// Pushes both directions of `edges` ordered and a row at a time, checks the
+        /// lists agree as sets before a merge, and returns whether each direction was
+        /// sorted and stayed merged (took the direct path), incoming first.
+        fn push_both(
+            chunked: &mut [BTreeMap<u64, Adjacency>; 2],
+            rows: &mut [BTreeMap<u64, Adjacency>; 2],
+            edges: &[(u64, u64, u32)],
+            first: u64,
+            nodes: &[u64],
+            what: &str,
+        ) -> [(bool, bool); 2] {
+            let mut entries = directions(edges, first);
+            let mut found = [(false, false); 2];
+            for direction in 0..2 {
+                push_each(&mut rows[direction], &entries[direction]);
+                let (sorted, _) = push_ordered(&mut chunked[direction], &mut entries[direction]);
+                let merged = chunked[direction].values().all(Adjacency::is_merged);
+                found[direction] = (sorted, merged);
+                assert_eq!(
+                    read(&chunked[direction], nodes, true),
+                    read(&rows[direction], nodes, true),
+                    "{what}, direction {direction}: the lists as sets"
+                );
+            }
+            found
+        }
+
+        /// Merges both and checks the lists agree entry for entry.
+        fn merged_agree(
+            chunked: &mut [BTreeMap<u64, Adjacency>; 2],
+            rows: &mut [BTreeMap<u64, Adjacency>; 2],
+            nodes: &[u64],
+            what: &str,
+        ) {
+            for direction in 0..2 {
+                merge(&mut chunked[direction]);
+                merge(&mut rows[direction]);
+                assert_eq!(
+                    read(&chunked[direction], nodes, false),
+                    read(&rows[direction], nodes, false),
+                    "{what}, direction {direction}: the merged lists"
+                );
+            }
+        }
+
+        /// A chunk in order of source and random by target: the outgoing side is
+        /// sorted and goes straight to the lists, the incoming side goes to the delta;
+        /// both read as a row at a time does, as sets before a merge and entry for
+        /// entry after.
+        #[test]
+        fn a_chunk_in_source_order_lists_both_directions_as_rows_do() {
+            let mut rng = Rng::new(450);
+            let nodes: Vec<u64> = (0..64).collect();
+            let mut edges = Vec::new();
+            for src in 0..64 {
+                for _ in 0..=rng.below(4) {
+                    let dst = rng.below(64) as u64;
+                    edges.push((src, dst, u32::from(rng.below(2) == 1)));
+                }
+            }
+            let mut chunked: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let mut rows: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let what = "source order";
+            let [incoming, outgoing] = push_both(&mut chunked, &mut rows, &edges, 1, &nodes, what);
+            assert_eq!(outgoing, (true, true), "outgoing: sorted, the direct path");
+            assert_eq!(incoming, (false, false), "incoming: grouped, the delta");
+            merged_agree(&mut chunked, &mut rows, &nodes, what);
+        }
+
+        /// A chunk in node order whose entries are out of order inside each node (two
+        /// edge types, other ends descending) has each node's run sorted, goes
+        /// straight to the lists, and `of_type` finds each entry.
+        #[test]
+        fn a_chunk_in_node_order_sorts_each_node_onto_the_lists() {
+            let mut entries = Vec::new();
+            for node in [3, 5] {
+                for (edge_type, other) in [(1, 9), (0, 8), (1, 4), (0, 2)] {
+                    entries.push((node, entry(edge_type, other, node * 10 + other)));
+                }
+            }
+            let mut groups = BTreeMap::new();
+            let (sorted, taken) = push_ordered(&mut groups, &mut entries);
+            assert!(sorted, "node order: sorted");
+            assert_eq!(taken, [0]);
+            assert!(entries.is_sorted(), "each node's run sorted by entry");
+            let adjacency = &groups[&0];
+            assert!(adjacency.is_merged(), "the direct path");
+            for node in [3, 5] {
+                let row = usize::try_from(node).unwrap();
+                let others = |edge_type| -> Vec<u64> {
+                    adjacency.of_type(row, edge_type).map(|a| a.other).collect()
+                };
+                assert_eq!(others(0), [2, 8], "node {node}, type 0");
+                assert_eq!(others(1), [4, 9], "node {node}, type 1");
+            }
+        }
+
+        /// A random chunk across two node row groups is sorted, each group taken once
+        /// and straight to its lists, and both groups read as a row at a time does.
+        #[test]
+        fn a_random_chunk_across_two_groups_takes_each_group_once() {
+            let mut rng = Rng::new(451);
+            let node = |rng: &mut Rng| {
+                let row = rng.below(32) as u64;
+                if rng.below(2) == 0 {
+                    row
+                } else {
+                    ROWS_PER_GROUP + row
+                }
+            };
+            let edges: Vec<(u64, u64, u32)> = (0..300)
+                .map(|_| (node(&mut rng), node(&mut rng), u32::from(rng.below(2) == 1)))
+                .collect();
+            let nodes: Vec<u64> = (0..32).chain(ROWS_PER_GROUP..ROWS_PER_GROUP + 32).collect();
+            for (direction, mut entries) in directions(&edges, 1).into_iter().enumerate() {
+                let mut chunked = BTreeMap::new();
+                let mut rows = BTreeMap::new();
+                push_each(&mut rows, &entries);
+                let (sorted, taken) = push_ordered(&mut chunked, &mut entries);
+                assert!(sorted, "direction {direction}: across groups, sorted");
+                assert_eq!(taken, [0, 1], "direction {direction}: each group once");
+                assert!(
+                    chunked.values().all(Adjacency::is_merged),
+                    "direction {direction}: the direct path"
+                );
+                assert_eq!(read(&chunked, &nodes, true), read(&rows, &nodes, true));
+                merge(&mut chunked);
+                merge(&mut rows);
+                assert_eq!(read(&chunked, &nodes, false), read(&rows, &nodes, false));
+            }
+        }
+
+        /// Chunks below the last list and then past it: a sorted chunk past the end of
+        /// a merged adjacency goes straight to the lists, one below it goes to the
+        /// delta, and every step reads as a row at a time does.
+        #[test]
+        fn chunks_below_and_past_the_last_list_read_as_rows_do() {
+            let mut rng = Rng::new(452);
+            let nodes: Vec<u64> = (0..48).collect();
+            let sorted_chunk = |rng: &mut Rng, sources: Range<u64>| -> Vec<(u64, u64, u32)> {
+                sources
+                    .flat_map(|src| [(src, 40 + src % 8, 0), (src, rng.below(48) as u64, 1)])
+                    .collect()
+            };
+            let mut chunked: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let mut rows: [BTreeMap<u64, Adjacency>; 2] = Default::default();
+            let past = sorted_chunk(&mut rng, 10..20);
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &past, 1, &nodes, "first");
+            assert_eq!(outgoing, (true, true), "first: the direct path");
+            let below = sorted_chunk(&mut rng, 0..5);
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &below, 100, &nodes, "below");
+            assert_eq!(outgoing, (true, false), "below the last list: the delta");
+            merged_agree(&mut chunked, &mut rows, &nodes, "below");
+            let later = sorted_chunk(&mut rng, 30..40);
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &later, 200, &nodes, "past");
+            assert_eq!(
+                outgoing,
+                (true, true),
+                "past the last list: the direct path"
+            );
+            let random: Vec<(u64, u64, u32)> = (0..40)
+                .map(|_| (rng.below(48) as u64, rng.below(48) as u64, 0))
+                .collect();
+            let [_, outgoing] = push_both(&mut chunked, &mut rows, &random, 300, &nodes, "random");
+            assert!(!outgoing.0, "random: not sorted");
+            merged_agree(&mut chunked, &mut rows, &nodes, "random");
+        }
     }
 }

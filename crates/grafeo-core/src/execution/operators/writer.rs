@@ -646,7 +646,7 @@ impl GraphWriter {
             None => false,
         };
         self.claim(if claims_as_a_delete {
-            WriteClaim::NodeDelete(id)
+            WriteClaim::NodeLabelsRemoved(id)
         } else {
             WriteClaim::Node(id)
         })?;
@@ -1095,8 +1095,9 @@ impl GraphWriter {
     /// after a check of the query's deadline, as one write in progress (see
     /// [`WriteClaims::write_in_progress`]: a checkpoint waits for at most one
     /// chunk); counts its rows and moves them to `kept`, when the recorder
-    /// keeps them, leaving `chunk` empty. On `Err` the rows of the chunk are
-    /// not counted; the bulk range's rollback takes back what the store wrote.
+    /// keeps them, leaving `chunk` empty, after the recorder reserved their
+    /// memory. On `Err` the rows of the chunk are not counted; the bulk
+    /// range's rollback takes back what the store wrote.
     fn apply_bulk_chunk(
         &self,
         target: &Arc<dyn GraphBackend>,
@@ -1108,6 +1109,9 @@ impl GraphWriter {
             return Ok(());
         }
         crate::execution::deadline::check()?;
+        if kept.is_some() {
+            self.recording.recorder.reserve_bulk_rows(chunk)?;
+        }
         let writing = self.write_in_progress();
         target.apply_chunk(chunk, writer).map_err(store_refused)?;
         drop(writing);
@@ -1142,7 +1146,7 @@ impl GraphWriter {
     /// removes it, which its recorded before-image carries for change data
     /// capture.
     fn remove_edge(&self, id: EdgeId, deleted_with: Option<NodeId>) -> Result<bool, OperatorError> {
-        self.claim(WriteClaim::Edge(id))?;
+        self.claim(WriteClaim::EdgeDelete(id))?;
         let recording = &self.recording;
         let op = DataOp::DeleteEdge { id };
         let mut applied = recording

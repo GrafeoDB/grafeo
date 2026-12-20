@@ -1820,3 +1820,141 @@ fn rows_that_cannot_go_are_tried_once_a_collect() {
     assert_eq!(rows_after_writes(&store, stays, 32), [(32, 5_000 - SLICE)]);
     assert_eq!(store.reclaim_counts().bound, 0);
 }
+
+/// What a group's page list may add over the first round by `round`: each round's new ids
+/// reach one more vector, and the list holds a `Vec` a vector, at most twice its length.
+fn page_list_growth(round: u64) -> usize {
+    std::mem::size_of::<Vec<u8>>() * 2 * (usize::try_from(round).unwrap() + 2)
+}
+
+/// Rows created, deleted and reclaimed round after round give their marks back: the label
+/// bitmaps of a group that keeps a live row stay at what the first round left, its columns
+/// (presence bits, a boolean column's bits) grow by no more than the page list, and the
+/// account follows them (#450).
+#[test]
+fn rows_rewritten_round_after_round_give_their_marks_back() {
+    use crate::graph::rowgroup::account::Line;
+    // A vector of rows a round, 20 rounds in one group: the pages of each round's vectors go
+    // with its rows, and the first vector's page, which the live row keeps, is full after
+    // the first round, so only bits and the page list could grow.
+    const ROWS: usize = VECTOR_ROWS;
+    let employees = |store: &RowGroupStore, rows: usize| -> Vec<NodeId> {
+        let ids = store.reserve_node_ids(rows as u64).unwrap();
+        let creates: Vec<DataOp> = ids
+            .clone()
+            .map(|id| DataOp::CreateNode {
+                id: NodeId::new(id),
+                labels: labels(&["Employee"]),
+                properties: properties(&[
+                    ("company", Value::from("Hooli")),
+                    ("remote", Value::Bool(true)),
+                ]),
+            })
+            .collect();
+        apply_all(
+            store,
+            &creates,
+            Writer::Replay {
+                epoch: next_epoch(store),
+            },
+        )
+        .unwrap();
+        store.collect(store.current_epoch());
+        ids.map(NodeId::new).collect()
+    };
+    let store = keeping();
+    let _kept = employees(&store, 1);
+    let marks = |store: &RowGroupStore| {
+        let lines = lines(store);
+        (
+            lines[Line::LabelBitmaps.index()],
+            lines[Line::NodeColumns.index()],
+        )
+    };
+    let mut first = None;
+    for round in 0..20_u64 {
+        let ids = employees(&store, ROWS);
+        let mut tx = Tx::begin(&store, 100 + round);
+        for id in ids {
+            tx.delete_node(id).unwrap();
+        }
+        let deleted = tx.commit().unwrap();
+        store.collect(deleted);
+        store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        assert_eq!(
+            store.account_mismatches(),
+            Vec::<(String, usize, usize)>::new(),
+            "round {round}: the lines that differ (counted, walked)"
+        );
+        let now = marks(&store);
+        match first {
+            None => first = Some(now),
+            Some(first) => {
+                assert_eq!(now.0, first.0, "round {round}: label bitmaps");
+                assert!(
+                    now.1 <= first.1 + page_list_growth(round),
+                    "round {round}: node columns {} against {} in the first round",
+                    now.1,
+                    first.1
+                );
+            }
+        }
+    }
+}
+
+/// The same for edges: the columns' presence bits and a boolean column's bits of an edge
+/// group that keeps a live edge grow by no more than the page list (#450).
+#[test]
+fn edges_rewritten_round_after_round_give_their_marks_back() {
+    use crate::graph::rowgroup::account::Line;
+    const EDGES: usize = VECTOR_ROWS;
+    let store = keeping();
+    let nodes = nodes_of(&store, 100);
+    let knows = |store: &RowGroupStore, edges: usize| -> Vec<EdgeId> {
+        let ids = store.reserve_edge_ids(edges as u64).unwrap();
+        let creates: Vec<DataOp> = ids
+            .clone()
+            .zip(nodes.iter().cycle().zip(nodes.iter().cycle().skip(1)))
+            .map(|(id, (src, dst))| DataOp::CreateEdge {
+                id: EdgeId::new(id),
+                src: *src,
+                dst: *dst,
+                edge_type: "KNOWS".into(),
+                properties: properties(&[
+                    ("since", Value::Int64(2_014)),
+                    ("close", Value::Bool(true)),
+                ]),
+            })
+            .collect();
+        apply_all(
+            store,
+            &creates,
+            Writer::Replay {
+                epoch: next_epoch(store),
+            },
+        )
+        .unwrap();
+        store.collect(store.current_epoch());
+        ids.map(EdgeId::new).collect()
+    };
+    let _kept = knows(&store, 1);
+    let mut first = None;
+    for round in 0..20_u64 {
+        let ids = knows(&store, EDGES);
+        delete_edges(&store, &ids, 100 + round);
+        store.reclaim(ReclaimBudget::All, ReclaimCause::Explicit);
+        assert_eq!(
+            store.account_mismatches(),
+            Vec::<(String, usize, usize)>::new(),
+            "round {round}: the lines that differ (counted, walked)"
+        );
+        let now = lines(&store)[Line::EdgeColumns.index()];
+        match first {
+            None => first = Some(now),
+            Some(first) => assert!(
+                now <= first + page_list_growth(round),
+                "round {round}: edge columns {now} against {first} in the first round"
+            ),
+        }
+    }
+}

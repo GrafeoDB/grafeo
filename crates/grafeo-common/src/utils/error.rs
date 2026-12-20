@@ -1084,6 +1084,7 @@ impl QueryError {
             | QueryErrorKind::InvalidValueType
             | QueryErrorKind::WrongKind
             | QueryErrorKind::InvalidTimeZoneDisplacement
+            | QueryErrorKind::DatetimeFieldOverflow
             | QueryErrorKind::ValuesNotComparable
             | QueryErrorKind::InvalidParameterValue => ErrorCode::QueryExecution,
             QueryErrorKind::Timeout => ErrorCode::QueryTimeout,
@@ -1230,6 +1231,9 @@ pub enum QueryErrorKind {
     /// A time zone that is not a UTC offset (`+01:00`, `Z`, `UTC`), or one
     /// past 14 hours (GQLSTATUS 22009).
     InvalidTimeZoneDisplacement,
+    /// A field of a temporal value outside its range, such as a millisecond
+    /// of 1000 in a truncation's map of fields (GQLSTATUS 22008).
+    DatetimeFieldOverflow,
     /// Two values a comparison cannot compare, such as a node and a number
     /// in GQL (GQLSTATUS 22G04).
     ValuesNotComparable,
@@ -1276,6 +1280,7 @@ impl fmt::Display for QueryErrorKind {
             QueryErrorKind::InvalidTimeZoneDisplacement => {
                 write!(f, "invalid time zone displacement value")
             }
+            QueryErrorKind::DatetimeFieldOverflow => write!(f, "datetime field overflow"),
             QueryErrorKind::ValuesNotComparable => write!(f, "values not comparable"),
             QueryErrorKind::InvalidParameterValue => write!(f, "invalid parameter value"),
             QueryErrorKind::PermissionDenied | QueryErrorKind::ExternalAccessDenied => {

@@ -618,9 +618,9 @@ class GrafeoDB implements Finalizable {
   }
 
   /// What the open had to say, each with `code`, `message` and `context`:
-  /// `MEMORY_LIMIT_PASSED` when what the open holds passes the memory limit (a
-  /// log it replayed; data it left in the file does not count; reads work,
-  /// writes that need memory throw `GRAFEO-S001`), `MEMORY_DETECTION_FALLBACK`,
+  /// `MEMORY_LIMIT_PASSED` when the file's data and a replayed WAL pass the
+  /// memory limit (an open never refuses for memory; what reads load stays
+  /// until close), `MEMORY_DETECTION_FALLBACK`,
   /// `GRAPH_TYPE_NOT_BOUND`, `DELETED_EDGES_LEFT_OUT` (a file of 0.6.3 or
   /// earlier held deleted edges in part, and the open repaired them),
   /// `DAMAGED_STATISTICS` (counts or value ranges in the file are damaged; the

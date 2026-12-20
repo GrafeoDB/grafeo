@@ -1284,6 +1284,67 @@ mod tests {
             assert!(agg.using_partitioned);
             assert_eq!(grouped_counts(&mut agg), want);
         }
+
+        /// Text groups of many key lengths, each longest key so far followed
+        /// by shorter ones, come out the same (keys, counts, first-row order)
+        /// whether the groups stay in a map, stay in partitions, spill at every
+        /// row or move to partitions at the threshold.
+        #[test]
+        fn text_groups_are_the_same_with_and_without_spill() {
+            use tempfile::TempDir;
+
+            let names = ["Gus", "Amsterdam", "", "Vincent Vega", "Mia"];
+            let keys: Vec<Value> = (0..200)
+                .map(|i| {
+                    let name = names[i % names.len()];
+                    Value::String(format!("{name} {}", "ż".repeat(i % 13)).into())
+                })
+                .collect();
+            let grouped = |agg: &mut dyn PushOperator| {
+                let mut sink = CollectorSink::new();
+                for chunk in keys.chunks(50) {
+                    let chunk = DataChunk::new(vec![ValueVector::from_values(chunk)]);
+                    agg.push(chunk, &mut sink).unwrap();
+                }
+                agg.finalize(&mut sink).unwrap();
+                sink.into_chunks()
+                    .iter()
+                    .flat_map(|chunk| {
+                        chunk
+                            .selected_indices()
+                            .map(|row| {
+                                let value = |column| chunk.column(column).unwrap().get_value(row);
+                                (value(0).unwrap(), value(1).unwrap())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let want = grouped(&mut AggregatePushOperator::new(
+                vec![0],
+                vec![AggregateExpr::count_star()],
+            ));
+            assert_eq!(want.len(), 65);
+            for threshold in [usize::MAX, 20, 1] {
+                let temp_dir = TempDir::new().unwrap();
+                let manager = Arc::new(SpillManager::new(temp_dir.path()).unwrap());
+                let mut agg = SpillableAggregatePushOperator::with_spilling(
+                    vec![0],
+                    vec![AggregateExpr::count_star()],
+                    manager,
+                    threshold,
+                );
+                assert_eq!(grouped(&mut agg), want, "threshold {threshold}");
+            }
+            let temp_dir = TempDir::new().unwrap();
+            let mut agg =
+                SpillableAggregatePushOperator::new(vec![0], vec![AggregateExpr::count_star()])
+                    .with_threshold(30);
+            agg.spill_manager = Some(Arc::new(SpillManager::new(temp_dir.path()).unwrap()));
+            let moved = grouped(&mut agg);
+            assert!(agg.using_partitioned);
+            assert_eq!(moved, want, "moved at the threshold");
+        }
     }
 
     // ---------------------------------------------------------------

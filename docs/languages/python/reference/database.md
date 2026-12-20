@@ -1149,9 +1149,9 @@ def validate_shacl(self, shapes_graph: str) -> Dict[str, Any]
 
 | Key | Type | Description |
 | --- | ---- | ----------- |
-| `conforms` | `bool` | `True` if no violations were found |
-| `results` | `list[dict]` | One dict per violation |
-| `results_text` | `str` | Human-readable summary of all violations |
+| `conforms` | `bool` | `True` if validation gave no result, of any severity |
+| `results` | `list[dict]` | One dict per result |
+| `results_text` | `str` | Human-readable summary of all results |
 
 **Each result dict contains:**
 

@@ -275,6 +275,7 @@ impl DataOp {
     /// Whether a value the op writes is or holds a point (see
     /// [`Value::holds_point`]).
     #[must_use]
+    #[inline]
     pub fn holds_point(&self) -> bool {
         match self {
             Self::CreateNode { properties, .. } | Self::CreateEdge { properties, .. } => {
@@ -804,6 +805,31 @@ impl ChangeSet {
     /// not a range of `graph`, or a row is not a create in the range's table
     /// at one of its ids (with real endpoints for an edge).
     pub fn push_bulk_rows(&mut self, graph: GraphSlot, rows: Vec<DataOp>) -> Result<()> {
+        self.push_rows(graph, rows, None)
+    }
+
+    /// [`push_bulk_rows`](Self::push_bulk_rows) with `count`, what the rows hold, counted as the
+    /// bulk write applied them ([`BulkRowsCount`]): the set takes that count and does not walk
+    /// the rows again.
+    ///
+    /// # Errors
+    ///
+    /// As [`push_bulk_rows`](Self::push_bulk_rows).
+    pub fn push_counted_bulk_rows(
+        &mut self,
+        graph: GraphSlot,
+        rows: Vec<DataOp>,
+        count: BulkRowsCount,
+    ) -> Result<()> {
+        self.push_rows(graph, rows, Some(count))
+    }
+
+    fn push_rows(
+        &mut self,
+        graph: GraphSlot,
+        rows: Vec<DataOp>,
+        count: Option<BulkRowsCount>,
+    ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -825,8 +851,24 @@ impl ChangeSet {
                 range.table, range.ids
             )));
         }
-        for row in &rows {
-            self.held.row(row, Count::Add);
+        match count {
+            Some(count) => {
+                debug_assert_eq!(
+                    count.bytes(),
+                    {
+                        let mut recount = BulkRowsCount::default();
+                        recount.add(&rows);
+                        recount.bytes()
+                    },
+                    "a bulk write's count is of the rows it hands over"
+                );
+                self.held.merge(count.held);
+            }
+            None => {
+                for row in &rows {
+                    self.held.row(row, Count::Add);
+                }
+            }
         }
         // `at` is the last entry: the rows kept last are its or older.
         let at = self.entries.len() - 1;
@@ -1060,11 +1102,7 @@ impl ChangeSet {
             })
             .fold(0, usize::saturating_add);
         let entries = self.entries.len().saturating_mul(size_of::<Change>());
-        let shared = self
-            .held
-            .shared
-            .len()
-            .saturating_mul(size_of::<(usize, (usize, usize))>());
+        let shared = self.held.shared.len().saturating_mul(SHARED_ENTRY_BYTES);
         size_of::<Self>()
             .saturating_add(graphs)
             .saturating_add(entries)
@@ -1250,6 +1288,9 @@ pub struct WrittenEntities<'a> {
 /// entries share it.
 const SHARED_FROM_BYTES: usize = 256;
 
+/// What one large shared payload adds to a set's count: its entry in [`Held::shared`].
+const SHARED_ENTRY_BYTES: usize = size_of::<(usize, (usize, usize))>();
+
 /// The bytes of committed state a write with the before-image `before` replaced, as the
 /// snapshot and history retention limits count them: the entry's own size and what the image
 /// holds; nothing for a write that replaced nothing (a create, a value set where there was none).
@@ -1264,6 +1305,34 @@ pub fn superseded_bytes(before: &Before) -> usize {
     held.own(size_of::<Change>(), Count::Add);
     held.before(before, Count::Add);
     held.bytes
+}
+
+/// What rows a bulk write will keep with its bulk range hold, counted before they reach the set:
+/// what the write reserves as it applies them, handed to the set with the rows
+/// ([`ChangeSet::push_counted_bulk_rows`]) so the set does not count them again.
+#[derive(Debug, Default)]
+pub struct BulkRowsCount {
+    held: Held,
+}
+
+impl BulkRowsCount {
+    /// Counts `rows` as well.
+    pub fn add(&mut self, rows: &[DataOp]) {
+        for row in rows {
+            self.held.row(row, Count::Add);
+        }
+    }
+
+    /// The bytes [`ChangeSet::approx_bytes`] adds for the rows counted, a large payload several
+    /// of them share once: never less than the set adds once it holds them.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.held
+            .shared
+            .len()
+            .saturating_mul(SHARED_ENTRY_BYTES)
+            .saturating_add(self.held.bytes)
+    }
 }
 
 /// What a set's entries hold on the heap (see [`ChangeSet::approx_bytes`]).
@@ -1330,6 +1399,21 @@ impl Held {
         {
             self.own(size_of::<Change>(), count);
             self.before(before, count);
+        }
+    }
+
+    /// Takes `other`'s count as well, as if its entries had been counted here: a large payload
+    /// both hold counts once.
+    fn merge(&mut self, other: Held) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.points += other.points;
+        for (address, (holders, bytes)) in other.shared {
+            if let Some(held) = self.shared.get_mut(&address) {
+                held.0 += holders;
+                self.own(bytes, Count::Remove);
+            } else {
+                self.shared.insert(address, (holders, bytes));
+            }
         }
     }
 
@@ -2613,6 +2697,58 @@ mod tests {
     /// replaced nothing, while the range stays one entry for undo and stamp.
     /// A rollback to a savepoint before the range drops them with it. Rows
     /// that do not belong to the range are refused, and nothing is kept.
+    /// Rows handed over with their count leave the set counting what it counts for the same rows
+    /// walked: a large payload the set holds already, or several rows share, counts once; and
+    /// a rollback past them gives the set's count back to where it was (#450).
+    #[test]
+    fn counted_bulk_rows_count_as_the_rows_walked() {
+        let held_by_the_set = Value::from("Amsterdam ".repeat(30));
+        let held_by_two_rows = Value::from("Berlin ".repeat(50));
+        let city =
+            |id: u64, name: &Value| create_node(id, &["City"], vec![("name".into(), name.clone())]);
+        let rows = vec![
+            city(3, &held_by_the_set),
+            city(4, &held_by_two_rows),
+            city(5, &held_by_two_rows),
+            city(6, &Value::from("Paris")),
+        ];
+        let set_up = || {
+            let mut set = ChangeSet::new();
+            let default = set.slot(lpg(None)).unwrap();
+            set.push(default, city(1, &held_by_the_set), Before::Absent, Created)
+                .unwrap();
+            let mark = set.mark();
+            let start = set.approx_bytes();
+            set.push_bulk(BulkRange {
+                graph: default,
+                table: Table::Nodes,
+                ids: 3..7,
+            })
+            .unwrap();
+            (set, default, mark, start)
+        };
+        let (mut walked, default, walked_mark, start) = set_up();
+        walked.push_bulk_rows(default, rows.clone()).unwrap();
+        let (mut counted, default, counted_mark, _) = set_up();
+        let ranged = counted.approx_bytes();
+        let mut count = BulkRowsCount::default();
+        count.add(&rows[..2]);
+        count.add(&rows[2..]);
+        let reserved = count.bytes();
+        counted
+            .push_counted_bulk_rows(default, rows, count)
+            .unwrap();
+        assert_eq!(counted.approx_bytes(), walked.approx_bytes());
+        assert!(
+            reserved >= counted.approx_bytes() - ranged,
+            "the count reserved ({reserved}) covers what the rows add"
+        );
+        walked.split_off(walked_mark);
+        counted.split_off(counted_mark);
+        assert_eq!(walked.approx_bytes(), start);
+        assert_eq!(counted.approx_bytes(), start);
+    }
+
     #[test]
     fn a_bulk_range_keeps_the_rows_it_is_given_for_the_commit() {
         let mut set = ChangeSet::new();

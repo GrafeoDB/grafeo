@@ -886,6 +886,62 @@ fn a_member_that_waits_for_its_reclamation_is_listed() {
     }
 }
 
+/// Deleted nodes the index never held are not listed, whether they wait for
+/// their reclamation or their versions are not yet collected: twenty people
+/// with a vector beside the eighty docs. Listed, they would count towards the
+/// share past which an open builds the index from the rows instead of
+/// restoring it.
+#[test]
+fn deleted_nodes_the_index_never_held_are_not_listed() {
+    let people = 41..61;
+    for build in BUILDS {
+        let (root, index) = docs(build);
+        root.set_reclaim_limit(usize::MAX);
+        for id in people.clone() {
+            immediately(
+                &root,
+                &DataOp::CreateNode {
+                    id: NodeId::new(id),
+                    labels: labels(&["Person"]),
+                    properties: properties(&[("emb", vector(id))]),
+                },
+            );
+        }
+        for id in people.clone().take(10) {
+            immediately(
+                &root,
+                &DataOp::DeleteNode {
+                    id: NodeId::new(id),
+                },
+            );
+        }
+        root.collect(root.current_epoch());
+        for id in people.clone().skip(10) {
+            immediately(
+                &root,
+                &DataOp::DeleteNode {
+                    id: NodeId::new(id),
+                },
+            );
+        }
+        assert_eq!(root.waiting_rows().0, 10, "{build:?}: ten wait");
+        assert!(
+            people.clone().all(|id| !index.contains(NodeId::new(id))),
+            "{build:?}: no person is a member"
+        );
+        let image = checkpoint(&root, None, 1).image;
+        let (meta, _, listed) = restored(&image, build);
+        assert_eq!(listed, Vec::<NodeId>::new(), "{build:?}");
+        assert!(
+            !crate::graph::rowgroup::index::vector::built_cheaper(
+                listed.len(),
+                meta.indexes[0].members()
+            ),
+            "{build:?}: an open restores the index"
+        );
+    }
+}
+
 /// A search after such an image is restored finds the doc that shares the
 /// deleted one's vector: as its alias it would be lost with it, since the rows
 /// at the epoch have no vector for the deleted doc.

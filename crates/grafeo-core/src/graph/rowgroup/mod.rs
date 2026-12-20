@@ -539,6 +539,17 @@ impl NodeGroup {
             .sum()
     }
 
+    /// Gives back the label bits and the presence bits past the last row that has them, once
+    /// a reclamation cleared its rows (#450).
+    fn shrink_marks(&mut self) {
+        for rows in self.labels.values_mut().filter_map(Part::get_mut) {
+            let before = rows.heap_bytes();
+            rows.shrink();
+            self.label_bytes = sub_count(self.label_bytes, before - rows.heap_bytes());
+        }
+        self.columns.shrink_bits();
+    }
+
     /// Drops the bitmap of label `label`, for a label no row has.
     fn forget_label(&mut self, label: u32) {
         if let Some(rows) = self.labels.remove(&label)
@@ -597,7 +608,7 @@ impl NodeGroup {
 
     /// The row's newest label ids, ascending.
     fn labels_of(&self, row: usize) -> Result<Vec<u32>, Missing> {
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(self.labels.len().min(LABELS_RESERVED));
         for (&label, part) in &self.labels {
             let rows = part
                 .get()
@@ -645,14 +656,27 @@ impl NodeGroup {
         Ok(Some(mask))
     }
 
-    /// Whether the row has label id `label` as `read` sees it.
-    fn has_label_at(&self, row: usize, label: u32, read: Read) -> Result<bool, Missing> {
+    /// Whether the row has label id `label` as `read` sees it: `None` when
+    /// the label's bitmap is on file, which [`label_missing`](Self::label_missing)
+    /// names. It builds no [`Missing`], so the check stays a leaf that
+    /// returns in one register (a hop count checks a label per edge).
+    fn has_label_at(&self, row: usize, label: u32, read: Read) -> Option<bool> {
         if !self.label_updates.is_empty()
             && let Some(kept) = self.label_updates.saved(row, read)
         {
-            return Ok(kept.binary_search(&label).is_ok());
+            return Some(kept.binary_search(&label).is_ok());
         }
-        Ok(self.label(label)?.is_some_and(|rows| rows.get(row)))
+        match self.labels.get(&label) {
+            None => Some(false),
+            Some(part) => part.get().map(|rows| rows.get(row)),
+        }
+    }
+
+    /// The miss of label `label`'s bitmap: what a [`has_label_at`](Self::has_label_at)
+    /// that answered `None` loads.
+    #[cold]
+    fn label_missing(&self, label: u32) -> Missing {
+        self.missing(PartKind::Label(label))
     }
 
     /// Gives the row exactly the labels `ids`.
@@ -1166,6 +1190,21 @@ struct Inner {
 /// How often a read loads the same part again before it reports a bug: an
 /// eviction between the load and the read costs one more.
 const READ_RELOADS: u32 = 64;
+
+/// The most label ids a row's label list reserves room for up front: a row
+/// holds few labels, however many its group has, and one with more grows.
+const LABELS_RESERVED: usize = 8;
+
+/// The most values a row's value list reserves room for up front: a row of a
+/// wide, sparse group holds few of its group's columns, and one with more grows.
+const VALUES_RESERVED: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// What a test runs after each load of a read, before the read runs again.
+    static AFTER_READ_LOAD: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// The row groups a bracket holds at most: an op touches three at most (an
 /// edge's row group and its ends'), and the writes of one row or one
@@ -1793,24 +1832,27 @@ impl Inner {
             .collect()
     }
 
-    /// The newest values of a row's columns, sorted by key name.
+    /// The newest values of a row's columns, sorted by key name. Reserves
+    /// nothing: a delete keeps them as its image, counted by capacity.
     fn values(&self, columns: &Columns, row: usize) -> Result<Properties, Missing> {
-        self.named(columns.row(row))
+        self.named(columns.row(row), 0)
     }
 
     /// The values of a row's columns as `read` sees them, sorted by key
     /// name.
     fn values_at(&self, columns: &Columns, row: usize, read: Read) -> Result<Properties, Missing> {
-        self.named(columns.row_at(row, read))
+        self.named(columns.row_at(row, read), VALUES_RESERVED)
     }
 
-    /// Values by key id as values by key name, sorted by it; the first chunk
-    /// on file stops it.
+    /// Values by key id as values by key name, sorted by it, with room for at
+    /// most `room` of them up front; the first chunk on file stops it.
     fn named(
         &self,
         values: impl Iterator<Item = Result<(u32, Value), Missing>>,
+        room: usize,
     ) -> Result<Properties, Missing> {
-        let mut named = Properties::new();
+        let room = values.size_hint().1.unwrap_or(0).min(room);
+        let mut named = Properties::with_capacity(room);
         for found in values {
             let (key, value) = found?;
             if let Some(name) = self.keys.get_name(key) {
@@ -2088,13 +2130,15 @@ impl RowGroupStore {
         &self,
         mut read: impl FnMut(&Inner) -> Result<T, Missing>,
     ) -> grafeo_common::utils::error::Result<T> {
-        // The first attempt inline, its lock released before a load.
-        let first = read(&self.inner.read());
-        match first {
-            Ok(value) => Ok(value),
-            Err(missing) => self.read_again(missing, |inner| {
-                read(inner).map_err(residency::ReadError::from)
-            }),
+        // `read` is called in one place, so it inlines here; the lock is
+        // released before a load, which one body does for every read.
+        let mut again = (None, 0);
+        loop {
+            let tried = read(&self.inner.read());
+            match tried {
+                Ok(value) => return Ok(value),
+                Err(missing) => self.reload(missing, &mut again)?,
+            }
         }
     }
 
@@ -2109,44 +2153,51 @@ impl RowGroupStore {
         &self,
         mut read: impl FnMut(&Inner) -> Result<T, residency::ReadError>,
     ) -> grafeo_common::utils::error::Result<T> {
-        let first = read(&self.inner.read());
-        match first {
-            Ok(value) => Ok(value),
-            Err(residency::ReadError::Failed(error)) => Err(error),
-            Err(residency::ReadError::OnFile(missing)) => self.read_again(missing, read),
+        let mut again = (None, 0);
+        loop {
+            let tried = read(&self.inner.read());
+            match tried {
+                Ok(value) => return Ok(value),
+                Err(residency::ReadError::Failed(error)) => return Err(error),
+                Err(residency::ReadError::OnFile(missing)) => self.reload(missing, &mut again)?,
+            }
         }
     }
 
-    /// Loads `missing` and runs `read` again, until it returns: the path of
-    /// a read that met a part on file.
+    /// Loads `missing`, which a read met on file, before the read runs
+    /// again: the path every read shares, out of their way. `again` holds
+    /// the read's last miss and how many times in a row it missed.
+    ///
+    /// # Errors
+    ///
+    /// The load's error, or an internal error when the same part misses
+    /// again after [`READ_RELOADS`] loads in a row.
     #[cold]
     #[inline(never)]
-    fn read_again<T>(
+    fn reload(
         &self,
-        mut missing: Missing,
-        mut read: impl FnMut(&Inner) -> Result<T, residency::ReadError>,
-    ) -> grafeo_common::utils::error::Result<T> {
+        missing: Missing,
+        again: &mut (Option<Missing>, u32),
+    ) -> grafeo_common::utils::error::Result<()> {
         // The same part missed again right after its load: an eviction took
         // it meanwhile, which a read survives; one that never stops is a bug.
-        let mut again = (None, 0_u32);
-        loop {
-            again = match again {
-                (Some(last), count) if last == missing => (Some(missing), count + 1),
-                _ => (Some(missing), 1),
-            };
-            if again.1 > READ_RELOADS {
-                return Err(grafeo_common::utils::error::Error::Internal(format!(
-                    "{missing}, again after {READ_RELOADS} loads"
-                )));
-            }
-            self.load(missing, part_load::Room::Forced)?;
-            let next = read(&self.inner.read());
-            missing = match next {
-                Ok(value) => return Ok(value),
-                Err(residency::ReadError::Failed(error)) => return Err(error),
-                Err(residency::ReadError::OnFile(missing)) => missing,
-            };
+        *again = match *again {
+            (Some(last), count) if last == missing => (Some(missing), count + 1),
+            _ => (Some(missing), 1),
+        };
+        if again.1 > READ_RELOADS {
+            return Err(grafeo_common::utils::error::Error::Internal(format!(
+                "{missing}, again after {READ_RELOADS} loads"
+            )));
         }
+        self.load(missing, part_load::Room::Forced)?;
+        #[cfg(test)]
+        AFTER_READ_LOAD.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        Ok(())
     }
 
     /// An empty store that keeps each node's incoming edges, or with
@@ -2323,6 +2374,53 @@ impl RowGroupStore {
 #[cfg(test)]
 mod tests {
     use super::{ABSENT, PENDING, Read, RowVersion, locate};
+
+    /// A node read in a wide, sparse group reserves room for a few values and labels, not one
+    /// per key or label of the group.
+    #[test]
+    fn a_read_in_a_wide_sparse_group_reserves_a_few_entries() {
+        use grafeo_common::types::{PropertyKey, Value};
+
+        let store = super::RowGroupStore::new();
+        for i in 0..1_000_i64 {
+            store.create_node_with_props(
+                &[format!("Label{}", i % 100).as_str()],
+                &[(PropertyKey::new(format!("key{i}")), Value::Int64(i))],
+            );
+        }
+        let mia = store.create_node_with_props(
+            &["Person"],
+            &[
+                (PropertyKey::new("name"), Value::from("Mia")),
+                (PropertyKey::new("age"), Value::Int64(3)),
+            ],
+        );
+        let inner = store.inner.read();
+        let (group, row) = inner.node(mia.as_u64()).unwrap().unwrap();
+        assert!(group.labels.len() > 100, "the group has many labels");
+        let values = inner
+            .values_at(&group.columns, row, super::Read::At(u64::MAX))
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values.capacity() < 100,
+            "{} values reserved for 2 of 1,002 keys",
+            values.capacity()
+        );
+        let image = inner.node_image(mia.as_u64()).unwrap().unwrap();
+        assert!(
+            image.properties.capacity() < 8,
+            "{} values reserved in the image of 2",
+            image.properties.capacity()
+        );
+        let labels = group.labels_of(row).unwrap();
+        assert_eq!(labels.len(), 1);
+        assert!(
+            labels.capacity() < 50,
+            "{} labels reserved for 1 of 101",
+            labels.capacity()
+        );
+    }
 
     /// A row `collect` takes out leaves no label, value or adjacency entry
     /// in its row group, nor does its edge.

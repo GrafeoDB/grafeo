@@ -117,7 +117,9 @@ impl RowGroupStore {
                 };
                 Ok(Some(
                     group.version(row)?.visible(now)
-                        && group.has_label_at(row, label, now)?
+                        && group
+                            .has_label_at(row, label, now)
+                            .ok_or_else(|| group.label_missing(label))?
                         && inner
                             .keys
                             .get_id(key.as_str())
@@ -243,7 +245,9 @@ impl LoadTarget for RowGroupStore {
                 return Ok(None);
             }
             Ok(Some(match inner.label_id(label) {
-                Some(label) => group.has_label_at(row, label, now)?,
+                Some(label) => group
+                    .has_label_at(row, label, now)
+                    .ok_or_else(|| group.label_missing(label))?,
                 None => false,
             }))
         })?;

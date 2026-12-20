@@ -519,6 +519,57 @@ fn labels_and_creates_write_their_row_group_only() {
     assert_eq!(committed(&loaded(&third.image)), committed(&*root));
 }
 
+/// A bulk range marks the adjacency of its own edges' ends only, not of every edge of the
+/// groups it touches: of two edges in one edge group, one between the first node group's
+/// people and one between the second's, each range marks its own node group.
+#[test]
+fn a_bulk_range_marks_only_its_own_edges_ends() {
+    use grafeo_common::change::{BulkRange, ChangeSet, DataModel, GraphRef, Table};
+
+    let (root, vincent, jules) = people_in_two_groups();
+    let gus = NodeId::new(1);
+    let alix = NodeId::new(0);
+    let ids = root.reserve_edge_ids(2).unwrap();
+    for (id, src, dst) in [(ids.start, gus, alix), (ids.start + 1, vincent, jules)] {
+        immediately(
+            &root,
+            &DataOp::CreateEdge {
+                id: EdgeId::new(id),
+                src,
+                dst,
+                edge_type: ArcStr::from("KNOWS"),
+                properties: properties(&[]),
+            },
+        );
+    }
+    let graph = ChangeSet::new()
+        .slot(GraphRef {
+            model: DataModel::Lpg,
+            key: None,
+        })
+        .unwrap();
+    let marked = |id: u64| {
+        let mut inner = root.inner.write();
+        for group in inner.nodes.values_mut() {
+            group.marks = Marks::default();
+        }
+        inner.mark_bulk(&BulkRange {
+            graph,
+            table: Table::Edges,
+            ids: id..id + 1,
+        });
+        inner
+            .nodes
+            .iter()
+            .map(|(index, group)| (*index, group.marks.adjacency))
+            .filter(|(_, adjacency)| *adjacency != super::AdjacencyMarks::default())
+            .map(|(index, adjacency)| (index, adjacency.outgoing, adjacency.incoming))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(marked(ids.start), [(0, true, true)], "Gus to Alix");
+    assert_eq!(marked(ids.start + 1), [(1, true, true)], "Vincent to Jules");
+}
+
 /// An edge created between the groups writes the edge group, Gus's
 /// outgoing adjacency in the first node group and Jules's incoming one in
 /// the second, and none of the nodes' columns.
@@ -1178,6 +1229,74 @@ fn a_batch_read_of_a_column_on_file_reads_its_values() {
     assert_eq!(read, expected);
 }
 
+/// A batch read of text after a reopen reads what a store that never left memory reads, for ids
+/// in any order: ascending, descending, repeated, the same rows of both row groups one after the
+/// other, an id with no node, back and forth across the chunks of one group; a batch of fewer
+/// rows than a chunk's dictionary has entries and batches of more. The first batch loads the
+/// chunks it reads, the others read them in memory.
+#[test]
+fn a_batch_read_after_a_reopen_reads_ids_in_any_order() {
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+
+    let root = Arc::new(RowGroupStore::new());
+    let cities = ["Amsterdam", "", "Kraków", "Zürich"];
+    let mut ids = Vec::new();
+    for group in [0_u64, 65_536] {
+        for (row, city) in (0..300_u64).zip(cities.iter().cycle()) {
+            let id = NodeId::new(group + row);
+            let name = format!("Mia {group} {row}");
+            immediately(
+                &root,
+                &DataOp::CreateNode {
+                    id,
+                    labels: labels(&["Person"]),
+                    properties: properties(&[
+                        ("city", Value::from(*city)),
+                        ("name", Value::from(name.as_str())),
+                    ]),
+                },
+            );
+            ids.push(id);
+        }
+    }
+    let caps = ChunkCaps {
+        max_rows: 64,
+        max_bytes: 1 << 20,
+    };
+    let first = checkpoint_with(&root, None, 1, caps, None);
+    let store = opened(RowGroupStore::new(), &first.image, caps, None);
+    let view = ReadView::latest();
+    let no_node = NodeId::new(400);
+    let orders = [
+        ids.clone(),
+        ids.iter().rev().copied().collect(),
+        vec![ids[5], ids[5], ids[305], ids[5], ids[305], ids[305]],
+        vec![
+            ids[3], no_node, ids[2], ids[1], ids[0], ids[63], ids[64], ids[65], ids[0],
+        ],
+        vec![ids[299]],
+    ];
+    for key in ["name", "city"] {
+        let key = PropertyKey::from(key);
+        for order in &orders {
+            let expected = root.node_property_batch(order, &key, view).unwrap();
+            assert_eq!(
+                expected.iter().filter(|value| value.is_none()).count(),
+                order.iter().filter(|id| **id == no_node).count(),
+                "{key:?}"
+            );
+            assert_eq!(
+                store.node_property_batch(order, &key, view).unwrap(),
+                expected,
+                "{key:?}, {} ids from {:?}",
+                order.len(),
+                order.first()
+            );
+        }
+    }
+}
+
 /// A collect marks the edges it takes out, not one that waits in a vector with
 /// a later delete: the checkpoint marks that one, in every group that holds it.
 #[test]
@@ -1555,4 +1674,268 @@ fn a_publish_without_an_on_file_parts_chunks_keeps_its_refs() {
         &refs,
         "the part keeps its chunks"
     );
+}
+
+/// A point read of a node or edge property answers what the whole-row read of a store that never
+/// left memory answers, at every residency from every part on file to every part in memory (one
+/// part loaded at a time, oldest and newest first), for the newest view and one from before a
+/// delete the history holds. The keys cover a value, no value at the row, a key named but without
+/// a column in the row's group, a key never named, and a row whose group is absent.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_point_read_answers_what_the_whole_row_says_at_every_residency() {
+    use crate::graph::rowgroup::part_load::Room;
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+
+    let root = Arc::new(RowGroupStore::new());
+    let people = people(&*root).unwrap();
+    let (vincent, jules) = (NodeId::new(65_536), NodeId::new(65_537));
+    for (id, name) in [(vincent, "Vincent"), (jules, "Jules")] {
+        immediately(
+            &root,
+            &DataOp::CreateNode {
+                id,
+                labels: labels(&["Person"]),
+                properties: properties(&[("name", Value::from(name)), ("age", Value::Int64(40))]),
+            },
+        );
+    }
+    let vincent_alix = EdgeId::new(root.reserve_edge_ids(1).unwrap().start);
+    immediately(
+        &root,
+        &DataOp::CreateEdge {
+            id: vincent_alix,
+            src: vincent,
+            dst: people.alix,
+            edge_type: ArcStr::from("KNOWS"),
+            properties: properties(&[("since", Value::Int64(1994))]),
+        },
+    );
+    root.set_keeps_history(true);
+    let before = root.current_epoch();
+    assert!(root.delete_node(jules));
+    assert!(root.delete_edge(people.gus_mia));
+    let caps = ChunkCaps::DEFAULT;
+    let first = checkpoint_with(&root, None, 1, caps, Some(before));
+
+    let absent = 3 * ROWS_PER_GROUP;
+    let nodes = [
+        people.alix,
+        people.gus,
+        people.mia,
+        vincent,
+        jules,
+        NodeId::new(absent),
+    ];
+    let edges = [
+        people.alix_gus,
+        people.gus_mia,
+        vincent_alix,
+        EdgeId::new(absent),
+    ];
+    let keys = ["name", "age", "city", "since", "never named"];
+    let views = [ReadView::latest(), ReadView::committed(before)];
+    let expected = |id: NodeId, key: &str, view| {
+        root.node(id, view)
+            .unwrap()
+            .and_then(|node| node.properties.get(&PropertyKey::from(key)).cloned())
+    };
+    let expected_edge = |id: EdgeId, key: &str, view| {
+        root.edge(id, view)
+            .unwrap()
+            .and_then(|edge| edge.properties.get(&PropertyKey::from(key)).cloned())
+    };
+    let assert_reads = |store: &RowGroupStore, what: &str| {
+        let mut values = 0;
+        for view in views {
+            for key in keys {
+                for id in nodes {
+                    let read = store.node_property(id, key, view).unwrap();
+                    assert_eq!(
+                        read,
+                        expected(id, key, view),
+                        "{what}: {id:?}.{key} at {view:?}"
+                    );
+                    values += usize::from(read.is_some());
+                }
+                for id in edges {
+                    let read = store.edge_property(id, key, view).unwrap();
+                    assert_eq!(
+                        read,
+                        expected_edge(id, key, view),
+                        "{what}: {id:?}.{key} at {view:?}"
+                    );
+                    values += usize::from(read.is_some());
+                }
+            }
+        }
+        values
+    };
+
+    let in_memory = assert_reads(&root, "never on file");
+    assert!(in_memory > 0, "the cases read values");
+    assert_eq!(
+        expected(jules, "name", views[0]),
+        None,
+        "the delete is seen"
+    );
+    assert_eq!(
+        expected(jules, "name", views[1]),
+        Some(Value::from("Jules")),
+        "the snapshot still sees Jules"
+    );
+    // An open transaction's writes: its own view reads them, the newest committed view does not.
+    let mut open = Tx::begin(&*root, 70);
+    let harm = open
+        .create_node(&["Person"], &[("name", Value::from("Harm"))])
+        .unwrap();
+    open.set_node(people.alix, "age", Value::Int64(20)).unwrap();
+    let own = ReadView::transaction(open.id, open.snapshot);
+    for (id, key, mine) in [
+        (harm, "name", Value::from("Harm")),
+        (people.alix, "age", Value::Int64(20)),
+    ] {
+        assert_eq!(root.node_property(id, key, own).unwrap(), Some(mine));
+        for view in [ReadView::latest(), own] {
+            assert_eq!(
+                root.node_property(id, key, view).unwrap(),
+                expected(id, key, view),
+                "{id:?}.{key} at {view:?}, a transaction open"
+            );
+        }
+    }
+    assert_eq!(root.node_property(harm, "name", views[0]).unwrap(), None);
+    open.roll_back().unwrap();
+    let parts = opened(RowGroupStore::new(), &first.image, caps, Some(before))
+        .inner
+        .read()
+        .every_missing();
+    assert!(parts.len() > 2, "{parts:?}");
+    for newest_first in [false, true] {
+        for loaded in 0..=parts.len() {
+            let store = opened(RowGroupStore::new(), &first.image, caps, Some(before));
+            let on_file = store.inner.read().every_missing();
+            let order: Vec<_> = if newest_first {
+                on_file.iter().rev().take(loaded).collect()
+            } else {
+                on_file.iter().take(loaded).collect()
+            };
+            for missing in order {
+                store.load(*missing, Room::Forced).unwrap();
+            }
+            let what = format!(
+                "{loaded} of {} parts loaded, newest first {newest_first}",
+                parts.len()
+            );
+            assert_eq!(assert_reads(&store, &what), in_memory, "{what}");
+        }
+    }
+}
+
+/// A point read whose part leaves memory again between its load and the read's next try loads it
+/// again and answers, for nodes and edges; one whose parts never stay fails once the same part
+/// missed after every one of the reload bound's loads.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_point_read_loads_again_what_leaves_memory_before_it_runs_again() {
+    use crate::graph::rowgroup::AFTER_READ_LOAD;
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+
+    let root = Arc::new(RowGroupStore::new());
+    let people = people(&*root).unwrap();
+    let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, None);
+    let view = ReadView::latest();
+    for evictions in [0_u32, 3, u32::MAX] {
+        let store = Arc::new(opened(
+            RowGroupStore::new(),
+            &first.image,
+            ChunkCaps::DEFAULT,
+            None,
+        ));
+        let evicts = Arc::clone(&store);
+        let mut left = evictions;
+        AFTER_READ_LOAD.set(Some(Box::new(move || {
+            if left > 0 {
+                left -= 1;
+                assert!(
+                    evicts.drop_clean_parts() > 0,
+                    "the load left a part to drop"
+                );
+            }
+        })));
+        let read = (
+            store.node_property(people.alix, "name", view),
+            store.edge_property(people.alix_gus, "since", view),
+        );
+        AFTER_READ_LOAD.set(None);
+        if evictions == u32::MAX {
+            for error in [read.0.unwrap_err(), read.1.unwrap_err()] {
+                assert!(
+                    error.to_string().contains("again after 64 loads"),
+                    "{error}"
+                );
+            }
+        } else {
+            assert_eq!(read.0.unwrap(), Some(Value::from("Alix")), "{evictions}");
+            assert_eq!(read.1.unwrap(), Some(Value::Int64(1988)), "{evictions}");
+        }
+    }
+}
+
+/// A label check whose node's label bitmap is on file loads it and answers as the store in memory
+/// does, yes and no, for a point check and for the end labels of an edge count: neither a miss
+/// read as "has it" nor one read as "has it not" passes.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_label_check_on_file_answers_as_in_memory() {
+    use crate::graph::Direction;
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+
+    let root = Arc::new(RowGroupStore::new());
+    let people = people(&*root).unwrap();
+    let first = checkpoint_with(&root, None, 1, ChunkCaps::DEFAULT, None);
+    let view = ReadView::latest();
+    let dropped = || {
+        let store = opened(RowGroupStore::new(), &first.image, ChunkCaps::DEFAULT, None);
+        // Whatever the open read stays in the file only.
+        store.drop_every_part();
+        store
+    };
+    for (node, label, has) in [
+        (people.gus, "Employee", true),
+        (people.alix, "Employee", false),
+        (people.mia, "Person", true),
+        (people.mia, "Unknown", false),
+    ] {
+        let want = root.node_has_label(node, label, view).unwrap();
+        assert_eq!(want, Some(has), "{node:?} {label} in memory");
+        assert_eq!(
+            dropped().node_has_label(node, label, view).unwrap(),
+            want,
+            "{node:?} {label} on file"
+        );
+    }
+    let edge_type = [ArcStr::from("KNOWS")];
+    for (node, direction, types, end, count) in [
+        (people.alix, Direction::Outgoing, &[][..], "Employee", 1),
+        (people.gus, Direction::Outgoing, &[][..], "Employee", 0),
+        (people.gus, Direction::Incoming, &edge_type[..], "Person", 1),
+        (people.gus, Direction::Both, &edge_type[..], "Person", 2),
+    ] {
+        let end = [ArcStr::from(end)];
+        let want = root
+            .count_edges(node, direction, types, &end, view)
+            .unwrap();
+        assert_eq!(want, count, "{node:?} {direction:?} {end:?} in memory");
+        assert_eq!(
+            dropped()
+                .count_edges(node, direction, types, &end, view)
+                .unwrap(),
+            want,
+            "{node:?} {direction:?} {end:?} on file"
+        );
+    }
 }

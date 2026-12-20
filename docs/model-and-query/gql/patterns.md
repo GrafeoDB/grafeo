@@ -366,3 +366,18 @@ RETURN a.name, b.name
 ```
 
 A match mode and a path mode combine: `MATCH DIFFERENT EDGES ACYCLIC (a)-[:KNOWS]-(b)-[:KNOWS]-(c)`. `KEEP DIFFERENT EDGES` after a pattern asks the same of the edges of that one pattern.
+
+## Bound Variables
+
+A node, an edge or a path is not a condition, and a path has no properties. These are refused:
+
+```sql
+-- A node as a condition, also beside NOT, AND, OR or XOR
+MATCH (n) WHERE n RETURN n
+MATCH (n) WHERE NOT n RETURN n
+
+-- A property of a path
+MATCH p = (a)-[:KNOWS]->(b) RETURN p.name
+```
+
+Test a node's labels or properties instead (`WHERE n:Person`, `WHERE n.name IS NOT NULL`), and read a path's nodes and edges with `nodes(p)` and `edges(p)`.

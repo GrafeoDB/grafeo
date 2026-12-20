@@ -15,5 +15,7 @@ mod config_from_the_facade;
 mod example_backend;
 mod hybrid_search_from_the_facade;
 mod open_with_default_features;
+mod plan_cache_stats_from_the_facade;
+mod points_from_the_facade;
 mod rdf_profile;
 mod registered_procedures_in_profiles;

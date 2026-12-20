@@ -161,11 +161,11 @@ impl Database {
         &self,
         query: &str,
         point: JsValue,
-        params: JsValue,
+        params: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
         self.check_open()?;
         let point = time_point(&point)?;
-        let params = Self::convert_params(Some(params))?;
+        let params = Self::convert_params(params)?;
         let db = self.db()?;
         let epoch = db.epoch_as_of(point).map_err(database_error)?;
         let result = db

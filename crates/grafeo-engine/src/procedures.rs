@@ -1048,12 +1048,12 @@ const RESERVED_NAMESPACES: &[&str] = &["grafeo", "db", "search"];
 /// An open checks it first (see [`check`](Self::check)): a name that breaks a rule, or a
 /// procedure that writes the graph, fails the open.
 #[derive(Clone, Default)]
-pub struct RegisteredProcedures(Arc<Vec<Arc<dyn Procedure>>>);
+pub struct RegisteredProcedures(Option<Arc<Vec<Arc<dyn Procedure>>>>);
 
 impl std::fmt::Debug for RegisteredProcedures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list()
-            .entries(self.0.iter().map(|procedure| procedure.name()))
+            .entries(self.list().iter().map(|procedure| procedure.name()))
             .finish()
     }
 }
@@ -1061,18 +1061,24 @@ impl std::fmt::Debug for RegisteredProcedures {
 impl RegisteredProcedures {
     /// Adds `procedure`, which [`check`](Self::check) checks with the others.
     pub(crate) fn push(&mut self, procedure: Arc<dyn Procedure>) {
-        Arc::make_mut(&mut self.0).push(procedure);
+        Arc::make_mut(self.0.get_or_insert_with(Default::default)).push(procedure);
+    }
+
+    /// The registered procedures: none without an allocation, so a planner's empty set costs
+    /// nothing.
+    fn list(&self) -> &[Arc<dyn Procedure>] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// Whether no procedure is registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.list().is_empty()
     }
 
     /// The registered procedures, in the order of their registration.
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Procedure>> {
-        self.0.iter()
+        self.list().iter()
     }
 
     /// The procedure registered under the whole name `name`, its parts as a call writes them
@@ -1086,7 +1092,9 @@ impl RegisteredProcedures {
     /// The procedure registered under `name`, written whole (`myapp.score`).
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&Arc<dyn Procedure>> {
-        self.0.iter().find(|procedure| procedure.name() == name)
+        self.list()
+            .iter()
+            .find(|procedure| procedure.name() == name)
     }
 
     /// Checks the registrations: each name is a namespace and a name (`myapp.score`), each
@@ -1102,7 +1110,7 @@ impl RegisteredProcedures {
             name: name.to_string(),
             rule,
         };
-        for (index, procedure) in self.0.iter().enumerate() {
+        for (index, procedure) in self.list().iter().enumerate() {
             let name = procedure.name();
             let parts: Vec<&str> = name.split('.').collect();
             if parts.len() < 2 {
@@ -1140,7 +1148,7 @@ impl RegisteredProcedures {
                     ),
                 ));
             }
-            if let Some(earlier) = self.0[..index]
+            if let Some(earlier) = self.list()[..index]
                 .iter()
                 .find(|earlier| earlier.name().eq_ignore_ascii_case(name))
             {

@@ -35,6 +35,8 @@ pub struct DistinctOperator {
     /// What the seen keys' values hold on the heap (strings, lists), counted
     /// as they are kept.
     seen_heap: usize,
+    /// How many columns wide the keys were when last counted.
+    width: usize,
 }
 
 impl DistinctOperator {
@@ -47,6 +49,7 @@ impl DistinctOperator {
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
             seen_heap: 0,
+            width: 0,
         }
     }
 
@@ -68,6 +71,7 @@ impl DistinctOperator {
     /// against the statement's memory (a chunk at a time; a compare within
     /// the grant), for keys `width` columns wide.
     fn count_seen(&mut self, width: usize) -> Result<(), super::OperatorError> {
+        self.width = width;
         self.memory
             .set(self.seen.bytes(width).saturating_add(self.seen_heap))
     }
@@ -86,6 +90,7 @@ impl DistinctOperator {
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
             seen_heap: 0,
+            width: 0,
         }
     }
 }
@@ -96,6 +101,9 @@ pub(crate) fn seen_bytes(capacity: usize, width: usize) -> usize {
     capacity
         .saturating_mul(std::mem::size_of::<RowKey>() + 1 + width * std::mem::size_of::<Value>())
 }
+
+/// The fewest keys a cleared table keeps room for: a row of no keys does not drop the table.
+const KEPT_ROOM: usize = 16;
 
 /// The keys a distinct has seen. A key of one column of node ids keeps the ids (#789); any other
 /// key keeps the keys of the rows' values, and a chunk whose key column holds other values turns
@@ -177,6 +185,24 @@ impl SeenKeys {
         }
     }
 
+    /// Forgets the keys it has seen and keeps its table, in its form, with room for twice as
+    /// many keys as it held (at least [`KEPT_ROOM`]): rows of about one size reuse the table, and
+    /// the room one large row grew goes at the reset after the next row.
+    pub(crate) fn clear(&mut self) {
+        let room = (2 * self.len()).max(KEPT_ROOM);
+        match self {
+            Self::Nodes { ids, null } => {
+                ids.clear();
+                ids.shrink_to(room);
+                *null = false;
+            }
+            Self::Rows(rows) => {
+                rows.clear();
+                rows.shrink_to(room);
+            }
+        }
+    }
+
     /// How many distinct keys it has seen.
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -254,9 +280,11 @@ impl Operator for DistinctOperator {
 
     fn reset(&mut self) {
         self.child.reset();
-        self.seen = SeenKeys::default();
+        // The next row (of an Apply) is a set of its own, in the table this one grew.
+        self.seen.clear();
         self.seen_heap = 0;
-        self.memory.clear();
+        let kept = self.seen.bytes(self.width).min(self.memory.bytes());
+        self.memory.lower(kept);
     }
 
     fn name(&self) -> &'static str {
@@ -682,6 +710,204 @@ mod tests {
                 kept(&chunks, columns, TemporalComparison::TypesApart),
                 [row(1, 7), row(1, 8), row(2, 7)]
             );
+        }
+    }
+
+    /// The chunk of each row of an Apply: a reset moves on to the next row's.
+    struct PerRow {
+        chunks: Vec<DataChunk>,
+        row: usize,
+        given: bool,
+    }
+
+    impl PerRow {
+        fn boxed(chunks: Vec<DataChunk>) -> Box<dyn Operator> {
+            Box::new(Self {
+                chunks,
+                row: 0,
+                given: false,
+            })
+        }
+    }
+
+    impl Operator for PerRow {
+        fn next(&mut self) -> OperatorResult {
+            if self.given || self.row >= self.chunks.len() {
+                return Ok(None);
+            }
+            self.given = true;
+            Ok(Some(std::mem::replace(
+                &mut self.chunks[self.row],
+                DataChunk::empty(),
+            )))
+        }
+
+        fn reset(&mut self) {
+            self.row += 1;
+            self.given = false;
+        }
+
+        fn name(&self) -> &'static str {
+            "PerRow"
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+            self
+        }
+    }
+
+    /// The rows `distinct` keeps of the next row of an Apply.
+    fn kept_of_row(distinct: &mut DistinctOperator) -> Vec<Vec<Value>> {
+        let mut kept = Vec::new();
+        while let Some(chunk) = distinct.next().unwrap() {
+            for row in chunk.selected_indices() {
+                kept.push(
+                    (0..chunk.column_count())
+                        .map(|column| chunk.column(column).unwrap().get_value(row).unwrap())
+                        .collect(),
+                );
+            }
+        }
+        kept
+    }
+
+    /// The rows `distinct` keeps of each row of an Apply, reset between them.
+    fn kept_per_row(distinct: &mut DistinctOperator, rows: usize) -> Vec<Vec<Vec<Value>>> {
+        (0..rows)
+            .map(|row| {
+                if row > 0 {
+                    distinct.reset();
+                }
+                kept_of_row(distinct)
+            })
+            .collect()
+    }
+
+    /// A chunk of rows of two integers.
+    fn pairs(rows: &[(i64, i64)]) -> DataChunk {
+        let mut builder = DataChunkBuilder::new(&[LogicalType::Int64, LogicalType::Int64]);
+        for &(first, second) in rows {
+            builder.column_mut(0).unwrap().push_int64(first);
+            builder.column_mut(1).unwrap().push_int64(second);
+            builder.advance_row();
+        }
+        builder.finish()
+    }
+
+    /// The rows of `chunk`, each as its values.
+    fn rows_of(chunk: &DataChunk) -> Vec<Vec<Value>> {
+        (0..chunk.row_count())
+            .map(|row| {
+                (0..chunk.column_count())
+                    .map(|column| chunk.column(column).unwrap().get_value(row).unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Under an Apply each row is a set of its own: a key the row before kept
+    /// is new again, also when a row holds only keys the one before saw, in
+    /// either form of the table and when it turned from ids into values.
+    #[test]
+    fn a_reset_forgets_the_keys_of_the_row_before() {
+        let mut distinct = DistinctOperator::new(PerRow::boxed(vec![
+            pairs(&[(1, 1), (2, 2), (1, 1), (3, 3)]),
+            pairs(&[(2, 2), (1, 1)]),
+            pairs(&[(2, 2), (4, 4), (2, 2)]),
+        ]));
+        assert_eq!(
+            kept_per_row(&mut distinct, 3),
+            [
+                rows_of(&pairs(&[(1, 1), (2, 2), (3, 3)])),
+                rows_of(&pairs(&[(2, 2), (1, 1)])),
+                rows_of(&pairs(&[(2, 2), (4, 4)])),
+            ]
+        );
+
+        let ids = |ids: &[Option<u64>]| DataChunk::new(vec![node_ids(ids)]);
+        let mut distinct = DistinctOperator::new(PerRow::boxed(vec![
+            ids(&[Some(1), Some(2), None, Some(1)]),
+            ids(&[Some(2), None, Some(2)]),
+            DataChunk::new(vec![values(&[Value::Int64(1), Value::Int64(1)])]),
+            ids(&[Some(1), Some(2), Some(1)]),
+        ]));
+        assert_eq!(
+            kept_per_row(&mut distinct, 4),
+            [
+                rows_of(&ids(&[Some(1), Some(2), None])),
+                rows_of(&ids(&[Some(2), None])),
+                vec![vec![Value::Int64(1)]],
+                rows_of(&ids(&[Some(1), Some(2)])),
+            ]
+        );
+    }
+
+    /// A reset empties the table and keeps it, in its form, for the next row.
+    #[test]
+    fn a_reset_keeps_the_table_for_the_next_row() {
+        let many: Vec<(i64, i64)> = (0..100).map(|i| (i, i)).collect();
+        let mut distinct = DistinctOperator::new(PerRow::boxed(vec![pairs(&many)]));
+        assert_eq!(kept_of_row(&mut distinct).len(), 100);
+        distinct.reset();
+        assert!(
+            matches!(&distinct.seen, SeenKeys::Rows(rows) if rows.is_empty() && rows.capacity() >= 100),
+            "{:?}",
+            distinct.seen
+        );
+
+        let ids: Vec<Option<u64>> = (0..100).map(Some).collect();
+        let mut distinct =
+            DistinctOperator::new(PerRow::boxed(vec![DataChunk::new(vec![node_ids(&ids)])]));
+        assert_eq!(kept_of_row(&mut distinct).len(), 100);
+        distinct.reset();
+        assert!(
+            matches!(&distinct.seen, SeenKeys::Nodes { ids, null: false } if ids.is_empty() && ids.capacity() >= 100),
+            "{:?}",
+            distinct.seen
+        );
+    }
+
+    /// The table a reset keeps stays counted. A row of thousands of keys before
+    /// rows of a few leaves room for a few once a row of a few is done, and
+    /// rows of a few each reuse that table.
+    #[test]
+    fn a_heavy_row_gives_its_room_back_and_the_kept_table_stays_counted() {
+        use crate::execution::memory::{self, OperatorMemoryContext, StatementMemory};
+        use grafeo_common::memory::buffer::BufferManager;
+
+        let ctx = OperatorMemoryContext::new(BufferManager::with_budget(256 << 20))
+            .with_query_limit(256 << 20);
+        let heavy: Vec<(i64, i64)> = (0..5_000).map(|i| (i, i)).collect();
+        let few = || pairs(&[(1, 1), (2, 2), (3, 3), (4, 4)]);
+        let mut distinct = {
+            let _scope = memory::enter(StatementMemory::Budgeted(ctx.clone()));
+            DistinctOperator::new(PerRow::boxed(vec![pairs(&heavy), few(), few(), few()]))
+        };
+        assert_eq!(kept_of_row(&mut distinct).len(), 5_000);
+        let heavy_bytes = distinct.memory.bytes();
+        assert!(heavy_bytes > 0, "a budgeted distinct counts its table");
+        let counted = |distinct: &DistinctOperator| {
+            assert_eq!(
+                distinct.memory.bytes(),
+                distinct.seen.bytes(2),
+                "the kept table is what it counts"
+            );
+            distinct.memory.bytes()
+        };
+
+        distinct.reset();
+        assert!(counted(&distinct) > 0, "the kept table stays counted");
+        assert_eq!(kept_of_row(&mut distinct).len(), 4);
+        distinct.reset();
+        let small = counted(&distinct);
+        assert!(
+            small < heavy_bytes / 20,
+            "{small} bytes kept after a row of four, {heavy_bytes} after the heavy row"
+        );
+        for _ in 0..2 {
+            assert_eq!(kept_of_row(&mut distinct).len(), 4);
+            distinct.reset();
+            assert_eq!(counted(&distinct), small, "rows of a few reuse the table");
         }
     }
 }

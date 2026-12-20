@@ -455,38 +455,57 @@ fn a_read_at_the_limit_answers() {
 
 /// A load a write needs that cannot get a grant fails the statement with
 /// `GRAFEO-S001` naming the memory limit, and nothing changes. In a transaction the statement is
-/// undone and the transaction goes on.
+/// undone and the transaction goes on. An auto-commit write there is refused at its claim
+/// first: its read went past the limit, and its conflict set has no grant yet (#450).
 #[test]
 fn a_write_whose_load_is_refused_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
-    let (db, _full) = at_the_limit(&path);
+    let (db, mut full) = at_the_limit(&path);
     let store = db.store().unwrap();
     let read = "MATCH (c:City {id: 40000}) RETURN c.pop AS pop";
     let before = rows(&db, read);
 
     // The read left the column the write changes in memory.
     store.drop_clean_parts();
+    let refused = store.residency_counts().loads_refused;
     let error = db
         .execute("MATCH (c:City {id: 40000}) SET c.pop = 1.0")
-        .expect_err("the write's load is refused");
+        .expect_err("the write's claim is refused");
     assert_eq!(error.error_code().as_str(), "GRAFEO-S001", "{error}");
     assert!(error.to_string().contains("memory limit"), "{error}");
-    assert!(store.residency_counts().loads_refused > 0);
+    assert_eq!(
+        store.residency_counts().loads_refused,
+        refused,
+        "refused at its claim, before its load"
+    );
     assert_eq!(rows(&db, read), before, "nothing changed");
 
     // The read went past the limit, which refuses the next write until its parts are gone.
     store.drop_clean_parts();
     let mut session = db.session();
     session.begin_transaction().unwrap();
-    session
-        .execute("USE branch INSERT (:Person {name: 'Django'})")
-        .unwrap();
+    // Room for the transaction's first writes while they run: the set of the branch's city
+    // claims it, and the conflict sets' grant that covers the later claim is taken then (#450).
+    let lent = 1 << 20;
+    full.shrink(lent);
+    for write in [
+        "USE branch INSERT (:Person {name: 'Django'})",
+        "USE branch MATCH (c:City {id: 1}) SET c.mayor = 'Django'",
+    ] {
+        session.execute(write).unwrap();
+    }
+    full.grow_forced(lent);
     store.drop_clean_parts();
+    let refused = store.residency_counts().loads_refused;
     let error = session
         .execute("MATCH (c:City {id: 40000}) SET c.pop = 1.0")
         .expect_err("the write's load is refused");
     assert_eq!(error.error_code().as_str(), "GRAFEO-S001", "{error}");
+    assert!(
+        store.residency_counts().loads_refused > refused,
+        "the claim fit the grant the insert took, the load did not"
+    );
     assert!(session.in_transaction(), "the transaction goes on");
     session.commit().unwrap();
     assert_eq!(
@@ -501,6 +520,33 @@ fn a_write_whose_load_is_refused_changes_nothing() {
         ),
         format!("{:?}", [[Value::Int64(1)]]),
         "the transaction's other write committed"
+    );
+}
+
+/// A delete whose parts are on file loads them past a limit full to the last byte and commits:
+/// a delete is never refused, its loads included (#450).
+#[test]
+fn a_delete_at_the_limit_loads_its_parts_past_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let (db, _full) = at_the_limit(&path);
+    let manager = db.buffer_manager();
+    let rest = manager.hard_limit().saturating_sub(manager.allocated());
+    let _rest = manager.reserve_forced(rest, MemoryRegion::ExecutionBuffers);
+    let store = db.store().unwrap();
+    store.drop_clean_parts();
+    let refused = store.residency_counts().loads_refused;
+    db.execute("MATCH (c:City {id: 40000}) DETACH DELETE c")
+        .expect("the delete passes the limit");
+    assert_eq!(
+        store.residency_counts().loads_refused,
+        refused,
+        "no load of the delete was refused"
+    );
+    assert_eq!(
+        rows(&db, "MATCH (c:City {id: 40000}) RETURN count(c) AS n"),
+        format!("{:?}", [[Value::Int64(0)]]),
+        "the city is deleted"
     );
 }
 

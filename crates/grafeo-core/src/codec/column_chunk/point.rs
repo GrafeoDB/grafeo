@@ -50,22 +50,22 @@ fn values_step(count: usize, bytes: usize) -> usize {
 /// every entry (see [`dict_step`]).
 const DICT_STARTS_SHARE: usize = 64;
 
-/// How many of a dictionary's `entry_count` entries share one recorded start. One each while
-/// their starts take at most a [`DICT_STARTS_SHARE`]th of the whole `chunk`, codes included, so a
-/// read of a dictionary of few entries over many rows steps over none. Past that, the rule of
-/// [`values_step`]: the entries are what `body` (the bytes after the entry count) holds before
-/// the code count and the `count` codes.
+/// How many of a dictionary's `entry_count` entries share one recorded start: the fewest, a
+/// power of two, whose starts take about a [`DICT_STARTS_SHARE`]th of the whole `chunk` at most,
+/// codes included (the start of a last, shorter stretch can go one over), and never more than
+/// the rule of [`values_step`] gives the entries (what `body`, the bytes after the entry count,
+/// holds before the code count and the `count` codes). So a dictionary of few entries over many
+/// rows keeps a start for every entry and a read steps over none, and one just past that bound
+/// keeps a start for every other entry.
 fn dict_step(entry_count: usize, count: usize, body: usize, chunk: usize) -> usize {
     let starts = entry_count
         .saturating_mul(std::mem::size_of::<usize>())
         .saturating_mul(DICT_STARTS_SHARE);
-    if starts <= chunk {
-        return 1;
-    }
     values_step(
         entry_count,
         body.saturating_sub(count.saturating_mul(4).saturating_add(4)),
     )
+    .min(starts.div_ceil(chunk.max(1)).next_power_of_two())
 }
 
 /// The UTF-8 bytes of the dictionary entry `skip` entries after the one that starts at `start`
@@ -1296,8 +1296,10 @@ mod tests {
     }
 
     /// The step of a dictionary is 1 exactly while a start per entry takes at most a 64th of the
-    /// whole chunk, codes included; past that, the step of encoded values. Across the boundary,
-    /// the entries within and after a step and the last one read their own text.
+    /// whole chunk, codes included; just past that it is 2, the fewest entries per start that
+    /// keep the starts within that 64th, not the 32 of encoded values this short. The account
+    /// read from the layout matches the built view at every count. Across the boundary, the
+    /// entries within and after a step and the last one read their own text.
     #[test]
     fn a_dictionary_takes_a_start_per_entry_up_to_a_64th_of_its_chunk() {
         let (mut per_entry, mut per_step) = (0, 0);
@@ -1310,14 +1312,26 @@ mod tests {
                 PointView::from_validated(&Bytes::from(bytes.clone()), codec.to_byte(), 65_536)
                     .unwrap();
             let (step, starts) = dict_index(&view);
+            assert_eq!(
+                index_heap_bytes_of(&Bytes::from(bytes.clone()), codec.to_byte(), 65_536).unwrap(),
+                view.index_heap_bytes(),
+                "{count} entries"
+            );
             let fits = count as usize * std::mem::size_of::<usize>() * 64 <= bytes.len();
             if fits {
                 per_entry += 1;
                 assert_eq!((step, starts), (1, count as usize), "{count} entries");
             } else {
                 per_step += 1;
-                assert!(step > 1, "{count} entries: step {step}");
-                assert_eq!(starts, (count as usize).div_ceil(step), "{count} entries");
+                assert_eq!(
+                    (step, starts),
+                    (2, (count as usize).div_ceil(2)),
+                    "{count} entries"
+                );
+                assert!(
+                    starts * std::mem::size_of::<usize>() * 64 <= bytes.len(),
+                    "{count} entries"
+                );
             }
             let step = u32::try_from(step).unwrap();
             let last = count - 1;
@@ -1330,6 +1344,45 @@ mod tests {
             }
         }
         assert!(per_entry > 0 && per_step > 0, "{per_entry} and {per_step}");
+    }
+
+    /// Past the bound, a dictionary's step is the fewer of two: the power of two (not just any
+    /// count) that brings its starts to about a 64th of the chunk, and the step of encoded values
+    /// as long as its entries. At a start each, 1,300 short entries over 65,536 rows would take
+    /// 2.4 times that 64th: step 4, where encoded values this short would give 32. 32,768 entries
+    /// of 128 bytes, each over two rows, would take 3.7 times it, so step 4 by the bound, but
+    /// encoded values that long give 2. Rows on either side of a step read their own text.
+    #[test]
+    fn a_dictionary_past_the_bound_takes_the_fewer_of_the_bound_and_the_values_step() {
+        let short = |row: u32| Value::from(format!("Gus {:0>4}", row % 1_300).as_str());
+        let long = |row: u32| Value::from(format!("Vincent {:0>120}", row % 32_768).as_str());
+        for (entry, entries, expected) in [
+            (&short as &dyn Fn(u32) -> Value, 1_300_usize, 4),
+            (&long as &dyn Fn(u32) -> Value, 32_768, 2),
+        ] {
+            let values = rows_of(65_536, |_| true, entry);
+            let (codec, bytes) = encode_column_chunk(65_536, &values, None).unwrap();
+            assert_eq!(codec, ChunkCodec::Dict);
+            let bytes = Bytes::from(bytes);
+            let view = PointView::from_validated(&bytes, codec.to_byte(), 65_536).unwrap();
+            assert_eq!(
+                dict_index(&view),
+                (expected, entries.div_ceil(expected)),
+                "{entries} entries"
+            );
+            assert_eq!(
+                index_heap_bytes_of(&bytes, codec.to_byte(), 65_536).unwrap(),
+                view.index_heap_bytes()
+            );
+            let step = u32::try_from(expected).unwrap();
+            for row in [step - 1, step, step + 1, 65_535] {
+                assert_eq!(
+                    view.get(row),
+                    Some(entry(row)),
+                    "{entries} entries, row {row}"
+                );
+            }
+        }
     }
 
     /// The step and the starts of a view of encoded values.

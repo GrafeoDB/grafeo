@@ -46,14 +46,39 @@ fn values_step(count: usize, bytes: usize) -> usize {
         .clamp(1, MOST_VALUES_PER_START)
 }
 
-/// How many of a dictionary's `entry_count` entries share one recorded start, by the rule of
+/// The share of its whole chunk, a 64th (about 1.6%), up to which a dictionary keeps a start for
+/// every entry (see [`dict_step`]).
+const DICT_STARTS_SHARE: usize = 64;
+
+/// How many of a dictionary's `entry_count` entries share one recorded start. One each while
+/// their starts take at most a [`DICT_STARTS_SHARE`]th of the whole `chunk`, codes included, so a
+/// read of a dictionary of few entries over many rows steps over none. Past that, the rule of
 /// [`values_step`]: the entries are what `body` (the bytes after the entry count) holds before
 /// the code count and the `count` codes.
-fn dict_step(entry_count: usize, count: usize, body: usize) -> usize {
+fn dict_step(entry_count: usize, count: usize, body: usize, chunk: usize) -> usize {
+    let starts = entry_count
+        .saturating_mul(std::mem::size_of::<usize>())
+        .saturating_mul(DICT_STARTS_SHARE);
+    if starts <= chunk {
+        return 1;
+    }
     values_step(
         entry_count,
         body.saturating_sub(count.saturating_mul(4).saturating_add(4)),
     )
+}
+
+/// The UTF-8 bytes of the dictionary entry `skip` entries after the one that starts at `start`
+/// in `data` (each entry its u32 length, then its UTF-8): one walk over the slice, each length
+/// read in place.
+fn dict_entry(data: &[u8], start: usize, skip: usize) -> Option<&[u8]> {
+    let mut rest = data.get(start..)?;
+    for _ in 0..skip {
+        let (length, after) = rest.split_first_chunk::<4>()?;
+        rest = after.get(u32::from_le_bytes(*length) as usize..)?;
+    }
+    let (length, after) = rest.split_first_chunk::<4>()?;
+    after.get(..u32::from_le_bytes(*length) as usize)
 }
 
 #[derive(Debug)]
@@ -229,7 +254,12 @@ fn index_heap_bytes_of(data: &Bytes, codec: u8, row_count: u32) -> Result<usize>
     let starts = match header.codec {
         ChunkCodec::Dict => {
             let entries = read_u32(data, &mut pos).map_err(|error| corrupt(at, error))? as usize;
-            entries.div_ceil(dict_step(entries, count, data.len().saturating_sub(pos)))
+            entries.div_ceil(dict_step(
+                entries,
+                count,
+                data.len().saturating_sub(pos),
+                data.len(),
+            ))
         }
         ChunkCodec::Values => {
             // The values follow their u32 count.
@@ -457,7 +487,12 @@ impl PointView {
             ChunkCodec::Dict => {
                 let bad = |error: &'static str| corrupt(at, error);
                 let entry_count = read_u32(data, &mut pos).map_err(bad)? as usize;
-                let step = dict_step(entry_count, count, data.len().saturating_sub(pos));
+                let step = dict_step(
+                    entry_count,
+                    count,
+                    data.len().saturating_sub(pos),
+                    data.len(),
+                );
                 // Every entry takes at least its 4-byte length.
                 let mut entries = Vec::with_capacity(
                     entry_count
@@ -615,14 +650,10 @@ impl PointView {
                 codes,
             } => {
                 let code = u32::from_le_bytes(*codes.as_chunks::<4>().0.get(index)?) as usize;
-                let mut pos = *entries.get(code / step)?;
-                for _ in 0..code % step {
-                    let length = read_u32(data, &mut pos).ok()? as usize;
-                    pos = end_of(data, pos, length)?;
-                }
-                let length = read_u32(data, &mut pos).ok()? as usize;
-                let entry = std::str::from_utf8(data.get(pos..end_of(data, pos, length)?)?).ok()?;
-                Some(Value::String(ArcStr::from(entry)))
+                let entry = dict_entry(data, *entries.get(code / step)?, code % step)?;
+                Some(Value::String(ArcStr::from(
+                    std::str::from_utf8(entry).ok()?,
+                )))
             }
             Body::Values {
                 data, starts, step, ..
@@ -1232,6 +1263,73 @@ mod tests {
                 bytes.len()
             );
         }
+    }
+
+    /// The step and the starts of a dictionary view.
+    fn dict_index(view: &PointView) -> (usize, usize) {
+        let Body::Dict { entries, step, .. } = &view.body else {
+            panic!("a dictionary view");
+        };
+        (*step, entries.len())
+    }
+
+    /// A dictionary of few entries over many rows keeps a start for every entry, so a read steps
+    /// over none: 100 cities over 65,536 rows take 800 bytes of starts beside about 262 KB of
+    /// chunk. Every row reads its own text, the empty one and non-ASCII ones among them, and the
+    /// last entry too.
+    #[test]
+    fn a_small_dictionary_keeps_a_start_per_entry() {
+        let mut cities: Vec<String> = (0..94).map(|city| format!("city {city}")).collect();
+        cities.splice(0..0, [String::new(), "Kraków".into(), "Málaga".into()]);
+        cities.extend(["København", "Göteborg", "Zürich"].map(String::from));
+        assert_eq!(cities.len(), 100);
+        let city = |row: u32| Value::from(cities[row as usize % cities.len()].as_str());
+        let values = rows_of(65_536, |_| true, city);
+        let (codec, bytes) = encode_column_chunk(65_536, &values, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        let view = parity(65_536, &values, None);
+        assert_eq!(dict_index(&view), (1, 100));
+        assert_eq!(view.index_heap_bytes(), 100 * std::mem::size_of::<usize>());
+        assert!(view.index_heap_bytes() * 64 <= bytes.len());
+        assert_eq!(view.get(99), Some(Value::from("Zürich")));
+        assert_eq!(view.get(100), Some(Value::from("")));
+    }
+
+    /// The step of a dictionary is 1 exactly while a start per entry takes at most a 64th of the
+    /// whole chunk, codes included; past that, the step of encoded values. Across the boundary,
+    /// the entries within and after a step and the last one read their own text.
+    #[test]
+    fn a_dictionary_takes_a_start_per_entry_up_to_a_64th_of_its_chunk() {
+        let (mut per_entry, mut per_step) = (0, 0);
+        for count in (500..=560).step_by(4) {
+            let entry = |row: u32| Value::from(format!("Gus {:0>4}", row % count).as_str());
+            let values = rows_of(65_536, |_| true, entry);
+            let (codec, bytes) = encode_column_chunk(65_536, &values, None).unwrap();
+            assert_eq!(codec, ChunkCodec::Dict);
+            let view =
+                PointView::from_validated(&Bytes::from(bytes.clone()), codec.to_byte(), 65_536)
+                    .unwrap();
+            let (step, starts) = dict_index(&view);
+            let fits = count as usize * std::mem::size_of::<usize>() * 64 <= bytes.len();
+            if fits {
+                per_entry += 1;
+                assert_eq!((step, starts), (1, count as usize), "{count} entries");
+            } else {
+                per_step += 1;
+                assert!(step > 1, "{count} entries: step {step}");
+                assert_eq!(starts, (count as usize).div_ceil(step), "{count} entries");
+            }
+            let step = u32::try_from(step).unwrap();
+            let last = count - 1;
+            for row in [0, step - 1, step, step + 1, last, count + last] {
+                assert_eq!(
+                    view.get(row),
+                    Some(entry(row)),
+                    "{count} entries, row {row}"
+                );
+            }
+        }
+        assert!(per_entry > 0 && per_step > 0, "{per_entry} and {per_step}");
     }
 
     /// The step and the starts of a view of encoded values.

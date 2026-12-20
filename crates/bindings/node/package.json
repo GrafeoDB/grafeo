@@ -56,7 +56,7 @@
     "version": "napi version"
   },
   "devDependencies": {
-    "@napi-rs/cli": "^3.10.9",
-    "vitest": "~5.1.0"
+    "@napi-rs/cli": "^3.12.0",
+    "vitest": "~5.1.2"
   }
 }

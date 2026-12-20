@@ -142,6 +142,57 @@ fn a_limit_of_zero_caches_nothing() {
     assert_eq!(caches.cached_plan_count, 0);
 }
 
+/// `plan_cache_stats()` reports the counts as a value read at the call: a repeated query is a
+/// hit, a new one a miss, and `clear_plan_cache()` counts one invalidation and empties the cache,
+/// so the first query misses again. (After `close()` it fails: `close_refuses_every_call`.)
+#[test]
+fn plan_cache_stats_counts_hits_misses_and_invalidations() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:Person {name: 'Alix'})").unwrap();
+    let query = "MATCH (p:Person) RETURN p.name";
+    db.execute(query).unwrap();
+    let first = db.plan_cache_stats().unwrap();
+
+    db.execute(query).unwrap();
+    let repeated = db.plan_cache_stats().unwrap();
+    assert_eq!(
+        (repeated.optimized_hits, repeated.optimized_misses),
+        (first.optimized_hits + 1, first.optimized_misses),
+        "a repeated query is a hit"
+    );
+
+    db.execute("MATCH (p:Person) RETURN count(p) AS people")
+        .unwrap();
+    let new = db.plan_cache_stats().unwrap();
+    assert_eq!(
+        (new.optimized_hits, new.optimized_misses),
+        (repeated.optimized_hits, repeated.optimized_misses + 1),
+        "a new query is a miss"
+    );
+    assert!(new.optimized_size >= 2, "both plans are held: {new:?}");
+
+    db.clear_plan_cache();
+    let cleared = db.plan_cache_stats().unwrap();
+    assert_eq!(
+        cleared.invalidations,
+        new.invalidations + 1,
+        "one invalidation"
+    );
+    assert_eq!(
+        (cleared.parsed_size, cleared.optimized_size),
+        (0, 0),
+        "the clear empties the cache"
+    );
+
+    db.execute(query).unwrap();
+    let after = db.plan_cache_stats().unwrap();
+    assert_eq!(
+        (after.optimized_hits, after.optimized_misses),
+        (cleared.optimized_hits, cleared.optimized_misses + 1),
+        "the first query plans again"
+    );
+}
+
 /// Statements of every size, most of them fitting: after each one the cache holds at most its
 /// limit, and the statement just run is the one it keeps.
 #[test]

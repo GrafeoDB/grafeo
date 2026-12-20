@@ -148,7 +148,7 @@ use grafeo_storage::wal::{WalRecord, WalRecovery};
 
 use crate::catalog::Catalog;
 use crate::config::Config;
-use crate::query::cache::QueryCache;
+use crate::query::cache::{CacheStats, QueryCache};
 use crate::session::Session;
 use crate::transaction::TransactionManager;
 
@@ -5447,7 +5447,7 @@ impl GrafeoDB {
     #[must_use]
     #[deprecated(
         since = "0.6.4",
-        note = "hold the database, not its plan cache: `clear_plan_cache()` and `memory_usage()` reach it; removed in 0.7.0"
+        note = "hold the database, not its plan cache: `plan_cache_stats()` reports its counts and `clear_plan_cache()` clears it; removed in 0.7.0"
     )]
     pub fn query_cache(&self) -> Arc<QueryCache> {
         self.live_if().map_or_else(
@@ -5467,6 +5467,18 @@ impl GrafeoDB {
             || crate::query::cache::QueryCache::default().hold_puts(),
             |open| open.hold_plan_puts(),
         )
+    }
+
+    /// The plan cache's counts, read at the call: the plans each stage (parsed and optimized)
+    /// holds, its hits and misses, and how many times its plans were dropped as stale (for
+    /// example after a schema change, a restore, `compact()`, a large change in the data or
+    /// `clear_plan_cache()`). A value: it holds nothing of the database.
+    ///
+    /// # Errors
+    ///
+    /// The database-closed error after `close()`.
+    pub fn plan_cache_stats(&self) -> Result<CacheStats> {
+        Ok(self.live()?.query_cache().stats())
     }
 
     /// Clears all cached query plans. After `close()` it does nothing; it returns a `Result` from

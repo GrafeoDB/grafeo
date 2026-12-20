@@ -140,6 +140,8 @@ pub use grafeo_engine::database::CellTypes;
 // Re-export MemoryUsage, ProjectionSpec at top level for convenience
 pub use grafeo_engine::MemoryUsage;
 pub use grafeo_engine::ProjectionSpec;
+// The plan cache's counts (`GrafeoDB::plan_cache_stats`)
+pub use grafeo_engine::query::CacheStats;
 
 // Re-export core types - you'll need these for working with IDs and values
 pub use grafeo_common::types::{Crs, EdgeId, NodeId, Point, PointError, Value};

@@ -126,7 +126,16 @@ Every database's version, source and run: https://github.com/GrafeoDB/graph-benc
 
 </details>
 
-## Query Language & Data Model Support
+### Data Models
+
+- **LPG (Labeled Property Graph)**: Nodes with labels and properties, edges with types and properties. Ideal for social networks, knowledge graphs and application data.
+- **RDF (Resource Description Framework)**: Triple-based storage (subject-predicate-object) with SPO/POS/OSP indexes. Ideal for semantic web, linked data and ontology-based applications.
+
+### Data Models
+
+- **LPG (Labeled Property Graph)**: Nodes with labels and properties, edges with types and properties. Ideal for social networks, knowledge graphs and application data.
+- **RDF (Resource Description Framework)**: Triple-based storage (subject-predicate-object) with SPO/POS/OSP indexes. Ideal for semantic web, linked data and ontology-based applications.
+ Query Language & Data Model Support
 
 | Query Language | LPG | RDF |
 |----------------|-----|-----|
@@ -138,11 +147,6 @@ Every database's version, source and run: https://github.com/GrafeoDB/graph-benc
 | SQL/PGQ | ✅ | - |
 
 Grafeo uses a modular translator architecture where query languages are parsed into ASTs, then translated to a unified logical plan that executes against the appropriate storage backend (LPG or RDF).
-
-### Data Models
-
-- **LPG (Labeled Property Graph)**: Nodes with labels and properties, edges with types and properties. Ideal for social networks, knowledge graphs and application data.
-- **RDF (Resource Description Framework)**: Triple-based storage (subject-predicate-object) with SPO/POS/OSP indexes. Ideal for semantic web, linked data and ontology-based applications.
 
 ## Installation
 

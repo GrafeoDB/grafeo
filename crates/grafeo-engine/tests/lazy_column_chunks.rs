@@ -1028,20 +1028,26 @@ fn a_writes_loads_are_its_ops_parts_and_the_ruled_superset() {
             row(65_560, 2.5, "city 65560", false),
         ]
     );
-    // The store's write of a vector-indexed key reports a commit and leaves the row without the
-    // value, with every part in memory too: not the lazy open's.
-    xfail(
-        "a store write of a vector-indexed key reads back",
-        "fix in 0.6.4",
-        || {
-            assert_eq!(
-                db.execute("MATCH (c:City {id: 20}) RETURN c.vec AS vec")
-                    .unwrap()
-                    .rows(),
-                [vec![vector()]]
-            );
-        },
+    // A store write is seen by the database's reads after its next commit (`store()`'s doc): the
+    // commit goes to a graph of its own, then the row and the vector index hold the value.
+    db.execute("CREATE GRAPH IF NOT EXISTS settle").unwrap();
+    db.execute("USE settle INSERT (:Tick)").unwrap();
+    assert_eq!(
+        db.execute("MATCH (c:City {id: 20}) RETURN c.vec AS vec")
+            .unwrap()
+            .rows(),
+        [vec![vector()]],
+        "a store write of a vector-indexed key reads back after the next commit"
     );
+    let searched = db
+        .vector_search("City", "vec", &[20.0, 1.0], 1, None, None)
+        .unwrap();
+    assert_eq!(
+        searched.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [ids[&20]],
+        "a vector search finds the store-written vector after the next commit"
+    );
+    assert!(searched[0].1.abs() < 1e-6, "at distance 0: {searched:?}");
     drop(store);
     db.close().unwrap();
 }

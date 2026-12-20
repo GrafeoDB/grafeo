@@ -762,9 +762,16 @@ fn compact_removes_a_deleted_literal() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// A deleted vector, whose numbers are outside the range of all others, with each kind of index.
-/// With `scalar` and `product` quantization an index learns from its first vectors, and keeps what
-/// it learned until it is built again.
+/// Two deleted vectors, whose numbers are outside the range of all others and of each other, with
+/// each kind of index. With `scalar` and `product` quantization an index learns from its first
+/// vectors, and keeps what it learned until it is built again.
+///
+/// A single number is four bytes, and other data of the file (the other vectors' numbers read
+/// across their bounds, the index) holds any four bytes now and then, in some layouts. So a stored
+/// copy is two adjacent numbers of one vector, which nothing else holds, numbers of both vectors,
+/// which a chance match gives about once in a million cases, or a number outside the image's
+/// chunks, directory and header pages, where compact leaves zeros, with none of its bytes in them.
+/// A lone number inside them passes; each place goes to stderr, which a failing run shows.
 #[cfg(feature = "vector-index")]
 #[test]
 fn compact_removes_a_deleted_vector() {
@@ -774,11 +781,14 @@ fn compact_removes_a_deleted_vector() {
 
     const DIMENSIONS: u16 = 32;
     const FAR: usize = 500;
+    const OTHER_FAR: usize = 900;
     let vector = |id: usize| -> Vec<f32> {
         (0..DIMENSIONS)
             .map(|at| {
                 if id == FAR {
                     -50.123 - f32::from(at) * 0.377
+                } else if id == OTHER_FAR {
+                    7_013.417 + f32::from(at) * 1.371
                 } else {
                     let number = (id * 7_919 + usize::from(at) * 10_473) % 65_521;
                     f32::from(u16::try_from(number).unwrap()) / 65_521.0
@@ -838,7 +848,9 @@ fn compact_removes_a_deleted_vector() {
                 db.wal_checkpoint().unwrap();
             }
             if delete {
-                assert!(db.delete_node(scenes[FAR]).unwrap(), "{name}");
+                for id in [FAR, OTHER_FAR] {
+                    assert!(db.delete_node(scenes[id]).unwrap(), "{name}");
+                }
             }
             if rebuild {
                 db.rebuild_vector_index("Scene", "look").unwrap();
@@ -847,19 +859,173 @@ fn compact_removes_a_deleted_vector() {
             db.close().unwrap();
             drop(db);
             let bytes = std::fs::read(&path).unwrap();
-            let found = vector(FAR)
-                .iter()
-                .filter(|number| holds(&bytes, &number.to_le_bytes()))
-                .count();
-            let want = if delete { 0 } else { usize::from(DIMENSIONS) };
-            if found != want {
+            // Per vector: the numbers the file holds, and whether two adjacent ones are together.
+            let held = |id: usize| {
+                let numbers = vector(id);
+                let found: Vec<usize> = (0..numbers.len())
+                    .filter(|&at| holds(&bytes, &numbers[at].to_le_bytes()))
+                    .collect();
+                let adjacent = numbers.windows(2).any(|pair| {
+                    let both = [pair[0].to_le_bytes(), pair[1].to_le_bytes()].concat();
+                    holds(&bytes, &both)
+                });
+                (found, adjacent)
+            };
+            let (far, other) = (held(FAR), held(OTHER_FAR));
+            let report = |places: &[(usize, Vec<Place>)]| {
+                places
+                    .iter()
+                    .map(|(at, offsets)| {
+                        let offsets: Vec<String> = offsets
+                            .iter()
+                            .map(|place| format!("{} ({})", place.offset, place.what))
+                            .collect();
+                        format!("number {at} at {}", offsets.join(", "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let wrong = if delete {
+                // A number outside the image's chunks, directory and header pages is a leftover:
+                // compact leaves zeros there, so no chance match.
+                let places = [(FAR, &far.0), (OTHER_FAR, &other.0)]
+                    .map(|(id, found)| (id, where_numbers_are(&path, &bytes, &vector(id), found)));
+                let outside = places
+                    .iter()
+                    .flat_map(|(_, numbers)| numbers.iter().flat_map(|(_, offsets)| offsets))
+                    .any(|place| place.outside);
+                let wrong =
+                    far.1 || other.1 || (!far.0.is_empty() && !other.0.is_empty()) || outside;
+                for (id, numbers) in places.iter().filter(|(_, numbers)| !numbers.is_empty()) {
+                    // A lone number inside the image passes, as a chance match does. Its place goes to
+                    // stderr, which shows when the test fails.
+                    eprintln!(
+                        "{name}: vector {id} has {} numbers in the file: {}",
+                        numbers.len(),
+                        report(numbers)
+                    );
+                }
+                wrong
+            } else {
+                // The stored copies hold every number, two adjacent ones together among them.
+                far.0.len() != usize::from(DIMENSIONS)
+                    || other.0.len() != usize::from(DIMENSIONS)
+                    || !far.1
+                    || !other.1
+            };
+            if wrong {
+                let places = if delete {
+                    " (each place is on stderr)"
+                } else {
+                    ""
+                };
                 failed.push(format!(
-                    "{name}: {found} of its numbers in the file, not {want}"
+                    "{name}: vector {FAR}: {} of its numbers, adjacent ones {}; vector {OTHER_FAR}: \
+                     {} of its numbers, adjacent ones {}{places}",
+                    far.0.len(),
+                    far.1,
+                    other.0.len(),
+                    other.1
                 ));
             }
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Where a number lies in a file: its offset, the area its bytes meet (a chunk of the active image,
+/// the directory, the header pages) and whether they meet none.
+#[cfg(feature = "vector-index")]
+struct Place {
+    offset: u64,
+    what: String,
+    outside: bool,
+}
+
+/// Where the file at `path` (its `bytes`) holds the numbers of `vector` at the positions `found`:
+/// per number, each place.
+#[cfg(feature = "vector-index")]
+fn where_numbers_are(
+    path: &Path,
+    bytes: &[u8],
+    vector: &[f32],
+    found: &[usize],
+) -> Vec<(usize, Vec<Place>)> {
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let areas = areas(path);
+    found
+        .iter()
+        .map(|&at| {
+            let needle = vector[at].to_le_bytes();
+            let places = bytes
+                .windows(needle.len())
+                .enumerate()
+                .filter(|(_, window)| *window == needle)
+                .map(|(offset, _)| {
+                    let offset = u64::try_from(offset).unwrap();
+                    let what = area_of(&areas, offset, u64::try_from(needle.len()).unwrap());
+                    Place {
+                        offset,
+                        outside: what.is_none(),
+                        what: what.unwrap_or("outside the image").to_string(),
+                    }
+                })
+                .collect();
+            (at, places)
+        })
+        .collect()
+}
+
+/// The areas of the file at `path` that hold data: each chunk of its active image, its directory and
+/// the header pages, with what each is.
+#[cfg(feature = "vector-index")]
+fn areas(path: &Path) -> Vec<(std::ops::Range<u64>, String)> {
+    let (entries, (root, stored)) = image(path, None);
+    entries
+        .iter()
+        .map(|entry| {
+            let what = format!("{:?} {:?}", entry.section_type, entry.meta.kind);
+            (entry.offset..entry.offset + entry.length, what)
+        })
+        .chain([
+            (root..root + stored, "directory".to_string()),
+            (0..u64::try_from(3 * PAGE).unwrap(), "header".to_string()),
+        ])
+        .collect()
+}
+
+/// The area that any of the `length` bytes at `offset` meet, or `None` when all of them lie outside
+/// every area.
+#[cfg(feature = "vector-index")]
+fn area_of(areas: &[(std::ops::Range<u64>, String)], offset: u64, length: u64) -> Option<&str> {
+    areas
+        .iter()
+        .find(|(range, _)| range.start < offset + length && offset < range.end)
+        .map(|(_, what)| what.as_str())
+}
+
+/// The outside rule of `compact_removes_a_deleted_vector`: a match is outside only when none of its
+/// bytes meets an area, so four bytes that straddle a zero gap and an area's edge are inside.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_match_is_outside_only_when_none_of_its_bytes_meets_an_area() {
+    let areas = [
+        (100..200, "chunk".to_string()),
+        (300..310, "directory".to_string()),
+    ];
+    for (offset, want, case) in [
+        (250, None, "in the gap"),
+        (96, None, "ends right before the chunk"),
+        (97, Some("chunk"), "its last byte is the chunk's first"),
+        (199, Some("chunk"), "its first byte is the chunk's last"),
+        (200, None, "starts right behind the chunk"),
+        (298, Some("directory"), "straddles the directory's start"),
+        (308, Some("directory"), "straddles the directory's end"),
+    ] {
+        assert_eq!(area_of(&areas, offset, 4), want, "{case}");
+    }
 }
 
 /// Puts the value behind the end of every chunk of the closed file at `path`, as a checkpoint of a

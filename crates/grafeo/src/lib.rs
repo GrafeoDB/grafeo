@@ -142,7 +142,7 @@ pub use grafeo_engine::MemoryUsage;
 pub use grafeo_engine::ProjectionSpec;
 
 // Re-export core types - you'll need these for working with IDs and values
-pub use grafeo_common::types::{EdgeId, NodeId, Value};
+pub use grafeo_common::types::{Crs, EdgeId, NodeId, Point, PointError, Value};
 
 // Re-export error types so users don't need to depend on grafeo-common directly
 pub use grafeo_common::utils::error::{Error, Result};

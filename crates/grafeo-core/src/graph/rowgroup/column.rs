@@ -37,8 +37,9 @@ use super::slots::GroupRows;
 use super::updates::{Updates, VECTORS};
 use super::versions::VECTOR_ROWS;
 use crate::codec::column_chunk::{
-    ColumnChunk, DictView, LazyPointView, PointView, StringZoneMap, ZoneMap, decode_checked_chunk,
-    decode_column_chunk_bytes, encode_column_chunk, read_zone_map, zone_map_bytes,
+    ColumnChunk, DictCursor, DictView, LazyPointView, PointView, StringZoneMap, ZoneMap,
+    decode_checked_chunk, decode_column_chunk_bytes, encode_column_chunk, read_zone_map,
+    zone_map_bytes,
 };
 use crate::execution::operators::value_utils::ValueKinds;
 use crate::graph::lpg::CompareOp;
@@ -693,6 +694,63 @@ fn first_on_file(chunks: &[ColdChunk]) -> Option<OnFile> {
         .iter()
         .position(|chunk| matches!(chunk.body, Body::OnFile { .. }))
         .map(OnFile::at)
+}
+
+/// Where a batch read is in one column ([`Column::value_in`]): the cold chunk of the last row it
+/// read, kept while its rows stay in that chunk, and where it is in the chunk's dictionary.
+///
+/// It holds one chunk at a time, a share of its bytes and view (no copy), for one batch call at
+/// most: the batch makes it inside the store's read and drops it there. Until it moves to another
+/// chunk or the batch ends, two things wait for it as they would for a point read of the chunk: a
+/// spill's memory relief (the chunk's heap bytes stay) and a spill file's removal (a spilled chunk
+/// keeps its file mapped). A spill, a reload, a thaw and an eviction change a column only through
+/// the store's write side, which the batch's read excludes; should one change it between two rows,
+/// the column's hot form is read first and the kept chunk still reads the values it was cut from.
+#[derive(Debug)]
+pub(super) struct ColumnCursor {
+    /// The rows the batch asks.
+    rows: usize,
+    chunk: Option<CursorChunk>,
+    dict: DictCursor,
+}
+
+impl ColumnCursor {
+    /// A cursor for a batch that asks `rows` rows.
+    pub(super) fn new(rows: usize) -> Self {
+        Self {
+            rows,
+            chunk: None,
+            dict: DictCursor::default(),
+        }
+    }
+
+    /// Leaves the column it read: the rows of the next one are in other chunks.
+    pub(super) fn leave(&mut self) {
+        self.chunk = None;
+    }
+}
+
+/// The chunk a [`ColumnCursor`] reads: what its [`ColdChunk`] says of it.
+#[derive(Debug)]
+struct CursorChunk {
+    first_row: usize,
+    row_count: u32,
+    codec: u8,
+    bytes: Bytes,
+    point: Arc<LazyPointView>,
+}
+
+impl CursorChunk {
+    /// Whether it holds the row.
+    fn holds(&self, row: usize) -> bool {
+        row.checked_sub(self.first_row)
+            .is_some_and(|offset| offset < self.row_count as usize)
+    }
+
+    /// Its point view.
+    fn view(&self) -> &PointView {
+        self.point.get(&self.bytes, self.codec, self.row_count)
+    }
 }
 
 /// A column chunk as the file holds it, kept encoded: the values of rows
@@ -1782,6 +1840,48 @@ impl Column {
             Some(hot) => Ok(hot.get_at(row, read)),
             None => self.get(row),
         }
+    }
+
+    /// [`value_at`](Self::value_at) for a batch that reads rows of this column one after the
+    /// other: a cold chunk is found once for the rows that stay in it, and its dictionary walks
+    /// on from the entry read last (`cursor`, [`ColumnCursor::leave`] between columns).
+    #[inline]
+    pub(super) fn value_in(
+        &self,
+        row: usize,
+        read: Read,
+        cursor: &mut ColumnCursor,
+    ) -> std::result::Result<Option<Value>, OnFile> {
+        if let Some(hot) = self.hot.get() {
+            return Ok(hot.get_at(row, read));
+        }
+        let ColumnCursor { rows, chunk, dict } = cursor;
+        if !chunk.as_ref().is_some_and(|chunk| chunk.holds(row)) {
+            let cold = self.cold.lock();
+            if let Some(hot) = self.hot.get() {
+                return Ok(hot.get_at(row, read));
+            }
+            let Some((index, found)) = cold.iter().enumerate().find(|(_, chunk)| chunk.holds(row))
+            else {
+                return Ok(None);
+            };
+            let (Body::Memory { bytes, point } | Body::Spilled { bytes, point }) = &found.body
+            else {
+                return Err(on_file(index));
+            };
+            let kept = chunk.insert(CursorChunk {
+                first_row: found.first_row,
+                row_count: found.row_count,
+                codec: found.codec,
+                bytes: bytes.clone(),
+                point: Arc::clone(point),
+            });
+            dict.start(kept.view(), *rows);
+        }
+        let chunk = chunk.as_ref().expect("the chunk of the row is kept above");
+        Ok(u32::try_from(row - chunk.first_row)
+            .ok()
+            .and_then(|offset| chunk.view().get_in(offset, dict)))
     }
 
     /// The update chains, `None` while the column is cold (it has none).
@@ -3780,6 +3880,68 @@ mod tests {
 
     fn all_rows(rows: u32, value: impl Fn(u32) -> Value) -> Vec<(u32, Value)> {
         (0..rows).map(|row| (row, value(row))).collect()
+    }
+
+    /// A cold column of key 7 holding `city(row)` in each of its 128 rows, one chunk, and a
+    /// read that sees every value.
+    fn cities_column() -> (Columns, super::Read, impl Fn(u32) -> Value) {
+        let city =
+            |row: u32| Value::from(["Amsterdam", "Kraków", "Málaga", "Zürich"][row as usize % 4]);
+        let mut columns = Columns::default();
+        add_chunk(&mut columns, 0, 128, &all_rows(128, city));
+        (columns, super::Read::At(u64::MAX >> 2), city)
+    }
+
+    /// A column thawed between two rows of one batch read gives its hot value for the second
+    /// row, not the value of the cold chunk the batch kept, and its other rows stay as they were.
+    #[test]
+    fn a_batch_reads_a_column_thawed_between_two_rows_in_its_hot_form() {
+        let (mut columns, read, city) = cities_column();
+        let mut cursor = super::ColumnCursor::new(128);
+        assert_eq!(
+            columns.by_key[&7].value_in(0, read, &mut cursor),
+            Ok(Some(city(0)))
+        );
+        thawed(&mut columns, 1, &Value::from("Göteborg"));
+        let column = &columns.by_key[&7];
+        assert_eq!(
+            column.value_in(1, read, &mut cursor),
+            Ok(Some(Value::from("Göteborg")))
+        );
+        assert_eq!(column.value_in(2, read, &mut cursor), Ok(Some(city(2))));
+    }
+
+    /// A column spilled between two rows of one batch read still reads its rows: from the chunk
+    /// the batch kept while it stays in it, from the spilled chunk once it leaves.
+    #[test]
+    fn a_batch_reads_the_rows_of_a_column_spilled_between_two_rows() {
+        let (mut columns, read, city) = cities_column();
+        let mut cursor = super::ColumnCursor::new(128);
+        assert_eq!(
+            columns.by_key[&7].value_in(0, read, &mut cursor),
+            Ok(Some(city(0)))
+        );
+        let super::SpillPlan::Write(chunks) = columns.plan_spill(7).unwrap() else {
+            panic!("a cold column in memory spills its chunks");
+        };
+        let mapped = Bytes::from(chunks.bytes.clone());
+        let thaws = super::super::account::ThawSink::scratch(super::super::Table::Nodes);
+        columns.install_spill(7, chunks, &mapped, &thaws).unwrap();
+        let column = &columns.by_key[&7];
+        assert!(column.is_spilled());
+        for row in [1, 127] {
+            assert_eq!(
+                column.value_in(row as usize, read, &mut cursor),
+                Ok(Some(city(row)))
+            );
+        }
+        cursor.leave();
+        for row in [2, 3, 126] {
+            assert_eq!(
+                column.value_in(row as usize, read, &mut cursor),
+                Ok(Some(city(row)))
+            );
+        }
     }
 
     /// A cold chunk of values of several kinds keeps no bounds: whether it holds only numbers or

@@ -1845,12 +1845,16 @@ impl GraphStore for RowGroupStore {
                     Option<&super::column::Column>,
                 )>,
             )> = None;
+            // The chunk of the last row read in the target column, and where its dictionary walk
+            // is: kept for the ids that follow in the same chunk.
+            let mut cursor = super::column::ColumnCursor::new(ids.len());
             for id in ids {
                 grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
                 let (index, row) = locate(id.as_u64());
                 let entry = match cached {
                     Some((last_index, entry)) if last_index == index => entry,
                     _ => {
+                        cursor.leave();
                         let resolved = match inner.node_group(index) {
                             Some(group) => {
                                 let versions = group.versions()?;
@@ -1868,7 +1872,7 @@ impl GraphStore for RowGroupStore {
                         grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
                         match col {
                             Some(col) => col
-                                .value_at(row, read)
+                                .value_in(row, read, &mut cursor)
                                 .map_err(|chunk| group.columns.missing(key, chunk))?,
                             // Only the file holds the column: its chunk loads first.
                             None => {

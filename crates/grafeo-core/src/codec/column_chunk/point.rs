@@ -68,17 +68,58 @@ fn dict_step(entry_count: usize, count: usize, body: usize, chunk: usize) -> usi
     .min(starts.div_ceil(chunk.max(1)).next_power_of_two())
 }
 
-/// The UTF-8 bytes of the dictionary entry `skip` entries after the one that starts at `start`
-/// in `data` (each entry its u32 length, then its UTF-8): one walk over the slice, each length
-/// read in place.
-fn dict_entry(data: &[u8], start: usize, skip: usize) -> Option<&[u8]> {
+/// The dictionary entry `skip` entries after the one that starts at `start` in `data` (each
+/// entry its u32 length, then its UTF-8): where it starts, and its UTF-8 bytes. One walk over the
+/// slice, each length read in place.
+fn dict_entry(data: &[u8], start: usize, skip: usize) -> Option<(usize, &[u8])> {
     let mut rest = data.get(start..)?;
     for _ in 0..skip {
         let (length, after) = rest.split_first_chunk::<4>()?;
         rest = after.get(u32::from_le_bytes(*length) as usize..)?;
     }
+    #[cfg(test)]
+    ENTRIES_SKIPPED.with(|skipped| skipped.set(skipped.get() + skip));
+    let at = data.len() - rest.len();
     let (length, after) = rest.split_first_chunk::<4>()?;
-    after.get(..u32::from_le_bytes(*length) as usize)
+    Some((at, after.get(..u32::from_le_bytes(*length) as usize)?))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many dictionary entries reads stepped over on this thread, for the tests of a
+    /// batch's walk.
+    static ENTRIES_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where a batch read is in one chunk's dictionary ([`PointView::get_in`]): the last entry it
+/// built, so a code at or after that one walks on from there and not from the start of its
+/// stretch, and the texts it built by code while the batch asks more rows than the dictionary
+/// has entries. It lives as long as its batch, and what it keeps goes with it.
+#[derive(Debug, Default)]
+pub(crate) struct DictCursor {
+    /// The code of the last entry built, where that entry starts and where the next one does.
+    last: Option<(usize, usize, usize)>,
+    /// The texts built, by code, each with the chunk it was built for.
+    texts: Vec<(u64, Option<ArcStr>)>,
+    /// The chunk read, counted over the batch: a text kept for another one is never read.
+    chunk: u64,
+    /// Whether this chunk's texts are kept.
+    keep: bool,
+}
+
+impl DictCursor {
+    /// Starts on `view`, a chunk of a batch that asks `rows` rows. Its texts are kept by code
+    /// only when its dictionary has fewer entries than that, so a batch keeps at most one text
+    /// per row it asks.
+    pub(crate) fn start(&mut self, view: &PointView, rows: usize) {
+        self.last = None;
+        self.chunk += 1;
+        let entry_count = view.dict_entry_count().unwrap_or(usize::MAX);
+        self.keep = entry_count < rows;
+        if self.keep && self.texts.len() < entry_count {
+            self.texts.resize(entry_count, (0, None));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -650,7 +691,7 @@ impl PointView {
                 codes,
             } => {
                 let code = u32::from_le_bytes(*codes.as_chunks::<4>().0.get(index)?) as usize;
-                let entry = dict_entry(data, *entries.get(code / step)?, code % step)?;
+                let (_, entry) = dict_entry(data, *entries.get(code / step)?, code % step)?;
                 Some(Value::String(ArcStr::from(
                     std::str::from_utf8(entry).ok()?,
                 )))
@@ -672,6 +713,61 @@ impl PointView {
                 decode_value(data, &mut pos).ok()
             }
         }
+    }
+
+    /// [`get`](Self::get) for a batch that reads this chunk's rows one after the other, with
+    /// `cursor` started on this view: a dictionary's code at or after the last one built walks on
+    /// from there, and a text kept for its code is shared, not built again. Another body reads as
+    /// `get` does.
+    #[inline]
+    pub(crate) fn get_in(&self, row: u32, cursor: &mut DictCursor) -> Option<Value> {
+        let Body::Dict {
+            data,
+            entries,
+            step,
+            codes,
+        } = &self.body
+        else {
+            return self.get(row);
+        };
+        let index = self.index_of(row)?;
+        let code = u32::from_le_bytes(*codes.as_chunks::<4>().0.get(index)?) as usize;
+        if cursor.keep
+            && let Some((chunk, Some(text))) = cursor.texts.get(code)
+            && *chunk == cursor.chunk
+        {
+            return Some(Value::String(text.clone()));
+        }
+        let (start, skip) = match cursor.last {
+            Some((last, start, _)) if code == last => (start, 0),
+            // From the entry after the last one when that is no farther than its stretch's start.
+            Some((last, _, next)) if code > last && code - last - 1 <= code % step => {
+                (next, code - last - 1)
+            }
+            _ => (*entries.get(code / step)?, code % step),
+        };
+        let (start, entry) = dict_entry(data, start, skip)?;
+        cursor.last = Some((code, start, start + 4 + entry.len()));
+        let text = ArcStr::from(std::str::from_utf8(entry).ok()?);
+        if cursor.keep
+            && let Some(slot) = cursor.texts.get_mut(code)
+        {
+            *slot = (cursor.chunk, Some(text.clone()));
+        }
+        Some(Value::String(text))
+    }
+
+    /// How many entries its dictionary has; `None` for another body. The build records the
+    /// first entry's start right after the count, so the count is the u32 before it.
+    fn dict_entry_count(&self) -> Option<usize> {
+        let Body::Dict { data, entries, .. } = &self.body else {
+            return None;
+        };
+        let Some(&first) = entries.first() else {
+            return Some(0);
+        };
+        let count = data.get(first.checked_sub(4)?..first)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*count) as usize)
     }
 
     /// Finds the rows of `scope` (by the word of rows) holding one of `integers` or of the bits
@@ -1381,6 +1477,211 @@ mod tests {
                     Some(entry(row)),
                     "{entries} entries, row {row}"
                 );
+            }
+        }
+    }
+
+    /// A view of `rows` rows of `value`, encoded as a dictionary.
+    fn dict_view(rows: u32, value: impl Fn(u32) -> Value) -> PointView {
+        let values = rows_of(rows, |_| true, value);
+        let (codec, bytes) = encode_column_chunk(rows, &values, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        PointView::from_validated(&Bytes::from(bytes), codec.to_byte(), rows).unwrap()
+    }
+
+    /// The dictionary entries stepped over on this thread while `read` runs.
+    fn skipped_by(read: impl FnOnce()) -> usize {
+        let before = ENTRIES_SKIPPED.with(std::cell::Cell::get);
+        read();
+        ENTRIES_SKIPPED.with(std::cell::Cell::get) - before
+    }
+
+    /// 100 cities, the empty text and non-ASCII ones among them, the last `Zürich`.
+    fn hundred_cities() -> Vec<String> {
+        let mut cities: Vec<String> = (0..94).map(|city| format!("city {city}")).collect();
+        cities.splice(0..0, [String::new(), "Kraków".into(), "Málaga".into()]);
+        cities.extend(["København", "Göteborg", "Zürich"].map(String::from));
+        cities
+    }
+
+    /// A batch that reads distinct texts in row order reads their codes ascending: each read goes
+    /// on from where the entry before it ends and steps over no entry, where a read on its own
+    /// steps over the entries before it in its stretch.
+    #[test]
+    fn a_batch_walks_on_from_the_last_code() {
+        let name = |row: u32| Value::from(format!("Mia {row:0>4}").as_str());
+        let view = dict_view(2_000, name);
+        let (step, _) = dict_index(&view);
+        assert!(step > 1, "distinct texts share a start: {step}");
+        let mut cursor = DictCursor::default();
+        cursor.start(&view, 2_000);
+        let walked = skipped_by(|| {
+            for row in 0..2_000 {
+                assert_eq!(view.get_in(row, &mut cursor), Some(name(row)), "row {row}");
+            }
+        });
+        assert_eq!(walked, 0);
+        let alone = skipped_by(|| {
+            for row in 0..2_000 {
+                assert_eq!(view.get(row), Some(name(row)), "row {row}");
+            }
+        });
+        assert_eq!(alone, (0..2_000).map(|row| row % step).sum::<usize>());
+        // A code in a later stretch walks from that stretch's start, and the same code again
+        // steps over nothing, with no texts kept (one row asked).
+        let step = u32::try_from(step).unwrap();
+        let mut cursor = DictCursor::default();
+        cursor.start(&view, 1);
+        assert_eq!(view.get_in(0, &mut cursor), Some(name(0)));
+        let jumped = skipped_by(|| {
+            assert_eq!(
+                view.get_in(2 * step + 1, &mut cursor),
+                Some(name(2 * step + 1))
+            );
+        });
+        assert_eq!(jumped, 1);
+        let again = skipped_by(|| {
+            assert_eq!(
+                view.get_in(2 * step + 1, &mut cursor),
+                Some(name(2 * step + 1))
+            );
+        });
+        assert_eq!(again, 0);
+    }
+
+    /// A batch reads its own text for codes in any order: descending, repeated, back within a
+    /// stretch and across stretches, the first and the last entry, the empty text and non-ASCII
+    /// ones, with texts kept and without; a row with no value or outside the chunk reads none,
+    /// and another body reads as a read on its own does.
+    #[test]
+    fn a_batch_reads_codes_in_any_order() {
+        let name = |row: u32| Value::from(format!("Mia {row:0>4}").as_str());
+        let cities = hundred_cities();
+        let city = |row: u32| Value::from(cities[row as usize % cities.len()].as_str());
+        let names = dict_view(2_000, name);
+        let (step, _) = dict_index(&names);
+        let step = u32::try_from(step).unwrap();
+        let orders: [Vec<u32>; 4] = [
+            (0..2_000).rev().collect(),
+            vec![5, 5, 5, 4, 4, 6, 6],
+            vec![
+                step + 3,
+                1,
+                step + 3,
+                step + 2,
+                step + 4,
+                2 * step - 1,
+                2 * step,
+                0,
+            ],
+            vec![0, 1_999, 1, 1_998, step * 3 + 1, step * 3, 1_999],
+        ];
+        let places = dict_view(1_000, city);
+        let sparse = rows_of(1_000, |row| row % 3 != 1, city);
+        let (codec, bytes) = encode_column_chunk(1_000, &sparse, None).unwrap();
+        assert_eq!(codec, ChunkCodec::Dict);
+        let sparse =
+            PointView::from_validated(&Bytes::from(bytes), codec.to_byte(), 1_000).unwrap();
+        let numbers = rows_of(100, |_| true, |row| Value::Int64(i64::from(row) * 7));
+        let (codec, bytes) = encode_column_chunk(100, &numbers, None).unwrap();
+        let numbers = PointView::from_validated(&Bytes::from(bytes), codec.to_byte(), 100).unwrap();
+        // One row asked keeps no text; 4,000 keep them for every dictionary here.
+        for rows in [1, 4_000] {
+            for order in &orders {
+                let mut cursor = DictCursor::default();
+                cursor.start(&names, rows);
+                for &row in order {
+                    assert_eq!(names.get_in(row, &mut cursor), Some(name(row)), "row {row}");
+                }
+                assert_eq!(names.get_in(2_000, &mut cursor), None);
+            }
+            let mut cursor = DictCursor::default();
+            cursor.start(&places, rows);
+            for row in [0, 100, 1, 99, 199, 0, 999, 998, 2, 0] {
+                assert_eq!(
+                    places.get_in(row, &mut cursor),
+                    Some(city(row)),
+                    "row {row}"
+                );
+            }
+            cursor.start(&sparse, rows);
+            for row in [0, 1, 2, 4, 3, 999, 997, 1_000] {
+                let want = (row < 1_000 && row % 3 != 1).then(|| city(row));
+                assert_eq!(sparse.get_in(row, &mut cursor), want, "sparse row {row}");
+            }
+            cursor.start(&numbers, rows);
+            for row in [0, 99, 50, 50, 100] {
+                assert_eq!(
+                    numbers.get_in(row, &mut cursor),
+                    numbers.get(row),
+                    "number row {row}"
+                );
+            }
+        }
+    }
+
+    /// A batch keeps the texts it built by code only while it asks more rows than the dictionary
+    /// has entries: a repeated code then shares the text built first. Otherwise every read
+    /// builds its own text and nothing is kept.
+    #[test]
+    fn a_batch_keeps_texts_only_while_it_asks_more_rows_than_the_dictionary_has_entries() {
+        let cities = hundred_cities();
+        let city = |row: u32| Value::from(cities[row as usize % cities.len()].as_str());
+        let view = dict_view(1_000, city);
+        let text = |value: Option<Value>| match value {
+            Some(Value::String(text)) => text,
+            other => panic!("a text: {other:?}"),
+        };
+        let mut cursor = DictCursor::default();
+        cursor.start(&view, 100);
+        let (first, again) = (
+            text(view.get_in(99, &mut cursor)),
+            text(view.get_in(199, &mut cursor)),
+        );
+        assert_eq!((first.as_str(), again.as_str()), ("Zürich", "Zürich"));
+        assert!(
+            !ArcStr::ptr_eq(&first, &again),
+            "100 entries, 100 rows: built twice"
+        );
+        assert!(cursor.texts.is_empty(), "nothing kept");
+        cursor.start(&view, 101);
+        let (first, again) = (
+            text(view.get_in(1, &mut cursor)),
+            text(view.get_in(101, &mut cursor)),
+        );
+        assert_eq!((first.as_str(), again.as_str()), ("Kraków", "Kraków"));
+        assert!(
+            ArcStr::ptr_eq(&first, &again),
+            "100 entries, 101 rows: shared"
+        );
+        assert_eq!(cursor.texts.len(), 100);
+    }
+
+    /// What a batch kept or walked in one chunk is not read for another: the same codes read each
+    /// chunk's own texts, back on the first chunk too, with texts kept and without. Each chunk's
+    /// first read follows a lower code read in the chunk before, whose first text has another
+    /// length, so a walk left over from there would land inside an entry.
+    #[test]
+    fn a_batch_reads_nothing_of_another_chunk() {
+        let first = dict_view(8, |row| Value::from(["Kraków", "Málaga"][row as usize % 2]));
+        let second = dict_view(8, |row| {
+            Value::from(["Göteborg", "Zürich"][row as usize % 2])
+        });
+        for rows in [1, 64] {
+            let mut cursor = DictCursor::default();
+            for (view, texts) in [
+                (&first, ["Kraków", "Málaga"]),
+                (&second, ["Göteborg", "Zürich"]),
+                (&first, ["Kraków", "Málaga"]),
+            ] {
+                cursor.start(view, rows);
+                for row in [1, 0, 1, 2, 0] {
+                    assert_eq!(
+                        view.get_in(row, &mut cursor),
+                        Some(Value::from(texts[row as usize % 2])),
+                        "{rows} rows asked, row {row}"
+                    );
+                }
             }
         }
     }

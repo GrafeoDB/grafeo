@@ -1229,6 +1229,74 @@ fn a_batch_read_of_a_column_on_file_reads_its_values() {
     assert_eq!(read, expected);
 }
 
+/// A batch read of text after a reopen reads what a store that never left memory reads, for ids
+/// in any order: ascending, descending, repeated, the same rows of both row groups one after the
+/// other, an id with no node, back and forth across the chunks of one group; a batch of fewer
+/// rows than a chunk's dictionary has entries and batches of more. The first batch loads the
+/// chunks it reads, the others read them in memory.
+#[test]
+fn a_batch_read_after_a_reopen_reads_ids_in_any_order() {
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+
+    let root = Arc::new(RowGroupStore::new());
+    let cities = ["Amsterdam", "", "Kraków", "Zürich"];
+    let mut ids = Vec::new();
+    for group in [0_u64, 65_536] {
+        for (row, city) in (0..300_u64).zip(cities.iter().cycle()) {
+            let id = NodeId::new(group + row);
+            let name = format!("Mia {group} {row}");
+            immediately(
+                &root,
+                &DataOp::CreateNode {
+                    id,
+                    labels: labels(&["Person"]),
+                    properties: properties(&[
+                        ("city", Value::from(*city)),
+                        ("name", Value::from(name.as_str())),
+                    ]),
+                },
+            );
+            ids.push(id);
+        }
+    }
+    let caps = ChunkCaps {
+        max_rows: 64,
+        max_bytes: 1 << 20,
+    };
+    let first = checkpoint_with(&root, None, 1, caps, None);
+    let store = opened(RowGroupStore::new(), &first.image, caps, None);
+    let view = ReadView::latest();
+    let no_node = NodeId::new(400);
+    let orders = [
+        ids.clone(),
+        ids.iter().rev().copied().collect(),
+        vec![ids[5], ids[5], ids[305], ids[5], ids[305], ids[305]],
+        vec![
+            ids[3], no_node, ids[2], ids[1], ids[0], ids[63], ids[64], ids[65], ids[0],
+        ],
+        vec![ids[299]],
+    ];
+    for key in ["name", "city"] {
+        let key = PropertyKey::from(key);
+        for order in &orders {
+            let expected = root.node_property_batch(order, &key, view).unwrap();
+            assert_eq!(
+                expected.iter().filter(|value| value.is_none()).count(),
+                order.iter().filter(|id| **id == no_node).count(),
+                "{key:?}"
+            );
+            assert_eq!(
+                store.node_property_batch(order, &key, view).unwrap(),
+                expected,
+                "{key:?}, {} ids from {:?}",
+                order.len(),
+                order.first()
+            );
+        }
+    }
+}
+
 /// A collect marks the edges it takes out, not one that waits in a vector with
 /// a later delete: the checkpoint marks that one, in every group that holds it.
 #[test]

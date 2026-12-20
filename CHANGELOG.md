@@ -16,6 +16,7 @@ Correctness, memory and performance release: a node, an edge and an id are kept 
 - **A property can hold a point** (Experimental, [#534](https://github.com/GrafeoDB/grafeo/issues/534)): WGS84 and Cartesian points, with an optional third coordinate, are stored, returned, compared with `=`, sorted and grouped in every build, and `IS TYPED POINT` checks for one. They go in as parameters: `{"$point": {...}}`, or the binding's point type.
 - **Points have functions** (Experimental, [#534](https://github.com/GrafeoDB/grafeo/issues/534)): `point()`, `distance()` (metres on WGS84) and `withinBBox()` in GQL and Cypher, and a component reads like a property (`p.latitude`). The functions need the `spatial` feature, in every package but `@grafeo-db/wasm-lite`; there is no point index yet.
 - **A database says whether it is closed**: `GrafeoDB::is_closed()` is true once `close()` has completed, and false after a `close()` that failed.
+- **The plan cache's counts are read from the database** (Rust): `GrafeoDB::plan_cache_stats()` returns the cached plans, hits and misses of each stage and the invalidations as a `CacheStats` value, and fails after `close()`. It replaces `query_cache().stats()`.
 - **A Cypher CALL on its own takes `YIELD *`**: it yields every output of the procedure.
 - **Deleting data is documented**: the "Deleting Data" section of the security guide says what a delete removes from the file and from memory, when, and what stays while a database is open.
 - **History can be bounded in bytes**: `Config::with_history_retention_limit`, in every binding, caps the replaced data kept in memory and in the file, on top of the time window. There is no limit by default, and the setting is passed at every open.
@@ -132,7 +133,7 @@ The graph-bench timings are at medium scale, on one thread.
 
 ### Deprecated
 
-- **`buffer_manager()`, `query_cache()`, `wal()` and `file_manager()` are deprecated**: `memory_usage()`, `clear_plan_cache()`, `wal_status()`, `wal_checkpoint()` and `checkpoint_status()` reach the same data. Removed in 0.7.0; a consumer registered through `buffer_manager()` is held weakly, so its caller keeps it alive.
+- **`buffer_manager()`, `query_cache()`, `wal()` and `file_manager()` are deprecated**: `memory_usage()`, `plan_cache_stats()`, `clear_plan_cache()`, `wal_status()`, `wal_checkpoint()` and `checkpoint_status()` reach the same data. Removed in 0.7.0; a consumer registered through `buffer_manager()` is held weakly, so its caller keeps it alive.
 - **`GrafeoDB::set_cdc_enabled`, C `grafeo_set_cdc_enabled` and Go `SetCDCEnabled` are deprecated**: use `set_cdc`, `grafeo_set_cdc` and `SetCDC`, which store the setting and report a failure. Removed in 0.7.0.
 - **`GraphBackend::apply_bulk_row` is deprecated**: bulk writes now use `GraphBackend::apply_chunk`, whose default still calls a store's own `apply_bulk_row`. Removed in 0.7.0.
 - **`GrafeoDB::hybrid_search` is deprecated in Rust**: use `hybrid_search_with` with `HybridSearchOptions`, which also takes `ef`. Removed in 0.7.0; the bindings' methods stay.

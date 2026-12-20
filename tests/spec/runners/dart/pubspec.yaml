@@ -9,9 +9,9 @@ environment:
   sdk: '>=3.0.0 <4.0.0'
 
 dependencies:
-  crypto: ^3.0.0
+  crypto: ^3.0.8
   grafeo:
     path: ../../../../crates/bindings/dart
 
 dev_dependencies:
-  test: ^1.24.0
+  test: ^1.34.0

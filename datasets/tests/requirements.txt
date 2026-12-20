@@ -1,2 +1,2 @@
-pytest>=8
-rdflib>=7
+pytest>=9.2
+rdflib>=7.6

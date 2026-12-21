@@ -16,23 +16,23 @@ For what has shipped, see the [CHANGELOG](changelog.md).
 | **0.4** | Developer accessibility: Node.js, Go and WASM bindings, SQL/PGQ, CLI, filtered vector search |
 | **0.5.0 to 0.5.44** | Beta: text and hybrid search, 25+ graph algorithms callable from queries, schema and constraints, RDF with SPARQL and SHACL, single-file storage, encryption at rest, backup, access control, compact and tiered storage, C#, Dart and C bindings; 0.5.43 was a stabilization release and 0.5.44 a durability and consistency release |
 | [**0.6.0**](https://github.com/GrafeoDB/grafeo/milestone/10) | Dependable by design: one storage format with WAL v2, chunked sections past 4 GiB and automatic migration; transactions that own their changes, with snapshot isolation on every read path; a row-group store with incremental checkpoints and online backups; time travel; exact decimals; RDF terms through SPARQL |
+| [**0.6.1**](https://github.com/GrafeoDB/grafeo/milestone/4) | Correctness and speed: backups and restores that survive a crash, SPARQL and GQL patterns as the standards define them, a query timeout that stops every query, typed values through every binding, and CSV and RDF file loaders |
+| [**0.6.2**](https://github.com/GrafeoDB/grafeo/milestone/5) | Correctness: comparisons, nulls and operands of the wrong kind as ISO GQL and openCypher define them, a refused permission with its own code, sessions kept from reading local files, and file databases that checkpoint by themselves |
+| [**0.6.3**](https://github.com/GrafeoDB/grafeo/milestone/6) | SPARQL transactions with snapshot reads and conflicts at commit, a plan cache bounded in bytes, a per-query memory limit across every operator, and a path search budget |
+| [**0.6.4**](https://github.com/GrafeoDB/grafeo/milestone/19) | Correctness, memory and performance: nodes, edges and ids kept apart in every value, queries within the memory limits, deleted data that leaves memory and the file, vector indexes that reopen from the file, and data loaded when a query first reads it |
 
 ---
 
 ## Planned
 
-First we fix what 0.6.0 got wrong and prove that its storage holds up. Then comes a faster query engine, the remaining driver, protocol and language work, and binding parity. 0.7.0 is the one planned release that changes the file format, followed by the features that build on it, and then 1.0. Each release ships when its planned work passes its checks; the dates on the milestones are targets.
+Next comes a store that keeps its memory limit and a faster query engine, then stability testing, queries on several cores, the remaining driver, protocol and language work, and binding parity. 0.7.0 is the last planned release that changes the file format, followed by the features that build on it, and then 1.0. Each release ships when its planned work passes its checks; the dates on the milestones are targets.
 
 | Release | Focus |
 | --- | --- |
-| [**0.6.1**](https://github.com/GrafeoDB/grafeo/milestone/4) | Fixes for problems found in 0.6.0: backups, very long queries, decimal arithmetic, time travel and transaction edge cases, and docs that promise too much |
-| [**0.6.2**](https://github.com/GrafeoDB/grafeo/milestone/5) | Stability: test storage and transactions against power loss, damaged files and heavy concurrency; open a database without loading all of it, so a database larger than its memory limit opens and answers queries while the store stays within that limit |
-| [**0.6.3**](https://github.com/GrafeoDB/grafeo/milestone/6) | SPARQL transactions with snapshot reads and conflicts at commit, a plan cache bounded in bytes, a per-query memory limit across every operator and a path search budget, and fixes for problems found in 0.6.2 |
-| [**0.6.4**](https://github.com/GrafeoDB/grafeo/milestone/19) | Bounded memory: databases larger than the memory limit that open and stay within it, vector indexes saved in the file, and deleted rows reclaimed in small steps; geospatial points; fixes for wrong results and data loss found in 0.6.3 |
-| [**0.6.5**](https://github.com/GrafeoDB/grafeo/milestone/20) | Faster queries: a new query engine, an ordered property index for range conditions and top-k queries, faster joins, counts and bulk loads, and more complete Cypher |
+| [**0.6.5**](https://github.com/GrafeoDB/grafeo/milestone/20) | A store that keeps its memory limit, then faster queries: a database larger than its memory limit keeps answering, text reads and single writes as fast as in 0.6.3, a new query engine, an ordered property index for range conditions and top-k queries, faster joins, counts and bulk loads, and more complete Cypher |
 | [**0.6.6**](https://github.com/GrafeoDB/grafeo/milestone/18) | Stability: storage and transactions tested against power loss, corrupt input and concurrency, with randomized isolation checks and fixes for what they find |
 | [**0.6.7**](https://github.com/GrafeoDB/grafeo/milestone/16) | Queries that use several cores where benchmarks show a gain, real `Serializable` isolation, and vector indexes built in the background |
-| [**0.6.8**](https://github.com/GrafeoDB/grafeo/milestone/7) | Drivers, protocols and languages that need no file format change: the ADBC driver, the SPARQL 1.1 Protocol and Graph Store Protocol, missing GQL syntax, and more complete GQL, Cypher and SQL/PGQ support; GraphQL and Gremlin keep what works and refuse the rest with a clear error |
+| [**0.6.8**](https://github.com/GrafeoDB/grafeo/milestone/7) | Drivers, protocols and languages that need no file format change: the ADBC driver, the SPARQL 1.1 Protocol and Graph Store Protocol, export of RDF to Turtle and N-Triples, missing GQL syntax, and more complete GQL, Cypher and SQL/PGQ support; GraphQL and Gremlin keep what works and refuse the rest with a clear error |
 | [**0.6.9**](https://github.com/GrafeoDB/grafeo/milestone/11) | The same API in every binding, simpler feature flags, deeper tests, and a check that every documented guarantee holds |
 | [**0.7.0**](https://github.com/GrafeoDB/grafeo/milestone/8) | The data model release: type inheritance, a stored property schema per label, RDF stored like the property graph so every SPARQL read sees one snapshot, a spatial index, integrity protection for encrypted databases, the RDF 1.2 data model and GQL vector types in one file format change, and the removal of everything 0.6 deprecated |
 | [**0.7.1**](https://github.com/GrafeoDB/grafeo/milestone/12) | Features on the new data model: SPARQL 1.2, and queries that match a type together with the types that extend it |
@@ -59,4 +59,4 @@ Issues in the upcoming milestones are a good place to start, especially the ones
 
 ---
 
-Last updated: October 2026
+Last updated: December 2026

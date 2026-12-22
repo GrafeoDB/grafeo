@@ -113,6 +113,77 @@ fn for_each_row_with_labels(
     Ok(())
 }
 
+/// The range test of one group's column, the one rule of the range scans and the range fold: in
+/// place on the column's numbers when it is a hot column of integers or floats without update
+/// chains and the range's bounds are numbers
+/// ([`Column::numbers`](super::column::Column::numbers),
+/// [`ValueRange::numbers`](crate::graph::ValueRange::numbers)); otherwise on each row's value
+/// read at the view. A row whose number a bound gives no order (a NaN) is tested by the range
+/// itself.
+struct RangeTest<'a> {
+    range: &'a crate::graph::ValueRange,
+    numbers: Option<(
+        super::column::Numbers<'a>,
+        crate::graph::traits::NumberRange,
+    )>,
+}
+
+impl<'a> RangeTest<'a> {
+    /// The test of `range`, whose bounds as numbers are `bounds`, on `column` (`None` for a
+    /// column only the file holds, or none).
+    fn new(
+        range: &'a crate::graph::ValueRange,
+        bounds: Option<crate::graph::traits::NumberRange>,
+        column: Option<&'a super::column::Column>,
+    ) -> Self {
+        let numbers = bounds.and_then(|bounds| Some((column?.numbers()?, bounds)));
+        Self { range, numbers }
+    }
+
+    /// Whether the value at `row` lies in the range; off the numbers, the value `read_value`
+    /// reads (and counts).
+    #[inline]
+    fn holds<E>(
+        &self,
+        row: usize,
+        read_value: impl FnOnce() -> std::result::Result<Option<Value>, E>,
+    ) -> std::result::Result<bool, E> {
+        if let Some((numbers, bounds)) = &self.numbers {
+            grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
+            return Ok(numbers
+                .in_range(row, bounds)
+                .unwrap_or_else(|| self.range.contains(&numbers.value(row))));
+        }
+        Ok(read_value()?.is_some_and(|value| self.range.contains(&value)))
+    }
+
+    /// The value at `row` when it lies in the range, `None` when it does not or the row holds
+    /// none: on the numbers, made only for a row in range; off them, the value `read_value`
+    /// reads (and counts), kept when the range holds it.
+    #[inline]
+    fn value_in<E>(
+        &self,
+        row: usize,
+        read_value: impl FnOnce() -> std::result::Result<Option<Value>, E>,
+    ) -> std::result::Result<Option<Value>, E> {
+        let found = match &self.numbers {
+            Some((numbers, bounds)) => {
+                grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
+                match numbers.in_range(row, bounds) {
+                    Some(true) => return Ok(Some(numbers.value(row))),
+                    Some(false) => return Ok(None),
+                    None => Some(numbers.value(row)),
+                }
+            }
+            None => read_value()?,
+        };
+        Ok(match found {
+            Some(value) if self.range.contains(&value) => Some(value),
+            _ => None,
+        })
+    }
+}
+
 /// A hop an intersection reads, its edge types as ids: `None` for every type, empty for
 /// types the store has none of.
 struct HopIds<'h> {
@@ -324,16 +395,16 @@ impl Inner {
         let Some(key) = self.keys.get_id(property) else {
             return Ok(Vec::new());
         };
+        let bounds = range.numbers();
         let mut ids = Vec::new();
         for (index, group) in self.node_groups() {
             let base = index * ROWS_PER_GROUP;
+            let test = RangeTest::new(range, bounds, group.columns.column(key));
             let mut on_file = None;
             for_each_row_with_labels(group, &[label], read, |row| {
-                match group.columns.get_at(key, row, read) {
-                    Ok(value) if value.as_ref().is_some_and(|value| range.contains(value)) => {
-                        ids.push(NodeId::new(base + row as u64));
-                    }
-                    Ok(_) => {}
+                match test.holds(row, || group.columns.get_at(key, row, read)) {
+                    Ok(true) => ids.push(NodeId::new(base + row as u64)),
+                    Ok(false) => {}
                     Err(missing) => {
                         on_file.get_or_insert(missing);
                     }
@@ -575,6 +646,7 @@ impl Inner {
             return Ok(());
         };
         let keys: Vec<Option<u32>> = read_keys.iter().map(|key| self.keys.get_id(key)).collect();
+        let bounds = range.numbers();
         let mut values: Vec<Option<Value>> = Vec::with_capacity(keys.len());
         let mut stopped = false;
         for (index, group) in self.node_groups() {
@@ -603,6 +675,7 @@ impl Inner {
                 .iter()
                 .map(|read_key| read_key.and_then(|read_key| group.columns.column(read_key)))
                 .collect();
+            let test = RangeTest::new(range, bounds, Some(column));
             // The rows ascend and only this visit moves `resume`, so the
             // group's rows before it are those before its value now.
             let from = resume.get();
@@ -614,19 +687,20 @@ impl Inner {
                 }
                 // A read counts once it found its chunk: a load between
                 // runs counts nothing twice.
-                let found = match column.value_at(row, read) {
-                    Ok(found) => found,
+                let found = test.value_in(row, || {
+                    let found = column.value_at(row, read)?;
+                    count(Work::ColumnRead, 1);
+                    Ok(found)
+                });
+                let value = match found {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        resume.set(at + 1);
+                        return;
+                    }
                     Err(chunk) => {
                         on_file = Some(group.columns.missing(key, chunk));
                         stopped = true;
-                        return;
-                    }
-                };
-                count(Work::ColumnRead, 1);
-                let value = match found {
-                    Some(value) if range.contains(&value) => value,
-                    _ => {
-                        resume.set(at + 1);
                         return;
                     }
                 };
@@ -693,16 +767,16 @@ impl Inner {
         let Some(key) = self.keys.get_id(property) else {
             return Ok(Vec::new());
         };
+        let bounds = range.numbers();
         let mut ids = Vec::new();
         for (index, group) in self.node_groups() {
             let base = index * ROWS_PER_GROUP;
+            let test = RangeTest::new(range, bounds, group.columns.column(key));
             let mut on_file = None;
             group.versions()?.for_each_visible_row(read, |row| {
-                match group.columns.get_at(key, row, read) {
-                    Ok(value) if value.as_ref().is_some_and(|value| range.contains(value)) => {
-                        ids.push(NodeId::new(base + row as u64));
-                    }
-                    Ok(_) => {}
+                match test.holds(row, || group.columns.get_at(key, row, read)) {
+                    Ok(true) => ids.push(NodeId::new(base + row as u64)),
+                    Ok(false) => {}
                     Err(missing) => {
                         on_file.get_or_insert(missing);
                     }

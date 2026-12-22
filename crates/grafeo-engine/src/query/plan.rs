@@ -621,7 +621,7 @@ pub struct OutsideReach {
 /// `child` with `f` applied, in the same box: a rewrite pass allocates no box per operator.
 fn rebox(
     mut child: Box<LogicalOperator>,
-    f: &mut impl FnMut(LogicalOperator) -> LogicalOperator,
+    f: &mut dyn FnMut(LogicalOperator) -> LogicalOperator,
 ) -> Box<LogicalOperator> {
     let taken = std::mem::replace(&mut *child, LogicalOperator::Empty);
     *child = f(taken);
@@ -1002,199 +1002,206 @@ impl LogicalOperator {
     /// at every call site, eliminating a "forgot to recurse into the new
     /// variant" bug class.
     #[must_use]
+    #[inline]
     pub fn map_children<F: FnMut(LogicalOperator) -> LogicalOperator>(self, mut f: F) -> Self {
+        self.map_children_with(&mut f)
+    }
+
+    /// [`map_children`](Self::map_children) over one closure type: the walk is compiled once,
+    /// not once per caller's closure.
+    fn map_children_with(self, f: &mut dyn FnMut(LogicalOperator) -> LogicalOperator) -> Self {
         match self {
             // Optional single input
             Self::NodeScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::NodeScan(op)
             }
             Self::EdgeScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::EdgeScan(op)
             }
             Self::TripleScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::TripleScan(op)
             }
             Self::VectorScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::VectorScan(op)
             }
             Self::CreateNode(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::CreateNode(op)
             }
             Self::Create(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::Create(op)
             }
             Self::InsertTriple(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::InsertTriple(op)
             }
             Self::DeleteTriple(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::DeleteTriple(op)
             }
 
             // Single required input
             Self::Expand(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Expand(op)
             }
             Self::Filter(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Filter(op)
             }
             Self::Project(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Project(op)
             }
             Self::Aggregate(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Aggregate(op)
             }
             Self::InNamedGraph(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::InNamedGraph(op)
             }
             Self::Limit(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Limit(op)
             }
             Self::Skip(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Skip(op)
             }
             Self::Sort(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Sort(op)
             }
             Self::Distinct(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Distinct(op)
             }
             Self::Eager(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Eager(op)
             }
             Self::Return(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Return(op)
             }
             Self::Unwind(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Unwind(op)
             }
             Self::Bind(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Bind(op)
             }
             Self::Construct(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Construct(op)
             }
             Self::MapCollect(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::MapCollect(op)
             }
             Self::ShortestPath(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::ShortestPath(op)
             }
             Self::Merge(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Merge(op)
             }
             Self::MergeRelationship(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::MergeRelationship(op)
             }
             Self::CreateEdge(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::CreateEdge(op)
             }
             Self::Delete(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Delete(op)
             }
             Self::SetProperty(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::SetProperty(op)
             }
             Self::AddLabel(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::AddLabel(op)
             }
             Self::RemoveLabel(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::RemoveLabel(op)
             }
             Self::HorizontalAggregate(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::HorizontalAggregate(op)
             }
             Self::VectorJoin(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::VectorJoin(op)
             }
             Self::Modify(mut op) => {
-                op.where_clause = rebox(op.where_clause, &mut f);
+                op.where_clause = rebox(op.where_clause, &mut *f);
                 Self::Modify(op)
             }
 
             // Two children (left + right)
             Self::Join(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Join(op)
             }
             Self::LeftJoin(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::LeftJoin(op)
             }
             Self::AntiJoin(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::AntiJoin(op)
             }
             Self::MarkJoin(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::MarkJoin(op)
             }
             Self::Except(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Except(op)
             }
             Self::Intersect(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Intersect(op)
             }
             Self::Otherwise(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Otherwise(op)
             }
 
             // Two children (input + subplan)
             Self::Apply(mut op) => {
-                op.input = rebox(op.input, &mut f);
-                op.subplan = rebox(op.subplan, &mut f);
+                op.input = rebox(op.input, &mut *f);
+                op.subplan = rebox(op.subplan, &mut *f);
                 Self::Apply(op)
             }
 
             // Vec children
             Self::Union(mut op) => {
-                op.inputs = op.inputs.into_iter().map(&mut f).collect();
+                op.inputs = op.inputs.into_iter().map(&mut *f).collect();
                 Self::Union(op)
             }
             Self::MultiWayJoin(mut op) => {
-                op.inputs = op.inputs.into_iter().map(&mut f).collect();
+                op.inputs = op.inputs.into_iter().map(&mut *f).collect();
                 Self::MultiWayJoin(op)
             }
 
@@ -4850,7 +4857,13 @@ impl LogicalExpression {
     /// (an `EXISTS`, a pattern comprehension's) is not an expression and stays as it is. A new
     /// variant fails to compile here until it says what it holds.
     #[must_use]
+    #[inline]
     pub fn map_children<F: FnMut(Self) -> Self>(self, mut f: F) -> Self {
+        self.map_children_with(&mut f)
+    }
+
+    /// The one body of [`Self::map_children`], shared by every closure.
+    fn map_children_with(self, f: &mut dyn FnMut(Self) -> Self) -> Self {
         match self {
             Self::Literal(_)
             | Self::Variable(_)
@@ -4879,14 +4892,14 @@ impl LogicalExpression {
             } => Self::FunctionCall {
                 callee,
                 name,
-                args: args.into_iter().map(f).collect(),
+                args: args.into_iter().map(&mut *f).collect(),
                 distinct,
             },
             Self::SparqlCall { name, args } => Self::SparqlCall {
                 name,
-                args: args.into_iter().map(f).collect(),
+                args: args.into_iter().map(&mut *f).collect(),
             },
-            Self::List(items) => Self::List(items.into_iter().map(f).collect()),
+            Self::List(items) => Self::List(items.into_iter().map(&mut *f).collect()),
             Self::Map(pairs) => Self::Map(
                 pairs
                     .into_iter()

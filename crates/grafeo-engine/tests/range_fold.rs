@@ -39,6 +39,13 @@ fn exact(value: &Value) -> String {
     }
 }
 
+/// The languages whose rule for a bound of another kind differs: ISO GQL orders two kinds,
+/// openCypher does not.
+#[cfg(feature = "cypher")]
+const LANGUAGES: &[&str] = &["gql", "cypher"];
+#[cfg(not(feature = "cypher"))]
+const LANGUAGES: &[&str] = &["gql"];
+
 /// The rows of `query` on `session` with the rules `rules`, or its error, as text.
 fn answer_with(
     session: &mut Session,
@@ -47,11 +54,30 @@ fn answer_with(
     params: &HashMap<String, Value>,
     sql: bool,
 ) -> String {
+    answer_in(
+        session,
+        rules,
+        if sql { "sql" } else { "gql" },
+        query,
+        params,
+    )
+}
+
+/// [`answer_with`] in `language`: `gql`, `sql` or `cypher`.
+fn answer_in(
+    session: &mut Session,
+    rules: PlannerRules,
+    language: &str,
+    query: &str,
+    params: &HashMap<String, Value>,
+) -> String {
     session.set_planner_rules(rules);
-    let result = if sql {
-        session.execute_sql_with_params(query, params.clone())
-    } else {
-        session.execute_with_params(query, params.clone())
+    let result = match language {
+        "gql" => session.execute_with_params(query, params.clone()),
+        "sql" => session.execute_sql_with_params(query, params.clone()),
+        #[cfg(feature = "cypher")]
+        "cypher" => session.execute_cypher_with_params(query, params.clone()),
+        other => panic!("unknown language {other}"),
     };
     match result {
         Ok(result) => result
@@ -251,6 +277,199 @@ fn every_kind_and_aggregate_folds_to_the_same_answer() {
         });
     }
     report(&wrong);
+}
+
+/// The bounds a column of one number kind meets: each number kind at the edges of the integers
+/// and of a float's exact reach, the kinds a number orders against only by the language's rule,
+/// and no bound.
+fn every_bound() -> Vec<Value> {
+    let mut bounds: Vec<Value> = [0, 1, -1, 7, 39, EXACT, EXACT + 1, i64::MAX, i64::MIN]
+        .map(Value::Int64)
+        .to_vec();
+    bounds.extend(
+        [
+            0.0,
+            -0.0,
+            1.5,
+            7.0,
+            38.5,
+            9_007_199_254_740_992.0,
+            9.3e18,
+            -9.3e18,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+        .map(Value::Float64),
+    );
+    bounds.extend(
+        ["1.5", "7", "12345678901234567890.5"]
+            .map(|text| Value::Decimal(Decimal::parse(text).unwrap())),
+    );
+    bounds.extend([
+        Value::from("5"),
+        Value::from("Alix"),
+        Value::Bool(false),
+        Value::Date(Date::parse("2020-01-01").unwrap()),
+        Value::Null,
+    ]);
+    bounds
+}
+
+/// Columns of one number kind, read typed: the edges of each kind, and small whole values that
+/// many bounds meet exactly.
+fn typed_columns() -> Vec<(&'static str, Vec<Value>)> {
+    let mut typed: Vec<(&'static str, Vec<Value>)> = columns()
+        .into_iter()
+        .filter(|(name, _)| matches!(*name, "integers" | "floats"))
+        .collect();
+    typed.push(("small integers", (0..40).map(Value::Int64).collect()));
+    typed.push((
+        "whole floats",
+        (0..40).map(|at| Value::Float64(f64::from(at))).collect(),
+    ));
+    typed
+}
+
+/// What the fold folds against what the filter alone keeps, the range read and the fold both off.
+const FOLDED: &str = "count(*), min(n.k), max(n.k), avg(n.k), min(n.q)";
+
+/// A column of one number kind folds against a bound of every kind, on one side and on two, as
+/// the filter alone answers in each language, hot, reopened and thawed: the fold takes no bound
+/// of another kind for one of the column's own.
+#[test]
+fn a_typed_column_folds_against_every_kind_of_bound_as_the_filter_does() {
+    let pairs = [
+        Value::Int64(1),
+        Value::Int64(7),
+        Value::Int64(EXACT + 1),
+        Value::Int64(i64::MAX),
+        Value::Float64(1.5),
+        Value::Float64(-0.0),
+        Value::Float64(f64::NAN),
+        Value::Float64(f64::INFINITY),
+        Value::Float64(9.3e18),
+        Value::Decimal(Decimal::parse("1.5").unwrap()),
+        Value::from("5"),
+        Value::Null,
+    ];
+    let mut wrong = Vec::new();
+    for (name, values) in typed_columns() {
+        on_each_stage(&values, &mut |db, stage| {
+            let mut session = db.session();
+            let mut check = |language: &str, query: &str, params: &HashMap<String, Value>| {
+                let folded = answer_in(&mut session, PlannerRules::all(), language, query, params);
+                let filtered =
+                    answer_in(&mut session, PlannerRules::plain(), language, query, params);
+                if folded != filtered {
+                    wrong.push(format!(
+                        "{name}, {stage}, {language}: {query} with {params:?}\n  fold   {folded}\n  filter {filtered}"
+                    ));
+                }
+            };
+            for language in LANGUAGES {
+                for comparison in COMPARISONS {
+                    let query = format!("MATCH (n:L) WHERE n.k {comparison} $v RETURN {FOLDED}");
+                    for value in every_bound() {
+                        check(language, &query, &bound(&value));
+                    }
+                }
+                for form in ["n.k > $v AND n.k <= $w", "n.k >= $v AND n.k < $w"] {
+                    let query = format!("MATCH (n:L) WHERE {form} RETURN {FOLDED}");
+                    for low in &pairs {
+                        for high in &pairs {
+                            let params = HashMap::from([
+                                ("v".to_string(), low.clone()),
+                                ("w".to_string(), high.clone()),
+                            ]);
+                            check(language, &query, &params);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    report(&wrong);
+}
+
+/// A column of one number kind with update chains: an old snapshot folds the values it saw, as
+/// the filter alone reads them, while writes move rows into the range and out of it and delete
+/// one; after it, the fold reads the new values.
+#[test]
+fn an_old_snapshot_folds_a_typed_column_as_the_filter_does() {
+    let integers = [10, 20, 30, 40, 50, 35, 5].map(Value::Int64);
+    let floats = [10.5, 20.5, 30.5, 40.5, 50.5, 35.5, 5.5].map(Value::Float64);
+    for (name, [alix, gus, mia, jules, vincent, alix_new, mia_new]) in
+        [("integers", integers), ("floats", floats)]
+    {
+        let db = GrafeoDB::new_in_memory();
+        for (person, k) in [
+            ("Alix", alix),
+            ("Gus", gus),
+            ("Mia", mia),
+            ("Jules", jules),
+            ("Vincent", vincent),
+        ] {
+            db.create_node_with_props(&["L"], [("k", k), ("q", Value::from(person))])
+                .unwrap();
+        }
+        let query = format!("MATCH (n:L) WHERE n.k > $v RETURN {FOLDED}");
+        let bounds = [Value::Int64(25), Value::Float64(25.5)];
+        let three = |session: &mut Session, value: &Value| {
+            let (folded, scanned) = both(session, &query, &bound(value), false);
+            let filtered =
+                answer_with(session, PlannerRules::plain(), &query, &bound(value), false);
+            session.set_planner_rules(PlannerRules::all());
+            (folded, scanned, filtered)
+        };
+        let mut reader = db.session();
+        reader.begin_transaction().unwrap();
+        let before: Vec<_> = bounds
+            .iter()
+            .map(|value| three(&mut reader, value))
+            .collect();
+        let writer = db.session();
+        let set = |person: &str, k: &Value| {
+            writer
+                .execute_with_params(
+                    &format!("MATCH (n:L {{q: '{person}'}}) SET n.k = $k"),
+                    HashMap::from([("k".to_string(), k.clone())]),
+                )
+                .unwrap();
+        };
+        set("Alix", &alix_new);
+        set("Mia", &mia_new);
+        writer
+            .execute("MATCH (n:L {q: 'Jules'}) DETACH DELETE n")
+            .unwrap();
+        for (value, before) in bounds.iter().zip(&before) {
+            let under = three(&mut reader, value);
+            assert_eq!(
+                under.0, under.2,
+                "{name}: fold and filter under the snapshot, {value:?}"
+            );
+            assert_eq!(
+                under.1, under.2,
+                "{name}: scan and filter under the snapshot, {value:?}"
+            );
+            assert_eq!(
+                &under, before,
+                "{name}: the snapshot reads what it saw, {value:?}"
+            );
+        }
+        reader.rollback().unwrap();
+        for (value, before) in bounds.iter().zip(&before) {
+            let after = three(&mut reader, value);
+            assert_eq!(
+                after.0, after.2,
+                "{name}: fold and filter after it, {value:?}"
+            );
+            assert_ne!(
+                after.0, before.0,
+                "{name}: the writes show after it, {value:?}"
+            );
+        }
+    }
 }
 
 /// The SQL/PGQ twin, whose projection only renames the properties, folds to the same answer.

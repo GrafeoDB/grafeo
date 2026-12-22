@@ -185,6 +185,44 @@ impl Data {
     }
 }
 
+/// The numbers of a hot column without update chains ([`Column::numbers`]), with the rows that
+/// hold one: a range tests them in place and makes a [`Value`] only of a row in range.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Numbers<'a> {
+    Int64(&'a Bitset, &'a GroupRows<i64>),
+    Float64(&'a Bitset, &'a GroupRows<f64>),
+}
+
+impl Numbers<'_> {
+    /// Whether the value at `row` lies in `range`: `false` for a row without one, `None` where a
+    /// bound gives it no order (a NaN), which the range's own test answers.
+    #[inline]
+    pub(super) fn in_range(
+        self,
+        row: usize,
+        range: &crate::graph::traits::NumberRange,
+    ) -> Option<bool> {
+        use crate::graph::traits::Number;
+        Some(match self {
+            Self::Int64(present, values) => {
+                present.get(row) && range.holds(Number::Int64(*values.at(row)))?
+            }
+            Self::Float64(present, values) => {
+                present.get(row) && range.holds(Number::Float64(*values.at(row)))?
+            }
+        })
+    }
+
+    /// The value at `row`, which holds one.
+    #[inline]
+    pub(super) fn value(self, row: usize) -> Value {
+        match self {
+            Self::Int64(_, values) => Value::Int64(*values.at(row)),
+            Self::Float64(_, values) => Value::Float64(*values.at(row)),
+        }
+    }
+}
+
 /// A column's values, decoded: typed vectors with presence bits.
 #[derive(Debug)]
 struct Hot {
@@ -1882,6 +1920,21 @@ impl Column {
         Ok(u32::try_from(row - chunk.first_row)
             .ok()
             .and_then(|offset| chunk.view().get_in(offset, dict)))
+    }
+
+    /// The column's numbers to test a range on in place: a hot column of integers or of floats
+    /// with no update chain, so every reader reads each row's one value. `None` for any other
+    /// column, whose rows are read through [`value_at`](Self::value_at).
+    pub(super) fn numbers(&self) -> Option<Numbers<'_>> {
+        let hot = self.hot.get()?;
+        if !hot.updates.is_empty() {
+            return None;
+        }
+        match &hot.data {
+            Data::Int64(values) => Some(Numbers::Int64(&hot.present, values)),
+            Data::Float64(values) => Some(Numbers::Float64(&hot.present, values)),
+            Data::Bool(_) | Data::String(_) | Data::Values(_) => None,
+        }
     }
 
     /// The update chains, `None` while the column is cold (it has none).

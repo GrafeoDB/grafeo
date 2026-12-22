@@ -662,6 +662,228 @@ fn a_range_fold_over_chunks_on_file_counts_each_row_once() {
     lazy.close().unwrap();
 }
 
+/// A fold over a column with a hole (a chunk on file between two in memory, as point reads of rows
+/// of the outer chunks leave it) answers as in memory: it stops at the hole, the load brings the
+/// middle chunk, and the fold goes on from the row it stopped at, each row once. The hole lies in
+/// the range's column, in a column the fold reads beside it, or the read column is only on file in
+/// the group while its chunks hold a few rows only.
+#[test]
+fn a_range_fold_over_a_hole_counts_each_row_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixture(dir.path());
+    let resident = loaded(open(
+        &copy_of(&fixture, dir.path(), "resident.grafeo"),
+        None,
+    ));
+    let lazy = open(&copy_of(&fixture, dir.path(), "lazy.grafeo"), None);
+    let ids = node_ids(&lazy, &[100, 9_000, VECTOR_CITIES[0]]);
+    let pop = key_id(&lazy, ids[&100], "pop");
+    let city = key_id(&lazy, ids[&100], "id");
+    let vec = key_id(&lazy, ids[&VECTOR_CITIES[0]], "vec");
+    let query = "MATCH (c:City) WHERE c.pop > 100.0 \
+                 RETURN count(*) AS n, avg(c.pop) AS mean, sum(c.id) AS ids, \
+                 count(c.vec) AS vectors";
+    let answer = |db: &GrafeoDB| format!("{:?}", db.execute(query).unwrap().rows());
+    let want = answer(&resident);
+    let read_whole = |name: &str| {
+        lazy.execute(&format!(
+            "MATCH (c:City) WHERE c.{name} IS NOT NULL RETURN count(*) AS n"
+        ))
+        .unwrap();
+    };
+    let read_at = |name: &str, city: i64| {
+        lazy.execute(&format!(
+            "MATCH (c) WHERE id(c) = {} RETURN c.{name} AS v",
+            ids[&city].as_u64()
+        ))
+        .unwrap();
+    };
+    // (what the hole is in, its key, the chunks of the first group it leaves on file, the
+    // columns read whole).
+    let cases: [(&str, u32, &[u32], &[&str]); 3] = [
+        ("the range's column", pop, &[1], &["id", "vec"]),
+        ("a column read beside it", city, &[1], &["pop", "vec"]),
+        ("a column only on file", vec, &[0], &["pop", "id"]),
+    ];
+    for (what, key, holes, whole) in cases {
+        lazy.store().unwrap().drop_clean_parts();
+        if key != vec {
+            let name = if key == pop { "pop" } else { "id" };
+            read_at(name, 100);
+            read_at(name, 9_000);
+        }
+        for name in whole {
+            read_whole(name);
+        }
+        let parts = node_parts(&lazy);
+        let chunk = |chunk: u32| {
+            parts.get(&NodePart::Column {
+                group: 0,
+                key,
+                chunk,
+            })
+        };
+        for hole in holes {
+            assert_eq!(chunk(*hole), Some(&false), "{what}: the hole is on file");
+        }
+        if key != vec {
+            assert_eq!(chunk(0), Some(&true), "{what}: the chunk before the hole");
+            assert_eq!(chunk(2), Some(&true), "{what}: the chunk after the hole");
+        }
+        assert_eq!(answer(&lazy), want, "{what}");
+        let parts = node_parts(&lazy);
+        for hole in holes {
+            assert_ne!(
+                parts.get(&NodePart::Column {
+                    group: 0,
+                    key,
+                    chunk: *hole,
+                }),
+                Some(&false),
+                "{what}: the fold loaded the hole"
+            );
+        }
+    }
+    resident.close().unwrap();
+    lazy.close().unwrap();
+}
+
+/// One visit over a column hot in its first group (its numbers, tested in place), cold in the
+/// second (its chunks) and with update chains in the third (each value read at the view): the
+/// range fold and both range scans answer as the filter does, under a snapshot older than the
+/// chained writes and after it.
+#[test]
+fn a_range_read_switches_its_test_per_group() {
+    use std::collections::HashMap;
+
+    use grafeo_engine::query::optimizer::{PlannerRule, PlannerRules};
+
+    const GROUP: i64 = 65_536;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("switch.grafeo");
+    {
+        let db = open(&path, None);
+        db.execute(&format!(
+            "UNWIND range(1, {}) AS i INSERT (:L {{row: i, k: i % 1000}})",
+            2 * GROUP + 1_000
+        ))
+        .unwrap();
+        db.close().unwrap();
+    }
+    let db = open(&path, None);
+    // A write thaws the first group's column; the settle takes the write's old value.
+    db.execute("MATCH (n:L {row: 1}) SET n.k = 999").unwrap();
+    settle(&db);
+    let fold = "MATCH (n:L) WHERE n.k > $v RETURN count(*), sum(n.row), min(n.k), max(n.k)";
+    let unlabeled = "MATCH (n) WHERE n.k > $v RETURN count(*), sum(n.row), min(n.k), max(n.k)";
+    let all = PlannerRules::all();
+    // (reader, rules, query): the fold, the label's range scan, the range scan of every node.
+    let readers = [
+        ("fold", all, fold),
+        ("label scan", all.with(PlannerRule::RangeFold, false), fold),
+        ("node scan", all, unlabeled),
+    ];
+    let bounds = [
+        Value::Int64(500),
+        Value::Int64(-1),
+        Value::Float64(499.5),
+        Value::Float64(f64::NAN),
+        Value::from("5"),
+    ];
+    let run = |session: &mut grafeo_engine::session::Session,
+               rules: PlannerRules,
+               query: &str,
+               bound: &Value| {
+        session.set_planner_rules(rules);
+        let rows = session
+            .execute_with_params(query, HashMap::from([("v".to_string(), bound.clone())]))
+            .map_or_else(
+                |error| format!("error: {error}"),
+                |result| format!("{:?}", result.rows()),
+            );
+        session.set_planner_rules(PlannerRules::all());
+        rows
+    };
+    let agree = |session: &mut grafeo_engine::session::Session, when: &str| {
+        let mut answers = Vec::new();
+        for bound in &bounds {
+            let wanted = run(session, PlannerRules::plain(), fold, bound);
+            for (reader, rules, query) in readers {
+                let got = run(session, rules, query, bound);
+                assert_eq!(got, wanted, "{when}: the {reader} with {bound:?}");
+            }
+            answers.push(wanted);
+        }
+        answers
+    };
+    let mut reader = db.session();
+    for (reader_name, rules, query) in readers {
+        reader.set_planner_rules(rules);
+        let plan = reader
+            .execute(&format!("EXPLAIN {}", query.replace("$v", "500")))
+            .unwrap()
+            .rows()[0][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let shows = if reader_name == "fold" {
+            "RangeFold"
+        } else {
+            "[range: k]"
+        };
+        assert!(plan.contains(shows), "the {reader_name} runs: {plan}");
+    }
+    reader.set_planner_rules(PlannerRules::all());
+    reader.begin_transaction().unwrap();
+    let before = agree(&mut reader, "before the writes");
+    // Writes the reader does not see in the third group, into the range and out of it.
+    db.execute(&format!(
+        "MATCH (n:L) WHERE n.row > {} AND n.row <= {} SET n.k = (n.k + 500) % 1000",
+        2 * GROUP,
+        2 * GROUP + 200
+    ))
+    .unwrap();
+    // A point read of a row in the second group, whose column is chunks.
+    let node = node_ids_of(&db, GROUP + 5);
+    let k = key_id(&db, node, "k");
+    let chunked: BTreeSet<u64> = node_parts(&db)
+        .into_keys()
+        .filter_map(|part| match part {
+            NodePart::Column { group, key, .. } if key == k => Some(group),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        chunked,
+        BTreeSet::from([1]),
+        "only the second group's column is chunks; the writes thawed the others"
+    );
+    assert_eq!(
+        agree(&mut reader, "under the old snapshot"),
+        before,
+        "the old snapshot reads what it saw"
+    );
+    reader.rollback().unwrap();
+    let after = agree(&mut reader, "after it");
+    assert_ne!(after, before, "the writes show after the snapshot");
+    db.close().unwrap();
+}
+
+/// The node of the `:L` node whose `row` is `row`.
+fn node_ids_of(db: &GrafeoDB, row: i64) -> NodeId {
+    match db
+        .execute(&format!("MATCH (n:L {{row: {row}}}) RETURN id(n) AS node"))
+        .unwrap()
+        .rows()
+    {
+        [found] => match found.as_slice() {
+            [Value::Int64(node)] => NodeId::new(u64::try_from(*node).unwrap()),
+            other => panic!("a node id: {other:?}"),
+        },
+        other => panic!("one node: {other:?}"),
+    }
+}
+
 /// A node group that keeps history lists no column chunks of its own: it is one part, and an
 /// as-of read of an old version with it on file loads it once, whole, and reads the old values.
 /// The fixture changes a city in each group after the epoch, so both groups keep history and

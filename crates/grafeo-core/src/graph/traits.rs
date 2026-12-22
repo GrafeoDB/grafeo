@@ -1680,21 +1680,45 @@ pub fn list_self_loops_once(node: NodeId, edges: &mut Vec<(NodeId, EdgeId)>) {
     });
 }
 
+/// An integer or a float, as a range compares numbers: what a typed column holds and what a range
+/// of number bounds tests in place (see [`NumberRange`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Number {
+    Int64(i64),
+    Float64(f64),
+}
+
+/// How number `a` orders against number `b` for a range: the rule of [`compare_for_range`] for two
+/// numbers, and of a range read that tests a typed column in place. An integer and a float
+/// compare exactly, as a filter compares them; `None` for a NaN.
+#[inline]
+pub(crate) fn order_numbers(a: Number, b: Number) -> Option<CmpOrdering> {
+    use crate::execution::operators::value_utils::partial_cmp_int_float;
+    match (a, b) {
+        (Number::Int64(a), Number::Int64(b)) => Some(a.cmp(&b)),
+        (Number::Float64(a), Number::Float64(b)) => a.partial_cmp(&b),
+        (Number::Int64(a), Number::Float64(b)) => partial_cmp_int_float(a, b),
+        (Number::Float64(a), Number::Int64(b)) => {
+            partial_cmp_int_float(b, a).map(CmpOrdering::reverse)
+        }
+    }
+}
+
 /// Compares two values for a range lookup, as a filter compares them.
 pub(crate) fn compare_for_range(a: &Value, b: &Value) -> Option<CmpOrdering> {
     match (a, b) {
         // Decimals by value, also against integers and floats, as a filter
         // compares them (#610).
         (Value::Decimal(_), _) | (_, Value::Decimal(_)) => a.compare_decimal(b),
-        (Value::Int64(a), Value::Int64(b)) => Some(a.cmp(b)),
-        (Value::Float64(a), Value::Float64(b)) => a.partial_cmp(b),
-        // An integer and a float compare exactly, as a filter does.
+        (Value::Int64(a), Value::Int64(b)) => order_numbers(Number::Int64(*a), Number::Int64(*b)),
+        (Value::Float64(a), Value::Float64(b)) => {
+            order_numbers(Number::Float64(*a), Number::Float64(*b))
+        }
         (Value::Int64(a), Value::Float64(b)) => {
-            crate::execution::operators::value_utils::partial_cmp_int_float(*a, *b)
+            order_numbers(Number::Int64(*a), Number::Float64(*b))
         }
         (Value::Float64(a), Value::Int64(b)) => {
-            crate::execution::operators::value_utils::partial_cmp_int_float(*b, *a)
-                .map(CmpOrdering::reverse)
+            order_numbers(Number::Float64(*a), Number::Int64(*b))
         }
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
         (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
@@ -1756,6 +1780,23 @@ impl ValueRange {
         above && below
     }
 
+    /// The bounds as numbers, when each is an integer, a float or open: a typed column tests them
+    /// in place. `None` for a bound of any other kind (a decimal, a string, a null).
+    pub(crate) fn numbers(&self) -> Option<NumberRange> {
+        let number = |bound: &Option<Value>| match bound {
+            None => Some(None),
+            Some(Value::Int64(bound)) => Some(Some(Number::Int64(*bound))),
+            Some(Value::Float64(bound)) => Some(Some(Number::Float64(*bound))),
+            Some(_) => None,
+        };
+        Some(NumberRange {
+            min: number(&self.min)?,
+            max: number(&self.max)?,
+            min_inclusive: self.min_inclusive,
+            max_inclusive: self.max_inclusive,
+        })
+    }
+
     /// The order of `value` against `bound` as the statement's `<` finds it; `None` when it is
     /// unknown or neither less nor greater. Two lists, or two paths, at their first pair of
     /// elements that are not equal, else by their lengths (see
@@ -1775,6 +1816,35 @@ impl ValueRange {
         }
         compare_for_range(value, bound)
             .or_else(|| order_beyond_kind(value, bound, self.across_kinds))
+    }
+}
+
+/// A [`ValueRange`] whose bounds are numbers ([`ValueRange::numbers`]), to test a number with in
+/// place, by [`order_numbers`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NumberRange {
+    min: Option<Number>,
+    max: Option<Number>,
+    min_inclusive: bool,
+    max_inclusive: bool,
+}
+
+impl NumberRange {
+    /// Whether `value` lies between the bounds, as [`ValueRange::contains`] finds it; `None` where
+    /// a bound gives no order (a NaN), which the range's own test answers.
+    #[inline]
+    pub(crate) fn holds(&self, value: Number) -> Option<bool> {
+        let side = |bound: Option<Number>, beyond: CmpOrdering, inclusive: bool| {
+            let Some(bound) = bound else {
+                return Some(true);
+            };
+            let order = order_numbers(value, bound)?;
+            Some(order == beyond || (inclusive && order == CmpOrdering::Equal))
+        };
+        Some(
+            side(self.min, CmpOrdering::Greater, self.min_inclusive)?
+                && side(self.max, CmpOrdering::Less, self.max_inclusive)?,
+        )
     }
 }
 

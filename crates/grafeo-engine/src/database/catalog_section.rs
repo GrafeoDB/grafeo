@@ -490,6 +490,9 @@ pub struct CatalogSection<S: CatalogStore = RowGroupStore> {
     loaded_epoch: u64,
     /// The caps the record stream is cut at, taken when the section is built.
     caps: ChunkCaps,
+    /// Optional stored-config fallback used when writing an image of an
+    /// in-memory database without mutating the shared catalog.
+    fallback_stored_config: Option<grafeo_common::storage::catalog_record::StoredConfigRecord>,
 }
 
 impl<S: CatalogStore> CatalogSection<S> {
@@ -511,7 +514,19 @@ impl<S: CatalogStore> CatalogSection<S> {
             loaded_indexes: Vec::new(),
             loaded_epoch: 0,
             caps: ChunkCaps::current(),
+            fallback_stored_config: None,
         }
+    }
+
+    /// Supply a fallback [`StoredConfigRecord`] to emit when the catalog has
+    /// none (for example, saving an in-memory database to a file without
+    /// mutating the live catalog).
+    pub(crate) fn with_fallback_stored_config(
+        mut self,
+        config: Option<grafeo_common::storage::catalog_record::StoredConfigRecord>,
+    ) -> Self {
+        self.fallback_stored_config = config;
+        self
     }
 
     /// The index definitions of every graph that the last load read, for the
@@ -610,7 +625,13 @@ impl<S: CatalogStore> CatalogSection<S> {
             stream,
             buffer: Vec::new(),
         };
-        for record in catalog_records(&self.catalog, indexes, &index_names, with_config)? {
+        for record in catalog_records_with_fallback(
+            &self.catalog,
+            indexes,
+            &index_names,
+            with_config,
+            self.fallback_stored_config.as_ref(),
+        )? {
             writer.write(&record)?;
         }
         for record in label_index_records(&graphs) {
@@ -882,6 +903,16 @@ pub(crate) fn catalog_records(
     index_names: &[IndexName],
     with_config: bool,
 ) -> Result<Vec<CatalogRecord>> {
+    catalog_records_with_fallback(catalog, indexes, index_names, with_config, None)
+}
+
+fn catalog_records_with_fallback(
+    catalog: &Catalog,
+    indexes: Vec<IndexRecord>,
+    index_names: &[IndexName],
+    with_config: bool,
+    fallback_stored_config: Option<&grafeo_common::storage::catalog_record::StoredConfigRecord>,
+) -> Result<Vec<CatalogRecord>> {
     // The constraint names and the node types that enforce them, from one
     // moment, as version 1 reads them.
     let (mut schema, constraints) = catalog.with_constraints(|constraints| {
@@ -949,7 +980,11 @@ pub(crate) fn catalog_records(
     for def in &schema.procedures {
         records.push(CatalogRecord::Procedure(procedure_record(def)));
     }
-    if with_config && let Some(config) = catalog.stored_config() {
+    if with_config
+        && let Some(config) = catalog
+            .stored_config()
+            .or_else(|| fallback_stored_config.cloned())
+    {
         records.push(CatalogRecord::StoredConfig(config));
     }
     if with_config {

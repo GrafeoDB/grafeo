@@ -78,6 +78,7 @@ impl Database {
             wal_retention: Arc::default(),
             #[cfg(feature = "grafeo-file")]
             compacts: false,
+            fallback_stored_config: None,
         }
     }
 

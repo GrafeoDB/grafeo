@@ -12,6 +12,21 @@
   background-size: 1.2rem 1.2rem;
 }
 
+/* The wordmark: the site name stays text, and its box shows the drawn name. The size is the file's viewBox
+   (318 by 76) at 100 units to the em */
+.md-header__topic:first-child .md-ellipsis {
+  display: block;
+  width: 3.18em;
+  height: 2.4rem;
+  overflow: hidden;
+  text-indent: 100%;
+  white-space: nowrap;
+  background: url("../assets/grafeo-wordmark-dark.svg") left center / 3.18em 0.76em no-repeat;
+}
+[data-md-color-scheme="default"] .md-header__topic:first-child .md-ellipsis {
+  background-image: url("../assets/grafeo-wordmark-light.svg");
+}
+
 /* Cards: hairline borders and the template's box corner, no shadow */
 .md-typeset .grid.cards > ul > li,
 .md-typeset .grid > .card {
@@ -28,11 +43,11 @@
   border-color: var(--md-default-fg-color--lightest);
 }
 
-/* Mermaid: Zensical reads the --md-mermaid-* variables. Node fills are the template data colour
-   (--sig-data-1); node and label text and edges come from the template variables (labels sit on a
+/* Mermaid: Zensical reads the --md-mermaid-* variables. Node fills are the link colour in light
+   mode and the template data colour (--sig-data-1) in dark mode, both dark or light enough for the text; node and label text and edges come from the template variables (labels sit on a
    node-coloured chip) */
 [data-md-color-scheme="default"] {
-  --md-mermaid-node-bg-color: var(--sig-data-1);
+  --md-mermaid-node-bg-color: var(--md-typeset-a-color);
   --md-mermaid-node-fg-color: var(--md-default-bg-color--light);
   --md-mermaid-label-bg-color: var(--md-mermaid-node-bg-color);
   --md-mermaid-label-fg-color: var(--md-mermaid-node-fg-color);

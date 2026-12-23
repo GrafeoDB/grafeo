@@ -658,12 +658,14 @@ mod after_another_clause {
                 "CREATE (:W {i: 4}) LOAD two AS row MATCH (m:W) RETURN count(*) AS k",
                 &[8][..],
             ),
-            // More rows before the load than one chunk holds.
+            // More rows before and after the load than one chunk holds. The
+            // WHERE leaves one of them, so that the MATCH reads the nodes once.
             (
                 5000,
-                "MATCH (n:W) SET n.v = 9 LOAD two AS row MATCH (m:W {i: 5000}) \
-                 WHERE n.i = 1 RETURN m.v AS k",
-                &[9, 9],
+                "MATCH (n:W) WITH n, n.i AS x SET n.v = 9 LOAD two AS row \
+                 WITH x, row WHERE x < toInteger(row.i) \
+                 MATCH (m:W {i: 5000}) RETURN m.v AS k",
+                &[9],
             ),
         ] {
             for language in BOTH {

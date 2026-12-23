@@ -13,6 +13,8 @@ use crate::auth::ExternalAccess;
 pub use grafeo_core::execution::operators::BuiltinFunction;
 
 mod always_bound;
+#[cfg(feature = "triple-store")]
+pub(crate) use always_bound::BoundSets;
 pub(crate) use always_bound::always_bound;
 
 pub(crate) mod subqueries;

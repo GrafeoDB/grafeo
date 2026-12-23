@@ -1146,8 +1146,10 @@ pub struct SessionContext {
     /// Lazily-computed `schema()` result.
     pub schema_info: LazyValue,
     /// Where the statement's run raises its warnings, shared by every operator and worker of
-    /// the run.
-    pub warnings: Arc<WarningSink>,
+    /// the run. `None` in a context made before its statement's (an operator's own until its
+    /// planner gives it the statement's), so making one allocates nothing: a raise there is
+    /// dropped, as it reached no result before either.
+    pub warnings: Option<Arc<WarningSink>>,
 }
 
 /// A filter expression that can be evaluated.
@@ -2660,8 +2662,9 @@ impl ExpressionPredicate {
                         if matches!(
                             self.session_context.language,
                             StatementLanguage::Gql | StatementLanguage::SqlPgq
-                        ) {
-                            self.session_context.warnings.raise(Warning::ListPlus);
+                        ) && let Some(warnings) = &self.session_context.warnings
+                        {
+                            warnings.raise(Warning::ListPlus);
                         }
                         Some(joined(a, b))
                     }

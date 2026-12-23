@@ -635,10 +635,12 @@ impl Planner {
 
     /// Where the statement's warnings go: those the translation of a plan
     /// this planner plans found, and those its run raises, a stored
-    /// procedure's body included.
+    /// procedure's body included. A planner given no statement's context
+    /// (see [`with_session_context`](Self::with_session_context)) has none:
+    /// it answers a new sink, which no result reads.
     #[must_use]
     pub fn warnings(&self) -> Arc<grafeo_common::utils::warning::WarningSink> {
-        Arc::clone(&self.session_context.warnings)
+        self.session_context.warnings.clone().unwrap_or_default()
     }
 
     /// Counts the reads into `counter` instead of a counter of its own, so
@@ -1161,12 +1163,11 @@ impl Planner {
         let _span = grafeo_debug_span!("grafeo::query::plan");
         grafeo_common::work::count(grafeo_common::work::Work::PlanBuilt, 1);
         self.check_statement_scope();
-        let _warnings = grafeo_core::execution::warnings::enter(self.warnings());
+        let warnings = self.warnings();
+        warnings.raise_all(logical_plan.warnings);
+        let _warnings = grafeo_core::execution::warnings::enter(warnings);
         self.take_plan_names(logical_plan);
         self.find_reachability_expands(&logical_plan.root);
-        self.session_context
-            .warnings
-            .raise_all(logical_plan.warnings);
         let (operator, columns) = self.plan_operator(&logical_plan.root)?;
         let operator = self.shuffled_root(logical_plan, operator);
         Ok(PhysicalPlan { operator, columns })
@@ -1190,12 +1191,11 @@ impl Planner {
         self.profiling.set(true);
         self.profile_entries.borrow_mut().clear();
         self.check_statement_scope();
-        let _warnings = grafeo_core::execution::warnings::enter(self.warnings());
+        let warnings = self.warnings();
+        warnings.raise_all(logical_plan.warnings);
+        let _warnings = grafeo_core::execution::warnings::enter(warnings);
         self.take_plan_names(logical_plan);
         self.find_reachability_expands(&logical_plan.root);
-        self.session_context
-            .warnings
-            .raise_all(logical_plan.warnings);
 
         let result = self.plan_operator(&logical_plan.root);
 

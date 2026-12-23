@@ -71,8 +71,6 @@ pub(super) enum FilterRoute<'a> {
     /// The closing equality of an intersection, which the intersection meets already: the input
     /// alone.
     IntersectionClosing,
-    /// The empty result, when the zone maps prove that no row matches.
-    ZoneMapEmpty,
     /// Conditions on every edge of a variable-length path, checked during the expand's search.
     EdgeConditionIntoPath {
         path: &'a str,
@@ -158,7 +156,6 @@ impl FilterRoute<'_> {
             Self::ExistsJoin { .. } => "ExistsJoin",
             Self::LiftedSubqueries => "LiftedSubqueries",
             Self::IntersectionClosing => "IntersectionClosing",
-            Self::ZoneMapEmpty => "ZoneMapEmpty",
             Self::EdgeConditionIntoPath { .. } => "EdgeConditionIntoPath",
             Self::NodeSeek { .. } => "NodeSeek",
             Self::ValueJoin(_) => "ValueJoin",
@@ -176,6 +173,37 @@ impl FilterRoute<'_> {
             Self::Generic => "Generic",
         }
     }
+}
+
+/// Whether the zone maps are checked before `route` is built for `filter`: when they prove that no
+/// row matches, the filter gives none. Not before a node seek or a lookup indexes alone answer,
+/// which read the matching nodes alone, nor for a route that checks no predicate on its rows (the
+/// subquery routes, which plan the rest of it anew, and an intersection's closing). Not below a
+/// mutation, nor after one (see `after_write`): zone maps describe the store as it is before this
+/// query runs, not values the query writes first.
+pub(super) fn zone_maps_come_first<R: FilterRouteReads>(
+    reads: &R,
+    filter: &FilterOp,
+    route: &FilterRoute<'_>,
+) -> bool {
+    let by_index = |read: &LookupRead<'_>| matches!(read, LookupRead::Index(_));
+    let skipped = match route {
+        FilterRoute::ExistsJoin { .. }
+        | FilterRoute::LiftedSubqueries
+        | FilterRoute::IntersectionClosing
+        | FilterRoute::NodeSeek { .. } => true,
+        FilterRoute::PropertyIndex { conditions, .. } => {
+            conditions.iter().any(|(_, _, read)| by_index(read))
+        }
+        FilterRoute::InListIndex { read, .. } => by_index(read),
+        _ => false,
+    };
+    !skipped
+        && reads
+            .rules()
+            .has(crate::query::optimizer::PlannerRule::ZoneMaps)
+        && reads.reads_the_store_as_planned()
+        && !filter.input.has_mutations()
 }
 
 /// What [`filter_route`] reads besides the plan: the planner that plans the filter, or what a
@@ -237,10 +265,13 @@ pub(super) use planner_of;
 /// statistics, and may fill the cache of edge type names.
 ///
 /// Each guard checks the plan's shape before it asks `reads` for anything else, so a route
-/// that cannot apply by its shape answers so whatever `reads` holds.
+/// that cannot apply by its shape answers so whatever `reads` holds. `checked` is
+/// [`checked_scan`](super::seek::checked_scan) of `filter`, which the caller finds once for
+/// every pass over the routes.
 ///
-/// Only the builds of [`FilterRoute::ZoneMapEmpty`], [`FilterRoute::PropertyIndex`] and
-/// [`FilterRoute::InListIndex`] decline: what they read of the store decides.
+/// The caller checks the zone maps before it builds the route ([`zone_maps_come_first`]). Only the
+/// builds of [`FilterRoute::PropertyIndex`] and [`FilterRoute::InListIndex`] decline: what they
+/// read of the store decides.
 ///
 /// # Errors
 ///
@@ -248,6 +279,7 @@ pub(super) use planner_of;
 pub(super) fn filter_route<'a, R: FilterRouteReads>(
     reads: &R,
     filter: &'a FilterOp,
+    checked: Option<&CheckedScan<'a>>,
     after: Option<&FilterRoute<'a>>,
 ) -> std::result::Result<FilterRoute<'a>, R::Unknown> {
     use super::Planner;
@@ -272,20 +304,6 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
         {
             return Ok(FilterRoute::IntersectionClosing);
         }
-
-        // Check zone maps for simple property predicates before scanning
-        // If zone map says "definitely no matches", we can short-circuit.
-        // Not below a mutation, nor after one (see `after_write`): zone maps
-        // describe the store as it is before this query runs, not values the
-        // query writes first.
-        if !input_writes
-            && reads
-                .rules()
-                .has(crate::query::optimizer::PlannerRule::ZoneMaps)
-            && reads.reads_the_store_as_planned()
-        {
-            return Ok(FilterRoute::ZoneMapEmpty);
-        }
     }
 
     if !matches!(
@@ -298,16 +316,16 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
             return route;
         }
         // A key from the input row, or an ID: look the node up per row
-        if let Some(route) = Planner::node_seek_route(reads, filter) {
+        if let Some(route) = Planner::node_seek_route(reads, filter, checked) {
             return route;
         }
         // Values of the input row equal to values of the node: scan once and
         // join on them
-        if let Some(route) = Planner::value_join_route(reads, filter) {
+        if let Some(route) = Planner::value_join_route(reads, filter, checked) {
             return route;
         }
         // Try to use property index for equality predicates on indexed properties
-        if let Some(route) = Planner::property_index_route(reads, filter) {
+        if let Some(route) = Planner::property_index_route(reads, filter, checked) {
             return route;
         }
     }
@@ -318,7 +336,7 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
     // and multiple seconds on a few thousand reviews when an `id` index
     // exists.
     if !matches!(after, Some(FilterRoute::InListIndex { .. }))
-        && let Some(route) = Planner::in_list_route(reads, filter)
+        && let Some(route) = Planner::in_list_route(reads, filter, checked)
     {
         return route;
     }
@@ -347,7 +365,7 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
     }
 
     // A `STARTS WITH` on a key no index holds: a read of the key's column
-    if let Some(route) = Planner::prefix_route(reads, filter) {
+    if let Some(route) = Planner::prefix_route(reads, filter, checked) {
         return route;
     }
 
@@ -381,7 +399,8 @@ impl super::Planner {
         // other: a scan below another operator under it (an expand, a second filter) feeds rows
         // that may still be dropped, so it reads them all.
         let limit = self.limit_hint.take();
-        let Ok(mut route) = filter_route(self, filter, None);
+        let checked = super::seek::checked_scan(filter);
+        let Ok(mut route) = filter_route(self, filter, checked.as_ref(), None);
         // A hop that knows its target: this filter stays over it and decides. The subquery
         // routes come before it and plan without it.
         if !matches!(
@@ -397,7 +416,22 @@ impl super::Planner {
                     .push("hop target".to_string());
             }
         }
+        let mut zone_maps_checked = false;
         loop {
+            if !zone_maps_checked && zone_maps_come_first(self, filter, &route) {
+                zone_maps_checked = true;
+                #[cfg(test)]
+                self.filter_routes_taken
+                    .borrow_mut()
+                    .push("ZoneMapEmpty".to_string());
+                if let Some(empty) = self.plan_filter_with_zone_maps(filter)? {
+                    return Ok(empty);
+                }
+                #[cfg(test)]
+                self.filter_routes_taken
+                    .borrow_mut()
+                    .push("ZoneMapEmpty declined".to_string());
+            }
             #[cfg(test)]
             self.filter_routes_taken
                 .borrow_mut()
@@ -419,7 +453,6 @@ impl super::Planner {
                 }
                 FilterRoute::LiftedSubqueries => return self.plan_filter_with_subqueries(filter),
                 FilterRoute::IntersectionClosing => return self.plan_input(&filter.input),
-                FilterRoute::ZoneMapEmpty => self.plan_filter_with_zone_maps(filter)?,
                 FilterRoute::EdgeConditionIntoPath { path, taken, kept } => {
                     return self.plan_filter_into_variable_length_expand(filter, path, taken, kept);
                 }
@@ -501,7 +534,7 @@ impl super::Planner {
             self.filter_routes_taken
                 .borrow_mut()
                 .push(format!("{} declined", route.name()));
-            let Ok(next) = filter_route(self, filter, Some(&route));
+            let Ok(next) = filter_route(self, filter, checked.as_ref(), Some(&route));
             route = next;
         }
     }
@@ -1186,12 +1219,13 @@ impl super::Planner {
     pub(super) fn property_index_route<'a, R: FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
     ) -> Guarded<'a, R> {
         // A scan without input, directly below or below filters that check
         // the scanned node alone (`MATCH (m {id: $id}) WHERE m:Post OR
         // m:Comment`): the lookup takes their place, and the nodes it finds
         // are checked against them too.
-        let checked = super::seek::checked_scan(filter)?;
+        let checked = checked?;
         let scan = checked.scan;
         if scan.input.is_some() {
             return None;
@@ -1232,10 +1266,12 @@ impl super::Planner {
             read_by_key
                 && equality_probes(value, planner.session_context.temporal_comparison).is_some()
         });
-        readable.then_some(Ok(FilterRoute::PropertyIndex {
-            checked,
-            conditions,
-        }))
+        readable.then(|| {
+            Ok(FilterRoute::PropertyIndex {
+                checked: checked.clone(),
+                conditions,
+            })
+        })
     }
 
     /// Plans [`FilterRoute::PropertyIndex`]: the nodes the indexes find for the `conditions`
@@ -1318,9 +1354,12 @@ impl super::Planner {
     /// (the whole predicate, a conjunct of its `AND` chain, or of a check below it) on the nodes
     /// of a scan without input, where the rule reads keys' columns and no index holds the key for
     /// the scan's labels. A prepared plan's `STARTS WITH $text` reads the store to tell.
-    fn prefix_route<'a, R: FilterRouteReads>(reads: &R, filter: &'a FilterOp) -> Guarded<'a, R> {
-        // `lookup_read` checks the rule too; this one keeps a recipe that reads no store. Most
-        // filters hold no prefix: look for one before `checked_scan` collects the checks.
+    fn prefix_route<'a, R: FilterRouteReads>(
+        reads: &R,
+        filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
+    ) -> Guarded<'a, R> {
+        // `lookup_read` checks the rule too; this one keeps a recipe that reads no store.
         if !reads
             .rules()
             .has(crate::query::optimizer::PlannerRule::KeyColumnLookup)
@@ -1328,7 +1367,7 @@ impl super::Planner {
         {
             return None;
         }
-        let checked = super::seek::checked_scan(filter)?;
+        let checked = checked?;
         let scan = checked.scan;
         if scan.input.is_some() {
             return None;
@@ -1342,7 +1381,7 @@ impl super::Planner {
         let labels = LookupLabels::of(filter, &scan.variable);
         match labels.lookup_read(planner.store.as_ref(), property, planner.rules) {
             LookupRead::Column { required, one_of } => Some(Ok(FilterRoute::PrefixColumn {
-                checked,
+                checked: checked.clone(),
                 property,
                 prefix,
                 required,
@@ -1481,10 +1520,11 @@ impl super::Planner {
     pub(super) fn in_list_route<'a, R: FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
     ) -> Guarded<'a, R> {
         // A scan without input, directly below or below filters that check the scanned node
         // alone, which the lookup takes over: the list may be in any of them.
-        let checked = super::seek::checked_scan(filter)?;
+        let checked = checked?;
         let scan = checked.scan;
         if scan.input.is_some() {
             return None;
@@ -1514,13 +1554,15 @@ impl super::Planner {
                     equality_probes(value, planner.session_context.temporal_comparison).is_some()
                 }),
             };
-        readable.then_some(Ok(FilterRoute::InListIndex {
-            checked,
-            labels,
-            property,
-            values,
-            read,
-        }))
+        readable.then(|| {
+            Ok(FilterRoute::InListIndex {
+                checked: checked.clone(),
+                labels,
+                property,
+                values,
+                read,
+            })
+        })
     }
 
     /// Plans [`FilterRoute::InListIndex`]: the nodes a lookup of `property` that reads `read`

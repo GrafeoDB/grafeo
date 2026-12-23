@@ -183,10 +183,18 @@ impl Drop for StatementScope<'_> {
 /// The planner tries the seek of the filter first (see `plan_filter`): an
 /// indexed key or an ID keeps the lookup per row.
 pub(crate) fn value_join(filter: &FilterOp, writes_per_row: bool) -> Option<ValueJoin<'_>> {
+    value_join_of(filter, &checked_scan(filter)?, writes_per_row)
+}
+
+/// [`value_join`] of `filter` over `checked`, its [`checked_scan`].
+fn value_join_of<'a>(
+    filter: &'a FilterOp,
+    checked: &CheckedScan<'a>,
+    writes_per_row: bool,
+) -> Option<ValueJoin<'a>> {
     if writes_per_row || !enabled() {
         return None;
     }
-    let checked = checked_scan(filter)?;
     let input = checked.scan.input.as_deref()?;
     if input.has_mutations() || movable_variables(&filter.predicate).is_none() {
         return None;
@@ -208,7 +216,7 @@ pub(crate) fn value_join(filter: &FilterOp, writes_per_row: bool) -> Option<Valu
         return None;
     }
     Some(ValueJoin {
-        checked,
+        checked: checked.clone(),
         input,
         keys,
     })
@@ -324,6 +332,7 @@ impl super::Planner {
     pub(super) fn value_join_route<'a, R: super::filter::FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
     ) -> super::filter::Guarded<'a, R> {
         if !reads
             .rules()
@@ -332,10 +341,12 @@ impl super::Planner {
             return None;
         }
         // Its shape before the statement's writes: a scan per input row (see `value_join`).
-        checked_scan(filter)?.scan.input.as_ref()?;
+        let checked = checked?;
+        checked.scan.input.as_ref()?;
         let planner = super::filter::planner_of!(reads);
-        value_join(
+        value_join_of(
             filter,
+            checked,
             planner
                 .statement_writes
                 .get()

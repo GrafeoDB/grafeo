@@ -61,6 +61,43 @@ fn edge_statistics_prune_edge_filters() {
     assert!(!pruned(&plan), "{plan}");
 }
 
+/// A range past every value prunes the filter whatever else it holds: a vector condition, whose
+/// search is not run, or an equality with another pattern's value, whose join is not built. The
+/// same filter with a range inside the values is not pruned.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_range_no_value_meets_prunes_beside_a_vector_search_and_a_value_join() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:P {name: 'Alix', k: 1, t: 10, e: [1.0, 0.0]}), \
+                (:P {name: 'Gus', k: 2, t: 20, e: [0.9, 0.1]}), (:Q {k: 1}), (:Q {k: 2})",
+    )
+    .unwrap();
+    db.execute("CREATE VECTOR INDEX p_e ON :P(e) DIMENSION 2 METRIC 'cosine'")
+        .unwrap();
+    for (query, kept) in [
+        (
+            "MATCH (p:P) WHERE p.t > $t AND cosine_similarity(p.e, [1.0, 0.0]) > 0.5 RETURN p.name AS name",
+            2,
+        ),
+        (
+            "MATCH (q:Q) MATCH (p:P) WHERE p.k = q.k AND p.t > $t RETURN p.name AS name",
+            2,
+        ),
+    ] {
+        for (bound, rows) in [("1000", 0), ("5", kept)] {
+            let query = query.replace("$t", bound);
+            let plan = profile(&db, &query);
+            assert_eq!(pruned(&plan), rows == 0, "{query}\n{plan}");
+            assert_eq!(
+                db.session().execute_cypher(&query).unwrap().rows().len(),
+                rows,
+                "{query}"
+            );
+        }
+    }
+}
+
 #[test]
 fn map_and_projected_values_are_never_pruned() {
     let db = db();

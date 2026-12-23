@@ -12,17 +12,97 @@
 //! reads its own way: a SPARQL join takes the variables as always bound, the
 //! null check as possibly null.
 
+use std::borrow::Borrow;
 use std::collections::HashSet;
+#[cfg(feature = "triple-store")]
+use std::sync::Arc;
+
+#[cfg(feature = "triple-store")]
+use grafeo_common::collections::GrafeoMap;
 
 use super::{LogicalExpression, LogicalOperator, NamedGraph, TripleComponent};
 
 /// The variables every row of `op` binds, or `None` for an operator this does
 /// not know.
 pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
+    bound_from(op, &mut always_bound, std::convert::identity)
+}
+
+/// [`always_bound`] of every operator of one plan, each built once from its
+/// inputs' answers: a planner that asks for many subtrees (the SPARQL join
+/// planning, per lookup it tries) reads them here instead of walking each
+/// subtree again. Operators are keyed by address, so the sets must not outlive
+/// the plan they were built from: a planner builds them per planning call. An
+/// operator outside the plan (one the planner builds) is answered directly.
+#[cfg(feature = "triple-store")]
+#[derive(Debug, Default)]
+pub(crate) struct BoundSets(GrafeoMap<usize, Option<Arc<HashSet<String>>>>);
+
+#[cfg(feature = "triple-store")]
+impl BoundSets {
+    /// The sets of every operator of the plan below `root`, `root` included.
+    pub(crate) fn of(root: &LogicalOperator) -> Self {
+        let mut sets = Self::default();
+        sets.record(root);
+        sets
+    }
+
+    /// Records `op` after its inputs, so its set is built from theirs.
+    fn record(&mut self, op: &LogicalOperator) {
+        for child in op.children() {
+            self.record(child);
+        }
+        let answer = match unchanged_from(op) {
+            Some(input) => self.get(input),
+            None => bound_from(
+                op,
+                &mut |input: &LogicalOperator| self.get(input),
+                Arc::unwrap_or_clone,
+            )
+            .map(Arc::new),
+        };
+        self.0.insert(std::ptr::from_ref(op).addr(), answer);
+    }
+
+    /// [`always_bound`] of `op`.
+    pub(crate) fn get(&self, op: &LogicalOperator) -> Option<Arc<HashSet<String>>> {
+        match self.0.get(&std::ptr::from_ref(op).addr()) {
+            Some(answer) => answer.clone(),
+            None => always_bound(op).map(Arc::new),
+        }
+    }
+}
+
+/// The input whose always-bound variables are exactly `op`'s, for an operator
+/// that only drops, orders or extends that input's rows with columns it may
+/// leave unbound.
+fn unchanged_from(op: &LogicalOperator) -> Option<&LogicalOperator> {
+    match op {
+        LogicalOperator::Filter(filter) => Some(&filter.input),
+        LogicalOperator::Limit(limit) => Some(&limit.input),
+        LogicalOperator::Skip(skip) => Some(&skip.input),
+        LogicalOperator::Sort(sort) => Some(&sort.input),
+        LogicalOperator::Distinct(distinct) => Some(&distinct.input),
+        LogicalOperator::LeftJoin(join) => Some(&join.left),
+        LogicalOperator::AntiJoin(join) => Some(&join.left),
+        _ => None,
+    }
+}
+
+/// What `op` always binds, from what its inputs bind: `of` answers an input,
+/// `owned` makes an answer a set `op` may change.
+fn bound_from<S: Borrow<HashSet<String>>>(
+    op: &LogicalOperator,
+    of: &mut impl FnMut(&LogicalOperator) -> Option<S>,
+    owned: impl Fn(S) -> HashSet<String>,
+) -> Option<HashSet<String>> {
+    if let Some(input) = unchanged_from(op) {
+        return of(input).map(owned);
+    }
     Some(match op {
         LogicalOperator::TripleScan(scan) => {
             let mut bound = match &scan.input {
-                Some(input) => always_bound(input)?,
+                Some(input) => owned(of(input)?),
                 None => HashSet::new(),
             };
             let components = [&scan.subject, &scan.predicate, &scan.object];
@@ -31,7 +111,7 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
         }
         LogicalOperator::NodeScan(scan) => {
             let mut bound = match &scan.input {
-                Some(input) => always_bound(input)?,
+                Some(input) => owned(of(input)?),
                 None => HashSet::new(),
             };
             bound.insert(scan.variable.clone());
@@ -39,14 +119,14 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
         }
         LogicalOperator::EdgeScan(scan) => {
             let mut bound = match &scan.input {
-                Some(input) => always_bound(input)?,
+                Some(input) => owned(of(input)?),
                 None => HashSet::new(),
             };
             bound.insert(scan.variable.clone());
             bound
         }
         LogicalOperator::Expand(expand) => {
-            let mut bound = always_bound(&expand.input)?;
+            let mut bound = owned(of(&expand.input)?);
             bound.insert(expand.to_variable.clone());
             // A path of zero hops (`->?`, `*0..`) binds its edge as null.
             if expand.min_hops >= 1 {
@@ -63,29 +143,22 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
         LogicalOperator::PropertyPath(path) => {
             variables([&path.subject, &path.object].into_iter().chain(&path.graph)).collect()
         }
-        LogicalOperator::Filter(filter) => always_bound(&filter.input)?,
-        LogicalOperator::Limit(limit) => always_bound(&limit.input)?,
-        LogicalOperator::Skip(skip) => always_bound(&skip.input)?,
-        LogicalOperator::Sort(sort) => always_bound(&sort.input)?,
-        LogicalOperator::Distinct(distinct) => always_bound(&distinct.input)?,
         LogicalOperator::Join(join) => {
             let mut bound = HashSet::new();
             for side in join.passed_on() {
-                bound.extend(always_bound(side)?);
+                bound.extend(owned(of(side)?));
             }
             bound
         }
         LogicalOperator::MultiWayJoin(join) => {
             let mut bound = HashSet::new();
             for input in &join.inputs {
-                bound.extend(always_bound(input)?);
+                bound.extend(owned(of(input)?));
             }
             bound
         }
-        LogicalOperator::LeftJoin(join) => always_bound(&join.left)?,
-        LogicalOperator::AntiJoin(join) => always_bound(&join.left)?,
         LogicalOperator::MarkJoin(join) => {
-            let mut bound = always_bound(&join.left)?;
+            let mut bound = owned(of(&join.left)?);
             bound.insert(join.column.clone());
             bound
         }
@@ -94,43 +167,47 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
             let Some(first) = branches.next() else {
                 return Some(HashSet::new());
             };
-            let mut bound = always_bound(first)?;
+            let mut bound = owned(of(first)?);
             for branch in branches {
-                let other = always_bound(branch)?;
+                let other = of(branch)?;
+                let other: &HashSet<String> = other.borrow();
                 bound.retain(|variable| other.contains(variable));
             }
             bound
         }
         LogicalOperator::Bind(bind) => {
-            let mut bound = always_bound(&bind.input)?;
+            let mut bound = owned(of(&bind.input)?);
             if matches!(&bind.expression, LogicalExpression::Literal(value) if !value.is_null()) {
                 bound.insert(bind.variable.clone());
             }
             bound
         }
         LogicalOperator::Project(project) => {
-            let input = always_bound(&project.input)?;
+            let input = of(&project.input)?;
+            let input: &HashSet<String> = input.borrow();
             let mut bound = if project.pass_through_input {
                 input.clone()
             } else {
                 HashSet::new()
             };
             for projection in &project.projections {
-                if let Some(name) = renamed(&projection.expression, &projection.alias, &input) {
+                if let Some(name) = renamed(&projection.expression, &projection.alias, input) {
                     bound.insert(name);
                 }
             }
             bound
         }
         LogicalOperator::Return(ret) => {
-            let input = always_bound(&ret.input)?;
+            let input = of(&ret.input)?;
+            let input: &HashSet<String> = input.borrow();
             ret.items
                 .iter()
-                .filter_map(|item| renamed(&item.expression, &item.alias, &input))
+                .filter_map(|item| renamed(&item.expression, &item.alias, input))
                 .collect()
         }
         LogicalOperator::Aggregate(aggregate) => {
-            let input = always_bound(&aggregate.input)?;
+            let input = of(&aggregate.input)?;
+            let input: &HashSet<String> = input.borrow();
             aggregate
                 .group_by
                 .iter()
@@ -143,7 +220,7 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
         LogicalOperator::NamedGraphs(graphs) => HashSet::from([graphs.variable.clone()]),
         LogicalOperator::RowValues(values) => values.names.iter().cloned().collect(),
         LogicalOperator::InNamedGraph(graph) => {
-            let mut bound = always_bound(&graph.input)?;
+            let mut bound = owned(of(&graph.input)?);
             if let NamedGraph::Variable(variable) = &graph.graph {
                 bound.insert(variable.clone());
             }

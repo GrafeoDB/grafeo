@@ -390,7 +390,7 @@ impl StatementPlanning {
             schema_info: LazyValue::new(move || {
                 super::SessionInner::build_schema_value(&*schema_store)
             }),
-            warnings,
+            warnings: Some(warnings),
         };
 
         let planner = Planner::with_context(
@@ -508,7 +508,7 @@ impl SessionPlanning {
             temporal_comparison: self.gql_temporal_comparison,
             language: grafeo_common::types::StatementLanguage::Gql,
             statement_clock: caller.statement_clock,
-            warnings: Arc::clone(&caller.warnings),
+            warnings: caller.warnings.clone().unwrap_or_default(),
         })
     }
 }

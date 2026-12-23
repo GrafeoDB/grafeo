@@ -138,6 +138,7 @@ fn statement_context(language: QueryLanguage) -> grafeo_core::execution::operato
             TemporalComparison::default()
         },
         language,
+        warnings: Some(Arc::default()),
         ..Default::default()
     }
 }

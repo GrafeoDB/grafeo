@@ -124,6 +124,9 @@ pub struct RdfPlanner {
     /// [`SortOp`] and its `k`, the offset plus the limit (see
     /// [`top_k_of`]); set while the limit plans its input.
     top_k: std::cell::Cell<Option<(usize, usize)>>,
+    /// What each operator of the plan being planned always binds, built once
+    /// per planning call (see [`plan_root`](Self::plan_root)).
+    bound_sets: std::cell::RefCell<crate::query::plan::BoundSets>,
     /// The term dictionary of the query: every variable column of the plan
     /// holds ids into it (see [`term_ids`]).
     terms: Arc<QueryTermIds>,
@@ -172,6 +175,7 @@ impl RdfPlanner {
             exists_marks: std::cell::Cell::new(0),
             folded: std::cell::Cell::new(false),
             top_k: std::cell::Cell::new(None),
+            bound_sets: std::cell::RefCell::default(),
             terms,
             query_values: false,
             shuffle_unordered: false,
@@ -200,6 +204,7 @@ impl RdfPlanner {
             exists_marks: std::cell::Cell::new(0),
             folded: std::cell::Cell::new(false),
             top_k: std::cell::Cell::new(None),
+            bound_sets: std::cell::RefCell::default(),
             terms: Arc::clone(&parts.terms),
             query_values: false,
             shuffle_unordered: false,
@@ -402,7 +407,7 @@ impl RdfPlanner {
         self.check_statement_scope();
         self.warnings.raise_all(logical_plan.warnings);
         let (operator, columns, types) =
-            self.without_hidden_columns(self.plan_operator(&logical_plan.root)?);
+            self.without_hidden_columns(self.plan_root(&logical_plan.root)?);
         let operator = self.decode_results(operator, &types, logical_plan.result_kind);
         let operator: Box<dyn Operator> =
             if self.shuffle_unordered && !super::common::orders_rows(&logical_plan.root) {
@@ -433,7 +438,7 @@ impl RdfPlanner {
         self.check_statement_scope();
         self.warnings.raise_all(logical_plan.warnings);
 
-        let result = self.plan_operator(&logical_plan.root);
+        let result = self.plan_root(&logical_plan.root);
 
         self.profiling.set(false);
         let (operator, columns, types) = self.without_hidden_columns(result?);
@@ -554,6 +559,28 @@ impl RdfPlanner {
         let planned = self.plan_operator(subquery);
         self.profiling.set(profiling);
         planned
+    }
+
+    /// [`plan_operator`](Self::plan_operator) of a plan's root, with what each
+    /// operator of the plan always binds built once for the call: the join
+    /// planning asks it per lookup it tries. A planning call inside this one
+    /// gets its own, and this one's come back after it.
+    fn plan_root(
+        &self,
+        root: &LogicalOperator,
+    ) -> Result<(Box<dyn Operator>, Vec<String>, Vec<LogicalType>)> {
+        let outer = self
+            .bound_sets
+            .replace(crate::query::plan::BoundSets::of(root));
+        let planned = self.plan_operator(root);
+        self.bound_sets.replace(outer);
+        planned
+    }
+
+    /// What every row of `op` binds (see [`always_bound`](crate::query::plan::always_bound)),
+    /// from the sets of the plan being planned.
+    fn bound_of(&self, op: &LogicalOperator) -> Option<Arc<std::collections::HashSet<String>>> {
+        self.bound_sets.borrow().get(op)
     }
 
     /// Plans a single logical operator.
@@ -742,7 +769,7 @@ impl RdfPlanner {
         other: &LogicalOperator,
         other_columns: &[String],
     ) -> Result<Option<path_per_row::PathPerRowPlan>> {
-        let Some(bound) = crate::query::plan::always_bound(other) else {
+        let Some(bound) = self.bound_of(other) else {
             return Ok(None);
         };
         let column = |component: &TripleComponent| {
@@ -1004,7 +1031,7 @@ impl RdfPlanner {
         other: &LogicalOperator,
         other_columns: &[String],
     ) -> Option<(Vec<triple_lookup::PatternLookup>, Vec<String>)> {
-        let bound_names = crate::query::plan::always_bound(other)?;
+        let bound_names = self.bound_of(other)?;
         let (shared, added_names): (Vec<&String>, Vec<&String>) = full_columns
             .iter()
             .partition(|column| other_columns.contains(column));
@@ -1169,7 +1196,7 @@ impl RdfPlanner {
             // any value, is left to the mark.
             if let Some(read) = self.run_once_read(subquery, &planned.1) {
                 let binds_the_keys = |plan: &LogicalOperator| {
-                    crate::query::plan::always_bound(plan)
+                    self.bound_of(plan)
                         .is_none_or(|bound| read.shared.iter().all(|name| bound.contains(name)))
                 };
                 if read.row_conjuncts.is_empty()

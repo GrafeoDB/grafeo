@@ -3,8 +3,8 @@
   "toolchain": "1.100.0",
   "work": {
     "changed agg_out_degree_top10": {
-      "allocated_bytes": 12024322,
-      "allocations": 30147,
+      "allocated_bytes": 12024210,
+      "allocations": 30145,
       "budget_checks": 6,
       "chunks_built": 6,
       "column_reads": 9900,
@@ -22,8 +22,8 @@
     },
     "changed graphalytics_wcc": {
       "adjacency_reads": 10000,
-      "allocated_bytes": 9437059,
-      "allocations": 38805,
+      "allocated_bytes": 9437003,
+      "allocations": 38804,
       "budget_checks": 3,
       "chunks_built": 1,
       "deadline_checks": 146,
@@ -38,8 +38,8 @@
     },
     "changed hop_1": {
       "adjacency_reads": 1,
-      "allocated_bytes": 364674,
-      "allocations": 252,
+      "allocated_bytes": 364430,
+      "allocations": 246,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 665,
@@ -55,8 +55,8 @@
     },
     "changed hop_1_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 296040,
-      "allocations": 292,
+      "allocated_bytes": 295778,
+      "allocations": 285,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 665,
@@ -73,8 +73,8 @@
     },
     "changed hop_2": {
       "adjacency_reads": 664,
-      "allocated_bytes": 10626578,
-      "allocations": 4195,
+      "allocated_bytes": 10626166,
+      "allocations": 4186,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 53859,
@@ -90,8 +90,8 @@
     },
     "changed hop_2_sql": {
       "adjacency_reads": 664,
-      "allocated_bytes": 6147063,
-      "allocations": 3926,
+      "allocated_bytes": 6146497,
+      "allocations": 3914,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 53859,
@@ -108,8 +108,8 @@
     },
     "changed hop_var": {
       "adjacency_reads": 2000,
-      "allocated_bytes": 4777558,
-      "allocations": 9010,
+      "allocated_bytes": 4777066,
+      "allocations": 9000,
       "budget_checks": 9,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -126,8 +126,8 @@
     },
     "changed hop_var_sql": {
       "adjacency_reads": 2001,
-      "allocated_bytes": 4737845,
-      "allocations": 9096,
+      "allocated_bytes": 4737335,
+      "allocations": 9085,
       "budget_checks": 8,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -144,8 +144,8 @@
     },
     "changed pattern_common": {
       "adjacency_reads": 1,
-      "allocated_bytes": 334068,
-      "allocations": 611,
+      "allocated_bytes": 333656,
+      "allocations": 602,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 217,
@@ -161,8 +161,8 @@
     },
     "changed pattern_common_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 314267,
-      "allocations": 644,
+      "allocated_bytes": 313701,
+      "allocations": 632,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 217,
@@ -179,8 +179,8 @@
     },
     "changed pattern_join": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 984329,
-      "allocations": 3016,
+      "allocated_bytes": 983721,
+      "allocations": 3006,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 618,
@@ -199,8 +199,8 @@
     },
     "changed pattern_join_sql": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 915322,
-      "allocations": 3040,
+      "allocated_bytes": 914658,
+      "allocations": 3029,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 618,
@@ -219,8 +219,8 @@
     },
     "changed pattern_square": {
       "adjacency_reads": 325,
-      "allocated_bytes": 944710,
-      "allocations": 957,
+      "allocated_bytes": 944354,
+      "allocations": 949,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 3867,
@@ -235,8 +235,8 @@
     },
     "changed pattern_square_sql": {
       "adjacency_reads": 325,
-      "allocated_bytes": 1307101,
-      "allocations": 1135,
+      "allocated_bytes": 1306287,
+      "allocations": 1119,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 13689,
@@ -252,8 +252,8 @@
     },
     "changed pattern_triangle": {
       "adjacency_reads": 37,
-      "allocated_bytes": 278131,
-      "allocations": 373,
+      "allocated_bytes": 277831,
+      "allocations": 366,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 102,
@@ -268,8 +268,8 @@
     },
     "changed pattern_triangle_all": {
       "adjacency_reads": 71999,
-      "allocated_bytes": 31617936,
-      "allocations": 70195,
+      "allocated_bytes": 31617080,
+      "allocations": 70181,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 551548,
@@ -284,8 +284,8 @@
     },
     "changed pattern_triangle_hub": {
       "adjacency_reads": 1327,
-      "allocated_bytes": 1492499,
-      "allocations": 2455,
+      "allocated_bytes": 1492199,
+      "allocations": 2448,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 20226,
@@ -300,8 +300,8 @@
     },
     "changed pattern_triangle_sql": {
       "adjacency_reads": 37,
-      "allocated_bytes": 285187,
-      "allocations": 480,
+      "allocated_bytes": 284429,
+      "allocations": 465,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 127,
@@ -316,8 +316,8 @@
       "visibility_tests": 351
     },
     "changed pm_two_hop_count": {
-      "allocated_bytes": 104179,
-      "allocations": 153,
+      "allocated_bytes": 104123,
+      "allocations": 152,
       "budget_checks": 2,
       "deadline_checks": 5,
       "grant_growths": 2,
@@ -329,8 +329,8 @@
     },
     "changed pm_two_hop_top10": {
       "adjacency_reads": 10729,
-      "allocated_bytes": 25105275,
-      "allocations": 71998,
+      "allocated_bytes": 25105163,
+      "allocations": 71996,
       "budget_checks": 3,
       "chunks_built": 2,
       "column_reads": 10993,
@@ -347,8 +347,8 @@
       "visibility_tests": 364329
     },
     "changed scan_aggregate": {
-      "allocated_bytes": 2028604,
-      "allocations": 353,
+      "allocated_bytes": 2028492,
+      "allocations": 351,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -365,8 +365,8 @@
       "visibility_tests": 8036
     },
     "changed scan_aggregate_sql": {
-      "allocated_bytes": 1930518,
-      "allocations": 350,
+      "allocated_bytes": 1930406,
+      "allocations": 348,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -383,8 +383,8 @@
       "visibility_tests": 8036
     },
     "changed scan_filter": {
-      "allocated_bytes": 1254283,
-      "allocations": 5216,
+      "allocated_bytes": 1254171,
+      "allocations": 5214,
       "budget_checks": 3,
       "column_reads": 204019,
       "grant_growths": 3,
@@ -396,8 +396,8 @@
       "visibility_tests": 204946
     },
     "changed scan_filter_avg": {
-      "allocated_bytes": 5070,
-      "allocations": 112,
+      "allocated_bytes": 5014,
+      "allocations": 111,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 199000,
@@ -410,8 +410,8 @@
       "visibility_tests": 199927
     },
     "changed scan_filter_avg_sql": {
-      "allocated_bytes": 6014,
-      "allocations": 123,
+      "allocated_bytes": 5958,
+      "allocations": 122,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 199000,
@@ -424,8 +424,8 @@
       "visibility_tests": 199927
     },
     "changed scan_filter_sql": {
-      "allocated_bytes": 1254508,
-      "allocations": 5218,
+      "allocated_bytes": 1254396,
+      "allocations": 5216,
       "budget_checks": 3,
       "column_reads": 204019,
       "grant_growths": 3,
@@ -437,20 +437,7 @@
       "visibility_tests": 204946
     },
     "changed scan_label": {
-      "allocated_bytes": 42838723,
-      "allocations": 200948,
-      "budget_checks": 99,
-      "column_reads": 199000,
-      "grant_growths": 99,
-      "plan_cache_hits": 1,
-      "plans_built": 1,
-      "rowgroup_lookups": 199000,
-      "stamped_reads": 202049,
-      "string_clones": 199000,
-      "visibility_tests": 398927
-    },
-    "changed scan_label_sql": {
-      "allocated_bytes": 42838794,
+      "allocated_bytes": 42838611,
       "allocations": 200946,
       "budget_checks": 99,
       "column_reads": 199000,
@@ -462,9 +449,22 @@
       "string_clones": 199000,
       "visibility_tests": 398927
     },
+    "changed scan_label_sql": {
+      "allocated_bytes": 42838682,
+      "allocations": 200944,
+      "budget_checks": 99,
+      "column_reads": 199000,
+      "grant_growths": 99,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 199000,
+      "stamped_reads": 202049,
+      "string_clones": 199000,
+      "visibility_tests": 398927
+    },
     "changed scan_order_limit": {
-      "allocated_bytes": 16479374,
-      "allocations": 51274,
+      "allocated_bytes": 16479206,
+      "allocations": 51271,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 298862,
@@ -481,8 +481,8 @@
       "visibility_tests": 299789
     },
     "changed scan_order_limit_sql": {
-      "allocated_bytes": 18313788,
-      "allocations": 51291,
+      "allocated_bytes": 18313620,
+      "allocations": 51288,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 298902,
@@ -499,8 +499,8 @@
       "visibility_tests": 299829
     },
     "changed sem_trail_self_loop": {
-      "allocated_bytes": 38265,
-      "allocations": 144,
+      "allocated_bytes": 38209,
+      "allocations": 143,
       "budget_checks": 2,
       "deadline_checks": 1,
       "grant_growths": 2,
@@ -511,8 +511,8 @@
       "visibility_tests": 80
     },
     "loaded agg_out_degree_top10": {
-      "allocated_bytes": 12028601,
-      "allocations": 30778,
+      "allocated_bytes": 12028489,
+      "allocations": 30776,
       "budget_checks": 6,
       "chunks_built": 6,
       "column_reads": 10000,
@@ -530,8 +530,8 @@
     },
     "loaded graphalytics_wcc": {
       "adjacency_reads": 10000,
-      "allocated_bytes": 9508665,
-      "allocations": 39359,
+      "allocated_bytes": 9508609,
+      "allocations": 39358,
       "budget_checks": 3,
       "chunks_built": 1,
       "deadline_checks": 147,
@@ -546,8 +546,8 @@
     },
     "loaded hop_1": {
       "adjacency_reads": 1,
-      "allocated_bytes": 396697,
-      "allocations": 650,
+      "allocated_bytes": 396453,
+      "allocations": 644,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 672,
@@ -563,8 +563,8 @@
     },
     "loaded hop_1_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 331798,
-      "allocations": 748,
+      "allocated_bytes": 331536,
+      "allocations": 741,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 672,
@@ -581,8 +581,8 @@
     },
     "loaded hop_2": {
       "adjacency_reads": 671,
-      "allocated_bytes": 10940787,
-      "allocations": 5029,
+      "allocated_bytes": 10939991,
+      "allocations": 5014,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 55338,
@@ -598,8 +598,8 @@
     },
     "loaded hop_2_sql": {
       "adjacency_reads": 671,
-      "allocated_bytes": 6347804,
-      "allocations": 4844,
+      "allocated_bytes": 6347238,
+      "allocations": 4832,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 55338,
@@ -616,8 +616,8 @@
     },
     "loaded hop_var": {
       "adjacency_reads": 2000,
-      "allocated_bytes": 4906483,
-      "allocations": 9554,
+      "allocated_bytes": 4905799,
+      "allocations": 9541,
       "budget_checks": 9,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -634,8 +634,8 @@
     },
     "loaded hop_var_sql": {
       "adjacency_reads": 2001,
-      "allocated_bytes": 4893610,
-      "allocations": 10010,
+      "allocated_bytes": 4893100,
+      "allocations": 9999,
       "budget_checks": 8,
       "chunks_built": 1,
       "column_reads": 4001,
@@ -652,8 +652,8 @@
     },
     "loaded pattern_common": {
       "adjacency_reads": 1,
-      "allocated_bytes": 442556,
-      "allocations": 1589,
+      "allocated_bytes": 441760,
+      "allocations": 1574,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 423,
@@ -669,8 +669,8 @@
     },
     "loaded pattern_common_sql": {
       "adjacency_reads": 1,
-      "allocated_bytes": 414710,
-      "allocations": 1711,
+      "allocated_bytes": 414144,
+      "allocations": 1699,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 423,
@@ -687,8 +687,8 @@
     },
     "loaded pattern_join": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 1259587,
-      "allocations": 5455,
+      "allocated_bytes": 1258979,
+      "allocations": 5445,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 618,
@@ -707,8 +707,8 @@
     },
     "loaded pattern_join_sql": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 1096859,
-      "allocations": 4444,
+      "allocated_bytes": 1096195,
+      "allocations": 4433,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 618,
@@ -727,8 +727,8 @@
     },
     "loaded pattern_square": {
       "adjacency_reads": 325,
-      "allocated_bytes": 1160247,
-      "allocations": 4252,
+      "allocated_bytes": 1159507,
+      "allocations": 4238,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 3923,
@@ -743,8 +743,8 @@
     },
     "loaded pattern_square_sql": {
       "adjacency_reads": 325,
-      "allocated_bytes": 1501198,
-      "allocations": 4185,
+      "allocated_bytes": 1500384,
+      "allocations": 4169,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 13913,
@@ -760,8 +760,8 @@
     },
     "loaded pattern_triangle": {
       "adjacency_reads": 37,
-      "allocated_bytes": 448846,
-      "allocations": 2887,
+      "allocated_bytes": 448162,
+      "allocations": 2874,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 102,
@@ -776,8 +776,8 @@
     },
     "loaded pattern_triangle_all": {
       "adjacency_reads": 74001,
-      "allocated_bytes": 33980052,
-      "allocations": 76306,
+      "allocated_bytes": 33979196,
+      "allocations": 76292,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 589272,
@@ -792,8 +792,8 @@
     },
     "loaded pattern_triangle_hub": {
       "adjacency_reads": 1341,
-      "allocated_bytes": 1623499,
-      "allocations": 2522,
+      "allocated_bytes": 1623199,
+      "allocations": 2515,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 20778,
@@ -807,8 +807,8 @@
     },
     "loaded pattern_triangle_sql": {
       "adjacency_reads": 37,
-      "allocated_bytes": 487343,
-      "allocations": 3666,
+      "allocated_bytes": 486585,
+      "allocations": 3651,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 127,
@@ -823,8 +823,8 @@
       "visibility_tests": 351
     },
     "loaded pm_two_hop_count": {
-      "allocated_bytes": 134571,
-      "allocations": 556,
+      "allocated_bytes": 134515,
+      "allocations": 555,
       "budget_checks": 2,
       "deadline_checks": 5,
       "grant_growths": 2,
@@ -836,8 +836,8 @@
     },
     "loaded pm_two_hop_top10": {
       "adjacency_reads": 10732,
-      "allocated_bytes": 25265710,
-      "allocations": 73270,
+      "allocated_bytes": 25265598,
+      "allocations": 73268,
       "budget_checks": 3,
       "chunks_built": 2,
       "column_reads": 11000,
@@ -854,8 +854,8 @@
       "visibility_tests": 365575
     },
     "loaded scan_aggregate": {
-      "allocated_bytes": 2058165,
-      "allocations": 799,
+      "allocated_bytes": 2058053,
+      "allocations": 797,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -873,8 +873,8 @@
       "visibility_tests": 8036
     },
     "loaded scan_aggregate_sql": {
-      "allocated_bytes": 1960506,
-      "allocations": 784,
+      "allocated_bytes": 1960394,
+      "allocations": 782,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -892,8 +892,8 @@
       "visibility_tests": 8036
     },
     "loaded scan_filter": {
-      "allocated_bytes": 1275470,
-      "allocations": 5493,
+      "allocated_bytes": 1275358,
+      "allocations": 5491,
       "budget_checks": 3,
       "column_reads": 205046,
       "grant_growths": 3,
@@ -905,8 +905,8 @@
       "visibility_tests": 8172
     },
     "loaded scan_filter_avg": {
-      "allocated_bytes": 25476,
-      "allocations": 393,
+      "allocated_bytes": 25420,
+      "allocations": 392,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 200000,
@@ -919,8 +919,8 @@
       "visibility_tests": 3126
     },
     "loaded scan_filter_avg_sql": {
-      "allocated_bytes": 30104,
-      "allocations": 435,
+      "allocated_bytes": 30048,
+      "allocations": 434,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 200000,
@@ -933,8 +933,8 @@
       "visibility_tests": 3126
     },
     "loaded scan_filter_sql": {
-      "allocated_bytes": 1276619,
-      "allocations": 5515,
+      "allocated_bytes": 1276507,
+      "allocations": 5513,
       "budget_checks": 3,
       "column_reads": 205046,
       "grant_growths": 3,
@@ -946,8 +946,8 @@
       "visibility_tests": 8172
     },
     "loaded scan_label": {
-      "allocated_bytes": 43002352,
-      "allocations": 202077,
+      "allocated_bytes": 43002240,
+      "allocations": 202075,
       "budget_checks": 99,
       "column_reads": 200000,
       "grant_growths": 99,
@@ -959,8 +959,8 @@
       "visibility_tests": 203126
     },
     "loaded scan_label_sql": {
-      "allocated_bytes": 43003246,
-      "allocations": 202097,
+      "allocated_bytes": 43003134,
+      "allocations": 202095,
       "budget_checks": 99,
       "column_reads": 200000,
       "grant_growths": 99,
@@ -972,8 +972,8 @@
       "visibility_tests": 203126
     },
     "loaded scan_order_limit": {
-      "allocated_bytes": 16570210,
-      "allocations": 51863,
+      "allocated_bytes": 16570042,
+      "allocations": 51860,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300334,
@@ -990,8 +990,8 @@
       "visibility_tests": 103460
     },
     "loaded scan_order_limit_sql": {
-      "allocated_bytes": 18409924,
-      "allocations": 51883,
+      "allocated_bytes": 18409756,
+      "allocations": 51880,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300374,
@@ -1008,8 +1008,8 @@
       "visibility_tests": 103500
     },
     "loaded sem_trail_self_loop": {
-      "allocated_bytes": 68651,
-      "allocations": 547,
+      "allocated_bytes": 68595,
+      "allocations": 546,
       "budget_checks": 2,
       "deadline_checks": 1,
       "grant_growths": 2,
@@ -1021,8 +1021,8 @@
       "visibility_tests": 80
     },
     "reopened cities": {
-      "allocated_bytes": 2318614,
-      "allocations": 10781,
+      "allocated_bytes": 2318502,
+      "allocations": 10779,
       "budget_checks": 6,
       "column_reads": 10000,
       "grant_growths": 6,
@@ -1034,8 +1034,8 @@
       "visibility_tests": 10157
     },
     "reopened city_counts": {
-      "allocated_bytes": 2268594,
-      "allocations": 11549,
+      "allocated_bytes": 2268482,
+      "allocations": 11547,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 10000,
@@ -1051,8 +1051,8 @@
     },
     "reopened expand_names": {
       "adjacency_reads": 1,
-      "allocated_bytes": 123430,
-      "allocations": 470,
+      "allocated_bytes": 123242,
+      "allocations": 465,
       "budget_checks": 1,
       "column_reads": 52,
       "grant_growths": 1,
@@ -1065,8 +1065,8 @@
       "visibility_tests": 104
     },
     "reopened names": {
-      "allocated_bytes": 2639187,
-      "allocations": 20275,
+      "allocated_bytes": 2639075,
+      "allocations": 20273,
       "budget_checks": 6,
       "column_reads": 10000,
       "grant_growths": 6,
@@ -1078,8 +1078,8 @@
       "visibility_tests": 10157
     },
     "reopened top_names": {
-      "allocated_bytes": 1976575,
-      "allocations": 20271,
+      "allocated_bytes": 1976463,
+      "allocations": 20269,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 10000,

@@ -12,9 +12,12 @@
 //! ```
 
 use grafeo_adapters::query::limits::MAX_NESTING_DEPTH;
+use grafeo_common::testing::child_process;
 use grafeo_common::types::Value;
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::query::limits::MAX_PLAN_DEPTH;
+#[cfg(feature = "gremlin")]
+use std::collections::HashMap;
 
 /// The stack every statement runs on: well below the 1 MiB of the main thread
 /// on Windows and of the WebAssembly builds, with room left for the frames of
@@ -39,6 +42,8 @@ enum Language {
     Gremlin,
     #[cfg(feature = "graphql")]
     GraphQl,
+    #[cfg(all(feature = "graphql", feature = "triple-store"))]
+    GraphQlOverRdf,
     #[cfg(feature = "sql-pgq")]
     SqlPgq,
 }
@@ -69,6 +74,8 @@ fn execute(
         Language::Gremlin => db.execute_gremlin(statement),
         #[cfg(feature = "graphql")]
         Language::GraphQl => db.execute_graphql(statement),
+        #[cfg(all(feature = "graphql", feature = "triple-store"))]
+        Language::GraphQlOverRdf => db.session().execute_graphql_rdf(statement),
         #[cfg(feature = "sql-pgq")]
         Language::SqlPgq => db.execute_sql(statement),
     };
@@ -831,6 +838,80 @@ fn cypher_create_clauses_may_be_any_number() {
     assert_eq!(run(Language::Cypher, creates), Ok(0));
 }
 
+/// The clauses of a Cypher statement add up to a bound of its plan's depth, which is measured
+/// only when the bound passes the limit. A clause far too deep is refused wherever it comes:
+/// right before the bound passes the limit, right after, and right after a measure.
+#[cfg(feature = "cypher")]
+#[test]
+fn cypher_clauses_too_deep_are_refused_after_any_number_of_shallow_ones() {
+    let shallow: [(&str, fn(usize) -> String); 4] = [
+        ("UNWIND", |i| format!("UNWIND [3] AS u{i}")),
+        ("MATCH", |i| format!("MATCH (p{i}:Person)")),
+        ("hop", |i| format!("MATCH (p{i})-[:KNOWS]->(q{i})")),
+        ("WITH WHERE", |i| format!("WITH {i} AS w WHERE w > {i}")),
+    ];
+    let size = 3_000;
+    let path = hops_from_a(size, "", "");
+    let nodes = joined(size, ", ", |i| format!("(b{i})"));
+    let merges = joined(size, " ", |i| format!("MERGE (b{i}:A {{v: {i}}})"));
+    let stars = joined(size, " ", |i| format!("WITH *, {i} AS x{i}"));
+    let deep = [
+        ("hops", format!("MATCH {path}")),
+        ("patterns", format!("MATCH {nodes}")),
+        ("projections", stars),
+        (
+            "subquery",
+            format!("CALL {{ MATCH {path} RETURN 1 AS one }}"),
+        ),
+        ("updates", format!("FOREACH (x IN [1] | {merges})")),
+        (
+            "condition",
+            format!("MATCH (a) WHERE EXISTS {{ MATCH {path} }}"),
+        ),
+    ];
+    // Around each count of shallow clauses whose bound passes the limit for the first time.
+    let counts = [
+        0, 1, 19, 20, 21, 22, 23, 40, 41, 42, 43, 44, 125, 126, 127, 128,
+    ];
+    for (shallow_name, shallow) in shallow {
+        for (deep_name, deep) in &deep {
+            for count in counts {
+                let before = joined(count, " ", shallow);
+                let statement = format!("{before} {deep} WITH 1 AS y MATCH (z) RETURN z");
+                let refused = run(Language::Cypher, statement).unwrap_err();
+                assert!(
+                    names_limit(&refused, MAX_PLAN_DEPTH),
+                    "{count} {shallow_name}, then {deep_name}: {refused}"
+                );
+            }
+        }
+    }
+}
+
+/// Shallow clauses, short patterns, subqueries and updates in turn: refused at the limit only.
+#[cfg(feature = "cypher")]
+#[test]
+fn cypher_mixed_clauses_run_up_to_the_plan_depth_limit() {
+    let mixed: Shape = (
+        "mixed clauses",
+        |size| {
+            let clauses = joined(size, " ", |i| match i % 7 {
+                0 => format!("UNWIND [3] AS u{i}"),
+                1 => format!("MATCH (p{i}:Person {{v: {i}}})-[:KNOWS]->(q{i}:Person)"),
+                2 => format!("CALL {{ MATCH (c:Person) RETURN count(*) AS c{i} }}"),
+                3 => format!("WITH *, {i} AS w{i} WHERE w{i} > 3"),
+                4 => format!("FOREACH (x IN [1] | CREATE (:A {{v: {i}}}))"),
+                5 => format!("OPTIONAL MATCH (o{i}:Person) WHERE o{i}.v = {i}"),
+                _ => format!("MATCH (m{i}:Person), (n{i}) WHERE m{i}.v = n{i}.v + {i}"),
+            });
+            format!("{clauses} RETURN count(*) AS c")
+        },
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH / 4,
+    );
+    assert_bounded(Language::Cypher, &[mixed]);
+}
+
 /// The longest chain of write clauses that each read the one before: each step between two of
 /// them counts as a level, so one clause more than about half the plan depth limit is refused
 /// with the depth error, and the longest accepted statement, its EXPLAIN and its PROFILE run on
@@ -1032,6 +1113,135 @@ fn gremlin_traversals_nest_up_to_their_limits_and_no_deeper() {
     assert_bounded(Language::Gremlin, &shapes);
 }
 
+/// `size` steps in a row in the traversal of a filter step: each nests in the condition
+/// of the one before it.
+#[cfg(feature = "gremlin")]
+const LONG_CONDITIONS: [(&str, fn(usize) -> String); 6] = [
+    ("where", |size| {
+        format!("g.V().where(__{})", ".out('E')".repeat(size))
+    }),
+    ("not", |size| {
+        format!("g.V().not(__{})", ".out('E')".repeat(size))
+    }),
+    ("and", |size| {
+        format!("g.V().and(__{}, __.has('v'))", ".in('E')".repeat(size))
+    }),
+    ("or", |size| {
+        format!("g.V().or(__.has('w'), __{})", ".both('E')".repeat(size))
+    }),
+    ("choose", |size| {
+        format!(
+            "g.V().choose(__{}, __.out('E'), __.in('E'))",
+            ".out('E')".repeat(size)
+        )
+    }),
+    // The steps are split over nested filter steps.
+    ("where in where", |size| {
+        let steps = ".out('E')".repeat(size.div_ceil(2));
+        format!("g.V().where(__{steps}.where(__{steps}))")
+    }),
+];
+
+#[cfg(feature = "gremlin")]
+#[test]
+fn a_long_gremlin_condition_nests_up_to_the_plan_depth_limit_and_no_deeper() {
+    // The sizes far beyond the limit, in a child first: they ended the process.
+    let wrong: Vec<String> = LONG_CONDITIONS
+        .iter()
+        .filter_map(|(name, _)| {
+            let given = in_a_child(name);
+            let refused = matches!(&given, Err(error) if names_limit(error, MAX_PLAN_DEPTH));
+            (!refused).then(|| format!("{name}: {given:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (name, shape) in LONG_CONDITIONS {
+        assert_eq!(run(Language::Gremlin, shape(30)), Ok(0), "{name}, 30 steps");
+        let longest = run_with_room(shape(MAX_PLAN_DEPTH / 2 - 8));
+        assert_eq!(longest, Ok(0), "{name}");
+        let beyond = run_with_room(shape(MAX_PLAN_DEPTH / 2)).expect_err(name);
+        assert!(names_limit(&beyond, MAX_PLAN_DEPTH), "{name}: {beyond}");
+    }
+}
+
+/// Runs a Gremlin statement on 2 MiB instead of [`STACK`]: each step of a condition nests
+/// a subquery, whose planning takes about 18 KiB, so the longest condition the limit
+/// accepts needs more than 1 MiB until those frames shrink.
+#[cfg(feature = "gremlin")]
+fn run_with_room(statement: String) -> Result<usize, String> {
+    on_stack(2 * 1024 * 1024, move || {
+        execute(&GrafeoDB::new_in_memory(), Language::Gremlin, &statement)
+            .map(|rows| rows.len())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Conditions that a traversal of a filter step nests without a level of the plan for
+/// each: `and()` and `or()` of one traversal are that traversal.
+#[cfg(feature = "gremlin")]
+#[test]
+fn a_gremlin_condition_counts_only_the_levels_of_its_plan() {
+    let groups = NESTING / 2 - 4;
+    let steps = ".out('E')".repeat(MAX_PLAN_DEPTH / 2 - 8);
+    for group in ["and(", "or("] {
+        let statement = format!(
+            "g.V().where({}__{steps}{})",
+            group.repeat(groups),
+            ")".repeat(groups)
+        );
+        assert_eq!(run_with_room(statement), Ok(0), "{group}");
+    }
+}
+
+const CHILD_VAR: &str = "GRAFEO_STATEMENT_DEPTH_CHILD";
+/// What the child prints before the number of rows and before an error.
+const ACCEPTED: &str = "accepted: ";
+const REFUSED: &str = "refused: ";
+
+/// The child: runs one statement that ended the process, and prints its number of rows or
+/// its error. A no-op when run directly.
+#[test]
+fn statement_depth_child() {
+    let Ok(name) = std::env::var(CHILD_VAR) else {
+        return;
+    };
+    let given = match name.as_str() {
+        "conditions beside an EXISTS" => {
+            selected(Some(PATH), Language::Gql, conditions_beside_an_exists(HUGE)).map(|values| {
+                assert_eq!(values, [1]);
+                values.len()
+            })
+        }
+        #[cfg(feature = "gremlin")]
+        name => {
+            let shapes: HashMap<_, _> = LONG_CONDITIONS.into();
+            run(Language::Gremlin, shapes[name](HUGE))
+        }
+        #[cfg(not(feature = "gremlin"))]
+        name => panic!("no statement `{name}`"),
+    };
+    match given {
+        Ok(rows) => println!("\n{ACCEPTED}{rows}"),
+        Err(error) => println!("\n{REFUSED}{error}"),
+    }
+}
+
+/// What the child gives for `name`; `Err` too when the process died.
+fn in_a_child(name: &str) -> Result<usize, String> {
+    let output = child_process::output(
+        grafeo_common::child_test!("statement_depth_child").env(CHILD_VAR, name),
+    )
+    .map_err(|error| error.to_string())?;
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    if let Some(rows) = printed.lines().find_map(|line| line.strip_prefix(ACCEPTED)) {
+        return Ok(rows.parse().unwrap());
+    }
+    Err(printed.split_once(REFUSED).map_or_else(
+        || format!("the process died: {}", output.status),
+        |(_, error)| error.to_string(),
+    ))
+}
+
 #[cfg(feature = "graphql")]
 #[test]
 fn graphql_queries_nest_up_to_their_limits_and_no_deeper() {
@@ -1062,6 +1272,38 @@ fn graphql_queries_nest_up_to_their_limits_and_no_deeper() {
         ),
     ];
     assert_bounded(Language::GraphQl, &shapes);
+}
+
+/// `size` fragments, each with `selection` around the spread of the next one.
+#[cfg(feature = "graphql")]
+fn fragment_chain(size: usize, selection: impl Fn(String) -> String) -> String {
+    let fragments = joined(size, " ", |i| {
+        let next = selection(format!("...F{}", i + 1));
+        format!("fragment F{i} on Person {{ {next} }}")
+    });
+    format!("{{ person {{ ...F0 }} }} {fragments} fragment F{size} on Person {{ name }}")
+}
+
+#[cfg(feature = "graphql")]
+#[test]
+fn graphql_fragments_nest_up_to_the_plan_depth_limit_and_no_deeper() {
+    let shapes: Vec<Shape> = vec![
+        (
+            "fragment chain",
+            |size| fragment_chain(size, |next| next),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "relationship in each fragment",
+            |size| fragment_chain(size, |next| format!("knows {{ {next} }}")),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 2 - 8,
+        ),
+    ];
+    assert_bounded(Language::GraphQl, &shapes);
+    #[cfg(feature = "triple-store")]
+    assert_bounded(Language::GraphQlOverRdf, &shapes);
 }
 
 #[cfg(feature = "sql-pgq")]
@@ -1588,6 +1830,22 @@ fn conditions_of_any_number_on_a_variable_length_edge_run_on_a_small_stack() {
             "{language:?}"
         );
     }
+}
+
+/// `size` conditions on a node and one `EXISTS` in one filter: the nodes 1 and 2 have an
+/// edge, and only the one of node 1 leads to `v` 2.
+fn conditions_beside_an_exists(size: usize) -> String {
+    let terms = joined(size, " AND ", |i| format!("a.v <> {}", 100 + i));
+    format!(
+        "MATCH (a:N) WHERE {terms} AND EXISTS {{ MATCH (a)-[:E]->(b) WHERE b.v < 3 }} \
+         RETURN a.v"
+    )
+}
+
+/// The `EXISTS` becomes a join, and the conditions beside it one filter below it.
+#[test]
+fn any_number_of_conditions_beside_an_exists_run_on_a_small_stack() {
+    assert_eq!(in_a_child("conditions beside an EXISTS"), Ok(1));
 }
 
 /// `coalesce()` of `size` branches that each follow an `E` edge.

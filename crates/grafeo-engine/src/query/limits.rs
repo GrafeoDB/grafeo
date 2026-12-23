@@ -59,11 +59,13 @@ pub fn check_plan_depth(plan: LogicalPlan) -> Result<LogicalPlan> {
     feature = "cypher",
     feature = "sparql",
     feature = "gremlin",
+    feature = "graphql",
     test
 ))]
-pub(crate) fn check_partial_plan_depth(plan: &mut LogicalOperator) -> Result<()> {
-    if plan_depth(plan, MAX_PLAN_DEPTH + 1, true) <= MAX_PLAN_DEPTH {
-        return Ok(());
+pub(crate) fn check_partial_plan_depth(plan: &mut LogicalOperator) -> Result<usize> {
+    let depth = plan_depth(plan, MAX_PLAN_DEPTH + 1, true);
+    if depth <= MAX_PLAN_DEPTH {
+        return Ok(depth);
     }
     dismantle(std::mem::replace(plan, LogicalOperator::Empty));
     Err(plan_depth_error())
@@ -80,6 +82,59 @@ pub(crate) fn check_optional_patterns_depth(patterns: &mut LogicalOperator) -> R
     }
     dismantle(std::mem::replace(patterns, LogicalOperator::Empty));
     Err(plan_depth_error())
+}
+
+/// At most how many levels a partial plan nests, kept by a translator that adds
+/// up what its clauses add, so that it measures the plan only when the sum
+/// passes [`MAX_PLAN_DEPTH`]: a measure per clause would take time that grows
+/// with the square of their number.
+#[cfg(any(feature = "cypher", test))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DepthBound {
+    /// The levels of operators, one below the other.
+    pub operators: usize,
+    /// The levels of the deepest expression, which hangs below one of them.
+    pub expression: usize,
+}
+
+#[cfg(any(feature = "cypher", test))]
+impl DepthBound {
+    /// The bound of a plan nothing is known of: it is measured.
+    pub(crate) const UNKNOWN: Self = Self {
+        operators: usize::MAX,
+        expression: 0,
+    };
+
+    fn levels(self) -> usize {
+        self.operators.saturating_add(self.expression)
+    }
+
+    /// The bound after a clause that adds at most `added` (`None`: not known).
+    pub(crate) fn after(self, added: Option<Self>) -> Self {
+        added.map_or(Self::UNKNOWN, |added| Self {
+            operators: self.operators.saturating_add(added.operators),
+            expression: self.expression.max(added.expression),
+        })
+    }
+
+    /// [`check_partial_plan_depth`] of `plan`, which this bounds, without
+    /// measuring a plan that fits by its bound. Returns the bound to go on with.
+    pub(crate) fn check(self, plan: &mut LogicalOperator) -> Result<Self> {
+        if self.levels() <= MAX_PLAN_DEPTH {
+            return Ok(self);
+        }
+        Ok(Self {
+            operators: check_partial_plan_depth(plan)?,
+            expression: 0,
+        })
+    }
+
+    /// Whether `plan` nests no deeper than this says, for a bound that would
+    /// spare a measure.
+    pub(crate) fn holds(self, plan: &LogicalOperator) -> bool {
+        self.levels() > MAX_PLAN_DEPTH
+            || plan_depth(plan, MAX_PLAN_DEPTH + 1, true) <= self.levels()
+    }
 }
 
 /// The error of a statement whose plan nests deeper than
@@ -643,6 +698,47 @@ mod tests {
         });
         // The filter, its predicate, then 89 operators of the subquery.
         assert_eq!(plan_depth(&filter, usize::MAX, true), 91);
+    }
+
+    /// A plan that fits by its bound is not measured (this bound is wrong, so
+    /// the plan would not pass), and one level more is.
+    #[test]
+    fn a_bounded_plan_is_measured_once_its_bound_passes_the_limit() {
+        let bound = |operators, expression| DepthBound {
+            operators,
+            expression,
+        };
+        let mut deep = creations(MAX_PLAN_DEPTH);
+        let kept = bound(MAX_PLAN_DEPTH - 3, 3).check(&mut deep).unwrap();
+        assert_eq!((kept.operators, kept.expression), (MAX_PLAN_DEPTH - 3, 3));
+        assert!(!kept.holds(&deep));
+        assert!(bound(MAX_PLAN_DEPTH - 3, 4).check(&mut deep).is_err());
+
+        let mut shallow = creations(19);
+        for passed in [bound(MAX_PLAN_DEPTH - 3, 4), DepthBound::UNKNOWN] {
+            let measured = passed.check(&mut shallow).unwrap();
+            assert_eq!((measured.operators, measured.expression), (20, 0));
+            assert!(measured.holds(&shallow));
+            assert!(!bound(19, 0).holds(&shallow));
+        }
+    }
+
+    /// Operators nest one below the other, an expression below one of them.
+    #[test]
+    fn a_bound_adds_operators_and_keeps_the_deepest_expression() {
+        let bound = |operators, expression| {
+            Some(DepthBound {
+                operators,
+                expression,
+            })
+        };
+        let sum = DepthBound::default()
+            .after(bound(5, 8))
+            .after(bound(1, 9))
+            .after(bound(2, 3));
+        assert_eq!((sum.operators, sum.expression), (8, 9));
+        let unknown = sum.after(None).after(bound(1, usize::MAX));
+        assert!(unknown.check(&mut creations(MAX_PLAN_DEPTH)).is_err());
     }
 
     #[test]

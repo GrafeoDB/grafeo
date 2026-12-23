@@ -9,19 +9,22 @@
 //! - Field arguments → Filter predicates
 //! - Nested selections → Expand (field name is relationship type)
 //! - Scalar fields → Return projections
+//! - Type conditions → null for a node of another type
 
 use super::common::{
-    VarGen, capitalize_first, graphql_directives_allow, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    VarGen, capitalize_first, no_result, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use super::graphql_selections::{Column, Conditions, Selected, Selections, is_type};
+use crate::query::limits::check_partial_plan_depth;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, CountExpr, CreateNodeOp, DeleteOp,
     ExpandDirection, ExpandOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp,
     PathMode, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnionOp,
 };
 use grafeo_adapters::query::graphql::{self, ast};
+use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Translates a GraphQL query string to a logical plan.
 ///
@@ -35,13 +38,33 @@ pub fn translate(
     query: &str,
     limits: &grafeo_adapters::query::limits::ParseLimits,
 ) -> Result<LogicalPlan> {
+    translate_with_params(query, &HashMap::new(), limits)
+}
+
+/// [`translate`] for a query whose variables have the values `params`. They decide
+/// `@skip` and `@include`, whether `_in` is an operator and whether a limit, an order or a
+/// `where` is given, so the plan holds for these values only. Elsewhere it names its
+/// parameters, whose defaults are in its `default_params`.
+///
+/// # Errors
+///
+/// As [`translate`].
+pub fn translate_with_params(
+    query: &str,
+    params: &HashMap<String, grafeo_common::types::Value>,
+    limits: &grafeo_adapters::query::limits::ParseLimits,
+) -> Result<LogicalPlan> {
     // The statement's length is its text's, the `EXPLAIN` included.
     limits.check_query(query)?;
     let (explain, profile, actual_query) = explain_prefix(query);
 
     let doc = graphql::parse_with(actual_query, limits)?;
-    let translator = GraphQLTranslator::new();
-    let plan = translator.translate_document(&doc)?;
+    let translator = GraphQLTranslator {
+        var_gen: VarGen::new(),
+        selections: Selections::of(&doc, params, limits)?,
+    };
+    let mut plan = translator.translate_operation()?;
+    plan.default_params = translator.selections.defaults();
     let mut plan = crate::query::limits::check_plan_depth(plan)?;
     plan.explain = explain;
     plan.profile = profile;
@@ -91,74 +114,29 @@ struct ExtractedArgs<'a> {
     filters: Vec<&'a ast::Argument>,
 }
 
-/// Translator from GraphQL AST to LogicalPlan.
-struct GraphQLTranslator {
-    /// Generator for anonymous variable names.
-    var_gen: VarGen,
-    /// Fragment definitions for resolution.
-    fragments: HashMap<String, ast::FragmentDefinition>,
-    /// Default values from variable declarations (e.g., `query($limit: Int = 2)`).
-    variable_defaults: HashMap<String, grafeo_common::types::Value>,
+/// A root field: what it reads, the columns it returns and how its rows are ordered and
+/// cut.
+struct RootField {
+    input: LogicalOperator,
+    columns: Vec<Column>,
+    order_by: Option<Vec<SortKey>>,
+    skip: Option<CountExpr>,
+    first: Option<CountExpr>,
 }
 
-impl GraphQLTranslator {
-    fn new() -> Self {
-        Self {
-            var_gen: VarGen::new(),
-            fragments: HashMap::new(),
-            variable_defaults: HashMap::new(),
-        }
-    }
+/// Translator from GraphQL AST to LogicalPlan.
+struct GraphQLTranslator<'d> {
+    /// Generator for anonymous variable names.
+    var_gen: VarGen,
+    /// The operation and what its selection sets stand for.
+    selections: Selections<'d>,
+}
 
-    fn translate_document(&self, doc: &ast::Document) -> Result<LogicalPlan> {
-        // First, collect all fragment definitions
-        let mut fragments = HashMap::new();
-        for def in &doc.definitions {
-            if let ast::Definition::Fragment(frag) = def {
-                fragments.insert(frag.name.clone(), frag.clone());
-            }
-        }
-
-        // Find the first operation
-        let operation = doc
-            .definitions
-            .iter()
-            .find_map(|def| match def {
-                ast::Definition::Operation(op) => Some(op),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                Error::from(QueryError::new(
-                    QueryErrorKind::Syntax,
-                    "No operation found in document",
-                ))
-            })?;
-
-        // Collect default values from variable declarations
-        let variable_defaults: HashMap<String, grafeo_common::types::Value> = operation
-            .variables
-            .iter()
-            .filter_map(|v| {
-                v.default_value
-                    .as_ref()
-                    .map(|dv| (v.name.clone(), dv.clone()))
-            })
-            .collect();
-
-        // Create translator with fragments and variable defaults
-        let translator = GraphQLTranslator {
-            var_gen: VarGen::new(),
-            fragments,
-            variable_defaults,
-        };
-
-        translator.translate_operation(operation)
-    }
-
-    fn translate_operation(&self, op: &ast::OperationDefinition) -> Result<LogicalPlan> {
-        match op.operation {
-            ast::OperationType::Query => self.translate_query(op),
-            ast::OperationType::Mutation => self.translate_mutation(op),
+impl<'d> GraphQLTranslator<'d> {
+    fn translate_operation(&self) -> Result<LogicalPlan> {
+        match self.selections.operation.operation {
+            ast::OperationType::Query => self.translate_query(),
+            ast::OperationType::Mutation => self.translate_mutation(),
             ast::OperationType::Subscription => Err(Error::from(QueryError::new(
                 QueryErrorKind::Unsupported,
                 "Subscriptions are not supported",
@@ -166,64 +144,76 @@ impl GraphQLTranslator {
         }
     }
 
-    fn translate_query(&self, op: &ast::OperationDefinition) -> Result<LogicalPlan> {
-        let selections = &op.selection_set.selections;
-        if selections.is_empty() {
-            return Err(Error::from(QueryError::new(
-                QueryErrorKind::Syntax,
-                "Empty selection set",
-            )));
+    fn translate_query(&self) -> Result<LogicalPlan> {
+        // Translate each root field independently. One whose directives leave no column
+        // has no rows.
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for selected in self.selections.root()? {
+            let mut root = self.translate_root_field(&selected)?;
+            if !root.columns.is_empty() {
+                columns.push(std::mem::take(&mut root.columns));
+                fields.push(root);
+            }
         }
-
-        // Collect all root fields from the selection set
-        let root_fields: Vec<&ast::Field> = selections
-            .iter()
-            .filter_map(|sel| {
-                if let ast::Selection::Field(field) = sel {
-                    Some(field)
-                } else {
-                    None
+        self.selections.line_up(&mut columns)?;
+        let mut plans: Vec<LogicalOperator> = fields
+            .into_iter()
+            .zip(columns)
+            .map(|(root, columns)| {
+                let mut plan = wrap_return(root.input, return_items(columns), false);
+                // Ordering first, then skip, then the limit
+                if let Some(keys) = root.order_by {
+                    plan = wrap_sort(plan, keys);
                 }
+                if let Some(count) = root.skip {
+                    plan = wrap_skip(plan, count);
+                }
+                if let Some(count) = root.first {
+                    plan = wrap_limit(plan, count);
+                }
+                plan
             })
             .collect();
 
-        if root_fields.is_empty() {
-            return Err(Error::from(QueryError::new(
-                QueryErrorKind::Syntax,
-                "No field found in selection set",
-            )));
-        }
-
-        // Translate each root field independently
-        let mut plans: Vec<LogicalOperator> = Vec::with_capacity(root_fields.len());
-        for field in &root_fields {
-            plans.push(self.translate_root_field(field)?);
-        }
-
         // If there is only one root field, use it directly; otherwise union them
-        let root = if plans.len() == 1 {
-            plans.remove(0)
-        } else {
-            LogicalOperator::Union(UnionOp { inputs: plans })
-        };
-
-        let mut logical_plan = LogicalPlan::new(root);
-        logical_plan
-            .default_params
-            .clone_from(&self.variable_defaults);
-        Ok(logical_plan)
+        Ok(LogicalPlan::new(match plans.len() {
+            0 => no_result(LogicalOperator::Empty),
+            1 => plans.remove(0),
+            _ => LogicalOperator::Union(UnionOp { inputs: plans }),
+        }))
     }
 
-    fn translate_mutation(&self, op: &ast::OperationDefinition) -> Result<LogicalPlan> {
-        let field = self.get_first_field(&op.selection_set)?;
+    fn translate_mutation(&self) -> Result<LogicalPlan> {
+        let root_fields = self.selections.root()?;
+        let selected = match root_fields.as_slice() {
+            [] => return Ok(LogicalPlan::new(no_result(LogicalOperator::Empty))),
+            [selected] => selected,
+            [first, second, ..] => {
+                return Err(Error::from(QueryError::new(
+                    QueryErrorKind::Unsupported,
+                    format!(
+                        "a mutation with several fields ('{}', '{}', ...) is not supported: send \
+                         one mutation per field, in one transaction if they belong together",
+                        first.name(),
+                        second.name()
+                    ),
+                )));
+            }
+        };
+        let field = selected.field;
 
         // Parse mutation type from field name
         let (mutation_type, type_name) = self.parse_mutation_name(&field.name)?;
 
         match mutation_type {
-            MutationType::Create => self.translate_create_mutation(field, &type_name),
-            MutationType::Update => self.translate_update_mutation(field, &type_name),
-            MutationType::Delete => self.translate_delete_mutation(field, &type_name),
+            MutationType::Create => self.translate_create_mutation(selected, &type_name),
+            MutationType::Update => self.translate_update_mutation(selected, &type_name),
+            MutationType::Delete => {
+                // A delete returns no fields, but a directive without a value is an error.
+                self.selections.select(&selected.selections)?;
+                self.translate_delete_mutation(field, &type_name)
+            }
         }
     }
 
@@ -247,47 +237,44 @@ impl GraphQLTranslator {
 
     fn translate_create_mutation(
         &self,
-        field: &ast::Field,
+        selected: &Selected<'d>,
         type_name: &str,
     ) -> Result<LogicalPlan> {
+        let field = selected.field;
         let var = self.var_gen.next();
 
         // Convert arguments to properties
         let properties: Vec<(String, LogicalExpression)> = field
             .arguments
             .iter()
-            .map(|arg| (arg.name.clone(), self.input_value_to_expression(&arg.value)))
+            .map(|arg| (arg.name.clone(), input_value_to_expression(&arg.value)))
             .collect();
 
-        let mut plan = LogicalOperator::CreateNode(CreateNodeOp {
+        let plan = LogicalOperator::CreateNode(CreateNodeOp {
             variable: var.clone(),
             labels: vec![capitalize_first(type_name)],
             properties,
             input: None,
         });
 
-        // If there's a selection set, return the created node's properties
-        plan = if let Some(selection_set) = &field.selection_set {
-            self.translate_selection_set(selection_set, plan, &var)?
-        } else {
-            wrap_return(
-                plan,
-                vec![ReturnItem {
-                    expression: LogicalExpression::Variable(var),
-                    alias: None,
-                }],
-                false,
-            )
-        };
-
-        Ok(LogicalPlan::new(plan))
+        // The created node's selected properties, or the node. A selection that directives
+        // leave empty returns nothing.
+        let fields = self.selections.select(&selected.selections)?;
+        let label = capitalize_first(type_name);
+        let (plan, columns) = self.translate_selection(selected, &fields, plan, &var, &label)?;
+        Ok(LogicalPlan::new(wrap_return(
+            plan,
+            return_items(columns),
+            false,
+        )))
     }
 
     fn translate_update_mutation(
         &self,
-        field: &ast::Field,
+        selected: &Selected<'d>,
         type_name: &str,
     ) -> Result<LogicalPlan> {
+        let field = selected.field;
         let var = self.var_gen.next();
 
         // Need at least 2 arguments: one for filter, one for update
@@ -298,40 +285,33 @@ impl GraphQLTranslator {
             )));
         }
 
-        // Determine filter: prefer 'id', otherwise use first argument
-        let (filter_arg_name, filter_predicate) =
-            if let Some(id_arg) = field.arguments.iter().find(|arg| arg.name == "id") {
-                // Filter by id
-                (
-                    "id".to_string(),
-                    LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::Id(var.clone())),
-                        op: BinaryOp::Eq,
-                        right: Box::new(LogicalExpression::Literal(id_arg.value.to_value())),
-                    },
-                )
-            } else {
-                // Use first argument as property filter
-                let first_arg = &field.arguments[0];
-                (
-                    first_arg.name.clone(),
-                    LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::Property {
-                            variable: var.clone(),
-                            property: first_arg.name.clone(),
-                        }),
-                        op: BinaryOp::Eq,
-                        right: Box::new(LogicalExpression::Literal(first_arg.value.to_value())),
-                    },
-                )
-            };
+        // The node's id says which nodes change, or else the first argument
+        let filter = field.arguments.iter().find(|arg| arg.name == "id");
+        let filter = filter.unwrap_or(&field.arguments[0]);
+        // A `where` does not: an object of conditions would be written, or match nobody.
+        if let Some(conditions) = field.arguments.iter().find(|arg| {
+            is_filter(&arg.name)
+                && match arg.value {
+                    ast::InputValue::Object(_) => true,
+                    ast::InputValue::Variable(_) => arg.name == filter.name,
+                    _ => false,
+                }
+        }) {
+            return Err(unsupported(format!(
+                "'{0}' does not filter an update: 'id' or the first argument says which nodes \
+                 change, and the others are written. A property named '{0}' can be written from a \
+                 variable",
+                conditions.name
+            )));
+        }
+        let filter_predicate = equals(&var, &filter.name, &filter.value);
 
         // Collect properties to update (all arguments except the filter argument)
         let properties: Vec<(String, LogicalExpression)> = field
             .arguments
             .iter()
-            .filter(|arg| arg.name != filter_arg_name)
-            .map(|arg| (arg.name.clone(), self.input_value_to_expression(&arg.value)))
+            .filter(|arg| arg.name != filter.name)
+            .map(|arg| (arg.name.clone(), input_value_to_expression(&arg.value)))
             .collect();
 
         if properties.is_empty() {
@@ -359,21 +339,16 @@ impl GraphQLTranslator {
             input: Box::new(plan),
         });
 
-        // If there's a selection set, return the updated node's properties
-        plan = if let Some(selection_set) = &field.selection_set {
-            self.translate_selection_set(selection_set, plan, &var)?
-        } else {
-            wrap_return(
-                plan,
-                vec![ReturnItem {
-                    expression: LogicalExpression::Variable(var),
-                    alias: None,
-                }],
-                false,
-            )
-        };
-
-        Ok(LogicalPlan::new(plan))
+        // The updated node's selected properties, or the node. A selection that directives
+        // leave empty returns nothing.
+        let fields = self.selections.select(&selected.selections)?;
+        let label = capitalize_first(type_name);
+        let (plan, columns) = self.translate_selection(selected, &fields, plan, &var, &label)?;
+        Ok(LogicalPlan::new(wrap_return(
+            plan,
+            return_items(columns),
+            false,
+        )))
     }
 
     fn translate_delete_mutation(
@@ -383,35 +358,13 @@ impl GraphQLTranslator {
     ) -> Result<LogicalPlan> {
         let var = self.var_gen.next();
 
-        // Need at least 1 argument for filter
-        if field.arguments.is_empty() {
+        let conditions = self.delete_conditions(&field.arguments, &var)?;
+        let Some(filter_predicate) = LogicalExpression::conjunction(conditions) else {
             return Err(Error::from(QueryError::new(
                 QueryErrorKind::Semantic,
                 "Delete mutation requires a filter argument (id or property)",
             )));
-        }
-
-        // Determine filter: prefer 'id', otherwise use first argument
-        let filter_predicate =
-            if let Some(id_arg) = field.arguments.iter().find(|arg| arg.name == "id") {
-                // Filter by id
-                LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::Id(var.clone())),
-                    op: BinaryOp::Eq,
-                    right: Box::new(LogicalExpression::Literal(id_arg.value.to_value())),
-                }
-            } else {
-                // Use first argument as property filter
-                let first_arg = &field.arguments[0];
-                LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::Property {
-                        variable: var.clone(),
-                        property: first_arg.name.clone(),
-                    }),
-                    op: BinaryOp::Eq,
-                    right: Box::new(LogicalExpression::Literal(first_arg.value.to_value())),
-                }
-            };
+        };
 
         // First scan for the node
         let mut plan = LogicalOperator::NodeScan(NodeScanOp {
@@ -433,21 +386,110 @@ impl GraphQLTranslator {
         Ok(LogicalPlan::new(plan))
     }
 
-    fn translate_root_field(&self, field: &ast::Field) -> Result<LogicalOperator> {
+    /// The conditions on the nodes `var` that a delete with `arguments` deletes. Each
+    /// argument is one, but `id` is the node's, and an operator stands in a `where`.
+    ///
+    /// # Errors
+    ///
+    /// For an argument that would delete other nodes than it seems to, and for a variable
+    /// without a value.
+    fn delete_conditions(
+        &self,
+        arguments: &[ast::Argument],
+        var: &str,
+    ) -> Result<Vec<LogicalExpression>> {
+        let limits = |name: &str| matches!(name, "first" | "limit" | "skip" | "offset" | "orderBy");
+        // A null limit or `where` is not given.
+        let mut given = Vec::new();
+        for argument in arguments {
+            let optional = limits(&argument.name) || is_filter(&argument.name);
+            if !(optional && self.is_null(&argument.value)?) {
+                given.push(argument);
+            }
+        }
+        // Alone, a name that means something beside other arguments is a property.
+        if let [only] = given[..]
+            && (!is_filter(&only.name)
+                || !matches!(
+                    only.value,
+                    ast::InputValue::Object(_) | ast::InputValue::Variable(_)
+                ))
+        {
+            return Ok(vec![equals(var, &only.name, &only.value)]);
+        }
+        let mut conditions = Vec::new();
+        for ast::Argument { name, value } in given {
+            if limits(name) {
+                return Err(unsupported(format!(
+                    "'{name}' does not limit a delete, which deletes every node its other \
+                     arguments match"
+                )));
+            }
+            if !is_filter(name) {
+                if self.parse_field_operator(name, value).1 != BinaryOp::Eq {
+                    return Err(unsupported(format!(
+                        "'{name}' beside another argument of a delete: write the comparison in a \
+                         'where', as in 'where: {{{name}: ...}}'"
+                    )));
+                }
+                conditions.push(equals(var, name, value));
+                continue;
+            }
+            for (name, value) in self.filter_entries(name, value)? {
+                if self.parse_field_operator(name, value).0 == "id" {
+                    return Err(unsupported(format!(
+                        "'{name}' in a delete: only the argument 'id: ...' filters on the node's id"
+                    )));
+                }
+                conditions.push(self.condition(var, name, value));
+            }
+        }
+        Ok(conditions)
+    }
+
+    /// Whether `value` is null, in this call when it is a variable.
+    ///
+    /// # Errors
+    ///
+    /// When it is a variable without a value.
+    fn is_null(&self, value: &ast::InputValue) -> Result<bool> {
+        match value {
+            ast::InputValue::Null => Ok(true),
+            ast::InputValue::Variable(name) => match self.selections.variable(name) {
+                Some(value) => Ok(matches!(value, Value::Null)),
+                None => Err(Error::from(QueryError::new(
+                    QueryErrorKind::InvalidReference,
+                    format!("Missing parameter: ${name}"),
+                ))),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    fn translate_root_field(&self, selected: &Selected<'d>) -> Result<RootField> {
         // Check for aggregate root field patterns:
         //   { personCount }               -> COUNT(*) over Person
         //   { personAggregate { sum_age } } -> SUM(age) over Person
-        if let Some(plan) = self.try_translate_aggregate_root(field)? {
-            return Ok(plan);
+        let fields = self.selections.select(&selected.selections)?;
+        if let Some((input, columns)) = self.try_translate_aggregate_root(selected, &fields)? {
+            return Ok(RootField {
+                input,
+                columns,
+                order_by: None,
+                skip: None,
+                first: None,
+            });
         }
 
         // Root field name is the type/label to scan
+        let field = selected.field;
+        let label = capitalize_first(&field.name);
         let var = self.var_gen.next();
 
         // Start with a node scan using the field name as the label
         let mut plan = LogicalOperator::NodeScan(NodeScanOp {
             variable: var.clone(),
-            label: Some(capitalize_first(&field.name)),
+            label: Some(label.clone()),
             input: None,
         });
 
@@ -455,208 +497,145 @@ impl GraphQLTranslator {
         let extracted = self.extract_special_args(&field.arguments, &var);
 
         // Apply filters (excluding pagination and orderBy)
-        if !extracted.filters.is_empty() {
-            let filter = self.translate_filter_arguments(&extracted.filters, &var)?;
-            plan = wrap_filter(plan, filter);
-        }
+        plan = self.filtered(plan, &extracted.filters, &var)?;
 
-        // Process nested selection set
-        if let Some(selection_set) = &field.selection_set {
-            plan = self.translate_selection_set(selection_set, plan, &var)?;
-        } else {
-            // No nested selection, return the whole node
-            plan = wrap_return(
-                plan,
-                vec![ReturnItem {
-                    expression: LogicalExpression::Variable(var),
-                    alias: field.alias.clone(),
-                }],
-                false,
-            );
+        let (input, columns) = self.translate_selection(selected, &fields, plan, &var, &label)?;
+        // One row of aggregates has no order, and no node to order it by.
+        let only_aggregates = !fields.is_empty()
+            && fields
+                .iter()
+                .all(|field| parse_aggregate(field.field).is_some());
+        // The keys of an object in a variable have no order of their own.
+        if !only_aggregates
+            && field.arguments.iter().any(|arg| {
+                arg.name == "orderBy"
+                    && matches!(&arg.value, ast::InputValue::Variable(name)
+                        if matches!(self.selections.variable(name), Some(Value::Map(_))))
+            })
+        {
+            return Err(unsupported(
+                "'orderBy' takes the order written out, such as 'orderBy: {age: DESC}', and not \
+                 from a variable"
+                    .to_string(),
+            ));
         }
-
-        // Apply ordering (before pagination)
-        if let Some(keys) = extracted.order_by {
-            plan = wrap_sort(plan, keys);
-        }
-
-        // Apply skip BEFORE limit
-        if let Some(count) = extracted.skip {
-            plan = wrap_skip(plan, count);
-        }
-
-        // Apply limit
-        if let Some(count) = extracted.first {
-            plan = wrap_limit(plan, count);
-        }
-
-        Ok(plan)
+        Ok(RootField {
+            input,
+            columns,
+            order_by: extracted.order_by.filter(|_| !only_aggregates),
+            skip: extracted.skip,
+            first: extracted.first,
+        })
     }
 
-    /// Extracts special arguments (first, skip, orderBy) from field arguments.
-    fn try_translate_aggregate_root(&self, field: &ast::Field) -> Result<Option<LogicalOperator>> {
-        let name = &field.name;
+    /// The aggregate a root field asks for by its name, if it does: `<type>Count`, or
+    /// `<type>Aggregate` with aggregates selected.
+    fn try_translate_aggregate_root(
+        &self,
+        selected: &Selected<'d>,
+        fields: &[Selected<'d>],
+    ) -> Result<Option<(LogicalOperator, Vec<Column>)>> {
+        let field = selected.field;
+        // A page or an order of the one row has no effect.
+        let scan = |variable: &str, label: &str| {
+            let nodes = LogicalOperator::NodeScan(NodeScanOp {
+                variable: variable.to_string(),
+                label: Some(label.to_string()),
+                input: None,
+            });
+            let filters = self
+                .extract_special_args(&field.arguments, variable)
+                .filters;
+            self.filtered(nodes, &filters, variable)
+        };
 
         // Pattern 1: <Type>Count (no selection set) -> COUNT(*)
-        if let Some(type_name) = name.strip_suffix("Count")
+        if let Some(type_name) = field.name.strip_suffix("Count")
             && !type_name.is_empty()
             && field.selection_set.is_none()
         {
-            let var = self.var_gen.next();
-            let alias = field.alias.clone().unwrap_or_else(|| name.clone());
-            let scan = LogicalOperator::NodeScan(NodeScanOp {
-                variable: var,
-                label: Some(capitalize_first(type_name)),
-                input: None,
-            });
-            let agg = LogicalOperator::Aggregate(AggregateOp {
-                group_by: Vec::new(),
-                aggregates: vec![AggregateExpr {
-                    function: AggregateFunction::Count,
-                    expression: None,
-                    expression2: None,
-                    distinct: false,
-                    alias: Some(alias.clone()),
-                    percentile: None,
-                    separator: None,
-                    keep_nulls: false,
-                }],
-                input: Box::new(scan),
-                having: None,
-            });
-            let plan = wrap_return(
-                agg,
-                vec![ReturnItem {
-                    expression: LogicalExpression::Variable(alias.clone()),
-                    alias: Some(alias),
-                }],
-                false,
-            );
-            return Ok(Some(plan));
+            let input = scan(&self.var_gen.next(), &capitalize_first(type_name))?;
+            let count = aggregate(AggregateFunction::Count, None, selected.name());
+            return Ok(Some(aggregate_over(input, vec![count])));
         }
 
         // Pattern 2: <Type>Aggregate { sum_<prop>, avg_<prop>, ... }
-        if let Some(type_name) = name.strip_suffix("Aggregate")
+        if let Some(type_name) = field.name.strip_suffix("Aggregate")
             && !type_name.is_empty()
-            && let Some(selection_set) = &field.selection_set
+            && field.selection_set.is_some()
         {
+            let label = capitalize_first(type_name);
             let var = self.var_gen.next();
-            let scan = LogicalOperator::NodeScan(NodeScanOp {
-                variable: var.clone(),
-                label: Some(capitalize_first(type_name)),
-                input: None,
-            });
-
-            let mut agg_exprs = Vec::new();
-            let mut return_items = Vec::new();
-
-            for selection in &selection_set.selections {
-                if let ast::Selection::Field(sub_field) = selection {
-                    if !graphql_directives_allow(&sub_field.directives) {
-                        continue;
-                    }
-                    let alias = sub_field
-                        .alias
-                        .clone()
-                        .unwrap_or_else(|| sub_field.name.clone());
-
-                    if let Some((func, prop)) =
-                        parse_aggregate_field(&sub_field.name, &sub_field.arguments)
-                    {
-                        let expression = prop.map(|p| LogicalExpression::Property {
-                            variable: var.clone(),
-                            property: p,
-                        });
-                        agg_exprs.push(AggregateExpr {
-                            function: func,
-                            expression,
-                            expression2: None,
-                            distinct: false,
-                            alias: Some(alias.clone()),
-                            percentile: None,
-                            separator: None,
-                            keep_nulls: false,
-                        });
-                        return_items.push(ReturnItem {
-                            expression: LogicalExpression::Variable(alias.clone()),
-                            alias: Some(alias),
-                        });
-                    }
-                }
-            }
-
-            if agg_exprs.is_empty() {
-                return Ok(None);
-            }
-
-            let agg = LogicalOperator::Aggregate(AggregateOp {
-                group_by: Vec::new(),
-                aggregates: agg_exprs,
-                input: Box::new(scan),
-                having: None,
-            });
-            let plan = wrap_return(agg, return_items, false);
-            return Ok(Some(plan));
+            let mut fields = fields.to_vec();
+            fields.retain(|field| parse_aggregate(field.field).is_some());
+            return self.try_translate_aggregates(&fields, scan(&var, &label)?, &var, &label);
         }
 
         Ok(None)
     }
 
-    fn try_translate_aggregate_selection_set(
+    /// One row of aggregates over the rows of `input`, when all of `fields` name one.
+    fn try_translate_aggregates(
         &self,
-        selection_set: &ast::SelectionSet,
+        fields: &[Selected<'d>],
         input: LogicalOperator,
-        current_var: &str,
-    ) -> Result<Option<LogicalOperator>> {
-        let mut agg_exprs: Vec<AggregateExpr> = Vec::new();
-        let mut return_items: Vec<ReturnItem> = Vec::new();
-
-        for selection in &selection_set.selections {
-            if let ast::Selection::Field(field) = selection {
-                if !graphql_directives_allow(&field.directives) {
-                    continue;
-                }
-                let Some((func, prop_name)) = parse_aggregate_field(&field.name, &field.arguments)
-                else {
-                    return Ok(None);
-                };
-
-                let alias = field.alias.clone().unwrap_or_else(|| field.name.clone());
-                let expression = prop_name.map(|p| LogicalExpression::Property {
-                    variable: current_var.to_string(),
-                    property: p,
-                });
-
-                agg_exprs.push(AggregateExpr {
-                    function: func,
-                    expression,
-                    expression2: None,
-                    distinct: false,
-                    alias: Some(alias.clone()),
-                    percentile: None,
-                    separator: None,
-                    keep_nulls: false,
-                });
-                return_items.push(ReturnItem {
-                    expression: LogicalExpression::Variable(alias.clone()),
-                    alias: Some(alias),
-                });
-            } else {
-                return Ok(None);
-            }
-        }
-
-        if agg_exprs.is_empty() {
+        var: &str,
+        label: &str,
+    ) -> Result<Option<(LogicalOperator, Vec<Column>)>> {
+        let functions: Option<Vec<_>> = fields
+            .iter()
+            .map(|field| parse_aggregate(field.field))
+            .collect();
+        let Some(functions) = functions.filter(|functions| !functions.is_empty()) else {
             return Ok(None);
-        }
+        };
+        let (input, conditions) = apply_conditions(fields, input, var, Some(label))?;
+        let aggregates = fields
+            .iter()
+            .zip(functions)
+            .zip(conditions)
+            .map(|((field, (function, property)), condition)| {
+                let value = property.map(|property| LogicalExpression::Property {
+                    variable: var.to_string(),
+                    property,
+                });
+                match (condition, function, value) {
+                    // The rows of the type, counted by a value only they have.
+                    (Some(condition), AggregateFunction::Count, None) => {
+                        let one = LogicalExpression::Literal(1_i64.into());
+                        let value = Some(only_where(Some(condition), one));
+                        aggregate(AggregateFunction::CountNonNull, value, field.name())
+                    }
+                    (condition, function, value) => {
+                        let value = value.map(|value| only_where(condition, value));
+                        aggregate(function, value, field.name())
+                    }
+                }
+            })
+            .collect();
+        Ok(Some(aggregate_over(input, aggregates)))
+    }
 
-        let agg = LogicalOperator::Aggregate(AggregateOp {
-            group_by: Vec::new(),
-            aggregates: agg_exprs,
-            input: Box::new(input),
-            having: None,
-        });
-        Ok(Some(wrap_return(agg, return_items, false)))
+    /// What `selected`, a root field over the nodes `var` with the label `label`, returns
+    /// of them: the `fields` of its selection, or the whole node when it has none.
+    fn translate_selection(
+        &self,
+        selected: &Selected<'d>,
+        fields: &[Selected<'d>],
+        input: LogicalOperator,
+        var: &str,
+        label: &str,
+    ) -> Result<(LogicalOperator, Vec<Column>)> {
+        if selected.selections.is_empty() {
+            let node = LogicalExpression::Variable(var.to_string());
+            return Ok((input, vec![(node, selected.field.alias.clone())]));
+        }
+        if let Some(aggregates) =
+            self.try_translate_aggregates(fields, input.clone(), var, label)?
+        {
+            return Ok(aggregates);
+        }
+        self.translate_fields(fields, input, var, Some(label))
     }
 
     fn extract_special_args<'a>(&self, args: &'a [ast::Argument], var: &str) -> ExtractedArgs<'a> {
@@ -674,7 +653,7 @@ impl GraphQLTranslator {
                         let count = *n as usize;
                         first = Some(CountExpr::Literal(count));
                     }
-                    ast::InputValue::Variable(name) => {
+                    ast::InputValue::Variable(name) if !self.selections.is_null(name) => {
                         first = Some(CountExpr::Parameter(name.clone()));
                     }
                     _ => {}
@@ -686,7 +665,7 @@ impl GraphQLTranslator {
                         let count = *n as usize;
                         skip = Some(CountExpr::Literal(count));
                     }
-                    ast::InputValue::Variable(name) => {
+                    ast::InputValue::Variable(name) if !self.selections.is_null(name) => {
                         skip = Some(CountExpr::Parameter(name.clone()));
                     }
                     _ => {}
@@ -727,130 +706,49 @@ impl GraphQLTranslator {
         }
     }
 
-    fn translate_selection_set(
+    /// The columns `fields` give of the nodes `current_var`, which have the label `label`
+    /// when it is given, and the plan that reads them from `input`.
+    fn translate_fields(
         &self,
-        selection_set: &ast::SelectionSet,
+        fields: &[Selected<'d>],
         input: LogicalOperator,
         current_var: &str,
-    ) -> Result<LogicalOperator> {
-        // Try aggregate selection set first (all fields are aggregate functions)
-        if let Some(plan) =
-            self.try_translate_aggregate_selection_set(selection_set, input.clone(), current_var)?
-        {
-            return Ok(plan);
-        }
-
-        // Collect all return items and build the plan
-        let (plan, return_items) =
-            self.collect_selection_items(selection_set, input, current_var)?;
-
-        // Wrap in Return if we have items
-        if !return_items.is_empty() {
-            Ok(wrap_return(plan, return_items, false))
-        } else {
-            Ok(plan)
-        }
-    }
-
-    /// Collects return items from a selection set without wrapping in Return.
-    /// This allows nested selections to be collected and merged into a single Return.
-    fn collect_selection_items(
-        &self,
-        selection_set: &ast::SelectionSet,
-        input: LogicalOperator,
-        current_var: &str,
-    ) -> Result<(LogicalOperator, Vec<ReturnItem>)> {
-        let mut return_items = Vec::new();
-        let mut plan = input;
-
-        for selection in &selection_set.selections {
-            match selection {
-                ast::Selection::Field(field) => {
-                    // Evaluate @skip / @include directives
-                    if !graphql_directives_allow(&field.directives) {
-                        continue;
-                    }
-
-                    if field.selection_set.is_some() {
-                        // This is a relationship traversal - collect nested items
-                        let (new_plan, nested_items) =
-                            self.translate_nested_field_items(field, plan, current_var)?;
-                        plan = new_plan;
-                        // Add nested items with proper aliasing
-                        for item in nested_items {
-                            let alias = field.alias.clone().unwrap_or(field.name.clone());
-                            let new_alias = if let Some(existing) = &item.alias {
-                                format!("{}_{}", alias, existing)
-                            } else {
-                                alias
-                            };
-                            return_items.push(ReturnItem {
-                                expression: item.expression,
-                                alias: Some(new_alias),
-                            });
-                        }
-                    } else {
-                        // Scalar field - add to return items
-                        let alias = field.alias.clone().unwrap_or(field.name.clone());
-                        return_items.push(ReturnItem {
-                            expression: LogicalExpression::Property {
-                                variable: current_var.to_string(),
-                                property: field.name.clone(),
-                            },
-                            alias: Some(alias),
-                        });
-                    }
-                }
-                ast::Selection::FragmentSpread(spread) => {
-                    // Evaluate @skip / @include directives on the spread
-                    if !graphql_directives_allow(&spread.directives) {
-                        continue;
-                    }
-                    // Resolve fragment and include its fields
-                    if let Some(frag) = self.fragments.get(&spread.name) {
-                        let (new_plan, items) = self.expand_fragment(frag, plan, current_var)?;
-                        plan = new_plan;
-                        return_items.extend(items);
-                    }
-                }
-                ast::Selection::InlineFragment(inline) => {
-                    // Evaluate @skip / @include directives on the inline fragment
-                    if !graphql_directives_allow(&inline.directives) {
-                        continue;
-                    }
-                    // Inline fragment with type condition
-                    if let Some(type_cond) = &inline.type_condition {
-                        // Add type check filter: type_cond IN labels(var)
-                        plan = wrap_filter(
-                            plan,
-                            LogicalExpression::Binary {
-                                left: Box::new(LogicalExpression::Literal(
-                                    grafeo_common::types::Value::String(type_cond.clone().into()),
-                                )),
-                                op: BinaryOp::In,
-                                right: Box::new(LogicalExpression::Labels(current_var.to_string())),
-                            },
-                        );
-                    }
-                    // Process inline fragment's selection set
-                    let (new_plan, items) =
-                        self.process_inline_selections(&inline.selection_set, plan, current_var)?;
-                    plan = new_plan;
-                    return_items.extend(items);
-                }
+        label: Option<&str>,
+    ) -> Result<(LogicalOperator, Vec<Column>)> {
+        let (mut plan, conditions) = apply_conditions(fields, input, current_var, label)?;
+        let mut columns = Vec::new();
+        for (selected, condition) in fields.iter().zip(conditions) {
+            if selected.selections.is_empty() {
+                // Scalar field
+                let property = LogicalExpression::Property {
+                    variable: current_var.to_string(),
+                    property: selected.field.name.clone(),
+                };
+                let name = Some(selected.name().clone());
+                columns.push((only_where(condition, property), name));
+            } else {
+                // Relationship: its columns are named `<field>_<column>`
+                let (new_plan, nested) =
+                    self.translate_relationship(selected, plan, current_var)?;
+                plan = new_plan;
+                columns.extend(nested.into_iter().map(|(expression, name)| {
+                    let name = name.map(|name| format!("{}_{name}", selected.name()));
+                    (expression, name)
+                }));
             }
         }
-
-        Ok((plan, return_items))
+        Ok((plan, columns))
     }
 
-    /// Translates a nested field and returns the plan + return items (not wrapped in Return).
-    fn translate_nested_field_items(
+    /// Follows the relationship `selected` names from `from_var`: the plan, and the
+    /// columns of the nodes it leads to.
+    fn translate_relationship(
         &self,
-        field: &ast::Field,
+        selected: &Selected<'d>,
         input: LogicalOperator,
         from_var: &str,
-    ) -> Result<(LogicalOperator, Vec<ReturnItem>)> {
+    ) -> Result<(LogicalOperator, Vec<Column>)> {
+        let field = selected.field;
         let to_var = self.var_gen.next();
 
         // The field name is the edge type: preserve original case to match how edges are stored
@@ -867,87 +765,90 @@ impl GraphQLTranslator {
             path_alias: None,
             path_mode: PathMode::Walk,
         });
+        // A fragment with a relationship under two names doubles them at each level.
+        check_partial_plan_depth(&mut plan)?;
 
         // Apply argument filters
-        if !field.arguments.is_empty() {
-            let filter = self.translate_arguments(&field.arguments, &to_var)?;
-            plan = wrap_filter(plan, filter);
-        }
+        let filters: Vec<_> = field.arguments.iter().collect();
+        plan = self.filtered(plan, &filters, &to_var)?;
 
-        // Collect nested selection items (without wrapping in Return)
-        let return_items = if let Some(selection_set) = &field.selection_set {
-            let (new_plan, items) = self.collect_selection_items(selection_set, plan, &to_var)?;
-            plan = new_plan;
-            items
-        } else {
-            // No nested selection - return the whole nested node
-            vec![ReturnItem {
-                expression: LogicalExpression::Variable(to_var),
-                alias: None,
-            }]
-        };
-
-        Ok((plan, return_items))
+        let fields = self.selections.select(&selected.selections)?;
+        self.translate_fields(&fields, plan, &to_var, None)
     }
 
-    /// Translates filter arguments to a predicate expression.
-    /// Supports:
+    /// The rows of `plan` whose node `var` meets every one of `arguments`:
     /// - Direct arguments: `name: "Alix"` → `name = "Alix"`
     /// - Where clause: `where: { age_gt: 30 }` → `age > 30`
     /// - Operator suffixes: `_gt`, `_gte`, `_lt`, `_lte`, `_ne`, `_contains`, `_starts_with`, `_ends_with`, `_in`
-    fn translate_filter_arguments(
+    fn filtered(
         &self,
-        args: &[&ast::Argument],
+        plan: LogicalOperator,
+        arguments: &[&ast::Argument],
         var: &str,
-    ) -> Result<LogicalExpression> {
-        let mut predicates = Vec::new();
-
-        for arg in args {
-            // Check for "where" argument with nested object
-            if arg.name == "where" || arg.name == "filter" {
-                if let ast::InputValue::Object(fields) = &arg.value {
-                    for (field_name, value) in fields {
-                        let (property, op) = self.parse_field_operator(field_name);
-                        let prop = LogicalExpression::Property {
-                            variable: var.to_string(),
-                            property,
-                        };
-                        let val = self.input_value_to_expression(value);
-                        predicates.push(LogicalExpression::Binary {
-                            left: Box::new(prop),
-                            op,
-                            right: Box::new(val),
-                        });
-                    }
-                }
-            } else {
-                // Direct argument: name: "Alix" → name = "Alix", age_gt: 30 → age > 30
-                let (property, op) = self.parse_field_operator(&arg.name);
-                let prop = LogicalExpression::Property {
-                    variable: var.to_string(),
-                    property,
-                };
-                let value = self.input_value_to_expression(&arg.value);
-                predicates.push(LogicalExpression::Binary {
-                    left: Box::new(prop),
-                    op,
-                    right: Box::new(value),
-                });
-            }
+    ) -> Result<LogicalOperator> {
+        let mut conditions = Vec::new();
+        for argument in arguments {
+            let entries = self
+                .filter_entries(&argument.name, &argument.value)?
+                .into_iter();
+            conditions.extend(entries.map(|(name, value)| self.condition(var, name, value)));
         }
-
-        self.combine_with_and(predicates)
+        Ok(match LogicalExpression::conjunction(conditions) {
+            Some(filter) => wrap_filter(plan, filter),
+            None => plan,
+        })
     }
 
-    /// Legacy translate_arguments for nested fields (still uses simple equality).
-    fn translate_arguments(&self, args: &[ast::Argument], var: &str) -> Result<LogicalExpression> {
-        let refs: Vec<&ast::Argument> = args.iter().collect();
-        self.translate_filter_arguments(&refs, var)
+    /// The condition `name: value` on the node `var`, whose name may end in an operator.
+    fn condition(&self, var: &str, name: &str, value: &ast::InputValue) -> LogicalExpression {
+        let (property, op) = self.parse_field_operator(name, value);
+        LogicalExpression::Binary {
+            left: Box::new(LogicalExpression::Property {
+                variable: var.to_string(),
+                property: property.to_string(),
+            }),
+            op,
+            right: Box::new(input_value_to_expression(value)),
+        }
     }
 
-    /// Parses a field name with optional operator suffix.
-    /// Returns (property_name, operator).
-    fn parse_field_operator(&self, field: &str) -> (String, BinaryOp) {
+    /// The conditions in the argument `name: value`, each a name and a value: those in the
+    /// object of a `where` or `filter`, or the argument itself. A null `where` has none, also
+    /// from a variable without a value.
+    ///
+    /// # Errors
+    ///
+    /// When a `where` or `filter` is not an object that shows its conditions.
+    fn filter_entries<'a>(
+        &self,
+        name: &'a str,
+        value: &'a ast::InputValue,
+    ) -> Result<Vec<(&'a str, &'a ast::InputValue)>> {
+        match value {
+            value if !is_filter(name) => Ok(vec![(name, value)]),
+            ast::InputValue::Object(fields) => Ok(fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect()),
+            ast::InputValue::Null => Ok(Vec::new()),
+            ast::InputValue::Variable(variable)
+                if matches!(self.selections.variable(variable), None | Some(Value::Null)) =>
+            {
+                Ok(Vec::new())
+            }
+            _ => Err(unsupported(format!(
+                "'{name}' takes an object with the conditions written out, such as \
+                 '{name}: {{age_gt: $age}}'"
+            ))),
+        }
+    }
+
+    /// The property and the operator that a filter named `field` with `value` stands for.
+    fn parse_field_operator<'a>(
+        &self,
+        field: &'a str,
+        value: &ast::InputValue,
+    ) -> (&'a str, BinaryOp) {
         // Check suffixes in order of length (longest first to avoid partial matches)
         let suffixes = [
             ("_starts_with", BinaryOp::StartsWith),
@@ -960,99 +861,239 @@ impl GraphQLTranslator {
             ("_ne", BinaryOp::Ne),
             ("_in", BinaryOp::In),
         ];
-
+        // What is no list has no members: `opt_in: true` names a property.
+        let is_list = |value: &ast::InputValue| match value {
+            ast::InputValue::List(_) => true,
+            ast::InputValue::Variable(name) => matches!(
+                self.selections.variable(name),
+                Some(Value::List(_) | Value::Vector(_))
+            ),
+            _ => false,
+        };
         for (suffix, op) in suffixes {
-            if let Some(property) = field.strip_suffix(suffix) {
-                return (property.to_string(), op);
-            }
-        }
-
-        (field.to_string(), BinaryOp::Eq)
-    }
-
-    /// Converts an `InputValue` to a `LogicalExpression`.
-    ///
-    /// Variable references (`$name`) are translated to `LogicalExpression::Parameter`
-    /// so the executor can substitute the actual value from the parameter map.
-    fn input_value_to_expression(&self, input: &ast::InputValue) -> LogicalExpression {
-        match input {
-            ast::InputValue::Variable(name) => LogicalExpression::Parameter(name.clone()),
-            _ => LogicalExpression::Literal(input.to_value()),
-        }
-    }
-
-    /// Combines predicates with AND.
-    fn combine_with_and(&self, predicates: Vec<LogicalExpression>) -> Result<LogicalExpression> {
-        LogicalExpression::conjunction(predicates)
-            .ok_or_else(|| Error::from(QueryError::new(QueryErrorKind::Semantic, "No predicates")))
-    }
-
-    fn expand_fragment(
-        &self,
-        frag: &ast::FragmentDefinition,
-        input: LogicalOperator,
-        current_var: &str,
-    ) -> Result<(LogicalOperator, Vec<ReturnItem>)> {
-        let mut return_items = Vec::new();
-
-        for selection in &frag.selection_set.selections {
-            if let ast::Selection::Field(field) = selection
-                && field.selection_set.is_none()
-                && graphql_directives_allow(&field.directives)
+            if let Some(property) = field.strip_suffix(suffix)
+                && (op != BinaryOp::In || is_list(value))
             {
-                // Scalar field
-                let alias = field.alias.clone().unwrap_or(field.name.clone());
-                return_items.push(ReturnItem {
-                    expression: LogicalExpression::Property {
-                        variable: current_var.to_string(),
-                        property: field.name.clone(),
-                    },
-                    alias: Some(alias),
-                });
+                return (property, op);
             }
         }
-
-        Ok((input, return_items))
+        (field, BinaryOp::Eq)
     }
+}
 
-    fn process_inline_selections(
-        &self,
-        selection_set: &ast::SelectionSet,
-        input: LogicalOperator,
-        current_var: &str,
-    ) -> Result<(LogicalOperator, Vec<ReturnItem>)> {
-        let mut return_items = Vec::new();
-
-        for selection in &selection_set.selections {
-            if let ast::Selection::Field(field) = selection
-                && field.selection_set.is_none()
-                && graphql_directives_allow(&field.directives)
-            {
-                let alias = field.alias.clone().unwrap_or(field.name.clone());
-                return_items.push(ReturnItem {
-                    expression: LogicalExpression::Property {
-                        variable: current_var.to_string(),
-                        property: field.name.clone(),
-                    },
-                    alias: Some(alias),
-                });
-            }
+/// Whether the node `var` has the id `value`, or else the property `name` with it.
+fn equals(var: &str, name: &str, value: &ast::InputValue) -> LogicalExpression {
+    let left = if name == "id" {
+        LogicalExpression::Id(var.to_string())
+    } else {
+        LogicalExpression::Property {
+            variable: var.to_string(),
+            property: name.to_string(),
         }
-
-        Ok((input, return_items))
+    };
+    LogicalExpression::Binary {
+        left: Box::new(left),
+        op: BinaryOp::Eq,
+        right: Box::new(input_value_to_expression(value)),
     }
+}
 
-    fn get_first_field<'a>(&self, selection_set: &'a ast::SelectionSet) -> Result<&'a ast::Field> {
-        for selection in &selection_set.selections {
-            if let ast::Selection::Field(field) = selection {
-                return Ok(field);
-            }
+/// Converts an `InputValue` to a `LogicalExpression`.
+///
+/// Variable references (`$name`) are translated to `LogicalExpression::Parameter`
+/// so the executor can substitute the actual value from the parameter map, also inside
+/// a list or an object.
+fn input_value_to_expression(input: &ast::InputValue) -> LogicalExpression {
+    match input {
+        ast::InputValue::Variable(name) => LogicalExpression::Parameter(name.clone()),
+        ast::InputValue::List(items) if input.has_variable() => {
+            LogicalExpression::List(items.iter().map(input_value_to_expression).collect())
         }
-        Err(Error::from(QueryError::new(
-            QueryErrorKind::Syntax,
-            "No field found in selection set",
-        )))
+        ast::InputValue::Object(fields) if input.has_variable() => LogicalExpression::Map(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), input_value_to_expression(value)))
+                .collect(),
+        ),
+        _ => LogicalExpression::Literal(input.to_value()),
     }
+}
+
+fn unsupported(message: String) -> Error {
+    Error::from(QueryError::new(QueryErrorKind::Unsupported, message))
+}
+
+/// Whether an argument named `name` holds an object of conditions.
+fn is_filter(name: &str) -> bool {
+    matches!(name, "where" | "filter")
+}
+
+/// The items that return `columns`.
+fn return_items(columns: Vec<Column>) -> Vec<ReturnItem> {
+    columns
+        .into_iter()
+        .map(|(expression, alias)| ReturnItem { expression, alias })
+        .collect()
+}
+
+/// `value` where `condition` holds and null elsewhere; `value` without one.
+fn only_where(condition: Option<LogicalExpression>, value: LogicalExpression) -> LogicalExpression {
+    match condition {
+        Some(condition) => LogicalExpression::Case {
+            operand: None,
+            when_clauses: vec![(condition, value)],
+            else_clause: None,
+        },
+        None => value,
+    }
+}
+
+/// Whether the node `variable` is of all of `types`; `None` when there are none.
+fn has_types(types: &[&str], variable: &str) -> Option<LogicalExpression> {
+    let has_label = |label: String| LogicalExpression::Binary {
+        left: Box::new(LogicalExpression::Literal(label.into())),
+        op: BinaryOp::In,
+        right: Box::new(LogicalExpression::Labels(variable.to_string())),
+    };
+    LogicalExpression::conjunction(types.iter().filter_map(|name| {
+        let mut labels = vec![(*name).to_string()];
+        let capitalized = capitalize_first(name);
+        if capitalized != *name {
+            labels.push(capitalized);
+        }
+        LogicalExpression::disjunction(labels.into_iter().map(has_label))
+    }))
+}
+
+/// Applies the type conditions around `fields` to the nodes `variable`, which have the
+/// label `label` when it is given. A condition leaves out fields, not rows: this returns
+/// the plan and per field the condition its value is null without, `None` for a field
+/// every row has. The plan filters the rows where that loses nothing:
+///
+/// - a relationship's conditions are part of its match, as is having one at all;
+/// - without a relationship, a row in which none of the fields is selected goes.
+///
+/// # Errors
+///
+/// When one relationship stands under different conditions.
+fn apply_conditions(
+    fields: &[Selected<'_>],
+    input: LogicalOperator,
+    variable: &str,
+    label: Option<&str>,
+) -> Result<(LogicalOperator, Vec<Option<LogicalExpression>>)> {
+    /// The entries of `conditions`, each without the types that hold anyway, once.
+    fn open<'d>(
+        conditions: &[Conditions<'d>],
+        label: Option<&str>,
+        held: &HashSet<&'d str>,
+    ) -> Vec<Vec<&'d str>> {
+        let holds =
+            |name: &str| held.contains(name) || label.is_some_and(|label| is_type(name, label));
+        let mut seen = HashSet::new();
+        conditions
+            .iter()
+            .map(|types| types.iter().copied().filter(|name| !holds(name)).collect())
+            .filter(|types: &Vec<_>| seen.insert(types.clone()))
+            .collect()
+    }
+
+    let mut held = HashSet::new();
+    let mut filters = Vec::new();
+    let mut has_relationship = false;
+    for relationship in fields.iter().filter(|field| !field.selections.is_empty()) {
+        has_relationship = true;
+        let [types] = &open(&relationship.conditions, label, &HashSet::new())[..] else {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Unsupported,
+                format!(
+                    "'{}' is selected under different type conditions, which is not supported for \
+                     a relationship: give each its own alias",
+                    relationship.name()
+                ),
+            )));
+        };
+        let types: Vec<_> = types
+            .iter()
+            .copied()
+            .filter(|name| held.insert(*name))
+            .collect();
+        filters.extend(has_types(&types, variable));
+    }
+    if !has_relationship {
+        let mut seen = HashSet::new();
+        let each: Vec<Vec<&str>> = fields
+            .iter()
+            .flat_map(|field| open(&field.conditions, label, &held))
+            .filter(|types| seen.insert(types.clone()))
+            .collect();
+        if let [types] = &each[..] {
+            filters.extend(has_types(types, variable));
+            held.extend(types);
+        } else if !each.iter().any(Vec::is_empty) {
+            let each = each.iter().filter_map(|types| has_types(types, variable));
+            filters.extend(LogicalExpression::disjunction(each));
+        }
+    }
+
+    let conditions = fields
+        .iter()
+        .map(|field| {
+            let each = open(&field.conditions, label, &held);
+            if each.iter().any(Vec::is_empty) {
+                return None;
+            }
+            let each = each.iter().filter_map(|types| has_types(types, variable));
+            LogicalExpression::disjunction(each)
+        })
+        .collect();
+    let plan = match LogicalExpression::conjunction(filters) {
+        Some(filter) => wrap_filter(input, filter),
+        None => input,
+    };
+    Ok((plan, conditions))
+}
+
+/// `function` of `value` under the name `name`.
+fn aggregate(
+    function: AggregateFunction,
+    value: Option<LogicalExpression>,
+    name: &str,
+) -> AggregateExpr {
+    AggregateExpr {
+        function,
+        expression: value,
+        expression2: None,
+        distinct: false,
+        alias: Some(name.to_string()),
+        percentile: None,
+        separator: None,
+        keep_nulls: false,
+    }
+}
+
+/// One row with `aggregates` over all rows of `input`, and its columns.
+fn aggregate_over(
+    input: LogicalOperator,
+    aggregates: Vec<AggregateExpr>,
+) -> (LogicalOperator, Vec<Column>) {
+    let columns = aggregates
+        .iter()
+        .filter_map(|aggregate| aggregate.alias.clone())
+        .map(|name| (LogicalExpression::Variable(name.clone()), Some(name)))
+        .collect();
+    let plan = LogicalOperator::Aggregate(AggregateOp {
+        group_by: Vec::new(),
+        aggregates,
+        input: Box::new(input),
+        having: None,
+    });
+    (plan, columns)
+}
+
+/// The aggregate `field` names, with the property it is over.
+fn parse_aggregate(field: &ast::Field) -> Option<(AggregateFunction, Option<String>)> {
+    parse_aggregate_field(&field.name, &field.arguments)
 }
 
 fn parse_aggregate_field(
@@ -1801,25 +1842,7 @@ mod tests {
 
     #[test]
     fn test_inline_fragment_type_condition() {
-        let query = r#"
-            query {
-                person {
-                    ... on Person {
-                        name
-                    }
-                }
-            }
-        "#;
-        let result = translate(query);
-        assert!(
-            result.is_ok(),
-            "Inline fragment translation failed: {:?}",
-            result.err()
-        );
-        let plan = result.unwrap();
-
-        // The inline fragment with a type condition should produce a Filter
-        // with a BinaryOp::In checking the type against labels.
+        // A Filter with a BinaryOp::In that checks the type against the labels.
         fn find_in_filter(op: &LogicalOperator) -> bool {
             match op {
                 LogicalOperator::Filter(f) => {
@@ -1836,10 +1859,10 @@ mod tests {
                 _ => false,
             }
         }
-        assert!(
-            find_in_filter(&plan.root),
-            "Expected Filter with In operator for inline fragment type condition"
-        );
+        let filters = |query: &str| find_in_filter(&translate(query).unwrap().root);
+        assert!(filters("{ person { ... on Employee { name } } }"));
+        // Every row scanned has this label.
+        assert!(!filters("{ person { ... on Person { name } } }"));
     }
 
     // === EXPLAIN/PROFILE tests ===

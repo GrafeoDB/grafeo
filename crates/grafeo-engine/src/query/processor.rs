@@ -381,7 +381,7 @@ impl QueryProcessor {
         let start_time = grafeo_common::clock::Instant::now();
 
         // 1. Parse and translate to logical plan
-        let mut logical_plan = self.translate_lpg(query, language)?;
+        let mut logical_plan = self.translate_lpg(query, language, params)?;
 
         // 2. Substitute parameters if provided (merge defaults from the plan first)
         let has_defaults = !logical_plan.default_params.is_empty();
@@ -556,8 +556,17 @@ impl QueryProcessor {
             .map(Some)
     }
 
-    /// Translates an LPG query to a logical plan.
-    fn translate_lpg(&self, query: &str, language: QueryLanguage) -> Result<LogicalPlan> {
+    /// Translates an LPG query to a logical plan; `params` decide the
+    /// directives of a GraphQL query.
+    fn translate_lpg(
+        &self,
+        query: &str,
+        language: QueryLanguage,
+        params: Option<&QueryParams>,
+    ) -> Result<LogicalPlan> {
+        // Only GraphQL takes them here.
+        #[cfg(not(feature = "graphql"))]
+        let _ = params;
         let _span = grafeo_debug_span!("grafeo::query::parse", ?language);
         match language {
             #[cfg(feature = "gql")]
@@ -578,7 +587,11 @@ impl QueryProcessor {
             #[cfg(feature = "graphql")]
             QueryLanguage::GraphQL => {
                 use crate::query::translators::graphql;
-                graphql::translate(query, &ParseLimits::default())
+                graphql::translate_with_params(
+                    query,
+                    params.unwrap_or(&QueryParams::new()),
+                    &ParseLimits::default(),
+                )
             }
             #[cfg(feature = "sql-pgq")]
             QueryLanguage::SqlPgq => {
@@ -752,15 +765,15 @@ impl QueryProcessor {
     }
 
     /// Translates an RDF query to a logical plan; a SPARQL query binds
-    /// `params` as its initial bindings.
+    /// `params` as its initial bindings, and they decide the directives of a GraphQL one.
     fn translate_rdf(
         &self,
         query: &str,
         language: QueryLanguage,
         params: Option<&std::collections::HashMap<String, Value>>,
     ) -> Result<LogicalPlan> {
-        // Only SPARQL takes them here.
-        #[cfg(not(feature = "sparql"))]
+        // Only SPARQL and GraphQL take them here.
+        #[cfg(not(any(feature = "sparql", all(feature = "graphql", feature = "triple-store"))))]
         let _ = params;
         match language {
             #[cfg(feature = "sparql")]
@@ -783,7 +796,12 @@ impl QueryProcessor {
                     grafeo_core::graph::rdf::LatestUse::Test,
                 );
                 let names = graphql_rdf::StoreNames::new(store, &view);
-                graphql_rdf::translate(query, &names, &ParseLimits::default())
+                graphql_rdf::translate_with_params(
+                    query,
+                    &names,
+                    params.unwrap_or(&QueryParams::new()),
+                    &ParseLimits::default(),
+                )
             }
             // Only a build with a property graph language has other ones.
             #[cfg(lpg_language)]
@@ -1861,7 +1879,9 @@ mod tests {
         );
 
         // Planned now, run after A's index is gone.
-        let logical = processor.translate_lpg(query, QueryLanguage::Gql).unwrap();
+        let logical = processor
+            .translate_lpg(query, QueryLanguage::Gql, None)
+            .unwrap();
         Binder::new().bind(&logical).unwrap();
         let optimized = Optimizer::from_graph_store(&*store)
             .optimize(logical)

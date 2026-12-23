@@ -5352,8 +5352,11 @@ impl SessionInner {
         let start_time = Instant::now();
 
         // Parse and translate the query to a logical plan
-        let mut logical_plan =
-            self.translated(graphql::translate(query, &self.plan_options.parse_limits)?)?;
+        let mut logical_plan = self.translated(graphql::translate_with_params(
+            query,
+            &params,
+            &self.plan_options.parse_limits,
+        )?)?;
 
         // Merge default params with caller-supplied params
         if !logical_plan.default_params.is_empty() {
@@ -6395,7 +6398,13 @@ impl SessionInner {
     /// plan does not show. Such a statement is checked and runs as a write
     /// (in a transaction, see [`with_auto_commit`](Self::with_auto_commit)),
     /// so its writes are recorded, logged and undone like any other.
-    #[cfg(query_language)]
+    #[cfg(any(
+        feature = "gql",
+        feature = "cypher",
+        feature = "gremlin",
+        feature = "sql-pgq",
+        feature = "sparql"
+    ))]
     fn plan_writes(&self, root: &crate::query::plan::LogicalOperator) -> bool {
         root.has_mutations() || self.procedure_writes(root, 0).any
     }
@@ -6411,20 +6420,34 @@ impl SessionInner {
         self.procedure_writes(root, 0)
     }
 
+    /// Whether running `plan` writes (see [`plan_writes`](Self::plan_writes)): `EXPLAIN`
+    /// shows the plan and runs nothing. A GraphQL operation's kind answers instead.
+    #[cfg(any(
+        feature = "gql",
+        feature = "cypher",
+        feature = "gremlin",
+        feature = "sql-pgq",
+        feature = "sparql"
+    ))]
+    fn plan_runs_writes(&self, plan: &crate::query::plan::LogicalPlan) -> bool {
+        !plan.explain && self.plan_writes(&plan.root)
+    }
+
     #[cfg(query_language)]
     pub(crate) fn statement_writes(&self, query: &str, language: &str) -> Result<bool> {
-        let plan: crate::query::plan::LogicalPlan = match language {
+        let limits = &self.plan_options.parse_limits;
+        Ok(match language {
             #[cfg(feature = "gql")]
             "gql" => {
                 use crate::query::translators::gql::{GqlTranslationResult as Gql, translate_full};
-                match translate_full(query, &self.plan_options.parse_limits)? {
+                match translate_full(query, limits)? {
                     Gql::SessionCommand(command) => {
                         return Ok(Self::session_command_writes(&command));
                     }
                     Gql::SchemaCommand(command) => {
                         return Ok(Self::schema_command_writes(&command));
                     }
-                    Gql::Plan(plan) => plan,
+                    Gql::Plan(plan) => self.plan_runs_writes(&plan),
                 }
             }
             #[cfg(feature = "cypher")]
@@ -6432,8 +6455,8 @@ impl SessionInner {
                 use crate::query::translators::cypher::{
                     CypherTranslationResult as Cypher, translate_full,
                 };
-                match translate_full(query, &self.plan_options.parse_limits)? {
-                    Cypher::Plan(plan) => plan,
+                match translate_full(query, limits)? {
+                    Cypher::Plan(plan) => self.plan_runs_writes(&plan),
                     Cypher::SchemaCommand(command) => {
                         return Ok(Self::schema_command_writes(&command));
                     }
@@ -6445,38 +6468,24 @@ impl SessionInner {
                 }
             }
             #[cfg(feature = "gremlin")]
-            "gremlin" => crate::query::translators::gremlin::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "gremlin" => self.plan_runs_writes(&crate::query::translators::gremlin::translate(
+                query, limits,
+            )?),
+            // Its kind says so. Translating it takes the values of its parameters.
             #[cfg(feature = "graphql")]
-            "graphql" => crate::query::translators::graphql::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "graphql" => crate::query::translators::graphql_selections::writes(query, limits)?,
             #[cfg(all(feature = "graphql", feature = "triple-store"))]
-            // Whether it writes, which no name changes.
-            "graphql-rdf" => crate::query::translators::graphql_rdf::translate(
-                query,
-                &crate::query::translators::graphql_rdf::Namespace(
-                    crate::query::translators::graphql_rdf::DEFAULT_NAMESPACE,
-                ),
-                &self.plan_options.parse_limits,
-            )?,
+            "graphql-rdf" => crate::query::translators::graphql_selections::writes(query, limits)?,
             #[cfg(feature = "sql-pgq")]
-            "sql" | "sql-pgq" => crate::query::translators::sql_pgq::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "sql" | "sql-pgq" => self.plan_runs_writes(
+                &crate::query::translators::sql_pgq::translate(query, limits)?,
+            ),
             #[cfg(all(feature = "sparql", feature = "triple-store"))]
-            "sparql" => crate::query::translators::sparql::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "sparql" => self.plan_runs_writes(&crate::query::translators::sparql::translate(
+                query, limits,
+            )?),
             other => return Err(Self::unknown_language(other)),
-        };
-        // EXPLAIN shows the plan and runs nothing.
-        Ok(!plan.explain && self.plan_writes(&plan.root))
+        })
     }
 
     /// Whether a schema statement changes the catalog: every one but the SHOW

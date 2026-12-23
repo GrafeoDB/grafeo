@@ -4,7 +4,7 @@ All notable changes to Grafeo, for future reference (and enjoyment).
 
 ## [0.6.5] - Unreleased
 
-Performance release: range filters on number properties run faster, and Cypher reads more of the openCypher forms of a temporal value. A `CAST` of text that gives no date, time, datetime or duration now fails, where it gave null, and so does a GQL literal such as `DATE '2024-13-01'`, which became a string.
+Performance release: range filters on number properties run faster, and Cypher reads more of the openCypher forms of a temporal value. A `CAST` of text that gives no date, time, datetime or duration now fails, where it gave null, and so does a GQL literal such as `DATE '2024-13-01'`, which became a string. GraphQL queries with fragments, type conditions or several root fields can return other columns and rows.
 
 ### Added
 
@@ -16,6 +16,9 @@ Performance release: range filters on number properties run faster, and Cypher r
 
 - **A `CAST` of text that gives no date, time or datetime raises `22007`** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)), and one that gives no duration `22G0H`, where it gave null; in SQL/PGQ a field out of range (`CAST('2024-13-01' AS DATE)`) raises `22008`. `toDate(...)` and the other functions still give null.
 - **A temporal literal whose text gives no value fails the statement**: in GQL and in the graph pattern of SQL/PGQ, `DATE '2024-13-01'` or `ZONED TIME '14:30:00'` (no offset) raises `42000` and `DURATION '1 day'` `22G0H` before anything runs, where the text became a string. A property such a literal set before stays a string: find one with `WHERE n.at IS TYPED STRING`.
+- **GraphQL refuses fragments and directives it cannot follow**: a spread of a fragment that is not defined, two different fragments of one name, a root fragment on another type than `Query` or `Mutation`, `@skip` or `@include` without a boolean, and one relationship under different type conditions fail, where part of the query was dropped or ignored. So do fragments nested past 128 levels, and a query longer than `max_query_length` once its fragments, its type conditions and the columns its root fields get from each other are written out.
+- **A GraphQL mutation with several fields is refused** (`GRAFEO-Q004`): it ran the first and dropped the rest. Send one mutation per field, in one transaction if they belong together.
+- **GraphQL refuses arguments that were ignored** (`GRAFEO-Q004`): `deletePerson(name: "Gus", first: 1)` deleted every Gus. A limit, an order or an operator (`age_gt: 30`) beside another argument of a delete, `where: {...}` in an update, and an object in a variable for `where` or `orderBy` now fail; write comparisons for a delete in `where: {...}`.
 
 ### Performance
 
@@ -31,7 +34,8 @@ Performance release: range filters on number properties run faster, and Cypher r
 - **A `LET` may be long**: definitions that do not read one another no longer count one by one toward the plan depth limit of 128.
 - **The item and the position of a `FOR` need two names**: `FOR x IN xs WITH ORDINALITY x` is a syntax error (ISO/IEC 39075 14.8), where `x` was the position.
 - **Cypher's `LOAD CSV` keeps the clauses before it**: a `CREATE`, `SET` or `DELETE` before it did nothing, without an error, and the rows of a `MATCH` or `UNWIND` were dropped. The file's rows now join each row before them, as with GQL's `LOAD DATA`, and `LOAD CSV` may stand in a `CALL { }` body, where it was a syntax error.
-- **A statement of thousands of clauses or patterns no longer ends the process**: 3,000 `MERGE` or `OPTIONAL MATCH` clauses, or 1,500 `UNWIND` before a `CREATE`, give the plan depth error in Cypher, and so do as many clauses in the body of a GQL `EXISTS` or `COUNT`. The same holds for 3,000 `OPTIONAL MATCH` in a SQL/PGQ `GRAPH_TABLE`, and for 3,000 patterns or hops in one `OPTIONAL MATCH`, one side of a GQL path union, one Cypher pattern comprehension or a subquery in the `WHERE` of an `OPTIONAL MATCH`.
+- **A long chain of clauses or hops no longer ends the process**: 3,000 `MERGE` or `OPTIONAL MATCH` clauses, or 1,500 `UNWIND` before a `CREATE`, give the plan depth error in Cypher, and so do as many clauses in the body of a GQL `EXISTS` or `COUNT`. The same holds for 3,000 `OPTIONAL MATCH` in a SQL/PGQ `GRAPH_TABLE`, and for 3,000 patterns or hops in one `OPTIONAL MATCH`, one side of a GQL path union, one Cypher pattern comprehension or a subquery in the `WHERE` of an `OPTIONAL MATCH`, and for as many steps such as `out()` in the traversal inside a Gremlin `where()`, `not()`, `and()`, `or()` or `choose()`.
+- **Thousands of conditions beside an `EXISTS` run**: a filter with about 8,000 conditions and one `EXISTS` overflowed the stack, in GQL and Cypher.
 - **`localdatetime` and `localtime` keep the local fields of a value with an offset** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): both, and `CAST` to `LOCALDATETIME` and `LOCALTIME`, give 12:00 for 12:00+01:00, where `localdatetime` gave 11:00 and `localtime` kept the offset.
 - **A duration map keeps its fractions and its milliseconds** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): `duration({days: 1.5})` is `P1DT12H`, where the fraction was cut and `milliseconds` and `microseconds` were ignored. A duration that does not fit raises `22003`.
 - **An offset is written with its seconds**: a time or datetime at `+02:05:59` was written with `+02:05`. In Python such a value comes back as `grafeo.Time` or `grafeo.ZonedDateTime`, which passes back unchanged.
@@ -40,6 +44,19 @@ Performance release: range filters on number properties run faster, and Cypher r
 - **The CLI's npm platform packages say Apache-2.0**: `@grafeo-db/cli-linux-x64` and the other four named AGPL-3.0-or-later as their licence in every version up to 0.6.4, while Grafeo and `@grafeo-db/cli` are Apache-2.0.
 - **The packages carry the notice for Unicode's data**: every package and archive with a compiled Grafeo now ships `NOTICE` and `LICENSE-UNICODE`, for the Unicode tables `normalize()` uses.
 - **The packages carry the licences of the crates in them**: every package and archive with a compiled Grafeo now ships `LICENSE-THIRD-PARTY`, with the licence and notice texts of the Rust crates and the standard library it is built from. Up to 0.6.4 these texts were missing.
+- **GraphQL fragments hold relationships, aggregates and other fragments**: `fragment F on Person { name knows { name } }` gives what its fields give in place, where only its plain fields were read and the rest was dropped without an error. Such a query now follows its relationships, so its columns and rows change.
+- **A GraphQL fragment that includes itself is an error**: it ended the process, directly or through another fragment.
+- **A GraphQL type condition leaves out fields, not rows**: `{ person { name ... on Employee { dept } } }` returns every person, with a null `dept` for the others, where it returned employees only. A named fragment now checks its type too, so it shows no `dept` of others, and one on a label no node has returns no rows; over RDF a condition still filters the rows.
+- **`@skip` and `@include` read variables, and count on root fields and mutations**: `name @skip(if: $brief)` takes the parameter or its declared default, and `createCity(name: "Prague") @skip(if: true)` writes nothing. Both were ignored there.
+- **A GraphQL delete follows all of its arguments**: `deletePerson(name: "Gus", age: 25)` deleted every Gus, whatever the age. `where` filters as in a query, so `deletePerson(where: {age_gt: 30})` now deletes, where it deleted nobody.
+- **A variable filters in a GraphQL delete or update**: `deletePerson(name: $name)` matched nobody. Without a value for the variable the mutation fails and writes nothing.
+- **GraphQL writes objects, and variables in lists and objects**: `createPerson(tags: ["new", $tag], address: {city: "Prague"})` stored a null in the list and no `address`, and `name_in: ["Alix", $name]` missed the second name.
+- **GraphQL counts follow their filters**: `personCount(name: "Gus")` and `personAggregate(name: "Gus") { count }` counted every person. `person(orderBy: {name: ASC}) { _count }` no longer fails with an internal error.
+- **`opt_in: true` filters on the property in GraphQL**: a name that ends in `_in` is an operator only when its value is a list, so `{ person(opt_in: true) { name } }` finds its people.
+- **A null limit in a variable is no limit in GraphQL**: `person(first: $n)` with a null `$n` gives every person, where it failed. A null `where` counts as none too.
+- **A GraphQL field given twice is one field**: `{ person { knows { name } knows { age } } }` follows the relationship once, where it paired every match with every match, and a repeated `name` no longer fails as a duplicate column.
+- **Several GraphQL root fields line up by column name**: `{ person { name } person { age } }` returns `name` and `age`, null where a root field has no such column, where the ages stood under `name`.
+- **A GraphQL root field over RDF without selections is one column**: `{ a: person(name: "Gus") }` gives the subject as `a`, where the argument added a column with its value and the alias was dropped.
 
 ## [0.6.4] - 2026-12-20
 

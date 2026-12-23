@@ -1,0 +1,165 @@
+# GraphQL selections on LPG data
+#
+# Covers: fragments with relationships and other fragments, a fragment that
+# includes itself or is not defined, equal fields, type conditions, directives
+# with variables and on root fields and mutations, root fields with different
+# columns, and a mutation with several fields.
+
+meta:
+  language: graphql
+  model: lpg
+  section: selections
+  title: GraphQL selections on LPG data
+  dataset: social_network
+
+tests:
+
+  # ---------------------------------------------------------------------------
+  # Fragments
+  # ---------------------------------------------------------------------------
+
+  - name: a_fragment_with_a_relationship
+    query: |
+      { person { ...F } }
+      fragment F on Person { name knows { name } }
+    expect:
+      columns: [name, knows_name]
+      rows:
+        - [Alix, Gus]
+        - [Gus, Vincent]
+
+  - name: a_fragment_in_a_fragment
+    query: |
+      { person { ...F } }
+      fragment F on Person { name ...G }
+      fragment G on Person { age }
+    expect:
+      columns: [name, age]
+      rows:
+        - [Alix, 30]
+        - [Gus, 25]
+        - [Vincent, 35]
+
+  - name: a_fragment_at_the_root
+    query: |
+      { ...Q }
+      fragment Q on Query { company { name } }
+    expect:
+      rows:
+        - [Grafeo OSS]
+
+  - name: a_fragment_of_aggregates
+    query: |
+      { person { ...F } }
+      fragment F on Person { _count }
+    expect:
+      rows:
+        - [3]
+
+  - name: a_fragment_that_includes_itself
+    query: |
+      { person { ...F } }
+      fragment F on Person { name ...G }
+      fragment G on Person { ...F }
+    expect:
+      error: "fragment 'F' includes itself"
+
+  - name: a_fragment_that_is_not_defined
+    query: "{ person { name ...Missing } }"
+    expect:
+      error: "fragment 'Missing' is not defined"
+
+  # ---------------------------------------------------------------------------
+  # Equal fields are one
+  # ---------------------------------------------------------------------------
+
+  - name: a_field_and_a_fragment_with_it
+    query: |
+      { company { name ...F } }
+      fragment F on Company { name founded }
+    expect:
+      columns: [name, founded]
+      rows:
+        - [Grafeo OSS, 2025]
+
+  - name: a_relationship_given_twice
+    query: "{ person { knows { name } knows { age } } }"
+    expect:
+      columns: [knows_name, knows_age]
+      rows:
+        - [Gus, 25]
+        - [Vincent, 35]
+
+  # ---------------------------------------------------------------------------
+  # Type conditions
+  # ---------------------------------------------------------------------------
+
+  - name: a_type_condition_leaves_out_a_field
+    query: "{ person { name ... on Employee { age } } }"
+    expect:
+      columns: [name, age]
+      rows:
+        - [Alix, null]
+        - [Gus, null]
+        - [Vincent, null]
+
+  - name: a_row_without_a_selected_field_is_left_out
+    query: "{ person { ... on Employee { name } } }"
+    expect:
+      empty: true
+
+  # ---------------------------------------------------------------------------
+  # Directives
+  # ---------------------------------------------------------------------------
+
+  - name: skip_reads_its_variable
+    query: "query($s: Boolean!) { company { name founded @skip(if: $s) } }"
+    params:
+      s: true
+    expect:
+      columns: [name]
+      rows:
+        - [Grafeo OSS]
+
+  - name: include_reads_the_default_of_its_variable
+    query: "query($i: Boolean = false) { company { name founded @include(if: $i) } }"
+    expect:
+      columns: [name]
+      rows:
+        - [Grafeo OSS]
+
+  - name: a_directive_without_a_value
+    query: "query($s: Boolean) { company { name founded @skip(if: $s) } }"
+    expect:
+      error: "@skip needs true or false"
+
+  - name: a_root_field_is_skipped
+    query: "{ person @skip(if: true) { name } company { name } }"
+    expect:
+      rows:
+        - [Grafeo OSS]
+
+  - name: a_skipped_mutation_writes_nothing
+    statements:
+      - "mutation { deletePerson(name: \"Gus\") @skip(if: true) }"
+      - "{ personCount }"
+    expect:
+      rows:
+        - [3]
+
+  # ---------------------------------------------------------------------------
+  # Root fields
+  # ---------------------------------------------------------------------------
+
+  - name: root_fields_line_up_by_name
+    query: "{ company { name } company { founded } }"
+    expect:
+      columns: [name, founded]
+      rows:
+        - [Grafeo OSS, null]
+        - [null, 2025]
+
+  - name: a_mutation_with_two_fields
+    query: "mutation { createPerson(name: \"Mia\") { name } createPerson(name: \"Jules\") { name } }"
+    expect:
+      error: "a mutation with several fields"

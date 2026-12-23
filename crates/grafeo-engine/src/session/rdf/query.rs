@@ -101,9 +101,10 @@ impl SessionInner {
 
         // One view for the names and the run (see `execute_graphql_rdf_untimed`)
         self.with_rdf_view(|view| {
-            let mut logical_plan = self.translated(graphql_rdf::translate(
+            let mut logical_plan = self.translated(graphql_rdf::translate_with_params(
                 query,
                 &graphql_rdf::StoreNames::new(&self.rdf_store, view),
+                &params,
                 &self.plan_options.parse_limits,
             )?)?;
             grafeo_common::testing::commit_hook::run_after_graphql_names();

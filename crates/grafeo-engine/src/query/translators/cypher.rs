@@ -12,6 +12,7 @@ use super::common::{
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use crate::query::functions::resolve_call;
+use crate::query::limits::DepthBound;
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
@@ -112,6 +113,8 @@ struct CypherTranslator {
     /// the graph: a CREATE right after it, reading nothing either, joins its
     /// operator (see [`CypherTranslator::translate_create_clause`]).
     after_create: Cell<bool>,
+    /// At most how many levels the plan of the clause just translated nests.
+    plan_depth: Cell<DepthBound>,
     /// Whether the clauses of a `FOREACH` are being translated (see
     /// [`CypherTranslator::write_clause`]).
     in_foreach: Cell<bool>,
@@ -159,6 +162,7 @@ impl CypherTranslator {
             sort_scope: RefCell::new(None),
             with_columns: RefCell::new(None),
             after_create: Cell::new(false),
+            plan_depth: Cell::new(DepthBound::UNKNOWN),
             in_foreach: Cell::new(false),
             call_imports: CallImports::default(),
         }
@@ -283,15 +287,19 @@ impl CypherTranslator {
         // (a CALL subquery whose body ends with a RETURN among them) clears it.
         let sort_scope = self.sort_scope.take();
         let after_create = self.after_create.take();
+        // Not known while a subquery or a body in this clause is translated.
+        let depth = self.plan_depth.replace(DepthBound::UNKNOWN);
         // A clause may walk the plan below it recursively (the variables it
         // binds): stop before that is too deep. A CREATE that joins the one
         // before makes the plan no deeper, and a check for each of thousands
         // would read every value created so far; one that does not join it is
         // checked in `translate_create_clause`.
         let may_join = after_create && matches!(clause, ast::Clause::Create(_));
-        if !may_join && let Some(input) = &mut input {
-            crate::query::limits::check_partial_plan_depth(input)?;
-        }
+        let mut depth = match &mut input {
+            Some(input) if !may_join => depth.check(input)?,
+            Some(_) => depth,
+            None => DepthBound::default(),
+        };
         // After a WITH whose WHERE read variables it leaves out, a clause
         // other than ORDER BY, SKIP and LIMIT sees only the WITH's columns.
         let input = match (clause, input) {
@@ -299,7 +307,13 @@ impl CypherTranslator {
                 input
             }
             (_, Some(input)) => match self.with_columns.take() {
-                Some(columns) => Some(project_columns(input, columns)),
+                Some(columns) => {
+                    depth = depth.after(Some(DepthBound {
+                        operators: 1,
+                        expression: 1,
+                    }));
+                    Some(project_columns(input, columns))
+                }
                 None => Some(input),
             },
             (_, None) => None,
@@ -349,7 +363,11 @@ impl CypherTranslator {
             clause,
             ast::Clause::Create(create_clause) if !create_reads_graph(create_clause)
         ));
-        plan
+        let plan = plan?;
+        let depth = depth.after(levels_added(clause));
+        debug_assert!(depth.holds(&plan), "{depth:?} is too low for {clause:?}");
+        self.plan_depth.set(depth);
+        Ok(plan)
     }
 
     /// The rows of the file join every incoming row, whose variables stay in
@@ -536,6 +554,7 @@ impl CypherTranslator {
         let enclosing = self.call_scope.replace(outer_names.cloned());
         let enclosing_with = self.with_columns.take();
         let imports = call_imports(&shared_variables, outer_names);
+        self.plan_depth.set(DepthBound::UNKNOWN);
         let translated = self.call_imports.within(imports, || {
             let mut translated = Ok(inner_plan);
             for clause in clauses_iter {
@@ -679,6 +698,7 @@ impl CypherTranslator {
         let enclosing_with = self.with_columns.take();
         let enclosing_foreach = self.in_foreach.replace(true);
         let mut body = Ok(unwind);
+        self.plan_depth.set(DepthBound::UNKNOWN);
         for clause in &foreach.clauses {
             body = body.and_then(|plan| self.translate_clause(clause, Some(plan)));
         }
@@ -4342,6 +4362,200 @@ fn check_created_names(
     Ok(())
 }
 
+/// At most how many levels `clause` adds to the plan before it, by the
+/// operators its translation puts there, or `None` when that takes a measure
+/// of the plan: for a clause with a subquery or a comprehension, and for each
+/// kind not named here. It only has to be no less than what the
+/// clause adds, which a debug build asserts after each clause. Not inlined:
+/// `translate_clause` recurses through CALL and FOREACH bodies.
+#[inline(never)]
+fn levels_added(clause: &ast::Clause) -> Option<DepthBound> {
+    let bound = |operators, expression| {
+        Some(DepthBound {
+            operators,
+            expression,
+        })
+    };
+    let items_levels =
+        |items: &[ast::ProjectionItem]| deepest(items.iter().map(|item| &item.expression));
+    // The aggregation under the projection, and in the body of a CALL a join
+    // with the imports above each.
+    let aggregation = |items: &[ast::ProjectionItem]| {
+        let aggregates = items
+            .iter()
+            .any(|item| contains_aggregate(&item.expression));
+        if aggregates { 3 } else { 0 }
+    };
+    match clause {
+        ast::Clause::Match(clause) => match_levels(clause),
+        // The join, whose condition takes the parts of the filters below it
+        // that read earlier rows. Parts of an AND joined again, balanced, may
+        // nest deeper than it did, but no deeper than twice; those of several
+        // filters no more than by one level each.
+        ast::Clause::OptionalMatch(clause) => match_levels(clause).map(|depth| DepthBound {
+            operators: depth.operators + 1,
+            expression: 2 * depth.expression,
+        }),
+        // After an OPTIONAL MATCH its conditions join those of the join, which
+        // nest deeper by it: no more than by its own levels.
+        ast::Clause::Where(clause) => {
+            let levels = expression_levels(&clause.predicate)?;
+            bound(levels + 1, levels + 1)
+        }
+        ast::Clause::Unwind(unwind) => bound(1, expression_levels(&unwind.expression)?),
+        ast::Clause::With(with) => {
+            // The filter, and with DISTINCT a projection to the columns of
+            // the WITH.
+            let (filter, predicate) = match &with.where_clause {
+                Some(clause) => (1, expression_levels(&clause.predicate)?),
+                None => (0, 0),
+            };
+            let distinct = if with.distinct { 1 + filter } else { 0 };
+            bound(
+                1 + aggregation(&with.items) + filter + distinct,
+                items_levels(&with.items)?.max(predicate),
+            )
+        }
+        ast::Clause::Return(ret) => match &ret.items {
+            ast::ReturnItems::All => bound(1, 1),
+            ast::ReturnItems::AllAnd(items) | ast::ReturnItems::Explicit(items) => {
+                bound(2 + aggregation(items), items_levels(items)?.max(1))
+            }
+        },
+        // The sort, and a projection that drops what only the keys read.
+        ast::Clause::OrderBy(order_by) => bound(
+            2,
+            deepest(order_by.items.iter().map(|item| &item.expression))?,
+        ),
+        ast::Clause::Skip(_) | ast::Clause::Limit(_) => bound(1, 0),
+        ast::Clause::Merge(merge) => {
+            // One operator for a node alone that sets its own properties; any
+            // other MERGE is a subquery of two branches.
+            let ast::Pattern::Node(node) = &merge.pattern else {
+                return None;
+            };
+            let sets = [&merge.on_create, &merge.on_match].into_iter().flatten();
+            let levels = sets
+                .flat_map(|set| &set.items)
+                .try_fold(1, |levels, item| {
+                    let ast::SetItem::Property {
+                        variable, value, ..
+                    } = item
+                    else {
+                        return None;
+                    };
+                    (Some(variable) == node.variable.as_ref())
+                        .then(|| expression_levels(value))
+                        .flatten()
+                        .map(|value| levels.max(value))
+                })?;
+            let values = deepest(node.properties.iter().map(|(_, value)| value))?;
+            bound(1, levels.max(values))
+        }
+        ast::Clause::Create(_)
+        | ast::Clause::Delete(_)
+        | ast::Clause::Set(_)
+        | ast::Clause::Remove(_)
+        | ast::Clause::Call(_)
+        | ast::Clause::CallSubquery { .. }
+        | ast::Clause::ForEach(_)
+        | ast::Clause::LoadCsv(_) => None,
+    }
+}
+
+/// [`levels_added`] for the patterns of a MATCH.
+fn match_levels(clause: &ast::MatchClause) -> Option<DepthBound> {
+    // A join of two patterns is one level over the deeper: no more than
+    // their sum.
+    let depth = clause
+        .patterns
+        .iter()
+        .try_fold(DepthBound::default(), |depth, pattern| {
+            Some(depth.after(Some(pattern_levels(pattern)?)))
+        })?;
+    let relationships: usize = clause.patterns.iter().map(|p| chain_of(p).len()).sum();
+    // The filter that compares the relationships, pair by pair or as one list.
+    let compared = (relationships > 1).then_some(DepthBound {
+        operators: 1,
+        expression: relationships + 8,
+    });
+    Some(depth.after(Some(compared.unwrap_or_default())))
+}
+
+/// [`levels_added`] for a pattern of a MATCH; `None` for a named path as well.
+fn pattern_levels(pattern: &ast::Pattern) -> Option<DepthBound> {
+    // A filter on the labels but `read`, those a scan reads, and one on the
+    // properties: each joins a comparison per label or entry.
+    let filters = |node: &ast::NodePattern, read: usize| {
+        let labels = node.labels.len().saturating_sub(read);
+        let entries = node.properties.len();
+        let values = deepest(node.properties.iter().map(|(_, value)| value))?;
+        Some(DepthBound {
+            operators: labels.min(1) + entries.min(1),
+            expression: (labels + 2).max(entries + values + 1),
+        })
+    };
+    let start = |node: &ast::NodePattern| {
+        let scan = DepthBound {
+            operators: 1,
+            expression: 0,
+        };
+        Some(scan.after(Some(filters(node, 1)?)))
+    };
+    match pattern {
+        ast::Pattern::Node(node) => start(node),
+        ast::Pattern::Path(path) => {
+            path.chain
+                .iter()
+                .try_fold(start(&path.start)?, |depth, rel| {
+                    let values = deepest(
+                        (rel.properties.iter().map(|(_, value)| value))
+                            .chain(rel.where_clause.as_ref()),
+                    )?;
+                    // The expand, and a filter for each of an empty range, a cycle,
+                    // the properties and the WHERE; the last two may hold for every
+                    // relationship of a path.
+                    let expand = DepthBound {
+                        operators: 5,
+                        expression: rel.properties.len() + values + 4,
+                    };
+                    let target = filters(&rel.target, 0)?;
+                    Some(depth.after(Some(expand)).after(Some(target)))
+                })
+        }
+        ast::Pattern::NamedPath { .. } => None,
+    }
+}
+
+/// The levels of the deepest of `expressions`, see [`expression_levels`].
+fn deepest<'a>(mut expressions: impl Iterator<Item = &'a ast::Expression>) -> Option<usize> {
+    expressions.try_fold(0, |levels, expression| {
+        Some(levels.max(expression_levels(expression)?))
+    })
+}
+
+/// At most how many levels the translated `expression` nests, or `None` for a
+/// kind whose translation holds a plan or has more levels than it is written
+/// with.
+fn expression_levels(expression: &ast::Expression) -> Option<usize> {
+    let below = match expression {
+        ast::Expression::Literal(_)
+        | ast::Expression::Variable(_)
+        | ast::Expression::Parameter(_) => 0,
+        ast::Expression::PropertyAccess { base, .. } => expression_levels(base)?,
+        ast::Expression::Unary { operand, .. } => expression_levels(operand)?,
+        ast::Expression::Binary { left, right, .. } => {
+            expression_levels(left)?.max(expression_levels(right)?)
+        }
+        ast::Expression::List(items) | ast::Expression::FunctionCall { args: items, .. } => {
+            deepest(items.iter())?
+        }
+        ast::Expression::Map(entries) => deepest(entries.iter().map(|(_, value)| value))?,
+        _ => return None,
+    };
+    Some(below + 1)
+}
+
 /// Checks that no expression of a clause takes a pattern's size: a pattern is
 /// a condition, not a value (openCypher's UnexpectedSyntax, TCK List6 [6]). A
 /// pattern used as a value otherwise (TCK Pattern1 [22] to [24]) gives its
@@ -4871,6 +5085,7 @@ fn project_columns(input: LogicalOperator, columns: Vec<String>) -> LogicalOpera
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::limits::MAX_PLAN_DEPTH;
     use crate::query::plan::{FilterOp, LimitOp, SkipOp, SortOp};
 
     /// [`super::translate`] under the default parse limits.
@@ -4892,6 +5107,244 @@ mod tests {
         };
         assert!(ret.items.is_empty(), "no columns: {ret:?}");
         &ret.input
+    }
+
+    // === Plan depth ===
+
+    /// Translates `query` clause by clause and checks after each that the plan
+    /// nests no deeper than its bound says. Whether the last one has a bound.
+    fn last_clause_is_bounded(query: &str) -> bool {
+        let ast::Statement::Query(parsed) = cypher::parse(query).unwrap() else {
+            panic!("not a query: {query}");
+        };
+        let translator = CypherTranslator::new(query);
+        let mut plan = None;
+        for clause in &parsed.clauses {
+            let translated = translator.translate_clause(clause, plan).unwrap();
+            let bound = translator.plan_depth.get();
+            let bound = bound.operators.saturating_add(bound.expression);
+            let depth = DepthBound::UNKNOWN.check(&mut translated.clone()).unwrap();
+            assert!(
+                depth.operators <= bound,
+                "{} levels, at most {bound} expected, after {clause:?} of {query}",
+                depth.operators
+            );
+            plan = Some(translated);
+        }
+        levels_added(parsed.clauses.last().unwrap()).is_some()
+    }
+
+    /// `clause`, `count` times, each `#` in it the number of the time.
+    fn numbered(clause: &str, count: usize) -> String {
+        (0..count)
+            .map(|number| clause.replace('#', &number.to_string()) + " ")
+            .collect()
+    }
+
+    /// Each kind of expression, 18 levels of it, as the deepest part of each
+    /// clause that takes one: a level too few per expression shows.
+    #[test]
+    fn the_depth_bound_holds_for_each_expression_in_each_clause() {
+        let kinds = [
+            "(@ AND true)",
+            "(true OR @)",
+            "(@ XOR n.b)",
+            "(@ = 1)",
+            "(@ <> 1)",
+            "(1 < @)",
+            "(@ + 1)",
+            "(2 ^ @)",
+            "(@ IN [1, 2])",
+            "(1 IN [@])",
+            "(@ STARTS WITH 'a')",
+            "(@ =~ 'a')",
+            "(NOT @)",
+            "(-@)",
+            "(@ IS NULL)",
+            "(@ IS NOT NULL)",
+            "[@]",
+            "[1, [2, @]]",
+            "{k: @}",
+            "{k: @}.k",
+            "coalesce(@, $p)",
+            "coalesce(@, n).k",
+            "toString(@)",
+            "date(@)",
+            "size([@])",
+        ];
+        let clauses = [
+            "MATCH (n) WHERE @",
+            "MATCH (n) OPTIONAL MATCH (n)-[r]->(m) WHERE @",
+            "MATCH (n) MATCH (m {k: @})",
+            "MATCH (n) MATCH (m:A:B {j: 1, k: @})-[r:R {k: @}]->(o:A:B {k: @})",
+            "MATCH (n) MATCH (n)-[r:R WHERE @]->(n)",
+            "MATCH (n) MATCH (n)-[r:R*1..2 {k: @}]->(m)",
+            "MATCH (n) MATCH (n)-[r:R*3..1 {j: 1, k: @}]->(m)",
+            "MATCH (n) OPTIONAL MATCH (n)-[r:R {k: @}]->(m:A {k: @, j: n.v})",
+            "MATCH (n) OPTIONAL MATCH (m)-[r:R WHERE @ AND ((n.a AND n.b) AND (n.c AND n.d))]->(o)",
+            "MATCH (n) OPTIONAL MATCH (m {k: @}) WHERE @ AND ((n.a AND n.b) AND (n.c AND m.d))",
+            "MATCH (n) MERGE (m:A {k: @})",
+            "MATCH (n) MERGE (m) ON CREATE SET m.k = @ ON MATCH SET m.j = 1, m.k = @",
+            "MATCH (n) WITH count(@) AS x",
+            "MATCH (n) WITH DISTINCT @ AS x, sum(n.v) + 1 AS y WHERE y > 1",
+            "MATCH (n) WITH n.v AS x ORDER BY @",
+            "MATCH (n) WITH n.v AS x WHERE n.j = 1 ORDER BY 1, @",
+            "MATCH (n) RETURN @ AS x, coalesce(sum(@), 1) AS y",
+            "MATCH (n) RETURN n ORDER BY @",
+            "MATCH (n) UNWIND @ AS x",
+            "MATCH (n) WITH n, @ AS x",
+            "MATCH (n) WITH DISTINCT n, @ AS x WHERE @",
+            "MATCH (n) WITH *, @ AS x WHERE @",
+            "MATCH (n) WITH 1 AS x WHERE @ UNWIND [1] AS y",
+            "MATCH (n) RETURN @ AS x",
+            "MATCH (n) RETURN DISTINCT @ AS x",
+            "MATCH (n) RETURN *, @ AS x",
+        ];
+        for kind in kinds {
+            let nested = (0..18).fold("n.v".to_string(), |below, _| kind.replace('@', &below));
+            for clause in clauses {
+                let query = clause.replace('@', &nested);
+                assert!(last_clause_is_bounded(&query), "no bound: {query}");
+            }
+        }
+    }
+
+    /// Each kind of clause and pattern several times, so that an operator too
+    /// few per clause, hop or pattern shows.
+    #[test]
+    fn the_depth_bound_holds_for_each_clause_and_pattern() {
+        let hops = "-[:R {k: 1}]->(:A:B {k: 1})".repeat(8);
+        // The most a hop adds. One in a clause has no filter that compares
+        // the relationships, whose own bound would hide an operator too few.
+        let fullest = "-[:R*3..1 {k: 1} WHERE n.k = 1]->(n:A:B {k: 1})";
+        let cycles = fullest.repeat(6);
+        let disjoint = ", (:A:B {k: 1})".repeat(8);
+        let shared = ", (n)-[:R]->(:A)".repeat(8);
+        let labels = ":L".repeat(40);
+        let entries = (0..40)
+            .map(|key| format!("k{key}: 1"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (first, repeated, count) in [
+            ("MATCH (n)", format!("MATCH (n:A:B {{k: 1}}){hops}"), 2),
+            ("MATCH (n)", format!("MATCH (n){cycles}"), 2),
+            ("MATCH (n)", format!("MATCH (n){fullest}"), 14),
+            ("MATCH (n)", format!("MATCH (n){disjoint}"), 3),
+            ("", format!("MATCH (n){shared}"), 1),
+            ("MATCH (n)", format!("MATCH (n){shared}"), 3),
+            ("", format!("MATCH (n{labels} {{{entries}}})"), 9),
+            ("", "MATCH (n)".to_string(), 40),
+            ("", "UNWIND [1] AS x".to_string(), 1),
+            ("UNWIND [1] AS n", "UNWIND [n] AS x".to_string(), 40),
+            ("", "WITH 1 AS n".to_string(), 40),
+            ("", "WITH *".to_string(), 1),
+            ("MATCH (n)", "WITH * WHERE n.k = 1".to_string(), 40),
+            (
+                "MATCH (n)",
+                "MATCH (m) WITH DISTINCT n WHERE n.k = 1".to_string(),
+                20,
+            ),
+            (
+                "MATCH (n)",
+                "MATCH (m) WITH n WHERE m.k = 1".to_string(),
+                20,
+            ),
+            (
+                "MATCH (n) OPTIONAL MATCH (n)-->(m)",
+                "WHERE m.k = 1 AND n.k = 1".to_string(),
+                1,
+            ),
+            (
+                "MATCH (n)",
+                "OPTIONAL MATCH (:C)-[:R]->(:A:B {k: n.v})".to_string(),
+                16,
+            ),
+            (
+                "MATCH (n)",
+                "OPTIONAL MATCH (m {k: n.v}) WHERE m.k = 1 AND n.k = 1".to_string(),
+                16,
+            ),
+            ("", "OPTIONAL MATCH (m)".to_string(), 40),
+            ("", "MERGE (n#)".to_string(), 40),
+            (
+                "",
+                "MERGE (n#:A {k: 1}) ON CREATE SET n#.v = 1".to_string(),
+                40,
+            ),
+            ("MATCH (n)", "WITH n ORDER BY n.v".to_string(), 40),
+            ("MATCH (n)", "MATCH (m) WITH n ORDER BY m.v".to_string(), 25),
+            (
+                "MATCH (n)",
+                "MATCH (m) WITH n WHERE m.v = 1 ORDER BY m.v SKIP 1 MATCH (o)".to_string(),
+                12,
+            ),
+            ("MATCH (n)", "WITH n, count(*) AS c".to_string(), 40),
+            (
+                "MATCH (n)",
+                "WITH DISTINCT n, sum(n.v) AS c WHERE c > 1".to_string(),
+                25,
+            ),
+            ("", "RETURN count(*) AS c".to_string(), 1),
+            ("MATCH (n)", "RETURN *, sum(n.v) AS c".to_string(), 1),
+            ("MATCH (n)", "RETURN *".to_string(), 1),
+            ("", "RETURN 1 AS x".to_string(), 1),
+            ("MATCH (n) RETURN n", "SKIP 1".to_string(), 1),
+            ("MATCH (n) RETURN n", "LIMIT 1".to_string(), 1),
+        ] {
+            for count in 1..=count {
+                let query = format!("{first} {}", numbered(&repeated, count));
+                assert!(last_clause_is_bounded(&query), "no bound: {query}");
+            }
+        }
+    }
+
+    /// A projection to the columns of a WITH whose WHERE reads others comes
+    /// with the next clause, after the plan was measured.
+    #[test]
+    fn the_depth_bound_holds_for_a_projection_after_the_measure() {
+        for next in [
+            "MATCH (m)",
+            "MATCH (m), (x)",
+            "OPTIONAL MATCH (m)",
+            "UNWIND [1] AS y",
+            "WITH *",
+            "WITH x",
+            "WITH count(*) AS y",
+            "MERGE (m)",
+            "RETURN *",
+            "RETURN x",
+        ] {
+            for before in 100..=MAX_PLAN_DEPTH - 6 {
+                let query = format!(
+                    "{} MATCH (n) WITH 1 AS x WHERE n.v = 1 {next}",
+                    "MATCH (n) ".repeat(before)
+                );
+                assert!(last_clause_is_bounded(&query), "no bound: {query}");
+            }
+        }
+    }
+
+    /// In the body of a CALL the imports a clause leaves out pass on: beside
+    /// an aggregate, by a join.
+    #[test]
+    fn the_depth_bound_holds_for_the_imports_of_a_call_body() {
+        for clause in [
+            "WITH m",
+            "WITH m, count(*) AS c",
+            "WITH m, count(*) + n.v AS c",
+            "WITH DISTINCT m, sum(n.v) + n.v AS c WHERE c > 1",
+            "WITH m ORDER BY n.v",
+            "OPTIONAL MATCH (n)-->(m)",
+            "MERGE (n#)",
+        ] {
+            for count in 1..=12 {
+                let query = format!(
+                    "MATCH (n) CALL (n) {{ MATCH (m) {} RETURN count(*) + n.v AS r }} RETURN r",
+                    numbered(clause, count)
+                );
+                assert!(last_clause_is_bounded(&query), "no bound: {query}");
+            }
+        }
     }
 
     // === Basic MATCH Tests ===

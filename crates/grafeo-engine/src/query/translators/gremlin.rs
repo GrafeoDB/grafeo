@@ -5,6 +5,7 @@
 use super::common::{
     VarGen, no_result, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use crate::query::limits::{MAX_PLAN_DEPTH, plan_depth_error};
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CreateEdgeOp, CreateNodeOp,
@@ -1683,7 +1684,7 @@ impl GremlinTranslator {
                 // Translate each sub-traversal as a filter predicate
                 let mut predicates: Vec<LogicalExpression> = Vec::new();
                 for steps in traversals {
-                    if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                         predicates.push(pred);
                     }
                 }
@@ -1698,7 +1699,7 @@ impl GremlinTranslator {
             ast::Step::Or(traversals) => {
                 let mut predicates: Vec<LogicalExpression> = Vec::new();
                 for steps in traversals {
-                    if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                         predicates.push(pred);
                     }
                 }
@@ -1711,7 +1712,7 @@ impl GremlinTranslator {
 
             // not() filter: negate a sub-traversal filter (null-safe, per TinkerPop)
             ast::Step::Not(steps) => {
-                if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                     Ok((wrap_filter(input, negate_null_safe(pred)), None))
                 } else {
                     Ok((input, None))
@@ -1721,7 +1722,7 @@ impl GremlinTranslator {
             // where() filter: inline filter via traversal or predicate
             ast::Step::Where(clause) => match clause {
                 ast::WhereClause::Traversal(steps) => {
-                    if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                         let plan = wrap_filter(input, pred);
                         Ok((plan, None))
                     } else {
@@ -1749,7 +1750,7 @@ impl GremlinTranslator {
                 // Build condition predicate from the condition traversal
                 let cond_pred = match &clause.condition {
                     ast::ChooseCondition::Traversal(steps) => {
-                        self.steps_to_predicate(steps, current_var)?
+                        self.steps_to_predicate(steps, current_var, 0)?
                     }
                     ast::ChooseCondition::HasKey(key) => Some(LogicalExpression::Unary {
                         op: UnaryOp::IsNotNull,
@@ -2339,11 +2340,19 @@ impl GremlinTranslator {
     /// Convert a list of Gremlin steps (typically filter steps like `has()`)
     /// into a single `LogicalExpression` predicate for use in `and()`, `or()`,
     /// `not()`, `where()`, and `choose()`.
+    ///
+    /// `depth` is the number of plan levels the predicate is under: a step that follows an
+    /// edge nests the steps after it two levels deeper, so a long traversal is refused
+    /// here, before this recurses through all of it.
     fn steps_to_predicate(
         &self,
         steps: &[ast::Step],
         current_var: &str,
+        depth: usize,
     ) -> Result<Option<LogicalExpression>> {
+        if depth > MAX_PLAN_DEPTH {
+            return Err(plan_depth_error());
+        }
         let mut predicates: Vec<LogicalExpression> = Vec::new();
         for (idx, step) in steps.iter().enumerate() {
             match step {
@@ -2409,7 +2418,8 @@ impl GremlinTranslator {
                     let edge_types = labels.clone();
                     let target_var = self.var_gen.next();
                     // Remaining steps are evaluated against the expansion target.
-                    let inner = self.steps_to_predicate(&steps[idx + 1..], &target_var)?;
+                    let inner =
+                        self.steps_to_predicate(&steps[idx + 1..], &target_var, depth + 2)?;
                     // Create an existence subquery via Expand + count > 0
                     let expand = LogicalOperator::Expand(ExpandOp {
                         quantified: false,
@@ -2449,7 +2459,7 @@ impl GremlinTranslator {
                     let mut inner: Vec<LogicalExpression> = Vec::new();
                     let mut passes_all = false;
                     for sub in traversals {
-                        match self.steps_to_predicate(sub, current_var)? {
+                        match self.steps_to_predicate(sub, current_var, depth)? {
                             Some(pred) => inner.push(pred),
                             None => passes_all = true,
                         }
@@ -2467,13 +2477,15 @@ impl GremlinTranslator {
                 }
                 // `not()` of a branch without a condition passes nothing.
                 ast::Step::Not(inner_steps) => {
-                    predicates.push(match self.steps_to_predicate(inner_steps, current_var)? {
-                        Some(pred) => negate_null_safe(pred),
-                        None => LogicalExpression::Literal(Value::Bool(false)),
-                    });
+                    predicates.push(
+                        match self.steps_to_predicate(inner_steps, current_var, depth + 2)? {
+                            Some(pred) => negate_null_safe(pred),
+                            None => LogicalExpression::Literal(Value::Bool(false)),
+                        },
+                    );
                 }
                 ast::Step::Where(ast::WhereClause::Traversal(inner_steps)) => {
-                    if let Some(pred) = self.steps_to_predicate(inner_steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(inner_steps, current_var, depth)? {
                         predicates.push(pred);
                     }
                 }

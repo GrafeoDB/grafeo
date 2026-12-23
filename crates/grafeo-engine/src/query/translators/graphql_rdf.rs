@@ -18,16 +18,16 @@
 //! `schema:Person`, `worksAt` finds `sv:worksAt`. Two such IRIs are an error naming
 //! both; none falls back to [`DEFAULT_NAMESPACE`].
 
-use super::common::{
-    VarGen, capitalize_first, graphql_directives_allow, wrap_filter, wrap_limit, wrap_skip,
-};
+use super::common::{VarGen, capitalize_first, wrap_filter, wrap_limit, wrap_skip};
+use super::graphql_selections::{Column, Selected, Selections};
+use crate::query::limits::check_partial_plan_depth;
 use crate::query::plan::{
     BinaryOp, CountExpr, JoinOp, JoinType, LogicalExpression, LogicalOperator, LogicalPlan,
     ProjectOp, Projection, TripleComponent, TripleScanOp, UnionOp,
 };
 use grafeo_adapters::query::graphql::{self, ast};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// RDF namespace constants.
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -205,280 +205,192 @@ pub fn translate(
     names: &dyn RdfNames,
     limits: &grafeo_adapters::query::limits::ParseLimits,
 ) -> Result<LogicalPlan> {
+    translate_with_params(query, names, &HashMap::new(), limits)
+}
+
+/// [`translate`] for a query whose variables have the values `params`. They decide
+/// `@skip` and `@include` and whether a limit is given, so the plan holds for these values
+/// only. Elsewhere it names its parameters, whose defaults are in its `default_params`.
+///
+/// # Errors
+///
+/// As [`translate`].
+pub fn translate_with_params(
+    query: &str,
+    names: &dyn RdfNames,
+    params: &HashMap<String, grafeo_common::types::Value>,
+    limits: &grafeo_adapters::query::limits::ParseLimits,
+) -> Result<LogicalPlan> {
     // The statement's length is its text's, the `EXPLAIN` included.
     limits.check_query(query)?;
     let (explain, profile, query) = super::graphql::explain_prefix(query);
     let doc = graphql::parse_with(query, limits)?;
-    let translator = GraphQLRdfTranslator::new(names);
-    let plan = translator.translate_document(&doc)?;
+    let translator = GraphQLRdfTranslator {
+        var_gen: VarGen::new(),
+        names,
+        selections: Selections::of(&doc, params, limits)?,
+    };
+    let mut plan = translator.translate_query()?;
+    plan.default_params = translator.selections.defaults();
     let mut plan = crate::query::limits::check_plan_depth(plan)?;
     plan.explain = explain;
     plan.profile = profile;
     Ok(plan)
 }
 
+/// A root field: what it reads, the columns it returns and how its rows are cut.
+struct RootField {
+    input: LogicalOperator,
+    columns: Vec<Column>,
+    skip: Option<CountExpr>,
+    first: Option<CountExpr>,
+}
+
 /// Translator from GraphQL AST to RDF LogicalPlan.
-struct GraphQLRdfTranslator<'a> {
+struct GraphQLRdfTranslator<'a, 'd> {
     /// Generator for anonymous variable names.
     var_gen: VarGen,
     /// How type and field names become IRIs.
     names: &'a dyn RdfNames,
-    /// Fragment definitions for resolution.
-    fragments: HashMap<String, ast::FragmentDefinition>,
-    /// Default values from variable declarations (e.g., `query($limit: Int = 2)`).
-    variable_defaults: HashMap<String, grafeo_common::types::Value>,
+    /// The operation and what its selection sets stand for.
+    selections: Selections<'d>,
 }
 
-impl<'a> GraphQLRdfTranslator<'a> {
-    fn new(names: &'a dyn RdfNames) -> Self {
-        Self {
-            var_gen: VarGen::new(),
-            names,
-            fragments: HashMap::new(),
-            variable_defaults: HashMap::new(),
-        }
-    }
-
-    fn translate_document(&self, doc: &ast::Document) -> Result<LogicalPlan> {
-        // First, collect all fragment definitions
-        let mut fragments = HashMap::new();
-        for def in &doc.definitions {
-            if let ast::Definition::Fragment(frag) = def {
-                fragments.insert(frag.name.clone(), frag.clone());
-            }
-        }
-
-        // Find the first operation
-        let operation = doc
-            .definitions
-            .iter()
-            .find_map(|def| match def {
-                ast::Definition::Operation(op) => Some(op),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                Error::from(QueryError::new(
-                    QueryErrorKind::Syntax,
-                    "No operation found in document",
-                ))
-            })?;
-
-        // Only Query operations are supported
-        if operation.operation != ast::OperationType::Query {
+impl<'d> GraphQLRdfTranslator<'_, 'd> {
+    fn translate_query(&self) -> Result<LogicalPlan> {
+        if self.selections.operation.operation != ast::OperationType::Query {
             return Err(Error::from(QueryError::new(
                 QueryErrorKind::Unsupported,
                 "Only Query operations are supported for RDF",
             )));
         }
 
-        // Collect default values from variable declarations
-        let variable_defaults: HashMap<String, grafeo_common::types::Value> = operation
-            .variables
-            .iter()
-            .filter_map(|v| {
-                v.default_value
-                    .as_ref()
-                    .map(|dv| (v.name.clone(), dv.clone()))
-            })
-            .collect();
-
-        // Create translator with fragments and variable defaults
-        let translator = GraphQLRdfTranslator {
-            var_gen: VarGen::new(),
-            names: self.names,
-            fragments,
-            variable_defaults,
-        };
-
-        translator.translate_operation(operation)
-    }
-
-    fn translate_operation(&self, op: &ast::OperationDefinition) -> Result<LogicalPlan> {
-        // Each field in the root selection set is a separate query
-        let selections = &op.selection_set.selections;
-        if selections.is_empty() {
-            return Err(Error::from(QueryError::new(
-                QueryErrorKind::Syntax,
-                "Empty selection set",
-            )));
+        // Each root field is a separate query. One whose directives leave no column has no
+        // rows.
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for selected in self.selections.root()? {
+            let mut root = self.translate_root_field(&selected)?;
+            if !root.columns.is_empty() {
+                columns.push(std::mem::take(&mut root.columns));
+                fields.push(root);
+            }
         }
-
-        // Collect all root fields from the selection set
-        let root_fields: Vec<&ast::Field> = selections
-            .iter()
-            .filter_map(|sel| {
-                if let ast::Selection::Field(field) = sel {
-                    Some(field)
-                } else {
-                    None
+        self.selections.line_up(&mut columns)?;
+        let mut plans: Vec<LogicalOperator> = fields
+            .into_iter()
+            .zip(columns)
+            .map(|(root, columns)| {
+                let mut plan = LogicalOperator::Project(ProjectOp {
+                    projections: columns
+                        .into_iter()
+                        .map(|(expression, alias)| Projection { expression, alias })
+                        .collect(),
+                    input: Box::new(root.input),
+                    pass_through_input: false,
+                });
+                if let Some(skip) = root.skip {
+                    plan = wrap_skip(plan, skip);
                 }
+                if let Some(first) = root.first {
+                    plan = wrap_limit(plan, first);
+                }
+                plan
             })
             .collect();
-
-        if root_fields.is_empty() {
-            return Err(Error::from(QueryError::new(
-                QueryErrorKind::Syntax,
-                "No field found in selection set",
-            )));
-        }
-
-        // Translate each root field independently
-        let mut plans: Vec<LogicalOperator> = Vec::with_capacity(root_fields.len());
-        for field in &root_fields {
-            plans.push(self.translate_root_field(field)?);
-        }
 
         // If there is only one root field, use it directly; otherwise union them
-        let root = if plans.len() == 1 {
-            plans.remove(0)
-        } else {
-            LogicalOperator::Union(UnionOp { inputs: plans })
-        };
-
-        let mut logical_plan = LogicalPlan::new(root);
-        logical_plan
-            .default_params
-            .clone_from(&self.variable_defaults);
-        Ok(logical_plan)
+        Ok(LogicalPlan::new(match plans.len() {
+            0 => wrap_limit(LogicalOperator::Empty, CountExpr::Literal(0)),
+            1 => plans.remove(0),
+            _ => LogicalOperator::Union(UnionOp { inputs: plans }),
+        }))
     }
 
-    fn translate_root_field(&self, field: &ast::Field) -> Result<LogicalOperator> {
+    fn translate_root_field(&self, selected: &Selected<'d>) -> Result<RootField> {
         // Root field name becomes the RDF type
+        let field = selected.field;
         let subject_var = self.var_gen.next();
-        let type_iri = self.make_type_iri(&field.name)?;
-
-        // Create triple pattern: ?subject rdf:type <Type>
-        let mut plan = LogicalOperator::TripleScan(TripleScanOp {
-            subject: TripleComponent::Variable(subject_var.clone()),
-            predicate: TripleComponent::Iri(RDF_TYPE.to_string()),
-            object: TripleComponent::Iri(type_iri),
-            graph: None,
-            input: None,
-            dataset: None,
-        });
+        let mut plan = self.type_check(&field.name, &subject_var)?;
 
         // Extract pagination (first/limit, skip/offset) from regular filter arguments
-        let (pagination_first, pagination_skip, filter_args) =
-            Self::extract_pagination_args(&field.arguments);
+        let (first, skip, filter_args) = self.extract_pagination_args(&field.arguments);
 
         // Apply filter arguments (excluding pagination)
         if !filter_args.is_empty() {
             plan = self.translate_arguments(&filter_args, &subject_var, plan)?;
         }
 
-        // Process nested selection set
-        let mut projections = Vec::new();
-        if let Some(selection_set) = &field.selection_set {
-            let (new_plan, new_projections) =
-                self.translate_selection_set(selection_set, plan, &subject_var)?;
-            plan = new_plan;
-            projections = new_projections;
-        }
-
-        // Add projection if we have fields to return
-        if !projections.is_empty() {
-            plan = LogicalOperator::Project(ProjectOp {
-                projections,
-                input: Box::new(plan),
-                pass_through_input: false,
-            });
-        }
-
-        // Apply pagination
-        if let Some(skip) = pagination_skip {
-            plan = wrap_skip(plan, skip);
-        }
-        if let Some(first) = pagination_first {
-            plan = wrap_limit(plan, first);
-        }
-
-        Ok(plan)
+        let (input, columns) = if selected.selections.is_empty() {
+            // No selection: the subject
+            let subject = LogicalExpression::Variable(subject_var);
+            (plan, vec![(subject, field.alias.clone())])
+        } else {
+            self.translate_selection_sets(&selected.selections, plan, &subject_var)?
+        };
+        Ok(RootField {
+            input,
+            columns,
+            skip,
+            first,
+        })
     }
 
-    fn translate_selection_set(
+    /// The triple pattern `?variable rdf:type <name>`.
+    fn type_check(&self, name: &str, variable: &str) -> Result<LogicalOperator> {
+        Ok(LogicalOperator::TripleScan(TripleScanOp {
+            subject: TripleComponent::Variable(variable.to_string()),
+            predicate: TripleComponent::Iri(RDF_TYPE.to_string()),
+            object: TripleComponent::Iri(self.make_type_iri(name)?),
+            graph: None,
+            input: None,
+            dataset: None,
+        }))
+    }
+
+    /// The columns the fields of `selection_sets` give of `subject_var`, and the plan that
+    /// reads them from `input`. Every field has to match for a row to exist, and so do
+    /// the type conditions around the fields.
+    fn translate_selection_sets(
         &self,
-        selection_set: &ast::SelectionSet,
+        selection_sets: &[&'d ast::SelectionSet],
         input: LogicalOperator,
         subject_var: &str,
-    ) -> Result<(LogicalOperator, Vec<Projection>)> {
-        let mut projections = Vec::new();
+    ) -> Result<(LogicalOperator, Vec<Column>)> {
+        let mut columns = Vec::new();
         let mut plan = input;
+        let mut checked = HashSet::new();
 
-        for selection in &selection_set.selections {
-            match selection {
-                ast::Selection::Field(field) => {
-                    // Evaluate @skip / @include directives
-                    if !graphql_directives_allow(&field.directives) {
-                        continue;
-                    }
-
-                    if field.selection_set.is_some() {
-                        // This is a nested object - requires another triple pattern
-                        let (new_plan, nested_projections) =
-                            self.translate_nested_field(field, plan, subject_var)?;
-                        plan = new_plan;
-                        // `<field>_<column>`, as GraphQL over the property graph names them.
-                        let prefix = field.alias.as_ref().unwrap_or(&field.name);
-                        projections.extend(nested_projections.into_iter().map(|p| Projection {
-                            alias: p.alias.map(|column| format!("{prefix}_{column}")),
-                            ..p
-                        }));
-                    } else {
-                        // Scalar field - create a triple pattern to fetch the property
-                        let (new_plan, prop_var) =
-                            self.translate_scalar_field(field, plan, subject_var)?;
-                        plan = new_plan;
-
-                        let alias = field.alias.clone().unwrap_or(field.name.clone());
-                        projections.push(Projection {
-                            expression: LogicalExpression::Variable(prop_var),
-                            alias: Some(alias),
-                        });
-                    }
-                }
-                ast::Selection::FragmentSpread(spread) => {
-                    // Evaluate @skip / @include directives on the spread
-                    if !graphql_directives_allow(&spread.directives) {
-                        continue;
-                    }
-                    // Resolve fragment and include its fields
-                    if let Some(frag) = self.fragments.get(&spread.name) {
-                        let (new_plan, frag_projections) =
-                            self.expand_fragment(frag, plan, subject_var)?;
-                        plan = new_plan;
-                        projections.extend(frag_projections);
-                    }
-                }
-                ast::Selection::InlineFragment(inline) => {
-                    // Evaluate @skip / @include directives on the inline fragment
-                    if !graphql_directives_allow(&inline.directives) {
-                        continue;
-                    }
-                    // Inline fragment with type condition
-                    if let Some(type_cond) = &inline.type_condition {
-                        // Add type check as a triple pattern
-                        let type_iri = self.make_type_iri(type_cond)?;
-                        let type_check = LogicalOperator::TripleScan(TripleScanOp {
-                            subject: TripleComponent::Variable(subject_var.to_string()),
-                            predicate: TripleComponent::Iri(RDF_TYPE.to_string()),
-                            object: TripleComponent::Iri(type_iri),
-                            graph: None,
-                            input: None,
-                            dataset: None,
-                        });
-                        plan = self.join_patterns(plan, type_check);
-                    }
-
-                    // Process inline fragment's selection set
-                    let (new_plan, inline_projections) =
-                        self.translate_selection_set(&inline.selection_set, plan, subject_var)?;
-                    plan = new_plan;
-                    projections.extend(inline_projections);
+        for selected in self.selections.select(selection_sets)? {
+            for name in selected.conditions.iter().flat_map(|types| types.iter()) {
+                if checked.insert(*name) {
+                    plan = self.join_patterns(plan, self.type_check(name, subject_var)?);
+                    check_partial_plan_depth(&mut plan)?;
                 }
             }
+
+            if selected.selections.is_empty() {
+                // Scalar field - create a triple pattern to fetch the property
+                let (new_plan, value) =
+                    self.translate_scalar_field(selected.field, plan, subject_var)?;
+                plan = new_plan;
+                let name = Some(selected.name().clone());
+                columns.push((LogicalExpression::Variable(value), name));
+            } else {
+                // Nested object - requires another triple pattern. Its columns are named
+                // `<field>_<column>`, as GraphQL over the property graph names them.
+                let (new_plan, nested) =
+                    self.translate_nested_field(&selected, plan, subject_var)?;
+                plan = new_plan;
+                columns.extend(nested.into_iter().map(|(expression, name)| {
+                    let name = name.map(|name| format!("{}_{name}", selected.name()));
+                    (expression, name)
+                }));
+            }
+            check_partial_plan_depth(&mut plan)?;
         }
 
-        Ok((plan, projections))
+        Ok((plan, columns))
     }
 
     fn translate_scalar_field(
@@ -506,10 +418,11 @@ impl<'a> GraphQLRdfTranslator<'a> {
 
     fn translate_nested_field(
         &self,
-        field: &ast::Field,
+        selected: &Selected<'d>,
         input: LogicalOperator,
         from_var: &str,
-    ) -> Result<(LogicalOperator, Vec<Projection>)> {
+    ) -> Result<(LogicalOperator, Vec<Column>)> {
+        let field = selected.field;
         let to_var = self.var_gen.next();
         let predicate_iri = self.make_predicate_iri(&field.name)?;
 
@@ -524,27 +437,21 @@ impl<'a> GraphQLRdfTranslator<'a> {
         });
 
         let mut plan = self.join_patterns(input, triple);
+        // A fragment with a field under two names doubles them at each level.
+        check_partial_plan_depth(&mut plan)?;
 
         // Apply argument filters to the target
         if !field.arguments.is_empty() {
             plan = self.translate_arguments(&field.arguments, &to_var, plan)?;
         }
 
-        // Process nested selections
-        let mut projections = Vec::new();
-        if let Some(selection_set) = &field.selection_set {
-            let (new_plan, nested_projections) =
-                self.translate_selection_set(selection_set, plan, &to_var)?;
-            plan = new_plan;
-            projections = nested_projections;
-        }
-
-        Ok((plan, projections))
+        self.translate_selection_sets(&selected.selections, plan, &to_var)
     }
 
     /// Extracts pagination arguments (first/limit, skip/offset) from field arguments,
     /// returning the pagination values and the remaining filter arguments.
     fn extract_pagination_args(
+        &self,
         args: &[ast::Argument],
     ) -> (Option<CountExpr>, Option<CountExpr>, Vec<ast::Argument>) {
         let mut first = None;
@@ -559,7 +466,7 @@ impl<'a> GraphQLRdfTranslator<'a> {
                         let count = *n as usize;
                         first = Some(CountExpr::Literal(count));
                     }
-                    ast::InputValue::Variable(name) => {
+                    ast::InputValue::Variable(name) if !self.selections.is_null(name) => {
                         first = Some(CountExpr::Parameter(name.clone()));
                     }
                     _ => {}
@@ -571,7 +478,7 @@ impl<'a> GraphQLRdfTranslator<'a> {
                         let count = *n as usize;
                         skip = Some(CountExpr::Literal(count));
                     }
-                    ast::InputValue::Variable(name) => {
+                    ast::InputValue::Variable(name) if !self.selections.is_null(name) => {
                         skip = Some(CountExpr::Parameter(name.clone()));
                     }
                     _ => {}
@@ -619,32 +526,10 @@ impl<'a> GraphQLRdfTranslator<'a> {
             };
 
             plan = wrap_filter(plan, filter);
+            check_partial_plan_depth(&mut plan)?;
         }
 
         Ok(plan)
-    }
-
-    fn expand_fragment(
-        &self,
-        frag: &ast::FragmentDefinition,
-        input: LogicalOperator,
-        subject_var: &str,
-    ) -> Result<(LogicalOperator, Vec<Projection>)> {
-        // Add type condition if present
-        let type_iri = self.make_type_iri(&frag.type_condition)?;
-        let type_check = LogicalOperator::TripleScan(TripleScanOp {
-            subject: TripleComponent::Variable(subject_var.to_string()),
-            predicate: TripleComponent::Iri(RDF_TYPE.to_string()),
-            object: TripleComponent::Iri(type_iri),
-            graph: None,
-            input: None,
-            dataset: None,
-        });
-
-        let plan = self.join_patterns(input, type_check);
-
-        // Process fragment's selection set
-        self.translate_selection_set(&frag.selection_set, plan, subject_var)
     }
 
     fn join_patterns(&self, left: LogicalOperator, right: LogicalOperator) -> LogicalOperator {

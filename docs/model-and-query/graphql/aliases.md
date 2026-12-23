@@ -78,7 +78,9 @@ fragment PersonFields on Person {
 }
 ```
 
-The fragment's fields are included wherever the spread (`...PersonFields`) appears.
+The fragment's fields are included wherever the spread (`...PersonFields`) appears, as if they were written there. A fragment can hold relationships, aggregates and other fragments, and a field that is selected twice (the same name, field and arguments) is returned once.
+
+A query fails with an error that names the fragment when it spreads one that is not defined, or one that includes itself, also through another fragment. Fields and fragments together nest up to 128 levels deep, and a query with its fragments written out may be as long as a query itself (16 MiB by default, `max_query_length`). The types around each field count too, and so do the columns each root field gets from the others.
 
 ### Fragments Across Multiple Queries
 
@@ -99,9 +101,9 @@ fragment PersonInfo on Person {
 }
 ```
 
-## Inline Fragments
+## Type Conditions
 
-Inline fragments apply a type condition directly in the selection set:
+The type after `on` is a condition on the node's labels, for a named and an inline fragment alike. An inline fragment applies it directly in the selection set:
 
 ```graphql
 {
@@ -115,7 +117,11 @@ Inline fragments apply a type condition directly in the selection set:
 }
 ```
 
-This returns `department` and `salary` only for nodes that also have the `Employee` label.
+This returns every person, with `department` and `salary` only for nodes that also have the `Employee` label and null for the others.
+
+- A row in which none of the fields is selected is left out: `{ Person { ... on Employee { salary } } }` returns employees only.
+- A condition around a relationship is part of its match: `... on Employee { manages { name } }` returns a row per match, and none for the other people. Selecting one relationship under two different conditions is not supported; give each its own alias.
+- In a query over RDF every selected field has to match for a row to exist, and so does the type of a fragment.
 
 ### Without Type Condition
 
@@ -135,7 +141,7 @@ Inline fragments can also be used without a type condition for grouping with dir
 
 ## Directives
 
-Grafeo supports standard GraphQL directives:
+Grafeo supports the standard GraphQL directives on fields (root fields and mutations too), fragment spreads and inline fragments. The value of `if` is `true`, `false` or a variable, which takes the parameter's value or else its declared default; a variable without a boolean value is an error.
 
 ### @include
 
@@ -162,6 +168,23 @@ query GetPerson($hideEmail: Boolean!) {
   }
 }
 ```
+
+A field whose selection is left empty by its directives returns no column.
+
+## Several Root Fields
+
+The rows of several root fields follow each other in one result. Its columns are those of all of them, by name, with null where a root field has no such column:
+
+```graphql
+{
+  Person { name age }
+  Company { name founded }
+}
+```
+
+This returns the columns `name`, `age` and `founded`: a person's row has a null `founded`, a company's a null `age`.
+
+A mutation has one root field: one with several is refused before anything is written. Send one mutation per field, in a transaction if they belong together.
 
 ## Python Example
 
@@ -216,6 +239,6 @@ for row in result:
 | Query alias | `alias: Type(args) { ... }` | Query same type multiple times |
 | Named fragment | `fragment Name on Type { ... }` | Reusable field set |
 | Fragment spread | `...FragmentName` | Include a named fragment |
-| Inline fragment | `... on Type { ... }` | Conditional field inclusion |
+| Inline fragment | `... on Type { ... }` | Fields of one type, null for others |
 | @include | `@include(if: $var)` | Conditionally include |
 | @skip | `@skip(if: $var)` | Conditionally skip |

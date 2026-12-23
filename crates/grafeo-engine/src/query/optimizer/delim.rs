@@ -130,7 +130,7 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
     // The plain conjuncts filter first, so the subqueries start from the
     // values of the rows they keep; the other subqueries filter last.
     let mut input = *filter.input;
-    if let Some(predicate) = and_of(plain) {
+    if let Some(predicate) = LogicalExpression::conjunction(plain) {
         input = LogicalOperator::Filter(FilterOp {
             predicate,
             input: Box::new(input),
@@ -159,7 +159,7 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
             column,
         });
     }
-    match and_of(other) {
+    match LogicalExpression::conjunction(other) {
         Some(predicate) => LogicalOperator::Filter(FilterOp {
             predicate,
             input: Box::new(input),
@@ -505,17 +505,6 @@ fn and_chain(expression: LogicalExpression, out: &mut Vec<LogicalExpression>) {
         }
         member => out.push(member),
     }
-}
-
-/// The `AND` of `members`, `None` for none.
-fn and_of(members: Vec<LogicalExpression>) -> Option<LogicalExpression> {
-    members
-        .into_iter()
-        .reduce(|left, right| LogicalExpression::Binary {
-            left: Box::new(left),
-            op: BinaryOp::And,
-            right: Box::new(right),
-        })
 }
 
 /// Whether `plan` scans RDF triples.

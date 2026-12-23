@@ -33,6 +33,17 @@ impl super::Planner {
             _ => self.plan_beside(&left_columns, plan_right)?,
         };
 
+        // A loaded row has a name of its own (`GeneratedNames::with_loaded_rows`)
+        debug_assert!(
+            ![&join.left, &join.right]
+                .iter()
+                .any(|side| matches!(***side, LogicalOperator::LoadData(_)))
+                || !left_columns
+                    .iter()
+                    .any(|column| right_columns.contains(column)),
+            "a LOAD DATA gives a name its row has"
+        );
+
         // Full column list before deduplication (HashJoin produces all columns)
         let mut all_columns = left_columns.clone();
         all_columns.extend(right_columns.clone());

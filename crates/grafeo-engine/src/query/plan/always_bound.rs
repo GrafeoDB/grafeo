@@ -190,6 +190,10 @@ fn bound_from<S: Borrow<HashSet<String>>>(
             } else {
                 HashSet::new()
             };
+            // A name given again is the new value's, which may be null.
+            for name in project.projections.iter().filter_map(|p| p.alias.as_ref()) {
+                bound.remove(name);
+            }
             for projection in &project.projections {
                 if let Some(name) = renamed(&projection.expression, &projection.alias, input) {
                     bound.insert(name);

@@ -1811,8 +1811,8 @@ jobs:
 
   # Repository policy (scripts/check_policy.py): crate boundaries from cargo metadata,
   # workflow toolchain pins that match rust-toolchain.toml and the MSRV, and the
-  # public-text rules, plus the script's own tests. Rules on added lines run locally
-  # (prek) and on pull requests.
+  # public-text rules, plus the scripts' own tests. Rules on added lines run locally
+  # (prek) and on pull requests. LICENSE-THIRD-PARTY must match Cargo.lock.
   policy:
     name: Policy
     runs-on: ubuntu-latest
@@ -1832,6 +1832,8 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-registry-
       - name: Whole-tree rules
         run: python scripts/check_policy.py tree
+      - name: Licence texts of the crates in the packages
+        run: python scripts/third_party_licenses.py check
       - name: Policy script tests
         run: |
           uv pip install --system pytest rdflib

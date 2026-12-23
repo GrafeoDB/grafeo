@@ -16,7 +16,8 @@ use crate::query::plan::AggregateFunction;
 use crate::query::plan::DistinctOp;
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::plan::{
-    BinaryOp, EagerOp, JoinOp, JoinType, LeftJoinOp, ParameterScanOp, Projection, SetPropertyOp,
+    BinaryOp, EagerOp, JoinOp, JoinType, LeftJoinOp, LoadDataOp, ParameterScanOp, ProjectOp,
+    Projection, SetPropertyOp,
 };
 use crate::query::plan::{
     CountExpr, FilterOp, LimitOp, LogicalExpression, LogicalOperator, SkipOp, SortKey, SortOp,
@@ -196,6 +197,13 @@ impl CallImports {
             .cloned()
             .collect()
     }
+
+    /// Ends the import `name`: a clause gives the name to a new value
+    /// (`UNWIND`, `FOR`, `LET`), as a `WITH` item does.
+    pub(crate) fn end(&self, name: &str) {
+        self.0.borrow_mut().retain(|import| import != name);
+    }
+
     /// Whether `name` is an import of the body being translated.
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.0.borrow().iter().any(|import| import == name)
@@ -547,7 +555,7 @@ pub(crate) fn sort_keeping_input(
     if !kept_them {
         return wrap_sort(plan, keys);
     }
-    LogicalOperator::Project(crate::query::plan::ProjectOp {
+    LogicalOperator::Project(ProjectOp {
         projections: projected
             .into_iter()
             .map(|name| Projection {
@@ -942,6 +950,56 @@ impl GeneratedNames {
     /// way (the aggregate columns) must skip it.
     pub(crate) fn is_written(&self, name: &str) -> bool {
         self.written.contains(name)
+    }
+
+    /// The rows of `plan`, each with every row `load` reads. `row` is the
+    /// variables of `plan`, `None` when they are not known here. Where `plan`
+    /// has, or may have, the load's variable already, the join takes a name of
+    /// its own for the loaded row and a projection above it gives the row the
+    /// name the clause says: a filter on one name could go to either side of
+    /// the join.
+    #[cfg(any(feature = "gql", feature = "cypher"))]
+    pub(crate) fn with_loaded_rows(
+        &self,
+        plan: LogicalOperator,
+        row: Option<&HashSet<String>>,
+        mut load: LoadDataOp,
+    ) -> LogicalOperator {
+        let again = (row.is_none_or(|row| row.contains(&load.variable))
+            || may_hold_other_names(&plan))
+        .then(|| {
+            let own = self.next("_anon_");
+            Projection {
+                alias: Some(std::mem::replace(&mut load.variable, own.clone())),
+                expression: LogicalExpression::Variable(own),
+            }
+        });
+        let join = LogicalOperator::Join(JoinOp {
+            left: Box::new(plan),
+            right: Box::new(LogicalOperator::LoadData(load)),
+            join_type: JoinType::Cross,
+            conditions: vec![],
+        });
+        match again {
+            Some(item) => LogicalOperator::Project(ProjectOp {
+                projections: vec![item],
+                input: Box::new(join),
+                pass_through_input: true,
+            }),
+            None => join,
+        }
+    }
+}
+
+/// Whether the rows of `plan` may hold variables
+/// [`LogicalOperator::bound_variables`] does not list: the columns of a
+/// procedure, or those of the row a subquery with `*` runs for.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+fn may_hold_other_names(plan: &LogicalOperator) -> bool {
+    match plan {
+        LogicalOperator::CallProcedure(_) => true,
+        LogicalOperator::ParameterScan(scan) => scan.columns.iter().any(|column| column == "*"),
+        _ => plan.children().into_iter().any(may_hold_other_names),
     }
 }
 
@@ -1806,21 +1864,31 @@ fn row_variables(rows: &LogicalOperator, imports: Option<&HashSet<String>>) -> H
 /// map that reads an imported value) is a condition of the join: it decides
 /// which matches count, so it moves there. `imports` is what a subquery's
 /// `WITH *` imports (see [`row_variables`]).
+///
+/// # Errors
+///
+/// Returns the plan depth error when a side is too deep to walk: one clause
+/// may hold thousands of hops or comma-separated patterns.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) fn optional_join(
-    left: LogicalOperator,
-    right: LogicalOperator,
+    mut left: LogicalOperator,
+    mut right: LogicalOperator,
     imports: Option<&HashSet<String>>,
-) -> LogicalOperator {
+) -> Result<LogicalOperator> {
+    // Both before either error returns: a side too deep to walk is too deep
+    // to drop.
+    let left_fits = crate::query::limits::check_partial_plan_depth(&mut left);
+    crate::query::limits::check_optional_patterns_depth(&mut right)?;
+    left_fits?;
     let left_vars = row_variables(&left, imports);
     let right_vars = row_variables(&right, imports);
     let mut moved = Vec::new();
     let right = take_left_reading_filters(right, &left_vars, &right_vars, &mut moved);
-    LogicalOperator::LeftJoin(LeftJoinOp {
+    Ok(LogicalOperator::LeftJoin(LeftJoinOp {
         left: Box::new(left),
         right: Box::new(right),
         condition: join_conjuncts(moved),
-    })
+    }))
 }
 
 /// Removes from the filters of `plan` (down its pattern) the conjuncts that

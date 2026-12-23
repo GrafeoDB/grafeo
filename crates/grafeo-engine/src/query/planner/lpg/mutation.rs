@@ -627,7 +627,7 @@ impl super::Planner {
                 unwind_op
             });
 
-        Ok((operator, columns))
+        Ok(self.without_replaced(operator, columns, final_input_columns.len()))
     }
 
     /// Plans a MERGE operator.

@@ -237,10 +237,10 @@ impl GqlTranslator {
                     }
                     Ok(LogicalExpression::CountSubquery(Box::new(inner_plan)))
                 } else {
-                    let inner_logical_plan = self.translate_query(query)?;
-                    Ok(LogicalExpression::ValueSubquery(Box::new(
-                        inner_logical_plan.root,
-                    )))
+                    let mut inner_plan = self.translate_query(query)?.root;
+                    // The statement around the subquery may walk its body.
+                    crate::query::limits::check_partial_plan_depth(&mut inner_plan)?;
+                    Ok(LogicalExpression::ValueSubquery(Box::new(inner_plan)))
                 }
             }
             ast::Expression::ListComprehension {

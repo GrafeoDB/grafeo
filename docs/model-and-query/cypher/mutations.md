@@ -287,6 +287,8 @@ LOAD CSV WITH HEADERS FROM 'file:///data/people.csv' AS row
 RETURN row.name
 ```
 
+After another clause, `LOAD CSV` gives the file's rows for each row before it, whose variables stay in scope: `MATCH (c:City) LOAD CSV FROM 'data/people.csv' AS row` gives every city with every line of the file. The file is then held in memory while the clause runs, so put `LOAD CSV` first for a large file.
+
 !!! note "File path restrictions"
     LOAD CSV reads from the local filesystem only. You can give a path, relative to the working directory or absolute (e.g., `'data/people.csv'`, `'/srv/data/people.csv'`), or a `file:` URL as RFC 8089 reads it: `'file:///srv/data/people.csv'` and `'file://localhost/srv/data/people.csv'` both name `/srv/data/people.csv`, and on Windows `'file:///C:/data/people.csv'` names `C:/data/people.csv`. A URL always names an absolute path; `%20` in it is a space. A `file:` URL with another host, and remote URLs such as `http://` or `https://`, are refused.
 

@@ -300,6 +300,7 @@ mod mvcc_integration;
 mod named_graph_modify;
 mod named_graph_modify_durability;
 mod named_graphs;
+mod names_given_again;
 mod next_then_call;
 mod no_dangling_edges;
 mod node_edges;

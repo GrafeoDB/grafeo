@@ -15,8 +15,9 @@ use super::common::{
     check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, expand_subquery_return_star,
     flatten_and_conjuncts, has_all_labels, is_aggregate_function, is_binary_set_function,
-    join_and_conjuncts, no_result, optional_join, push_set_property, references_any, with_imports,
-    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    join_and_conjuncts, no_result, optional_join, push_set_property, references_any,
+    subquery_reads, with_imports, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip,
+    wrap_sort,
 };
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
@@ -802,13 +803,16 @@ impl GqlTranslator {
             // Whether the clause before is an OPTIONAL MATCH, whose graph
             // pattern a WHERE right after it belongs to
             let mut after_optional_match = false;
+            let mut after_with = false;
             for clause in &query.ordered_clauses {
                 // A clause may walk the plan below it recursively (the
                 // variables it binds): stop before that is too deep.
                 crate::query::limits::check_partial_plan_depth(&mut plan)?;
                 // What the clause before projected, if it was a WITH: an
-                // ORDER BY right after it sorts that. Only a WITH sets it.
+                // ORDER BY right after it sorts that. Only a WITH sets it, and
+                // a LET right after one hands it on.
                 let sort_scope = self.sort_scope.take();
+                let mut handed_on = None;
                 match clause {
                     ast::QueryClause::Match(match_clause) => {
                         if matches!(plan, LogicalOperator::Empty) && match_clause.optional {
@@ -831,25 +835,9 @@ impl GqlTranslator {
                             plan = self.translate_match_with_input(match_clause, Some(input))?;
                         }
                     }
-                    ast::QueryClause::Unwind(unwind_clause) => {
-                        let expression = self.translate_expression(&unwind_clause.expression)?;
-                        plan = LogicalOperator::Unwind(UnwindOp {
-                            expression,
-                            variable: unwind_clause.alias.clone(),
-                            ordinality_var: None,
-                            offset_var: None,
-                            input: Box::new(plan),
-                        });
-                    }
-                    ast::QueryClause::For(unwind_clause) => {
-                        let expression = self.translate_expression(&unwind_clause.expression)?;
-                        plan = LogicalOperator::Unwind(UnwindOp {
-                            expression,
-                            variable: unwind_clause.alias.clone(),
-                            ordinality_var: unwind_clause.ordinality_var.clone(),
-                            offset_var: unwind_clause.offset_var.clone(),
-                            input: Box::new(plan),
-                        });
+                    ast::QueryClause::Unwind(unwind_clause)
+                    | ast::QueryClause::For(unwind_clause) => {
+                        plan = self.translate_unwind(unwind_clause, plan)?;
                     }
                     ast::QueryClause::Create(create_clause) => {
                         plan = add_write_clause(plan, |plan| {
@@ -872,20 +860,9 @@ impl GqlTranslator {
                         plan = self.translate_merge(merge_clause, plan)?;
                     }
                     ast::QueryClause::Let(bindings) => {
-                        // `LET a = e1, b = e2` is `LET a = e1 LET b = e2` (ISO
-                        // GQL, let statement): each definition is a Project
-                        // that adds its column, so a later one reads the
-                        // earlier ones.
-                        for (name, expr) in bindings {
-                            let logical_expr = self.translate_expression(expr)?;
-                            plan = LogicalOperator::Project(ProjectOp {
-                                projections: vec![Projection {
-                                    expression: logical_expr,
-                                    alias: Some(name.clone()),
-                                }],
-                                input: Box::new(plan),
-                                pass_through_input: true,
-                            });
+                        plan = self.translate_let(bindings, plan)?;
+                        if let Some(scope) = sort_scope.filter(|_| after_with) {
+                            handed_on = self.sort_scope_after_let(scope, bindings)?;
                         }
                     }
                     ast::QueryClause::Remove(remove_clause) => {
@@ -926,17 +903,13 @@ impl GqlTranslator {
                         }
                     }
                     ast::QueryClause::LoadData(load_clause) => {
-                        let load_plan = self.translate_load_data(load_clause);
+                        let load = Self::translate_load_data(load_clause);
                         if matches!(plan, LogicalOperator::Empty) {
-                            plan = load_plan;
+                            plan = LogicalOperator::LoadData(load);
                         } else {
-                            // Cross join with existing plan
-                            plan = LogicalOperator::Join(JoinOp {
-                                left: Box::new(plan),
-                                right: Box::new(load_plan),
-                                join_type: JoinType::Cross,
-                                conditions: vec![],
-                            });
+                            self.call_imports.end(&load.variable);
+                            let row = plan.bound_variables(self.call_scope.borrow().as_ref());
+                            plan = self.names.with_loaded_rows(plan, row.as_ref(), load);
                         }
                     }
                     // A WHERE right after an OPTIONAL MATCH is part of it and
@@ -952,8 +925,9 @@ impl GqlTranslator {
                     // one every part reads.
                     ast::QueryClause::Use(_) => {}
                 }
-                if !matches!(clause, ast::QueryClause::With(_)) {
-                    self.sort_scope.replace(None);
+                after_with = matches!(clause, ast::QueryClause::With(_));
+                if !after_with {
+                    self.sort_scope.replace(handed_on);
                 }
                 after_optional_match =
                     matches!(clause, ast::QueryClause::Match(found) if found.optional);
@@ -979,14 +953,7 @@ impl GqlTranslator {
             }
 
             for unwind_clause in &query.unwind_clauses {
-                let expression = self.translate_expression(&unwind_clause.expression)?;
-                plan = LogicalOperator::Unwind(UnwindOp {
-                    expression,
-                    variable: unwind_clause.alias.clone(),
-                    ordinality_var: unwind_clause.ordinality_var.clone(),
-                    offset_var: unwind_clause.offset_var.clone(),
-                    input: Box::new(plan),
-                });
+                plan = self.translate_unwind(unwind_clause, plan)?;
             }
 
             for merge_clause in &query.merge_clauses {
@@ -1757,23 +1724,85 @@ impl GqlTranslator {
         Ok(result)
     }
 
-    /// Translates `CALL { subquery }` to an Apply operator with proper scope.
-    ///
-    /// When the subquery starts with `WITH <vars>`, the variables are treated
+    /// Translates an UNWIND or a FOR on the rows of `input`.
+    fn translate_unwind(
+        &self,
+        unwind: &ast::UnwindClause,
+        input: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        let expression = self.translate_expression(&unwind.expression)?;
+        for name in std::iter::once(&unwind.alias)
+            .chain(&unwind.ordinality_var)
+            .chain(&unwind.offset_var)
+        {
+            self.call_imports.end(name);
+        }
+        Ok(LogicalOperator::Unwind(UnwindOp {
+            expression,
+            variable: unwind.alias.clone(),
+            ordinality_var: unwind.ordinality_var.clone(),
+            offset_var: unwind.offset_var.clone(),
+            input: Box::new(input),
+        }))
+    }
+
+    /// Translates a LET on the rows of `plan`. `LET a = e1, b = e2` is
+    /// `LET a = e1 LET b = e2` (ISO GQL, let statement): a definition reads the
+    /// ones before it. The definitions up to one that does, or that gives a
+    /// name again, are one Project that adds their columns, so a long LET is
+    /// no deeper a plan than a short one.
+    fn translate_let(
+        &self,
+        bindings: &[(String, ast::Expression)],
+        mut plan: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        let add = |plan, projections| {
+            LogicalOperator::Project(ProjectOp {
+                projections,
+                input: Box::new(plan),
+                pass_through_input: true,
+            })
+        };
+        let mut projections: Vec<Projection> = Vec::new();
+        let mut given: HashSet<&str> = HashSet::new();
+        for (name, expression) in bindings {
+            let expression = self.translate_expression(expression)?;
+            let reads_a_given_name = || {
+                let mut read = HashSet::new();
+                collect_expression_variables(&expression, &mut read);
+                subquery_reads(&expression).is_none_or(|in_subqueries| {
+                    (read.iter().chain(&in_subqueries)).any(|read| given.contains(read.as_str()))
+                })
+            };
+            if !given.is_empty() && (given.contains(name.as_str()) || reads_a_given_name()) {
+                plan = add(plan, std::mem::take(&mut projections));
+                crate::query::limits::check_partial_plan_depth(&mut plan)?;
+                given.clear();
+            }
+            self.call_imports.end(name);
+            given.insert(name);
+            projections.push(Projection {
+                expression,
+                alias: Some(name.clone()),
+            });
+        }
+        Ok(add(plan, projections))
+    }
+
     /// Translates a `LoadDataClause` to a `LoadData` logical operator.
-    fn translate_load_data(&self, load: &ast::LoadDataClause) -> LogicalOperator {
+    fn translate_load_data(load: &ast::LoadDataClause) -> LoadDataOp {
         let format = match load.format {
             ast::LoadFormat::Csv => LoadDataFormat::Csv,
             ast::LoadFormat::Jsonl => LoadDataFormat::Jsonl,
             ast::LoadFormat::Parquet => LoadDataFormat::Parquet,
         };
-        LogicalOperator::LoadData(LoadDataOp {
+        LoadDataOp {
             format,
             with_headers: load.with_headers,
             path: load.path.clone(),
             variable: load.variable.clone(),
             field_terminator: load.field_terminator,
-        })
+        }
     }
 
     /// Applies a SET clause to `plan`: its assignments, then its labels.
@@ -1883,23 +1912,11 @@ impl GqlTranslator {
                 .iter()
                 .any(|item| contains_aggregate(&item.expression));
 
-            // What an ORDER BY right after this WITH reads: its items, and the
-            // variables of its LET bindings.
-            let mut scope_items = items.clone();
-            scope_items.extend(
-                with_clause
-                    .let_bindings
-                    .iter()
-                    .map(|(name, _)| ast::ReturnItem {
-                        expression: ast::Expression::Variable(name.clone()),
-                        alias: None,
-                        span: None,
-                    }),
-            );
+            // What an ORDER BY right after this WITH reads: its items.
             self.sort_scope.replace(Some(sort::SortScope {
                 aggregating: has_aggregates,
                 distinct: with_clause.distinct,
-                items: scope_items,
+                items: items.clone(),
             }));
 
             if has_aggregates {
@@ -1992,24 +2009,6 @@ impl GqlTranslator {
             }
         }
         // WITH * skips projection: all variables pass through unchanged
-
-        // Handle LET bindings attached to this WITH clause.
-        // LET adds new columns without replacing existing ones.
-        if !with_clause.let_bindings.is_empty() {
-            let mut let_projections = Vec::new();
-            for (name, expr) in &with_clause.let_bindings {
-                let logical_expr = self.translate_expression(expr)?;
-                let_projections.push(Projection {
-                    expression: logical_expr,
-                    alias: Some(name.clone()),
-                });
-            }
-            plan = LogicalOperator::Project(ProjectOp {
-                projections: let_projections,
-                input: Box::new(plan),
-                pass_through_input: true,
-            });
-        }
 
         // Apply WHERE filter if present in WITH clause.
         // For aggregate WITH clauses, the WHERE was already split into
@@ -2206,14 +2205,11 @@ impl GqlTranslator {
             .any(|part| holds_union(&part.pattern))
         {
             let matches = self.translate_match(clause)?;
-            return Ok(optional_join(
-                rows,
-                matches,
-                self.call_scope.borrow().as_ref(),
-            ));
+            return optional_join(rows, matches, self.call_scope.borrow().as_ref());
         }
         let plan = self.for_each_row(Some(rows), |start, bound| {
-            let plan = self.translate_match_with_input(clause, start.cloned())?;
+            let mut plan = self.translate_match_with_input(clause, start.cloned())?;
+            crate::query::limits::check_partial_plan_depth(&mut plan)?;
             let holds = plan.bound_variables(self.call_scope.borrow().as_ref());
             let mut names: Vec<String> = Vec::new();
             for name in clause.patterns.iter().flat_map(|part| {
@@ -2796,7 +2792,7 @@ impl GqlTranslator {
                 .map(|name| (LogicalExpression::Variable(name.clone()), name))
                 .collect()
         };
-        let Some(input) = input else {
+        let Some(mut input) = input else {
             let (plan, columns) = self.with_paths_of(build(None, &HashSet::new())?);
             let given = plan.bound_variables(None);
             if !columns.is_empty() && given == Some(columns.iter().cloned().collect()) {
@@ -2814,6 +2810,7 @@ impl GqlTranslator {
                 pass_through_input: false,
             }));
         };
+        crate::query::limits::check_partial_plan_depth(&mut input)?;
         let bound = input
             .bound_variables(self.call_scope.borrow().as_ref())
             .ok_or_else(|| {
@@ -2892,12 +2889,13 @@ impl GqlTranslator {
             let mut names: Vec<String> = Vec::new();
             let mut plans = Vec::with_capacity(sides.len());
             for side in sides {
-                let plan = self.translate_pattern_with_alias(
+                let mut plan = self.translate_pattern_with_alias(
                     side,
                     start.cloned(),
                     path.as_deref(),
                     path_mode,
                 )?;
+                crate::query::limits::check_partial_plan_depth(&mut plan)?;
                 // An inner node of a repeated pattern has a name there only.
                 let holds = plan.bound_variables(self.call_scope.borrow().as_ref());
                 let mut binds = Self::ordered_pattern_variables(side);
@@ -3179,10 +3177,20 @@ impl GqlTranslator {
                 }?;
                 Ok(match (copied_to, subpath_var) {
                     (Some(outer), Some(inner)) => LogicalOperator::Project(ProjectOp {
-                        projections: vec![Projection {
-                            expression: LogicalExpression::Variable(inner.clone()),
-                            alias: Some(outer.to_string()),
-                        }],
+                        projections: vec![
+                            // Tells a path a pattern binds from one a LET gives
+                            Projection {
+                                expression: LogicalExpression::builtin(
+                                    plan::BuiltinFunction::Nodes,
+                                    vec![LogicalExpression::Variable(inner.clone())],
+                                ),
+                                alias: Some(format!("_path_nodes_{outer}")),
+                            },
+                            Projection {
+                                expression: LogicalExpression::Variable(inner.clone()),
+                                alias: Some(outer.to_string()),
+                            },
+                        ],
                         input: Box::new(plan),
                         pass_through_input: true,
                     }),
@@ -3420,6 +3428,9 @@ impl GqlTranslator {
             } else {
                 self.translate_match_with_input(match_clause, Some(plan))?
             };
+            // The next clause, and the statement around the subquery, may walk
+            // the plan.
+            crate::query::limits::check_partial_plan_depth(&mut plan)?;
         }
 
         if let Some(where_clause) = &query.where_clause {

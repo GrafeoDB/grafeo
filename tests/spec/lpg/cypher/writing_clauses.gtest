@@ -720,3 +720,35 @@ tests:
     expect:
       rows:
         - [5000, 5000]
+
+  # ---------------------------------------------------------------------------
+  # A name given again means the new value: writes used to take the node that
+  # had the name before
+  # ---------------------------------------------------------------------------
+
+  - name: foreach_under_a_used_name_deletes_its_own_node
+    statements:
+      - "CREATE (:Person {name: 'Vincent'}), (:Person {name: 'Jules'})"
+      - "MATCH (v:Person {name: 'Vincent'}), (j:Person {name: 'Jules'}) FOREACH (j IN [v] | DETACH DELETE j)"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Jules]
+
+  - name: unwind_under_a_used_name_deletes_its_own_node
+    statements:
+      - "CREATE (:Person {name: 'Vincent'}), (:Person {name: 'Jules'})"
+      - "MATCH (v:Person {name: 'Vincent'}), (j:Person {name: 'Jules'}) UNWIND [v] AS j DETACH DELETE j"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Jules]
+
+  # The variable of a FOREACH ends with it
+  - name: foreach_under_a_used_name_gives_the_name_back
+    setup:
+      - "CREATE (:Person {name: 'Vincent'}), (:Person {name: 'Jules'})"
+    query: "MATCH (v:Person {name: 'Vincent'}), (j:Person {name: 'Jules'}) FOREACH (j IN [v] | SET j.seen = true) RETURN j.name, j.seen"
+    expect:
+      rows:
+        - [Jules, null]

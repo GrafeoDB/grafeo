@@ -25,11 +25,21 @@ Performance release: range filters on number properties run faster, and Cypher r
 
 ### Fixed
 
+- **A name given again by `UNWIND`, `FOR`, `LET`, `FOREACH` or `LOAD DATA` means the new value everywhere**: `SET`, `REMOVE`, `DELETE`, `MERGE`, patterns and subqueries used the variable that had the name before, so `LET m = z DETACH DELETE m` deleted the old `m`.
+- **An imported variable ends when its name gets a new value**: in `CALL (m) { UNWIND [7] AS m WITH 1 AS x RETURN m AS j }` the last `m` is an undefined variable, as after `WITH 7 AS m`, where it gave 7 or, after an aggregation, the imported value.
+- **A `LET` after a `WITH` runs after its `WHERE`**: `WITH m WHERE m.i = 3 LET m = 5` gave no row, and `WITH n LET a = 1, b = a` failed. After `WITH count(*) AS c LET c = 0 - c`, `ORDER BY count(*)` is refused, where it sorted by the new `c`.
+- **A `LET` may be long**: definitions that do not read one another no longer count one by one toward the plan depth limit of 128.
+- **The item and the position of a `FOR` need two names**: `FOR x IN xs WITH ORDINALITY x` is a syntax error (ISO/IEC 39075 14.8), where `x` was the position.
+- **Cypher's `LOAD CSV` keeps the clauses before it**: a `CREATE`, `SET` or `DELETE` before it did nothing, without an error, and the rows of a `MATCH` or `UNWIND` were dropped. The file's rows now join each row before them, as with GQL's `LOAD DATA`, and `LOAD CSV` may stand in a `CALL { }` body, where it was a syntax error.
+- **A statement of thousands of clauses or patterns no longer ends the process**: 3,000 `MERGE` or `OPTIONAL MATCH` clauses, or 1,500 `UNWIND` before a `CREATE`, give the plan depth error in Cypher, and so do as many clauses in the body of a GQL `EXISTS` or `COUNT`. The same holds for 3,000 `OPTIONAL MATCH` in a SQL/PGQ `GRAPH_TABLE`, and for 3,000 patterns or hops in one `OPTIONAL MATCH`, one side of a GQL path union, one Cypher pattern comprehension or a subquery in the `WHERE` of an `OPTIONAL MATCH`.
 - **`localdatetime` and `localtime` keep the local fields of a value with an offset** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): both, and `CAST` to `LOCALDATETIME` and `LOCALTIME`, give 12:00 for 12:00+01:00, where `localdatetime` gave 11:00 and `localtime` kept the offset.
 - **A duration map keeps its fractions and its milliseconds** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): `duration({days: 1.5})` is `P1DT12H`, where the fraction was cut and `milliseconds` and `microseconds` were ignored. A duration that does not fit raises `22003`.
 - **An offset is written with its seconds**: a time or datetime at `+02:05:59` was written with `+02:05`. In Python such a value comes back as `grafeo.Time` or `grafeo.ZonedDateTime`, which passes back unchanged.
 - **`datetime` and `time` keep the offset of a map in GQL** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): `datetime({year: 2024, month: 3, day: 15, hour: 12, timezone: '+02:00'})` is the instant 10:00, as for a text, and `time({...})` keeps the offset, where both dropped it.
 - **A temporal text is read to its end**: text past the value (`P1D junk`, or an offset after nine digits of a fraction) was dropped or panicked, and signs (`2024-+3-+5`) and offsets past 18 hours were taken; such a text now reads as no value.
+- **The CLI's npm platform packages say Apache-2.0**: `@grafeo-db/cli-linux-x64` and the other four named AGPL-3.0-or-later as their licence in every version up to 0.6.4, while Grafeo and `@grafeo-db/cli` are Apache-2.0.
+- **The packages carry the notice for Unicode's data**: every package and archive with a compiled Grafeo now ships `NOTICE` and `LICENSE-UNICODE`, for the Unicode tables `normalize()` uses.
+- **The packages carry the licences of the crates in them**: every package and archive with a compiled Grafeo now ships `LICENSE-THIRD-PARTY`, with the licence and notice texts of the Rust crates and the standard library it is built from. Up to 0.6.4 these texts were missing.
 
 ## [0.6.4] - 2026-12-20
 

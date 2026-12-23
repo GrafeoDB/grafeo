@@ -138,7 +138,7 @@ jobs:
           cp target/${{ matrix.target }}/release/grafeo "$STAGING/" || true
           cp target/${{ matrix.target }}/release/libgrafeo_c.so "$STAGING/" || true
           cp target/${{ matrix.target }}/release/libgrafeo_c.dylib "$STAGING/" || true
-          cp LICENSE README.md crates/bindings/c/grafeo.h "$STAGING/"
+          cp LICENSE LICENSE-THIRD-PARTY NOTICE crates/grafeo-core/LICENSE-UNICODE README.md crates/bindings/c/grafeo.h "$STAGING/"
           tar czvf "${STAGING}.tar.gz" "$STAGING"
 
       - name: Package (Windows)
@@ -149,7 +149,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $staging
           Copy-Item target/${{ matrix.target }}/release/grafeo.exe $staging/ -ErrorAction SilentlyContinue
           Copy-Item target/${{ matrix.target }}/release/grafeo_c.dll $staging/ -ErrorAction SilentlyContinue
-          Copy-Item LICENSE, README.md, crates/bindings/c/grafeo.h $staging/
+          Copy-Item LICENSE, LICENSE-THIRD-PARTY, NOTICE, crates/grafeo-core/LICENSE-UNICODE, README.md, crates/bindings/c/grafeo.h $staging/
           Compress-Archive -Path $staging -DestinationPath "${staging}.zip"
 
       - name: Upload Release Asset
@@ -472,6 +472,7 @@ jobs:
         working-directory: crates/bindings/node
         run: |
           for dir in npm/*/; do
+            (cd "$GITHUB_WORKSPACE" && cp LICENSE LICENSE-THIRD-PARTY NOTICE crates/grafeo-core/LICENSE-UNICODE "crates/bindings/node/$dir")
             (cd "$dir" && bash "$GITHUB_WORKSPACE/scripts/npm-publish.sh")
           done
 
@@ -523,6 +524,7 @@ jobs:
           # The build script generates the pkg/ directory via wasm-bindgen.
           # Copy our maintained package.json over the generated one.
           cp crates/bindings/wasm/package.json crates/bindings/wasm/pkg/package.json
+          cp LICENSE LICENSE-THIRD-PARTY NOTICE crates/grafeo-core/LICENSE-UNICODE crates/bindings/wasm/pkg/
 
       - name: Update npm (trusted publishing needs 11.5.1 or later)
         run: npm install -g npm@^11.5.1
@@ -561,7 +563,9 @@ jobs:
         run: bash scripts/build-wasm.sh --target bundler --out-dir crates/bindings/wasm/pkg-lite
 
       - name: Fix WASM lite package metadata
-        run: cp crates/bindings/wasm/package-lite.json crates/bindings/wasm/pkg-lite/package.json
+        run: |
+          cp crates/bindings/wasm/package-lite.json crates/bindings/wasm/pkg-lite/package.json
+          cp LICENSE LICENSE-THIRD-PARTY NOTICE crates/grafeo-core/LICENSE-UNICODE crates/bindings/wasm/pkg-lite/
 
       - name: Update npm (trusted publishing needs 11.5.1 or later)
         run: npm install -g npm@^11.5.1
@@ -632,16 +636,17 @@ jobs:
             "name": "@grafeo-db/cli-${{ matrix.npm_platform }}",
             "version": "${VERSION}",
             "description": "Grafeo CLI binary for ${{ matrix.npm_platform }}",
-            "license": "AGPL-3.0-or-later",
+            "license": "Apache-2.0",
             "repository": {
               "type": "git",
               "url": "https://github.com/GrafeoDB/grafeo"
             },
             "os": ["${{ matrix.os }}"],
             "cpu": ["${{ matrix.cpu }}"],
-            "files": ["${{ matrix.binary }}"]
+            "files": ["${{ matrix.binary }}", "NOTICE", "LICENSE-THIRD-PARTY", "LICENSE-UNICODE"]
           }
           EOF
+          (cd "$GITHUB_WORKSPACE" && cp LICENSE LICENSE-THIRD-PARTY NOTICE crates/grafeo-core/LICENSE-UNICODE platform-pkg/)
           chmod +x ${{ matrix.binary }} 2>/dev/null || true
           ls -la
 
@@ -781,6 +786,7 @@ jobs:
           sed -i "s/^version = .*/version = \"${VERSION}\"/" pyproject.toml
           sed -i "s/__version__ = .*/__version__ = \"${VERSION}\"/" grafeo_cli/__init__.py
           chmod +x "grafeo_cli/${{ matrix.binary }}" 2>/dev/null || true
+          (cd "$GITHUB_WORKSPACE" && cp LICENSE LICENSE-THIRD-PARTY NOTICE crates/grafeo-core/LICENSE-UNICODE packages/grafeo-cli-python/)
           pip install build hatchling wheel
           python -m build --wheel
           python -m wheel tags --platform-tag=${{ matrix.wheel_platform }} --remove dist/*.whl

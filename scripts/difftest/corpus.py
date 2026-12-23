@@ -448,7 +448,22 @@ def rdf_complex_paths(grafeo):
 
 WRITE_FIXTURES = {
     "rdf_graphs_writes": {"DZ"},
-    "writes": {"BR", "BS", "BU", "CT", "DB", "ES", "EU", "EV", "FA", "FU", "FV", "FX"},
+    "writes": {
+        "BR",
+        "BS",
+        "BU",
+        "CT",
+        "DB",
+        "ES",
+        "EU",
+        "EV",
+        "FA",
+        "FU",
+        "FV",
+        "FX",
+        "GM",
+        "GN",
+    },
     "rdf_writes": {"DD"},
     "merges": {"CC"},
     "leads": {"CF"},
@@ -4243,5 +4258,74 @@ for case_id, query, languages in [
     ("FY23", "RETURN TIMESTAMP '2024-01-15T14:30:00' = DATETIME '2024-01-15t14:30:00' AS same", GQL),
 ]:
     case(case_id, query, languages, "empty")
+
+# GM: a name that UNWIND, FOR, LET or FOREACH gives again means the new value (0.6.5): writes,
+#     patterns, subqueries and CALL (m) took the variable that had the name before (GM3 to GM9,
+#     GM11 to GM18), and a star failed (GM10) or compared both (GM19); RETURN had the new value
+#     already (GM2). A LET after a WITH runs after its WHERE and DISTINCT (GM20 to GM22), an import
+#     ends when its name has a new value (GM23, GM24), and the position of a FOR takes another name
+#     than its item (GM25). A path may replace a node (GM26), and an ORDER BY after the LET reads the
+#     WITH's expressions (GM28) but those with a new value (GM27)
+for case_id, query, languages in [
+    ("GM1", "CREATE (:Gm {i: 1})-[:GM]->(:Gm {i: 2}), (:Gm {i: 3})", CYPHER),
+    ("GM2", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m RETURN m.i AS i", CYPHER),
+    ("GM3", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m SET m.unwound = true", CYPHER),
+    ("GM4", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) FOREACH (m IN [z] | SET m.each = true)", CYPHER),
+    ("GM5", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m MATCH (a)-[:GM]->(m) RETURN a.i AS i", CYPHER),
+    ("GM6", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m RETURN EXISTS { MATCH (a)-[:GM]->(m) WHERE a.i = 1 } AS e", CYPHER),
+    ("GM7", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m CALL (m) { RETURN m.i AS j } RETURN j", CYPHER),
+    ("GM8", "MATCH (n:Gm) RETURN n.i AS i, n.unwound AS u, n.each AS e", CYPHER),
+    ("GM9", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) FOREACH (m IN [z] | DETACH DELETE m)", CYPHER),
+    ("GM10", "MATCH (m:Gm {i: 3}) UNWIND [7] AS m RETURN *", CYPHER),
+    ("GM11", "MATCH (n:Gm) RETURN n.i AS i", CYPHER),
+    ("GM12", "INSERT (:Gm {i: 1})-[:GM]->(:Gm {i: 2}), (:Gm {i: 3})", GQL),
+    ("GM13", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) LET m = z SET m.given = true", GQL),
+    ("GM14", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) FOR m IN [z] SET m.unwound = true", GQL),
+    ("GM15", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) LET m = z MATCH (a)-[:GM]->(m) RETURN a.i AS i", GQL),
+    ("GM16", "MATCH (n:Gm) RETURN n.i AS i, n.given AS g, n.unwound AS u", GQL),
+    ("GM17", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) LET m = z DETACH DELETE m", GQL),
+    ("GM18", "MATCH (n:Gm) RETURN n.i AS i", GQL),
+]:
+    case(case_id, query, languages, "writes")
+case("GM19", "MATCH (m:Person) UNWIND [7] AS m WITH DISTINCT * RETURN m")
+case("GM20", "MATCH (m:Person) WITH m WHERE m.age = 30 LET m = 5 RETURN m", GQL)
+case("GM21", "MATCH (n:Person {name: 'Gus'}) WITH n LET a = 1, b = a RETURN b", GQL)
+case("GM22", "MATCH (n:Person) WITH DISTINCT n.age AS x LET x = 1 RETURN x", GQL)
+case("GM23", "MATCH (m:Person) CALL (m) { UNWIND [7] AS m WITH 1 AS x RETURN m AS j } RETURN j")
+case("GM24", "MATCH (m:Person) CALL (m) { UNWIND [7] AS m WITH count(*) AS x RETURN m AS j } RETURN j.age AS a")
+case("GM25", "FOR x IN [5, 6] WITH ORDINALITY x RETURN x", GQL)
+case(
+    "GM26",
+    "MATCH (m:Person {name: 'Gus'}) MATCH p = (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}) LET m = p RETURN path_length(m) AS l",
+    GQL,
+)
+case("GM27", "MATCH (n:Person)-[:KNOWS]-() WITH n.name AS x, count(*) AS c LET c = 0 - c ORDER BY count(*) DESC, x RETURN x", GQL)
+case("GM28", "MATCH (n:Person)-[:KNOWS]-() WITH n.name AS x, count(*) AS c LET y = 1 ORDER BY count(*) DESC, x RETURN x", GQL)
+
+# GN: a file loaded after another clause (0.6.5): Cypher's LOAD CSV keeps the clauses before it, as
+#     GQL's LOAD DATA does (GQL is GN1 to GN8, Cypher the same from GN9). Each write case is
+#     followed by what it left.
+GN_FILE = os.path.join(SCRATCH.name, "gn.csv").replace("\\", "/")
+with open(GN_FILE, "w", encoding="utf-8") as file:
+    file.write("i\n1\n2\n")
+GN_LOAD = [
+    (GQL, "g", 1, f"LOAD DATA FROM '{GN_FILE}' FORMAT CSV WITH HEADERS AS row", "INSERT"),
+    (CYPHER, "c", 9, f"LOAD CSV WITH HEADERS FROM '{GN_FILE}' AS row", "CREATE"),
+]
+for language, letter, first, load, create in GN_LOAD:
+    for number, query in enumerate(
+        [
+            f"{load} RETURN toInteger(row.i) AS k",
+            f"UNWIND [1, 2, 3] AS x {load} RETURN toInteger(row.i) AS k",
+            f"UNWIND [1, 2, 3] AS x {load} RETURN x * 10 + toInteger(row.i) AS k",
+            f"{create} (:GnMade{letter}) WITH 1 AS one {load} RETURN toInteger(row.i) AS k",
+            f"MATCH (a:GnMade{letter}) RETURN count(a) AS c",
+            f"{create} (:GnGone{letter} {{i: 1}}), (:GnGone{letter} {{i: 2}})",
+            f"MATCH (n:GnGone{letter}) DETACH DELETE n {load} RETURN toInteger(row.i) AS k",
+            f"MATCH (n:GnGone{letter}) RETURN count(n) AS c",
+        ],
+        start=first,
+    ):
+        case(f"GN{number}", query, language, "writes")
 
 # fmt: on

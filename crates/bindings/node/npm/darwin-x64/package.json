@@ -9,7 +9,10 @@
   ],
   "main": "grafeo.darwin-x64.node",
   "files": [
-    "grafeo.darwin-x64.node"
+    "grafeo.darwin-x64.node",
+    "NOTICE",
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-UNICODE"
   ],
   "description": "Grafeo native binding for macOS x64",
   "license": "Apache-2.0",

@@ -29,3 +29,28 @@ FY8|cypher 50202c1896 A map that mixes two forms of a date (month and week) fail
 FY8|gql 50202c1896 A map that mixes two forms of a date (month and week) fails with 22G05 (ISO/IEC 39075 20.27); 0.6.4 ignored the week.
 FY9|cypher f2da5b704f localtime gives a local time: it drops the offset, which 0.6.4 kept.
 FY9|gql 73bce720c0 localtime gives a local time: it drops the offset, which 0.6.4 kept.
+GM10|cypher 1df5d3d720 RETURN * has the name m once, with the new value; 0.6.4 refused it as a duplicate column.
+GM11|cypher 24e5357a13 What GM9 left: nodes 1 and 3, where 0.6.4 left 1 and 2.
+GM15|gql 79836ee699 A MATCH after LET m = z starts from z; 0.6.4 matched the node m was before.
+GM16|gql 8e1e817247 What GM13 and GM14 wrote: both properties are on node 2, where 0.6.4 put them on node 3.
+GM18|gql 927fb88901 What GM17 left: nodes 1 and 3, where 0.6.4 left 1 and 2.
+GM19|cypher 1df5d3d720 WITH DISTINCT * compares the new value of m only, so one row; 0.6.4 compared the old m too.
+GM19|gql 1df5d3d720 WITH DISTINCT * compares the new value of m only, so one row; 0.6.4 compared the old m too.
+GM20|gql 443f8fbd1a A LET after WITH m WHERE runs after the WHERE, so the row stays; 0.6.4 filtered on the new m and gave none.
+GM21|gql a5126cf965 A LET after a WITH reads its own earlier definitions (ISO/IEC 39075, let statement); 0.6.4 did not find a.
+GM23|cypher dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after a WITH that leaves it out; 0.6.4 gave 7.
+GM23|gql dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after a WITH that leaves it out; 0.6.4 gave 7.
+GM24|cypher dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after the aggregation; 0.6.4 gave the imported node.
+GM24|gql dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after the aggregation; 0.6.4 gave the imported node.
+GM25|gql 0fc484f996 The item and the position of a FOR need two names (ISO/IEC 39075 14.8 SR 10 c); 0.6.4 gave the position.
+GM26|gql 1393b626c2 LET gives a name a path whatever it held before; 0.6.4 refused a path under the name of a node.
+GM27|gql 689a2c07bb After LET c = 0 - c the count(*) of the WITH is gone, so ordering by it is refused; 0.6.4 sorted by the new c.
+GM5|cypher a35df1b5a6 A MATCH after UNWIND [z] AS m starts from z; 0.6.4 matched the node m was before.
+GM6|cypher 0169553058 An EXISTS after UNWIND [z] AS m reads z; 0.6.4 read the node m was before.
+GM7|cypher 0f2cae870a CALL (m) imports the value m has by now; 0.6.4 imported the one before.
+GM8|cypher 40a8345a06 What GM3 and GM4 wrote: both properties are on node 2, where 0.6.4 put them on node 3.
+GN10|cypher ad356d43a1 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN11|cypher e73ab62d29 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN13|cypher ee2e439430 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN15|cypher 8202a15d29 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN16|cypher 8133434ea5 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.

@@ -31,7 +31,10 @@
     "grafeo_wasm.d.ts",
     "grafeo_wasm_bg.js",
     "grafeo_wasm_bg.wasm",
-    "grafeo_wasm_bg.wasm.d.ts"
+    "grafeo_wasm_bg.wasm.d.ts",
+    "NOTICE",
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-UNICODE"
   ],
   "sideEffects": [
     "./grafeo_wasm.js",

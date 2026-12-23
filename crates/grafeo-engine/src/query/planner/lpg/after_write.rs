@@ -391,6 +391,9 @@ impl<'a> Touched<'a> {
         // The variables that stand for the same entity down here as above
         // `op`, once a projection left some out.
         let mut kept: Option<HashSet<&str>> = None;
+        // The names a pass-through projection gives above: down here each is
+        // another variable's.
+        let mut given: HashSet<&str> = HashSet::new();
         while writes_pending(op) && read_in_one_pass(op) {
             match op {
                 // They drop rows, so a write above is no longer the last one to
@@ -399,7 +402,8 @@ impl<'a> Touched<'a> {
                 | LogicalOperator::Skip(_)
                 | LogicalOperator::Distinct(_)
                 | LogicalOperator::Unwind(_) => kept = Some(HashSet::new()),
-                LogicalOperator::Project(project) if project.pass_through_input => {}
+                LogicalOperator::Project(project) if project.pass_through_input => given
+                    .extend((project.projections.iter()).filter_map(|item| item.alias.as_deref())),
                 LogicalOperator::Project(project) => {
                     kept = Some(
                         project
@@ -421,8 +425,7 @@ impl<'a> Touched<'a> {
                     );
                 }
                 write => touched.add(write, |name| {
-                    kept.as_ref()
-                        .is_none_or(|kept| kept.contains(name))
+                    (!given.contains(name) && kept.as_ref().is_none_or(|kept| kept.contains(name)))
                         .then_some(name)
                 }),
             }

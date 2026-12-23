@@ -13,9 +13,10 @@
 #             on top of the default features; empty for the default variant
 #
 # The directory holds the shared library (with its import library on Windows),
-# grafeo.h, the C binding README, LICENSE and FEATURES.txt, which lists the
-# grafeo-c features the library was built with. grafeo.h declares every
-# function; a function whose feature is not in FEATURES.txt is not exported.
+# grafeo.h, the C binding README, LICENSE, LICENSE-THIRD-PARTY, NOTICE, LICENSE-UNICODE and
+# FEATURES.txt, which lists the grafeo-c features the library was built with.
+# grafeo.h declares every function; a function whose feature is not in
+# FEATURES.txt is not exported.
 set -euo pipefail
 
 if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
@@ -51,7 +52,7 @@ done
 
 cp "${repo_root}/crates/bindings/c/grafeo.h" "$staging/"
 cp "${repo_root}/crates/bindings/c/README.md" "$staging/"
-cp "${repo_root}/LICENSE" "$staging/"
+cp "${repo_root}/LICENSE" "${repo_root}/LICENSE-THIRD-PARTY" "${repo_root}/NOTICE" "${repo_root}/crates/grafeo-core/LICENSE-UNICODE" "$staging/"
 
 # The grafeo-c features this build has, as cargo resolves them for the same
 # feature selection (grafeo-c features are not unified with other workspace

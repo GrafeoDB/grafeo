@@ -599,11 +599,14 @@ impl<'a> Parser<'a> {
                     clauses.push(Clause::Limit(self.parse_expression()?));
                 }
                 TokenKind::Call => clauses.push(self.parse_call()?),
-                // FOREACH is a contextual keyword (not reserved)
+                // FOREACH and LOAD are contextual keywords (not reserved)
                 _ if self.can_be_identifier()
                     && self.get_identifier_text().eq_ignore_ascii_case("FOREACH") =>
                 {
                     clauses.push(Clause::ForEach(self.parse_foreach_clause()?));
+                }
+                _ if self.is_contextual("LOAD") => {
+                    clauses.push(Clause::LoadCsv(self.parse_load_csv_clause()?));
                 }
                 _ => break,
             }

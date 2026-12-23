@@ -205,6 +205,20 @@ fn reaching(files: &Files) -> Vec<Reach> {
             format!("LOAD CSV FROM '{bare_csv}' AS row RETURN row[1] AS name"),
             true,
         ),
+        reach(
+            "Cypher LOAD CSV after a clause that writes",
+            Language::Cypher,
+            format!("CREATE (:Marker) LOAD CSV FROM '{bare_csv}' AS row RETURN row[1] AS name"),
+            true,
+        ),
+        reach(
+            "Cypher LOAD CSV in a subquery",
+            Language::Cypher,
+            format!(
+                "CALL {{ LOAD CSV FROM '{bare_csv}' AS row RETURN row[1] AS name }} RETURN name"
+            ),
+            true,
+        ),
     ];
     all.push(reach(
         "Cypher load_nodes_csv",

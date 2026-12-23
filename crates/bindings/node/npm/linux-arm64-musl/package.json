@@ -12,7 +12,10 @@
   ],
   "main": "grafeo.linux-arm64-musl.node",
   "files": [
-    "grafeo.linux-arm64-musl.node"
+    "grafeo.linux-arm64-musl.node",
+    "NOTICE",
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-UNICODE"
   ],
   "description": "Grafeo native binding for Linux arm64 (musl)",
   "license": "Apache-2.0",

@@ -3,7 +3,8 @@ name = "grafeo-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# normal_forms.bin holds data of the Unicode Character Database: see LICENSE-UNICODE.
+license = "Apache-2.0 AND Unicode-3.0"
 repository.workspace = true
 authors.workspace = true
 description = "Core graph models, indexes, and execution primitives for Grafeo"

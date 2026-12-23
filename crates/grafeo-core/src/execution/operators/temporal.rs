@@ -212,10 +212,69 @@ fn offset_of_text(text: &str) -> Option<i32> {
     i32::try_from(sign * offset).ok()
 }
 
-/// The integer `map` holds at `key`, `None` without the key. A float is cut
-/// to its integer part; any other value is no number, an error.
-fn int_field(map: &BTreeMap<PropertyKey, Value>, key: &str) -> Result<Option<i64>, NoNumber> {
-    match map.get(key) {
+/// The fields of a map that the constructors read, found in one walk over its
+/// entries: there are many more fields than a map has entries.
+#[derive(Default)]
+struct MapFields<'a> {
+    year: Option<&'a Value>,
+    month: Option<&'a Value>,
+    day: Option<&'a Value>,
+    week: Option<&'a Value>,
+    day_of_week: Option<&'a Value>,
+    ordinal_day: Option<&'a Value>,
+    quarter: Option<&'a Value>,
+    day_of_quarter: Option<&'a Value>,
+    hour: Option<&'a Value>,
+    minute: Option<&'a Value>,
+    second: Option<&'a Value>,
+    millisecond: Option<&'a Value>,
+    microsecond: Option<&'a Value>,
+    nanosecond: Option<&'a Value>,
+    timezone: Option<&'a Value>,
+    date: Option<&'a Value>,
+    time: Option<&'a Value>,
+    datetime: Option<&'a Value>,
+    epoch_millis: Option<&'a Value>,
+    epoch_seconds: Option<&'a Value>,
+}
+
+impl<'a> MapFields<'a> {
+    fn of(map: &'a BTreeMap<PropertyKey, Value>) -> Self {
+        let mut fields = Self::default();
+        for (key, value) in map {
+            let field = match key.as_str() {
+                "year" => &mut fields.year,
+                "month" => &mut fields.month,
+                "day" => &mut fields.day,
+                "week" => &mut fields.week,
+                "dayOfWeek" => &mut fields.day_of_week,
+                "ordinalDay" => &mut fields.ordinal_day,
+                "quarter" => &mut fields.quarter,
+                "dayOfQuarter" => &mut fields.day_of_quarter,
+                "hour" => &mut fields.hour,
+                "minute" => &mut fields.minute,
+                "second" => &mut fields.second,
+                "millisecond" => &mut fields.millisecond,
+                "microsecond" => &mut fields.microsecond,
+                "nanosecond" => &mut fields.nanosecond,
+                "timezone" => &mut fields.timezone,
+                "date" => &mut fields.date,
+                "time" => &mut fields.time,
+                "datetime" => &mut fields.datetime,
+                "epochMillis" => &mut fields.epoch_millis,
+                "epochSeconds" => &mut fields.epoch_seconds,
+                _ => continue,
+            };
+            *field = Some(value);
+        }
+        fields
+    }
+}
+
+/// The integer a field of a map holds, `None` without the field. A float is
+/// cut to its integer part; any other value is no number, an error.
+fn int_field(field: Option<&Value>) -> Result<Option<i64>, NoNumber> {
+    match field {
         None => Ok(None),
         Some(Value::Int64(number)) => Ok(Some(*number)),
         // `i64::MAX as f64` is 2^63, one more than an i64 holds.
@@ -245,8 +304,8 @@ struct NoNumber;
 /// given, and `timezone` then moves the whole value to the same instant there;
 /// without an offset to move from, the fields are local to `timezone`.
 fn of_map(kind: Kind, map: &BTreeMap<PropertyKey, Value>) -> Option<Result<Value, OperatorError>> {
-    let get = |key: &str| map.get(key);
-    let zone = match get("timezone") {
+    let map = &MapFields::of(map);
+    let zone = match map.timezone {
         Some(Value::String(zone)) if kind.is_zoned() => Some(offset_of_text(zone)?),
         Some(_) if kind.is_zoned() => return None,
         _ => None,
@@ -263,20 +322,27 @@ fn of_map(kind: Kind, map: &BTreeMap<PropertyKey, Value>) -> Option<Result<Value
         }));
     }
 
-    let given = |key: &str| get(key).is_some_and(|value| !value.is_null());
-    for (key, read) in [("date", kind.has_date()), ("time", kind != Kind::Date)] {
-        if read && given("datetime") && given(key) {
+    let given = |field: Option<&Value>| field.is_some_and(|value| !value.is_null());
+    for (key, field, read) in [
+        ("date", map.date, kind.has_date()),
+        ("time", map.time, kind != Kind::Date),
+    ] {
+        if read && given(map.datetime) && given(field) {
             return Some(Err(OperatorError::conflicting_datetime_fields(
                 "datetime", key,
             )));
         }
     }
-    let part = |key: &str| match (get("datetime"), get(key)) {
+    let part = |field: Option<&Value>| match (map.datetime, field) {
         (None, None) => Some(None),
         (Some(value), None) | (None, Some(value)) => fields(value).map(Some),
         (Some(_), Some(_)) => None,
     };
-    let date_given = if kind.has_date() { part("date")? } else { None };
+    let date_given = if kind.has_date() {
+        part(map.date)?
+    } else {
+        None
+    };
     let base_date = match date_given {
         Some(given) => Some(given.date?),
         None => None,
@@ -284,7 +350,7 @@ fn of_map(kind: Kind, map: &BTreeMap<PropertyKey, Value>) -> Option<Result<Value
     let time_given = if kind == Kind::Date {
         None
     } else {
-        part("time")?
+        part(map.time)?
     };
     let (mut nanos, base_offset) = match time_given {
         Some(given) => (given.nanos?, given.offset),
@@ -300,19 +366,19 @@ fn of_map(kind: Kind, map: &BTreeMap<PropertyKey, Value>) -> Option<Result<Value
         Date::from_days(0)
     };
     if kind != Kind::Date {
-        let whole = |key: &str, size: i64, count: i64| {
-            let given = int_field(map, key).ok()?;
+        let whole = |field: Option<&Value>, size: i64, count: i64| {
+            let given = int_field(field).ok()?;
             Some(given.unwrap_or(nanos / size % count))
         };
         let time = time_of_fields(
-            whole("hour", NANOS_PER_HOUR, 24)?,
-            whole("minute", NANOS_PER_MINUTE, 60)?,
-            whole("second", NANOS_PER_SECOND, 60)?,
+            whole(map.hour, NANOS_PER_HOUR, 24)?,
+            whole(map.minute, NANOS_PER_MINUTE, 60)?,
+            whole(map.second, NANOS_PER_SECOND, 60)?,
             nanos % NANOS_PER_SECOND,
             [
-                int_field(map, "millisecond").ok()?,
-                int_field(map, "microsecond").ok()?,
-                int_field(map, "nanosecond").ok()?,
+                int_field(map.millisecond).ok()?,
+                int_field(map.microsecond).ok()?,
+                int_field(map.nanosecond).ok()?,
             ],
         );
         match time {
@@ -358,16 +424,13 @@ pub(super) fn names_offset(map: &BTreeMap<PropertyKey, Value>) -> bool {
 /// The instant `epochMillis`, or `epochSeconds` and `nanosecond`, name:
 /// `Ok(None)` for a map without them, and [`NoNumber`] for what names none.
 fn instant_of_map(
-    map: &BTreeMap<PropertyKey, Value>,
+    map: &MapFields<'_>,
 ) -> Result<Option<Result<Timestamp, OperatorError>>, NoNumber> {
-    let millis = int_field(map, "epochMillis")?;
-    let seconds = int_field(map, "epochSeconds")?;
+    let millis = int_field(map.epoch_millis)?;
+    let seconds = int_field(map.epoch_seconds)?;
     let (micros, nanosecond) = match (millis, seconds) {
         (Some(millis), _) => (millis.checked_mul(1_000), None),
-        (None, Some(seconds)) => (
-            seconds.checked_mul(1_000_000),
-            int_field(map, "nanosecond")?,
-        ),
+        (None, Some(seconds)) => (seconds.checked_mul(1_000_000), int_field(map.nanosecond)?),
         (None, None) => return Ok(None),
     };
     let nanos = match sub_second(0, 0, [None, None, nanosecond]) {
@@ -386,19 +449,16 @@ fn instant_of_map(
 /// two of these forms.
 fn date_of_map(
     kind: Kind,
-    map: &BTreeMap<PropertyKey, Value>,
+    map: &MapFields<'_>,
     base: Option<Date>,
 ) -> Option<Result<Date, OperatorError>> {
-    let year = int_field(map, "year").ok()?;
-    let (month, day) = (int_field(map, "month").ok()?, int_field(map, "day").ok()?);
-    let (week, day_of_week) = (
-        int_field(map, "week").ok()?,
-        int_field(map, "dayOfWeek").ok()?,
-    );
-    let ordinal_day = int_field(map, "ordinalDay").ok()?;
+    let year = int_field(map.year).ok()?;
+    let (month, day) = (int_field(map.month).ok()?, int_field(map.day).ok()?);
+    let (week, day_of_week) = (int_field(map.week).ok()?, int_field(map.day_of_week).ok()?);
+    let ordinal_day = int_field(map.ordinal_day).ok()?;
     let (quarter, day_of_quarter) = (
-        int_field(map, "quarter").ok()?,
-        int_field(map, "dayOfQuarter").ok()?,
+        int_field(map.quarter).ok()?,
+        int_field(map.day_of_quarter).ok()?,
     );
 
     let is_week = week.or(day_of_week).is_some();
@@ -1618,6 +1678,48 @@ mod tests {
         }
     }
 
+    /// Each field of a map counts, whatever the others are: a value of the wrong kind in any of
+    /// them gives no datetime, and an entry with another name is not read.
+    #[test]
+    fn every_field_of_a_map_is_read() {
+        let year = ("year", Value::Int64(2024));
+        for key in [
+            "year",
+            "month",
+            "day",
+            "week",
+            "dayOfWeek",
+            "ordinalDay",
+            "quarter",
+            "dayOfQuarter",
+            "hour",
+            "minute",
+            "second",
+            "millisecond",
+            "microsecond",
+            "nanosecond",
+            "timezone",
+            "date",
+            "time",
+            "datetime",
+            "epochMillis",
+            "epochSeconds",
+        ] {
+            let mut fields = map(std::slice::from_ref(&year));
+            fields.insert(PropertyKey::new(key), Value::Bool(true));
+            assert!(of_map(Kind::Datetime, &fields).is_none(), "{key}");
+        }
+        let other = map(&[
+            year,
+            ("Month", Value::Bool(true)),
+            ("days", Value::Int64(3)),
+        ]);
+        assert_eq!(
+            of_map(Kind::Date, &other).unwrap().unwrap(),
+            date("2024-01-01")
+        );
+    }
+
     /// Every pair of fields of two date forms, and a `datetime` with a date
     /// or a time: refused, in every type that reads both.
     #[test]
@@ -1721,7 +1823,7 @@ mod tests {
 
     #[test]
     fn a_number_past_an_integer_is_no_field() {
-        let year = |number: f64| int_field(&map(&[("year", Value::Float64(number))]), "year").ok();
+        let year = |number: f64| int_field(Some(&Value::Float64(number))).ok();
         assert_eq!(year(2024.9), Some(Some(2024)));
         assert_eq!(year(-9_223_372_036_854_775_808.0), Some(Some(i64::MIN)));
         for number in [9_223_372_036_854_775_808.0, -1e19, f64::NAN, f64::INFINITY] {

@@ -11,9 +11,13 @@ use super::GqlTranslator;
 use super::aggregate::contains_aggregate;
 use crate::query::functions::resolve_call;
 use crate::query::plan::{LogicalExpression, SortKey};
-use crate::query::translators::common::{check_sort_reads_projection, is_aggregate_function};
+use crate::query::translators::common::{
+    check_sort_reads_projection, collect_expression_variables, is_aggregate_function,
+    subquery_reads,
+};
 use grafeo_adapters::query::gql::ast;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
+use std::collections::HashSet;
 
 /// What a WITH projects, for the ORDER BY statement right after it.
 pub(super) struct SortScope {
@@ -57,6 +61,45 @@ impl GqlTranslator {
             .iter()
             .map(|item| self.translate_sort_key(item))
             .collect()
+    }
+
+    /// What an ORDER BY reads after the LET of `bindings`, which stands right
+    /// after the WITH of `scope`: the names the LET gives and, where the WITH
+    /// aggregates or is DISTINCT, its items still. An item whose column has a
+    /// new value goes, and one whose expression reads a name with a new value
+    /// has only its own name left.
+    pub(super) fn sort_scope_after_let(
+        &self,
+        scope: SortScope,
+        bindings: &[(String, ast::Expression)],
+    ) -> Result<Option<SortScope>> {
+        if !scope.aggregating && !scope.distinct {
+            return Ok(None);
+        }
+        let variable = |name: &str| ast::ReturnItem {
+            expression: ast::Expression::Variable(name.to_string()),
+            alias: None,
+            span: None,
+        };
+        let given = |name: &String| bindings.iter().any(|(given, _)| given == name);
+        let mut items = Vec::with_capacity(scope.items.len() + bindings.len());
+        for item in scope.items {
+            if item.alias.as_ref().is_some_and(given) {
+                continue;
+            }
+            let expression = self.translate_expression(&item.expression)?;
+            let mut read = HashSet::new();
+            collect_expression_variables(&expression, &mut read);
+            let still_means_it = !read.iter().any(given)
+                && subquery_reads(&expression).is_some_and(|read| !read.iter().any(given));
+            if still_means_it {
+                items.push(item);
+            } else if let Some(alias) = &item.alias {
+                items.push(variable(alias));
+            }
+        }
+        items.extend(bindings.iter().map(|(name, _)| variable(name)));
+        Ok(Some(SortScope { items, ..scope }))
     }
 
     /// The sort keys of `order_by` after a RETURN or WITH (`clause`) of

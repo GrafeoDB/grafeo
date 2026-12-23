@@ -18,6 +18,10 @@
 
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="" />
+    <None Include="../../../../../LICENSE" Pack="true" PackagePath="" />
+    <None Include="../../../../../LICENSE-THIRD-PARTY" Pack="true" PackagePath="" />
+    <None Include="../../../../../NOTICE" Pack="true" PackagePath="" />
+    <None Include="../../../../grafeo-core/LICENSE-UNICODE" Pack="true" PackagePath="" />
   </ItemGroup>
 
   <!-- Native libraries bundled per platform -->

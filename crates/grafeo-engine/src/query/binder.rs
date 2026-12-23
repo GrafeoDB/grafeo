@@ -433,8 +433,17 @@ impl Binder {
                         // Determine the type from the expression
                         let data_type = self.infer_expression_type(&projection.expression);
                         // A pattern's path variable (`p = (a)-->()-->(b)`),
-                        // which a projection inside the MATCH binds
-                        if project.pass_through_input && data_type == LogicalType::Path {
+                        // which a projection inside the MATCH binds, with the
+                        // columns of the path. A LET gives the name alone, and
+                        // may give one the row has.
+                        if project.pass_through_input
+                            && data_type == LogicalType::Path
+                            && project.projections.iter().any(|other| {
+                                (other.alias.as_deref())
+                                    .and_then(|name| name.strip_prefix("_path_nodes_"))
+                                    == Some(alias)
+                            })
+                        {
                             self.bind_element(alias, Element::Path)?;
                             continue;
                         }

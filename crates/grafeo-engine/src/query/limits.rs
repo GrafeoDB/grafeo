@@ -43,7 +43,7 @@ pub const MAX_PLAN_DEPTH: usize = 128;
 /// deeper. The plan is then taken apart without recursion: dropping it the
 /// usual way would recurse as deep as it nests.
 pub fn check_plan_depth(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if plan_depth(&plan.root, MAX_PLAN_DEPTH + 1) <= MAX_PLAN_DEPTH {
+    if plan_depth(&plan.root, MAX_PLAN_DEPTH + 1, true) <= MAX_PLAN_DEPTH {
         return Ok(plan);
     }
     dismantle(plan.root);
@@ -58,13 +58,27 @@ pub fn check_plan_depth(plan: LogicalPlan) -> Result<LogicalPlan> {
     feature = "gql",
     feature = "cypher",
     feature = "sparql",
-    feature = "gremlin"
+    feature = "gremlin",
+    test
 ))]
 pub(crate) fn check_partial_plan_depth(plan: &mut LogicalOperator) -> Result<()> {
-    if plan_depth(plan, MAX_PLAN_DEPTH + 1) <= MAX_PLAN_DEPTH {
+    if plan_depth(plan, MAX_PLAN_DEPTH + 1, true) <= MAX_PLAN_DEPTH {
         return Ok(());
     }
     dismantle(std::mem::replace(plan, LogicalOperator::Empty));
+    Err(plan_depth_error())
+}
+
+/// [`check_partial_plan_depth`] for the patterns of an `OPTIONAL MATCH`,
+/// before their filters move to the condition of its join: a filter there is
+/// no level, as one that moves leaves none. A pattern has a few filters for
+/// each of its nodes and edges, so this bounds the walk as well.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+pub(crate) fn check_optional_patterns_depth(patterns: &mut LogicalOperator) -> Result<()> {
+    if plan_depth(patterns, MAX_PLAN_DEPTH + 1, false) <= MAX_PLAN_DEPTH {
+        return Ok(());
+    }
+    dismantle(std::mem::replace(patterns, LogicalOperator::Empty));
     Err(plan_depth_error())
 }
 
@@ -114,9 +128,10 @@ enum Node<'a> {
 }
 
 /// How many levels the plan below `root` nests, counting each operator and
-/// each level of an expression, up to `cap`. Walks the plan without
-/// recursion, so a plan of any depth is measured on a small stack.
-fn plan_depth(root: &LogicalOperator, cap: usize) -> usize {
+/// each level of an expression, up to `cap`. Without `count_filters` a filter
+/// is no level, and its predicate is measured on its own. Walks the plan
+/// without recursion, so a plan of any depth is measured on a small stack.
+fn plan_depth(root: &LogicalOperator, cap: usize, count_filters: bool) -> usize {
     let mut deepest = 0;
     let mut pending = vec![(Node::Operator(root), 1)];
     while let Some((node, depth)) = pending.pop() {
@@ -126,6 +141,10 @@ fn plan_depth(root: &LogicalOperator, cap: usize) -> usize {
         }
         let below = depth + 1;
         match node {
+            Node::Operator(LogicalOperator::Filter(filter)) if !count_filters => {
+                pending.push((Node::Operator(&filter.input), depth));
+                pending.push((Node::Expression(&filter.predicate), 1));
+            }
             Node::Operator(op) => {
                 pending.extend(
                     op.children()
@@ -592,14 +611,27 @@ mod tests {
     #[test]
     fn operators_and_expressions_each_nest_one_level() {
         // `size` creations over the empty leaf: size + 1 operators.
-        assert_eq!(plan_depth(&creations(3), usize::MAX), 4);
+        assert_eq!(plan_depth(&creations(3), usize::MAX, true), 4);
         let filter = LogicalOperator::Filter(FilterOp {
             predicate: negations(19),
             input: Box::new(creations(3)),
             pushdown_hint: None,
         });
         // The filter, then the deeper of its input (4) and its predicate (19).
-        assert_eq!(plan_depth(&filter, usize::MAX), 20);
+        assert_eq!(plan_depth(&filter, usize::MAX, true), 20);
+        // Without the filter: its predicate, then its input, on their own.
+        assert_eq!(plan_depth(&filter, usize::MAX, false), 19);
+        let above = LogicalOperator::Filter(FilterOp {
+            predicate: negations(2),
+            input: Box::new(LogicalOperator::Filter(FilterOp {
+                predicate: negations(3),
+                input: Box::new(creations(3)),
+                pushdown_hint: None,
+            })),
+            pushdown_hint: None,
+        });
+        assert_eq!(plan_depth(&above, usize::MAX, true), 6);
+        assert_eq!(plan_depth(&above, usize::MAX, false), 4);
     }
 
     #[test]
@@ -610,7 +642,7 @@ mod tests {
             pushdown_hint: None,
         });
         // The filter, its predicate, then 89 operators of the subquery.
-        assert_eq!(plan_depth(&filter, usize::MAX), 91);
+        assert_eq!(plan_depth(&filter, usize::MAX, true), 91);
     }
 
     #[test]
@@ -618,7 +650,7 @@ mod tests {
         // MAX_PLAN_DEPTH levels: MAX_PLAN_DEPTH - 1 creations over the leaf.
         let at_limit = LogicalPlan::new(creations(MAX_PLAN_DEPTH - 1));
         let kept = check_plan_depth(at_limit).expect("a plan at the limit is kept");
-        assert_eq!(plan_depth(&kept.root, usize::MAX), MAX_PLAN_DEPTH);
+        assert_eq!(plan_depth(&kept.root, usize::MAX, true), MAX_PLAN_DEPTH);
         let beyond = LogicalPlan::new(creations(MAX_PLAN_DEPTH));
         let error = check_plan_depth(beyond).unwrap_err().to_string();
         assert!(

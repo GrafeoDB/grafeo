@@ -470,6 +470,367 @@ fn cypher_clauses_nest_up_to_the_plan_depth_limit_and_no_deeper() {
     assert_eq!(run(Language::Cypher, union_chain(HUGE)), Ok(HUGE));
 }
 
+/// `size` clauses `UNWIND`, then `clause`.
+fn after_unwinds(size: usize, clause: &str) -> String {
+    format!(
+        "{} {clause}",
+        joined(size, " ", |i| format!("UNWIND [3] AS u{i}"))
+    )
+}
+
+/// A filter on the subquery `form` (`EXISTS` or `COUNT`) whose body is a `MATCH`
+/// and `size` clauses `clause`.
+fn subquery_body(size: usize, form: &str, clause: &str) -> String {
+    let clauses = joined(size, " ", |i| format!("{clause} (b{i}:A)"));
+    let test = if form == "COUNT" { " >= 0" } else { "" };
+    format!("MATCH (a) WHERE {form} {{ MATCH (a) {clauses} }}{test} RETURN count(*) AS c")
+}
+
+/// `size` hops from `a`, each with `edge` and `node` in its brackets.
+fn hops_from_a(size: usize, edge: &str, node: &str) -> String {
+    let hops = joined(size, "", |i| format!("-[e{i}:E{edge}]->(b{i}{node})"));
+    format!("(a){hops}")
+}
+
+/// An `OPTIONAL MATCH` whose `WHERE` is `before`, `size` hops and `after`: where it goes depends
+/// on what its subquery reads.
+fn optional_where(size: usize, before: &str, after: &str) -> String {
+    let path = hops_from_a(size, "", "");
+    format!(
+        "MATCH (a) OPTIONAL MATCH (a)-[:F]->(b) WHERE {before} {{ MATCH {path} {after} \
+         RETURN count(*) AS c"
+    )
+}
+
+/// Clauses that read which variables the plan so far binds, which walks it: a
+/// chain of each, also in the body of a subquery, one after a chain of
+/// `UNWIND`, which does not, and one long `OPTIONAL MATCH`.
+fn plan_walking_shapes() -> Vec<Shape> {
+    let floor = MAX_PLAN_DEPTH / 4;
+    vec![
+        (
+            "MATCH chain in EXISTS",
+            |size| subquery_body(size, "EXISTS", "MATCH"),
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "MATCH chain in COUNT",
+            |size| subquery_body(size, "COUNT", "MATCH"),
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "MERGE after UNWIND",
+            |size| after_unwinds(size, "MERGE (a:A)"),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "CALL after UNWIND",
+            |size| after_unwinds(size, "CALL db.labels() YIELD label RETURN count(*) AS c"),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "patterns of one OPTIONAL MATCH",
+            |size| {
+                let patterns = joined(size, ", ", |i| format!("(b{i}:A)"));
+                format!("MATCH (a) OPTIONAL MATCH {patterns} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "patterns of one OPTIONAL MATCH in EXISTS",
+            |size| {
+                let patterns = joined(size, ", ", |i| format!("(b{i}:A)"));
+                format!(
+                    "MATCH (a) WHERE EXISTS {{ MATCH (a) OPTIONAL MATCH {patterns} }} \
+                     RETURN count(*) AS c"
+                )
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "hops of one OPTIONAL MATCH",
+            |size| {
+                let path = hops_from_a(size, "", "");
+                format!("MATCH (a) OPTIONAL MATCH {path} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        // Filters that read `c` move to the condition of the join, so they
+        // take no level each.
+        (
+            "hops of one OPTIONAL MATCH that read the row before",
+            |size| {
+                let path = hops_from_a(size, " {k: c.k}", " {k: c.k}");
+                format!("MATCH (a), (c) OPTIONAL MATCH {path} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "hops of an EXISTS in the WHERE of an OPTIONAL MATCH",
+            |size| optional_where(size, "EXISTS", "}"),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "hops of an EXISTS in an EXISTS in the WHERE of an OPTIONAL MATCH",
+            |size| {
+                let path = hops_from_a(size, "", "");
+                optional_where(1, "EXISTS", &format!("WHERE EXISTS {{ MATCH {path} }} }}"))
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 18,
+        ),
+        (
+            "hops of a COUNT in the WHERE of an OPTIONAL MATCH",
+            |size| optional_where(size, "COUNT", "} = 0"),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "LOAD CSV after UNWIND",
+            |size| {
+                let file = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../tests/spec/datasets/people.csv"
+                );
+                let file = file.replace('\\', "/");
+                let load = format!("LOAD CSV WITH HEADERS FROM '{file}' AS row");
+                after_unwinds(size, &format!("{load} RETURN count(*) AS c"))
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+    ]
+}
+
+/// The same, for the chains whose longest accepted one needs more stack than [`STACK`].
+fn plan_walking_chains() -> Vec<Shape> {
+    let floor = MAX_PLAN_DEPTH / 4;
+    vec![
+        (
+            "MERGE chain",
+            |size| joined(size, " ", |i| format!("MERGE (a{i}:A {{v: {i}}})")),
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "OPTIONAL MATCH chain",
+            |size| {
+                let clauses = joined(size, " ", |i| format!("OPTIONAL MATCH (a{i}:A)"));
+                format!("{clauses} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "OPTIONAL MATCH chain in EXISTS",
+            |size| subquery_body(size, "EXISTS", "OPTIONAL MATCH"),
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "OPTIONAL MATCH chain in COUNT",
+            |size| subquery_body(size, "COUNT", "OPTIONAL MATCH"),
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+    ]
+}
+
+/// Asserts that each of `shapes` runs at its floor and fails with the error of its limit at
+/// [`HUGE`], without a search for the size between.
+fn assert_refused_beyond_the_limit(language: Language, shapes: &[Shape]) {
+    for &(name, shape, limit, floor) in shapes {
+        let accepted = run(language, shape(floor));
+        assert!(
+            accepted.is_ok(),
+            "{language:?}, {name}, size {floor}: {accepted:?}"
+        );
+        let refused = run(language, shape(HUGE)).unwrap_err();
+        assert!(
+            names_limit(&refused, limit),
+            "{language:?}, {name}: {refused}"
+        );
+    }
+}
+
+/// A chain of loads multiplies its rows, so only its refusal runs; the file is not opened.
+fn load_chain(size: usize) -> String {
+    let clauses = joined(size, " ", |i| {
+        format!("LOAD CSV FROM 'nobody-wrote-this.csv' AS r{i}")
+    });
+    format!("{clauses} RETURN count(*) AS c")
+}
+
+fn assert_plan_walking_clauses_bounded(language: Language, shapes: &[Shape]) {
+    assert_refused_beyond_the_limit(language, &plan_walking_chains());
+    assert_bounded(language, &plan_walking_shapes());
+    assert_bounded(language, shapes);
+    let refused = run(language, load_chain(HUGE)).unwrap_err();
+    assert!(names_limit(&refused, MAX_PLAN_DEPTH), "{refused}");
+}
+
+#[test]
+fn gql_clauses_that_read_the_variables_before_them_stop_at_the_plan_depth_limit() {
+    let insert: Shape = (
+        "INSERT after UNWIND",
+        |size| after_unwinds(size, "INSERT (a:A)"),
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 8,
+    );
+    let union: Shape = (
+        "hops of a union in an OPTIONAL MATCH",
+        |size| {
+            let path = hops_from_a(size, "", "");
+            format!("MATCH (a) OPTIONAL MATCH ({path} | (a)-[:F]->(b0)) RETURN count(*) AS c")
+        },
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 16,
+    );
+    let first_union: Shape = (
+        "hops of a union",
+        |size| {
+            let path = hops_from_a(size, "", "");
+            format!("MATCH ({path} | (a)-[:F]->(b0)) RETURN count(*) AS c")
+        },
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 16,
+    );
+    let before_union: Shape = (
+        "patterns before a union",
+        |size| {
+            let patterns = joined(size, ", ", |i| format!("(b{i}:A)"));
+            format!("MATCH {patterns}, ((a)-[:E]->(b) | (a)-[:F]->(b)) RETURN count(*) AS c")
+        },
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 16,
+    );
+    let value_count: Shape = (
+        "hops of a VALUE that counts in the WHERE of an OPTIONAL MATCH",
+        |size| optional_where(size, "VALUE", "RETURN count(*) AS n } = 0"),
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 16,
+    );
+    let value: Shape = (
+        "hops of a VALUE in the WHERE of an OPTIONAL MATCH",
+        |size| optional_where(size, "VALUE", "RETURN max(a.v) AS n } = 0"),
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 16,
+    );
+    let shapes = [insert, union, first_union, before_union, value_count, value];
+    assert_plan_walking_clauses_bounded(Language::Gql, &shapes);
+}
+
+#[cfg(feature = "cypher")]
+#[test]
+fn cypher_clauses_that_read_the_variables_before_them_stop_at_the_plan_depth_limit() {
+    let floor = MAX_PLAN_DEPTH / 4;
+    let shapes: Vec<Shape> = vec![
+        (
+            "CREATE after UNWIND",
+            |size| after_unwinds(size, "CREATE (a:A)"),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "WITH * chain",
+            |size| {
+                let clauses = joined(size, " ", |i| format!("WITH *, {i} AS x{i}"));
+                format!("WITH 1 AS o {clauses} RETURN o")
+            },
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "FOREACH chain",
+            |size| {
+                joined(size, " ", |_| {
+                    "FOREACH (y IN [1] | CREATE (:A))".to_string()
+                })
+            },
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "CALL subquery chain",
+            |size| joined(size, " ", |_| "CALL { CREATE (:A) }".to_string()),
+            MAX_PLAN_DEPTH,
+            floor,
+        ),
+        (
+            "pattern comprehension",
+            |size| format!("MATCH (a) RETURN [{} | 1] AS l", hops_from_a(size, "", "")),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "pattern comprehension of the first clause",
+            |size| format!("RETURN [{} | 1] AS l", hops_from_a(size, "", "")),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "hops of a pattern in the WHERE of an OPTIONAL MATCH",
+            |size| {
+                let hops = "-[:E]->()".repeat(size);
+                format!(
+                    "MATCH (a) OPTIONAL MATCH (a)-[:F]->(b) WHERE (b){hops} RETURN count(*) AS c"
+                )
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 18,
+        ),
+        (
+            "pattern comprehension in the WHERE of an OPTIONAL MATCH",
+            |size| {
+                let path = hops_from_a(size, "", "");
+                format!(
+                    "MATCH (a) OPTIONAL MATCH (a)-[:F]->(b) WHERE size([{path} | 1]) = 0 \
+                     RETURN count(*) AS c"
+                )
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+    ];
+    let named_merge: Shape = (
+        "hops of a named MERGE",
+        |size| {
+            let path = hops_from_a(size, "", "");
+            format!("MATCH (a) MERGE w = {path} RETURN count(*) AS c")
+        },
+        MAX_PLAN_DEPTH,
+        floor,
+    );
+    assert_refused_beyond_the_limit(Language::Cypher, &[named_merge]);
+    assert_plan_walking_clauses_bounded(Language::Cypher, &shapes);
+    // A CREATE that reads the graph does not join the one before it, also in a FOREACH. A few of
+    // these fail for another reason (an EXISTS that reads no variable), so only the refusal runs.
+    let creates = joined(HUGE, " ", |i| {
+        let value = "CASE WHEN EXISTS { MATCH (:A)-[:Z]->() } THEN 1 ELSE 0 END";
+        format!("CREATE (n{i}:B {{v: {value}}})-[:R]->(m{i})")
+    });
+    let statement = format!("FOREACH (x IN [1] | {creates})");
+    let refused = run(Language::Cypher, statement).unwrap_err();
+    assert!(names_limit(&refused, MAX_PLAN_DEPTH), "{refused}");
+}
+
+/// A `CREATE` right after one joins its operator, so a script of them may be any length.
+#[cfg(feature = "cypher")]
+#[test]
+fn cypher_create_clauses_may_be_any_number() {
+    let creates = joined(HUGE, " ", |i| format!("CREATE (:A {{v: {i}}})"));
+    assert_eq!(run(Language::Cypher, creates), Ok(0));
+}
+
 /// The longest chain of write clauses that each read the one before: each step between two of
 /// them counts as a level, so one clause more than about half the plan depth limit is refused
 /// with the depth error, and the longest accepted statement, its EXPLAIN and its PROFILE run on
@@ -745,8 +1106,42 @@ fn sql_pgq_queries_nest_up_to_their_limits_and_no_deeper() {
             MAX_PLAN_DEPTH,
             MAX_PLAN_DEPTH - 8,
         ),
+        (
+            "hops of one OPTIONAL MATCH",
+            |size| {
+                let path = hops_from_a(size, "", "");
+                format!(
+                    "SELECT * FROM GRAPH_TABLE (MATCH (a) OPTIONAL MATCH {path} COLUMNS (a.v AS v))"
+                )
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
     ];
     assert_bounded(Language::SqlPgq, &shapes);
+    let chains: Vec<Shape> = vec![
+        (
+            "OPTIONAL MATCH chain",
+            |size| {
+                let clauses = joined(size, " ", |i| format!("OPTIONAL MATCH (a)-[:E]->(b{i})"));
+                format!("SELECT * FROM GRAPH_TABLE (MATCH (a) {clauses} COLUMNS (a.v AS v))")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 4,
+        ),
+        (
+            "LEFT OUTER JOIN MATCH chain",
+            |size| {
+                let clauses = joined(size, " ", |i| {
+                    format!("LEFT OUTER JOIN MATCH (a)-[:E]->(b{i})")
+                });
+                format!("SELECT * FROM GRAPH_TABLE (MATCH (a) {clauses} COLUMNS (a.v AS v))")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 4,
+        ),
+    ];
+    assert_refused_beyond_the_limit(Language::SqlPgq, &chains);
     // A query may hold any number of comments.
     let commented = format!(
         "{}SELECT * FROM GRAPH_TABLE (MATCH (n) COLUMNS (n.v AS v))",

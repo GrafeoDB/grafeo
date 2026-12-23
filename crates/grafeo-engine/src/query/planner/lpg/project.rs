@@ -588,7 +588,8 @@ impl super::Planner {
 
         // When pass_through_input is set (e.g. LET clause), first pass through
         // all existing input columns so they remain accessible to downstream
-        // operators. The explicit projections are then appended as new columns.
+        // operators. The explicit projections are then appended as new columns,
+        // which replace input columns of the same name (`LET n = ...`).
         if project.pass_through_input {
             for (idx, col_name) in input_columns.iter().enumerate() {
                 projections.push(ProjectExpr::Column(idx));
@@ -679,7 +680,49 @@ impl super::Planner {
             .with_session_context(self.session_context.clone()),
         );
 
-        Ok((operator, output_columns))
+        if !project.pass_through_input {
+            return Ok((operator, output_columns));
+        }
+        Ok(self.without_replaced(operator, output_columns, input_columns.len()))
+    }
+
+    /// The rows of `operator`, whose `columns` are a row it passes on and,
+    /// from the column `first_new` on, the ones a clause adds (`UNWIND`, `FOR`,
+    /// `LET`). A name the clause gives again means the new value from there on,
+    /// so every column the row had of that name goes, with what `length(p)`,
+    /// `nodes(p)` and `edges(p)` read of a path: a row never holds two columns
+    /// of one name, as a later clause would read either. Not inlined: its
+    /// callers are on the stack once per level of the plan.
+    #[inline(never)]
+    pub(super) fn without_replaced(
+        &self,
+        operator: Box<dyn Operator>,
+        columns: Vec<String>,
+        first_new: usize,
+    ) -> (Box<dyn Operator>, Vec<String>) {
+        let (passed_on, given) = columns.split_at(first_new);
+        let replaced = |column: &String| {
+            let path = ["_path_length_", "_path_nodes_", "_path_edges_"]
+                .iter()
+                .find_map(|prefix| column.strip_prefix(prefix));
+            (given.iter()).any(|name| name == column || Some(name.as_str()) == path)
+        };
+        let mut kept: Vec<usize> = (0..first_new)
+            .filter(|&idx| !replaced(&passed_on[idx]))
+            .collect();
+        if kept.len() == first_new {
+            return (operator, columns);
+        }
+        kept.extend(first_new..columns.len());
+        let columns: Vec<String> = kept.iter().map(|&idx| columns[idx].clone()).collect();
+        let operator = ProjectOperator::with_store(
+            operator,
+            kept.into_iter().map(ProjectExpr::Column).collect(),
+            self.derive_schema_from_columns(&columns),
+            Arc::clone(&self.store) as Arc<dyn GraphStore>,
+            self.read_view(),
+        );
+        (Box::new(operator), columns)
     }
 
     /// The projection of a RETURN expression: node and edge maps when it

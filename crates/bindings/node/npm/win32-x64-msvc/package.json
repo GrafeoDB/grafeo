@@ -9,7 +9,10 @@
   ],
   "main": "grafeo.win32-x64-msvc.node",
   "files": [
-    "grafeo.win32-x64-msvc.node"
+    "grafeo.win32-x64-msvc.node",
+    "NOTICE",
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-UNICODE"
   ],
   "description": "Grafeo native binding for Windows x64",
   "license": "Apache-2.0",

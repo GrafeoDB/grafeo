@@ -276,13 +276,22 @@ impl CypherTranslator {
     fn translate_clause(
         &self,
         clause: &ast::Clause,
-        input: Option<LogicalOperator>,
+        mut input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         // What the clause before projected, if it was a WITH or a RETURN: an
         // ORDER BY sorts it. A WITH or RETURN sets it again; any other clause
         // (a CALL subquery whose body ends with a RETURN among them) clears it.
         let sort_scope = self.sort_scope.take();
         let after_create = self.after_create.take();
+        // A clause may walk the plan below it recursively (the variables it
+        // binds): stop before that is too deep. A CREATE that joins the one
+        // before makes the plan no deeper, and a check for each of thousands
+        // would read every value created so far; one that does not join it is
+        // checked in `translate_create_clause`.
+        let may_join = after_create && matches!(clause, ast::Clause::Create(_));
+        if !may_join && let Some(input) = &mut input {
+            crate::query::limits::check_partial_plan_depth(input)?;
+        }
         // After a WITH whose WHERE read variables it leaves out, a clause
         // other than ORDER BY, SKIP and LIMIT sees only the WITH's columns.
         let input = match (clause, input) {
@@ -331,7 +340,7 @@ impl CypherTranslator {
                 union_all,
             } => self.translate_call_subquery(query, unions, *union_all, scope.as_deref(), input),
             ast::Clause::ForEach(foreach) => self.translate_foreach(foreach, input),
-            ast::Clause::LoadCsv(load_csv) => self.translate_load_csv(load_csv),
+            ast::Clause::LoadCsv(load_csv) => Ok(self.translate_load_csv(load_csv, input)),
         };
         if !matches!(clause, ast::Clause::With(_) | ast::Clause::Return(_)) {
             self.sort_scope.replace(None);
@@ -343,14 +352,28 @@ impl CypherTranslator {
         plan
     }
 
-    fn translate_load_csv(&self, load_csv: &ast::LoadCsvClause) -> Result<LogicalOperator> {
-        Ok(LogicalOperator::LoadData(LoadDataOp {
+    /// The rows of the file join every incoming row, whose variables stay in
+    /// scope, as GQL plans `LOAD DATA`. As the first clause it is the plan.
+    fn translate_load_csv(
+        &self,
+        load_csv: &ast::LoadCsvClause,
+        input: Option<LogicalOperator>,
+    ) -> LogicalOperator {
+        let load = LoadDataOp {
             format: LoadDataFormat::Csv,
             with_headers: load_csv.with_headers,
             path: load_csv.path.clone(),
             variable: load_csv.variable.clone(),
             field_terminator: load_csv.field_terminator,
-        }))
+        };
+        match input {
+            None | Some(LogicalOperator::Empty) => LogicalOperator::LoadData(load),
+            Some(input) => {
+                self.call_imports.end(&load.variable);
+                let row = self.bound_before(Some(&input));
+                self.names.with_loaded_rows(input, row.as_ref(), load)
+            }
+        }
     }
 
     /// A call after other clauses runs once for each of their rows (an
@@ -607,8 +630,7 @@ impl CypherTranslator {
         translate: impl FnOnce(Option<LogicalOperator>) -> Result<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         match input {
-            Some(mut input) if !self.in_foreach.get() => {
-                crate::query::limits::check_partial_plan_depth(&mut input)?;
+            Some(input) if !self.in_foreach.get() => {
                 add_write_clause(input, |input| translate(Some(input)))
             }
             input => translate(input),
@@ -884,11 +906,7 @@ impl CypherTranslator {
         // Build the right side with proper shared variable joins
         let right = self.translate_comma_patterns(&match_clause.patterns, None)?;
 
-        Ok(optional_join(
-            input,
-            right,
-            self.call_scope.borrow().as_ref(),
-        ))
+        optional_join(input, right, self.call_scope.borrow().as_ref())
     }
 
     fn translate_pattern(
@@ -1720,6 +1738,7 @@ impl CypherTranslator {
         let input = input.unwrap_or(LogicalOperator::Empty);
 
         let expression = self.translate_expression(&unwind_clause.expression)?;
+        self.call_imports.end(&unwind_clause.variable);
 
         Ok(LogicalOperator::Unwind(UnwindOp {
             expression,
@@ -3124,13 +3143,19 @@ impl CypherTranslator {
                 previous.elements.extend(elements);
                 Ok(LogicalOperator::Create(previous))
             }
-            input => self.write_clause(input, |input| {
-                Ok(LogicalOperator::Create(CreateOp {
-                    elements,
-                    input: input.map(Box::new),
-                    claim: None,
-                }))
-            }),
+            mut input => {
+                // `translate_clause` left the check to this one.
+                if after_create && let Some(input) = &mut input {
+                    crate::query::limits::check_partial_plan_depth(input)?;
+                }
+                self.write_clause(input, |input| {
+                    Ok(LogicalOperator::Create(CreateOp {
+                        elements,
+                        input: input.map(Box::new),
+                        claim: None,
+                    }))
+                })
+            }
         }
     }
 
@@ -3573,8 +3598,10 @@ impl CypherTranslator {
             } => {
                 // Build a subplan from the pattern, which binds each
                 // relationship once like the patterns of a MATCH
-                let pattern_plan =
+                let mut pattern_plan =
                     self.translate_comma_patterns(std::slice::from_ref(pattern.as_ref()), None)?;
+                // The rewrite of the comprehension walks it recursively.
+                crate::query::limits::check_partial_plan_depth(&mut pattern_plan)?;
                 // Apply optional WHERE filter
                 let subplan = if let Some(where_expr) = where_clause {
                     let pred = self.translate_predicate(where_expr)?;
@@ -3665,6 +3692,11 @@ impl CypherTranslator {
                         "EXISTS and COUNT subqueries only support MATCH, OPTIONAL MATCH and WHERE clauses",
                     )));
                 }
+            }
+            // The next clause, and the statement around the subquery, may walk
+            // the plan.
+            if let Some(plan) = &mut plan {
+                crate::query::limits::check_partial_plan_depth(plan)?;
             }
         }
 

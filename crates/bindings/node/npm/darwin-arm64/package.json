@@ -9,7 +9,10 @@
   ],
   "main": "grafeo.darwin-arm64.node",
   "files": [
-    "grafeo.darwin-arm64.node"
+    "grafeo.darwin-arm64.node",
+    "NOTICE",
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-UNICODE"
   ],
   "description": "Grafeo native binding for macOS arm64",
   "license": "Apache-2.0",

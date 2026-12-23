@@ -6,6 +6,6 @@ https://github.com/GrafeoDB/grafeo
 
 This product includes data from the Unicode Character Database,
 Copyright 1991-2026 Unicode, Inc., under the Unicode License V3:
-see crates/grafeo-core/LICENSE-UNICODE.
+see LICENSE-UNICODE (in the source, crates/grafeo-core/LICENSE-UNICODE).
 
 Licensed under the Apache License, Version 2.0.

@@ -255,3 +255,54 @@ tests:
       rows:
         - [Alix, reading]
         - [Alix, coding]
+
+  # ---------------------------------------------------------------------------
+  # A name given again (sec 14.7, 14.8): the new value from there on
+  # ---------------------------------------------------------------------------
+
+  # LET of a used name: a delete used to take the node that had the name
+  - name: let_of_a_used_name_deletes_the_new_value
+    statements:
+      - "INSERT (:Person {name: 'Vincent'}), (:Person {name: 'Jules'})"
+      - "MATCH (v:Person {name: 'Vincent'}), (j:Person {name: 'Jules'}) LET j = v DETACH DELETE j"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Jules]
+
+  # Sec 14.8 GR 2: FOR amends the record, and a write takes the new value
+  - name: for_of_a_used_name_sets_the_new_value
+    statements:
+      - "INSERT (:Person {name: 'Vincent'}), (:Person {name: 'Jules'})"
+      - "MATCH (v:Person {name: 'Vincent'}), (j:Person {name: 'Jules'}) FOR j IN [v] SET j.seen = true"
+      - "MATCH (p:Person) WHERE p.seen RETURN p.name"
+    expect:
+      rows:
+        - [Vincent]
+
+  - name: let_of_a_used_name_is_one_column_of_a_star
+    query: "FOR x IN [3, 19] LET x = x + 1 RETURN *"
+    expect:
+      columns: [x]
+      rows:
+        - [4]
+        - [20]
+
+  # Sec 14.8 SR 10 c: the names of the item and of its position differ
+  - name: for_position_needs_its_own_name
+    query: "FOR x IN [5, 6] WITH ORDINALITY x RETURN x"
+    expect:
+      error: "another name than its item"
+
+  # A LET after a WITH reads the rows the WITH gives, after its WHERE
+  - name: let_after_a_with_runs_after_its_where
+    query: "FOR x IN [3, 19] WITH x WHERE x > 3 LET x = 5 RETURN x"
+    expect:
+      rows:
+        - [5]
+
+  - name: let_after_a_with_reads_its_own_definitions
+    query: "FOR x IN [3] WITH x LET a = x + 1, b = a * 2 RETURN b"
+    expect:
+      rows:
+        - [8]

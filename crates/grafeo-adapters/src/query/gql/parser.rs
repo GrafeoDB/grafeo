@@ -1105,13 +1105,7 @@ impl<'a> Parser<'a> {
                     remove_clauses.push(clause);
                 }
                 TokenKind::With => {
-                    let mut clause = self.parse_with_clause()?;
-                    // LET bindings right after a WITH belong to it.
-                    if self.is_identifier()
-                        && self.get_identifier_name().eq_ignore_ascii_case("LET")
-                    {
-                        clause.let_bindings = self.parse_let_clause()?;
-                    }
+                    let clause = self.parse_with_clause()?;
                     ordered_clauses.push(QueryClause::With(clause.clone()));
                     with_clauses.push(clause);
                 }
@@ -1285,6 +1279,12 @@ impl<'a> Parser<'a> {
         } else {
             (None, None)
         };
+        // ISO/IEC 39075, 14.8 SR 10 c: the two names differ.
+        if ordinality_var.as_ref() == Some(&alias) || offset_var.as_ref() == Some(&alias) {
+            return Err(self.error(&format!(
+                "The position of a FOR needs another name than its item, '{alias}'"
+            )));
+        }
 
         Ok(UnwindClause {
             expression,
@@ -2098,7 +2098,6 @@ impl<'a> Parser<'a> {
             items,
             is_wildcard,
             where_clause,
-            let_bindings: Vec::new(),
             span: Some(SourceSpan::new(span_start, self.current.span.end, 1, 1)),
         })
     }

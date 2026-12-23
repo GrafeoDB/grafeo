@@ -213,7 +213,16 @@ fn sorted_counts<S: serde::Serializer>(
     counts: &Arc<std::collections::HashMap<String, u64>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_map(counts.iter().collect::<BTreeMap<_, _>>())
+    serializer.collect_map(counts_by_replica(counts))
+}
+
+/// A counter's entries in replica order, whatever order its map iterates in.
+pub(crate) fn counts_by_replica(
+    counts: &std::collections::HashMap<String, u64>,
+) -> Vec<(&String, &u64)> {
+    let mut entries: Vec<_> = counts.iter().collect();
+    entries.sort_unstable_by_key(|&(replica, _)| replica);
+    entries
 }
 
 impl Value {
@@ -1357,31 +1366,11 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
                 hash_value(v, state);
             }
         }
-        Value::GCounter(counts) => {
-            // Sort keys for deterministic hash order.
-            let mut pairs: Vec<_> = counts.iter().collect();
-            pairs.sort_by_key(|(k, _)| k.as_str());
-            pairs.len().hash(state);
-            for (k, v) in pairs {
-                k.hash(state);
-                v.hash(state);
-            }
-        }
+        // In replica order, so equal counters hash alike.
+        Value::GCounter(counts) => counts_by_replica(counts).hash(state),
         Value::OnCounter { pos, neg } => {
-            let mut pos_pairs: Vec<_> = pos.iter().collect();
-            pos_pairs.sort_by_key(|(k, _)| k.as_str());
-            pos_pairs.len().hash(state);
-            for (k, v) in pos_pairs {
-                k.hash(state);
-                v.hash(state);
-            }
-            let mut neg_pairs: Vec<_> = neg.iter().collect();
-            neg_pairs.sort_by_key(|(k, _)| k.as_str());
-            neg_pairs.len().hash(state);
-            for (k, v) in neg_pairs {
-                k.hash(state);
-                v.hash(state);
-            }
+            counts_by_replica(pos).hash(state);
+            counts_by_replica(neg).hash(state);
         }
     }
 }
@@ -2302,6 +2291,63 @@ mod tests {
         v1.hash(&mut h1);
         v2.hash(&mut h2);
         assert_eq!(h1.finish(), h2.finish());
+    }
+
+    /// What a hash is made of: every byte written to the hasher.
+    #[derive(Default)]
+    struct Written(Vec<u8>);
+
+    impl Hasher for Written {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_counter_hashes_its_length_and_its_entries_in_replica_order() {
+        let counter = |entries: &[(&str, u64)]| {
+            Arc::new(
+                entries
+                    .iter()
+                    .map(|&(replica, count)| (replica.to_string(), count))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )
+        };
+        let expected = |value: &Value, sides: &[&[(&str, u64)]]| {
+            let mut written = Written::default();
+            std::mem::discriminant(value).hash(&mut written);
+            for side in sides {
+                side.len().hash(&mut written);
+                for (replica, count) in *side {
+                    replica.hash(&mut written);
+                    count.hash(&mut written);
+                }
+            }
+            written.0
+        };
+        let written = |value: &Value| {
+            let mut written = Written::default();
+            HashableValue::new(value.clone()).hash(&mut written);
+            written.0
+        };
+
+        let grown = Value::GCounter(counter(&[("prague", 3), ("amsterdam", 1), ("berlin", 2)]));
+        assert_eq!(
+            written(&grown),
+            expected(&grown, &[&[("amsterdam", 1), ("berlin", 2), ("prague", 3)]])
+        );
+        let both = Value::OnCounter {
+            pos: counter(&[("paris", 5), ("barcelona", 4)]),
+            neg: counter(&[]),
+        };
+        assert_eq!(
+            written(&both),
+            expected(&both, &[&[("barcelona", 4), ("paris", 5)], &[]])
+        );
     }
 
     #[test]

@@ -47,6 +47,7 @@ mod merge;
 pub mod merge_claim;
 mod mutation;
 mod node_seek;
+mod normal_forms;
 mod parameter_scan;
 mod path_expansions;
 mod project;

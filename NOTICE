@@ -4,4 +4,8 @@ Copyright 2025-2026 S.T. Grond
 This product includes software developed at
 https://github.com/GrafeoDB/grafeo
 
+This product includes data from the Unicode Character Database,
+Copyright 1991-2026 Unicode, Inc., under the Unicode License V3:
+see crates/grafeo-core/LICENSE-UNICODE.
+
 Licensed under the Apache License, Version 2.0.

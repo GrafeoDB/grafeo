@@ -1158,11 +1158,7 @@ fn record_types(projections: &[ProjectExpr], mut declared: Vec<LogicalType>) -> 
 /// labels, also when a property has the name (#254), which the map then
 /// leaves out.
 pub(crate) fn node_to_map(node: &Node) -> Value {
-    let mut map: BTreeMap<PropertyKey, Value> = node
-        .properties
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    let mut map = node.properties.to_btree_map();
     // reason: entity IDs stored as i64, standard encoding
     #[allow(clippy::cast_possible_wrap)]
     let node_id_i64 = node.id.as_u64() as i64;
@@ -1182,11 +1178,7 @@ pub(crate) fn node_to_map(node: &Node) -> Value {
 /// `_source` and `_target`: those always hold the edge's identity, also when
 /// a property has the name (#254), which the map then leaves out.
 fn edge_to_map(edge: &Edge) -> Value {
-    let mut map: BTreeMap<PropertyKey, Value> = edge
-        .properties
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    let mut map = edge.properties.to_btree_map();
     // reason: entity IDs stored as i64, standard encoding
     #[allow(clippy::cast_possible_wrap)]
     let edge_id_i64 = edge.id.as_u64() as i64;

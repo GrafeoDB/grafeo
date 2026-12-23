@@ -20,6 +20,8 @@ Performance release: range filters on number properties run faster, and Cypher r
 ### Performance
 
 - **Range filters on number properties run faster**: a range such as `WHERE c.length > $min` on an integer or float property held in memory is tested on the stored values without building a value per row, in range scans and in aggregates over the range. graph-bench's `scan_filter_avg` takes 31% less time than in 0.6.4, `scan_filter` 22% less and `scan_order_limit` 12% less; a property still in its on-file form is read as before.
+- **`normalize()` is faster**: in a query over 20,000 texts, ASCII takes about half the time it took in 0.6.4, accented Latin 22% to 72% less, and Greek, Cyrillic, Chinese and Hangul 5% to 32% less. The first text that needs the Unicode tables unpacks them once per process (about 1.5 ms, then 244 KB of memory); the results stay those of Unicode 18.0.
+- **The WebAssembly packages are smaller**: packed Unicode tables and shared code take 50 KB (gzipped) off `@grafeo-db/wasm-lite` and `@grafeo-db/wasm`, 3% and 2% of the download.
 
 ### Fixed
 

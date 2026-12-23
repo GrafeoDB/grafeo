@@ -40,9 +40,6 @@ rayon = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 regex-lite = { workspace = true, optional = true }
 
-# Unicode normalization (for IS NORMALIZED predicate)
-unicode-normalization.workspace = true
-
 # Vector index (optional)
 ordered-float = { workspace = true, optional = true }
 crc32fast.workspace = true
@@ -52,6 +49,8 @@ criterion.workspace = true
 grafeo-common = { workspace = true, features = ["testing-rdf-terms"] }
 serde_json = "1"
 tempfile.workspace = true
+# The data of normal_forms.bin comes from it, and the tests compare normalize() with it.
+unicode-normalization.workspace = true
 
 # The operating system's entropy for the seed of rand() on every native target
 # (grafeo_common's os-entropy). In WASM the binding turns it on, with

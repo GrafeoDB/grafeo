@@ -14,6 +14,7 @@ use crate::graph::lpg::{Edge, Node};
 use grafeo_common::types::{
     Decimal, DecimalError, EdgeId, HashableValue, LogicalType, NodeId, PropertyDataType,
     PropertyKey, PropertyMap, ReadView, StatementLanguage, TemporalComparison, Value, ValueType,
+    map_of_entries,
 };
 use grafeo_common::utils::hash::FxHashMap;
 use grafeo_common::utils::warning::{Warning, WarningSink};
@@ -3571,9 +3572,8 @@ impl ExpressionPredicate {
                     return None;
                 };
                 if let Some(properties) = self.properties_of(argument, chunk, row) {
-                    let map: std::collections::BTreeMap<PropertyKey, Value> =
-                        properties.into_iter().collect();
-                    return Some(Value::Map(Arc::new(map)));
+                    let entries = properties.into_iter().collect();
+                    return Some(Value::Map(Arc::new(map_of_entries(entries))));
                 }
                 // A map is its own properties (openCypher).
                 match self.eval_expr(argument, chunk, row)? {
@@ -4051,15 +4051,14 @@ impl ExpressionPredicate {
                 };
                 match val {
                     Value::String(ref s) => {
-                        use unicode_normalization::UnicodeNormalization;
-                        let normalized: String = match form.as_str() {
-                            "NFC" => s.nfc().collect(),
-                            "NFD" => s.nfd().collect(),
-                            "NFKC" => s.nfkc().collect(),
-                            "NFKD" => s.nfkd().collect(),
-                            _ => return None,
-                        };
-                        Some(Value::String(normalized.into()))
+                        use super::normal_forms::{NormalForm, normalize};
+                        use std::borrow::Cow;
+                        Some(Value::String(
+                            match normalize(s, NormalForm::from_name(&form)?) {
+                                Cow::Borrowed(_) => s.clone(),
+                                Cow::Owned(normalized) => normalized.into(),
+                            },
+                        ))
                     }
                     Value::Null => Some(Value::Null),
                     _ => None,
@@ -4083,15 +4082,8 @@ impl ExpressionPredicate {
                 };
                 match val {
                     Value::String(ref s) => {
-                        use unicode_normalization::UnicodeNormalization;
-                        let normalized = match form.as_str() {
-                            "NFC" => s.nfc().collect::<String>() == s.as_ref(),
-                            "NFD" => s.nfd().collect::<String>() == s.as_ref(),
-                            "NFKC" => s.nfkc().collect::<String>() == s.as_ref(),
-                            "NFKD" => s.nfkd().collect::<String>() == s.as_ref(),
-                            _ => return None,
-                        };
-                        Some(Value::Bool(normalized))
+                        use super::normal_forms::{NormalForm, is_normalized};
+                        Some(Value::Bool(is_normalized(s, NormalForm::from_name(&form)?)))
                     }
                     Value::Null => Some(Value::Null),
                     _ => None,

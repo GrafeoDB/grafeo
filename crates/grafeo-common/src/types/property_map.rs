@@ -125,8 +125,19 @@ impl PropertyMap {
     /// Converts to a `BTreeMap` (e.g. for serialization into `Value::Map`).
     #[must_use]
     pub fn to_btree_map(&self) -> BTreeMap<PropertyKey, Value> {
-        self.entries.iter().cloned().collect()
+        map_of_entries(self.entries.to_vec())
     }
+}
+
+/// The map of `entries`; of two entries with one key the last one counts, as
+/// when they are collected.
+///
+/// Collecting compiles a sort for each iterator type it is given, so code
+/// that builds a [`Value::Map`] hands its entries over as a `Vec`, and a
+/// build holds that sort once.
+#[must_use]
+pub fn map_of_entries(entries: Vec<(PropertyKey, Value)>) -> BTreeMap<PropertyKey, Value> {
+    entries.into_iter().collect()
 }
 
 impl Default for PropertyMap {
@@ -328,5 +339,23 @@ mod tests {
         let btree = map.to_btree_map();
         assert_eq!(btree.len(), 2);
         assert_eq!(btree[&PropertyKey::new("x")], Value::from(1i64));
+    }
+
+    #[test]
+    fn a_map_of_entries_is_in_key_order_and_the_last_of_a_key_counts() {
+        let entry = |key: &str, value: i64| (PropertyKey::new(key), Value::from(value));
+        let map = map_of_entries(vec![
+            entry("name", 1),
+            entry("city", 2),
+            entry("name", 3),
+            entry("age", 4),
+            entry("name", 5),
+        ]);
+        let entries: Vec<_> = map.into_iter().collect();
+        assert_eq!(
+            entries,
+            [entry("age", 4), entry("city", 2), entry("name", 5)]
+        );
+        assert!(map_of_entries(Vec::new()).is_empty());
     }
 }

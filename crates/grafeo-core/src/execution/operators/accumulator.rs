@@ -7,7 +7,7 @@
 // Re-export AggregateState so both pull and push operators import from one place.
 pub use super::aggregate::AggregateState;
 
-use grafeo_common::types::{TemporalComparison, Value};
+use grafeo_common::types::{TemporalComparison, Value, map_of_entries};
 
 use crate::execution::DataChunk;
 
@@ -524,11 +524,11 @@ fn representative(value: &Value) -> Value {
         ),
         Value::Time(time) => Value::Time(representative_time(*time)),
         Value::List(items) => Value::List(items.iter().map(representative).collect()),
-        Value::Map(map) => Value::Map(std::sync::Arc::new(
+        Value::Map(map) => Value::Map(std::sync::Arc::new(map_of_entries(
             map.iter()
                 .map(|(key, item)| (key.clone(), representative(item)))
                 .collect(),
-        )),
+        ))),
         Value::Path { nodes, edges } => Value::Path {
             nodes: nodes.iter().map(representative).collect(),
             edges: edges.iter().map(representative).collect(),

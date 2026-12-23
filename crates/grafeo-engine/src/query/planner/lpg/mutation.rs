@@ -1755,16 +1755,14 @@ impl super::Planner {
                 .flatten()
             }
             LogicalExpression::Map(entries) => {
-                let folded: Option<Vec<(String, Value)>> = entries
+                let folded = entries
                     .iter()
-                    .map(|(k, v)| self.try_fold_expression(v).map(|val| (k.clone(), val)))
-                    .collect();
-                let folded = folded?;
-                let map: std::collections::BTreeMap<grafeo_common::types::PropertyKey, Value> =
-                    folded
-                        .into_iter()
-                        .map(|(k, v)| (grafeo_common::types::PropertyKey::from(k), v))
-                        .collect();
+                    .map(|(k, v)| {
+                        let key = grafeo_common::types::PropertyKey::new(k.as_str());
+                        self.try_fold_expression(v).map(|value| (key, value))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let map = grafeo_common::types::map_of_entries(folded);
                 Some(Value::Map(std::sync::Arc::new(map)))
             }
             LogicalExpression::Unary { op, operand } => {

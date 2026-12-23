@@ -31,6 +31,7 @@ use grafeo_common::change::{
 use grafeo_common::storage::value_codec::{MAX_PROPERTY_VALUE_DEPTH, nests_too_deep};
 use grafeo_common::types::{
     ArcStr, EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, TransactionId, Value,
+    map_of_entries,
 };
 use grafeo_common::utils::hash::FxHashSet;
 
@@ -1778,7 +1779,7 @@ fn convert_assignments(
                         (key.clone(), converted.unwrap_or_else(|| entry.clone()))
                     })
                     .collect();
-                converted_any.then(|| Value::Map(Arc::new(entries)))
+                converted_any.then(|| Value::Map(Arc::new(map_of_entries(entries))))
             }
             _ if name == MAP_ASSIGNMENT => None,
             _ => convert(name, value),

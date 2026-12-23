@@ -10,7 +10,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 
 use grafeo_common::types::rdf::{Literal, Term, UnsupportedTermKind};
-use grafeo_common::types::{Point, PropertyKey, Value};
+use grafeo_common::types::{Point, PropertyKey, Value, map_of_entries};
 use grafeo_engine::memory_usage::MemoryUsage;
 
 /// The memory report as a JSON object, with the `rdf` and `cdc` parts also when they hold
@@ -140,13 +140,13 @@ pub fn point_tag(point: &Point) -> Value {
         ["x", "y", "z"]
     };
     let coordinates = [Some(point.x()), Some(point.y()), point.z()];
-    let content: BTreeMap<PropertyKey, Value> = keys
+    let content = keys
         .into_iter()
         .zip(coordinates)
         .filter_map(|(key, value)| Some((PropertyKey::new(key), Value::Float64(value?))))
         .chain([(PropertyKey::new("crs"), Value::from(point.crs().name()))])
         .collect();
-    let content = Value::Map(Arc::new(content));
+    let content = Value::Map(Arc::new(map_of_entries(content)));
     Value::Map(Arc::new(BTreeMap::from([(
         PropertyKey::new(POINT_TAG),
         content,

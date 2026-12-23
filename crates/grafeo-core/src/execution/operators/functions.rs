@@ -47,6 +47,8 @@ pub enum FunctionGroup {
     Numeric,
     /// Dates, times and durations: `date`, `now`, `year`, ...
     Temporal,
+    /// Cypher's own temporal constructors: `openCypher.date`, ...
+    CypherTemporal,
     /// Paths: `nodes`, `edges`, `path_length`, ...
     Path,
     /// Vectors: `cosine_similarity`, `dot_product`, ...
@@ -225,11 +227,19 @@ builtin_functions! {
     Degrees => ["degrees"], "1", Numeric, immutable;
     Radians => ["radians"], "1", Numeric, immutable;
     Date => ["date", "toDate"], "0-1", Temporal, clock;
-    Time => ["time", "toTime", "local_time", "localtime"], "0-1", Temporal, clock;
-    Datetime => ["datetime", "localdatetime", "local_datetime", "toDatetime"], "0-1", Temporal, clock;
+    Time => ["time", "toTime"], "0-1", Temporal, clock;
+    LocalTime => ["localtime", "local_time"], "0-1", Temporal, clock;
+    Datetime => ["datetime", "toDatetime"], "0-1", Temporal, clock;
+    LocalDatetime => ["localdatetime", "local_datetime"], "0-1", Temporal, clock;
     Duration => ["duration", "toDuration"], "1", Temporal, immutable;
     ZonedDatetime => ["toZonedDatetime", "zonedDatetime", "zoned_datetime"], "0-1", Temporal, clock;
     ZonedTime => ["toZonedTime", "zonedTime", "zoned_time"], "0-1", Temporal, clock;
+    OpenCypherDate => ["openCypher.date"], "0-1", CypherTemporal, clock, feature = "cypher", cfg!(feature = "cypher-temporal");
+    OpenCypherLocalTime => ["openCypher.localtime"], "0-1", CypherTemporal, clock, feature = "cypher", cfg!(feature = "cypher-temporal");
+    OpenCypherTime => ["openCypher.time"], "0-1", CypherTemporal, clock, feature = "cypher", cfg!(feature = "cypher-temporal");
+    OpenCypherLocalDatetime => ["openCypher.localdatetime"], "0-1", CypherTemporal, clock, feature = "cypher", cfg!(feature = "cypher-temporal");
+    OpenCypherDatetime => ["openCypher.datetime"], "0-1", CypherTemporal, clock, feature = "cypher", cfg!(feature = "cypher-temporal");
+    OpenCypherDuration => ["openCypher.duration"], "1", CypherTemporal, immutable, feature = "cypher", cfg!(feature = "cypher-temporal");
     CurrentDate => ["current_date", "currentDate"], "0", Temporal, stable;
     CurrentTime => ["current_time", "currentTime"], "0", Temporal, stable;
     Now => ["now", "current_timestamp", "currentTimestamp"], "0", Temporal, stable;
@@ -442,7 +452,11 @@ mod tests {
     /// of `filter.rs` and its modules, by the method's group
     /// (`eval_graph_element_fn` is `GraphElement`).
     fn evaluator_arms() -> BTreeMap<String, BTreeSet<String>> {
-        let sources = [include_str!("filter.rs"), include_str!("filter/spatial.rs")];
+        let sources = [
+            include_str!("filter.rs"),
+            include_str!("filter/cypher_temporal.rs"),
+            include_str!("filter/spatial.rs"),
+        ];
         let lines: Vec<&str> = sources.into_iter().flat_map(str::lines).collect();
         let mut arms: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut index = 0;
@@ -554,7 +568,7 @@ mod tests {
                 assert!(previous.is_none_or(|p| p == function), "{alias}");
             }
         }
-        assert_eq!(BuiltinFunction::ALL.len(), 140);
+        assert_eq!(BuiltinFunction::ALL.len(), 148);
     }
 
     #[test]
@@ -632,6 +646,48 @@ mod tests {
                 FunctionSupport::NeedsFeature("spatial")
             };
             assert_eq!(function_support(name), expected, "{name}");
+        }
+    }
+
+    /// The feature named is the engine's, which turns this crate's on.
+    #[test]
+    fn a_temporal_constructor_of_cypher_needs_cypher() {
+        for name in [
+            "date",
+            "localtime",
+            "time",
+            "localdatetime",
+            "datetime",
+            "duration",
+        ] {
+            let name = format!("openCypher.{name}");
+            let arity = if name.ends_with("duration") {
+                "1"
+            } else {
+                "0-1"
+            };
+            let expected = if cfg!(feature = "cypher-temporal") {
+                FunctionSupport::Available(Arity(arity))
+            } else {
+                FunctionSupport::NeedsFeature("cypher")
+            };
+            assert_eq!(function_support(&name), expected, "{name}");
+        }
+    }
+
+    /// GQL calls a dotted function by its name in backquotes, so each is in
+    /// every build.
+    #[test]
+    fn a_dotted_temporal_function_needs_no_feature() {
+        let dotted: Vec<BuiltinFunction> = BuiltinFunction::ALL
+            .iter()
+            .copied()
+            .filter(|function| function.group() == FunctionGroup::Temporal)
+            .filter(|function| function.name().contains('.'))
+            .collect();
+        assert_eq!(dotted.len(), 26);
+        for function in dotted {
+            assert_eq!(function.required_feature(), None, "{function:?}");
         }
     }
 

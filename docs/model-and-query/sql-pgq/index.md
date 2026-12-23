@@ -109,8 +109,13 @@ COLUMNS (
 
 As in GQL, a cast of text to an integer trims the spaces around it and truncates toward zero
 (`CAST(' 4.7 ' AS INT)` is 4), text that spells no number fails with `22018`, and a float outside
-the integer range fails with `22003`. Another value that does not convert, such as an invalid date,
-is `NULL`.
+the integer range fails with `22003`. Text that spells no date, time or timestamp fails with `22007`,
+and one with a field out of range (`CAST('2024-13-01' AS DATE)`) with `22008`. Another value that does
+not convert is `NULL`.
+
+A date, time, datetime or duration literal is read in the graph pattern, as in GQL
+(`MATCH (e:Event WHERE e.at = DATE '2024-03-15')`), and not in `COLUMNS`. One whose text gives no
+value (`DATE '2024-13-01'`) fails the statement with `42000`, and a duration with `22G0H`.
 
 `||` joins two strings or two lists: a string beside a number, a boolean, a date, a time, a
 timestamp or another kind raises `22G12` on either side, and so does a pair of byte strings,

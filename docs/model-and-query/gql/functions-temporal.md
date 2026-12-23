@@ -32,13 +32,13 @@ tags:
 | `toDuration(expr)` | Convert to duration |
 | `toZonedDatetime(expr)` | Convert to zoned datetime |
 | `toZonedTime(expr)` | Convert to zoned time |
-| `date({...})` | Construct date from map |
-| `time({...})` | Construct time from map |
-| `datetime({...})` | Construct datetime from map |
-| `duration({...})` | Construct duration from map |
+| `date({...})` | Construct date from map: `year` with `month` and `day`, with `week` and `dayOfWeek`, with `ordinalDay`, or with `quarter` and `dayOfQuarter`; `date` gives a value to start from |
+| `time({...})` | Construct time from map; it keeps the offset of the map's `timezone`, or of a `time` or `datetime` value in it |
+| `datetime({...})` | Construct datetime from map: the fields of a date and a time, or `date`, `time` or `datetime` values to start from. With an offset in the map it is the instant, as for a text |
+| `duration({...})` | Construct duration from map; a fraction carries down, so `{days: 1.5}` is `P1DT12H` |
 | `date_trunc(unit, val)` | Truncate to unit |
-| `local_time()` | Current local time |
-| `local_datetime()` | Current local datetime |
+| `local_time()` / `local_time(val)` | Current local time, or the time of day of a value, without its offset |
+| `local_datetime()` / `local_datetime(val)` | Current local datetime, or the local date and time of a value, without its offset |
 | `zoned_datetime(str)` | Parse zoned datetime |
 
 The clock functions without arguments (`now()`, `current_timestamp()`, `timestamp()`, `current_date()`, `current_time()`, `date()`, `time()`, `datetime()`, `localdatetime()` and the zoned forms) read one instant per statement: every row of a statement, and two calls in one row, see the time the statement started.
@@ -102,7 +102,7 @@ RETURN duration({hours: 12, minutes: 30})
 RETURN duration({years: 1, months: 2, days: 3, hours: 4, minutes: 5, seconds: 6})
 ```
 
-Omitted components default to zero (or 1 for month/day in dates).
+Omitted components default to zero (or 1 for month/day in dates). Components that exclude each other, such as `week` and `month`, raise `22G05`. A `timezone` beside a value that has an offset moves the whole value to that zone: `zoned_datetime({year: 2024, month: 3, day: 15, time: zoned_time('23:00:00+01:00'), timezone: '+05:00'})` is `2024-03-16T03:00:00+05:00`.
 
 ## Typed Temporal Literals
 
@@ -118,10 +118,13 @@ RETURN TIME '14:30:00'
 -- Datetime literal (with or without UTC offset: with one, it is a zoned datetime)
 RETURN DATETIME '2024-01-15T14:30:00Z'
 RETURN DATETIME '2024-01-15T14:30:00+05:30'
+RETURN TIMESTAMP '2024-01-15T14:30:00'   -- another name for DATETIME
 
 -- Duration literal
 RETURN DURATION 'P1Y2M3D'
 ```
+
+A literal whose text gives no value, such as `DATE '2024-13-01'`, fails the statement before it runs, with `42000` (`22G0H` for a duration). `date('2024-13-01')` is null instead, and `CAST('2024-13-01' AS DATE)` fails when a row reaches it.
 
 The deprecated `ZONED DATETIME '...'` and `ZONED TIME '...'` forms still work until 0.7: see [Deprecations](../../get-started/upgrading/deprecations.md).
 
@@ -189,7 +192,7 @@ RETURN toTime('14:30:00')
 RETURN toDatetime('2024-01-15T14:30:00Z')
 RETURN toDuration('P1Y2M')
 
--- CAST syntax (equivalent)
+-- CAST syntax: text that spells no such value is an error, where the functions give null
 RETURN CAST('2024-01-15' AS DATE)
 RETURN CAST('14:30:00' AS TIME)
 RETURN CAST('2024-01-15T14:30:00Z' AS DATETIME)

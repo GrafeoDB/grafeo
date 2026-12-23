@@ -272,10 +272,28 @@ tests:
   # ---------------------------------------------------------------------------
 
   - name: cast_text_to_a_date
-    query: "RETURN CAST('2024-03-15' AS DATE) = DATE '2024-03-15' AS valid, CAST('2024-13-01' AS DATE) AS invalid, CAST('Alix' AS DATE) AS text"
+    query: "RETURN CAST('2024-03-15' AS DATE) = DATE '2024-03-15' AS valid"
     expect:
       rows:
-        - [true, null, null]
+        - [true]
+
+  - name: cast_text_that_is_no_date_is_an_error
+    query: "RETURN CAST('Alix' AS DATE) AS d"
+    expect:
+      error: "CAST('Alix' AS DATE)"
+      gql_status: "22007"
+
+  - name: cast_text_with_a_month_out_of_range_is_an_error
+    query: "RETURN CAST('2024-13-01' AS DATE) AS d"
+    expect:
+      error: "CAST('2024-13-01' AS DATE)"
+      gql_status: "22007"
+
+  - name: the_function_gives_null_for_text_that_is_no_date
+    query: "RETURN toDate('Alix') AS text, toDate('2024-13-01') AS month"
+    expect:
+      rows:
+        - [null, null]
 
   - name: cast_a_datetime_to_its_local_date
     query: "RETURN CAST(DATETIME '2024-03-15T23:30:00+01:00' AS DATE) = DATE '2024-03-15' AS zoned, CAST(datetime('2024-03-15T10:00:00') AS DATE) = DATE '2024-03-15' AS local"
@@ -284,10 +302,22 @@ tests:
         - [true, true]
 
   - name: cast_text_and_datetimes_to_a_time
-    query: "RETURN CAST('13:45:00' AS TIME) = TIME '13:45:00' AS text, CAST(datetime('2024-03-15T13:45:00') AS TIME) = TIME '13:45:00' AS local, CAST('25:00:00' AS TIME) AS invalid"
+    query: "RETURN CAST('13:45:00' AS TIME) = TIME '13:45:00' AS text, CAST(datetime('2024-03-15T13:45:00') AS TIME) = TIME '13:45:00' AS local"
     expect:
       rows:
-        - [true, true, null]
+        - [true, true]
+
+  - name: cast_text_with_an_hour_out_of_range_is_an_error
+    query: "RETURN CAST('25:00:00' AS TIME) AS t"
+    expect:
+      error: "CAST('25:00:00' AS TIME)"
+      gql_status: "22007"
+
+  - name: cast_text_with_seconds_in_the_offset_is_an_error
+    query: "RETURN CAST('12:34:56+02:05:59' AS TIME) AS t"
+    expect:
+      error: "CAST('12:34:56+02:05:59' AS TIME)"
+      gql_status: "22007"
 
   - name: cast_text_to_datetimes
     query: "RETURN CAST('2024-03-15T10:00:00' AS DATETIME) = datetime('2024-03-15T10:00:00') AS local, CAST('2024-03-15T10:00:00+01:00' AS ZONED DATETIME) = DATETIME '2024-03-15T09:00:00Z' AS zoned"
@@ -296,10 +326,22 @@ tests:
         - [true, true]
 
   - name: cast_text_to_a_duration
-    query: "RETURN CAST('P1D' AS DURATION) = DURATION 'P1D' AS day, CAST('PT90M' AS DURATION) = DURATION 'PT1H30M' AS minutes, CAST('Alix' AS DURATION) AS text"
+    query: "RETURN CAST('P1D' AS DURATION) = DURATION 'P1D' AS day, CAST('PT90M' AS DURATION) = DURATION 'PT1H30M' AS minutes"
     expect:
       rows:
-        - [true, true, null]
+        - [true, true]
+
+  - name: cast_text_that_is_no_duration_is_an_error
+    query: "RETURN CAST('Alix' AS DURATION) AS d"
+    expect:
+      error: "CAST('Alix' AS DURATION)"
+      gql_status: "22G0H"
+
+  - name: cast_text_past_the_longest_duration_is_an_error
+    query: "RETURN CAST('P999999999999999999999999Y' AS DURATION) AS d"
+    expect:
+      error: "CAST('P999999999999999999999999Y' AS DURATION)"
+      gql_status: "22G0H"
 
   # ---------------------------------------------------------------------------
   # Lists

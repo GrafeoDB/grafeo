@@ -1,0 +1,31 @@
+# Reviewed differences between 0.6.4 and 0.6.5: case key, fingerprint of the reviewed result, why it changed.
+FY10|gql 23a9a2ee43 A CAST of text that spells no date fails with 22007 (ISO/IEC 39075 data exception); 0.6.4 gave null.
+FY11|gql 46293d2c8e A CAST of a date text with a field out of range fails with 22007, as any text that gives no date; 0.6.4 gave null.
+FY12|gql 2de10a9411 GQL's time zone displacement is hours and minutes, so a CAST of an offset with seconds fails with 22007; 0.6.4 gave null.
+FY13|gql f3d61b0f55 A CAST of text that gives no duration fails with 22G0H (ISO/IEC 39075 20.8); 0.6.4 gave null.
+FY14|gql f2abd66f78 A CAST reads the text past a fraction's ninth digit, here an offset with seconds, and fails with 22007; 0.6.4 dropped it and gave a time without an offset.
+FY15|cypher 31e12e82ce A duration map carries a fraction of a month on past the hours the map gives (openCypher); 0.6.4 cut it in Cypher and gave null in GQL.
+FY15|gql 31e12e82ce A duration map carries a fraction of a month on past the hours the map gives (openCypher); 0.6.4 cut it in Cypher and gave null in GQL.
+FY16|cypher d9b55b9ce0 A temporal text is read to its end, with no sign inside it and no T without a time after it, so these texts give null; 0.6.4 ignored what it could not read.
+FY16|gql d9b55b9ce0 A temporal text is read to its end, with no sign inside it and no T without a time after it, so these texts give null; 0.6.4 ignored what it could not read.
+FY17|cypher 52cb7880c3 An offset is 18 hours at most, with minutes to 59, so the first two give null; 0.6.4 took any.
+FY17|gql 4717fb1942 An offset is 18 hours at most, with minutes to 59, so the first two give null; 0.6.4 took any.
+FY18|cypher 6599d7f2bf timezone moves a value built from a time with an offset to the same instant there, as in openCypher; 0.6.4 gave null or midnight.
+FY18|gql e3aabc0a42 timezone moves a value built from a time with an offset to the same instant there, as in openCypher; 0.6.4 gave null or midnight.
+FY19|gql 65fa2e4322 GQL's datetime and time take the timezone of a map; 0.6.4 dropped it.
+FY1|cypher 481dba545c A date map takes week, ordinalDay, quarter and dayOfQuarter (ISO 8601 week dates, as in openCypher); 0.6.4 ignored them and gave January 1.
+FY1|gql 481dba545c A date map takes week, ordinalDay, quarter and dayOfQuarter (ISO 8601 week dates, as in openCypher); 0.6.4 ignored them and gave January 1.
+FY20|gql 560c802a03 A DATE literal whose text is no date is an error; 0.6.4 returned the text.
+FY21|gql f425c4b623 A DURATION literal whose text is no duration is an error wherever it is written, also in a branch that does not run; 0.6.4 read it as a string.
+FY22|gql faa5d1564d A ZONED TIME literal needs an offset, so one without is an error; 0.6.4 returned the text.
+FY23|gql af76ec651c TIMESTAMP '...' is the DATETIME literal (ISO/IEC 39075 21.2), and the t may be a small letter; 0.6.4 had a syntax error.
+FY2|cypher c4ac9e51b6 A temporal map takes a value to start from, as openCypher does (date with day, date with time); 0.6.4 gave null.
+FY3|cypher 98ebbac81e Cypher's constructors read openCypher's week, ordinal and basic texts; 0.6.4 gave null.
+FY5|cypher f64cbfe9cc localdatetime keeps the local fields of a value with an offset, as openCypher and a cast from ZONED to LOCAL DATETIME do; 0.6.4 gave the UTC fields.
+FY5|gql 4bd2eaf363 localdatetime keeps the local fields of a value with an offset, as openCypher and a cast from ZONED to LOCAL DATETIME do; 0.6.4 gave the UTC fields.
+FY7|cypher 180b426ac2 A duration map carries a fraction down to the smaller parts and counts milliseconds; 0.6.4 cut the fraction in Cypher, gave null in GQL, and ignored milliseconds.
+FY7|gql 180b426ac2 A duration map carries a fraction down to the smaller parts and counts milliseconds; 0.6.4 cut the fraction in Cypher, gave null in GQL, and ignored milliseconds.
+FY8|cypher 50202c1896 A map that mixes two forms of a date (month and week) fails with 22G05 (ISO/IEC 39075 20.27); 0.6.4 ignored the week.
+FY8|gql 50202c1896 A map that mixes two forms of a date (month and week) fails with 22G05 (ISO/IEC 39075 20.27); 0.6.4 ignored the week.
+FY9|cypher f2da5b704f localtime gives a local time: it drops the offset, which 0.6.4 kept.
+FY9|gql 73bce720c0 localtime gives a local time: it drops the offset, which 0.6.4 kept.

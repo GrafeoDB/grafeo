@@ -1,0 +1,95 @@
+# DATETIME and TIME from a map that names an offset (#805)
+#
+# `datetime({...})` is the instant of the zoned datetime its map names and
+# `time({...})` keeps the offset, as both do for a text and for a value. The
+# offset is the map's `timezone`, else that of its `time` or `datetime` value.
+# `local_datetime`, `local_time` and `date` drop it.
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Datetime and time of a map with an offset
+  dataset: empty
+
+tests:
+
+  - name: datetime_of_a_map_a_text_and_a_value_is_one_instant
+    query: "RETURN datetime({year: 2024, month: 3, day: 15, hour: 12, timezone: '+02:00'}) = datetime('2024-03-15T10:00:00') AS a, datetime('2024-03-15T12:00:00+02:00') = datetime('2024-03-15T10:00:00') AS b, datetime(zoned_datetime('2024-03-15T12:00:00+02:00')) = datetime('2024-03-15T10:00:00') AS c"
+    expect:
+      rows:
+        - [true, true, true]
+
+  - name: datetime_of_a_map_without_an_offset_is_unchanged
+    query: "RETURN datetime({year: 2024, month: 3, day: 15, hour: 12}) = datetime('2024-03-15T12:00:00') AS a, datetime({date: date('2024-03-15'), time: time('12:00:00')}) = datetime('2024-03-15T12:00:00') AS b"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: datetime_takes_the_offset_of_a_time_or_a_datetime_in_the_map
+    query: "RETURN datetime({date: date('2024-03-15'), time: zoned_time('00:30:00+01:00')}) = datetime('2024-03-14T23:30:00') AS a, datetime({datetime: zoned_datetime('2024-03-15T00:30:00+01:00')}) = datetime('2024-03-14T23:30:00') AS b"
+    expect:
+      rows:
+        - [true, true]
+
+  # one instant in any zone
+  - name: a_timezone_beside_a_zoned_value_keeps_the_instant
+    query: "RETURN datetime({datetime: zoned_datetime('2024-03-15T00:30:00+01:00'), timezone: '+05:00'}) = datetime('2024-03-14T23:30:00') AS a, datetime({date: date('2024-03-15'), time: zoned_time('00:30:00+01:00'), timezone: '-05:00'}) = datetime('2024-03-14T23:30:00') AS b"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: an_epoch_map_is_the_instant_in_any_zone
+    query: "RETURN datetime({epochMillis: 0, timezone: '+02:00'}) = datetime('1970-01-01T00:00:00') AS a, datetime({epochSeconds: 0}) = datetime('1970-01-01T00:00:00') AS b"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: time_of_a_map_a_text_and_a_value_keeps_the_offset
+    query: "RETURN CAST(time({hour: 12, timezone: '+02:00'}) AS STRING) AS a, CAST(time('12:00:00+02:00') AS STRING) AS b, CAST(time(zoned_time('12:00:00+02:00')) AS STRING) AS c, CAST(time(zoned_datetime('2024-03-15T12:00:00+02:00')) AS STRING) AS d"
+    expect:
+      rows:
+        - ["12:00:00+02:00", "12:00:00+02:00", "12:00:00+02:00", "12:00:00+02:00"]
+
+  - name: time_takes_the_offset_of_a_time_or_a_datetime_in_the_map
+    query: "RETURN CAST(time({time: zoned_time('12:00:00+02:00'), minute: 5}) AS STRING) AS a, CAST(time({datetime: zoned_datetime('2024-03-15T12:00:00+02:00')}) AS STRING) AS b"
+    expect:
+      rows:
+        - ["12:05:00+02:00", "12:00:00+02:00"]
+
+  - name: time_of_a_map_without_an_offset_has_none
+    query: "RETURN CAST(time({hour: 12}) AS STRING) AS a, CAST(time({time: time('12:00:00'), minute: 5}) AS STRING) AS b, CAST(time({datetime: datetime('2024-03-15T12:00:00')}) AS STRING) AS c"
+    expect:
+      rows:
+        - ["12:00:00", "12:05:00", "12:00:00"]
+
+  - name: a_time_moved_to_a_zone_wraps_at_midnight
+    query: "RETURN CAST(time({time: zoned_time('23:00:00+01:00'), timezone: '+05:00'}) AS STRING) AS a, CAST(zoned_time({time: zoned_time('01:00:00+01:00'), timezone: '-05:00'}) AS STRING) AS b"
+    expect:
+      rows:
+        - ["03:00:00+05:00", "19:00:00-05:00"]
+
+  - name: the_local_functions_and_date_drop_the_offset
+    query: "RETURN local_datetime({year: 2024, month: 3, day: 15, hour: 0, timezone: '+02:00'}) = datetime('2024-03-15T00:00:00') AS a, local_datetime({datetime: zoned_datetime('2024-03-15T00:30:00+01:00')}) = datetime('2024-03-15T00:30:00') AS b, CAST(local_time({hour: 12, timezone: '+02:00'}) AS STRING) AS c, CAST(local_time({time: zoned_time('12:00:00+02:00')}) AS STRING) AS d, date({date: zoned_datetime('2024-03-15T00:30:00+01:00')}) = date('2024-03-15') AS e"
+    expect:
+      rows:
+        - [true, true, "12:00:00", "12:00:00", true]
+
+  # both ways to give the date
+  - name: a_zoned_datetime_moves_the_whole_value
+    query: "RETURN CAST(zoned_datetime({date: date('2024-03-15'), time: zoned_time('23:00:00+01:00'), timezone: '+05:00'}) AS STRING) AS a, CAST(zoned_datetime({year: 2024, month: 3, day: 15, time: zoned_time('23:00:00+01:00'), timezone: '+05:00'}) AS STRING) AS b"
+    expect:
+      rows:
+        - ["2024-03-16T03:00:00+05:00", "2024-03-16T03:00:00+05:00"]
+
+  # The last datetime is 294247-01-10T04:00:54.775807, in its local time and in UTC.
+  - name: datetime_moved_within_the_last_day_is_held
+    query: "RETURN CAST(zoned_datetime({date: date({year: 294247, month: 1, day: 9}), time: zoned_time('23:30:00+01:00'), timezone: '+05:00'}) AS STRING) AS t"
+    expect:
+      rows:
+        - ["294247-01-10T03:30:00+05:00"]
+
+  - name: datetime_moved_past_the_last_one_is_refused
+    query: "RETURN zoned_datetime({date: date({year: 294247, month: 1, day: 10}), time: zoned_time('04:00:00+01:00'), timezone: '+05:00'}) AS t"
+    expect:
+      error: "year"
+      gql_status: "22008"

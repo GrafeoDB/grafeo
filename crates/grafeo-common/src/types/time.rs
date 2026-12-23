@@ -148,12 +148,26 @@ impl Time {
     /// Parses a time from ISO 8601 format `HH:MM:SS[.nnn][+HH:MM|Z]`.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
+        Self::read(s, false)
+    }
+
+    /// Reads every text [`Display`](fmt::Display) writes: what
+    /// [`parse`](Self::parse) reads, and an offset with seconds
+    /// (`12:34:56+02:05:59`). For text Grafeo wrote; the query languages and
+    /// XSD have no seconds in an offset.
+    #[must_use]
+    pub fn parse_display(s: &str) -> Option<Self> {
+        Self::read(s, true)
+    }
+
+    fn read(s: &str, offset_seconds: bool) -> Option<Self> {
         // Split off timezone suffix
-        let (time_part, offset) = parse_offset_suffix(s);
+        let (time_part, offset) = parse_offset_suffix(s, offset_seconds);
 
         let parts: Vec<&str> = time_part.splitn(2, '.').collect();
         let hms: Vec<&str> = parts[0].splitn(3, ':').collect();
-        if hms.len() < 2 {
+        // An integer's own parser takes a `+` before the digits
+        if hms.len() < 2 || time_part.contains('+') {
             return None;
         }
 
@@ -168,6 +182,10 @@ impl Time {
         // Parse fractional seconds
         let nano: u32 = if parts.len() == 2 {
             let frac = parts[1];
+            // Not only the digits kept: past them stands an offset not read
+            if !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             // Pad or truncate to 9 digits
             let padded = if frac.len() >= 9 {
                 &frac[..9]
@@ -302,26 +320,36 @@ impl PartialOrd for Time {
 }
 
 /// Parses an optional timezone offset suffix from a time string.
-/// Returns (time_part, offset_in_seconds).
-fn parse_offset_suffix(s: &str) -> (&str, Option<i32>) {
+/// Returns (time_part, offset_in_seconds). Text Grafeo wrote may hold any
+/// offset, with seconds too (`+HH:MM:SS`, `as_written`); elsewhere an offset is
+/// 18 hours at most and its minutes 59.
+fn parse_offset_suffix(s: &str, as_written: bool) -> (&str, Option<i32>) {
     if let Some(rest) = s.strip_suffix('Z') {
         return (rest, Some(0));
     }
     // Look for +HH:MM or -HH:MM at the end, or +HHMM (ISO 8601's basic
     // format), each field two digits
-    for (length, colon) in [(6, true), (5, false)] {
+    for length in [9, 6, 5] {
         let Some(sign_pos) = s.len().checked_sub(length) else {
             continue;
         };
-        let (sign, h1, h2, m1, m2) = match s.as_bytes()[sign_pos..] {
-            [sign, h1, h2, b':', m1, m2] if colon => (sign, h1, h2, m1, m2),
-            [sign, h1, h2, m1, m2] if !colon => (sign, h1, h2, m1, m2),
+        let (sign, digits) = match s.as_bytes()[sign_pos..] {
+            [sign, h1, h2, b':', m1, m2, b':', s1, s2] if as_written => {
+                (sign, [h1, h2, m1, m2, s1, s2])
+            }
+            [sign, h1, h2, b':', m1, m2] | [sign, h1, h2, m1, m2] => {
+                (sign, [h1, h2, m1, m2, b'0', b'0'])
+            }
             _ => continue,
         };
-        if matches!(sign, b'+' | b'-') && [h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
-            let field = |high: u8, low: u8| i32::from(high - b'0') * 10 + i32::from(low - b'0');
+        if matches!(sign, b'+' | b'-') && digits.iter().all(u8::is_ascii_digit) {
+            let field =
+                |at: usize| i32::from(digits[at] - b'0') * 10 + i32::from(digits[at + 1] - b'0');
             let sign: i32 = if sign == b'+' { 1 } else { -1 };
-            let seconds = field(h1, h2) * 3600 + field(m1, m2) * 60;
+            let seconds = field(0) * 3600 + field(2) * 60 + field(4);
+            if !as_written && (field(2) > 59 || seconds > 18 * 3600) {
+                return (s, None);
+            }
             // The bytes before an ASCII sign end a character
             return (&s[..sign_pos], Some(sign * seconds));
         }
@@ -352,14 +380,7 @@ impl fmt::Display for Time {
         }
 
         match self.offset {
-            Some(0) => write!(f, "Z"),
-            Some(off) => {
-                let sign = if off >= 0 { '+' } else { '-' };
-                let abs = off.unsigned_abs();
-                let oh = abs / 3600;
-                let om = (abs % 3600) / 60;
-                write!(f, "{sign}{oh:02}:{om:02}")
-            }
+            Some(offset) => f.write_str(&super::temporal_component::offset_text(offset)),
             None => Ok(()),
         }
     }
@@ -367,6 +388,165 @@ impl fmt::Display for Time {
 
 #[cfg(test)]
 mod tests {
+
+    /// A character wider than a byte in the place of each byte of each text:
+    /// no value, and no panic, from any temporal parser.
+    #[test]
+    fn a_character_wider_than_a_byte_is_no_part_of_a_temporal() {
+        use super::super::{Date, Duration, ZonedDatetime};
+        let read = |text: &str| {
+            [
+                Date::parse(text).is_some(),
+                Time::parse(text).is_some(),
+                Time::parse_display(text).is_some(),
+                ZonedDatetime::parse(text).is_some(),
+                ZonedDatetime::parse_display(text).is_some(),
+                Duration::parse(text).is_some(),
+            ]
+        };
+        for text in [
+            "-2024-03-15",
+            "12:34:56.123456789",
+            "12:34:56.123456789+02:05",
+            "12:34:56.123456789-0205",
+            "12:34:56.123456789+02:05:59",
+            "2024-03-15T12:34:56.123456789+02:05",
+            "2024-03-15T12:34:56.123456789+02:05:59",
+            "-P1Y2M3W4DT5H6M7.123456789S",
+            "PT-1.-05S",
+        ] {
+            assert!(read(text).contains(&true), "{text}");
+            for at in 0..text.len() {
+                for wide in ["\u{e9}", "\u{20ac}", "\u{1f600}"] {
+                    let replaced = format!("{}{wide}{}", &text[..at], &text[at + 1..]);
+                    let inserted = format!("{}{wide}{}", &text[..at], &text[at..]);
+                    for text in [replaced, inserted] {
+                        let read = read(&text);
+                        assert!(!read.contains(&true), "{text}: {read:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A `+` is an offset's sign only, and a text is read to its end.
+    #[test]
+    fn a_field_is_digits_only_and_nothing_follows_the_last() {
+        use super::super::{Date, ZonedDatetime};
+        for text in ["2024-+3-05", "2024-03-+5", "+2024-03-05", "-+2024-03-05"] {
+            assert_eq!(Date::parse(text), None, "{text}");
+        }
+        for text in ["+12:05:07", "12:+5:07", "12:05:+7", "+12:05", "12:+5+01:00"] {
+            assert_eq!(Time::parse(text), None, "{text}");
+            assert_eq!(Time::parse_display(text), None, "{text}");
+        }
+        for rest in [" junk", " ", "x", "-", "+", ":", "Zx", "+01:00x", "+01:00 "] {
+            let (date, time) = (format!("2024-03-15{rest}"), format!("12:34:56{rest}"));
+            assert_eq!(Date::parse(&date), None, "{date}");
+            assert_eq!(Time::parse(&time), None, "{time}");
+            let zoned = format!("2024-03-15T{time}");
+            assert_eq!(ZonedDatetime::parse(&zoned), None, "{zoned}");
+        }
+    }
+
+    /// 18 hours at most, and minutes to 59; a text Grafeo wrote reads back
+    /// with the offset it has.
+    #[test]
+    fn an_offset_past_18_hours_is_none() {
+        for (text, offset) in [
+            ("12:00+18:00", 64_800),
+            ("12:00-18:00", -64_800),
+            ("12:00+1800", 64_800),
+            ("12:00+17:59", 64_740),
+        ] {
+            assert_eq!(
+                Time::parse(text).unwrap().offset_seconds(),
+                Some(offset),
+                "{text}"
+            );
+        }
+        for (text, offset) in [
+            ("12:00+18:01", 64_860),
+            ("12:00-18:01", -64_860),
+            ("12:00+99:00", 356_400),
+            ("12:00+1900", 68_400),
+            ("12:00+02:60", 10_800),
+        ] {
+            assert_eq!(Time::parse(text), None, "{text}");
+            assert_eq!(
+                Time::parse_display(text).unwrap().offset_seconds(),
+                Some(offset),
+                "{text}"
+            );
+        }
+    }
+
+    /// A fraction is digits to its end: the text past the ninth, an offset
+    /// the reader does not take among it, is not dropped.
+    #[test]
+    fn a_fraction_is_digits_to_its_end() {
+        for text in [
+            "12:34:56.123456789+02:05:59",
+            "12:34:56.123456789+2",
+            "12:34:56.123456789x",
+            "12:34:56.1234567891x",
+            "12:34:56.12x",
+            "12:34:56.+5",
+            "12:34:56.",
+        ] {
+            assert_eq!(Time::parse(text), None, "{text}");
+        }
+        assert_eq!(
+            Time::parse("12:34:56.1234567899"),
+            Time::from_hms_nano(12, 34, 56, 123_456_789)
+        );
+    }
+
+    /// Display and `parse_display` are inverses at every offset, and `parse`
+    /// reads no seconds in one.
+    #[test]
+    fn a_displayed_offset_reads_back() {
+        use super::super::{Date, ZonedDatetime};
+        let date = Date::from_ymd(2024, 2, 29).unwrap();
+        for offset in [
+            0, 1, -1, 59, -59, 60, 3_600, 7_559, -7_507, 64_800, -64_800, 86_399, -86_399,
+        ] {
+            for nanos in [0, 120_000_000, 123_456_000] {
+                let time = Time::from_hms_nano(23, 59, 58, nanos)
+                    .unwrap()
+                    .with_offset(offset);
+                let text = time.to_string();
+                let back = Time::parse_display(&text).unwrap();
+                assert_eq!((back.as_nanos(), back.offset), (time.nanos, time.offset));
+                let has_seconds = offset % 60 != 0;
+                assert_eq!(Time::parse(&text).is_none(), has_seconds, "{text}");
+
+                let zoned = ZonedDatetime::from_date_time(date, time).unwrap();
+                let text = zoned.to_string();
+                let back = ZonedDatetime::parse_display(&text).unwrap();
+                assert_eq!(back, zoned, "{text}");
+                assert_eq!(back.offset_seconds(), offset, "{text}");
+                assert_eq!(ZonedDatetime::parse(&text).is_none(), has_seconds, "{text}");
+            }
+        }
+        for text in ["12:34:56+02:05:5", "12:34:56+0205:59", "12:34:56+02:0559"] {
+            assert_eq!(Time::parse_display(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_offset_is_written_with_its_seconds() {
+        let at = |offset| {
+            Time::from_hms(12, 34, 56)
+                .unwrap()
+                .with_offset(offset)
+                .to_string()
+        };
+        assert_eq!(at(7_559), "12:34:56+02:05:59");
+        assert_eq!(at(-7_507), "12:34:56-02:05:07");
+        assert_eq!(at(7_500), "12:34:56+02:05");
+        assert_eq!(at(0), "12:34:56Z");
+    }
 
     #[test]
     fn equal_instants_with_different_offsets_are_equal() {

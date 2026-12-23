@@ -47,7 +47,7 @@ impl GqlTranslator {
 
     pub(super) fn translate_expression(&self, expr: &ast::Expression) -> Result<LogicalExpression> {
         match expr {
-            ast::Expression::Literal(lit) => Ok(self.translate_literal(lit)),
+            ast::Expression::Literal(lit) => self.translate_literal(lit),
             ast::Expression::Variable(name) => Ok(LogicalExpression::Variable(name.clone())),
             ast::Expression::Parameter(name) => Ok(LogicalExpression::Parameter(name.clone())),
             ast::Expression::PropertyAccess { variable, property } => {
@@ -321,7 +321,13 @@ impl GqlTranslator {
         }
     }
 
-    pub(super) fn translate_literal(&self, lit: &ast::Literal) -> LogicalExpression {
+    /// A literal's value. The text of a temporal literal is read here, before
+    /// anything runs: one that gives no value fails the statement, wherever it
+    /// stands (ISO/IEC 39075 21.2 Syntax Rules 59 to 71).
+    fn translate_literal(&self, lit: &ast::Literal) -> Result<LogicalExpression> {
+        use grafeo_common::types::{Date, Duration, Time};
+        use grafeo_common::utils::warning::Warning;
+        let semantic = QueryErrorKind::Semantic;
         let value = match lit {
             ast::Literal::Null => Value::Null,
             ast::Literal::Bool(b) => Value::Bool(*b),
@@ -329,56 +335,52 @@ impl GqlTranslator {
             ast::Literal::Float(f) => Value::Float64(*f),
             ast::Literal::Decimal(d) => Value::Decimal(*d),
             ast::Literal::String(s) => Value::String(s.clone().into()),
-            ast::Literal::Date(s) => grafeo_common::types::Date::parse(s)
-                .map_or_else(|| Value::String(s.clone().into()), Value::Date),
-            ast::Literal::Time(s) => grafeo_common::types::Time::parse(s)
-                .map_or_else(|| Value::String(s.clone().into()), Value::Time),
-            ast::Literal::Duration(s) => grafeo_common::types::Duration::parse(s)
-                .map_or_else(|| Value::String(s.clone().into()), Value::Duration),
-            ast::Literal::Datetime(s) => {
-                // An ISO datetime, YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]: with a time zone
-                // displacement (`Z` is +00:00) a zoned datetime that keeps it, without one a
-                // local datetime (ISO/IEC 39075 21.2 Syntax Rule 65, General Rule 15).
-                if let Some(pos) = s.find('T') {
-                    if let (Some(d), Some(t)) = (
-                        grafeo_common::types::Date::parse(&s[..pos]),
-                        grafeo_common::types::Time::parse(&s[pos + 1..]),
-                    ) {
-                        grafeo_common::types::ZonedDatetime::from_date_time(d, t).map_or_else(
-                            || {
-                                Value::Timestamp(grafeo_common::types::Timestamp::from_date_time(
-                                    d, t,
-                                ))
-                            },
-                            Value::ZonedDatetime,
-                        )
-                    } else {
-                        Value::String(s.clone().into())
-                    }
-                } else if let Some(d) = grafeo_common::types::Date::parse(s) {
-                    Value::Timestamp(d.to_timestamp())
-                } else {
-                    Value::String(s.clone().into())
-                }
+            ast::Literal::Date(s) => Date::parse(s)
+                .map(Value::Date)
+                .ok_or_else(|| unreadable(semantic, "DATE", s, "DATE '2024-01-15'"))?,
+            ast::Literal::Time(s) => Time::parse(s).map(Value::Time).ok_or_else(|| {
+                unreadable(
+                    semantic,
+                    "TIME",
+                    s,
+                    "TIME '14:30:00' or TIME '14:30:00+01:00'",
+                )
+            })?,
+            ast::Literal::Duration(s) => {
+                Duration::parse(s).map(Value::Duration).ok_or_else(|| {
+                    let kind = QueryErrorKind::InvalidDurationFormat;
+                    unreadable(kind, "DURATION", s, "DURATION 'P1Y2M3DT4H5M6S'")
+                })?
             }
+            ast::Literal::Datetime(s) => datetime_literal(s).ok_or_else(|| {
+                unreadable(
+                    semantic,
+                    "DATETIME",
+                    s,
+                    "DATETIME '2024-01-15T14:30:00' or DATETIME '2024-01-15T14:30:00+01:00'",
+                )
+            })?,
             ast::Literal::ZonedDatetime(s) => {
-                self.warn(grafeo_common::utils::warning::Warning::ZonedDatetimeLiteral);
-                grafeo_common::types::ZonedDatetime::parse(s)
-                    .map_or_else(|| Value::String(s.clone().into()), Value::ZonedDatetime)
+                let value = datetime_literal(s)
+                    .filter(|value| matches!(value, Value::ZonedDatetime(_)))
+                    .ok_or_else(|| {
+                        let written = "DATETIME '2024-01-15T14:30:00+01:00'";
+                        unreadable(semantic, "ZONED DATETIME", s, written)
+                    })?;
+                self.warn(Warning::ZonedDatetimeLiteral);
+                value
             }
             ast::Literal::ZonedTime(s) => {
-                self.warn(grafeo_common::utils::warning::Warning::ZonedTimeLiteral);
-                // Parse as Time with required offset
-                if let Some(t) = grafeo_common::types::Time::parse(s)
-                    && t.offset_seconds().is_some()
-                {
-                    Value::Time(t)
-                } else {
-                    Value::String(s.clone().into())
-                }
+                let time = Time::parse(s)
+                    .filter(|time| time.offset_seconds().is_some())
+                    .ok_or_else(|| {
+                        unreadable(semantic, "ZONED TIME", s, "TIME '14:30:00+01:00'")
+                    })?;
+                self.warn(Warning::ZonedTimeLiteral);
+                Value::Time(time)
             }
         };
-        LogicalExpression::Literal(value)
+        Ok(LogicalExpression::Literal(value))
     }
 
     pub(super) fn translate_binary_op(&self, op: ast::BinaryOp) -> BinaryOp {
@@ -417,6 +419,33 @@ impl GqlTranslator {
             ast::UnaryOp::IsNotNull => UnaryOp::IsNotNull,
         }
     }
+}
+
+/// The value of a datetime literal's text: a zoned datetime when its time has an
+/// offset (`Z` is +00:00), else a local one, at midnight for a date alone
+/// (ISO/IEC 39075 21.2 Syntax Rule 65, General Rules 14 and 15). `None` for text
+/// that gives no such value.
+fn datetime_literal(text: &str) -> Option<Value> {
+    use grafeo_common::types::{Date, Time, Timestamp, ZonedDatetime};
+    let (date, time) = match text.find(['T', 't']) {
+        Some(at) => (Date::parse(&text[..at])?, Time::parse(&text[at + 1..])?),
+        None => (Date::parse(text)?, Time::default()),
+    };
+    let instant = Timestamp::checked_from_date_time(date, time)?;
+    Some(match time.offset_seconds() {
+        Some(offset) => Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(instant, offset)),
+        None => Value::Timestamp(instant),
+    })
+}
+
+/// The error of a temporal literal whose text gives no value, with how to write
+/// one.
+fn unreadable(kind: QueryErrorKind, literal: &str, text: &str, written: &str) -> Error {
+    let text = text.replace('\'', "''");
+    Error::from(QueryError::new(
+        kind,
+        format!("{literal} '{text}' cannot be read: write it as in {written}"),
+    ))
 }
 
 #[cfg(test)]

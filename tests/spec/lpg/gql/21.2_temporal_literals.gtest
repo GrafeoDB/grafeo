@@ -1,0 +1,105 @@
+# Temporal literals: ISO/IEC 39075:2024 sec 21.2
+#
+# The text of a temporal literal is read before the statement runs: text that
+# gives no value is an error (42000, and 22G0H for a duration), also where no
+# row reaches it. TIMESTAMP is another name of the DATETIME literal.
+
+meta:
+  language: gql
+  model: lpg
+  section: "21.2"
+  title: Temporal literals
+  dataset: empty
+
+tests:
+
+  - name: a_date_literal_that_is_no_date_is_an_error
+    query: "RETURN DATE 'Gus' AS v"
+    expect:
+      error: "DATE 'Gus' cannot be read"
+      gql_status: "42000"
+
+  - name: a_date_literal_out_of_range_is_an_error
+    query: "RETURN DATE '2024-13-01' AS v"
+    expect:
+      error: "DATE '2024-13-01' cannot be read"
+      gql_status: "42000"
+
+  - name: a_date_literal_with_a_space_before_it_is_an_error
+    query: "RETURN DATE ' 2024-01-15' AS v"
+    expect:
+      error: "DATE ' 2024-01-15' cannot be read"
+      gql_status: "42000"
+
+  - name: a_time_literal_out_of_range_is_an_error
+    query: "RETURN TIME '25:00:00' AS v"
+    expect:
+      error: "TIME '25:00:00' cannot be read"
+      gql_status: "42000"
+
+  - name: a_datetime_literal_with_a_space_for_the_t_is_an_error
+    query: "RETURN DATETIME '2024-01-15 14:30:00' AS v"
+    expect:
+      error: "DATETIME '2024-01-15 14:30:00' cannot be read"
+      gql_status: "42000"
+
+  - name: a_datetime_literal_past_the_last_date_is_an_error
+    query: "RETURN DATETIME '300000-01-01T00:00:00' AS v"
+    expect:
+      error: "DATETIME '300000-01-01T00:00:00' cannot be read"
+      gql_status: "42000"
+
+  - name: a_duration_literal_that_is_no_duration_is_an_error
+    query: "RETURN DURATION '1 day' AS v"
+    expect:
+      error: "DURATION '1 day' cannot be read"
+      gql_status: "22G0H"
+
+  # no warning for the deprecated form beside the error
+  - name: a_zoned_datetime_literal_without_an_offset_is_an_error
+    query: "RETURN ZONED DATETIME '2024-01-15T14:30:00' AS v"
+    expect:
+      error: "ZONED DATETIME '2024-01-15T14:30:00' cannot be read"
+      gql_status: "42000"
+
+  - name: a_zoned_time_literal_without_an_offset_is_an_error
+    query: "RETURN ZONED TIME '14:30:00' AS v"
+    expect:
+      error: "ZONED TIME '14:30:00' cannot be read"
+      gql_status: "42000"
+
+  - name: a_literal_in_a_branch_never_taken_is_an_error
+    query: "RETURN CASE WHEN false THEN DATE '2024-13-01' ELSE 1 END AS v"
+    expect:
+      error: "DATE '2024-13-01' cannot be read"
+      gql_status: "42000"
+
+  - name: a_literal_over_no_rows_is_an_error
+    query: "MATCH (n:Nobody) WHERE n.born = DATE '2024-13-01' RETURN n.name AS v"
+    expect:
+      error: "DATE '2024-13-01' cannot be read"
+      gql_status: "42000"
+
+  - name: a_write_with_such_a_literal_is_an_error
+    query: "INSERT (:Event {at: DATE '2024-13-01'})"
+    expect:
+      error: "DATE '2024-13-01' cannot be read"
+      gql_status: "42000"
+
+  - name: a_timestamp_literal_is_a_datetime_literal
+    query: "RETURN TIMESTAMP '2024-01-15T14:30:00' = DATETIME '2024-01-15T14:30:00' AS local, CAST(TIMESTAMP '2024-01-15T14:30:00+01:00' AS STRING) AS zoned, TIMESTAMP '2024-01-15T14:30:00+01:00' IS TYPED ZONED DATETIME AS typed"
+    expect:
+      rows:
+        - [true, "2024-01-15T14:30:00+01:00", true]
+
+  - name: a_small_t_splits_a_datetime_literal
+    query: "RETURN DATETIME '2024-01-15t14:30:00' = DATETIME '2024-01-15T14:30:00' AS local, DATETIME '2024-01-15t14:30:00Z' = DATETIME '2024-01-15T14:30:00Z' AS zoned"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: a_small_t_splits_a_text_cast_to_a_datetime
+    query: "RETURN CAST('2024-01-15t14:30:00' AS DATETIME) = DATETIME '2024-01-15T14:30:00' AS a, CAST('2024-01-15t14:30:00' AS LOCALDATETIME) = DATETIME '2024-01-15T14:30:00' AS b, CAST('2024-01-15t14:30:00+01:00' AS ZONED DATETIME) = DATETIME '2024-01-15T13:30:00Z' AS c"
+    expect:
+      rows:
+        - [true, true, true]

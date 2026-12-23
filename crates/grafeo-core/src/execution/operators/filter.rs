@@ -28,141 +28,20 @@ use regex_lite as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[cfg(feature = "cypher-temporal")]
+mod cypher_temporal;
 #[cfg(feature = "spatial")]
 mod spatial;
 
-/// Extracts a required integer field from a temporal constructor map.
-///
-/// Returns `Some(value)` when the key is present and holds a valid integer
-/// (or a finite float that can be truncated to i64). Returns `None` when
-/// the key is absent. Rejects non-finite floats (NaN, Infinity) by
-/// returning `Some(None)` through `map_int_checked`, which lets callers
-/// distinguish "missing" from "invalid".
-/// The LOCAL DATETIME a text names: a date (at midnight) or a date and a
-/// time; a time with an offset gives its instant.
-fn local_datetime_of_text(text: &str) -> Option<grafeo_common::types::Timestamp> {
-    use grafeo_common::types::{Date, Time};
+/// The instant a text names: a date (at midnight) or a date and a time, at
+/// its offset or +00:00.
+fn instant_of_text(text: &str) -> Option<grafeo_common::types::Timestamp> {
+    use grafeo_common::types::{Date, Time, Timestamp};
     if let Some(date) = Date::parse(text) {
-        return timestamp_of(date, Time::default());
+        return Timestamp::checked_from_date_time(date, Time::default());
     }
-    let (date, time) = text.split_once('T')?;
-    timestamp_of(Date::parse(date)?, Time::parse(time)?)
-}
-
-/// A date and a time as a timestamp, which counts microseconds in an `i64`:
-/// `None` for a date more than about 292,000 years from 1970.
-fn timestamp_of(
-    date: grafeo_common::types::Date,
-    time: grafeo_common::types::Time,
-) -> Option<grafeo_common::types::Timestamp> {
-    // The days of `i64::MAX` microseconds, less one for the time of day and
-    // its offset.
-    const MAX_DAYS: i64 = i64::MAX / 86_400_000_000 - 1;
-    (i64::from(date.as_days()).abs() <= MAX_DAYS)
-        .then(|| grafeo_common::types::Timestamp::from_date_time(date, time))
-}
-
-/// The time of day a temporal map names: `{hour, minute, second}` and the
-/// sub-second fields `millisecond`, `microsecond` and `nanosecond`, each 0
-/// when not given. `None` for a field that is no integer, and an error for
-/// one outside its range (see [`temporal::time_of_fields`]).
-fn time_of_map(
-    m: &BTreeMap<PropertyKey, Value>,
-) -> Option<Result<grafeo_common::types::Time, OperatorError>> {
-    let given = |key: &str| match map_int_checked(m, key) {
-        MapIntResult::Absent => Some(None),
-        MapIntResult::Valid(number) => Some(Some(number)),
-        MapIntResult::Invalid => None,
-    };
-    let fields = temporal::time_of_fields(
-        map_int_or(m, "hour", 0)?,
-        map_int_or(m, "minute", 0)?,
-        map_int_or(m, "second", 0)?,
-        [
-            given("millisecond")?,
-            given("microsecond")?,
-            given("nanosecond")?,
-        ],
-    );
-    Some(match fields {
-        Ok(nanos) => Ok(grafeo_common::types::Time::from_nanos(
-            u64::try_from(nanos).ok()?,
-        )?),
-        Err(error) => Err(error),
-    })
-}
-
-/// The LOCAL DATETIME a map names: `{epochMillis: n}` and `{epochSeconds: n,
-/// nanosecond: m}` the instant that long after 1970-01-01T00:00:00Z, and
-/// `{year, month, day}` with the fields of [`time_of_map`] that date and
-/// time. `None` for a field that is no integer, and an error for one outside
-/// its range.
-fn local_datetime_of_map(
-    m: &BTreeMap<PropertyKey, Value>,
-) -> Option<Result<grafeo_common::types::Timestamp, OperatorError>> {
-    use grafeo_common::types::Timestamp;
-    if m.contains_key(&PropertyKey::from("epochMillis")) {
-        let micros = map_int(m, "epochMillis")?.checked_mul(1_000)?;
-        return Some(Ok(Timestamp::from_micros(micros)));
-    }
-    if m.contains_key(&PropertyKey::from("epochSeconds")) {
-        let nanosecond = map_int_or(m, "nanosecond", 0)?;
-        if !(0..=999_999_999).contains(&nanosecond) {
-            return Some(Err(OperatorError::datetime_field_overflow(
-                "nanosecond",
-                nanosecond,
-                0,
-                999_999_999,
-            )));
-        }
-        let micros = map_int(m, "epochSeconds")?
-            .checked_mul(1_000_000)?
-            .checked_add(nanosecond.div_euclid(1_000))?;
-        return Some(Ok(Timestamp::from_micros(micros)));
-    }
-    let date = temporal::date_of_fields(
-        temporal::Kind::LocalDatetime,
-        map_int(m, "year")?,
-        map_int_or(m, "month", 1)?,
-        map_int_or(m, "day", 1)?,
-    );
-    let date = match date {
-        Ok(date) => date,
-        Err(error) => return Some(Err(error)),
-    };
-    match time_of_map(m)? {
-        Ok(time) => timestamp_of(date, time).map(Ok),
-        Err(error) => Some(Err(error)),
-    }
-}
-
-/// The ZONED DATETIME a map names: as [`local_datetime_of_map`], in the
-/// offset its `timezone` gives (`'+01:00'`, `'Z'`), +00:00 without one. An
-/// epoch map names an instant, which the offset does not move.
-fn zoned_datetime_of_map(
-    m: &BTreeMap<PropertyKey, Value>,
-) -> Option<Result<grafeo_common::types::ZonedDatetime, OperatorError>> {
-    use grafeo_common::types::{Timestamp, ZonedDatetime};
-    let local = match local_datetime_of_map(m)? {
-        Ok(local) => local,
-        Err(error) => return Some(Err(error)),
-    };
-    let offset = match m.get(&PropertyKey::from("timezone")) {
-        None => 0,
-        Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
-        Some(_) => return None,
-    };
-    let epoch = m.contains_key(&PropertyKey::from("epochMillis"))
-        || m.contains_key(&PropertyKey::from("epochSeconds"));
-    let utc_micros = if epoch {
-        local.as_micros()
-    } else {
-        local.as_micros() - i64::from(offset) * 1_000_000
-    };
-    Some(Ok(ZonedDatetime::from_timestamp_offset(
-        Timestamp::from_micros(utc_micros),
-        offset,
-    )))
+    let (date, time) = text.split_once(['T', 't'])?;
+    Timestamp::checked_from_date_time(Date::parse(date)?, Time::parse(time)?)
 }
 
 /// The node a node record names: the `_id` of a map that has `_labels`, as
@@ -179,56 +58,6 @@ fn node_record_id(value: &Value) -> Option<NodeId> {
     match map.get(&PropertyKey::new("_id")) {
         Some(Value::Int64(id)) => u64::try_from(*id).ok().map(NodeId::new),
         _ => None,
-    }
-}
-
-fn map_int(m: &BTreeMap<PropertyKey, Value>, key: &str) -> Option<i64> {
-    match map_int_checked(m, key) {
-        MapIntResult::Absent => None,
-        MapIntResult::Valid(v) => Some(v),
-        // Invalid floats (NaN, Infinity): treat as missing so callers
-        // that use map_int for required fields will fail with None.
-        MapIntResult::Invalid => None,
-    }
-}
-
-/// Result of extracting an integer field, distinguishing absent from invalid.
-enum MapIntResult {
-    /// Key was not present in the map.
-    Absent,
-    /// Key was present with a valid integer value.
-    Valid(i64),
-    /// Key was present but the value is not convertible (NaN, Infinity, wrong type).
-    Invalid,
-}
-
-/// Extracts an integer field with three-way result: absent, valid, or invalid.
-fn map_int_checked(m: &BTreeMap<PropertyKey, Value>, key: &str) -> MapIntResult {
-    match m.get(&PropertyKey::from(key)) {
-        None => MapIntResult::Absent,
-        Some(Value::Int64(v)) => MapIntResult::Valid(*v),
-        Some(Value::Float64(f)) => {
-            let f = *f;
-            if f.is_nan() || f.is_infinite() || f > i64::MAX as f64 || f < i64::MIN as f64 {
-                MapIntResult::Invalid
-            } else {
-                // reason: intentional truncation of finite float to integer for temporal field extraction
-                #[allow(clippy::cast_possible_truncation)]
-                MapIntResult::Valid(f as i64)
-            }
-        }
-        Some(_) => MapIntResult::Invalid,
-    }
-}
-
-/// Extracts an optional integer field from a temporal constructor map,
-/// returning a default value when the key is absent. Returns `None` when
-/// the key is present but holds an invalid value (NaN, Infinity).
-fn map_int_or(m: &BTreeMap<PropertyKey, Value>, key: &str, default: i64) -> Option<i64> {
-    match map_int_checked(m, key) {
-        MapIntResult::Absent => Some(default),
-        MapIntResult::Valid(v) => Some(v),
-        MapIntResult::Invalid => None,
     }
 }
 
@@ -921,6 +750,38 @@ fn entity_shape_is_of(data_type: &PropertyDataType, shape: &LogicalType) -> bool
 /// Text without the spaces around it, as SQL casts a character string.
 fn trim_spaces(text: &str) -> &str {
     text.trim_matches(' ')
+}
+
+/// The value of the temporal type `target`, as `CAST` names it, that `text`
+/// spells; `None` for text that spells none.
+fn temporal_of_cast_text(target: &str, text: &str) -> Option<Value> {
+    use grafeo_common::types::{Duration, Time};
+    use temporal::Kind;
+    let kind = match target {
+        "TIME" => return Time::parse(text).map(Value::Time),
+        "DATETIME" | "TIMESTAMP" => return instant_of_text(text).map(Value::Timestamp),
+        "DURATION" => return Duration::parse(text).map(Value::Duration),
+        "DATE" => Kind::Date,
+        "LOCALTIME" => Kind::LocalTime,
+        "LOCALDATETIME" => Kind::LocalDatetime,
+        "ZONED TIME" => Kind::Time,
+        "ZONED DATETIME" => Kind::Datetime,
+        _ => return None,
+    };
+    temporal::construct(kind, &Value::from(text))?.ok()
+}
+
+/// `text` with each number in it 1 or 11, zero padded to its length. Text that
+/// is a temporal value then, and is none itself, has a field out of range.
+fn with_small_numbers(text: &str) -> String {
+    let digit_at = |at: usize| text.as_bytes().get(at).is_some_and(u8::is_ascii_digit);
+    text.char_indices()
+        .map(|(at, c)| match c {
+            '0'..='9' if digit_at(at + 1) && digit_at(at + 2) => '0',
+            '0'..='9' => '1',
+            _ => c,
+        })
+        .collect()
 }
 
 /// Text as a number: an integer, else a decimal, else a float (exponent
@@ -2967,7 +2828,10 @@ impl ExpressionPredicate {
     /// to a boolean, in every direction, as DuckDB casts them. Every other
     /// value is the value itself. Text that is no number fails a cast to an
     /// integer, a float or a decimal (22018), and NaN one to an integer
-    /// (22003), as SQL and DuckDB refuse them.
+    /// (22003), as SQL and DuckDB refuse them. Text for a temporal type is
+    /// read here, and fails the cast when it gives no such value (22007, and
+    /// 22G0H for a duration: ISO/IEC 39075 20.8). SQL/PGQ gives text with a
+    /// field out of range a code of its own (22008).
     fn cast_operand(&self, value: Value, target: &str) -> Option<Value> {
         match (target, value) {
             ("INTEGER" | "FLOAT" | "DECIMAL", Value::String(text)) => {
@@ -2993,6 +2857,29 @@ impl ExpressionPredicate {
                         "CAST('{text}' AS {target})"
                     ))),
                 }
+            }
+            (
+                "DATE" | "TIME" | "LOCALTIME" | "DATETIME" | "TIMESTAMP" | "LOCALDATETIME"
+                | "DURATION" | "ZONED TIME" | "ZONED DATETIME",
+                Value::String(text),
+            ) => {
+                use grafeo_common::utils::error::QueryErrorKind;
+                let trimmed = trim_spaces(&text);
+                temporal_of_cast_text(target, trimmed).or_else(|| {
+                    let kind = if target == "DURATION" {
+                        QueryErrorKind::InvalidDurationFormat
+                    } else if self.session_context.language == StatementLanguage::SqlPgq
+                        && temporal_of_cast_text(target, &with_small_numbers(trimmed)).is_some()
+                    {
+                        QueryErrorKind::DatetimeFieldOverflow
+                    } else {
+                        QueryErrorKind::InvalidDatetimeFormat
+                    };
+                    self.fail(OperatorError::query_data(
+                        kind,
+                        format!("CAST('{text}' AS {target})"),
+                    ))
+                })
             }
             (_, Value::String(text)) => match trim_spaces(&text) {
                 trimmed if trimmed.len() == text.len() => Some(Value::String(text)),
@@ -3189,6 +3076,13 @@ impl ExpressionPredicate {
             FunctionGroup::String => self.eval_string_fn(function, args, chunk, row),
             FunctionGroup::Numeric => self.eval_numeric_fn(function, args, chunk, row),
             FunctionGroup::Temporal => self.eval_temporal_fn(function, args, chunk, row),
+            #[cfg(feature = "cypher-temporal")]
+            FunctionGroup::CypherTemporal => {
+                self.eval_cypher_temporal_fn(function, args, chunk, row)
+            }
+            // The planner refuses the call, as for the point functions.
+            #[cfg(not(feature = "cypher-temporal"))]
+            FunctionGroup::CypherTemporal => None,
             FunctionGroup::Path => self.eval_path_fn(function, args, chunk, row),
             FunctionGroup::Vector => self.eval_vector_fn(function, args, chunk, row),
             FunctionGroup::Text => self.eval_text_fn(function, args, chunk, row),
@@ -4495,6 +4389,15 @@ impl ExpressionPredicate {
         self.session_context.statement_clock.instant()
     }
 
+    /// The value a temporal function gives, or no value and the error that
+    /// fails the query.
+    fn temporal_value(&self, value: Option<Result<Value, OperatorError>>) -> Option<Value> {
+        match value? {
+            Ok(value) => Some(value),
+            Err(error) => self.fail(error),
+        }
+    }
+
     fn eval_temporal_fn(
         &self,
         function: BuiltinFunction,
@@ -4503,159 +4406,69 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<Value> {
         match function {
-            BuiltinFunction::Date => {
-                if args.is_empty() {
-                    return Some(Value::Date(self.statement_instant().to_date()));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => grafeo_common::types::Date::parse(&s).map(Value::Date),
-                    Value::Timestamp(ts) => Some(Value::Date(ts.to_date())),
-                    // The date where the value's offset puts it.
-                    Value::ZonedDatetime(zoned) => Some(Value::Date(zoned.to_local_date())),
-                    Value::Date(_) => Some(val),
-                    Value::Map(m) => match temporal::date_of_fields(
-                        temporal::Kind::Date,
-                        map_int(&m, "year")?,
-                        map_int_or(&m, "month", 1)?,
-                        map_int_or(&m, "day", 1)?,
-                    ) {
-                        Ok(date) => Some(Value::Date(date)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::Time => {
-                if args.is_empty() {
-                    return Some(Value::Time(self.statement_instant().to_time()));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => grafeo_common::types::Time::parse(&s).map(Value::Time),
-                    Value::Timestamp(ts) => Some(Value::Time(ts.to_time())),
-                    // The time of day where the value's offset puts it, with
-                    // the offset.
-                    Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
-                    Value::Time(_) => Some(val),
-                    Value::Map(m) => match time_of_map(&m)? {
-                        Ok(time) => Some(Value::Time(time)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::Datetime => {
-                if args.is_empty() {
-                    return Some(Value::Timestamp(self.statement_instant()));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => local_datetime_of_text(&s).map(Value::Timestamp),
-                    Value::Timestamp(_) => Some(val),
-                    // The instant, as `datetime('...+01:00')` reads one.
-                    Value::ZonedDatetime(zoned) => Some(Value::Timestamp(zoned.as_timestamp())),
-                    Value::Map(m) => match local_datetime_of_map(&m)? {
-                        Ok(timestamp) => Some(Value::Timestamp(timestamp)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::Duration => {
-                if args.len() != 1 {
-                    return None;
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => {
-                        grafeo_common::types::Duration::parse(&s).map(Value::Duration)
-                    }
-                    Value::Duration(_) => Some(val),
-                    Value::Map(m) => {
-                        let years = map_int_or(&m, "years", 0)?;
-                        let months = map_int_or(&m, "months", 0)?;
-                        let weeks = map_int_or(&m, "weeks", 0)?;
-                        let days = map_int_or(&m, "days", 0)?;
-                        let hours = map_int_or(&m, "hours", 0)?;
-                        let minutes = map_int_or(&m, "minutes", 0)?;
-                        let seconds = map_int_or(&m, "seconds", 0)?;
-                        let nanoseconds = map_int_or(&m, "nanoseconds", 0)?;
-                        let total_months = years * 12 + months;
-                        let total_days = weeks * 7 + days;
-                        let total_nanos = hours * 3_600_000_000_000
-                            + minutes * 60_000_000_000
-                            + seconds * 1_000_000_000
-                            + nanoseconds;
-                        Some(Value::Duration(grafeo_common::types::Duration::new(
-                            total_months,
-                            total_days,
-                            total_nanos,
-                        )))
-                    }
-                    _ => None,
-                }
-            }
-            BuiltinFunction::ZonedDatetime => {
-                if args.is_empty() {
-                    return Some(Value::ZonedDatetime(
-                        grafeo_common::types::ZonedDatetime::from_timestamp_offset(
-                            self.statement_instant(),
-                            0,
-                        ),
-                    ));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                // A text or a map without a zone is at +00:00, the default zone
-                // (openCypher's datetime() resolves to this function).
-                let utc = |ts| grafeo_common::types::ZonedDatetime::from_timestamp_offset(ts, 0);
-                match val {
-                    Value::String(ref s) => grafeo_common::types::ZonedDatetime::parse(s)
-                        .or_else(|| local_datetime_of_text(s).map(utc))
-                        .map(Value::ZonedDatetime),
-                    Value::Timestamp(ts) => Some(Value::ZonedDatetime(utc(ts))),
-                    Value::ZonedDatetime(_) => Some(val),
-                    Value::Map(ref m) => match zoned_datetime_of_map(m)? {
-                        Ok(zoned) => Some(Value::ZonedDatetime(zoned)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::ZonedTime => {
-                // A time of day with an offset: the input's, +00:00 (the
-                // default zone) without one, as openCypher's time() reads it
-                // (Cypher's time() resolves to this function).
-                let utc = |time: grafeo_common::types::Time| match time.offset_seconds() {
-                    Some(_) => time,
-                    None => time.with_offset(0),
+            // GQL's: a time of day keeps an offset it is given, and a
+            // datetime is the instant, whether a text, a value or a map
+            // names it.
+            BuiltinFunction::Time | BuiltinFunction::Datetime => {
+                let is_time = function == BuiltinFunction::Time;
+                let value = match args.first() {
+                    Some(arg) => self.eval_expr(arg, chunk, row)?,
+                    None => Value::Timestamp(self.statement_instant()),
                 };
-                if args.is_empty() {
-                    return Some(Value::Time(utc(self.statement_instant().to_time())));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => grafeo_common::types::Time::parse(&s)
-                        .map(utc)
-                        .map(Value::Time),
-                    Value::Time(t) => Some(Value::Time(utc(t))),
-                    // The time of day where the value's offset puts it, with
-                    // the offset.
-                    Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
-                    Value::Timestamp(ts) => Some(Value::Time(utc(ts.to_time()))),
-                    Value::Map(m) => {
-                        let offset = match m.get(&PropertyKey::from("timezone")) {
-                            None => 0,
-                            Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
-                            Some(_) => return None,
+                match &value {
+                    Value::String(text) if is_time => {
+                        grafeo_common::types::Time::parse(text).map(Value::Time)
+                    }
+                    Value::String(text) => instant_of_text(text).map(Value::Timestamp),
+                    Value::Time(_) if is_time => Some(value),
+                    Value::ZonedDatetime(zoned) if is_time => {
+                        Some(Value::Time(zoned.to_local_time()))
+                    }
+                    Value::ZonedDatetime(zoned) => Some(Value::Timestamp(zoned.as_timestamp())),
+                    Value::Map(map) if !is_time || temporal::names_offset(map) => {
+                        let kind = if is_time {
+                            temporal::Kind::Time
+                        } else {
+                            temporal::Kind::Datetime
                         };
-                        match time_of_map(&m)? {
-                            Ok(time) => Some(Value::Time(time.with_offset(offset))),
-                            Err(error) => self.fail(error),
+                        match self.temporal_value(temporal::construct(kind, &value))? {
+                            Value::ZonedDatetime(zoned) => {
+                                Some(Value::Timestamp(zoned.as_timestamp()))
+                            }
+                            time => Some(time),
                         }
                     }
-                    _ => None,
+                    _ => {
+                        let kind = if is_time {
+                            temporal::Kind::LocalTime
+                        } else {
+                            temporal::Kind::LocalDatetime
+                        };
+                        self.temporal_value(temporal::construct(kind, &value))
+                    }
                 }
+            }
+            BuiltinFunction::Date
+            | BuiltinFunction::LocalTime
+            | BuiltinFunction::LocalDatetime
+            | BuiltinFunction::ZonedDatetime
+            | BuiltinFunction::ZonedTime => {
+                let kind = match function {
+                    BuiltinFunction::Date => temporal::Kind::Date,
+                    BuiltinFunction::LocalTime => temporal::Kind::LocalTime,
+                    BuiltinFunction::LocalDatetime => temporal::Kind::LocalDatetime,
+                    BuiltinFunction::ZonedDatetime => temporal::Kind::Datetime,
+                    _ => temporal::Kind::Time,
+                };
+                let value = match args.first() {
+                    Some(arg) => self.eval_expr(arg, chunk, row)?,
+                    None => Value::Timestamp(self.statement_instant()),
+                };
+                self.temporal_value(temporal::construct(kind, &value))
+            }
+            BuiltinFunction::Duration => {
+                let value = self.eval_expr(args.first()?, chunk, row)?;
+                self.temporal_value(temporal::duration_of(&value))
             }
             BuiltinFunction::CurrentDate => Some(Value::Date(self.statement_instant().to_date())),
             BuiltinFunction::CurrentTime => Some(Value::Time(self.statement_instant().to_time())),
@@ -4715,10 +4528,7 @@ impl ExpressionPredicate {
                     Some(Value::Map(overrides)) => overrides.as_ref(),
                     Some(_) => return None,
                 };
-                match temporal::truncate(kind, unit, value, overrides)? {
-                    Ok(value) => Some(value),
-                    Err(error) => self.fail(error),
-                }
+                self.temporal_value(temporal::truncate(kind, unit, value, overrides))
             }
             BuiltinFunction::DurationBetween
             | BuiltinFunction::DurationInMonths

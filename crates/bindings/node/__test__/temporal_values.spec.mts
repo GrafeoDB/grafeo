@@ -21,6 +21,9 @@ const VALUES: [string, unknown][] = [
   ['DATE', { $date: '2024-02-29' }],
   ['TIME', { $time: '14:30:15.5' }],
   ['TIME', { $time: '12:30:00+02:00' }],
+  // openCypher's offsets can have seconds
+  ['TIME', { $time: '12:34:56+02:05:59' }],
+  ['ZONED DATETIME', { $zoned_datetime: '2024-03-15T12:34:56-02:05:07' }],
   ['TIME', { $time: '23:59:59.999999999Z' }],
   ['DURATION', { $duration: 'P1Y2M3DT4H5M6.5S' }],
   ['DURATION', { $duration: '-P1M2DT0.000000003S' }],

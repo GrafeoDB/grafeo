@@ -1305,9 +1305,17 @@ fn is_temporal(expr: &LogicalExpression) -> bool {
             BuiltinFunction::Date
                 | BuiltinFunction::Time
                 | BuiltinFunction::Datetime
+                | BuiltinFunction::LocalTime
+                | BuiltinFunction::LocalDatetime
                 | BuiltinFunction::Duration
                 | BuiltinFunction::ZonedDatetime
                 | BuiltinFunction::ZonedTime
+                | BuiltinFunction::OpenCypherDate
+                | BuiltinFunction::OpenCypherLocalTime
+                | BuiltinFunction::OpenCypherTime
+                | BuiltinFunction::OpenCypherLocalDatetime
+                | BuiltinFunction::OpenCypherDatetime
+                | BuiltinFunction::OpenCypherDuration
                 | BuiltinFunction::CurrentDate
                 | BuiltinFunction::CurrentTime
                 | BuiltinFunction::Now

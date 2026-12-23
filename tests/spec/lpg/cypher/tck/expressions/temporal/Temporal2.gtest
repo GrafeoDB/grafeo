@@ -57,9 +57,6 @@ tests:
 
   # [1] Should parse date from string #2
   - name: s1_should_parse_date_from_string_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -74,9 +71,6 @@ tests:
 
   # [1] Should parse date from string #3
   - name: s1_should_parse_date_from_string_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -91,9 +85,6 @@ tests:
 
   # [1] Should parse date from string #4
   - name: s1_should_parse_date_from_string_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -108,9 +99,6 @@ tests:
 
   # [1] Should parse date from string #5
   - name: s1_should_parse_date_from_string_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -125,9 +113,6 @@ tests:
 
   # [1] Should parse date from string #6
   - name: s1_should_parse_date_from_string_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -142,9 +127,6 @@ tests:
 
   # [1] Should parse date from string #7
   - name: s1_should_parse_date_from_string_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -159,9 +141,6 @@ tests:
 
   # [1] Should parse date from string #8
   - name: s1_should_parse_date_from_string_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -176,9 +155,6 @@ tests:
 
   # [1] Should parse date from string #9
   - name: s1_should_parse_date_from_string_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -193,9 +169,6 @@ tests:
 
   # [1] Should parse date from string #10
   - name: s1_should_parse_date_from_string_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -210,9 +183,6 @@ tests:
 
   # [1] Should parse date from string #11
   - name: s1_should_parse_date_from_string_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [1] Should parse date from string #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -241,9 +211,6 @@ tests:
 
   # [2] Should parse local time from string #2
   - name: s2_should_parse_local_time_from_string_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [2] Should parse local time from string #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -272,9 +239,6 @@ tests:
 
   # [2] Should parse local time from string #4
   - name: s2_should_parse_local_time_from_string_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [2] Should parse local time from string #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -303,9 +267,6 @@ tests:
 
   # [2] Should parse local time from string #6
   - name: s2_should_parse_local_time_from_string_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [2] Should parse local time from string #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -320,9 +281,6 @@ tests:
 
   # [2] Should parse local time from string #7
   - name: s2_should_parse_local_time_from_string_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [2] Should parse local time from string #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -351,9 +309,6 @@ tests:
 
   # [3] Should parse time from string #2
   - name: s3_should_parse_time_from_string_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [3] Should parse time from string #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -382,9 +337,6 @@ tests:
 
   # [3] Should parse time from string #4
   - name: s3_should_parse_time_from_string_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [3] Should parse time from string #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -413,9 +365,6 @@ tests:
 
   # [3] Should parse time from string #6
   - name: s3_should_parse_time_from_string_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [3] Should parse time from string #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -430,9 +379,6 @@ tests:
 
   # [3] Should parse time from string #7
   - name: s3_should_parse_time_from_string_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [3] Should parse time from string #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -447,9 +393,6 @@ tests:
 
   # [3] Should parse time from string #8
   - name: s3_should_parse_time_from_string_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [3] Should parse time from string #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -478,9 +421,6 @@ tests:
 
   # [4] Should parse local date time from string #2
   - name: s4_should_parse_local_date_time_from_string_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [4] Should parse local date time from string #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -495,9 +435,6 @@ tests:
 
   # [4] Should parse local date time from string #3
   - name: s4_should_parse_local_date_time_from_string_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [4] Should parse local date time from string #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -512,9 +449,6 @@ tests:
 
   # [4] Should parse local date time from string #4
   - name: s4_should_parse_local_date_time_from_string_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [4] Should parse local date time from string #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -529,9 +463,6 @@ tests:
 
   # [4] Should parse local date time from string #5
   - name: s4_should_parse_local_date_time_from_string_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [4] Should parse local date time from string #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -546,9 +477,6 @@ tests:
 
   # [4] Should parse local date time from string #6
   - name: s4_should_parse_local_date_time_from_string_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [4] Should parse local date time from string #6"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -563,9 +491,6 @@ tests:
 
   # [4] Should parse local date time from string #7
   - name: s4_should_parse_local_date_time_from_string_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [4] Should parse local date time from string #7"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -594,9 +519,6 @@ tests:
 
   # [5] Should parse date time from string #2
   - name: s5_should_parse_date_time_from_string_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [5] Should parse date time from string #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -611,9 +533,6 @@ tests:
 
   # [5] Should parse date time from string #3
   - name: s5_should_parse_date_time_from_string_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [5] Should parse date time from string #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -628,9 +547,6 @@ tests:
 
   # [5] Should parse date time from string #4
   - name: s5_should_parse_date_time_from_string_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [5] Should parse date time from string #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -645,9 +561,6 @@ tests:
 
   # [5] Should parse date time from string #5
   - name: s5_should_parse_date_time_from_string_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [5] Should parse date time from string #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -662,9 +575,6 @@ tests:
 
   # [5] Should parse date time from string #6
   - name: s5_should_parse_date_time_from_string_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [5] Should parse date time from string #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -679,9 +589,6 @@ tests:
 
   # [5] Should parse date time from string #7
   - name: s5_should_parse_date_time_from_string_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [5] Should parse date time from string #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -696,9 +603,6 @@ tests:
 
   # [5] Should parse date time from string #8
   - name: s5_should_parse_date_time_from_string_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [5] Should parse date time from string #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -812,9 +716,6 @@ tests:
 
   # [7] Should parse duration from string #2
   - name: s7_should_parse_duration_from_string_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [7] Should parse duration from string #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -829,9 +730,6 @@ tests:
 
   # [7] Should parse duration from string #3
   - name: s7_should_parse_duration_from_string_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [7] Should parse duration from string #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -846,9 +744,6 @@ tests:
 
   # [7] Should parse duration from string #4
   - name: s7_should_parse_duration_from_string_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [7] Should parse duration from string #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -863,9 +758,6 @@ tests:
 
   # [7] Should parse duration from string #5
   - name: s7_should_parse_duration_from_string_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [7] Should parse duration from string #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -894,9 +786,6 @@ tests:
 
   # [7] Should parse duration from string #7
   - name: s7_should_parse_duration_from_string_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal2: [7] Should parse duration from string #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"

@@ -49,9 +49,9 @@ either is the same value again.
 | Value | Python's type | Grafeo type, when Python's would lose data |
 | --- | --- | --- |
 | date | `datetime.date` | `grafeo.Date`, outside years 1 to 9999 |
-| time | `datetime.time`, aware with its UTC offset | `grafeo.Time`, with nanoseconds |
+| time | `datetime.time`, aware with its UTC offset | `grafeo.Time`, with nanoseconds or an offset with seconds |
 | local datetime | naive `datetime`, read as UTC | `grafeo.Timestamp`, outside years 1 to 9999 |
-| zoned datetime | aware `datetime` with its UTC offset | `grafeo.ZonedDateTime`, outside years 1 to 9999 |
+| zoned datetime | aware `datetime` with its UTC offset | `grafeo.ZonedDateTime`, outside years 1 to 9999 or with an offset with seconds |
 | duration | `timedelta` | `grafeo.Duration`, with months, nanoseconds, or a time part of a day or more or of the other sign than the days (`P1DT-1H`, which a `timedelta` turns into 23 hours) |
 
 As a parameter, a naive `datetime` is a local datetime read as UTC (the
@@ -60,8 +60,9 @@ datetime that keeps the offset its `tzinfo` gives, and a `timedelta` a
 duration of days and a time part with one sign (`timedelta(hours=-1)` is
 `PT-1H`). An offset that is not whole minutes (Europe/Amsterdam before 1937,
 +00:19:32) raises `GrafeoError` with GQLSTATUS 22009: a time zone
-displacement is hours and minutes. A time stored with such an offset by an
-earlier release still comes back, but passed back it raises the same error.
+displacement is hours and minutes. A time that has such an offset, from a
+Cypher constructor or stored by an earlier release, comes back as a Grafeo
+type, which passes back unchanged.
 Before 0.6.4 an aware `datetime` was stored as a local datetime of its UTC
 instant, and came back naive.
 

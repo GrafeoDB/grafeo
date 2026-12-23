@@ -474,8 +474,15 @@ impl PyValue {
             Value::Bytes(bytes) => PyBytes::new(py, bytes.as_ref()).unbind().into_any(),
             // A temporal comes back as Python's own type where that holds it
             // exactly, and as a Grafeo type where it does not.
-            Value::Time(t) if t.nanosecond() % 1000 != 0 => {
-                crate::temporal::PyGrafeoTime(*t).into_py_any(py)?
+            Value::Time(t)
+                if t.nanosecond() % 1000 != 0
+                    || t.offset_seconds().is_some_and(|s| s % 60 != 0) =>
+            {
+                grafeo_temporal(py, value)?
+            }
+            // `utc_offset_seconds` refuses such an offset on the way back in.
+            Value::ZonedDatetime(zdt) if zdt.offset_seconds() % 60 != 0 => {
+                grafeo_temporal(py, value)?
             }
             Value::Timestamp(_) | Value::Date(_) | Value::Time(_) | Value::ZonedDatetime(_) => {
                 match native_temporal(py, value) {

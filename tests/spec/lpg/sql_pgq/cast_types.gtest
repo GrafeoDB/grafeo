@@ -187,26 +187,55 @@ tests:
       rows:
         - [true, true, true]
 
-  - name: an_invalid_date_or_time_is_null
+  - name: a_month_out_of_range_is_an_error
     query: |
       SELECT * FROM GRAPH_TABLE (
         MATCH (n:Person {name: 'Alix'})
-        COLUMNS (CAST('2024-13-01' AS DATE) AS month, CAST('25:00:00' AS TIME) AS hour, CAST(n.name AS DATE) AS text)
+        COLUMNS (CAST('2024-13-01' AS DATE) AS v)
       )
     expect:
-      rows:
-        - [null, null, null]
+      error: "CAST('2024-13-01' AS DATE)"
+      gql_status: "22008"
+
+  - name: an_hour_out_of_range_is_an_error
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (n:Person {name: 'Alix'})
+        COLUMNS (CAST('25:00:00' AS TIME) AS v)
+      )
+    expect:
+      error: "CAST('25:00:00' AS TIME)"
+      gql_status: "22008"
+
+  - name: text_that_is_no_date_is_an_error
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (n:Person {name: 'Alix'})
+        COLUMNS (CAST(n.name AS DATE) AS v)
+      )
+    expect:
+      error: "CAST('Alix' AS DATE)"
+      gql_status: "22007"
+
+  - name: text_that_is_no_timestamp_is_an_error
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (n:Person {name: 'Alix'})
+        COLUMNS (CAST('not a time' AS TIMESTAMP) AS v)
+      )
+    expect:
+      error: "CAST('not a time' AS TIMESTAMP)"
+      gql_status: "22007"
 
   - name: timestamp_takes_text
     query: |
       SELECT * FROM GRAPH_TABLE (
         MATCH (n:Person {name: 'Alix'})
-        COLUMNS (CAST('2024-03-15T10:00:00' AS TIMESTAMP) < CAST('2024-03-15T11:00:00' AS TIMESTAMP) AS earlier,
-                 CAST('not a time' AS TIMESTAMP) AS invalid)
+        COLUMNS (CAST('2024-03-15T10:00:00' AS TIMESTAMP) < CAST('2024-03-15T11:00:00' AS TIMESTAMP) AS earlier)
       )
     expect:
       rows:
-        - [true, null]
+        - [true]
 
   # ---------------------------------------------------------------------------
   # Unknown types

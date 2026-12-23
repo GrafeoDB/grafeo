@@ -118,6 +118,20 @@ impl Timestamp {
         Self(day_micros + time_micros - offset_micros)
     }
 
+    /// Creates a timestamp from a date and time; `None` when its microseconds
+    /// from 1970 do not fit an `i64`, in UTC or on the local clock the time is
+    /// written in: from -290308-12-21T19:59:05.224192 to
+    /// 294247-01-10T04:00:54.775807.
+    #[must_use]
+    pub fn checked_from_date_time(date: super::Date, time: super::Time) -> Option<Self> {
+        // In `i128`: the midnight of the first day is below `i64::MIN`.
+        let local =
+            i128::from(date.as_days()) * 86_400_000_000 + i128::from(time.as_nanos() / 1000);
+        let utc = local - i128::from(time.offset_seconds().unwrap_or(0)) * 1_000_000;
+        i64::try_from(local).ok()?;
+        i64::try_from(utc).ok().map(Self)
+    }
+
     /// Extracts the date component (UTC).
     #[must_use]
     pub fn to_date(self) -> super::Date {
@@ -281,6 +295,47 @@ impl TryFrom<SystemTime> for Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_date_and_time_past_what_a_timestamp_counts_is_none() {
+        use crate::types::{Date, Time};
+        const HOUR: i64 = 3_600_000_000;
+        // The day and the microsecond of the day of `i64::MAX` and `i64::MIN`.
+        let (last, last_at) = (106_751_991, 14_454_775_807);
+        let (first, first_at) = (-106_751_992, 71_945_224_192);
+        for (day, at, offset_hours, held) in [
+            (last, last_at, 0, Some(i64::MAX)),
+            (last, last_at + 1, 0, None),
+            (first, first_at, 0, Some(i64::MIN)),
+            (first, first_at - 1, 0, None),
+            // Only the UTC count overflows, then only the local one.
+            (last, last_at, -1, None),
+            (last, last_at + 1, 1, None),
+            (first, first_at, 1, None),
+            (first, first_at - 1, -1, None),
+            // Both fit, up to the widest offset.
+            (last, last_at, 1, Some(i64::MAX - HOUR)),
+            (last, last_at, 18, Some(i64::MAX - 18 * HOUR)),
+            (last, last_at - HOUR, -1, Some(i64::MAX)),
+            (first, first_at, -1, Some(i64::MIN + HOUR)),
+            (first, first_at, -18, Some(i64::MIN + 18 * HOUR)),
+            (first, first_at + HOUR, 1, Some(i64::MIN)),
+            (last + 1, 0, 0, None),
+            (first, 0, 0, None),
+            (i32::MAX, 0, 0, None),
+            (i32::MIN, 0, 0, None),
+        ] {
+            let time = Time::from_nanos(u64::try_from(at).unwrap() * 1000)
+                .unwrap()
+                .with_offset(offset_hours * 3600);
+            let timestamp = Timestamp::checked_from_date_time(Date::from_days(day), time);
+            assert_eq!(
+                timestamp.map(|timestamp| timestamp.as_micros()),
+                held,
+                "day {day}, microsecond {at}, offset {offset_hours}"
+            );
+        }
+    }
 
     #[test]
     fn test_timestamp_creation() {

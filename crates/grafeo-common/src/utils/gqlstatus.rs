@@ -76,6 +76,9 @@ impl GqlStatus {
     /// `22018` - invalid character value for cast.
     pub const DATA_INVALID_CHARACTER_VALUE_FOR_CAST: Self = Self::from_bytes(*b"22018");
 
+    /// `22007` - invalid datetime format.
+    pub const DATA_INVALID_DATETIME_FORMAT: Self = Self::from_bytes(*b"22007");
+
     /// `22008` - datetime field overflow.
     pub const DATA_DATETIME_FIELD_OVERFLOW: Self = Self::from_bytes(*b"22008");
 
@@ -90,6 +93,12 @@ impl GqlStatus {
 
     /// `22G03` - invalid value type.
     pub const DATA_INVALID_VALUE_TYPE: Self = Self::from_bytes(*b"22G03");
+
+    /// `22G05` - invalid date, time, or datetime function field name.
+    pub const DATA_INVALID_DATETIME_FIELD_NAME: Self = Self::from_bytes(*b"22G05");
+
+    /// `22G0H` - invalid duration format.
+    pub const DATA_INVALID_DURATION_FORMAT: Self = Self::from_bytes(*b"22G0H");
 
     /// `22G12` - invalid value type, of a dynamically typed operand (ISO/IEC 39075 4.14.4).
     pub const DATA_INVALID_OPERAND_TYPE: Self = Self::from_bytes(*b"22G12");
@@ -257,6 +266,11 @@ impl From<&super::error::Error> for GqlStatus {
                     GqlStatus::DATA_INVALID_TIME_ZONE_DISPLACEMENT
                 }
                 QueryErrorKind::DatetimeFieldOverflow => GqlStatus::DATA_DATETIME_FIELD_OVERFLOW,
+                QueryErrorKind::InvalidDatetimeFormat => GqlStatus::DATA_INVALID_DATETIME_FORMAT,
+                QueryErrorKind::InvalidDurationFormat => GqlStatus::DATA_INVALID_DURATION_FORMAT,
+                QueryErrorKind::InvalidDatetimeFieldName => {
+                    GqlStatus::DATA_INVALID_DATETIME_FIELD_NAME
+                }
                 QueryErrorKind::ValuesNotComparable => GqlStatus::DATA_VALUES_NOT_COMPARABLE,
                 QueryErrorKind::InvalidParameterValue => GqlStatus::DATA_INVALID_PARAMETER_VALUE,
                 // GQL defines no class for a feature an implementation lacks.
@@ -505,6 +519,9 @@ mod tests {
                 QueryErrorKind::WrongKind => ("22G12", ErrorCode::QueryExecution),
                 QueryErrorKind::InvalidTimeZoneDisplacement => ("22009", ErrorCode::QueryExecution),
                 QueryErrorKind::DatetimeFieldOverflow => ("22008", ErrorCode::QueryExecution),
+                QueryErrorKind::InvalidDatetimeFormat => ("22007", ErrorCode::QueryExecution),
+                QueryErrorKind::InvalidDurationFormat => ("22G0H", ErrorCode::QueryExecution),
+                QueryErrorKind::InvalidDatetimeFieldName => ("22G05", ErrorCode::QueryExecution),
                 QueryErrorKind::ValuesNotComparable => ("22G04", ErrorCode::QueryExecution),
                 QueryErrorKind::InvalidParameterValue => ("22023", ErrorCode::QueryExecution),
                 QueryErrorKind::PermissionDenied => ("42501", ErrorCode::QueryPermissionDenied),
@@ -536,7 +553,10 @@ mod tests {
                 Some(K::InvalidValueType) => Some(K::WrongKind),
                 Some(K::WrongKind) => Some(K::InvalidTimeZoneDisplacement),
                 Some(K::InvalidTimeZoneDisplacement) => Some(K::DatetimeFieldOverflow),
-                Some(K::DatetimeFieldOverflow) => Some(K::ValuesNotComparable),
+                Some(K::DatetimeFieldOverflow) => Some(K::InvalidDatetimeFormat),
+                Some(K::InvalidDatetimeFormat) => Some(K::InvalidDurationFormat),
+                Some(K::InvalidDurationFormat) => Some(K::InvalidDatetimeFieldName),
+                Some(K::InvalidDatetimeFieldName) => Some(K::ValuesNotComparable),
                 Some(K::ValuesNotComparable) => Some(K::InvalidParameterValue),
                 Some(K::InvalidParameterValue) => Some(K::PermissionDenied),
                 Some(K::PermissionDenied) => Some(K::ExternalAccessDenied),
@@ -552,7 +572,7 @@ mod tests {
             kinds.push(kind);
             at = next(Some(kind));
         }
-        assert_eq!(kinds.len(), 21, "{kinds:?}");
+        assert_eq!(kinds.len(), 24, "{kinds:?}");
         for kind in kinds {
             let (status, code) = decided(kind);
             let error = QueryError::new(kind, "message");

@@ -135,6 +135,20 @@ void main() {
     expect(again, equals({'typed': true, 'equal': true}));
   });
 
+  // openCypher has offsets with seconds, which the types here do not hold: the
+  // value comes back as its tag, and the tag goes in again as the value.
+  for (final (gqlType, tagged) in <(String, Map<String, Object>)>[
+    ('TIME', {r'$time': '12:34:56+02:05:59'}),
+    ('ZONED DATETIME', {r'$zoned_datetime': '2024-03-15T12:34:56-02:05:07'}),
+  ]) {
+    test('a $gqlType with seconds in its offset comes back as its tag', () {
+      final (typed, back) = typedBack(gqlType, tagged);
+      expect(typed, isTrue);
+      expect(back, equals(tagged));
+      expect(typedBack(gqlType, back as Object).$1, isTrue);
+    });
+  }
+
   test('stored temporal properties come back typed everywhere', () {
     final history = GrafeoDB.memory(historyRetention: HistoryRetention.forever);
     addTearDown(history.close);

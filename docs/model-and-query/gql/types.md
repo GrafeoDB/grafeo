@@ -82,10 +82,10 @@ concatenation and `CAST ... AS STRING` write the infinities as `Infinity` and
 |------|---------------|---------|
 | `DATE` | `DATE 'YYYY-MM-DD'` | `DATE '2024-01-15'` |
 | `TIME` | `TIME 'HH:MM:SS'` | `TIME '14:30:00'` |
-| `DATETIME` | `DATETIME 'ISO8601'` | `DATETIME '2024-01-15T14:30:00Z'` |
+| `DATETIME` | `DATETIME 'ISO8601'` or `TIMESTAMP 'ISO8601'` | `DATETIME '2024-01-15T14:30:00Z'` |
 | `DURATION` | `DURATION 'ISO8601'` | `DURATION 'P1Y2M3D'` |
 
-A `DATETIME '...'` with a UTC offset or `Z` is a ZONED DATETIME; without one it is a local datetime. The deprecated `ZONED DATETIME '...'` and `ZONED TIME '...'` forms still work until 0.7 (write `TIME '...'` with a UTC offset for a zoned time): see [Deprecations](../../get-started/upgrading/deprecations.md).
+A `DATETIME '...'` with a UTC offset or `Z` is a ZONED DATETIME; without one it is a local datetime. The deprecated `ZONED DATETIME '...'` and `ZONED TIME '...'` forms still work until 0.7 (write `TIME '...'` with a UTC offset for a zoned time): see [Deprecations](../../get-started/upgrading/deprecations.md). Text that gives no value, such as `DATE '2024-13-01'`, fails the statement before it runs.
 
 ```sql
 -- Date

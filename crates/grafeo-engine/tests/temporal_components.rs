@@ -465,14 +465,46 @@ fn a_key_of_a_number_or_a_string_is_refused() {
 /// A call of every temporal builtin that returns a date, a time, a datetime
 /// or a duration, with a component to read from its result.
 const TEMPORAL_RESULTS: &[(BuiltinFunction, &str, &str)] = &[
-    (BuiltinFunction::Date, "date('2020-05-25')", "year"),
-    (BuiltinFunction::Time, "time('10:15:30')", "hour"),
+    (BuiltinFunction::Date, "toDate('2020-05-25')", "year"),
+    (BuiltinFunction::Time, "toTime('10:15:30')", "hour"),
+    (BuiltinFunction::LocalTime, "local_time('10:15:30')", "hour"),
     (
         BuiltinFunction::Datetime,
-        "datetime('2020-05-25T10:15:30')",
+        "toDatetime('2020-05-25T10:15:30')",
         "year",
     ),
-    (BuiltinFunction::Duration, "duration('P1Y2M')", "months"),
+    (
+        BuiltinFunction::LocalDatetime,
+        "local_datetime('2020-05-25T10:15:30')",
+        "year",
+    ),
+    (BuiltinFunction::Duration, "toDuration('P1Y2M')", "months"),
+    (
+        BuiltinFunction::OpenCypherDate,
+        "date('2020-W22-1')",
+        "year",
+    ),
+    (
+        BuiltinFunction::OpenCypherLocalTime,
+        "localtime('1015')",
+        "hour",
+    ),
+    (BuiltinFunction::OpenCypherTime, "time('1015+01')", "hour"),
+    (
+        BuiltinFunction::OpenCypherLocalDatetime,
+        "localdatetime('20200525T1015')",
+        "year",
+    ),
+    (
+        BuiltinFunction::OpenCypherDatetime,
+        "datetime('2020146T1015Z')",
+        "year",
+    ),
+    (
+        BuiltinFunction::OpenCypherDuration,
+        "duration('P0.5Y')",
+        "months",
+    ),
     (
         BuiltinFunction::ZonedDatetime,
         "zoned_datetime('2020-05-25T10:15:30+01:00')",
@@ -624,7 +656,10 @@ const INTEGER_RESULTS: &[BuiltinFunction] = &[
 #[test]
 fn a_component_of_every_temporal_builtin_reads() {
     for function in BuiltinFunction::ALL {
-        if function.group() != FunctionGroup::Temporal {
+        if !matches!(
+            function.group(),
+            FunctionGroup::Temporal | FunctionGroup::CypherTemporal
+        ) {
             continue;
         }
         let placed = TEMPORAL_RESULTS
@@ -671,5 +706,151 @@ fn a_component_of_a_dotted_temporal_call_has_its_value() {
     ] {
         let query = format!("RETURN {expression} AS c");
         assert_eq!(cypher(&session, &query), [vec![int(expected)]], "{query}");
+    }
+}
+
+/// The GQLSTATUS a GQL query fails with.
+fn status(session: &Session, query: &str) -> String {
+    let error = session
+        .execute(query)
+        .map(|result| result.rows().to_vec())
+        .expect_err(query);
+    grafeo_common::utils::GqlStatus::from(&error)
+        .as_str()
+        .to_string()
+}
+
+/// CAST of text to each temporal type: a value, or 22007 for text that gives
+/// none (22G0H for a duration), a field out of range included, which SQL/PGQ
+/// tells apart (22008). Null stays null.
+#[test]
+fn a_cast_of_text_that_is_no_temporal_fails() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session.execute("INSERT (:Demo)").unwrap();
+    let past_64_bits = format!("P{}Y", "9".repeat(30));
+    for (target, readable, unreadable, out_of_range) in [
+        (
+            "DATE",
+            "2024-03-15",
+            &["2024", "2024-03", "2024-W11-5", "10:00:00"][..],
+            &["2024-13-01", "2023-02-29", "2024-00-10", "999999999-01-01"][..],
+        ),
+        (
+            "TIME",
+            "12:34:56+02:05",
+            &["12", "123456", "12:34:56+02:05:59", "2024-03-15"],
+            &["25:00:00", "24:00", "12:60", "12:00:60+01:00"],
+        ),
+        (
+            "LOCALTIME",
+            "12:34:56",
+            &["12", "12:34:56+02:05:59"],
+            &["25:00:00"],
+        ),
+        (
+            "DATETIME",
+            "2024-03-15T12:34:56",
+            &["2024", "2024-03-15 12:34", "2024-03-15T12:34:56+02:05:59"],
+            &[
+                "2024-13-01T10:00:00",
+                "2024-03-15T25:00",
+                "300000-01-01T00:00",
+            ],
+        ),
+        (
+            "LOCALDATETIME",
+            "2024-03-15T12:34:56+01:00",
+            &["20240315T1234", "2024-03-15T"],
+            &["2024-02-30T10:00:00"],
+        ),
+        (
+            "ZONED TIME",
+            "12:34:56-04:00",
+            &["12:34:56-04:00:30"],
+            &["25:00:00Z"],
+        ),
+        (
+            "ZONED DATETIME",
+            "2024-03-15T12:34:56Z",
+            &["2024-03-15T12:34:56+02:05:59"],
+            &["2024-03-32T12:34:56Z"],
+        ),
+        (
+            "DURATION",
+            "P1Y2M",
+            &["P", "1Y", "P2.5W"],
+            &[past_64_bits.as_str()],
+        ),
+    ] {
+        let cast = |text: &str| format!("CAST('{text}' AS {target})");
+        let query = format!(
+            "RETURN {} IS NOT NULL AS a, CAST(null AS {target}) IS NULL AS b",
+            cast(&format!(" {readable} "))
+        );
+        assert_eq!(
+            gql(&session, &query),
+            [vec![Value::Bool(true), Value::Bool(true)]],
+            "{query}"
+        );
+        let expected = if target == "DURATION" {
+            "22G0H"
+        } else {
+            "22007"
+        };
+        // SQL/PGQ's name of the type, for the types its CAST has.
+        let sql_name = match target {
+            _ if cfg!(not(feature = "sql-pgq")) => None,
+            "DATE" | "TIME" => Some(target),
+            "DATETIME" => Some("TIMESTAMP"),
+            _ => None,
+        };
+        for (texts, in_sql) in [
+            (["", "abc", "20\u{e9}4-03-15"].as_slice(), "22007"),
+            (unreadable, "22007"),
+            (out_of_range, "22008"),
+        ] {
+            for text in texts {
+                let query = format!("RETURN {} AS v", cast(text));
+                assert_eq!(status(&session, &query), expected, "{query}");
+                if let Some(name) = sql_name {
+                    let query = format!(
+                        "SELECT * FROM GRAPH_TABLE (MATCH (n) COLUMNS (CAST('{text}' AS {name}) AS v))"
+                    );
+                    let error = session
+                        .execute_language(&query, "sql", None)
+                        .map(|_| ())
+                        .expect_err(&query);
+                    let code = grafeo_common::utils::GqlStatus::from(&error);
+                    assert_eq!(code.as_str(), in_sql, "{query}");
+                }
+            }
+        }
+    }
+}
+
+/// openCypher has seconds in an offset and GQL has not: GQL writes such a
+/// value whole, and its CAST does not read that text back.
+#[test]
+fn gql_writes_an_offset_with_seconds_and_does_not_cast_it_back() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    cypher(
+        &session,
+        "CREATE (:Demo {at: time('12:34:56.123456789+02:05:59'), since: datetime('2024-03-15T12:34:56+02:05:59')})",
+    );
+    let query = "MATCH (d:Demo) RETURN CAST(d.at AS STRING) AS a, CAST(d.since AS STRING) AS b";
+    assert_eq!(
+        gql(&session, query),
+        [vec![
+            Value::from("12:34:56.123456789+02:05:59"),
+            Value::from("2024-03-15T12:34:56+02:05:59")
+        ]]
+    );
+    for query in [
+        "MATCH (d:Demo) RETURN CAST(CAST(d.at AS STRING) AS TIME) AS t",
+        "MATCH (d:Demo) RETURN CAST(CAST(d.since AS STRING) AS ZONED DATETIME) AS t",
+    ] {
+        assert_eq!(status(&session, query), "22007", "{query}");
     }
 }

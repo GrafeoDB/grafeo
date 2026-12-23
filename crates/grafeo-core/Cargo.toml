@@ -78,6 +78,7 @@ vector-index = ["ordered-float"]  # HNSW vector index for approximate nearest ne
 text-index = []  # BM25 inverted index for full-text search
 hybrid-search = ["text-index", "vector-index"]  # Combined text + vector search with score fusion
 spatial = []  # Point functions: point(), distance(), withinBBox(); a point itself is a value in every build
+cypher-temporal = []  # Cypher's own temporal constructors, which read openCypher's week, ordinal, quarter and basic texts; the engine's `cypher` turns it on
 
 # Data import
 jsonl-import = ["serde_json"]   # JSON Lines file import (LOAD DATA ... FORMAT JSONL)

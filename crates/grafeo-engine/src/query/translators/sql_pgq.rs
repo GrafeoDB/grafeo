@@ -1138,36 +1138,17 @@ impl SqlPgqTranslator {
             ast::Literal::Float(f) => Value::Float64(*f),
             ast::Literal::Decimal(d) => Value::Decimal(*d),
             ast::Literal::String(s) => Value::from(s.as_str()),
-            ast::Literal::Date(s) => grafeo_common::types::Date::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::Date),
-            ast::Literal::Time(s) => grafeo_common::types::Time::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::Time),
-            ast::Literal::Duration(s) => grafeo_common::types::Duration::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::Duration),
-            ast::Literal::Datetime(s) => {
-                if let Some(pos) = s.find('T') {
-                    if let (Some(d), Some(t)) = (
-                        grafeo_common::types::Date::parse(&s[..pos]),
-                        grafeo_common::types::Time::parse(&s[pos + 1..]),
-                    ) {
-                        Value::Timestamp(grafeo_common::types::Timestamp::from_date_time(d, t))
-                    } else {
-                        Value::from(s.as_str())
-                    }
-                } else {
-                    Value::from(s.as_str())
-                }
-            }
-            ast::Literal::ZonedDatetime(s) => grafeo_common::types::ZonedDatetime::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::ZonedDatetime),
-            ast::Literal::ZonedTime(s) => {
-                if let Some(t) = grafeo_common::types::Time::parse(s)
-                    && t.offset_seconds().is_some()
-                {
-                    Value::Time(t)
-                } else {
-                    Value::from(s.as_str())
-                }
+            // SQL/PGQ's own expressions have none of these; those in the
+            // pattern of a GRAPH_TABLE go through GQL's translator.
+            ast::Literal::Date(_)
+            | ast::Literal::Time(_)
+            | ast::Literal::Duration(_)
+            | ast::Literal::Datetime(_)
+            | ast::Literal::ZonedDatetime(_)
+            | ast::Literal::ZonedTime(_) => {
+                return Err(Error::Internal(format!(
+                    "a temporal literal in a parsed SQL/PGQ statement: {lit:?}"
+                )));
             }
         };
         Ok(LogicalExpression::Literal(value))

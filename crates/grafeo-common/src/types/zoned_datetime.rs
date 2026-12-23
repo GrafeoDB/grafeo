@@ -131,9 +131,20 @@ impl ZonedDatetime {
     /// Returns `None` if the string is not valid or has no offset.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
+        Self::read(s, Time::parse)
+    }
+
+    /// Reads every text [`Display`](fmt::Display) writes, an offset with
+    /// seconds included (see [`Time::parse_display`]).
+    #[must_use]
+    pub fn parse_display(s: &str) -> Option<Self> {
+        Self::read(s, Time::parse_display)
+    }
+
+    fn read(s: &str, read_time: fn(&str) -> Option<Time>) -> Option<Self> {
         let pos = s.find('T').or_else(|| s.find('t'))?;
         let date = Date::parse(&s[..pos])?;
-        let time = Time::parse(&s[pos + 1..])?;
+        let time = read_time(&s[pos + 1..])?;
         // Require an explicit offset
         time.offset_seconds()?;
         Self::from_date_time(date, time)
@@ -182,16 +193,7 @@ impl fmt::Display for ZonedDatetime {
             Timestamp::from_micros(local_micros).to_local_text()
         )?;
 
-        match self.offset_seconds {
-            0 => write!(f, "Z"),
-            off => {
-                let sign = if off >= 0 { '+' } else { '-' };
-                let abs = off.unsigned_abs();
-                let oh = abs / 3600;
-                let om = (abs % 3600) / 60;
-                write!(f, "{sign}{oh:02}:{om:02}")
-            }
-        }
+        f.write_str(&super::temporal_component::offset_text(self.offset_seconds))
     }
 }
 

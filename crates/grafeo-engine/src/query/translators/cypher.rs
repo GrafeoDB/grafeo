@@ -4721,18 +4721,26 @@ fn contains_aggregate(expr: &ast::Expression) -> bool {
 }
 
 /// The call for `name(args)` in Cypher, as [`resolve_call`] builds it, except
-/// that openCypher's `datetime()` and `time()` are zoned: they keep the
-/// input's offset, and are at +00:00 without one (`localdatetime()` and
-/// `localtime()` are the local ones, as GQL's `datetime` and `time` are).
+/// that openCypher's temporal constructors are its own functions: they read
+/// its text forms (`date('2015-W30-2')`), and its `datetime()` and `time()`
+/// are zoned: they keep the input's offset, and are at +00:00 without one
+/// (`localdatetime()` and `localtime()` are the local ones, as GQL's
+/// `datetime` and `time` are).
 fn resolve_cypher_call(name: &str, args: Vec<LogicalExpression>) -> Result<LogicalExpression> {
-    let zoned = if name.eq_ignore_ascii_case("datetime") {
-        "zoned_datetime"
-    } else if name.eq_ignore_ascii_case("time") {
-        "zoned_time"
-    } else {
+    let constructor = [
+        ("date", BuiltinFunction::OpenCypherDate),
+        ("localtime", BuiltinFunction::OpenCypherLocalTime),
+        ("time", BuiltinFunction::OpenCypherTime),
+        ("localdatetime", BuiltinFunction::OpenCypherLocalDatetime),
+        ("datetime", BuiltinFunction::OpenCypherDatetime),
+        ("duration", BuiltinFunction::OpenCypherDuration),
+    ]
+    .into_iter()
+    .find(|(constructor, _)| name.eq_ignore_ascii_case(constructor));
+    let Some((_, function)) = constructor else {
         return resolve_call(name, args, false);
     };
-    let mut call = resolve_call(zoned, args, false)?;
+    let mut call = resolve_call(function.name(), args, false)?;
     if let LogicalExpression::FunctionCall { name: called, .. } = &mut call {
         *called = name.to_string();
     }

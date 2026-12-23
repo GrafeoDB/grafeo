@@ -1085,6 +1085,9 @@ impl QueryError {
             | QueryErrorKind::WrongKind
             | QueryErrorKind::InvalidTimeZoneDisplacement
             | QueryErrorKind::DatetimeFieldOverflow
+            | QueryErrorKind::InvalidDatetimeFormat
+            | QueryErrorKind::InvalidDurationFormat
+            | QueryErrorKind::InvalidDatetimeFieldName
             | QueryErrorKind::ValuesNotComparable
             | QueryErrorKind::InvalidParameterValue => ErrorCode::QueryExecution,
             QueryErrorKind::Timeout => ErrorCode::QueryTimeout,
@@ -1234,6 +1237,15 @@ pub enum QueryErrorKind {
     /// A field of a temporal value outside its range, such as a millisecond
     /// of 1000 in a truncation's map of fields (GQLSTATUS 22008).
     DatetimeFieldOverflow,
+    /// Text that gives no value of the date, time or datetime type it is cast
+    /// to (GQLSTATUS 22007).
+    InvalidDatetimeFormat,
+    /// Text that gives no duration, in a cast or in a `DURATION '...'` literal
+    /// (GQLSTATUS 22G0H: ISO/IEC 39075 20.8 and 21.2).
+    InvalidDurationFormat,
+    /// Fields of a date, time or datetime map that cannot be given together,
+    /// such as a week and a month (GQLSTATUS 22G05: ISO/IEC 39075 20.27).
+    InvalidDatetimeFieldName,
     /// Two values a comparison cannot compare, such as a node and a number
     /// in GQL (GQLSTATUS 22G04).
     ValuesNotComparable,
@@ -1281,6 +1293,11 @@ impl fmt::Display for QueryErrorKind {
                 write!(f, "invalid time zone displacement value")
             }
             QueryErrorKind::DatetimeFieldOverflow => write!(f, "datetime field overflow"),
+            QueryErrorKind::InvalidDatetimeFormat => write!(f, "invalid datetime format"),
+            QueryErrorKind::InvalidDurationFormat => write!(f, "invalid duration format"),
+            QueryErrorKind::InvalidDatetimeFieldName => {
+                write!(f, "invalid date, time, or datetime function field name")
+            }
             QueryErrorKind::ValuesNotComparable => write!(f, "values not comparable"),
             QueryErrorKind::InvalidParameterValue => write!(f, "invalid parameter value"),
             QueryErrorKind::PermissionDenied | QueryErrorKind::ExternalAccessDenied => {

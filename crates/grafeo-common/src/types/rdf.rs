@@ -1467,6 +1467,21 @@ mod tests {
         assert!(!lit.is_lang_string());
     }
 
+    /// XSD has no seconds in an offset: such a literal is ill-typed, with no
+    /// value.
+    #[test]
+    fn an_offset_with_seconds_is_no_xsd_value() {
+        let has_value = |text: &str, name: &str| {
+            Literal::typed(text, format!("http://www.w3.org/2001/XMLSchema#{name}"))
+                .native_value()
+                .is_some()
+        };
+        for (text, name) in [("12:34:56", "time"), ("2024-03-15T12:34:56", "dateTime")] {
+            assert!(has_value(&format!("{text}+02:05"), name), "{name}");
+            assert!(!has_value(&format!("{text}+02:05:59"), name), "{name}");
+        }
+    }
+
     #[test]
     fn test_typed_literal() {
         let lit = Literal::integer(42);

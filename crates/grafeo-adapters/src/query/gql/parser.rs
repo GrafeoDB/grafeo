@@ -4862,6 +4862,7 @@ impl<'a> Parser<'a> {
                 self.advance();
 
                 // Typed temporal literals: DATE 'str', TIME 'str', DURATION 'str', DATETIME 'str'
+                // (or TIMESTAMP 'str', the same literal: ISO/IEC 39075 21.2)
                 if self.current.kind == TokenKind::String {
                     let upper = name.to_uppercase();
                     let make_val = |parser: &Self| string_literal_value(&parser.current.text);
@@ -4869,7 +4870,7 @@ impl<'a> Parser<'a> {
                         "DATE" => Some(Literal::Date(make_val(self))),
                         "TIME" => Some(Literal::Time(make_val(self))),
                         "DURATION" => Some(Literal::Duration(make_val(self))),
-                        "DATETIME" => Some(Literal::Datetime(make_val(self))),
+                        "DATETIME" | "TIMESTAMP" => Some(Literal::Datetime(make_val(self))),
                         _ => None,
                     };
                     if let Some(lit) = typed_lit {
@@ -5062,8 +5063,10 @@ impl<'a> Parser<'a> {
                     "STRING" | "VARCHAR" | "TEXT" => ("toString", None),
                     "BOOLEAN" | "BOOL" => ("toBoolean", None),
                     "DATE" => ("toDate", None),
-                    "TIME" | "LOCALTIME" => ("toTime", None),
-                    "DATETIME" | "TIMESTAMP" | "LOCALDATETIME" => ("toDatetime", None),
+                    "TIME" => ("toTime", None),
+                    "LOCALTIME" => ("localtime", None),
+                    "DATETIME" | "TIMESTAMP" => ("toDatetime", None),
+                    "LOCALDATETIME" => ("localdatetime", None),
                     "DURATION" => ("toDuration", None),
                     "ZONED DATETIME" => ("toZonedDatetime", None),
                     "ZONED TIME" => ("toZonedTime", None),
@@ -12512,21 +12515,18 @@ mod tests {
 
     #[test]
     fn test_parse_datetime_literal() {
-        let mut parser = Parser::new("RETURN DATETIME '2024-01-15T14:30:00'");
-        let result = parser.parse().unwrap();
-        if let Statement::Query(query) = result {
-            if let Expression::Literal(Literal::Datetime(s)) =
-                &query.return_clause.items[0].expression
-            {
-                assert_eq!(s, "2024-01-15T14:30:00");
-            } else {
-                panic!(
-                    "Expected Datetime literal, got: {:?}",
-                    query.return_clause.items[0].expression
-                );
-            }
-        } else {
-            panic!("Expected Query statement");
+        for query in [
+            "RETURN DATETIME '2024-01-15T14:30:00'",
+            "RETURN timestamp '2024-01-15T14:30:00'",
+        ] {
+            let Statement::Query(statement) = Parser::new(query).parse().unwrap() else {
+                panic!("{query}: expected a query");
+            };
+            let expression = &statement.return_clause.items[0].expression;
+            assert!(
+                matches!(expression, Expression::Literal(Literal::Datetime(text)) if text == "2024-01-15T14:30:00"),
+                "{query}: {expression:?}"
+            );
         }
     }
 

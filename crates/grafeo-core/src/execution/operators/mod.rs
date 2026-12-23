@@ -694,6 +694,16 @@ impl OperatorError {
         )
     }
 
+    /// Two fields of one temporal value that exclude each other, such as a
+    /// week and a month (GQLSTATUS 22G05).
+    #[must_use]
+    pub fn conflicting_datetime_fields(first: &str, second: &str) -> Self {
+        Self::query_data(
+            grafeo_common::utils::error::QueryErrorKind::InvalidDatetimeFieldName,
+            format!("{first} and {second} cannot be given together"),
+        )
+    }
+
     /// Two values a comparison cannot compare, such as a node and a number
     /// in GQL (GQLSTATUS 22G04); `message` says which.
     #[must_use]

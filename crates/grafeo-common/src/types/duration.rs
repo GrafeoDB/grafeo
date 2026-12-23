@@ -191,18 +191,37 @@ impl Duration {
         self,
         step: impl Fn(&Decimal) -> Result<Decimal, DecimalError>,
     ) -> Result<Self, DecimalError> {
+        Self::from_decimals(
+            &step(&Decimal::from_i64(self.months))?,
+            &step(&Decimal::from_i64(self.days))?,
+            &step(&Decimal::from_i64(self.nanos))?,
+        )
+    }
+
+    /// The duration of these months, days and nanoseconds, the fraction of
+    /// each carried down as [`checked_mul_decimal`](Self::checked_mul_decimal)
+    /// carries it: 1.5 days are `P1DT12H`.
+    ///
+    /// # Errors
+    ///
+    /// [`DecimalError::Overflow`] when a component does not fit.
+    pub fn from_decimals(
+        months: &Decimal,
+        days: &Decimal,
+        nanos: &Decimal,
+    ) -> Result<Self, DecimalError> {
         // The integer part toward zero, and what is left of the value
         fn split(value: &Decimal) -> Result<(i64, Decimal), DecimalError> {
             let whole = value.trunc_to_i64().ok_or(DecimalError::Overflow)?;
             Ok((whole, value.checked_sub(&Decimal::from_i64(whole))?))
         }
         let days_per_month = Decimal::new(30_436_875, 6)?;
-        let (months, month_fraction) = split(&step(&Decimal::from_i64(self.months))?)?;
-        let days = step(&Decimal::from_i64(self.days))?
-            .checked_add(&month_fraction.checked_mul(&days_per_month)?)?;
+        let (months, month_fraction) = split(months)?;
+        // Fractions of many digits beside large numbers: only their last digits go
+        let days = days.checked_add_rounded(&month_fraction.checked_mul(&days_per_month)?)?;
         let (days, day_fraction) = split(&days)?;
-        let nanos = step(&Decimal::from_i64(self.nanos))?
-            .checked_add(&day_fraction.checked_mul(&Decimal::from_i64(NANOS_PER_DAY))?)?;
+        let nanos = nanos
+            .checked_add_rounded(&day_fraction.checked_mul(&Decimal::from_i64(NANOS_PER_DAY))?)?;
         let nanos = nanos.round().trunc_to_i64().ok_or(DecimalError::Overflow)?;
         Ok(Self::new(months, days, nanos))
     }
@@ -213,7 +232,7 @@ impl Duration {
     ///
     /// A fraction of a second takes the sign of its seconds: `PT-1.5S` is
     /// minus one and a half seconds. `None` when the text is not a duration
-    /// or a component does not fit 64 bits.
+    /// to its end or a component does not fit 64 bits.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         let (negative, s) = if let Some(rest) = s.strip_prefix('-') {
@@ -236,6 +255,9 @@ impl Duration {
             // The component a designator adds to, and its unit there
             let (total, unit) = match bytes[i] {
                 b'T' => {
+                    if in_time || num_start != i {
+                        return None;
+                    }
                     in_time = true;
                     i += 1;
                     num_start = i;
@@ -254,6 +276,9 @@ impl Duration {
                 }
             };
             let text = &s[num_start..i];
+            if text.starts_with('+') {
+                return None;
+            }
             let part = if unit == 0 {
                 seconds_nanos(text)?
             } else {
@@ -265,7 +290,8 @@ impl Duration {
             num_start = i;
         }
 
-        if !has_content {
+        // Text past the last designator, or a `T` with no time after it
+        if !has_content || num_start != bytes.len() || bytes.ends_with(b"T") {
             return None;
         }
 
@@ -285,8 +311,8 @@ impl Duration {
     }
 }
 
-/// The nanoseconds of a duration's seconds, `n` or `n.fraction`, the
-/// fraction's first nine digits counted: the fraction takes the sign of the
+/// The nanoseconds of a duration's seconds, `n` or `n.fraction`, digits to its
+/// end of which the first nine are counted: the fraction takes the sign of the
 /// whole seconds, `-0` included, so `-1.5` and `-0.5` are negative. `None`
 /// when a part is not a number or the sum does not fit 64 bits.
 ///
@@ -314,10 +340,10 @@ fn seconds_nanos(text: &str) -> Option<i64> {
         Some(digits) => (true, digits, 9),
         None => (whole_text.starts_with('-'), fraction, 9),
     };
-    let digits = digits.get(..digits.len().min(width))?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let digits = &digits[..digits.len().min(width)];
     let scale = 10i64.pow(u32::try_from(width - digits.len()).ok()?);
     let fraction_nanos = digits.parse::<i64>().ok()? * scale;
     if negative {
@@ -474,6 +500,58 @@ mod tests {
         assert_eq!(divided_by("P1D", 0), Err(DecimalError::DivisionByZero));
     }
 
+    /// A fraction of many digits in each component, beside a number near the
+    /// range of the next one: the value, and no overflow.
+    #[test]
+    fn fractions_of_many_digits_add_to_numbers_near_the_range() {
+        let of = |months: &str, days: &str, nanos: &str| {
+            let [months, days, nanos] =
+                [months, days, nanos].map(|text| Decimal::parse(text).unwrap());
+            Duration::from_decimals(&months, &days, &nanos)
+        };
+        let max = i64::MAX.to_string();
+        let min = i64::MIN.to_string();
+        // A third of a month is 10.145625 days: 10 days and 12582 s
+        let third = "0.3333333333333333";
+        assert_eq!(
+            of(third, "0", "10800000000000000"),
+            Ok(Duration::new(0, 10, 10_812_582_000_000_000))
+        );
+        let tiny = "0.00000000000000005551115123125783";
+        for (months, days, nanos, expected) in [
+            (max.as_str(), "0", "0", Duration::new(i64::MAX, 0, 0)),
+            (min.as_str(), "0", "0", Duration::new(i64::MIN, 0, 0)),
+            (tiny, max.as_str(), "0", Duration::new(0, i64::MAX, 0)),
+            (tiny, "0", max.as_str(), Duration::new(0, 0, i64::MAX)),
+            ("0", tiny, max.as_str(), Duration::new(0, 0, i64::MAX)),
+            ("0", "0", max.as_str(), Duration::new(0, 0, i64::MAX)),
+            ("0", tiny, min.as_str(), Duration::new(0, 0, i64::MIN)),
+        ] {
+            assert_eq!(
+                of(months, days, nanos),
+                Ok(expected),
+                "{months} {days} {nanos}"
+            );
+        }
+        // One past the range is refused still
+        for (months, days, nanos) in [
+            ("9223372036854775808", "0", "0"),
+            ("0.5", &max, "0"),
+            ("0", "0.5", &max),
+        ] {
+            assert_eq!(
+                of(months, days, nanos),
+                Err(DecimalError::Overflow),
+                "{months} {days} {nanos}"
+            );
+        }
+        // A 300th of 1,500,000 h is 5,000 h, and of a month 8765.82 s
+        assert_eq!(
+            scaled_by("P1MT1500000H", "0.0033333333333333335"),
+            "PT5002H26M5.820000001S"
+        );
+    }
+
     #[test]
     fn scaling_past_the_range_is_an_overflow() {
         let factor = Decimal::from_i64(i64::MAX);
@@ -540,6 +618,45 @@ mod tests {
         assert!(Duration::parse("").is_none());
         assert!(Duration::parse("P").is_none());
         assert!(Duration::parse("not-a-duration").is_none());
+    }
+
+    /// A text is read to its end, each number a sign `-` at most and digits.
+    #[test]
+    fn a_text_past_a_duration_is_no_duration() {
+        for text in [
+            "P1D",
+            "PT1H",
+            "P1Y2M3W4DT5H6M7.5S",
+            "-P1M",
+            "PT0.123456789S",
+        ] {
+            assert!(Duration::parse(text).is_some(), "{text}");
+            for rest in [" junk", " ", "5", "T", "TT1H", "x", "-", ".5", "\u{e9}"] {
+                let longer = format!("{text}{rest}");
+                assert_eq!(Duration::parse(&longer), None, "{longer}");
+            }
+            let shifted = format!(" {text}");
+            assert_eq!(Duration::parse(&shifted), None, "{shifted}");
+        }
+        for text in [
+            "PT",
+            "P5T1H",
+            "PT1HT1M",
+            "P+1D",
+            "PT+1.5S",
+            "P1X2D",
+            "PT1.S",
+            "PT1.+5S",
+            "PT1.1234567891xS",
+            "PT1.123456789 S",
+        ] {
+            assert_eq!(Duration::parse(text), None, "{text}");
+        }
+        // The digits past the ninth are cut, not refused
+        assert_eq!(
+            Duration::parse("PT1.1234567899S"),
+            Some(Duration::from_nanos(1_123_456_789))
+        );
     }
 
     #[test]

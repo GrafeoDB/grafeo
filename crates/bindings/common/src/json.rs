@@ -102,7 +102,7 @@ pub fn tagged_value(map: &BTreeMap<PropertyKey, Value>) -> Option<Value> {
     if let Some(d) = text("$date").and_then(grafeo_common::types::Date::parse) {
         return Some(Value::Date(d));
     }
-    if let Some(t) = text("$time").and_then(grafeo_common::types::Time::parse) {
+    if let Some(t) = text("$time").and_then(grafeo_common::types::Time::parse_display) {
         return Some(Value::Time(t));
     }
     if let Some(d) = text("$duration").and_then(grafeo_common::types::Duration::parse) {
@@ -111,7 +111,8 @@ pub fn tagged_value(map: &BTreeMap<PropertyKey, Value>) -> Option<Value> {
     if let Some(Ok(d)) = text("$decimal").map(grafeo_common::types::Decimal::parse) {
         return Some(Value::Decimal(d));
     }
-    if let Some(zdt) = text("$zoned_datetime").and_then(grafeo_common::types::ZonedDatetime::parse)
+    if let Some(zdt) =
+        text("$zoned_datetime").and_then(grafeo_common::types::ZonedDatetime::parse_display)
     {
         return Some(Value::ZonedDatetime(zdt));
     }

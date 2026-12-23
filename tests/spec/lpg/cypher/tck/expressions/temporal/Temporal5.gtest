@@ -43,9 +43,6 @@ tests:
 
   # [1] Should provide accessors for date
   - name: s1_should_provide_accessors_for_date
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal5: [1] Should provide accessors for date"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -65,9 +62,6 @@ tests:
 
   # [2] Should provide accessors for date in last weekYear
   - name: s2_should_provide_accessors_for_date_in_last_weekyear
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal5: [2] Should provide accessors for date in last weekYear"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"

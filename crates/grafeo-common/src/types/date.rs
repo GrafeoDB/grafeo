@@ -98,7 +98,8 @@ impl Date {
         };
 
         let parts: Vec<&str> = s.splitn(3, '-').collect();
-        if parts.len() != 3 {
+        // An integer's own parser takes a `+` before the digits
+        if parts.len() != 3 || s.contains('+') {
             return None;
         }
         let year: i32 = parts[0].parse().ok()?;

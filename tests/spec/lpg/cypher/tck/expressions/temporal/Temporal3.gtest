@@ -58,9 +58,6 @@ tests:
 
   # [1] Should select date #2
   - name: s1_should_select_date_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -76,9 +73,6 @@ tests:
 
   # [1] Should select date #3
   - name: s1_should_select_date_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -94,9 +88,6 @@ tests:
 
   # [1] Should select date #4
   - name: s1_should_select_date_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -112,9 +103,6 @@ tests:
 
   # [1] Should select date #5
   - name: s1_should_select_date_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -130,9 +118,6 @@ tests:
 
   # [1] Should select date #6
   - name: s1_should_select_date_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -148,9 +133,6 @@ tests:
 
   # [1] Should select date #7
   - name: s1_should_select_date_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -181,9 +163,6 @@ tests:
 
   # [1] Should select date #9
   - name: s1_should_select_date_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #9"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -199,9 +178,6 @@ tests:
 
   # [1] Should select date #10
   - name: s1_should_select_date_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #10"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -217,9 +193,6 @@ tests:
 
   # [1] Should select date #11
   - name: s1_should_select_date_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #11"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -235,9 +208,6 @@ tests:
 
   # [1] Should select date #12
   - name: s1_should_select_date_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #12"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -253,9 +223,6 @@ tests:
 
   # [1] Should select date #13
   - name: s1_should_select_date_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #13"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -271,9 +238,6 @@ tests:
 
   # [1] Should select date #14
   - name: s1_should_select_date_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #14"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -304,9 +268,6 @@ tests:
 
   # [1] Should select date #16
   - name: s1_should_select_date_16
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #16"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -322,9 +283,6 @@ tests:
 
   # [1] Should select date #17
   - name: s1_should_select_date_17
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #17"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -340,9 +298,6 @@ tests:
 
   # [1] Should select date #18
   - name: s1_should_select_date_18
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #18"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -358,9 +313,6 @@ tests:
 
   # [1] Should select date #19
   - name: s1_should_select_date_19
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #19"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -376,9 +328,6 @@ tests:
 
   # [1] Should select date #20
   - name: s1_should_select_date_20
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #20"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -394,9 +343,6 @@ tests:
 
   # [1] Should select date #21
   - name: s1_should_select_date_21
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [1] Should select date #21"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -427,9 +373,6 @@ tests:
 
   # [2] Should select local time #2
   - name: s2_should_select_local_time_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -445,9 +388,6 @@ tests:
 
   # [2] Should select local time #3
   - name: s2_should_select_local_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -463,9 +403,6 @@ tests:
 
   # [2] Should select local time #4
   - name: s2_should_select_local_time_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -481,9 +418,6 @@ tests:
 
   # [2] Should select local time #5
   - name: s2_should_select_local_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -499,9 +433,6 @@ tests:
 
   # [2] Should select local time #6
   - name: s2_should_select_local_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -532,9 +463,6 @@ tests:
 
   # [2] Should select local time #8
   - name: s2_should_select_local_time_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #8"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -550,9 +478,6 @@ tests:
 
   # [2] Should select local time #9
   - name: s2_should_select_local_time_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #9"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -568,9 +493,6 @@ tests:
 
   # [2] Should select local time #10
   - name: s2_should_select_local_time_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -586,9 +508,6 @@ tests:
 
   # [2] Should select local time #11
   - name: s2_should_select_local_time_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -604,9 +523,6 @@ tests:
 
   # [2] Should select local time #12
   - name: s2_should_select_local_time_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [2] Should select local time #12"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -637,9 +553,6 @@ tests:
 
   # [3] Should select time #2
   - name: s3_should_select_time_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -655,9 +568,6 @@ tests:
 
   # [3] Should select time #3
   - name: s3_should_select_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -673,9 +583,6 @@ tests:
 
   # [3] Should select time #4
   - name: s3_should_select_time_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -691,9 +598,6 @@ tests:
 
   # [3] Should select time #5
   - name: s3_should_select_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -724,9 +628,6 @@ tests:
 
   # [3] Should select time #7
   - name: s3_should_select_time_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -742,9 +643,6 @@ tests:
 
   # [3] Should select time #8
   - name: s3_should_select_time_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -760,9 +658,6 @@ tests:
 
   # [3] Should select time #9
   - name: s3_should_select_time_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -778,9 +673,6 @@ tests:
 
   # [3] Should select time #10
   - name: s3_should_select_time_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -811,9 +703,6 @@ tests:
 
   # [3] Should select time #12
   - name: s3_should_select_time_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #12"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -829,9 +718,6 @@ tests:
 
   # [3] Should select time #13
   - name: s3_should_select_time_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #13"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -847,9 +733,6 @@ tests:
 
   # [3] Should select time #14
   - name: s3_should_select_time_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #14"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -865,9 +748,6 @@ tests:
 
   # [3] Should select time #15
   - name: s3_should_select_time_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [3] Should select time #15"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -973,9 +853,6 @@ tests:
 
   # [4] Should select date into local date time #1
   - name: s4_should_select_date_into_local_date_time_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [4] Should select date into local date time #1"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -991,9 +868,6 @@ tests:
 
   # [4] Should select date into local date time #2
   - name: s4_should_select_date_into_local_date_time_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [4] Should select date into local date time #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1009,9 +883,6 @@ tests:
 
   # [4] Should select date into local date time #3
   - name: s4_should_select_date_into_local_date_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [4] Should select date into local date time #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1027,9 +898,6 @@ tests:
 
   # [4] Should select date into local date time #4
   - name: s4_should_select_date_into_local_date_time_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [4] Should select date into local date time #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1045,9 +913,6 @@ tests:
 
   # [4] Should select date into local date time #5
   - name: s4_should_select_date_into_local_date_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [4] Should select date into local date time #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1063,9 +928,6 @@ tests:
 
   # [4] Should select date into local date time #6
   - name: s4_should_select_date_into_local_date_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [4] Should select date into local date time #6"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1117,9 +979,6 @@ tests:
 
   # [5] Should select time into local date time #3
   - name: s5_should_select_time_into_local_date_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [5] Should select time into local date time #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1135,9 +994,6 @@ tests:
 
   # [5] Should select time into local date time #4
   - name: s5_should_select_time_into_local_date_time_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [5] Should select time into local date time #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1153,9 +1009,6 @@ tests:
 
   # [5] Should select time into local date time #5
   - name: s5_should_select_time_into_local_date_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [5] Should select time into local date time #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1171,9 +1024,6 @@ tests:
 
   # [5] Should select time into local date time #6
   - name: s5_should_select_time_into_local_date_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [5] Should select time into local date time #6"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1189,9 +1039,6 @@ tests:
 
   # [5] Should select time into local date time #7
   - name: s5_should_select_time_into_local_date_time_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [5] Should select time into local date time #7"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1207,9 +1054,6 @@ tests:
 
   # [5] Should select time into local date time #8
   - name: s5_should_select_time_into_local_date_time_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [5] Should select time into local date time #8"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1261,9 +1105,6 @@ tests:
 
   # [6] Should select date and time into local date time #3
   - name: s6_should_select_date_and_time_into_local_date_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1279,9 +1120,6 @@ tests:
 
   # [6] Should select date and time into local date time #4
   - name: s6_should_select_date_and_time_into_local_date_time_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1297,9 +1135,6 @@ tests:
 
   # [6] Should select date and time into local date time #5
   - name: s6_should_select_date_and_time_into_local_date_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1315,9 +1150,6 @@ tests:
 
   # [6] Should select date and time into local date time #6
   - name: s6_should_select_date_and_time_into_local_date_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #6"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1333,9 +1165,6 @@ tests:
 
   # [6] Should select date and time into local date time #7
   - name: s6_should_select_date_and_time_into_local_date_time_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #7"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1351,9 +1180,6 @@ tests:
 
   # [6] Should select date and time into local date time #8
   - name: s6_should_select_date_and_time_into_local_date_time_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #8"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1405,9 +1231,6 @@ tests:
 
   # [6] Should select date and time into local date time #11
   - name: s6_should_select_date_and_time_into_local_date_time_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #11"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1423,9 +1246,6 @@ tests:
 
   # [6] Should select date and time into local date time #12
   - name: s6_should_select_date_and_time_into_local_date_time_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #12"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1441,9 +1261,6 @@ tests:
 
   # [6] Should select date and time into local date time #13
   - name: s6_should_select_date_and_time_into_local_date_time_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #13"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1459,9 +1276,6 @@ tests:
 
   # [6] Should select date and time into local date time #14
   - name: s6_should_select_date_and_time_into_local_date_time_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #14"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1477,9 +1291,6 @@ tests:
 
   # [6] Should select date and time into local date time #15
   - name: s6_should_select_date_and_time_into_local_date_time_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #15"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1495,9 +1306,6 @@ tests:
 
   # [6] Should select date and time into local date time #16
   - name: s6_should_select_date_and_time_into_local_date_time_16
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #16"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1549,9 +1357,6 @@ tests:
 
   # [6] Should select date and time into local date time #19
   - name: s6_should_select_date_and_time_into_local_date_time_19
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #19"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1567,9 +1372,6 @@ tests:
 
   # [6] Should select date and time into local date time #20
   - name: s6_should_select_date_and_time_into_local_date_time_20
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #20"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1585,9 +1387,6 @@ tests:
 
   # [6] Should select date and time into local date time #21
   - name: s6_should_select_date_and_time_into_local_date_time_21
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #21"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1603,9 +1402,6 @@ tests:
 
   # [6] Should select date and time into local date time #22
   - name: s6_should_select_date_and_time_into_local_date_time_22
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #22"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1621,9 +1417,6 @@ tests:
 
   # [6] Should select date and time into local date time #23
   - name: s6_should_select_date_and_time_into_local_date_time_23
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #23"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1639,9 +1432,6 @@ tests:
 
   # [6] Should select date and time into local date time #24
   - name: s6_should_select_date_and_time_into_local_date_time_24
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [6] Should select date and time into local date time #24"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1657,9 +1447,6 @@ tests:
 
   # [7] Should select datetime into local date time #1
   - name: s7_should_select_datetime_into_local_date_time_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [7] Should select datetime into local date time #1"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1675,9 +1462,6 @@ tests:
 
   # [7] Should select datetime into local date time #2
   - name: s7_should_select_datetime_into_local_date_time_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [7] Should select datetime into local date time #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1693,9 +1477,6 @@ tests:
 
   # [7] Should select datetime into local date time #3
   - name: s7_should_select_datetime_into_local_date_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [7] Should select datetime into local date time #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1711,9 +1492,6 @@ tests:
 
   # [7] Should select datetime into local date time #4
   - name: s7_should_select_datetime_into_local_date_time_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [7] Should select datetime into local date time #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1729,9 +1507,6 @@ tests:
 
   # [7] Should select datetime into local date time #5
   - name: s7_should_select_datetime_into_local_date_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [7] Should select datetime into local date time #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1747,9 +1522,6 @@ tests:
 
   # [7] Should select datetime into local date time #6
   - name: s7_should_select_datetime_into_local_date_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [7] Should select datetime into local date time #6"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1765,9 +1537,6 @@ tests:
 
   # [8] Should select date into date time #1
   - name: s8_should_select_date_into_date_time_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #1"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1783,9 +1552,6 @@ tests:
 
   # [8] Should select date into date time #2
   - name: s8_should_select_date_into_date_time_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1801,9 +1567,6 @@ tests:
 
   # [8] Should select date into date time #3
   - name: s8_should_select_date_into_date_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1837,9 +1600,6 @@ tests:
 
   # [8] Should select date into date time #5
   - name: s8_should_select_date_into_date_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1855,9 +1615,6 @@ tests:
 
   # [8] Should select date into date time #6
   - name: s8_should_select_date_into_date_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #6"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1873,9 +1630,6 @@ tests:
 
   # [8] Should select date into date time #7
   - name: s8_should_select_date_into_date_time_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #7"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1909,9 +1663,6 @@ tests:
 
   # [8] Should select date into date time #9
   - name: s8_should_select_date_into_date_time_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1927,9 +1678,6 @@ tests:
 
   # [8] Should select date into date time #10
   - name: s8_should_select_date_into_date_time_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1945,9 +1693,6 @@ tests:
 
   # [8] Should select date into date time #11
   - name: s8_should_select_date_into_date_time_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [8] Should select date into date time #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2053,9 +1798,6 @@ tests:
 
   # [9] Should select time into date time #5
   - name: s9_should_select_time_into_date_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [9] Should select time into date time #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2071,9 +1813,6 @@ tests:
 
   # [9] Should select time into date time #6
   - name: s9_should_select_time_into_date_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [9] Should select time into date time #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2089,9 +1828,6 @@ tests:
 
   # [9] Should select time into date time #7
   - name: s9_should_select_time_into_date_time_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [9] Should select time into date time #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2125,9 +1861,6 @@ tests:
 
   # [9] Should select time into date time #9
   - name: s9_should_select_time_into_date_time_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [9] Should select time into date time #9"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2143,9 +1876,6 @@ tests:
 
   # [9] Should select time into date time #10
   - name: s9_should_select_time_into_date_time_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [9] Should select time into date time #10"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2161,9 +1891,6 @@ tests:
 
   # [9] Should select time into date time #11
   - name: s9_should_select_time_into_date_time_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [9] Should select time into date time #11"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2341,9 +2068,6 @@ tests:
 
   # [10] Should select date and time into date time #5
   - name: s10_should_select_date_and_time_into_date_time_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2359,9 +2083,6 @@ tests:
 
   # [10] Should select date and time into date time #6
   - name: s10_should_select_date_and_time_into_date_time_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2377,9 +2098,6 @@ tests:
 
   # [10] Should select date and time into date time #7
   - name: s10_should_select_date_and_time_into_date_time_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2413,9 +2131,6 @@ tests:
 
   # [10] Should select date and time into date time #9
   - name: s10_should_select_date_and_time_into_date_time_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #9"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2431,9 +2146,6 @@ tests:
 
   # [10] Should select date and time into date time #10
   - name: s10_should_select_date_and_time_into_date_time_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #10"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2449,9 +2161,6 @@ tests:
 
   # [10] Should select date and time into date time #11
   - name: s10_should_select_date_and_time_into_date_time_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #11"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2629,9 +2338,6 @@ tests:
 
   # [10] Should select date and time into date time #21
   - name: s10_should_select_date_and_time_into_date_time_21
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #21"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2647,9 +2353,6 @@ tests:
 
   # [10] Should select date and time into date time #22
   - name: s10_should_select_date_and_time_into_date_time_22
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #22"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2665,9 +2368,6 @@ tests:
 
   # [10] Should select date and time into date time #23
   - name: s10_should_select_date_and_time_into_date_time_23
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #23"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2701,9 +2401,6 @@ tests:
 
   # [10] Should select date and time into date time #25
   - name: s10_should_select_date_and_time_into_date_time_25
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #25"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2719,9 +2416,6 @@ tests:
 
   # [10] Should select date and time into date time #26
   - name: s10_should_select_date_and_time_into_date_time_26
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #26"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2737,9 +2431,6 @@ tests:
 
   # [10] Should select date and time into date time #27
   - name: s10_should_select_date_and_time_into_date_time_27
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #27"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2917,9 +2608,6 @@ tests:
 
   # [10] Should select date and time into date time #37
   - name: s10_should_select_date_and_time_into_date_time_37
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #37"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2935,9 +2623,6 @@ tests:
 
   # [10] Should select date and time into date time #38
   - name: s10_should_select_date_and_time_into_date_time_38
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #38"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2953,9 +2638,6 @@ tests:
 
   # [10] Should select date and time into date time #39
   - name: s10_should_select_date_and_time_into_date_time_39
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #39"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2989,9 +2671,6 @@ tests:
 
   # [10] Should select date and time into date time #41
   - name: s10_should_select_date_and_time_into_date_time_41
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #41"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3007,9 +2686,6 @@ tests:
 
   # [10] Should select date and time into date time #42
   - name: s10_should_select_date_and_time_into_date_time_42
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #42"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3025,9 +2701,6 @@ tests:
 
   # [10] Should select date and time into date time #43
   - name: s10_should_select_date_and_time_into_date_time_43
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [10] Should select date and time into date time #43"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3133,9 +2806,6 @@ tests:
 
   # [11] Should datetime into date time #1
   - name: s11_should_datetime_into_date_time_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [11] Should datetime into date time #1"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3151,9 +2821,6 @@ tests:
 
   # [11] Should datetime into date time #2
   - name: s11_should_datetime_into_date_time_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [11] Should datetime into date time #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3169,9 +2836,6 @@ tests:
 
   # [11] Should datetime into date time #3
   - name: s11_should_datetime_into_date_time_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [11] Should datetime into date time #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3187,9 +2851,6 @@ tests:
 
   # [11] Should datetime into date time #4
   - name: s11_should_datetime_into_date_time_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal3: [11] Should datetime into date time #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"

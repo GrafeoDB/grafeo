@@ -352,8 +352,14 @@ public static class TckValues
         return rows;
     }
 
+    /// <summary>
+    /// Whether the binding gave <paramref name="value"/> for a temporal: one of its types, or the
+    /// engine's tag for one those cannot hold (an offset with seconds).
+    /// </summary>
     private static bool IsTemporal(object? value) =>
-        value is DateOnly or TimeOnly or DateTime or DateTimeOffset or GrafeoTime or GrafeoDuration or TimeSpan;
+        value is DateOnly or TimeOnly or DateTime or DateTimeOffset or GrafeoTime or GrafeoDuration or TimeSpan
+        || (value is IReadOnlyDictionary<string, object?> { Count: 1 } tag
+            && (tag.ContainsKey("$time") || tag.ContainsKey("$zoned_datetime")));
 
     /// <summary>
     /// <paramref name="value"/> with each temporal in it written as its Cypher toString(), the

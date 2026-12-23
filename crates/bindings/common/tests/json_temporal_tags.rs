@@ -9,7 +9,7 @@
 //! cargo test -p grafeo-bindings-common --test main json_temporal_tags::
 //! ```
 
-use grafeo_bindings_common::json::json_to_value;
+use grafeo_bindings_common::json::{json_to_value, value_to_json};
 use grafeo_common::types::{PropertyKey, Value};
 use serde_json::json;
 
@@ -37,6 +37,33 @@ fn a_tag_alone_is_its_typed_value() {
     }
     let value = json_to_value(&json!({ "$timestamp_us": 1_700_000_000_000_000_i64 })).unwrap();
     assert!(matches!(value, Value::Timestamp(_)), "{value:?}");
+}
+
+/// What the tags write, they read: also an offset with seconds, which openCypher
+/// has and GQL has not.
+#[test]
+fn an_offset_with_seconds_passes_back_unchanged() {
+    for offset in [
+        "Z",
+        "+02:05",
+        "+02:05:59",
+        "-02:05:07",
+        "+18:00",
+        "-17:59:59",
+    ] {
+        for (tag, text) in [
+            ("$time", format!("12:34:56{offset}")),
+            ("$zoned_datetime", format!("2026-10-18T12:34:56{offset}")),
+        ] {
+            let tagged = json!({ tag: text });
+            let value = json_to_value(&tagged).unwrap();
+            assert!(
+                matches!(value, Value::Time(_) | Value::ZonedDatetime(_)),
+                "{tagged}: {value:?}"
+            );
+            assert_eq!(value_to_json(&value).unwrap(), tagged);
+        }
+    }
 }
 
 #[test]

@@ -507,7 +507,12 @@ mod tests {
             Value::Timestamp(Timestamp::from_micros(-19)),
             Value::Date(Date::parse("1988-03-19").expect("a date")),
             Value::Time(Time::parse("23:19:03.088").expect("a time")),
+            Value::Time(Time::parse_display("23:19:03+02:05:59").expect("a time")),
+            Value::Time(Time::parse_display("23:19:03-17:59:59").expect("a time")),
             Value::Duration(Duration::parse("P1Y3M19DT8H").expect("a duration")),
+            Value::ZonedDatetime(
+                ZonedDatetime::parse_display("2026-10-09T08:19:03+02:05:59").expect("a datetime"),
+            ),
             Value::ZonedDatetime(
                 ZonedDatetime::parse("2026-10-09T08:19:03-03:00").expect("a datetime"),
             ),

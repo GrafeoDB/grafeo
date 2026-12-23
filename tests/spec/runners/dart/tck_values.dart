@@ -407,12 +407,17 @@ List<List<String>> tableRows(String table) {
   return rows;
 }
 
+/// Whether the binding gave [value] for a temporal: one of its types, or the engine's tag for
+/// one those cannot hold (an offset with seconds).
 bool _isTemporal(dynamic value) =>
     value is GrafeoDate ||
     value is GrafeoTime ||
     value is GrafeoDuration ||
     value is GrafeoZonedDateTime ||
-    value is DateTime;
+    value is DateTime ||
+    value is Map &&
+        value.length == 1 &&
+        (value.containsKey(r'$time') || value.containsKey(r'$zoned_datetime'));
 
 /// [value] with each temporal in it written as its Cypher toString(), the engine's own text: how
 /// a `values_dialect: tck` file compares temporals.

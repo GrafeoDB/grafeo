@@ -985,7 +985,8 @@ pub enum Literal {
     Time(String),
     /// Typed duration literal: `DURATION 'P1Y2M'`
     Duration(String),
-    /// Typed datetime literal: `DATETIME '2024-01-15T14:30:00Z'`
+    /// Typed datetime literal: `DATETIME '2024-01-15T14:30:00Z'`, or the same
+    /// with `TIMESTAMP`
     Datetime(String),
     /// Typed zoned datetime literal: `ZONED DATETIME '2024-01-15T14:30:00+05:30'`
     ZonedDatetime(String),

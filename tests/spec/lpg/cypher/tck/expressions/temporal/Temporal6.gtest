@@ -169,9 +169,6 @@ tests:
 
   # [6] Should serialize duration #4
   - name: s6_should_serialize_duration_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -187,9 +184,6 @@ tests:
 
   # [6] Should serialize duration #5
   - name: s6_should_serialize_duration_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -205,9 +199,6 @@ tests:
 
   # [6] Should serialize duration #6
   - name: s6_should_serialize_duration_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -223,9 +214,6 @@ tests:
 
   # [6] Should serialize duration #7
   - name: s6_should_serialize_duration_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -241,9 +229,6 @@ tests:
 
   # [6] Should serialize duration #8
   - name: s6_should_serialize_duration_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -259,9 +244,6 @@ tests:
 
   # [6] Should serialize duration #9
   - name: s6_should_serialize_duration_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -277,9 +259,6 @@ tests:
 
   # [6] Should serialize duration #10
   - name: s6_should_serialize_duration_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -295,9 +274,6 @@ tests:
 
   # [6] Should serialize duration #11
   - name: s6_should_serialize_duration_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal6: [6] Should serialize duration #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"

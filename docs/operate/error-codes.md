@@ -103,7 +103,8 @@ GQLSTATUS says what kind of condition it is, as SQL's SQLSTATE does:
 | GQLSTATUS | Condition                      | Example                                          |
 | --------- | ------------------------------ | ------------------------------------------------ |
 | `22003`   | numeric value out of range     | `RETURN 9223372036854775807 + 1`, an integer `sum` past 64 bits, a decimal `sum` past 38 digits, `CAST(1.0e19 AS INT64)`, `toInteger(Infinity)` |
-| `22008`   | datetime field overflow        | `localtime.truncate('second', t, {millisecond: 1000})` in Cypher: a field of a temporal value outside its range; the message names the field, the value and the range |
+| `22007`   | invalid datetime format        | `CAST('Alix' AS DATE)`, `CAST('2024-13-01' AS DATE)`: text that gives no value of the date, time or datetime type it is cast to (`date('Alix')` is null instead) |
+| `22008`   | datetime field overflow        | `localtime.truncate('second', t, {millisecond: 1000})` in Cypher: a field of a temporal value outside its range; the message names the field, the value and the range; `CAST('2024-13-01' AS DATE)` in SQL/PGQ |
 | `22009`   | invalid time zone displacement value | `SESSION SET TIME ZONE 'Europe/Amsterdam'`: a time zone that is not a UTC offset, or one past 14 hours |
 | `22012`   | division by zero               | `RETURN 10 / 0`, `RETURN 10 % 0`                 |
 | `22018`   | invalid character value for cast | `CAST('Alix' AS INT64)`: text that spells no number, cast to an integer, a float or a decimal (`toInteger('Alix')` is null instead) |
@@ -111,6 +112,8 @@ GQLSTATUS says what kind of condition it is, as SQL's SQLSTATE does:
 | `22G02`   | negative limit value           | `LIMIT $k` with `k = -1`                         |
 | `22G03`   | invalid value type             | `LIMIT $k` with `k = 'three'`, a procedure argument of another type |
 | `22G04`   | values not comparable          | two values a comparison cannot compare: values of different kinds in SQL/PGQ, `=` included |
+| `22G05`   | invalid date, time, or datetime function field name | `date({year: 2024, week: 2, month: 3})`: fields of a date, time or datetime map that cannot be given together |
+| `22G0H`   | invalid duration format        | `DURATION '1 day'`, `CAST('1 day' AS DURATION)`: text that gives no duration (`duration('1 day')` is null instead) |
 | `22G12`   | invalid value type             | an operator or a list index given an operand of a kind it does not take, found as the statement runs: `RETURN true + 1`, `RETURN -'a'`, `RETURN [1, 2, 3][1.5]`; a node, an edge or a path written to a property: `SET a.friend = b` (store `id(b)`) |
 | `22000`   | data exception                 | other failures on the statement's data, such as a vector of another size than its index or a property value past its size limit, and a statement past the path expansion limit (`GRAFEO-Q009`) |
 | `G2000`   | graph type violation           | a write the graph's schema refuses: a property of another type than its node or edge type declares, a missing `NOT NULL` property, a label, edge type or property a closed graph type does not declare, a `UNIQUE`, `NOT NULL` or key constraint |
@@ -124,7 +127,7 @@ GQLSTATUS says what kind of condition it is, as SQL's SQLSTATE does:
 | `42001`   | syntax error                   | `MATCH (n RETURN n`                              |
 | `42002`   | invalid reference              | a name that resolves to nothing: an undefined variable, an unknown function, procedure, parameter, graph or type |
 | `42501`   | insufficient privilege         | a statement the session may not run: a write on a read-only session, a graph its grants do not cover (`GRAFEO-Q007`), external access the session does not have (`GRAFEO-Q008`) |
-| `42000`   | syntax error or access rule violation | any other rule a statement breaks beyond the grammar (an aggregate in a `WHERE`, a wrong number of arguments, a pattern `MERGE` cannot take), and a feature Grafeo lacks |
+| `42000`   | syntax error or access rule violation | any other rule a statement breaks beyond the grammar (an aggregate in a `WHERE`, a literal whose text gives no value, such as `DATE '2024-13-01'`, a wrong number of arguments, a pattern `MERGE` cannot take), and a feature Grafeo lacks |
 
 `42000` is the code ISO GQL gives a violated syntax or access rule that names no condition of its own; the
 message says which rule it is. `42501` is SQL's code for insufficient privilege, which GQL's class 42 leaves

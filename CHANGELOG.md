@@ -4,11 +4,30 @@ All notable changes to Grafeo, for future reference (and enjoyment).
 
 ## [0.6.5] - Unreleased
 
-Performance release: range filters on number properties run faster.
+Performance release: range filters on number properties run faster, and Cypher reads more of the openCypher forms of a temporal value. A `CAST` of text that gives no date, time, datetime or duration now fails, where it gave null, and so does a GQL literal such as `DATE '2024-13-01'`, which became a string.
+
+### Added
+
+- **Cypher builds temporal values from week, quarter and ordinal forms** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): `date`, `time`, `localtime`, `datetime` and `localdatetime` read weeks, quarters, days of the year and texts without separators (`date('2015-W30-2')`, `time('2140-02')`), and `duration` a fraction in any part. GQL and `CAST` read the same texts as before; named time zones and nanoseconds in a datetime are not supported yet.
+- **Temporal maps take week, ordinal and quarter fields and a value to start from** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): `date({year: 2020, week: 53})` and `datetime({date: d, time: t, timezone: '+02:00'})` work in GQL and Cypher. These fields were ignored before, and a map that mixes two forms, such as `week` with `month`, now raises `22G05`.
+- **`TIMESTAMP '...'` is a literal in GQL**: it is the same as `DATETIME '...'` (ISO/IEC 39075 21.2). Both, `CAST` and the datetime constructors read a small `t` between the date and the time.
+
+### Changed
+
+- **A `CAST` of text that gives no date, time or datetime raises `22007`** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)), and one that gives no duration `22G0H`, where it gave null; in SQL/PGQ a field out of range (`CAST('2024-13-01' AS DATE)`) raises `22008`. `toDate(...)` and the other functions still give null.
+- **A temporal literal whose text gives no value fails the statement**: in GQL and in the graph pattern of SQL/PGQ, `DATE '2024-13-01'` or `ZONED TIME '14:30:00'` (no offset) raises `42000` and `DURATION '1 day'` `22G0H` before anything runs, where the text became a string. A property such a literal set before stays a string: find one with `WHERE n.at IS TYPED STRING`.
 
 ### Performance
 
 - **Range filters on number properties run faster**: a range such as `WHERE c.length > $min` on an integer or float property held in memory is tested on the stored values without building a value per row, in range scans and in aggregates over the range. graph-bench's `scan_filter_avg` takes 31% less time than in 0.6.4, `scan_filter` 22% less and `scan_order_limit` 12% less; a property still in its on-file form is read as before.
+
+### Fixed
+
+- **`localdatetime` and `localtime` keep the local fields of a value with an offset** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): both, and `CAST` to `LOCALDATETIME` and `LOCALTIME`, give 12:00 for 12:00+01:00, where `localdatetime` gave 11:00 and `localtime` kept the offset.
+- **A duration map keeps its fractions and its milliseconds** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): `duration({days: 1.5})` is `P1DT12H`, where the fraction was cut and `milliseconds` and `microseconds` were ignored. A duration that does not fit raises `22003`.
+- **An offset is written with its seconds**: a time or datetime at `+02:05:59` was written with `+02:05`. In Python such a value comes back as `grafeo.Time` or `grafeo.ZonedDateTime`, which passes back unchanged.
+- **`datetime` and `time` keep the offset of a map in GQL** ([#805](https://github.com/GrafeoDB/grafeo/issues/805)): `datetime({year: 2024, month: 3, day: 15, hour: 12, timezone: '+02:00'})` is the instant 10:00, as for a text, and `time({...})` keeps the offset, where both dropped it.
+- **A temporal text is read to its end**: text past the value (`P1D junk`, or an offset after nine digits of a fraction) was dropped or panicked, and signs (`2024-+3-+5`) and offsets past 18 hours were taken; such a text now reads as no value.
 
 ## [0.6.4] - 2026-12-20
 

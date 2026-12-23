@@ -1,0 +1,465 @@
+# Temporal constructors from week, ordinal and quarter fields, and duration
+# fields (#805)
+#
+# `date` and `datetime` read a date from a map in four ways: year, month and
+# day; year, week and dayOfWeek (ISO 8601: week 1 holds January 4th, day 1 is a
+# Monday); year and ordinalDay; year, quarter and dayOfQuarter. A field left out
+# is its first. The last week, ordinal day and day of a quarter depend on the
+# year, and a value past it is the data exception 22008 (datetime field
+# overflow), which names the field, the value given and the range.
+#
+# A fraction in a duration field goes on to the finer fields: a day is 24 hours,
+# a month 30.436875 days (a year of 365.2425 days over 12).
+#
+# The dates expected here come from Python's `datetime` (`fromisocalendar` and
+# day counts).
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: Temporal constructor forms
+  dataset: empty
+
+tests:
+
+  # 2020 has 53 weeks; the last one ends in 2021
+  - name: week_53_of_a_long_year_starts_on_its_monday
+    query: "RETURN toString(date({year: 2020, week: 53})) AS t"
+    expect:
+      rows:
+        - ["2020-12-28"]
+
+  - name: week_53_of_a_long_year_ends_in_the_next_year
+    query: "RETURN toString(date({year: 2020, week: 53, dayOfWeek: 7})) AS t"
+    expect:
+      rows:
+        - ["2021-01-03"]
+
+  # 2021 has 52 weeks
+  - name: week_53_of_a_year_of_52_weeks_is_refused
+    query: "RETURN toString(date({year: 2021, week: 53})) AS t"
+    expect:
+      error: "week 53 is outside 1 to 52"
+      gql_status: "22008"
+
+  - name: week_54_is_refused_in_a_long_year
+    query: "RETURN toString(date({year: 2020, week: 54})) AS t"
+    expect:
+      error: "week 54 is outside 1 to 53"
+      gql_status: "22008"
+
+  - name: week_0_is_refused
+    query: "RETURN toString(date({year: 2020, week: 0})) AS t"
+    expect:
+      error: "week 0 is outside 1 to"
+      gql_status: "22008"
+
+  - name: week_1_can_start_on_january_4th
+    query: "RETURN toString(date({year: 2021, week: 1})) AS t"
+    expect:
+      rows:
+        - ["2021-01-04"]
+
+  - name: week_1_can_start_in_the_year_before
+    query: "RETURN toString(date({year: 2020, week: 1})) AS t"
+    expect:
+      rows:
+        - ["2019-12-30"]
+
+  - name: day_of_week_8_is_refused
+    query: "RETURN toString(date({year: 2020, week: 1, dayOfWeek: 8})) AS t"
+    expect:
+      error: "dayOfWeek 8 is outside 1 to 7"
+      gql_status: "22008"
+
+  - name: day_of_week_0_is_refused
+    query: "RETURN toString(date({year: 2020, week: 1, dayOfWeek: 0})) AS t"
+    expect:
+      error: "dayOfWeek 0 is outside 1 to 7"
+      gql_status: "22008"
+
+  # 2024 is a leap year, 2023 is not, 1900 is not and 2000 is
+  - name: ordinal_day_366_of_a_leap_year
+    query: "RETURN toString(date({year: 2024, ordinalDay: 366})) AS t"
+    expect:
+      rows:
+        - ["2024-12-31"]
+
+  - name: ordinal_day_366_of_a_common_year_is_refused
+    query: "RETURN toString(date({year: 2023, ordinalDay: 366})) AS t"
+    expect:
+      error: "ordinalDay 366 is outside 1 to 365"
+      gql_status: "22008"
+
+  - name: ordinal_day_367_is_refused_in_a_leap_year
+    query: "RETURN toString(date({year: 2024, ordinalDay: 367})) AS t"
+    expect:
+      error: "ordinalDay 367 is outside 1 to 366"
+      gql_status: "22008"
+
+  - name: ordinal_day_0_is_refused
+    query: "RETURN toString(date({year: 2024, ordinalDay: 0})) AS t"
+    expect:
+      error: "ordinalDay 0 is outside 1 to"
+      gql_status: "22008"
+
+  - name: ordinal_day_60_of_a_leap_year
+    query: "RETURN toString(date({year: 2024, ordinalDay: 60})) AS t"
+    expect:
+      rows:
+        - ["2024-02-29"]
+
+  - name: ordinal_day_60_of_a_common_year
+    query: "RETURN toString(date({year: 2023, ordinalDay: 60})) AS t"
+    expect:
+      rows:
+        - ["2023-03-01"]
+
+  - name: ordinal_day_366_of_2000
+    query: "RETURN toString(date({year: 2000, ordinalDay: 366})) AS t"
+    expect:
+      rows:
+        - ["2000-12-31"]
+
+  - name: ordinal_day_366_of_1900_is_refused
+    query: "RETURN toString(date({year: 1900, ordinalDay: 366})) AS t"
+    expect:
+      error: "ordinalDay 366 is outside 1 to 365"
+      gql_status: "22008"
+
+  # quarter ends
+  - name: last_day_of_quarter_1_of_2024
+    query: "RETURN toString(date({year: 2024, quarter: 1, dayOfQuarter: 91})) AS t"
+    expect:
+      rows:
+        - ["2024-03-31"]
+
+  - name: a_day_past_quarter_1_of_2024_is_refused
+    query: "RETURN toString(date({year: 2024, quarter: 1, dayOfQuarter: 92})) AS t"
+    expect:
+      error: "dayOfQuarter 92 is outside 1 to 91"
+      gql_status: "22008"
+
+  - name: last_day_of_quarter_1_of_2023
+    query: "RETURN toString(date({year: 2023, quarter: 1, dayOfQuarter: 90})) AS t"
+    expect:
+      rows:
+        - ["2023-03-31"]
+
+  - name: a_day_past_quarter_1_of_2023_is_refused
+    query: "RETURN toString(date({year: 2023, quarter: 1, dayOfQuarter: 91})) AS t"
+    expect:
+      error: "dayOfQuarter 91 is outside 1 to 90"
+      gql_status: "22008"
+
+  - name: last_day_of_quarter_2_of_2024
+    query: "RETURN toString(date({year: 2024, quarter: 2, dayOfQuarter: 91})) AS t"
+    expect:
+      rows:
+        - ["2024-06-30"]
+
+  - name: a_day_past_quarter_2_of_2024_is_refused
+    query: "RETURN toString(date({year: 2024, quarter: 2, dayOfQuarter: 92})) AS t"
+    expect:
+      error: "dayOfQuarter 92 is outside 1 to 91"
+      gql_status: "22008"
+
+  - name: last_day_of_quarter_3_of_2024
+    query: "RETURN toString(date({year: 2024, quarter: 3, dayOfQuarter: 92})) AS t"
+    expect:
+      rows:
+        - ["2024-09-30"]
+
+  - name: a_day_past_quarter_3_of_2024_is_refused
+    query: "RETURN toString(date({year: 2024, quarter: 3, dayOfQuarter: 93})) AS t"
+    expect:
+      error: "dayOfQuarter 93 is outside 1 to 92"
+      gql_status: "22008"
+
+  - name: last_day_of_quarter_4_of_2024
+    query: "RETURN toString(date({year: 2024, quarter: 4, dayOfQuarter: 92})) AS t"
+    expect:
+      rows:
+        - ["2024-12-31"]
+
+  - name: a_day_past_quarter_4_of_2024_is_refused
+    query: "RETURN toString(date({year: 2024, quarter: 4, dayOfQuarter: 93})) AS t"
+    expect:
+      error: "dayOfQuarter 93 is outside 1 to 92"
+      gql_status: "22008"
+
+  - name: quarter_5_is_refused
+    query: "RETURN toString(date({year: 2024, quarter: 5})) AS t"
+    expect:
+      error: "quarter 5 is outside 1 to 4"
+      gql_status: "22008"
+
+  - name: quarter_0_is_refused
+    query: "RETURN toString(date({year: 2024, quarter: 0})) AS t"
+    expect:
+      error: "quarter 0 is outside 1 to 4"
+      gql_status: "22008"
+
+  # fields of two of the four ways name no one date
+  - name: a_week_with_a_month_is_refused
+    query: "RETURN date({year: 2024, week: 2, month: 3}) AS d"
+    expect:
+      error: "month and week cannot be given together"
+      gql_status: "22G05"
+
+  - name: an_ordinal_day_with_a_day_is_refused
+    query: "RETURN datetime({year: 2024, ordinalDay: 2, day: 3}) AS d"
+    expect:
+      error: "day and ordinalDay cannot be given together"
+      gql_status: "22G05"
+
+  - name: a_quarter_with_a_month_is_refused
+    query: "RETURN localdatetime({year: 2024, quarter: 2, month: 3}) AS d"
+    expect:
+      error: "month and quarter cannot be given together"
+      gql_status: "22G05"
+
+  - name: a_datetime_with_a_date_is_refused
+    query: "WITH datetime('2024-03-15T12:00Z') AS d RETURN datetime({datetime: d, date: d}) AS t"
+    expect:
+      error: "datetime and date cannot be given together"
+      gql_status: "22G05"
+
+  - name: a_null_field_gives_null
+    query: "RETURN date({year: 2024, week: null, month: 3}) AS d"
+    expect:
+      rows:
+        - [null]
+
+  # a datetime reads its date the same way
+  - name: datetime_refuses_a_week_past_its_year
+    query: "RETURN toString(datetime({year: 2021, week: 53, hour: 1})) AS t"
+    expect:
+      error: "week 53 is outside 1 to 52"
+      gql_status: "22008"
+
+  - name: datetime_reads_the_last_ordinal_day
+    query: "RETURN toString(datetime({year: 2024, ordinalDay: 366, hour: 23, minute: 59, timezone: '-02:00'})) AS t"
+    expect:
+      rows:
+        - ["2024-12-31T23:59-02:00"]
+
+  # the components of every day from 2019-12-01 to 2024-01-09 build it again
+  - name: week_fields_read_back_every_day
+    query: "UNWIND range(0, 1500) AS n WITH date('2019-12-01') + duration({days: n}) AS d WHERE date({year: d.weekYear, week: d.week, dayOfWeek: d.dayOfWeek}) = d RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1501]
+
+  - name: ordinal_fields_read_back_every_day
+    query: "UNWIND range(0, 1500) AS n WITH date('2019-12-01') + duration({days: n}) AS d WHERE date({year: d.year, ordinalDay: d.ordinalDay}) = d RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1501]
+
+  - name: quarter_fields_read_back_every_day
+    query: "UNWIND range(0, 1500) AS n WITH date('2019-12-01') + duration({days: n}) AS d WHERE date({year: d.year, quarter: d.quarter, dayOfQuarter: d.dayOfQuarter}) = d RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1501]
+
+  # weekDay is the TCK name of dayOfWeek
+  - name: week_day_is_the_day_of_the_week
+    query: "UNWIND ['2021-01-03', '2021-01-04'] AS t WITH date(t) AS d RETURN d.weekDay AS w, d.dayOfWeek AS o"
+    expect:
+      rows:
+        - [7, 7]
+        - [1, 1]
+
+  # a Sunday at 23:30 in UTC
+  - name: week_day_of_a_datetime_is_read_at_its_offset
+    query: "WITH datetime('2021-01-04T00:30:00+01:00') AS d RETURN d.weekDay AS w"
+    expect:
+      rows:
+        - [1]
+
+  # fractions
+  - name: half_a_month
+    query: "RETURN toString(duration({months: 0.5})) AS t"
+    expect:
+      rows:
+        - ["P15DT5H14M33S"]
+
+  - name: one_and_a_half_months
+    query: "RETURN toString(duration({months: 1.5})) AS t"
+    expect:
+      rows:
+        - ["P1M15DT5H14M33S"]
+
+  - name: minus_three_quarters_of_a_month
+    query: "RETURN toString(duration({months: -0.75})) AS t"
+    expect:
+      rows:
+        - ["P-22DT-19H-51M-49.5S"]
+
+  - name: half_a_year_is_six_months
+    query: "RETURN toString(duration({years: 0.5})) AS t"
+    expect:
+      rows:
+        - ["P6M"]
+
+  - name: minus_one_and_a_half_days
+    query: "RETURN toString(duration({days: -1.5})) AS t"
+    expect:
+      rows:
+        - ["P-1DT-12H"]
+
+  - name: a_fraction_of_a_second
+    query: "RETURN toString(duration({seconds: 0.5})) AS t"
+    expect:
+      rows:
+        - ["PT0.5S"]
+
+  - name: a_fraction_of_an_hour
+    query: "RETURN toString(duration({hours: 0.25})) AS t"
+    expect:
+      rows:
+        - ["PT15M"]
+
+  - name: fractions_of_two_fields_add_up
+    query: "RETURN toString(duration({days: 0.5, hours: 0.5})) AS t"
+    expect:
+      rows:
+        - ["PT12H30M"]
+
+  - name: mixed_signs_keep_their_field
+    query: "RETURN toString(duration({months: 1, days: -1.5})) AS t"
+    expect:
+      rows:
+        - ["P1M-1DT-12H"]
+
+  - name: milliseconds_and_microseconds_add_up
+    query: "RETURN toString(duration({milliseconds: 1500, microseconds: -1, nanoseconds: 1})) AS t"
+    expect:
+      rows:
+        - ["PT1.499999001S"]
+
+  # text forms the TCK has no case for
+  - name: a_date_reads_a_quarter_text
+    query: "RETURN toString(date('2024-Q1-91')) AS a, toString(date('2024Q4')) AS b"
+    expect:
+      rows:
+        - ["2024-03-31", "2024-10-01"]
+
+  - name: a_text_past_the_last_week_is_null
+    query: "RETURN date('2021-W53') AS a, date('2023-366') AS b"
+    expect:
+      rows:
+        - [null, null]
+
+  # not the instant, 23:30 the day before
+  - name: localdatetime_of_a_zoned_datetime_keeps_its_local_fields
+    query: "RETURN toString(localdatetime(datetime('2024-03-15T00:30:00+01:00'))) AS a, toString(localdatetime('2024-03-15T00:30:00+01:00')) AS b"
+    expect:
+      rows:
+        - ["2024-03-15T00:30", "2024-03-15T00:30"]
+
+  - name: localtime_of_a_zoned_time_has_no_offset
+    query: "RETURN toString(localtime(time('00:30+01:00'))) AS a, toString(localtime('00:30+01:00')) AS b"
+    expect:
+      rows:
+        - ["00:30", "00:30"]
+
+  - name: a_timezone_moves_a_datetime_to_the_same_instant
+    query: "WITH datetime('2024-12-31T23:30:00+01:00') AS d RETURN toString(datetime({datetime: d, timezone: '+02:00'})) AS t"
+    expect:
+      rows:
+        - ["2025-01-01T00:30+02:00"]
+
+  - name: a_duration_past_64_bits_is_refused
+    query: "RETURN duration({years: 9223372036854775807}) AS d"
+    expect:
+      error: "duration"
+      gql_status: "22003"
+
+  - name: a_duration_of_a_float_past_any_decimal_is_refused
+    query: "RETURN duration({days: 1e40}) AS d"
+    expect:
+      error: "duration"
+      gql_status: "22003"
+
+  # a fraction of 16 digits beside a number of hours: the digits after the
+  # nanosecond go, and nothing overflows
+  - name: a_fraction_of_a_month_adds_to_many_hours
+    query: "RETURN toString(duration({months: 0.3333333333333333, hours: 3000})) AS a, toString(duration({months: 0.01 / 3, hours: 5})) AS b"
+    expect:
+      rows:
+        - ["P10DT3003H29M42S", "PT7H26M5.82S"]
+
+  - name: a_rest_of_a_float_sum_adds_nothing_to_an_hour
+    query: "RETURN toString(duration({hours: 1, seconds: 0.1 + 0.2 - 0.3})) AS t"
+    expect:
+      rows:
+        - ["PT1H"]
+
+  - name: a_duration_of_many_hours_multiplies_by_a_long_fraction
+    query: "RETURN toString(duration({months: 1, hours: 1500000}) * 0.0033333333333333335) AS t"
+    expect:
+      rows:
+        - ["PT5002H26M5.820000001S"]
+
+  - name: a_text_past_a_duration_is_null
+    query: "RETURN duration('P1D junk') AS a, duration('P1.5D junk') AS b, duration('P1D5') AS c, duration('P1DT') AS d, duration('P+1D') AS e, duration('P1D') = duration({days: 1}) AS ok"
+    expect:
+      rows:
+        - [null, null, null, null, null, true]
+
+  - name: a_sign_or_a_text_past_a_date_or_a_time_is_null
+    query: "RETURN date('2024-+3-+5') AS a, date('2024-03-05x') AS b, time('+12:05') AS c, time('12:05 x') AS d, datetime('2024-03-05T12:05 x') AS e"
+    expect:
+      rows:
+        - [null, null, null, null, null]
+
+  # an offset is 18 hours at most, with or without separators, in a text and in
+  # a map
+  - name: an_offset_past_18_hours_is_null
+    query: "RETURN time('21:40+19:00') AS a, time('2140+19') AS b, time('21:40+02:60') AS c, time({hour: 1, timezone: '+99:00'}) AS d, toString(time('21:40+18:00')) AS ok"
+    expect:
+      rows:
+        - [null, null, null, null, "21:40+18:00"]
+
+  # January 3rd 2021 is in the last week of 2020
+  - name: a_day_of_the_week_of_a_date_in_the_week_year_before
+    query: "RETURN toString(date({date: date('2021-01-03'), dayOfWeek: 1})) AS a, toString(date({date: date('2024-12-30'), dayOfWeek: 7})) AS b"
+    expect:
+      rows:
+        - ["2020-12-28", "2025-01-05"]
+
+  # the whole value is built in the offset of the time given, then moves to the
+  # zone, whichever way the date is given
+  - name: a_timezone_moves_a_date_given_as_a_value_or_as_fields
+    query: "WITH time('23:00+01:00') AS t RETURN toString(datetime({date: date('2024-03-15'), time: t, timezone: '+05:00'})) AS a, toString(datetime({year: 2024, month: 3, day: 15, time: t, timezone: '+05:00'})) AS b, toString(datetime({year: 2024, ordinalDay: 75, time: t, timezone: '+05:00'})) AS c, toString(datetime({year: 2024, week: 11, dayOfWeek: 5, time: t, timezone: '+05:00'})) AS d"
+    expect:
+      rows:
+        - ["2024-03-16T03:00+05:00", "2024-03-16T03:00+05:00", "2024-03-16T03:00+05:00", "2024-03-16T03:00+05:00"]
+
+  - name: a_timezone_moves_a_date_over_a_month_and_a_year_end
+    query: "WITH time('23:00+01:00') AS late, time('01:00+01:00') AS early RETURN toString(datetime({year: 2024, month: 2, day: 28, time: late, timezone: '+05:00'})) AS a, toString(datetime({year: 2024, month: 3, day: 1, time: early, timezone: '-05:00'})) AS b, toString(datetime({year: 2024, month: 12, day: 31, time: late, timezone: '+05:00'})) AS c, toString(datetime({year: 2025, month: 1, day: 1, time: early, timezone: '-05:00'})) AS d"
+    expect:
+      rows:
+        - ["2024-02-29T03:00+05:00", "2024-02-29T19:00-05:00", "2025-01-01T03:00+05:00", "2024-12-31T19:00-05:00"]
+
+  # Temporal3's date with a day replaced, at fixed offsets
+  - name: a_field_beside_a_zoned_time_is_in_its_offset
+    query: "WITH date('1984-03-07') AS d, time('12:00+01:00') AS t RETURN toString(datetime({date: d, time: t, day: 28, second: 42, timezone: '-10:00'})) AS a, toString(datetime({date: d, time: t, day: 28, timezone: '+15:00'})) AS b, toString(datetime({datetime: datetime('2024-03-15T09:00+01:00'), hour: 10, timezone: '+05:00'})) AS c"
+    expect:
+      rows:
+        - ["1984-03-28T01:00:42-10:00", "1984-03-29T02:00+15:00", "2024-03-15T14:00+05:00"]
+
+  - name: a_time_moved_to_a_zone_wraps_at_midnight
+    query: "RETURN toString(time({time: time('23:00+01:00'), timezone: '+05:00'})) AS a, toString(time({time: localtime('23:00'), timezone: '+05:00'})) AS b"
+    expect:
+      rows:
+        - ["03:00+05:00", "23:00+05:00"]
+
+  # The last datetime is 294247-01-10T04:00:54.775807, in its local time and in UTC
+  - name: a_datetime_moved_past_the_last_one_is_refused
+    query: "RETURN datetime({date: date({year: 294247, month: 1, day: 10}), time: time('04:00+01:00'), timezone: '+05:00'}) AS t"
+    expect:
+      error: "year"
+      gql_status: "22008"

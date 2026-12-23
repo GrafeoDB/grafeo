@@ -4204,4 +4204,44 @@ for case_id, query in [
 ]:
     case(case_id, query, CYPHER, "writes")
 
+# FY: temporal constructors (0.6.5, #805): a map's week, ordinal and quarter fields count (FY1, the
+#     year's first day before) and a value given is a base for the others (FY2, null before);
+#     openCypher's texts without separators or of a week (FY3, null before) are not GQL's (FY4);
+#     localdatetime keeps the local fields of an offset (FY5, the instant before), datetime does
+#     not (FY6); a duration's fractions carry down (FY7, cut before); a map of two date forms is an
+#     error (FY8, the year's fields before) and localtime drops an offset (FY9, kept in GQL before);
+#     a cast of text that is no temporal value is an error (FY10 to FY13, null before),
+#     also with text past a fraction's ninth digit (FY14, that text dropped before);
+#     a fraction of many digits adds to many hours (FY15, cut before), a text is read to its end
+#     (FY16, the rest dropped before) and an offset is 18 hours at most (FY17, any before);
+#     a timezone moves the whole value (FY18, not before), and GQL's datetime and time
+#     take a map's offset (FY19, dropped before); a temporal literal whose text gives no value is
+#     an error (FY20 to FY22, a string before) and TIMESTAMP is DATETIME (FY23, an error before)
+for case_id, query, languages in [
+    ("FY1", "RETURN date({year: 2020, week: 53}) AS w, date({year: 2024, ordinalDay: 366}) AS o, date({year: 2024, quarter: 2, dayOfQuarter: 91}) AS q", BOTH),
+    ("FY2", "RETURN date({date: date('2024-05-17'), day: 28}) AS d, toString(datetime({date: date('2024-05-17'), time: localtime('10:15')})) AS t", CYPHER),
+    ("FY3", "RETURN date('2015-W30-2') AS w, date('2015202') AS o, date('201507') AS m, toString(time('2140-02')) AS t", CYPHER),
+    ("FY4", "RETURN date('2015-W30-2') AS w, date('2015') AS y, time('2140') AS t, duration('P2.5W') AS d", GQL),
+    ("FY5", "RETURN toString(localdatetime('2024-03-15T00:30:00+01:00')) AS a, toString(localdatetime(zoned_datetime('2024-03-15T00:30:00+01:00'))) AS b", BOTH),
+    ("FY6", "RETURN datetime(zoned_datetime('2024-03-15T00:30:00+01:00')) = datetime('2024-03-14T23:30:00') AS i", GQL),
+    ("FY7", "RETURN toString(duration({days: 1.5})) AS a, toString(duration({months: 0.75})) AS b, toString(duration({seconds: 2, milliseconds: -1})) AS c", BOTH),
+    ("FY8", "RETURN date({year: 2024, week: 2, month: 3}) AS d", BOTH),
+    ("FY9", "RETURN toString(localtime(zoned_time('12:00:00+01:00'))) AS a, toString(localtime('12:00:00+01:00')) AS b", BOTH),
+    ("FY10", "RETURN CAST('Gavin' AS DATE) AS d", GQL),
+    ("FY11", "RETURN CAST('2024-13-01' AS DATE) AS d", GQL),
+    ("FY12", "RETURN CAST('12:34:56+02:05:59' AS TIME) AS t", GQL),
+    ("FY13", "RETURN CAST('soon' AS DURATION) AS d", GQL),
+    ("FY14", "RETURN CAST(CAST('12:34:56.123456789+02:05:59' AS TIME) AS STRING) AS t", GQL),
+    ("FY15", "RETURN toString(duration({months: 0.3333333333333333, hours: 3000})) AS a, toString(duration({hours: 1, seconds: 0.1 + 0.2 - 0.3})) AS b", BOTH),
+    ("FY16", "RETURN duration('P1D junk') AS a, duration('P1DT') AS b, duration('P+1D') AS c, date('2024-+3-+5') AS d, time('+12:05') AS e", BOTH),
+    ("FY17", "RETURN toString(time('21:40+19:00')) AS a, toString(time('21:40+02:60')) AS b, toString(time('21:40+18:00')) AS c", BOTH),
+    ("FY18", "RETURN toString(zoned_datetime({date: date('2024-03-15'), time: zoned_time('23:00:00+01:00'), timezone: '+05:00'})) AS a, toString(zoned_datetime({year: 2024, month: 3, day: 15, time: zoned_time('23:00:00+01:00'), timezone: '+05:00'})) AS b", BOTH),
+    ("FY19", "RETURN datetime({year: 2024, month: 3, day: 15, hour: 12, timezone: '+02:00'}) = datetime('2024-03-15T10:00:00') AS i, toString(time({hour: 12, timezone: '+02:00'})) AS t", GQL),
+    ("FY20", "RETURN DATE '2024-13-01' AS d", GQL),
+    ("FY21", "RETURN CASE WHEN false THEN DURATION '1 day' ELSE 1 END AS d", GQL),
+    ("FY22", "RETURN ZONED TIME '14:30:00' AS t", GQL),
+    ("FY23", "RETURN TIMESTAMP '2024-01-15T14:30:00' = DATETIME '2024-01-15t14:30:00' AS same", GQL),
+]:
+    case(case_id, query, languages, "empty")
+
 # fmt: on

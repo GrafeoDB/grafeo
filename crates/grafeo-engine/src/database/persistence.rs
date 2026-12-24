@@ -806,7 +806,18 @@ impl super::Open {
         // The spelling every open uses (see `normalize_path`): `copy/` names
         // the file `copy`, as an open of `copy/` does.
         let path = super::normalize_path(path.as_ref())?;
-        self.write_image(&path)
+        // An in-memory database has no stored config yet; store only its graph
+        // model with persistent defaults (so a reopen keeps its WAL on) without
+        // mutating the shared catalog, keeping concurrent saves race-free.
+        let fallback = self.catalog.stored_config().is_none().then(|| {
+            let defaults = Config::persistent(&path).with_graph_model(self.config.graph_model());
+            super::stored_config::record_of(&defaults, &path)
+        });
+        self.write_image_with_fallback(
+            &path,
+            &super::encryption::DatabaseKeys::from_config(&self.config),
+            fallback,
+        )
     }
 
     /// Writes the database's complete state to a new `.grafeo` file at
@@ -816,7 +827,7 @@ impl super::Open {
     /// # Errors
     ///
     /// The same as [`write_image_with`](Self::write_image_with).
-    #[cfg(feature = "wal")]
+    #[cfg(all(test, feature = "wal"))]
     pub(crate) fn write_image(&self, path: &Path) -> Result<()> {
         self.write_image_with(
             path,
@@ -848,25 +859,31 @@ impl super::Open {
         path: &Path,
         keys: &super::encryption::DatabaseKeys,
     ) -> Result<()> {
+        self.write_image_with_fallback(path, keys, None)
+    }
+
+    #[cfg(feature = "grafeo-file")]
+    fn write_image_with_fallback(
+        &self,
+        path: &Path,
+        keys: &super::encryption::DatabaseKeys,
+        fallback_stored_config: Option<grafeo_common::storage::catalog_record::StoredConfigRecord>,
+    ) -> Result<()> {
         use grafeo_storage::file::v3::header::new_database_id;
 
         // An image of the state at an epoch, written with commits going on
         // (#362): they are held off only while the snapshot is taken. A new
         // database: its WAL starts at log position 0.
-        super::flush::write_copy(
-            &self.checkpoint_sources()?,
-            path,
-            new_database_id(),
-            keys,
-            || Ok(0),
-        )
-        .map(drop)
+        let mut sources = self.checkpoint_sources()?;
+        sources.fallback_stored_config = fallback_stored_config;
+        super::flush::write_copy(&sources, path, new_database_id(), keys, || Ok(0)).map(drop)
     }
 
     pub(crate) fn to_memory(&self) -> Result<Self> {
         // The copy keeps the backward edges this database keeps (10b), and
         // its history retention, with the history its sections hold.
         let mut config = Config::in_memory()
+            .with_graph_model(self.config.graph_model())
             .with_history_retention(self.transaction_manager.history_retention());
         if self
             .root_store()
@@ -3364,5 +3381,103 @@ mod tests {
                 assert_refused(&data[..data.len() / 2], "half a snapshot");
             }
         }
+    }
+
+    #[test]
+    #[cfg(feature = "wal")]
+    fn save_in_memory_reopens_with_wal_enabled_and_defaults() {
+        use crate::{Config, GraphModel};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Default in-memory LPG database saved to disk reopens with WAL on,
+        // and non-graph-model in-memory settings stay at persistent defaults.
+        let lpg_path = dir.path().join("saved-lpg.grafeo");
+        let lpg_db =
+            GrafeoDB::with_config(Config::in_memory().with_memory_limit(128 * 1024 * 1024))
+                .unwrap();
+        assert!(!lpg_db.config().wal_enabled());
+        assert!(lpg_db.wal().is_none());
+        lpg_db.save(&lpg_path).unwrap();
+
+        let reopened_lpg = GrafeoDB::open(&lpg_path).unwrap();
+        assert_eq!(reopened_lpg.graph_model(), GraphModel::Lpg);
+        assert!(
+            reopened_lpg.config().wal_enabled(),
+            "saved in-memory database must reopen with WAL enabled"
+        );
+        assert!(
+            reopened_lpg.wal().is_some(),
+            "saved in-memory database must open a live WAL"
+        );
+        assert!(
+            reopened_lpg.config().explicit_memory_limit().is_none(),
+            "in-memory settings other than graph_model must remain at defaults"
+        );
+        reopened_lpg.close().unwrap();
+
+        // In-memory RDF database saved to disk reopens with both GraphModel::Rdf and WAL on.
+        #[cfg(feature = "triple-store")]
+        {
+            let rdf_path = dir.path().join("saved-rdf.grafeo");
+            let rdf_db = GrafeoDB::with_config(
+                Config::in_memory()
+                    .with_graph_model(GraphModel::Rdf)
+                    .with_memory_limit(128 * 1024 * 1024),
+            )
+            .unwrap();
+            assert!(!rdf_db.config().wal_enabled());
+            rdf_db.save(&rdf_path).unwrap();
+
+            let reopened_rdf = GrafeoDB::open(&rdf_path).unwrap();
+            assert_eq!(reopened_rdf.graph_model(), GraphModel::Rdf);
+            assert!(
+                reopened_rdf.config().wal_enabled(),
+                "saved in-memory RDF database must reopen with WAL enabled"
+            );
+            assert!(
+                reopened_rdf.wal().is_some(),
+                "saved in-memory RDF database must open a live WAL"
+            );
+            assert!(
+                reopened_rdf.config().explicit_memory_limit().is_none(),
+                "in-memory RDF settings other than graph_model must remain at defaults"
+            );
+            reopened_rdf.close().unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "wal", feature = "triple-store"))]
+    fn save_in_memory_rdf_preserves_graph_model_under_concurrent_saves() {
+        use crate::{Config, GraphModel};
+        use std::sync::Arc;
+
+        let config = Config::in_memory().with_graph_model(GraphModel::Rdf);
+        let db = Arc::new(GrafeoDB::with_config(config).unwrap());
+        assert_eq!(db.graph_model(), GraphModel::Rdf);
+        assert!(db.live().unwrap().catalog.stored_config().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|idx| {
+                let db = Arc::clone(&db);
+                let path = dir.path().join(format!("rdf-concurrent-{idx}.grafeo"));
+                std::thread::spawn(move || {
+                    db.save(&path).unwrap();
+                    let reopened = GrafeoDB::open_in_memory(&path).unwrap();
+                    assert_eq!(
+                        reopened.graph_model(),
+                        GraphModel::Rdf,
+                        "reopened image {idx} must preserve GraphModel::Rdf"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        // The live in-memory catalog must never have been mutated by save().
+        assert!(db.live().unwrap().catalog.stored_config().is_none());
     }
 }

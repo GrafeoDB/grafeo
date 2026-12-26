@@ -9,6 +9,7 @@ on:
       - 'docs-snippets/**'
       - 'CHANGELOG.md'
       - 'zensical.toml'
+      - 'overrides/**'
       - 'scripts/docs_extras.py'
       - '.github/workflows/docs.yml'
   pull_request:
@@ -19,6 +20,7 @@ on:
       - 'docs-snippets/**'
       - 'CHANGELOG.md'
       - 'zensical.toml'
+      - 'overrides/**'
       - 'scripts/docs_extras.py'
   workflow_dispatch:
 

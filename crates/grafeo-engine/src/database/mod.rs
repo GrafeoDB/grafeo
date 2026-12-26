@@ -3449,6 +3449,7 @@ impl Open {
             wal_retention: Arc::clone(&self.wal_retention),
             #[cfg(feature = "grafeo-file")]
             compacts: false,
+            fallback_stored_config: None,
         })
     }
 

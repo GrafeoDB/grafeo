@@ -33,7 +33,7 @@ mod scanned_labels;
 mod top_k_projection;
 mod turn_cost;
 pub(crate) use closing_hops::without_check;
-pub(crate) use cycles::{close_cycles, plan_names};
+pub(crate) use cycles::{close_cycles, plan_names_starting_with};
 pub mod join_order;
 
 pub use cardinality::{
@@ -454,12 +454,13 @@ impl Optimizer {
         // A plan that follows no edge has no cycle and nothing for the hop passes.
         let follows_edges = any_operator(&root, &|op| matches!(op, LogicalOperator::Expand(_)));
         // Correctness first: a pattern through a node or edge that was bound
-        // before must be checked.
-        let (mut root, names) = if follows_edges {
-            cycles::close_cycles_naming(root)
-        } else {
-            (root, cycles::FreshNames::none())
-        };
+        // before must be checked, and so must one that both sides of a join bind.
+        let (mut root, names) =
+            if follows_edges || any_operator(&root, &|op| matches!(op, LogicalOperator::Join(_))) {
+                cycles::close_cycles_naming(root)
+            } else {
+                (root, cycles::FreshNames::none())
+            };
 
         // Only a plan whose written checks may hold a comparison back gets guards.
         #[cfg(feature = "sql-pgq")]
@@ -529,6 +530,10 @@ impl Optimizer {
             root = kinds_guards::drop_idle_guards(root);
         }
 
+        // Last, as the passes above move what a write reads.
+        let no_rows_first =
+            super::planner::lpg::after_write::writes_without_their_rows_first(&root);
+
         Ok(LogicalPlan {
             root,
             explain: plan.explain,
@@ -538,6 +543,7 @@ impl Optimizer {
             result_kind: plan.result_kind,
             count_clauses: plan.count_clauses,
             warnings: plan.warnings,
+            no_rows_first,
         })
     }
 

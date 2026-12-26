@@ -54,3 +54,20 @@ GN11|cypher e73ab62d29 Cypher's LOAD CSV keeps the clauses before it: their writ
 GN13|cypher ee2e439430 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
 GN15|cypher 8202a15d29 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
 GN16|cypher 8133434ea5 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GD2|gql db0d3a3158 A SET reads every row before it writes one, so all 5,000 rows give the old age; 0.6.4 gave the new one from row 2,049 on.
+GD3|gql face81c547 The rows before a CALL that writes are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
+GD6|cypher 117873c68e The WHERE before a SET sees the graph as it was, so it keeps all 5,000 rows; 0.6.4 dropped those from row 2,049 on.
+GD7|cypher face81c547 The rows before a MERGE that sets a property are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
+GD8|cypher c34c8cd917 The rows before a FOREACH that writes are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
+GW1|gql 7c550fcd01 An EXISTS whose pattern ends at a node of the row looks for that node; 0.6.4 matched any node there once the EXISTS read another name of the row.
+GW2|gql 5793a1adb6 A NOT EXISTS whose pattern ends at a node of the row looks for that node; 0.6.4 matched any node there and dropped rows.
+GW3|gql 7c550fcd01 As GW1, with the EXISTS beside another condition in an OR.
+GW5|gql 9bf80de342 The second pattern of an EXISTS ends at a node of the row and looks for that node; 0.6.4 matched any node there.
+GW6|cypher b11a0c9a1c The second pattern of a COUNT subquery ends at a node of the row and looks for that node; 0.6.4 counted the matches of any node.
+GW6|gql b11a0c9a1c The second pattern of a COUNT subquery ends at a node of the row and looks for that node; 0.6.4 counted the matches of any node.
+GW7|cypher 3cf4c03354 As GW6, with the count returned: each person gets their own count; 0.6.4 gave the count over all.
+GW7|gql 3cf4c03354 As GW6, with the count returned: each person gets their own count; 0.6.4 gave the count over all.
+GW15|gql dd9aa4a57a What the SETs of the cases before it left: a on the item with a match, b on the two without one; 0.6.4 set a on all three and b on none.
+GW17|gql 6cacf0590b What the DELETE of the case before it left: only the item with a match goes; 0.6.4 deleted all three.
+GW25|cypher dd9aa4a57a What the SETs of the cases before it left: b on the two items without a match, whose COUNT is 0; 0.6.4 counted the matches of any item and set it on none.
+GW27|cypher 6cacf0590b What the DELETE of the case before it left: only the item with a match goes; 0.6.4 deleted all three.

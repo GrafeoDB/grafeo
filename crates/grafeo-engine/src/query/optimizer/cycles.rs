@@ -1,12 +1,13 @@
-//! Patterns that come back to a node or an edge their input already binds.
+//! Patterns that come back to a node or an edge their input already binds, and joins of two
+//! sides that bind the same one.
 
 use std::collections::HashSet;
 
 use grafeo_common::collections::GrafeoSet;
 
 use crate::query::plan::{
-    BinaryOp, CreateElement, FilterOp, LogicalExpression, LogicalOperator, NodeScanOp, UnaryOp,
-    always_bound,
+    BinaryOp, CreateElement, FilterOp, JoinCondition, JoinOp, JoinType, LogicalExpression,
+    LogicalOperator, NodeScanOp, UnaryOp, always_bound,
 };
 
 /// Rewrites every expand that binds a variable its input already binds: a
@@ -15,7 +16,8 @@ use crate::query::plan::{
 /// `MATCH ()-[r]->() MATCH (x)-[r]->(y)`. The expand binds a fresh variable
 /// instead, under a filter that it is the same node or edge. Binding the
 /// variable itself again would return every path of that shape instead of
-/// the ones through the bound node or edge.
+/// the ones through the bound node or edge. A join compares each name both its
+/// sides bind (see [`compare_shared_names`]).
 pub(crate) fn close_cycles(op: LogicalOperator) -> LogicalOperator {
     let mut fresh = FreshNames::for_plan(&op);
     close(op, &mut fresh, None)
@@ -91,9 +93,13 @@ fn close(
         apply.subplan = Box::new(close(*apply.subplan, fresh, outer.as_ref()));
         return LogicalOperator::Apply(apply);
     }
-    let op = op.map_children(|child| close(child, fresh, imports));
-    let LogicalOperator::Expand(mut expand) = op else {
-        return op;
+    let mut expand = match op.map_children(|child| close(child, fresh, imports)) {
+        LogicalOperator::Expand(expand) => expand,
+        LogicalOperator::Join(mut join) => {
+            compare_shared_names(&mut join, imports);
+            return LogicalOperator::Join(join);
+        }
+        other => return other,
     };
     let Some(bound) = expand.input.bound_variables(imports) else {
         return LogicalOperator::Expand(expand);
@@ -162,6 +168,45 @@ fn close(
     })
 }
 
+/// Gives an inner or cross join a condition for each name both sides bind that has none.
+/// The translator writes one for the names two patterns share, but does not know the row a
+/// subquery starts from: in `COUNT { MATCH (u)-->(t), (t)-->(i) }` the row's `i` comes in
+/// with the first pattern, and the second one binds it again.
+///
+/// Not inlined: [`close`] calls itself once per level of the plan.
+#[inline(never)]
+fn compare_shared_names(join: &mut JoinOp, imports: Option<&HashSet<String>>) {
+    if !matches!(join.join_type, JoinType::Inner | JoinType::Cross) {
+        return;
+    }
+    let (Some(left), Some(right)) = (
+        join.left.bound_variables(imports),
+        join.right.bound_variables(imports),
+    ) else {
+        return;
+    };
+    let compared = |name: &String| {
+        join.conditions.iter().any(|condition| {
+            matches!(&condition.left, LogicalExpression::Variable(left) if left == name)
+        })
+    };
+    let mut shared: Vec<String> = left
+        .intersection(&right)
+        .filter(|name| !compared(name))
+        .cloned()
+        .collect();
+    if shared.is_empty() {
+        return;
+    }
+    shared.sort();
+    join.join_type = JoinType::Inner;
+    join.conditions
+        .extend(shared.into_iter().map(|name| JoinCondition {
+            left: LogicalExpression::Variable(name.clone()),
+            right: LogicalExpression::Variable(name),
+        }));
+}
+
 /// The node scan that `op` runs, below expands and filters only; it runs once per row of
 /// its input, if it has one. Pushdown moves a filter on the input's columns into that input
 /// (see `bound_columns`).
@@ -185,7 +230,16 @@ pub(super) fn same(fresh: &str, bound: String) -> LogicalExpression {
 }
 
 /// Adds every name that `op` or an operator below it binds.
-pub(crate) fn plan_names(op: &LogicalOperator, names: &mut GrafeoSet<String>) {
+fn plan_names(op: &LogicalOperator, names: &mut GrafeoSet<String>) {
+    plan_names_starting_with(op, "", names);
+}
+
+/// Adds the names that `op` or an operator below it binds and that start with `prefix`.
+pub(crate) fn plan_names_starting_with(
+    op: &LogicalOperator,
+    prefix: &str,
+    names: &mut GrafeoSet<String>,
+) {
     let bound: Vec<&String> = match op {
         LogicalOperator::NodeScan(scan) => vec![&scan.variable],
         LogicalOperator::EdgeScan(scan) => vec![&scan.variable],
@@ -270,8 +324,9 @@ pub(crate) fn plan_names(op: &LogicalOperator, names: &mut GrafeoSet<String>) {
         LogicalOperator::LoadData(load) => vec![&load.variable],
         _ => Vec::new(),
     };
-    names.extend(bound.into_iter().cloned());
+    let taken = bound.into_iter().filter(|name| name.starts_with(prefix));
+    names.extend(taken.cloned());
     for child in op.children() {
-        plan_names(child, names);
+        plan_names_starting_with(child, prefix, names);
     }
 }

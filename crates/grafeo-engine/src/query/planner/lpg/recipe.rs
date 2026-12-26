@@ -43,7 +43,7 @@ pub(crate) const COVERED: [&str; 10] = [
 ];
 
 /// A prepared plan's recipe: what the physical planner builds for each operator, and the
-/// plan's variable names, which the column names it makes up must skip.
+/// plan's variable names that the column names it makes up must skip.
 #[derive(Debug)]
 pub(crate) struct Recipe {
     root: Step,
@@ -325,14 +325,12 @@ pub(crate) fn recipe_of(
         return Err(Uncovered { kind: "PlanGraph" });
     }
     let root = step_of(&plan.root, inputs)?;
-    let mut names = GrafeoSet::default();
-    crate::query::optimizer::plan_names(&plan.root, &mut names);
     let mut parameters = Vec::new();
     let mut counts = Vec::new();
     parameters_of(&plan.root, plan.count_clauses, &mut parameters, &mut counts)?;
     Ok(Recipe {
         root,
-        names,
+        names: super::edge_names_of(&plan.root),
         parameters,
         counts,
         inputs,
@@ -588,7 +586,10 @@ impl Recipe {
             self.inputs,
             "a recipe opened by a planner that reads other route inputs than it was made with"
         );
-        planner.plan_names.borrow_mut().clone_from(&self.names);
+        planner
+            .taken_edge_names
+            .borrow_mut()
+            .clone_from(&self.names);
         planner.warnings().raise_all(plan.warnings);
         let Some((operator, columns)) = open_step(&self.root, &plan.root, plan.count_clauses, ctx)?
         else {

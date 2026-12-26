@@ -546,6 +546,56 @@ fn a_hub_deleted_with_its_relationships_reads_them_a_bounded_number_of_times() {
     }
 }
 
+/// A write that adds nodes its own lookup reads does work in line with its rows: four times the
+/// rows are at most five times the work. The looked-up property has an index: without one every
+/// row scans the label, whatever the statement does with the node.
+#[cfg(all(grafeo_work_counters, feature = "cypher"))]
+#[test]
+fn a_write_of_the_nodes_its_lookup_reads_works_in_line_with_its_rows() {
+    use grafeo_common::work::{Work, take};
+    let work = |language: &str, write: &str, rows: u64| {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(&format!(
+            "UNWIND range(1, {rows}) AS i INSERT (:W {{i: i, v: 1}})"
+        ))
+        .unwrap();
+        db.create_property_index("i").unwrap();
+        let query = format!("UNWIND range(1, ROWS) AS i MATCH (n:W {{i: i}}) {write}")
+            .replace("ROWS", &rows.to_string());
+        let _ = take();
+        match language {
+            "gql" => db.execute(&query),
+            _ => db.execute_cypher(&query),
+        }
+        .unwrap_or_else(|error| panic!("{language}: {query}: {error}"));
+        let work = take();
+        let nodes = db.execute("MATCH (n:W) RETURN count(n)").unwrap().rows()[0][0].clone();
+        assert_eq!(
+            nodes,
+            Value::Int64(i64::try_from(2 * rows).unwrap()),
+            "{language}: {query}"
+        );
+        Work::ALL.iter().map(|class| work.get(*class)).sum::<u64>()
+    };
+    for (language, write) in [
+        ("gql", "MERGE (:W {i: i + ROWS})"),
+        ("cypher", "MERGE (:W {i: i + ROWS})"),
+        ("gql", "MERGE (n)-[:R]->(:W {i: i + ROWS})"),
+        ("cypher", "MERGE (n)-[:R]->(:W {i: i + ROWS})"),
+        ("gql", "INSERT (:W {i: i + ROWS})"),
+        ("cypher", "CREATE (:W {i: i + ROWS})"),
+        ("gql", "CALL (i) { INSERT (:W {i: i + ROWS}) }"),
+        ("cypher", "FOREACH (x IN [i] | CREATE (:W {i: x + ROWS}))"),
+    ] {
+        let (few, many) = (work(language, write, 500), work(language, write, 2_000));
+        assert!(few > 500, "{language}: {write}: {few} counted");
+        assert!(
+            many <= 5 * few,
+            "{language}: {write}: {few} for 500 rows, {many} for 2,000"
+        );
+    }
+}
+
 /// The reclamation of a hub's deleted relationships reads the hub's list once, not once per
 /// relationship (each read walked the whole list, so the reclamation cost the square of the
 /// degree): one read for the hub and one for each other end.

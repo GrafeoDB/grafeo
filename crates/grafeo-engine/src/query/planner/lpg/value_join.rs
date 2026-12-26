@@ -98,7 +98,7 @@ impl<'a> StatementScope<'a> {
 /// wrote while it runs: a `MERGE`, a subquery that writes (`CALL`,
 /// `FOREACH`), and any write but the ones that read their whole input before
 /// their first row and then write row by row (`CREATE`, `SET`, `REMOVE`,
-/// `DELETE` and the label changes, see `read_before_writing`). Above those,
+/// `DELETE` and the label changes, see `reads_its_rows_first`). Above those,
 /// every row a join below gives is read before anything is written, so the
 /// join may key its rows once (see [`value_join`]).
 pub(crate) fn writes_per_row(op: &LogicalOperator) -> bool {

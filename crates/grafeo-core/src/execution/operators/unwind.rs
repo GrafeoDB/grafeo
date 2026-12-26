@@ -387,7 +387,12 @@ impl Operator for UnwindOperator {
                 if any {
                     types[element_col_idx] = LogicalType::Any;
                 }
-                (DataChunkBuilder::new(&types), any)
+                let builder = if self.rows_per_chunk == RowsPerChunk::One {
+                    DataChunkBuilder::with_capacity(&types, 1)
+                } else {
+                    DataChunkBuilder::new(&types)
+                };
+                (builder, any)
             });
             self.push_row(builder, element);
             if self.rows_per_chunk == RowsPerChunk::One || builder.is_full() {

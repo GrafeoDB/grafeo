@@ -6,9 +6,11 @@ use grafeo_common::types::Value;
 
 use super::{DataChunk, Operator, OperatorResult};
 use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::packer::ChunkPacker;
 
 /// Reads its whole input before it returns the first chunk, then returns the
-/// input's chunks unchanged, in order.
+/// input's rows in order, those of sparse chunks together (see
+/// [`ChunkPacker`]).
 ///
 /// Placed above a writing input, it lets what reads the store above it see
 /// all of what the input writes, as clause-at-a-time semantics ask: in
@@ -18,7 +20,7 @@ use crate::execution::chunk::DataChunkBuilder;
 /// wrote.
 pub struct EagerOperator {
     input: Box<dyn Operator>,
-    /// The input's chunks, once it is read.
+    /// The input's rows, once it is read.
     chunks: Option<VecDeque<DataChunk>>,
     /// What it holds under the statement's memory, captured at construction
     /// (see [`capture`](crate::execution::memory::capture)); it counts nothing
@@ -53,8 +55,8 @@ impl Operator for EagerOperator {
     fn next(&mut self) -> OperatorResult {
         if self.chunks.is_none() {
             let mut chunks = VecDeque::new();
-            while let Some(chunk) = self.input.next()? {
-                crate::execution::deadline::check()?;
+            let mut packer = ChunkPacker::default();
+            while let Some(chunk) = packer.next(self.input.as_mut())? {
                 // Each chunk it keeps, against the statement's memory.
                 self.memory
                     .add_with(|| crate::execution::memory::chunk_bytes(&chunk))?;

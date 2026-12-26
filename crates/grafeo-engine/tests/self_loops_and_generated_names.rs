@@ -142,3 +142,46 @@ fn a_variable_named_like_an_anonymous_edge_keeps_its_node() {
         );
     }
 }
+
+/// So it does in a statement with parameters, on its first call and from its cached plan, and in
+/// a `MERGE` of an edge, whose plan has anonymous edges of its own.
+#[test]
+fn a_variable_named_like_an_anonymous_edge_keeps_its_node_in_a_prepared_statement() {
+    let db = self_loop();
+    let call = |language: &str, query: &str, name: &str| {
+        let params = std::collections::HashMap::from([("name".to_string(), Value::from(name))]);
+        db.execute_language(query, language, Some(params))
+            .unwrap_or_else(|e| panic!("{language} `{query}`: {e}"))
+            .rows()
+            .to_vec()
+    };
+    for language in ["gql", "cypher"] {
+        let hop = "MATCH (_anon_edge_0:Person)-[]->(b:Person) WHERE _anon_edge_0.name = $name \
+                   RETURN _anon_edge_0.name AS n, b.name AS b ORDER BY b";
+        assert_eq!(
+            call(language, hop, "Gus"),
+            [[Value::from("Gus"), Value::from("Alix")]],
+            "{language}: the first call"
+        );
+        assert_eq!(
+            call(language, hop, "Mia"),
+            [
+                [Value::from("Mia"), Value::from("Gus")],
+                [Value::from("Mia"), Value::from("Mia")]
+            ],
+            "{language}: from the cached plan"
+        );
+    }
+    let merge = "MATCH (_anon_edge_0:Person {name: $name}), (_anon_edge_1:Person {name: 'Alix'}) \
+                 MERGE (_anon_edge_0)-[:KNOWS]->(_anon_edge_1) \
+                 RETURN _anon_edge_0.name AS a, _anon_edge_1.name AS b";
+    for name in ["Gus", "Mia", "Mia"] {
+        assert_eq!(
+            call("cypher", merge, name),
+            [[Value::from(name), Value::from("Alix")]],
+            "{name}"
+        );
+    }
+    let edges = "MATCH ()-[r:KNOWS]->() RETURN count(r) AS c";
+    assert_eq!(rows(&db, "gql", edges), [[Value::Int64(4)]], "one edge new");
+}

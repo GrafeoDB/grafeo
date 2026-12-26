@@ -76,7 +76,7 @@ impl super::Planner {
         claim: Option<&PatternClaim>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let input = match input {
-            Some(input) => Some(self.plan_write_input(input)?),
+            Some(input) => Some(self.plan_write_input(input, Vec::new())?),
             None => None,
         };
         self.build_creation(input, elements, claim)
@@ -203,7 +203,10 @@ impl super::Planner {
         let (input_op, columns) = if at_the_end {
             self.plan_operator(&delete.input)?
         } else {
-            self.plan_write_input_with(&delete.input, self.eager_step())?
+            self.plan_write_input(
+                &delete.input,
+                delete.variables.iter().map(String::as_str).collect(),
+            )?
         };
         let deleted = delete
             .variables
@@ -639,7 +642,12 @@ impl super::Planner {
             (None, Vec::new())
         } else {
             let (op, cols) = self.plan_operator(&merge.input)?;
-            (Some(read_first_after_a_write(op, &merge.input)), cols)
+            let first =
+                self.reads_rows_first(|| super::after_write::merge_reads_its_rows_first(merge));
+            (
+                Some(self.read_before_merging(op, &merge.input, first)),
+                cols,
+            )
         };
 
         // Match properties cannot reference the MERGE variable (ISO §15.5).
@@ -722,7 +730,9 @@ impl super::Planner {
         merge_rel: &MergeRelationshipOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, mut columns) = self.plan_operator(&merge_rel.input)?;
-        let input_op = read_first_after_a_write(input_op, &merge_rel.input);
+        let first = self
+            .reads_rows_first(|| super::after_write::edge_merge_reads_its_rows_first(merge_rel));
+        let input_op = self.read_before_merging(input_op, &merge_rel.input, first);
 
         // Find source and target node columns
         let source_column = columns
@@ -1372,7 +1382,8 @@ impl super::Planner {
         &self,
         add_label: &AddLabelOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&add_label.input)?;
+        let (input_op, columns) =
+            self.plan_write_input(&add_label.input, vec![&add_label.variable])?;
 
         // Find the node column
         let node_column = columns
@@ -1407,7 +1418,8 @@ impl super::Planner {
         &self,
         remove_label: &RemoveLabelOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&remove_label.input)?;
+        let (input_op, columns) =
+            self.plan_write_input(&remove_label.input, vec![&remove_label.variable])?;
 
         // Find the node column
         let node_column = columns
@@ -1442,7 +1454,8 @@ impl super::Planner {
         &self,
         set_prop: &SetPropertyOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&set_prop.input)?;
+        let (input_op, columns) =
+            self.plan_write_input(&set_prop.input, vec![&set_prop.variable])?;
 
         // Find the entity column (node or edge variable)
         let entity_column = columns
@@ -1890,74 +1903,77 @@ impl super::Planner {
         }
     }
 
-    /// Plans `input`, the input of a write (a `CREATE`, `SET`, `REMOVE`,
-    /// `DELETE` or label change), read whole before the write's first row
-    /// when it is not one pass (see [`read_before_writing`]), then given to
-    /// the write one row at a time: the rows of a statement apply one after
-    /// the other, so each row's values (`SET p.n = coalesce(p.n, 0) + x`,
-    /// computed in a projection above this input) and each write of a chain
-    /// (`SET n.b = n.a, n.a = x` plans two) see what the rows before it
-    /// wrote. Everything below runs in full chunks. The input of a write
-    /// that is itself a write already comes one row at a time.
+    /// The planned input `op` of a `MERGE`, read whole before its first row
+    /// when a later row could read what the `MERGE` wrote (`first`, see
+    /// [`reads_its_rows_first`](super::after_write::reads_its_rows_first)), or
+    /// when it still writes itself (see [`read_first_after_a_write`]).
+    fn read_before_merging(
+        &self,
+        op: Box<dyn Operator>,
+        input: &LogicalOperator,
+        first: bool,
+    ) -> Box<dyn Operator> {
+        if first {
+            self.read_whole(op)
+        } else {
+            read_first_after_a_write(op, input)
+        }
+    }
+
+    /// Whether a write takes its rows only once they are all read: what `asked`
+    /// says, which is not asked where the optimizer found that no write of the
+    /// plan does (see
+    /// [`no_rows_first`](crate::query::plan::LogicalPlan::no_rows_first)).
+    pub(super) fn reads_rows_first(&self, asked: impl FnOnce() -> bool) -> bool {
+        if self.no_rows_first.get() {
+            debug_assert!(!asked(), "a write of the plan needs its rows first");
+            return false;
+        }
+        asked()
+    }
+
+    /// `op`, read whole before its first row comes out (see
+    /// [`eager_step`](Self::eager_step)).
+    pub(super) fn read_whole(&self, op: Box<dyn Operator>) -> Box<dyn Operator> {
+        Box::new(self.eager_step()(op))
+    }
+
+    /// Plans `input`, the input of a write (a `CREATE`, or a `SET`, `REMOVE`,
+    /// `DELETE` or label change of the variables `changed`), read whole before
+    /// the write's first row when a later row could read what the write did
+    /// (see [`reads_its_rows_first`](super::after_write::reads_its_rows_first):
+    /// a join, an expand or a lookup per row would match the changed rows again
+    /// or not at all, #677, and a property read above an `UNWIND` would have
+    /// the new value), then given to the write one row at a time: the rows of a
+    /// statement apply one after the other, so each row's values (`SET p.n =
+    /// coalesce(p.n, 0) + x`, computed in a projection above this input) and
+    /// each write of a chain (`SET n.b = n.a, n.a = x` plans two) see what the
+    /// rows before it wrote. Everything below runs in full chunks. An `input`
+    /// that is itself such a write is planned as it is: its rows come one at a
+    /// time already, and nothing may come between the two writes, so where one
+    /// of the chain needs its rows first, the lowest reads them. The top write
+    /// decides that for the chain and leaves the answer in `chain_rows_first`.
     fn plan_write_input(
         &self,
         input: &LogicalOperator,
+        changed: Vec<&str>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        self.plan_write_input_with(input, EagerOperator::new)
-    }
-
-    /// Plans `input` as [`plan_write_input`](Self::plan_write_input) does,
-    /// reading it whole with the step `eager` builds: a delete's passes the
-    /// memory limit ([`EagerOperator::forced`]).
-    fn plan_write_input_with(
-        &self,
-        input: &LogicalOperator,
-        eager: fn(Box<dyn Operator>) -> EagerOperator,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let first = self.chain_rows_first.take().unwrap_or_else(|| {
+            self.reads_rows_first(|| super::after_write::chain_reads_its_rows_first(changed, input))
+        });
+        if super::after_write::writes_row_by_row(input) {
+            self.chain_rows_first.set(Some(first));
+            let planned = self.plan_operator(input);
+            // A CREATE that starts the statement has no input to take it for.
+            self.chain_rows_first.set(None);
+            return planned;
+        }
         let (op, columns) = self.plan_operator(input)?;
-        let op = read_before_writing(op, input, eager);
-        Ok(if writes_row_by_row(input) {
-            (op, columns)
-        } else {
-            (
-                Box::new(grafeo_core::execution::operators::OneRowAtATimeOperator::new(op)),
-                columns,
-            )
-        })
-    }
-}
-
-/// Whether `op` is a write that resolves and writes its rows one at a time
-/// from a whole input: the ones [`Planner::plan_write_input`] plans.
-fn writes_row_by_row(op: &LogicalOperator) -> bool {
-    match op {
-        LogicalOperator::CreateNode(_)
-        | LogicalOperator::CreateEdge(_)
-        | LogicalOperator::Create(_)
-        | LogicalOperator::SetProperty(_)
-        | LogicalOperator::AddLabel(_)
-        | LogicalOperator::RemoveLabel(_) => true,
-        LogicalOperator::Delete(delete) => !super::after_write::deletes_at_the_end(delete),
-        _ => false,
-    }
-}
-
-/// The planned input `op` of a write (a `CREATE`, `SET`, `REMOVE` or
-/// `DELETE`), read whole before the write's first row unless its plan
-/// `input` reads the store in one pass (see
-/// [`read_in_one_pass`](super::after_write::read_in_one_pass)): a join, an
-/// expand or a lookup per row would otherwise see the rows the write
-/// already changed, created or deleted, and match them again or not at all
-/// (#677). The step `eager` builds reads it whole.
-fn read_before_writing(
-    op: Box<dyn Operator>,
-    input: &LogicalOperator,
-    eager: fn(Box<dyn Operator>) -> EagerOperator,
-) -> Box<dyn Operator> {
-    if super::after_write::read_in_one_pass(input) {
-        op
-    } else {
-        Box::new(eager(op))
+        let op = if first { self.read_whole(op) } else { op };
+        Ok((
+            Box::new(grafeo_core::execution::operators::OneRowAtATimeOperator::new(op)),
+            columns,
+        ))
     }
 }
 

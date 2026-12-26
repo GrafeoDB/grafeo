@@ -198,6 +198,12 @@ pub struct LogicalPlan {
     /// The warnings translation found (a deprecated literal): every run of
     /// the plan, a cached one too, reports them.
     pub warnings: grafeo_common::utils::warning::WarningSet,
+    /// Whether the optimizer found that no write of this plan needs its rows
+    /// read first (see `planner::lpg::after_write`), so that no run of the plan
+    /// looks again. `false` says that one does, or that nobody looked: the
+    /// planner then decides for each write. It follows from the plan alone, so
+    /// it holds as long as the plan does.
+    pub(crate) no_rows_first: bool,
 }
 
 impl LogicalPlan {
@@ -212,6 +218,7 @@ impl LogicalPlan {
             result_kind: crate::database::ResultKind::Rows,
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
+            no_rows_first: false,
         }
     }
 
@@ -226,6 +233,7 @@ impl LogicalPlan {
             result_kind: crate::database::ResultKind::Rows,
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
+            no_rows_first: false,
         }
     }
 
@@ -264,6 +272,7 @@ impl LogicalPlan {
             result_kind: crate::database::ResultKind::Rows,
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
+            no_rows_first: false,
         }
     }
 }
@@ -919,60 +928,77 @@ impl LogicalOperator {
     /// plan tree in post-order, matching operators to profiling entries.
     #[must_use]
     pub fn children(&self) -> Vec<&LogicalOperator> {
+        match self.inputs() {
+            (Some(only), None, _) => vec![only],
+            (Some(first), Some(second), _) => vec![first, second],
+            (None, _, list) => list.iter().collect(),
+        }
+    }
+
+    /// The operators [`Self::children`] lists, one by one, for a walk that runs
+    /// each time a statement is planned.
+    pub(crate) fn each_child(&self) -> impl Iterator<Item = &LogicalOperator> {
+        let (first, second, rest) = self.inputs();
+        first.into_iter().chain(second).chain(rest)
+    }
+
+    /// The child operators: the one or two an operator names, or its list.
+    #[inline]
+    fn inputs(&self) -> (Option<&Self>, Option<&Self>, &[Self]) {
         match self {
             // Optional single input
-            Self::NodeScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::EdgeScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::TripleScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::VectorScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::CreateNode(op) => op.input.as_deref().into_iter().collect(),
-            Self::Create(op) => op.input.as_deref().into_iter().collect(),
-            Self::InsertTriple(op) => op.input.as_deref().into_iter().collect(),
-            Self::DeleteTriple(op) => op.input.as_deref().into_iter().collect(),
+            Self::NodeScan(op) => (op.input.as_deref(), None, &[]),
+            Self::EdgeScan(op) => (op.input.as_deref(), None, &[]),
+            Self::TripleScan(op) => (op.input.as_deref(), None, &[]),
+            Self::VectorScan(op) => (op.input.as_deref(), None, &[]),
+            Self::CreateNode(op) => (op.input.as_deref(), None, &[]),
+            Self::Create(op) => (op.input.as_deref(), None, &[]),
+            Self::InsertTriple(op) => (op.input.as_deref(), None, &[]),
+            Self::DeleteTriple(op) => (op.input.as_deref(), None, &[]),
 
             // Single required input
-            Self::Expand(op) => vec![&*op.input],
-            Self::Filter(op) => vec![&*op.input],
-            Self::Project(op) => vec![&*op.input],
-            Self::Aggregate(op) => vec![&*op.input],
-            Self::Limit(op) => vec![&*op.input],
-            Self::InNamedGraph(op) => vec![&*op.input],
-            Self::Skip(op) => vec![&*op.input],
-            Self::Sort(op) => vec![&*op.input],
-            Self::Distinct(op) => vec![&*op.input],
-            Self::Eager(op) => vec![&*op.input],
-            Self::Return(op) => vec![&*op.input],
-            Self::Unwind(op) => vec![&*op.input],
-            Self::Bind(op) => vec![&*op.input],
-            Self::Construct(op) => vec![&*op.input],
-            Self::MapCollect(op) => vec![&*op.input],
-            Self::ShortestPath(op) => vec![&*op.input],
-            Self::Merge(op) => vec![&*op.input],
-            Self::MergeRelationship(op) => vec![&*op.input],
-            Self::CreateEdge(op) => vec![&*op.input],
-            Self::Delete(op) => vec![&*op.input],
-            Self::SetProperty(op) => vec![&*op.input],
-            Self::AddLabel(op) => vec![&*op.input],
-            Self::RemoveLabel(op) => vec![&*op.input],
-            Self::HorizontalAggregate(op) => vec![&*op.input],
-            Self::VectorJoin(op) => vec![&*op.input],
-            Self::Modify(op) => vec![&*op.where_clause],
+            Self::Expand(op) => (Some(&*op.input), None, &[]),
+            Self::Filter(op) => (Some(&*op.input), None, &[]),
+            Self::Project(op) => (Some(&*op.input), None, &[]),
+            Self::Aggregate(op) => (Some(&*op.input), None, &[]),
+            Self::Limit(op) => (Some(&*op.input), None, &[]),
+            Self::InNamedGraph(op) => (Some(&*op.input), None, &[]),
+            Self::Skip(op) => (Some(&*op.input), None, &[]),
+            Self::Sort(op) => (Some(&*op.input), None, &[]),
+            Self::Distinct(op) => (Some(&*op.input), None, &[]),
+            Self::Eager(op) => (Some(&*op.input), None, &[]),
+            Self::Return(op) => (Some(&*op.input), None, &[]),
+            Self::Unwind(op) => (Some(&*op.input), None, &[]),
+            Self::Bind(op) => (Some(&*op.input), None, &[]),
+            Self::Construct(op) => (Some(&*op.input), None, &[]),
+            Self::MapCollect(op) => (Some(&*op.input), None, &[]),
+            Self::ShortestPath(op) => (Some(&*op.input), None, &[]),
+            Self::Merge(op) => (Some(&*op.input), None, &[]),
+            Self::MergeRelationship(op) => (Some(&*op.input), None, &[]),
+            Self::CreateEdge(op) => (Some(&*op.input), None, &[]),
+            Self::Delete(op) => (Some(&*op.input), None, &[]),
+            Self::SetProperty(op) => (Some(&*op.input), None, &[]),
+            Self::AddLabel(op) => (Some(&*op.input), None, &[]),
+            Self::RemoveLabel(op) => (Some(&*op.input), None, &[]),
+            Self::HorizontalAggregate(op) => (Some(&*op.input), None, &[]),
+            Self::VectorJoin(op) => (Some(&*op.input), None, &[]),
+            Self::Modify(op) => (Some(&*op.where_clause), None, &[]),
 
             // Two children (left + right)
-            Self::Join(op) => vec![&*op.left, &*op.right],
-            Self::LeftJoin(op) => vec![&*op.left, &*op.right],
-            Self::AntiJoin(op) => vec![&*op.left, &*op.right],
-            Self::MarkJoin(op) => vec![&*op.left, &*op.right],
-            Self::Except(op) => vec![&*op.left, &*op.right],
-            Self::Intersect(op) => vec![&*op.left, &*op.right],
-            Self::Otherwise(op) => vec![&*op.left, &*op.right],
+            Self::Join(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::LeftJoin(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::AntiJoin(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::MarkJoin(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::Except(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::Intersect(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::Otherwise(op) => (Some(&*op.left), Some(&*op.right), &[]),
 
             // Two children (input + subplan)
-            Self::Apply(op) => vec![&*op.input, &*op.subplan],
+            Self::Apply(op) => (Some(&*op.input), Some(&*op.subplan), &[]),
 
             // Vec children
-            Self::Union(op) => op.inputs.iter().collect(),
-            Self::MultiWayJoin(op) => op.inputs.iter().collect(),
+            Self::Union(op) => (None, None, &op.inputs),
+            Self::MultiWayJoin(op) => (None, None, &op.inputs),
 
             // Leaf operators
             Self::Empty
@@ -992,7 +1018,7 @@ impl LogicalOperator {
             | Self::CreatePropertyGraph(_)
             | Self::DropPropertyGraph(_)
             | Self::LoadData(_)
-            | Self::TextScan(_) => vec![],
+            | Self::TextScan(_) => (None, None, &[]),
         }
     }
 
@@ -1447,6 +1473,14 @@ pub(crate) fn has_subquery(expr: &LogicalExpression) -> bool {
     }
 }
 
+/// Adds `more` to `bound`, with room for all of it first: a set that grows on
+/// the way allocates by the random order of `more`, and Work per Query counts
+/// allocations.
+fn add_all(bound: &mut HashSet<String>, more: HashSet<String>) {
+    bound.reserve(more.len());
+    bound.extend(more);
+}
+
 impl LogicalOperator {
     /// The variables the rows of this operator hold, or `None` when they are
     /// not known here (a procedure without `YIELD`, a `RETURN *` of a
@@ -1529,12 +1563,12 @@ impl LogicalOperator {
             }
             Self::Join(join) => {
                 for side in join.passed_on() {
-                    bound.extend(side.bound_variables(imports)?);
+                    add_all(&mut bound, side.bound_variables(imports)?);
                 }
             }
             Self::LeftJoin(join) => {
                 bound = join.left.bound_variables(imports)?;
-                bound.extend(join.right.bound_variables(imports)?);
+                add_all(&mut bound, join.right.bound_variables(imports)?);
             }
             // A subquery starts from the variables it imports from the row it
             // runs for: the ones its `WITH` names, or all of them for `WITH *`.
@@ -1649,7 +1683,7 @@ impl LogicalOperator {
             }
             Self::MultiWayJoin(join) => {
                 for input in &join.inputs {
-                    bound.extend(input.bound_variables(imports)?);
+                    add_all(&mut bound, input.bound_variables(imports)?);
                 }
             }
             // The row an EXISTS runs for: its names are its columns.
@@ -1724,8 +1758,8 @@ impl LogicalOperator {
 }
 
 /// The text of an EXPLAIN plan, the expands the planner runs as a
-/// reachability search, and the clauses it reads after a write, which it
-/// marks.
+/// reachability search, the clauses it reads after a write and the writes it
+/// gives their rows once they are all read, which it marks.
 struct ExplainText<'a> {
     text: String,
     reachability: Vec<(
@@ -1733,6 +1767,7 @@ struct ExplainText<'a> {
         crate::query::planner::lpg::reachability::ReachabilityMode,
     )>,
     after_write: Vec<&'a LogicalOperator>,
+    rows_first: Vec<&'a LogicalOperator>,
 }
 
 impl fmt::Write for ExplainText<'_> {
@@ -1759,6 +1794,7 @@ impl LogicalOperator {
             text: String::new(),
             reachability,
             after_write: crate::query::planner::lpg::after_write::clauses_after_a_write(self),
+            rows_first: crate::query::planner::lpg::after_write::writes_with_their_rows_first(self),
         };
         self.fmt_tree(&mut output, 0);
         output.text
@@ -1768,9 +1804,13 @@ impl LogicalOperator {
         use std::fmt::Write;
 
         let indent = "  ".repeat(depth);
-        // A clause the planner reads after a write in the statement.
-        let after = if out.after_write.iter().any(|op| std::ptr::eq(*op, self)) {
+        // A clause the planner reads after a write in the statement, or a
+        // write whose rows it reads first.
+        let marked = |ops: &[&Self]| ops.iter().any(|op| std::ptr::eq(*op, self));
+        let after = if marked(&out.after_write) {
             format!(" {}", crate::query::planner::lpg::after_write::MARKER)
+        } else if marked(&out.rows_first) {
+            format!(" {}", crate::query::planner::lpg::after_write::ROWS_FIRST)
         } else {
             String::new()
         };
@@ -2022,7 +2062,7 @@ impl LogicalOperator {
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::Apply(op) => {
-                let _ = writeln!(out, "{indent}Apply");
+                let _ = writeln!(out, "{indent}Apply{after}");
                 op.input.fmt_tree(out, depth + 1);
                 op.subplan.fmt_tree(out, depth + 1);
             }
@@ -2142,7 +2182,7 @@ impl LogicalOperator {
                 let labels = op.labels.join(":");
                 let _ = writeln!(
                     out,
-                    "{indent}CreateNode ({var}:{labels})",
+                    "{indent}CreateNode ({var}:{labels}){after}",
                     var = op.variable
                 );
                 if let Some(input) = &op.input {
@@ -2153,7 +2193,7 @@ impl LogicalOperator {
                 let var = op.variable.as_deref().unwrap_or("?");
                 let _ = writeln!(
                     out,
-                    "{indent}CreateEdge ({from})-[{var}:{ty}]->({to})",
+                    "{indent}CreateEdge ({from})-[{var}:{ty}]->({to}){after}",
                     from = op.from_variable,
                     ty = op.edge_type,
                     to = op.to_variable
@@ -2161,13 +2201,13 @@ impl LogicalOperator {
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::Create(op) => {
-                let _ = writeln!(out, "{indent}Create {}", op.describe());
+                let _ = writeln!(out, "{indent}Create {}{after}", op.describe());
                 if let Some(input) = &op.input {
                     input.fmt_tree(out, depth + 1);
                 }
             }
             Self::Delete(op) => {
-                let _ = writeln!(out, "{indent}Delete ({})", op.variables.join(", "));
+                let _ = writeln!(out, "{indent}Delete ({}){after}", op.variables.join(", "));
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::SetProperty(op) => {
@@ -2178,21 +2218,25 @@ impl LogicalOperator {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{indent}SetProperty ({props})",
+                    "{indent}SetProperty ({props}){after}",
                     props = props.join(", ")
                 );
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::AddLabel(op) => {
                 let labels = op.labels.join(":");
-                let _ = writeln!(out, "{indent}AddLabel ({var}:{labels})", var = op.variable);
+                let _ = writeln!(
+                    out,
+                    "{indent}AddLabel ({var}:{labels}){after}",
+                    var = op.variable
+                );
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::RemoveLabel(op) => {
                 let labels = op.labels.join(":");
                 let _ = writeln!(
                     out,
-                    "{indent}RemoveLabel ({var}:{labels})",
+                    "{indent}RemoveLabel ({var}:{labels}){after}",
                     var = op.variable
                 );
                 op.input.fmt_tree(out, depth + 1);
@@ -6017,6 +6061,54 @@ mod tests {
     }
 
     // ==================== children() ====================
+
+    /// The names of a join take the same room each time: a set that grew by the
+    /// random order of the names both sides have would make the allocations of a
+    /// plan differ from run to run.
+    #[test]
+    fn the_bound_variables_of_a_join_take_the_same_room_each_time() {
+        let side = |names: std::ops::Range<usize>| {
+            LogicalOperator::ParameterScan(ParameterScanOp {
+                columns: names.map(|name| name.to_string()).collect(),
+            })
+        };
+        for (left, right, shared) in (1..9).flat_map(|left| {
+            (1..9).flat_map(move |right| (0..=left.min(right)).map(move |both| (left, right, both)))
+        }) {
+            let sides = || {
+                let first = left - shared;
+                [side(0..left), side(first..first + right)]
+            };
+            let [a, b] = sides().map(Box::new);
+            let inner = LogicalOperator::Join(JoinOp {
+                left: a,
+                right: b,
+                join_type: JoinType::Inner,
+                conditions: vec![],
+            });
+            let [a, b] = sides().map(Box::new);
+            let optional = LogicalOperator::LeftJoin(LeftJoinOp {
+                left: a,
+                right: b,
+                condition: None,
+            });
+            let many = LogicalOperator::MultiWayJoin(MultiWayJoinOp {
+                inputs: sides().into(),
+                conditions: vec![],
+                shared_variables: vec![],
+            });
+            for join in [inner, optional, many] {
+                let rooms = (0..50)
+                    .map(|_| {
+                        let bound = join.bound_variables(None).unwrap();
+                        assert_eq!(bound.len(), left + right - shared);
+                        bound.capacity()
+                    })
+                    .collect::<HashSet<_>>();
+                assert_eq!(rooms.len(), 1, "{left}, {right}, {shared}: {join:?}");
+            }
+        }
+    }
 
     #[test]
     fn children_of_leaf_operators() {

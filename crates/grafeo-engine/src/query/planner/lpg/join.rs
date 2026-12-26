@@ -33,15 +33,21 @@ impl super::Planner {
             _ => self.plan_beside(&left_columns, plan_right)?,
         };
 
-        // A loaded row has a name of its own (`GeneratedNames::with_loaded_rows`)
+        // One name is one element: a pattern that binds a name the other side has must meet
+        // it there (`close_cycles`), else a write after it changes what no match gave.
         debug_assert!(
-            ![&join.left, &join.right]
+            left_columns
                 .iter()
-                .any(|side| matches!(***side, LogicalOperator::LoadData(_)))
-                || !left_columns
-                    .iter()
-                    .any(|column| right_columns.contains(column)),
-            "a LOAD DATA gives a name its row has"
+                .filter(|column| right_columns.contains(column))
+                .all(|shared| {
+                    let is_it = |side: &LogicalExpression| {
+                        matches!(side, LogicalExpression::Variable(name) if name == shared)
+                    };
+                    join.conditions
+                        .iter()
+                        .any(|condition| is_it(&condition.left) && is_it(&condition.right))
+                }),
+            "a join of {left_columns:?} with {right_columns:?} does not compare each name both have"
         );
 
         // Full column list before deduplication (HashJoin produces all columns)
@@ -164,6 +170,19 @@ impl super::Planner {
             input_ops.push(op);
             input_columns.push(cols);
         }
+
+        debug_assert!(
+            input_columns.iter().enumerate().all(|(input, columns)| {
+                columns.iter().all(|name| {
+                    mwj.shared_variables.contains(name)
+                        || !input_columns[..input]
+                            .iter()
+                            .any(|other| other.contains(name))
+                })
+            }),
+            "a join of {input_columns:?} on {:?} does not compare each name two inputs have",
+            mwj.shared_variables
+        );
 
         // For each input, find the column indices of the shared variables (join keys)
         let mut join_key_indices: Vec<Vec<usize>> = Vec::with_capacity(mwj.inputs.len());
@@ -515,15 +534,27 @@ impl super::Planner {
     /// injects outer row values into the inner plan via [`ParameterState`].
     /// Below a write, the Apply reads its whole input before the subquery
     /// runs, so that the subquery sees what all the rows wrote (as a scan
-    /// after a write does, see `plan_node_scan`). A unit Apply (`FOREACH`,
-    /// see [`ApplyOp::unit`]) passes its input's rows on with their own
-    /// columns only.
+    /// after a write does, see `plan_node_scan`). So it does when a later row
+    /// could read what the subquery writes for an earlier one (see
+    /// [`reads_its_rows_first`](super::after_write::reads_its_rows_first)); the
+    /// subquery itself sees what it wrote for the rows before. A unit Apply
+    /// (`FOREACH`, see [`ApplyOp::unit`]) passes its input's rows on with their
+    /// own columns only.
     pub(super) fn plan_apply(&self, apply: &ApplyOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // A subquery that comes first runs once, on one empty row.
         let (outer_op, outer_columns) = self.plan_input(&apply.input)?;
         // An input a clause read whole already is not read again (see
         // `after_write`).
         let input_writes = super::after_write::writes_pending(&apply.input);
+        // A procedure that is not built in writes only in a statement that may.
+        let rows_first = self
+            .reads_rows_first(|| super::after_write::body_reads_its_rows_first(apply))
+            && (apply.subplan.has_mutations() || self.recording.is_some());
+        let outer_op = if rows_first {
+            self.read_whole(outer_op)
+        } else {
+            outer_op
+        };
         // After a write the subquery reads the store as the write left it.
         let after_a_write = super::after_write::subquery_runs_after_a_write(apply);
         let output = subquery_output(&apply.subplan);
@@ -537,7 +568,7 @@ impl super::Planner {
             if unit {
                 op = op.with_unit();
             }
-            if input_writes {
+            if input_writes && !rows_first {
                 op = op.with_outer_first();
             }
             op

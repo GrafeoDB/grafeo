@@ -264,6 +264,7 @@ Pushdown hints in square brackets indicate optimizer decisions:
 | `[reachability]` | Variable-length expand that finds each node a row reaches once, for `DISTINCT`, `count(DISTINCT ...)`, `min` or `max`, instead of once per walk |
 | `[reachability: once]` | The same, and each node once over all rows, when nothing but the reached node is read (`RETURN DISTINCT m.id`) |
 | `[after the write]` | A clause after a write in the same statement (`RETURN`, `WITH`, `WHERE`, `ORDER BY`, an aggregate, `UNWIND`, `LIMIT` or `MERGE`) that reads the earlier clauses' rows whole first, so every row sees all of what they wrote; one per write, and none in a statement that only reads |
+| `[rows first]` | A write (`SET`, `REMOVE`, `DELETE`, `MERGE`, `INSERT`, a `CALL` or `FOREACH` that writes) that reads all its rows before its first change, because a later row could otherwise read what an earlier one changed; those rows count against the query memory limit. Of several writes right above each other (the items of one `SET`), the lowest is marked, and each row goes through all of them before the next one starts. Not marked, though they may do the same: a write inside the body of a `CALL` or `FOREACH`, and a call of a stored procedure |
 
 EXPLAIN works the same way in Rust:
 

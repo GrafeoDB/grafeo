@@ -280,6 +280,20 @@ fn every_write_that_grows_a_part_is_refused_at_the_limit() {
     fill(&db);
     db.execute("MATCH (f:Fill) WITH f LIMIT 10 DETACH DELETE f")
         .expect("a delete needs no memory");
+    #[cfg(feature = "cypher")]
+    {
+        let before = count(&db, "Fill");
+        let delete = "MATCH (f:Fill) WITH f LIMIT 10 UNWIND [1] AS i WITH f, f.t AS t \
+                      FOREACH (x IN [1] | DETACH DELETE f)";
+        let plan = db.execute_cypher(&format!("EXPLAIN {delete}")).unwrap();
+        assert!(
+            format!("{:?}", plan.rows()).contains("[rows first]"),
+            "{plan:?}"
+        );
+        db.execute_cypher(delete)
+            .expect("nor does one in a body, whose rows are kept first");
+        assert_eq!(count(&db, "Fill"), before - 10);
+    }
 }
 
 /// The direct API writes are refused the same way.

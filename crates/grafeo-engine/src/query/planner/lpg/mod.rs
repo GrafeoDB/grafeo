@@ -158,6 +158,17 @@ use crate::query::planner::{
 };
 use crate::transaction::TransactionManager;
 
+/// What the column name of an anonymous edge starts with; a number follows.
+const ANONYMOUS_EDGE: &str = "_anon_edge_";
+
+/// The names the plan under `root` binds that a column name made up for an anonymous edge could
+/// be. The planner reads them for every statement it plans, so no other name is copied.
+fn edge_names_of(root: &LogicalOperator) -> GrafeoSet<String> {
+    let mut names = GrafeoSet::default();
+    crate::query::optimizer::plan_names_starting_with(root, ANONYMOUS_EDGE, &mut names);
+    names
+}
+
 /// How the planned query's rows reach the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -233,9 +244,10 @@ pub struct Planner {
     pub(super) viewing_epoch: EpochId,
     /// Counter for generating unique anonymous edge column names.
     pub(super) anon_edge_counter: std::cell::Cell<u32>,
-    /// The names the plan being planned binds, which an anonymous edge's
-    /// column name skips (a user variable `_anon_edge_0` stays the user's).
-    pub(super) plan_names: std::cell::RefCell<GrafeoSet<String>>,
+    /// The names starting with [`ANONYMOUS_EDGE`] that the plan being planned
+    /// binds, which an anonymous edge's column name skips (a user variable
+    /// `_anon_edge_0` stays the user's).
+    pub(super) taken_edge_names: std::cell::RefCell<GrafeoSet<String>>,
     /// Edge conditions a filter hands to the variable-length expand that
     /// binds their path, to check during its search (see
     /// `plan_filter_into_variable_length_expand`).
@@ -320,6 +332,12 @@ pub struct Planner {
     /// [`after_write::subquery_runs_after_a_write`]): it reads the store as
     /// that write left it, not as it is while planning.
     pub(super) after_a_write: std::cell::Cell<bool>,
+    /// Whether the optimizer found that no write of the plan needs its rows
+    /// first (see [`LogicalPlan::no_rows_first`]).
+    no_rows_first: std::cell::Cell<bool>,
+    /// While the writes of a chain are planned below its top one, whether the
+    /// lowest reads the rows whole for all of them (see `plan_write_input`).
+    chain_rows_first: std::cell::Cell<Option<bool>>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -385,7 +403,7 @@ impl Planner {
             transaction_id: None,
             viewing_epoch: epoch,
             anon_edge_counter: std::cell::Cell::new(0),
-            plan_names: std::cell::RefCell::new(GrafeoSet::default()),
+            taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -412,6 +430,8 @@ impl Planner {
             group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
+            no_rows_first: std::cell::Cell::new(false),
+            chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             edge_type_names: std::cell::OnceCell::new(),
@@ -467,7 +487,7 @@ impl Planner {
             transaction_id,
             viewing_epoch,
             anon_edge_counter: std::cell::Cell::new(0),
-            plan_names: std::cell::RefCell::new(GrafeoSet::default()),
+            taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -494,6 +514,8 @@ impl Planner {
             group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
+            no_rows_first: std::cell::Cell::new(false),
+            chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             edge_type_names: std::cell::OnceCell::new(),
@@ -1089,11 +1111,11 @@ impl Planner {
     /// Returns the column name for the caller to push into its output columns.
     pub(super) fn register_edge_column(&self, edge_variable: &Option<String>) -> String {
         let name = edge_variable.clone().unwrap_or_else(|| {
-            let taken = self.plan_names.borrow();
+            let taken = self.taken_edge_names.borrow();
             loop {
                 let count = self.anon_edge_counter.get();
                 self.anon_edge_counter.set(count + 1);
-                let name = format!("_anon_edge_{count}");
+                let name = format!("{ANONYMOUS_EDGE}{count}");
                 if !taken.contains(&name) {
                     break name;
                 }
@@ -1145,12 +1167,10 @@ impl Planner {
         chain
     }
 
-    /// Records the names `logical_plan` binds, so the column names the
-    /// planner makes up for anonymous edges skip them.
-    fn take_plan_names(&self, logical_plan: &LogicalPlan) {
-        let mut names = self.plan_names.borrow_mut();
-        names.clear();
-        crate::query::optimizer::plan_names(&logical_plan.root, &mut names);
+    /// Records the names of `logical_plan` that the column names the planner
+    /// makes up for anonymous edges skip.
+    fn take_edge_names(&self, logical_plan: &LogicalPlan) {
+        *self.taken_edge_names.borrow_mut() = edge_names_of(&logical_plan.root);
     }
 
     /// Plans a logical plan into a physical operator.
@@ -1166,7 +1186,8 @@ impl Planner {
         let warnings = self.warnings();
         warnings.raise_all(logical_plan.warnings);
         let _warnings = grafeo_core::execution::warnings::enter(warnings);
-        self.take_plan_names(logical_plan);
+        self.take_edge_names(logical_plan);
+        self.no_rows_first.set(logical_plan.no_rows_first);
         self.find_reachability_expands(&logical_plan.root);
         let (operator, columns) = self.plan_operator(&logical_plan.root)?;
         let operator = self.shuffled_root(logical_plan, operator);
@@ -1194,7 +1215,8 @@ impl Planner {
         let warnings = self.warnings();
         warnings.raise_all(logical_plan.warnings);
         let _warnings = grafeo_core::execution::warnings::enter(warnings);
-        self.take_plan_names(logical_plan);
+        self.take_edge_names(logical_plan);
+        self.no_rows_first.set(logical_plan.no_rows_first);
         self.find_reachability_expands(&logical_plan.root);
 
         let result = self.plan_operator(&logical_plan.root);

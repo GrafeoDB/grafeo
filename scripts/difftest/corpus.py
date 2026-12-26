@@ -461,8 +461,10 @@ WRITE_FIXTURES = {
         "FU",
         "FV",
         "FX",
+        "GD",
         "GM",
         "GN",
+        "GW",
     },
     "rdf_writes": {"DD"},
     "merges": {"CC"},
@@ -4301,6 +4303,45 @@ case(
 )
 case("GM27", "MATCH (n:Person)-[:KNOWS]-() WITH n.name AS x, count(*) AS c LET c = 0 - c ORDER BY count(*) DESC, x RETURN x", GQL)
 case("GM28", "MATCH (n:Person)-[:KNOWS]-() WITH n.name AS x, count(*) AS c LET y = 1 ORDER BY count(*) DESC, x RETURN x", GQL)
+# GD: a clause before a write reads the graph as it was before the write, for every row (0.6.5;
+#     from row 2,049 on, and from row 2 with MERGE, FOREACH and CALL, it read the new values).
+#     Each language has its own node
+for case_id, language, query in [
+    ("GD1", GQL, "INSERT (:GdOne {age: 7})"),
+    ("GD2", GQL, "MATCH (n:GdOne) UNWIND range(1, 5000) AS i WITH n, i, n.age AS p "
+                 "SET n.age = 100 WITH p, count(*) AS c RETURN p, c"),
+    ("GD3", GQL, "MATCH (n:GdOne) UNWIND range(1, 3) AS i WITH n, i, n.age AS p "
+                 "CALL (n) { SET n.age = 7 RETURN 1 AS one } WITH p, count(*) AS c RETURN p, c"),
+    ("GD4", GQL, "MATCH (n:GdOne) RETURN n.age AS age"),
+    ("GD5", CYPHER, "CREATE (:GdTwo {age: 7})"),
+    ("GD6", CYPHER, "MATCH (n:GdTwo) UNWIND range(1, 5000) AS i WITH n, i WHERE n.age = 7 "
+                    "SET n.age = 100 RETURN count(*) AS c"),
+    ("GD7", CYPHER, "MATCH (n:GdTwo) UNWIND range(1, 3) AS i WITH n, i, n.age AS p "
+                    "MERGE (m:GdTwo) ON MATCH SET m.age = 7 RETURN p, count(*) AS c"),
+    ("GD8", CYPHER, "MATCH (n:GdTwo) UNWIND range(1, 3) AS i WITH n, i, n.age AS p "
+                    "FOREACH (x IN [1] | SET n.age = 100) RETURN p, count(*) AS c"),
+    ("GD9", CYPHER, "MATCH (n:GdTwo) RETURN n.age AS age"),
+]:
+    case(case_id, query, language, "writes")
+# GD10 to GD25: writes right above each other: each row goes through all of them before the next
+#     one, also where a node has two names (GQL is GD10 to GD17, Cypher the same from GD18)
+for language, label, create, first in [(GQL, "GdThree", "INSERT", 10), (CYPHER, "GdFour", "CREATE", 18)]:
+    for number, query in enumerate(
+        [
+            f"{create} (:{label} {{n: 100, b: 0}})",
+            f"MATCH (n:{label}) UNWIND [10, 20, 30] AS x WITH n, x, n.n AS p {create} (:GdLog {{v: p}}) "
+            "SET n.n = n.n + x WITH p, count(*) AS c RETURN p, c",
+            f"MATCH (n:{label}) RETURN n.n AS n",
+            f"MATCH (n:{label}) UNWIND [1, 2, 3] AS x UNWIND [n] AS m SET n.n = n.n + x, m.b = m.b + n.n",
+            f"MATCH (n:{label}) RETURN n.n AS n, n.b AS b",
+            f"MATCH (n:{label}) UNWIND [1, 2, 3] AS x UNWIND [n] AS m SET n.n = n.n + x SET m.b = m.b + n.n",
+            f"MATCH (n:{label}) UNWIND range(1, 5000) AS x WITH n, x WHERE n.n > 0 {create} (:GdLog {{v: x}}) "
+            "SET n.n = n.n + 1",
+            f"MATCH (n:{label}) RETURN n.n AS n, n.b AS b",
+        ],
+        start=first,
+    ):
+        case(f"GD{number}", query, language, "writes")
 
 # GN: a file loaded after another clause (0.6.5): Cypher's LOAD CSV keeps the clauses before it, as
 #     GQL's LOAD DATA does (GQL is GN1 to GN8, Cypher the same from GN9). Each write case is
@@ -4327,5 +4368,36 @@ for language, letter, first, load, create in GN_LOAD:
         start=first,
     ):
         case(f"GN{number}", query, language, "writes")
+
+# GW: a subquery whose pattern ends at a node of the row (0.6.5; it matched any node there): an
+#     EXISTS that reads another name of the row in its WHERE (GW1 to GW4, wrong in GQL), and one
+#     whose second pattern reaches the node (GW5 to GW7, wrong in both). Writes and what they
+#     left are GW11 to GW27. From the node on (GW10) it was right already
+GW_ROWS = "RETURN n.name AS a, m.name AS b"
+for case_id, test in [
+    ("GW1", "EXISTS { MATCH (x)-[:KNOWS]->(m) WHERE x.age < n.age }"),
+    ("GW2", "NOT EXISTS { MATCH (x)-[:KNOWS]->(m) WHERE x.age < n.age }"),
+    ("GW3", "n.age > 100 OR EXISTS { MATCH (x)-[:KNOWS]->(m) WHERE x.age < n.age }"),
+    ("GW4", "EXISTS { MATCH (x:Person), (m:Person) WHERE x.age < n.age }"),
+    ("GW5", "EXISTS { MATCH (n)-[:LIVES_IN]->(c), (x)-[:KNOWS]->(m)-[:LIVES_IN]->(c) }"),
+    ("GW6", "COUNT { MATCH (x)-[:LIVES_IN]->(c), (x)-[:KNOWS]->(m) WHERE x.age < n.age } > 0"),
+    ("GW10", "EXISTS { MATCH (m)<-[:KNOWS]-(x) WHERE x.age < n.age }"),
+]:
+    case(case_id, f"MATCH (n:Person), (m:Person) WHERE {test} {GW_ROWS}")
+case("GW7", "MATCH (m:Person) RETURN m.name AS a, COUNT { MATCH (x)-[:LIVES_IN]->(c), (x)-[:KNOWS]->(m) } AS b")
+for language, letter, first, create in [(GQL, "g", 11, "INSERT"), (CYPHER, "c", 21, "CREATE")]:
+    for number, query in enumerate(
+        [
+            f"{create} (:GwUser{letter} {{k: 1}})-[:HAS]->(:GwTag{letter} {{k: 1}})-[:ON]->(:GwItem{letter} {{i: 1}})",
+            f"{create} (:GwTag{letter} {{k: 5}})-[:ON]->(:GwItem{letter} {{i: 2}}), (:GwItem{letter} {{i: 3}})",
+            f"MATCH (p:GwUser{letter}), (i:GwItem{letter}) WHERE EXISTS {{ MATCH (t)-[:ON]->(i) WHERE t.k = p.k }} SET i.a = 1",
+            f"MATCH (i:GwItem{letter}) WHERE COUNT {{ MATCH (u)-[:HAS]->(t), (t)-[:ON]->(i) }} = 0 SET i.b = 1",
+            f"MATCH (i:GwItem{letter}) RETURN i.i AS i, i.a AS a, i.b AS b",
+            f"MATCH (i:GwItem{letter}) WHERE COUNT {{ MATCH (u)-[:HAS]->(t), (t)-[:ON]->(i) }} > 0 DETACH DELETE i",
+            f"MATCH (i:GwItem{letter}) RETURN i.i AS i",
+        ],
+        start=first,
+    ):
+        case(f"GW{number}", query, language, "writes")
 
 # fmt: on

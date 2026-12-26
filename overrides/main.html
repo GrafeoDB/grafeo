@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{#- The PNG is for browsers that do not draw the SVG tab icon, such as Firefox on Android. -#}
+{% block extrahead %}
+  {{ super() }}
+  <link rel="icon" type="image/png" sizes="192x192" href="{{ 'assets/favicon.png' | url }}">
+  <link rel="apple-touch-icon" href="{{ 'apple-touch-icon.png' | url }}">
+{% endblock %}

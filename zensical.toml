@@ -342,8 +342,9 @@ link = "https://discord.gg/nqU6RUVaxW"
 name = "Discord"
 
 [project.theme]
+custom_dir = "overrides"
 logo = "assets/logo.svg"
-favicon = "assets/favicon.svg"
+favicon = "assets/favicon.svg?v=2"  # the number makes browsers fetch a changed icon
 font = false  # fonts are self-hosted: docs/stylesheets/extra.css and fonts/, nothing from Google
 features = [
   "navigation.tabs",

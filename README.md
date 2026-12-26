@@ -1,9 +1,14 @@
-<picture>
-  <source media="(max-width: 556px) and (prefers-color-scheme: dark), (min-width: 768px) and (max-width: 844px) and (prefers-color-scheme: dark)" srcset=".github/readme/header-narrow-dark.svg">
-  <source media="(max-width: 556px), (min-width: 768px) and (max-width: 844px)" srcset=".github/readme/header-narrow-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/header-dark.svg">
-  <img alt="Grafeo: The embeddable graph database, written in Rust." src=".github/readme/header-light.svg" width="100%">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/mark-dark.svg">
+    <img alt="" src=".github/readme/mark-light.svg" width="280">
+  </picture>
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/wordmark-dark.svg">
+    <img alt="Grafeo" src=".github/readme/wordmark-light.svg" width="215">
+  </picture>
+</h1>
 
 [![CI](https://github.com/GrafeoDB/grafeo/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/GrafeoDB/grafeo/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 [![docs](https://github.com/GrafeoDB/grafeo/actions/workflows/docs.yml/badge.svg?branch=main&event=push)](https://docs.grafeo.dev/)

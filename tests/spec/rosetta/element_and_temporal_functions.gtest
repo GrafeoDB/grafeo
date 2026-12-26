@@ -147,3 +147,29 @@ tests:
       cypher: "MATCH (n:Lead) SET n:Customer"
     expect:
       error: "exact"
+
+  # ---------------------------------------------------------------------------
+  # A label test of an edge, and of the node an expression gives
+  # ---------------------------------------------------------------------------
+
+  - name: a_label_test_of_the_start_of_an_edge
+    setup:
+      - "INSERT (alix:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:City {name: 'Prague'})-[:TWIN]->(:City {name: 'Oslo'})"
+    variants:
+      gql: "MATCH (x) WHERE NOT EXISTS { MATCH (x)-[e]->(y) WHERE startNode(e):Person } RETURN x.name"
+      cypher: "MATCH (x) WHERE NOT EXISTS { MATCH (x)-[e]->(y) WHERE startNode(e):Person } RETURN x.name"
+    expect:
+      rows:
+        - [Gus]
+        - [Prague]
+        - [Oslo]
+
+  - name: a_label_test_of_an_edge_is_a_test_of_its_type
+    setup:
+      - "INSERT (alix:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:City {name: 'Prague'})-[:TWIN]->(:City {name: 'Oslo'})"
+    variants:
+      gql: "MATCH (a)-[e]->(b) WHERE NOT e:KNOWS RETURN a.name"
+      cypher: "MATCH (a)-[e]->(b) WHERE NOT e:KNOWS RETURN a.name"
+    expect:
+      rows:
+        - [Prague]

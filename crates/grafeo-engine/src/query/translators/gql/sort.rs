@@ -173,6 +173,15 @@ impl GqlTranslator {
         clause: &str,
         as_planned: bool,
     ) -> Result<LogicalExpression> {
+        // A name is the column's before it is a variable another item reads
+        // (`RETURN DISTINCT -m AS m, m AS o ORDER BY m`)
+        if let ast::Expression::Variable(name) = expression
+            && columns
+                .iter()
+                .any(|column| column.aliased && column.name == *name)
+        {
+            return Ok(LogicalExpression::Variable(name.clone()));
+        }
         let text = self.projection_text(expression)?;
         if let Some(column) = columns.iter().find(|column| column.text == text) {
             if as_planned && !column.aliased {

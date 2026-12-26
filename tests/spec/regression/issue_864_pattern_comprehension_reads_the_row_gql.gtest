@@ -1,0 +1,21 @@
+# A pattern in the WHERE of a pattern comprehension was asked of any node, not of
+# the row's (#864).
+# Reported by weeksie in #864.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A pattern comprehension whose WHERE has a pattern of the row
+  dataset: empty
+
+tests:
+
+  - name: optional_match_whose_where_has_a_pattern_of_the_row
+    setup:
+      - "INSERT (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Vincent'}), (:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person)-[:KNOWS]->(q) OPTIONAL MATCH (q)<-[:KNOWS]-(r) WHERE EXISTS { (p)-[:LIVES_IN]->(:City) } RETURN p.name, collect_list(r.name)"
+    expect:
+      rows:
+        - [Alix, [Alix]]
+        - [Gus, []]

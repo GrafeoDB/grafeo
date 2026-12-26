@@ -316,6 +316,26 @@ fn the_new_value_may_come_from_the_old_one() {
     ]);
 }
 
+/// Each clause of a chain reads the last value of the name, and a name given
+/// once keeps its own, also one that starts with `_`, as what is kept of a path.
+#[test]
+fn a_chain_of_clauses_gives_a_name_again_and_again() {
+    let db = database();
+    for (languages, again, once) in [
+        (BOTH, "UNWIND [m + 1] AS m", "UNWIND [m] AS _x#"),
+        (GQL, "FOR m IN [m + 1]", "FOR _x# IN [m]"),
+        (GQL, "LET m = m + 1", "LET _x# = m"),
+    ] {
+        let chain: String = (0..30)
+            .map(|number| format!("{again} {once} ").replace('#', &number.to_string()))
+            .collect();
+        let query = format!("UNWIND [0] AS m {chain} RETURN m + 100 * _x0 + 10000 * _x29");
+        for language in languages {
+            assert_eq!(values(&db, language, &query), [Some(300_130)], "{query}");
+        }
+    }
+}
+
 /// An edge is written to as well, and no longer once the name is another's.
 #[test]
 fn an_edge_may_be_the_new_value() {

@@ -597,6 +597,8 @@ impl GraphPatternTranslator {
     ) -> Result<LogicalOperator> {
         let mut plan = self.0.translate_match(first)?;
         for clause in optional {
+            // The clause walks the plan below it: stop before that is too deep.
+            crate::query::limits::check_partial_plan_depth(&mut plan)?;
             plan = self.0.translate_optional_match(clause, plan)?;
         }
         Ok(plan)
@@ -767,11 +769,11 @@ impl GqlTranslator {
             ProcedureYield::check_names(items, &Default::default())?;
         }
 
-        let mut plan = LogicalOperator::CallProcedure(CallProcedureOp {
-            name: call.procedure_name.clone(),
+        let mut plan = LogicalOperator::CallProcedure(CallProcedureOp::new(
+            call.procedure_name.clone(),
             arguments,
             yield_items,
-        });
+        ));
 
         // Apply WHERE filter on yielded rows
         if let Some(where_clause) = &call.where_clause {
@@ -935,6 +937,8 @@ impl GqlTranslator {
         } else {
             // Legacy path: process MATCH, then UNWIND, then MERGE separately
             for match_clause in &query.match_clauses {
+                // As above: stop before the plan is too deep to walk.
+                crate::query::limits::check_partial_plan_depth(&mut plan)?;
                 if match_clause.optional {
                     plan = self.translate_optional_match(match_clause, plan)?;
                     continue;
@@ -1765,6 +1769,7 @@ impl GqlTranslator {
         };
         let mut projections: Vec<Projection> = Vec::new();
         let mut given: HashSet<&str> = HashSet::new();
+        let mut levels: usize = 0;
         for (name, expression) in bindings {
             let expression = self.translate_expression(expression)?;
             let reads_a_given_name = || {
@@ -1776,7 +1781,13 @@ impl GqlTranslator {
             };
             if !given.is_empty() && (given.contains(name.as_str()) || reads_a_given_name()) {
                 plan = add(plan, std::mem::take(&mut projections));
-                crate::query::limits::check_partial_plan_depth(&mut plan)?;
+                // The check walks the whole plan, and the next clause or the
+                // end of the statement makes it too: here it only stops a long
+                // chain.
+                levels += 1;
+                if levels.is_multiple_of(16) {
+                    crate::query::limits::check_partial_plan_depth(&mut plan)?;
+                }
                 given.clear();
             }
             self.call_imports.end(name);
@@ -1805,36 +1816,73 @@ impl GqlTranslator {
         }
     }
 
-    /// Applies a SET clause to `plan`: its assignments, then its labels.
+    /// Applies a SET clause to `plan`: its property and map items, then its
+    /// labels.
+    ///
+    /// The property and map items go in the order written, so a property item
+    /// after a map item on the same variable holds (`SET n = {id: 9}, n.name
+    /// = 'x'`). The one exception keeps a value the standard computes before
+    /// any write (ISO/IEC 39075:2024 13.3 GR 6): where such an item stands
+    /// only on other variables and reads the graph (`SET a = {n: 7}, b.prev =
+    /// a.n`), the property items go first.
     fn apply_set(
         &self,
         mut plan: LogicalOperator,
         set_clause: &ast::SetClause,
     ) -> Result<LogicalOperator> {
-        for assignment in &set_clause.assignments {
-            let value = self.translate_expression(&assignment.value)?;
-            plan = push_set_property(
-                plan,
-                &assignment.variable,
-                assignment.property.clone(),
-                value,
-            );
+        use crate::query::planner::lpg::after_write::reads_the_graph;
+
+        let mut writes = Vec::with_capacity(set_clause.items.len());
+        let mut variables_of_maps = HashSet::new();
+        let mut follows_its_map = false;
+        let mut reads_after_a_map = false;
+        for item in &set_clause.items {
+            let value = match item {
+                ast::SetItem::Property(assignment) => {
+                    let value = self.translate_expression(&assignment.value)?;
+                    follows_its_map |= variables_of_maps.contains(assignment.variable.as_str());
+                    reads_after_a_map |= !variables_of_maps.is_empty() && reads_the_graph(&value);
+                    value
+                }
+                ast::SetItem::Map(map) => {
+                    variables_of_maps.insert(map.variable.as_str());
+                    self.translate_expression(&map.map_expr)?
+                }
+                ast::SetItem::Labels(_) => continue,
+            };
+            writes.push((item, value));
         }
-        for map_assign in &set_clause.map_assignments {
-            let value = self.translate_expression(&map_assign.map_expr)?;
-            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                variable: map_assign.variable.clone(),
-                properties: vec![("*".to_string(), value)],
-                replace: map_assign.replace,
-                input: Box::new(plan),
-            });
+        if reads_after_a_map && !follows_its_map {
+            let is_map = |(item, _): &(&ast::SetItem, _)| matches!(item, ast::SetItem::Map(_));
+            let (maps, others) = writes.into_iter().partition(is_map);
+            writes = others;
+            writes.extend::<Vec<_>>(maps);
         }
-        for label_op in &set_clause.label_operations {
-            plan = LogicalOperator::AddLabel(AddLabelOp {
-                variable: label_op.variable.clone(),
-                labels: label_op.labels.clone(),
-                input: Box::new(plan),
-            });
+        for (item, value) in writes {
+            plan = match item {
+                ast::SetItem::Property(assignment) => push_set_property(
+                    plan,
+                    &assignment.variable,
+                    assignment.property.clone(),
+                    value,
+                ),
+                ast::SetItem::Map(map) => LogicalOperator::SetProperty(SetPropertyOp {
+                    variable: map.variable.clone(),
+                    properties: vec![("*".to_string(), value)],
+                    replace: map.replace,
+                    input: Box::new(plan),
+                }),
+                ast::SetItem::Labels(_) => plan,
+            };
+        }
+        for item in &set_clause.items {
+            if let ast::SetItem::Labels(label_op) = item {
+                plan = LogicalOperator::AddLabel(AddLabelOp {
+                    variable: label_op.variable.clone(),
+                    labels: label_op.labels.clone(),
+                    input: Box::new(plan),
+                });
+            }
         }
         Ok(plan)
     }

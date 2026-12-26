@@ -18,7 +18,8 @@ use super::closing_hops::id_of;
 use crate::query::plan::{
     AggregateOp, BinaryOp, DistinctOp, ExpandOp, FilterOp, JoinOp, JoinType, LeftJoinOp, LimitOp,
     LogicalExpression, LogicalOperator, MultiWayJoinOp, NodeScanOp, ProjectOp, SkipOp, SortOp,
-    TextScanOp, TripleComponent, TripleScanOp, UnaryOp, VectorJoinOp, VectorScanOp,
+    SubqueryJoinOp, SubqueryTest, TextScanOp, TripleComponent, TripleScanOp, UnaryOp, VectorJoinOp,
+    VectorScanOp,
 };
 use crate::query::planner::lpg::scan::label_check;
 use crate::query::planner::lpg::seek::split_conjuncts;
@@ -729,6 +730,7 @@ impl CardinalityEstimator {
             LogicalOperator::VectorJoin(join) => self.estimate_vector_join(join),
             LogicalOperator::MultiWayJoin(mwj) => self.estimate_multi_way_join(mwj),
             LogicalOperator::LeftJoin(lj) => self.estimate_left_join(lj),
+            LogicalOperator::SubqueryJoin(join) => self.estimate_subquery_join(join),
             LogicalOperator::TripleScan(scan) => self.estimate_triple_scan(scan),
             LogicalOperator::TextScan(scan) => self.estimate_text_scan(scan),
             _ => self.default_row_count as f64,
@@ -919,6 +921,18 @@ impl CardinalityEstimator {
                 (left_card * (1.0 - self.default_selectivity)).max(1.0)
             }
         }
+    }
+
+    /// Estimates a filter's subqueries: each keeps its part of the rows, and one
+    /// that only marks them keeps all.
+    fn estimate_subquery_join(&self, join: &SubqueryJoinOp) -> f64 {
+        join.sides
+            .iter()
+            .fold(self.estimate(&join.left), |rows, side| match side.test {
+                SubqueryTest::Exists => (rows * self.default_selectivity).max(1.0),
+                SubqueryTest::NotExists => (rows * (1.0 - self.default_selectivity)).max(1.0),
+                SubqueryTest::Mark(_) => rows,
+            })
     }
 
     /// Estimates left join cardinality (OPTIONAL MATCH).

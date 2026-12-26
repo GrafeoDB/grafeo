@@ -702,18 +702,17 @@ impl super::Planner {
     ) -> (Box<dyn Operator>, Vec<String>) {
         let (passed_on, given) = columns.split_at(first_new);
         let replaced = |column: &String| {
-            let path = ["_path_length_", "_path_nodes_", "_path_edges_"]
-                .iter()
-                .find_map(|prefix| column.strip_prefix(prefix));
-            (given.iter()).any(|name| name == column || Some(name.as_str()) == path)
+            given.contains(column)
+                || column.starts_with("_path_") && is_read_of_a_path(column, given)
         };
-        let mut kept: Vec<usize> = (0..first_new)
-            .filter(|&idx| !replaced(&passed_on[idx]))
-            .collect();
-        if kept.len() == first_new {
+        // A chain of clauses compares each name with all before it, and most
+        // clauses give a new one.
+        if !passed_on.iter().any(replaced) {
             return (operator, columns);
         }
-        kept.extend(first_new..columns.len());
+        let kept: Vec<usize> = (0..columns.len())
+            .filter(|&idx| idx >= first_new || !replaced(&columns[idx]))
+            .collect();
         let columns: Vec<String> = kept.iter().map(|&idx| columns[idx].clone()).collect();
         let operator = ProjectOperator::with_store(
             operator,
@@ -1809,6 +1808,17 @@ impl super::Planner {
             columns.contains(&score_col).then_some(score_col)
         }
     }
+}
+
+/// Whether `column` holds what `length(p)`, `nodes(p)` or `edges(p)` reads of a path that
+/// `given` names. Not inlined: a chain of clauses checks every column against each clause,
+/// and few start with `_path_`.
+#[inline(never)]
+fn is_read_of_a_path(column: &str, given: &[String]) -> bool {
+    ["_path_length_", "_path_nodes_", "_path_edges_"]
+        .iter()
+        .filter_map(|prefix| column.strip_prefix(prefix))
+        .any(|path| given.iter().any(|name| name == path))
 }
 
 /// The items of `RETURN *`: every input column a query can name (internal

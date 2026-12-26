@@ -11,10 +11,10 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-use grafeo_common::types::{HashableValue, LogicalType};
+use grafeo_common::types::{LogicalType, Value};
 use parking_lot::Mutex;
 
-use super::{DataChunk, Operator, OperatorResult};
+use super::{DataChunk, HashKey, Operator, OperatorResult};
 use crate::execution::chunk::DEFAULT_CHUNK_SIZE;
 use crate::execution::vector::ValueVector;
 
@@ -66,7 +66,8 @@ impl DelimBuffer {
         if state.filled {
             return Ok(());
         }
-        let mut seen: HashSet<Vec<HashableValue>> = HashSet::new();
+        // By the key the join looks its rows up with.
+        let mut seen: HashSet<HashKey> = HashSet::new();
         let mut types: Option<Vec<LogicalType>> = None;
         let mut builder: Option<Vec<ValueVector>> = None;
         let mut distinct = Vec::new();
@@ -84,19 +85,7 @@ impl DelimBuffer {
                     .collect()
             });
             for row in chunk.selected_indices() {
-                let key: Vec<HashableValue> = state
-                    .key_columns
-                    .iter()
-                    .map(|&column| {
-                        HashableValue(
-                            chunk
-                                .column(column)
-                                .and_then(|vector| vector.get_value(row))
-                                .unwrap_or(grafeo_common::types::Value::Null),
-                        )
-                    })
-                    .collect();
-                if !seen.insert(key.clone()) {
+                if !seen.insert(HashKey::of_row(&chunk, row, &state.key_columns)?) {
                     continue;
                 }
                 let vectors = builder.get_or_insert_with(|| {
@@ -107,8 +96,13 @@ impl DelimBuffer {
                         })
                         .collect()
                 });
-                for (vector, HashableValue(value)) in vectors.iter_mut().zip(key) {
-                    vector.push_value(value);
+                for (vector, &column) in vectors.iter_mut().zip(&state.key_columns) {
+                    vector.push_value(
+                        chunk
+                            .column(column)
+                            .and_then(|values| values.get_value(row))
+                            .unwrap_or(Value::Null),
+                    );
                 }
                 if vectors.first().map_or(0, ValueVector::len) == DEFAULT_CHUNK_SIZE {
                     distinct.push(DataChunk::new(builder.take().unwrap_or_default()));
@@ -120,9 +114,7 @@ impl DelimBuffer {
             if state.memory.counts() {
                 kept = kept.saturating_add(crate::execution::memory::chunk_bytes(&chunk));
                 let keys = seen.capacity().saturating_mul(
-                    state.key_columns.len().max(1)
-                        * 2
-                        * std::mem::size_of::<grafeo_common::types::Value>(),
+                    state.key_columns.len().max(1) * 2 * std::mem::size_of::<HashKey>(),
                 );
                 state.memory.set(kept.saturating_add(keys))?;
             }

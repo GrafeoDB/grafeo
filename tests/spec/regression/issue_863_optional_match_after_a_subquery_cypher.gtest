@@ -1,0 +1,103 @@
+# A condition beside or inside a subquery of the WHERE was laid on the OPTIONAL
+# MATCH after it too (#863), so rows with a match came back with nulls.
+# Reported by weeksie in #863.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: OPTIONAL MATCH after a WHERE with a subquery
+  dataset: empty
+
+tests:
+
+  - name: optional_match_after_not_exists_with_a_condition_on_the_row
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (p:Person {name: 'Alix'}) WHERE NOT EXISTS { MATCH (p)-->(q) WHERE p.age = 99 } OPTIONAL MATCH (p)-->(f) RETURN p.name, f.name"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: optional_match_after_a_negated_pattern_and_a_condition
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (p:Person)-->(q) WHERE p.age = 30 AND NOT (q)-->() OPTIONAL MATCH (p)-->(f) RETURN q.name, f.name"
+    expect:
+      rows:
+        - [Gus, Gus]
+
+  - name: optional_match_after_a_negated_pattern_a_condition_and_a_with
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (p:Person)-->(q) WHERE p.age = 30 AND NOT (q)-->() WITH p, q OPTIONAL MATCH (p)-->(f) RETURN q.name, f.name"
+    expect:
+      rows:
+        - [Gus, Gus]
+
+  - name: optional_match_after_a_negated_pattern_alone
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (p:Person)-->(q) WHERE NOT (q)-->() OPTIONAL MATCH (p)-->(f) RETURN q.name, f.name"
+    expect:
+      rows:
+        - [Gus, Gus]
+
+  - name: optional_match_after_not_exists_without_a_condition_on_the_row
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (p:Person {name: 'Gus'}) WHERE NOT EXISTS { MATCH (p)-->(q) } OPTIONAL MATCH (p)<--(f) RETURN p.name, f.name"
+    expect:
+      rows:
+        - [Gus, Alix]
+
+  - name: set_after_an_optional_match_after_a_negated_pattern
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (p:Person)-->(q) WHERE p.age = 30 AND NOT (q)-->() OPTIONAL MATCH (p)-->(f) SET p.friend = f.name"
+      - "MATCH (p:Person {name: 'Alix'}) RETURN p.friend"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: delete_of_the_rows_without_a_match_keeps_those_with_one
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (p:Person)-->(q) WHERE p.age = 30 AND NOT (q)-->() OPTIONAL MATCH (p)-->(f) WITH p, f WHERE f IS NULL DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: optional_match_of_a_renamed_node_after_not_exists
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (p:Person) WITH p AS x WHERE NOT EXISTS { MATCH (x)-->(q) WHERE x.age = 99 } OPTIONAL MATCH (x)-->(f) RETURN x.name, f.name"
+    expect:
+      rows:
+        - [Alix, Gus]
+        - [Gus, null]
+
+  - name: delete_of_a_renamed_node_without_a_match_keeps_those_with_one
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (p:Person) WITH p AS x WHERE NOT EXISTS { MATCH (x)-->(q) WHERE x.age = 99 } OPTIONAL MATCH (x)-->(f) WITH x, f WHERE f IS NULL DETACH DELETE x"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: delete_after_not_exists_with_a_label_of_the_row_keeps_a_node_with_a_match
+    setup:
+      - "CREATE (:Person:Banned {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Mia'})-[:LIVES_IN]->(:City {name: 'Oslo'})"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p:Banned) } OPTIONAL MATCH (p)-[:KNOWS]->(q) WITH p, count(q) AS n WHERE n = 0 DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Vincent]

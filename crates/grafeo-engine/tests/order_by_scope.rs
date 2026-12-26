@@ -7,7 +7,8 @@
 //! a.name` with an internal error), and a key that reads a variable the
 //! clause drops is "Undefined variable" (an internal error in GQL). With
 //! DISTINCT, ORDER BY reads only what the clause returns (it returned
-//! duplicates).
+//! duplicates). A name that is a returned column's alias reads that column,
+//! also where another item reads a variable of the same name.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main order_by_scope::
@@ -61,6 +62,78 @@ fn refused_as(db: &GrafeoDB, language: &str, query: &str, says: &str, kind: Quer
             );
         }
         other => panic!("{language} `{query}`: expected a semantic error, got {other:?}"),
+    }
+}
+
+/// An alias that a variable of the input has too is the column in ORDER BY,
+/// whichever item reads the variable: after DISTINCT and after an aggregate
+/// it sorted by that other item, and a LIMIT kept the wrong row.
+#[test]
+fn an_order_by_reads_the_column_of_an_alias_a_variable_has_too() {
+    let db = GrafeoDB::new_in_memory();
+    let row = |m: i64| vec![Value::Int64(-m), Value::Int64(m)];
+    let ascending = vec![row(3), row(2), row(1)];
+    let descending = vec![row(1), row(2), row(3)];
+    for projection in [
+        "-m AS m, m AS o",
+        "DISTINCT -m AS m, m AS o",
+        "DISTINCT m AS o, -m AS m",
+        "-m AS m, m AS o, count(*) AS c",
+        "m AS o, count(*) AS c, -m AS m",
+        "DISTINCT -m AS m, m AS o, count(*) AS c",
+    ] {
+        for (key, expected) in [
+            ("m", &ascending),
+            ("m DESC", &descending),
+            ("m + 0", &ascending),
+            ("o", &descending),
+        ] {
+            for language in LANGUAGES {
+                for limit in ["", " LIMIT 1"] {
+                    let expected = &expected[..if limit.is_empty() { 3 } else { 1 }];
+                    let input = "UNWIND [2, 1, 3] AS m";
+                    let with =
+                        format!("{input} WITH {projection} ORDER BY {key}{limit} RETURN m, o");
+                    assert_eq!(rows(&db, language, &with), expected, "{language} `{with}`");
+                    let query = format!("{input} RETURN {projection} ORDER BY {key}{limit}");
+                    let result = db.execute_language(&query, language, None).unwrap();
+                    let column = |name: &str| {
+                        result
+                            .columns
+                            .iter()
+                            .position(|column| column == name)
+                            .unwrap()
+                    };
+                    let (m, o) = (column("m"), column("o"));
+                    let returned: Vec<Vec<Value>> = result
+                        .rows()
+                        .iter()
+                        .map(|row| vec![row[m].clone(), row[o].clone()])
+                        .collect();
+                    assert_eq!(returned, expected, "{language} `{query}`");
+                }
+            }
+        }
+    }
+}
+
+/// A `LET` right after such a `WITH` changes nothing in that.
+#[test]
+fn an_order_by_after_a_let_reads_the_column_of_an_alias() {
+    let db = GrafeoDB::new_in_memory();
+    for projection in [
+        "-m AS m, m AS o, count(*) AS c",
+        "m AS o, count(*) AS c, -m AS m",
+        "DISTINCT -m AS m, m AS o",
+        "DISTINCT m AS o, -m AS m",
+    ] {
+        for (binding, o) in [("y = 1", 3), ("o = 0 - o", -3)] {
+            let query = format!(
+                "UNWIND [2, 1, 3] AS m WITH {projection} LET {binding} ORDER BY m LIMIT 1 RETURN m, o"
+            );
+            let expected = [[Value::Int64(-3), Value::Int64(o)]];
+            assert_eq!(rows(&db, "gql", &query), expected, "`{query}`");
+        }
     }
 }
 

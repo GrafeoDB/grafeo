@@ -267,6 +267,10 @@ pub(crate) struct SessionPlanning {
     /// statement the session runs, 1 for the body of a procedure it calls.
     #[cfg(stored_procedures)]
     pub(super) call_depth: u8,
+    /// In the body of a stored procedure, what the procedures it reaches
+    /// write, so that a body planned for every row does not read them again.
+    #[cfg(stored_procedures)]
+    pub(super) known_writes: Option<Arc<crate::query::executor::user_procedure::ProcedureWrites>>,
     /// The epoch the statement reads at.
     pub(super) viewing_epoch: EpochId,
     /// The open transaction: `None` outside one.
@@ -453,12 +457,26 @@ impl SessionPlanning {
         self.plan_options.parse_limits
     }
 
+    /// The catalog the statement runs with, its transaction's changes in it.
+    pub(crate) fn catalog(&self) -> &crate::catalog::Catalog {
+        &self.access.catalog
+    }
+
+    /// What the procedures this body reaches write; `None` for a statement the
+    /// session runs.
+    pub(crate) fn known_writes(
+        &self,
+    ) -> Option<&Arc<crate::query::executor::user_procedure::ProcedureWrites>> {
+        self.known_writes.as_ref()
+    }
+
     /// How the body of a stored procedure that a statement in `caller` (the
     /// calling planner's context) calls is planned: on the graph `graph` its
     /// `USE` names, checked as the use graph clause of a statement run
     /// directly is, else on the caller's graph; in the caller's transaction,
     /// at its view and with its clock, and with GQL's semantics. A body that
-    /// `writes` needs a read-write grant for its graph.
+    /// `writes` needs a read-write grant for its graph. `known_writes` is what the
+    /// procedures the body reaches write.
     ///
     /// # Errors
     ///
@@ -472,6 +490,7 @@ impl SessionPlanning {
         caller: &grafeo_core::execution::operators::SessionContext,
         graph: Option<&str>,
         writes: bool,
+        known_writes: Arc<crate::query::executor::user_procedure::ProcedureWrites>,
     ) -> Result<StatementPlanning> {
         use crate::query::executor::user_procedure::MAX_CALL_DEPTH;
 
@@ -499,6 +518,7 @@ impl SessionPlanning {
         check_graph_grant(&self.identity, graph.as_deref(), writes)?;
         let mut session = self.clone();
         session.call_depth += 1;
+        session.known_writes = Some(known_writes);
         Ok(StatementPlanning {
             session,
             schema: caller.current_schema.clone(),

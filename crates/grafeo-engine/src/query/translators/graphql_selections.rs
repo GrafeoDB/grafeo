@@ -372,7 +372,7 @@ impl<'d> Selections<'d> {
     }
 
     /// Takes `length` bytes off what may still be written out.
-    fn take(&self, length: usize) -> Result<()> {
+    pub(super) fn take(&self, length: usize) -> Result<()> {
         let Some(left) = self.left.get().checked_sub(length) else {
             let bound = LimitBound::QueryLength;
             return Err(semantic(format!(

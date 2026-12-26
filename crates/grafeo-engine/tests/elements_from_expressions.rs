@@ -450,3 +450,272 @@ fn a_variable_and_an_element_an_expression_gives_are_one_where_they_meet() {
         }
     }
 }
+
+/// A test of a label, of an end of an edge or of a property takes the element
+/// an expression gives as it takes the variable, and `:` and `IS LABELED` test
+/// the type of an edge. Each once as it is and once negated: a null would drop
+/// the row from both.
+#[test]
+fn a_test_of_an_element_takes_the_element_an_expression_gives() {
+    let node_forms = [
+        "startNode(r)",
+        "nodes(p)[0]",
+        "[a][0]",
+        "head([a])",
+        "coalesce(null, a)",
+        "{n: a}.n",
+    ];
+    let edge_forms = [
+        "r",
+        "edges(p)[0]",
+        "[r][0]",
+        "head([r])",
+        "coalesce(null, r)",
+        "{e: r}.e",
+    ];
+    let mut tests: Vec<(&str, String, bool)> = Vec::new();
+    for node in ["a"].iter().chain(&node_forms) {
+        tests.extend([
+            ("gql cypher", format!("{node}:Person"), true),
+            ("gql cypher", format!("{node}:City"), false),
+            ("gql cypher", format!("hasLabel({node}, 'Person')"), true),
+            ("gql", format!("{node} IS LABELED Person"), true),
+            ("gql", format!("{node} IS NOT LABELED Person"), false),
+            ("gql", format!("{node} IS SOURCE OF r"), true),
+            ("gql", format!("{node} IS DESTINATION OF r"), false),
+            (
+                "gql cypher",
+                format!("property_exists({node}, 'name')"),
+                true,
+            ),
+            (
+                "gql cypher",
+                format!("property_exists({node}, 'age')"),
+                false,
+            ),
+        ]);
+    }
+    for edge in edge_forms {
+        tests.extend([
+            ("gql cypher", format!("{edge}:KNOWS"), true),
+            ("gql cypher", format!("{edge}:LIKES"), false),
+            // In any case, as `-[:knows]->` matches it.
+            ("gql cypher", format!("{edge}:knows"), true),
+            ("gql cypher", format!("hasLabel({edge}, 'Knows')"), true),
+            ("gql", format!("{edge} IS LABELED KNOWS"), true),
+            ("gql", format!("{edge} IS NOT LABELED KNOWS"), false),
+            ("gql", format!("{edge} IS DIRECTED"), true),
+            (
+                "gql cypher",
+                format!("property_exists({edge}, 'name')"),
+                true,
+            ),
+            (
+                "gql cypher",
+                format!("property_exists({edge}, 'age')"),
+                false,
+            ),
+        ]);
+    }
+    let db = people();
+    let path = "MATCH p = (a:Person {name: 'Alix'})-[r:KNOWS]->(b)";
+    for (languages, test, holds) in tests {
+        for language in languages.split(' ') {
+            for (condition, kept) in [(test.clone(), holds), (format!("NOT ({test})"), !holds)] {
+                let found = db
+                    .execute_language(
+                        &format!("{path} WHERE {condition} RETURN a.name"),
+                        language,
+                        None,
+                    )
+                    .map(|result| result.rows().len())
+                    .map_err(|error| error.to_string());
+                assert_eq!(found, Ok(usize::from(kept)), "{language}: {condition}");
+            }
+        }
+    }
+}
+
+/// A test of the type of an edge inside EXISTS, NOT EXISTS and COUNT.
+#[test]
+fn a_label_test_of_an_edge_holds_in_a_subquery() {
+    let db = people();
+    for language in LANGUAGES {
+        for (query, want) in [
+            (
+                "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[e]->() WHERE e:KNOWS } RETURN a.i",
+                vec![vec![1]],
+            ),
+            (
+                "MATCH (a:Person) WHERE NOT EXISTS { MATCH (a)-[e]->() WHERE e:KNOWS } RETURN a.i",
+                vec![vec![2]],
+            ),
+            (
+                "MATCH (a:Person) RETURN a.i, COUNT { MATCH (a)-[e]->() WHERE e:KNOWS } AS c ORDER BY a.i",
+                vec![vec![1, 1], vec![2, 0]],
+            ),
+        ] {
+            let want: Vec<Vec<Value>> = want
+                .into_iter()
+                .map(|row| row.into_iter().map(Value::Int64).collect())
+                .collect();
+            let found = db.execute_language(query, language, None).unwrap();
+            assert_eq!(found.rows(), want, "{language}: {query}");
+        }
+    }
+}
+
+/// The condition of a quantified edge holds for each edge of the path.
+#[test]
+fn a_label_test_in_a_quantified_edge_holds_for_each_edge() {
+    let found = people()
+        .execute("MATCH (a {i: 1})-[e WHERE e IS LABELED KNOWS]->{1,2}(b) RETURN b.i")
+        .unwrap();
+    assert_eq!(found.rows(), [[Value::Int64(2)]]);
+}
+
+/// A label test of an edge's end before a `SET` of that label reads the labels as they were, and
+/// one after it the new ones.
+#[test]
+fn a_label_test_of_an_expression_beside_a_set_of_the_label_reads_the_right_labels() {
+    for (query, found) in [
+        (
+            "MATCH (x)-[e]->(y) WHERE NOT startNode(e):Seen SET y:Seen RETURN x.i AS i ORDER BY i",
+            vec![1, 2],
+        ),
+        (
+            "MATCH (x)-[e]->(y) SET y:Seen WITH e, x WHERE startNode(e):Seen RETURN x.i AS i",
+            vec![2],
+        ),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(
+            "INSERT (:Person {name: 'Alix', i: 1})-[:KNOWS]->(:Person {name: 'Gus', i: 2})\
+             -[:LIKES]->(:City {name: 'Oslo', i: 3})",
+        )
+        .unwrap();
+        let rows = db.execute_language(query, "cypher", None).unwrap();
+        let found: Vec<Vec<Value>> = found.into_iter().map(|i| vec![Value::Int64(i)]).collect();
+        assert_eq!(rows.rows(), found, "{query}");
+        let seen = db
+            .execute("MATCH (n:Seen) RETURN n.i ORDER BY n.i")
+            .unwrap();
+        assert_eq!(
+            seen.rows(),
+            [[Value::Int64(2)], [Value::Int64(3)]],
+            "{query}"
+        );
+    }
+}
+
+/// `property_exists` and `IS DIRECTED` of a null are null, of another value that is no element
+/// false (ISO/IEC 39075 19.13 and 19.8, general rule 2 a).
+#[test]
+fn a_test_of_a_null_element_is_null() {
+    let db = people();
+    let (yes, no) = (Value::Bool(true), Value::Bool(false));
+    for language in LANGUAGES {
+        let optional = db
+            .execute_language(
+                "MATCH (a) OPTIONAL MATCH (a)-[e]->(b) RETURN a.i, property_exists(b, 'name'), \
+                 property_exists(e, 'name'), isDirected(e) ORDER BY a.i",
+                language,
+                None,
+            )
+            .unwrap();
+        let row = |i, node: &Value, edge: &Value, directed: &Value| {
+            vec![
+                Value::Int64(i),
+                node.clone(),
+                edge.clone(),
+                directed.clone(),
+            ]
+        };
+        let null = Value::Null;
+        let want = vec![
+            row(0, &no, &no, &yes),
+            row(1, &yes, &yes, &yes),
+            row(2, &yes, &yes, &yes),
+            row(3, &yes, &yes, &yes),
+            row(4, &null, &null, &null),
+            row(9, &null, &null, &null),
+        ];
+        assert_eq!(optional.rows(), want, "{language}");
+        for (test, want) in [
+            ("property_exists(null, 'name')", &null),
+            ("property_exists({name: 1}, 'name')", &no),
+            ("property_exists(3, 'name')", &no),
+            ("isDirected(null)", &null),
+            ("isDirected(3)", &no),
+        ] {
+            let found = db
+                .execute_language(&format!("RETURN {test}"), language, None)
+                .unwrap();
+            assert_eq!(&found.rows()[0][0], want, "{language}: {test}");
+        }
+    }
+}
+
+/// The nodes without an edge have no `b`, so they stay: one node has a `b` without a name.
+#[test]
+fn a_delete_after_a_test_of_a_missing_element_keeps_the_nodes_without_one() {
+    for (language, delete) in [
+        (
+            "gql",
+            "MATCH (a) OPTIONAL MATCH (a)-[e]->(b) FILTER NOT property_exists(b, 'name') DETACH DELETE a",
+        ),
+        (
+            "cypher",
+            "MATCH (a) OPTIONAL MATCH (a)-[e]->(b) WITH a, b WHERE NOT property_exists(b, 'name') \
+             DETACH DELETE a",
+        ),
+    ] {
+        let db = people();
+        db.execute_language(delete, language, None).unwrap();
+        let left = db.execute("MATCH (n) RETURN n.i ORDER BY n.i").unwrap();
+        let want: Vec<Vec<Value>> = [1, 2, 3, 4, 9].map(|i| vec![Value::Int64(i)]).to_vec();
+        assert_eq!(left.rows(), want, "{language}");
+    }
+}
+
+/// A `DELETE` after such a test removes the elements the variable would.
+#[test]
+fn a_delete_after_a_label_test_of_an_expression_removes_the_right_elements() {
+    let left = |language: &str, delete: &str| {
+        let db = people();
+        db.execute_language(delete, language, None).unwrap();
+        [
+            "MATCH (n) RETURN n.name AS name, n.i AS i ORDER BY i",
+            "MATCH ()-[e]->() RETURN type(e) AS t ORDER BY t",
+        ]
+        .map(|query| db.execute(query).unwrap().rows().to_vec())
+    };
+    for language in LANGUAGES {
+        for (by_expression, by_variable) in [
+            (
+                "MATCH (x)-[e]->(y) WHERE NOT startNode(e):Person DETACH DELETE x",
+                "MATCH (x)-[e]->(y) WHERE NOT x:Person DETACH DELETE x",
+            ),
+            (
+                "MATCH (x) WHERE NOT EXISTS { MATCH (x)-[e]->(y) WHERE startNode(e):Person } DETACH DELETE x",
+                "MATCH (x) WHERE NOT EXISTS { MATCH (x:Person)-[e]->(y) } DETACH DELETE x",
+            ),
+            (
+                "MATCH (x)-[e]->(y) WHERE NOT e:knows DELETE e",
+                "MATCH (x)-[e]->(y) WHERE type(e) <> 'KNOWS' DELETE e",
+            ),
+        ] {
+            let right = left(language, by_variable);
+            assert_ne!(
+                right,
+                left(language, "MATCH (n:None) DELETE n"),
+                "{by_variable}"
+            );
+            assert_eq!(
+                left(language, by_expression),
+                right,
+                "{language}: {by_expression}"
+            );
+        }
+    }
+}

@@ -494,6 +494,17 @@ fn case(name: &str) -> String {
                 "} ".repeat(50)
             )
         }
+        // In each root field, a field at every level of 120 types, each in the one before it.
+        Some(("a field at each of 120 types", roots)) => {
+            let roots: Vec<_> = (0..roots.parse().unwrap())
+                .map(|i: usize| format!("p{i}: Person {{ name ...F0 }} "))
+                .collect();
+            let fragments: Vec<_> = (0..119)
+                .map(|i| format!("fragment F{i} on A{i} {{ f{i} ...F{} }} ", i + 1))
+                .collect();
+            let (roots, fragments) = (roots.concat(), fragments.concat());
+            format!("{{ {roots}}} {fragments}fragment F119 on A119 {{ f119 }}")
+        }
         // As many fields under few conditions.
         Some(("conditions over fields", levels)) => {
             let fields: Vec<_> = (0..100).map(|i| format!("field{i}")).collect();
@@ -660,6 +671,101 @@ fn conditions_that_double_at_each_level_are_refused_by_the_length_limit() {
                 Err(error) if error.contains("query length limit of 1048576 bytes") => {}
                 given => wrong.push(format!("{over:?}, {name}: {given:?}")),
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A field at every level of nested types has a condition of its own, as long as the
+/// levels around it: the tests count as written out, though no two fields share them.
+#[test]
+fn conditions_that_add_up_are_refused_by_the_length_limit() {
+    let over = Over::PropertyGraph;
+    assert_eq!(in_a_child(over, "a field at each of 120 types:1"), Ok(3));
+    let error = in_a_child(over, "a field at each of 120 types:10").expect_err("72,600 tests");
+    assert!(
+        error.contains("query length limit of 1048576 bytes"),
+        "{error}"
+    );
+}
+
+/// Fields under one type condition share its test: each still has its value on the nodes
+/// of the type, and null on the others, wherever the condition stands.
+#[test]
+fn fields_that_share_a_type_condition_keep_their_values() {
+    let text = Value::from;
+    let (null, int) = (|| Value::Null, Value::Int64);
+    let alix = || vec![text("Alix"), int(30), text("Alix")];
+    let other = |name| vec![text(name), null(), null()];
+    let cases = [
+        (
+            "{ Person { name ... on Employee { age n: name } } }",
+            vec![alix(), other("Gus"), other("Mia")],
+        ),
+        // In a relationship, on the node it leads to.
+        (
+            "{ Person { name knows { n: name ... on Employee { age m: name } } } }",
+            vec![
+                vec![text("Alix"), text("Gus"), null(), null()],
+                vec![text("Gus"), text("Mia"), null(), null()],
+                vec![text("Mia"), text("Alix"), int(30), text("Alix")],
+            ],
+        ),
+        // On both nodes of one.
+        (
+            "{ Person { name ... on Employee { age a: age } \
+             knows { n: name ... on Employee { b: age c: age } } } }",
+            vec![
+                vec![text("Alix"), int(30), int(30), text("Gus"), null(), null()],
+                vec![text("Gus"), null(), null(), text("Mia"), null(), null()],
+                vec![text("Mia"), null(), null(), text("Alix"), int(30), int(30)],
+            ],
+        ),
+        // Next to a condition of one field.
+        (
+            "{ Person { name ... on Employee { age n: name } ... on Manager { a: age } } }",
+            vec![
+                [alix(), vec![null()]].concat(),
+                [other("Gus"), vec![null()]].concat(),
+                [other("Mia"), vec![null()]].concat(),
+            ],
+        ),
+        (
+            "{ Person { _count ... on Employee { sum_age max_age } } }",
+            vec![vec![int(3), int(30), int(30)]],
+        ),
+        (
+            "{ PersonAggregate { count ... on Employee { sum_age max_age } } }",
+            vec![vec![int(3), int(30), int(30)]],
+        ),
+        (
+            "{ Person { name ... on Employee { age n: name } } \
+             Employee { name ... on Person { age n: name } } }",
+            vec![alix(), alix(), other("Gus"), other("Mia")],
+        ),
+        (
+            "{ Person(orderBy: {age: DESC}, first: 2) { name ... on Employee { age n: name } } }",
+            vec![alix(), other("Mia")],
+        ),
+        (
+            "mutation { updatePerson(name: \"Alix\", age: 31) \
+             { name ... on Employee { age n: name } } }",
+            vec![vec![text("Alix"), int(31), text("Alix")]],
+        ),
+        // A new node has only the label it is created with.
+        (
+            "mutation { createPerson(name: \"Jules\", age: 52) \
+             { name ... on Employee { age n: name } } }",
+            vec![other("Jules")],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (query, expected) in cases {
+        match answer(Over::PropertyGraph, query) {
+            Ok((_, rows)) if rows == expected => {}
+            given => wrong.push(format!(
+                "`{query}`:\n  gives {given:?}\n  not   {expected:?}"
+            )),
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

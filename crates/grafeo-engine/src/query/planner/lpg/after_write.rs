@@ -44,8 +44,8 @@ use std::collections::HashSet;
 
 use super::Result;
 use crate::query::plan::{
-    AggregateOp, ApplyOp, CallProcedureOp, CreateElement, CreateOp, DeleteOp, LogicalExpression,
-    LogicalOperator, MergeOp, MergeRelationshipOp, ProjectOp, ReturnOp, SortOp, UnwindOp,
+    AggregateOp, ApplyOp, CreateElement, CreateOp, DeleteOp, LogicalExpression, LogicalOperator,
+    MergeOp, MergeRelationshipOp, ProjectOp, ReturnOp, SortOp, UnwindOp,
 };
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::plan::{BuiltinFunction, Callee};
@@ -508,13 +508,11 @@ fn changed_variables(op: &LogicalOperator) -> Vec<&str> {
 
 /// Whether `op` itself, not an operator below it, can change an element that
 /// is no variable of its rows: a `MERGE` with `ON MATCH`, a procedure that
-/// writes or that no built-in list names (a stored one), and any write this
-/// module does not look into.
+/// writes, and any write this module does not look into.
 fn changes_any(op: &LogicalOperator) -> bool {
     match op {
         LogicalOperator::Merge(merge) => changes_a_node(merge),
         LogicalOperator::MergeRelationship(merge) => !merge.on_match.is_empty(),
-        LogicalOperator::CallProcedure(call) => call.writes() || is_not_built_in(call),
         // The operators of most bodies, which the walk below need not ask.
         LogicalOperator::ParameterScan(_)
         | LogicalOperator::NodeScan(_)
@@ -527,19 +525,6 @@ fn changes_any(op: &LogicalOperator) -> bool {
         op if is_a_write(op) => false,
         op => op.has_mutations() && !op.each_child().any(LogicalOperator::has_mutations),
     }
-}
-
-/// Whether `call` names no built-in procedure: a stored one, whose body the
-/// plan does not show, or one the application registered.
-fn is_not_built_in(call: &CallProcedureOp) -> bool {
-    crate::procedures::registry().get(&call.name).is_none()
-}
-
-/// Whether `op` or an operator below it writes, or calls a procedure that may.
-fn may_write(op: &LogicalOperator) -> bool {
-    op.has_mutations()
-        || matches!(op, LogicalOperator::CallProcedure(call) if is_not_built_in(call))
-        || op.each_child().any(may_write)
 }
 
 /// Where a variable in the body of a subquery comes from.
@@ -755,7 +740,7 @@ pub(crate) fn edge_merge_reads_its_rows_first(merge: &MergeRelationshipOp) -> bo
 /// [`reads_its_rows_first`] of a `CALL`, a `FOREACH` or a `MERGE` of a path,
 /// which runs its body for each row.
 pub(crate) fn body_reads_its_rows_first(apply: &ApplyOp) -> bool {
-    if !may_write(&apply.subplan) {
+    if !apply.subplan.has_mutations() {
         return false;
     }
     // First with the names of the row not known, which every run of a small
@@ -843,7 +828,6 @@ impl<'a> MadeNodes<'a> {
                     matches!(Origin::of(&add.variable, input, row), Origin::Made)
                 })
             }
-            LogicalOperator::CallProcedure(_) => false,
             op => !is_a_write(op) && !changes_any(op),
         };
         only && op.each_child().all(|input| self.add(input, row))
@@ -878,6 +862,7 @@ impl<'a> MadeNodes<'a> {
             | LogicalOperator::Sort(_)
             | LogicalOperator::Eager(_)
             | LogicalOperator::Join(_)
+            | LogicalOperator::SubqueryJoin(_)
             | LogicalOperator::LeftJoin(_) => true,
             _ => false,
         };
@@ -974,12 +959,10 @@ pub(crate) fn clauses_after_a_write(root: &LogicalOperator) -> Vec<&LogicalOpera
 /// The writes in `root` the planner gives their rows once they are all read
 /// (see [`reads_its_rows_first`]; of a [chain](Chain) the lowest, which takes
 /// them for all of it), for EXPLAIN to mark; the subplan of an Apply
-/// is not searched, as in [`clauses_after_a_write`]. A call of a procedure that
-/// is not built in is left out: the plan does not show whether it writes.
+/// is not searched, as in [`clauses_after_a_write`].
 pub(crate) fn writes_with_their_rows_first(root: &LogicalOperator) -> Vec<&LogicalOperator> {
     let mut found = Vec::new();
     find_rows_first(root, false, &mut found);
-    found.retain(|op| op.has_mutations());
     found
 }
 
@@ -1882,9 +1865,8 @@ mod tests {
     }
 
     /// The optimizer notes on the plan that no write needs its rows first only
-    /// where none does, in the body of a subquery either, and leaves a plan
-    /// with a stored procedure to the planner, as its body may change. A plan
-    /// the optimizer did not see is not marked.
+    /// where none does, in the body of a subquery either. A plan the optimizer
+    /// did not see is not marked.
     #[cfg(feature = "cypher")]
     #[test]
     fn the_optimizer_marks_a_plan_whose_writes_take_their_rows_as_they_come() {
@@ -1904,7 +1886,7 @@ mod tests {
                 "MATCH (a:P) CALL { WITH a UNWIND [1, 2] AS i WITH a, a.n AS n SET a.n = n }",
                 false,
             ),
-            // Nothing to decide, and nothing the plan alone can decide.
+            // Nothing to decide, and rows not known to come in one pass.
             ("MATCH (a:P) RETURN a.k", false),
             ("MATCH (a:P) CALL mine(a.k) YIELD n SET a.n = n", false),
         ] {
@@ -2024,7 +2006,7 @@ mod tests {
                 changes.add_body(&apply.subplan, row.as_ref());
                 assert_eq!(
                     body_reads_its_rows_first(apply),
-                    may_write(&apply.subplan)
+                    apply.subplan.has_mutations()
                         && !with_the_names
                         && changes.needs_the_rows_of(&apply.input),
                     "{statement}"

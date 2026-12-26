@@ -21,8 +21,8 @@
 use std::collections::HashSet;
 
 use crate::query::plan::{
-    BinaryOp, DelimScanOp, FilterOp, JoinCondition, JoinOp, JoinType, LogicalExpression,
-    LogicalOperator, MarkJoinOp, UnaryOp,
+    BinaryOp, DelimScanOp, FilterOp, JoinOp, JoinType, LogicalExpression, LogicalOperator,
+    SubqueryJoinOp, SubquerySide, SubqueryTest, UnaryOp,
 };
 use crate::query::planner::lpg::subquery::{
     expression_names, subplan_variables, visit_guarded_subqueries,
@@ -30,12 +30,13 @@ use crate::query::planner::lpg::subquery::{
 
 /// `op` with each top-level `EXISTS` and `NOT EXISTS` of its filters that
 /// reads the filtered rows' variables planned as a delim join (a semi or
-/// anti join whose right side starts from a [`DelimScanOp`]), and each other
-/// such `EXISTS` of them as a mark join ([`MarkJoinOp`]). A filter keeps
-/// what does not fit: an `EXISTS` the node's own edges answer (the edge
-/// check, which is faster), one whose guard reads more than the variables
-/// it shares (planned per row, where the guard skips rows), any above a
-/// write, and shapes the rewrite does not know.
+/// anti join with a subquery that starts from a [`DelimScanOp`]), and each
+/// other such `EXISTS` of them as a mark join: the sides of one
+/// [`SubqueryJoinOp`] per filter. A filter keeps what does not fit: an
+/// `EXISTS` the node's own edges answer (the edge check, which is faster),
+/// one whose guard reads more than the variables it shares (planned per row,
+/// where the guard skips rows), any above a write, and shapes the rewrite
+/// does not know.
 pub(super) fn decorrelate_exists(op: LogicalOperator) -> LogicalOperator {
     let mut marks = 0;
     decorrelate(op, &mut marks)
@@ -95,13 +96,13 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
     };
     let mut conjuncts = Vec::new();
     and_chain(filter.predicate.clone(), &mut conjuncts);
-    let mut joins = Vec::new();
+    let mut sides = Vec::new();
     let mut plain = Vec::new();
     let mut other = Vec::new();
     let mut marked = Vec::new();
     for conjunct in conjuncts {
         match delim_join_of(&conjunct, &bound) {
-            Some(join) => joins.push(join),
+            Some(side) => sides.push(side),
             None if has_subquery(&conjunct) => {
                 let before = marked.len();
                 let conjunct = mark_exists(conjunct, &bound, marks, &mut marked);
@@ -124,7 +125,9 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
             None => plain.push(conjunct),
         }
     }
-    if joins.is_empty() && marked.is_empty() {
+    // The sides that drop rows come first, so the marks start from fewer.
+    sides.append(&mut marked);
+    if sides.is_empty() {
         return LogicalOperator::Filter(filter);
     }
     // The plain conjuncts filter first, so the subqueries start from the
@@ -137,28 +140,10 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
             pushdown_hint: None,
         });
     }
-    for (subplan, join_type, shared) in joins {
-        input = LogicalOperator::Join(JoinOp {
-            left: Box::new(input),
-            right: Box::new(subplan),
-            join_type,
-            conditions: shared
-                .into_iter()
-                .map(|name| JoinCondition {
-                    left: LogicalExpression::Variable(name.clone()),
-                    right: LogicalExpression::Variable(name),
-                })
-                .collect(),
-        });
-    }
-    for (right, shared, column) in marked {
-        input = LogicalOperator::MarkJoin(MarkJoinOp {
-            left: Box::new(input),
-            right: Box::new(right),
-            shared,
-            column,
-        });
-    }
+    input = LogicalOperator::SubqueryJoin(SubqueryJoinOp {
+        left: Box::new(input),
+        sides,
+    });
     match LogicalExpression::conjunction(other) {
         Some(predicate) => LogicalOperator::Filter(FilterOp {
             predicate,
@@ -171,33 +156,34 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
 
 /// `conjunct` with each `EXISTS` in it that fits a delim join (see
 /// [`delim_join_of`]) read from the column of a mark join, which it adds to
-/// `marked` as (right side, shared variables, column). An `EXISTS` with a
-/// guard that reads only the shared variables starts from the values the
-/// guard passes; one whose guard reads more stays, to run per row.
+/// `marked`. An `EXISTS` with a guard that reads only the shared variables
+/// starts from the values the guard passes; one whose guard reads more stays,
+/// to run per row.
 fn mark_exists(
     mut conjunct: LogicalExpression,
     bound: &HashSet<String>,
     marks: &mut usize,
-    marked: &mut Vec<(LogicalOperator, Vec<String>, String)>,
+    marked: &mut Vec<SubquerySide>,
 ) -> LogicalExpression {
     let _ = visit_guarded_subqueries(&mut conjunct, None, &mut |subquery, guard| {
         if !matches!(subquery, LogicalExpression::ExistsSubquery(_)) {
             return Ok(());
         }
-        let Some((mut right, _, shared)) = delim_join_of(subquery, bound) else {
+        let Some(mut side) = delim_join_of(subquery, bound) else {
             return Ok(());
         };
         if let Some(guard) = guard {
             let mut names = HashSet::new();
             if !expression_names(guard, &mut names)
-                || !names.iter().all(|name| shared.contains(name))
+                || !names.iter().all(|name| side.shared.contains(name))
             {
                 return Ok(());
             }
-            right = guard_values(right, guard);
+            side.plan = guard_values(side.plan, guard);
         }
         let column = mark_column(marks, bound);
-        marked.push((right, shared, column.clone()));
+        side.test = SubqueryTest::Mark(column.clone());
+        marked.push(side);
         *subquery = LogicalExpression::Variable(column);
         Ok(())
     });
@@ -229,20 +215,18 @@ fn mark_column(marks: &mut usize, bound: &HashSet<String>) -> String {
     }
 }
 
-/// The right side, join type and shared variables of the delim join of
-/// `conjunct`, an `EXISTS` or `NOT EXISTS` over rows that bind `bound`, when
-/// it fits.
-fn delim_join_of(
-    conjunct: &LogicalExpression,
-    bound: &HashSet<String>,
-) -> Option<(LogicalOperator, JoinType, Vec<String>)> {
-    let (subplan, join_type) = match conjunct {
-        LogicalExpression::ExistsSubquery(subplan) => (subplan.as_ref(), JoinType::Semi),
+/// The delim join of `conjunct`, an `EXISTS` or `NOT EXISTS` over rows that bind
+/// `bound`, when it fits.
+fn delim_join_of(conjunct: &LogicalExpression, bound: &HashSet<String>) -> Option<SubquerySide> {
+    let (subplan, test) = match conjunct {
+        LogicalExpression::ExistsSubquery(subplan) => (subplan.as_ref(), SubqueryTest::Exists),
         LogicalExpression::Unary {
             op: UnaryOp::Not,
             operand,
         } => match operand.as_ref() {
-            LogicalExpression::ExistsSubquery(subplan) => (subplan.as_ref(), JoinType::Anti),
+            LogicalExpression::ExistsSubquery(subplan) => {
+                (subplan.as_ref(), SubqueryTest::NotExists)
+            }
             _ => return None,
         },
         _ => return None,
@@ -265,7 +249,11 @@ fn delim_join_of(
     shared
         .iter()
         .all(|name| given.contains(name))
-        .then_some((rewritten, join_type, shared))
+        .then_some(SubquerySide {
+            plan: rewritten,
+            shared,
+            test,
+        })
 }
 
 /// `subplan` starting from the distinct values of `shared`: its scan of a
@@ -361,13 +349,15 @@ fn replace_shared_scan(
     values: LogicalOperator,
 ) -> LogicalOperator {
     let mut values = Some(values);
-    replace_in(plan, shared, &mut values)
+    replace_in(plan, shared, &mut values, None)
 }
 
+/// `followed` is the variable an expand right above `plan` starts from.
 fn replace_in(
     plan: LogicalOperator,
     shared: &[String],
     values: &mut Option<LogicalOperator>,
+    followed: Option<&str>,
 ) -> LogicalOperator {
     match plan {
         // The shared values in place of the outer row's.
@@ -394,10 +384,17 @@ fn replace_in(
                     input: Box::new(start),
                     pushdown_hint: None,
                 }),
-                None => start,
+                // No edge leaves a null; a node alone must be one.
+                None if followed == Some(scan.variable.as_str()) => start,
+                None => super::cycles::not_null(LogicalExpression::Variable(scan.variable), start),
             }
         }
-        other => other.map_children(|child| replace_in(child, shared, values)),
+        LogicalOperator::Expand(mut expand) => {
+            let from = Some(expand.from_variable.as_str());
+            expand.input = Box::new(replace_in(*expand.input, shared, values, from));
+            LogicalOperator::Expand(expand)
+        }
+        other => other.map_children(|child| replace_in(child, shared, values, None)),
     }
 }
 

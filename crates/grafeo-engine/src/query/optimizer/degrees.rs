@@ -16,7 +16,9 @@ use grafeo_core::graph::Direction;
 use grafeo_core::graph::traits::{DEGREE_SAMPLE_NODES, GraphStore};
 use grafeo_core::statistics::Statistics;
 
-use crate::query::plan::{ExpandDirection, ExpandOp, LogicalExpression, LogicalOperator};
+use crate::query::plan::{
+    ExpandDirection, ExpandOp, LogicalExpression, LogicalOperator, SubqueryTest,
+};
 use crate::query::planner::lpg::scan::label_check;
 use crate::query::planner::lpg::seek::split_conjuncts;
 
@@ -418,6 +420,17 @@ fn labels_of<'a>(op: &'a LogicalOperator, variable: &str, labels: &mut Vec<&'a s
         LogicalOperator::Join(join) => {
             labels_of(&join.left, variable, labels);
             labels_of(&join.right, variable, labels);
+        }
+        LogicalOperator::SubqueryJoin(join) => {
+            labels_of(&join.left, variable, labels);
+            // A kept row matches, so its node has the labels the subquery checks.
+            for side in &join.sides {
+                if side.test == SubqueryTest::Exists
+                    && side.shared.iter().any(|name| name == variable)
+                {
+                    labels_of(&side.plan, variable, labels);
+                }
+            }
         }
         _ => {}
     }

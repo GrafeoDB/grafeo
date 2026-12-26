@@ -200,6 +200,10 @@ RETURN n.name
 MATCH (n)
 WHERE n IS NOT LABELED Inactive
 RETURN n.name
+
+MATCH (a)-[r]->(b)
+WHERE r IS LABELED KNOWS
+RETURN a.name, b.name
 ```
 
 ### IS SOURCE OF / IS DESTINATION OF

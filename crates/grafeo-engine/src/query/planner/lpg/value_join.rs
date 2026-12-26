@@ -540,11 +540,11 @@ mod tests {
     #[test]
     fn only_a_statement_of_deletes_writes_only_deletes() {
         assert!(writes_only_deletes(&delete(scan("n"))));
-        let load = LogicalOperator::CallProcedure(CallProcedureOp {
-            name: vec!["grafeo".to_string(), "load_nodes_csv".to_string()],
-            arguments: vec![],
-            yield_items: None,
-        });
+        let load = LogicalOperator::CallProcedure(CallProcedureOp::new(
+            vec!["grafeo".to_string(), "load_nodes_csv".to_string()],
+            vec![],
+            None,
+        ));
         assert!(
             !writes_only_deletes(&delete(load)),
             "a procedure that writes"

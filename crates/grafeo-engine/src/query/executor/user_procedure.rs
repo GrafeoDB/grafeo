@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use grafeo_adapters::query::limits::ParseLimits;
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, Result};
 use grafeo_core::execution::DataChunk;
@@ -16,22 +17,24 @@ use grafeo_core::execution::operators::{
     Operator, OperatorError, OperatorResult, PathExpansions, ReadCounter, WriteCounter,
 };
 
+use crate::catalog::Catalog;
 use crate::database::QueryResult;
 use crate::query::binder::Binder;
-use crate::query::plan::LogicalPlan;
+use crate::query::plan::{CallWrites, LogicalOperator, LogicalPlan};
 use crate::query::processor::substitute_params;
 use crate::session::StatementPlanning;
 
 /// How deep stored procedure calls nest at most: the body of a call this
 /// deep that calls a procedure fails (a procedure that calls itself, for
-/// one), and the check of whether a statement writes takes such a call to
-/// write.
+/// one).
 pub(crate) const MAX_CALL_DEPTH: u8 = 16;
 
 /// The body of procedure `name` with the call's arguments bound to its
 /// parameters, as a statement's parameters are (values, never query text),
 /// translated and bound as a statement is, so a mistake in it is found when
-/// the call is planned, before anything runs.
+/// the call is planned, before anything runs. Returned with what the procedures
+/// it calls write: `known`, when the call is itself in a body, whose first
+/// caller found it.
 ///
 /// # Errors
 ///
@@ -42,8 +45,10 @@ pub(crate) fn bind_body(
     name: &str,
     body: &str,
     params: &HashMap<String, Value>,
-    limits: &grafeo_adapters::query::limits::ParseLimits,
-) -> Result<LogicalPlan> {
+    catalog: &Catalog,
+    limits: &ParseLimits,
+    known: Option<&Arc<ProcedureWrites>>,
+) -> Result<(LogicalPlan, Arc<ProcedureWrites>)> {
     let in_procedure = |error: Error| match error {
         Error::Query(mut query) => {
             query.message = format!("procedure '{name}': {}", query.message);
@@ -63,8 +68,112 @@ pub(crate) fn bind_body(
     // A pattern through a node or edge bound before is checked, as in a
     // session's plan (the optimizer's first pass; the body skips the
     // optimizer).
-    plan.root = crate::query::optimizer::close_cycles(plan.root);
-    Ok(plan)
+    (plan.root, _) = crate::query::optimizer::close_cycles(plan.root, &[]);
+    let known = known
+        .cloned()
+        .unwrap_or_else(|| Arc::new(procedure_writes(&plan.root, catalog, limits)));
+    plan.root = with_calls_marked(plan.root, &known);
+    Ok((plan, known))
+}
+
+/// What each stored procedure a plan reaches writes, by its name.
+pub(crate) type ProcedureWrites = HashMap<String, CallWrites>;
+
+/// `plan`, with what each call of a stored procedure in it writes, by the
+/// procedure's body and the procedures that one calls (see [`CallWrites`]).
+/// Every translated plan passes here before anything reads
+/// [`has_mutations`](LogicalOperator::has_mutations): the optimizer and the
+/// planner treat such a call as the write its body is, written inline.
+pub(crate) fn mark_writes(
+    plan: LogicalOperator,
+    catalog: &Catalog,
+    limits: &ParseLimits,
+) -> LogicalOperator {
+    let found = procedure_writes(&plan, catalog, limits);
+    with_calls_marked(plan, &found)
+}
+
+/// What each stored procedure writes that `plan` calls, or that one of those
+/// calls.
+fn procedure_writes(
+    plan: &LogicalOperator,
+    catalog: &Catalog,
+    limits: &ParseLimits,
+) -> ProcedureWrites {
+    let mut found = HashMap::new();
+    if !catalog.has_procedures() {
+        return found;
+    }
+    // The body of every procedure the plan reaches, translated once and read
+    // one after another: a long chain of calls takes no more stack than one.
+    let mut bodies = Vec::new();
+    let mut open = stored_calls(plan);
+    while let Some(name) = open.pop() {
+        if found.contains_key(&name) {
+            continue;
+        }
+        let Some(procedure) = catalog.get_procedure(&name) else {
+            continue;
+        };
+        found.insert(name.clone(), CallWrites::Nothing);
+        // A body that does not translate fails when the call is planned.
+        if let Ok(body) = crate::query::translators::gql::translate(&procedure.body, limits) {
+            open.extend(stored_calls(&body.root));
+            bodies.push((name, body));
+        }
+    }
+    // Procedures may call each other in a circle, so this goes on until no
+    // answer changes. An answer only ever goes from reading to writing.
+    let mut changed = !bodies.is_empty();
+    while changed {
+        changed = false;
+        // Most bodies were found after the ones that call them.
+        for (name, body) in bodies.iter_mut().rev() {
+            let root = std::mem::replace(&mut body.root, LogicalOperator::Empty);
+            body.root = with_calls_marked(root, &found);
+            let writes = if body.graph.is_none() && body.root.writes_its_graph() {
+                CallWrites::ItsGraph
+            } else if body.root.has_mutations() {
+                CallWrites::AnotherGraph
+            } else {
+                CallWrites::Nothing
+            };
+            changed |= found.insert(name.clone(), writes) != Some(writes);
+        }
+    }
+    found
+}
+
+/// The names of the procedures `plan` calls, but for the load procedures, which
+/// the planner takes before a stored one.
+fn stored_calls(plan: &LogicalOperator) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut open = vec![plan];
+    while let Some(op) = open.pop() {
+        if let LogicalOperator::CallProcedure(call) = op
+            && !crate::loader::is_load(&call.name)
+        {
+            names.push(call.stored_name());
+        }
+        open.extend(op.children());
+    }
+    names
+}
+
+/// `plan`, with what `found` says of each procedure on the calls of it.
+fn with_calls_marked(plan: LogicalOperator, found: &ProcedureWrites) -> LogicalOperator {
+    if found.is_empty() {
+        return plan;
+    }
+    match plan {
+        LogicalOperator::CallProcedure(mut call) if !crate::loader::is_load(&call.name) => {
+            if let Some(writes) = found.get(&call.stored_name()) {
+                call.writes = *writes;
+            }
+            LogicalOperator::CallProcedure(call)
+        }
+        op => op.map_children(|child| with_calls_marked(child, found)),
+    }
 }
 
 /// What the body of a stored procedure runs with.

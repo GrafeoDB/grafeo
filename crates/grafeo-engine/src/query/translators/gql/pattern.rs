@@ -193,6 +193,26 @@ impl GqlTranslator {
                      in a RETURN ... NEXT or a WITH before the MERGE",
                 ))
             })?;
+        // A bound name stays what it is: no new node or edge takes it.
+        let bound =
+            |variable: &Option<String>| variable.clone().filter(|name| outer_names.contains(name));
+        for node in std::iter::once(&path.source).chain(path.edges.iter().map(|edge| &edge.target))
+        {
+            if (!node.labels.is_empty() || !node.properties.is_empty())
+                && let Some(name) = bound(&node.variable)
+            {
+                return Err(semantic(&format!(
+                    "Variable '{name}' is already bound, so MERGE cannot give it labels or \
+                     properties: set them with SET {name}:Label or SET {name}.key = value"
+                )));
+            }
+        }
+        if let Some(name) = path.edges.iter().find_map(|edge| bound(&edge.variable)) {
+            return Err(semantic(&format!(
+                "Variable '{name}' is already bound, so MERGE cannot make a relationship of \
+                 that name"
+            )));
+        }
         let mut new: Vec<String> = Vec::new();
         for element in elements {
             if !outer_names.contains(&element) && !new.contains(&element) {
@@ -225,9 +245,11 @@ impl GqlTranslator {
         }
         let branch = |first: ast::QueryClause, set: Option<&Vec<ast::PropertyAssignment>>| {
             let set = set.map(|assignments| ast::SetClause {
-                assignments: assignments.clone(),
-                map_assignments: Vec::new(),
-                label_operations: Vec::new(),
+                items: assignments
+                    .iter()
+                    .cloned()
+                    .map(ast::SetItem::Property)
+                    .collect(),
                 span: None,
             });
             let mut statement = ast::QueryStatement {

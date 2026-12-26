@@ -21,7 +21,7 @@ use crate::query::planner::common::output_column_name;
 use grafeo_common::types::LogicalType;
 use grafeo_common::utils::error::{QueryError, QueryErrorKind};
 use grafeo_core::execution::operators::{
-    ApplyOperator, ExpressionPredicate, JoinType, NestedLoopJoinOperator, ParameterState,
+    ApplyOperator, ExpressionPredicate, JoinType, NestedLoopJoinOperator, ParameterState, Steps,
 };
 use grafeo_core::graph::GraphStore;
 
@@ -49,41 +49,34 @@ impl super::Planner {
     }
 
     /// Plans every `EXISTS` and `COUNT` subquery in `expression` that the edge
-    /// check cannot answer as a correlated `Apply` over `input`, which adds a
-    /// column with its count. Returns the expression with each such subquery
-    /// replaced by a read of that column (`> 0` for `EXISTS`), and the input
-    /// and columns with the new ones. `input_writes`: whether the input's
+    /// check cannot answer as a correlated `Apply`, a step over the rows of
+    /// `steps`, which adds a column with its count to `columns`. Returns the
+    /// expression with each such subquery replaced by a read of that column
+    /// (`> 0` for `EXISTS`). `input_writes`: whether the input's
     /// plan writes, which lifts every subquery (see
     /// [`Self::has_subquery_to_lift`] and [`Self::plan_counted_subquery`]).
     pub(super) fn lift_subqueries(
         &self,
         expression: &LogicalExpression,
-        mut input: Box<dyn Operator>,
-        mut columns: Vec<String>,
+        steps: &mut Steps,
+        columns: &mut Vec<String>,
         input_writes: bool,
-    ) -> Result<(LogicalExpression, Box<dyn Operator>, Vec<String>)> {
+    ) -> Result<LogicalExpression> {
         let mut expression = expression.clone();
         visit_guarded_subqueries(&mut expression, None, &mut |subquery, guard| {
-            if !input_writes && self.edge_check_answers(subquery, Some(&columns)) {
+            if !input_writes && self.edge_check_answers(subquery, Some(columns)) {
                 return Ok(());
             }
-            let column = self.next_subquery_column(&columns);
-            let outer = std::mem::replace(
-                &mut input,
-                Box::new(grafeo_core::execution::operators::EmptyOperator::new(
-                    vec![],
-                )),
-            );
+            let column = self.next_subquery_column(columns);
             let run = PerRow {
-                outer,
-                outer_columns: &columns,
+                outer_columns: columns,
                 column: &column,
                 input_writes,
                 guard,
             };
             if let LogicalExpression::ValueSubquery(subplan) = subquery {
-                input = self.without_profiling(|| {
-                    self.plan_value_subquery(run, subplan.as_ref().clone())
+                self.without_profiling(|| {
+                    self.plan_value_subquery(run, steps, subplan.as_ref().clone())
                 })?;
                 columns.push(column.clone());
                 *subquery = LogicalExpression::Variable(column);
@@ -94,7 +87,7 @@ impl super::Planner {
                 LogicalExpression::CountSubquery(subplan) => (subplan.as_ref().clone(), false),
                 _ => return Ok(()),
             };
-            input = self.without_profiling(|| self.plan_counted_subquery(run, subplan, exists))?;
+            self.without_profiling(|| self.plan_counted_subquery(run, steps, subplan, exists))?;
             columns.push(column.clone());
             let count = LogicalExpression::Variable(column);
             *subquery = if exists {
@@ -108,7 +101,7 @@ impl super::Planner {
             };
             Ok(())
         })?;
-        Ok((expression, input, columns))
+        Ok(expression)
     }
 
     /// Lifts the subqueries of `RETURN` items (see [`Self::lift_subqueries`]),
@@ -116,7 +109,7 @@ impl super::Planner {
     pub(super) fn lift_return_items(
         &self,
         items: &[ReturnItem],
-        mut input: Box<dyn Operator>,
+        input: Box<dyn Operator>,
         mut columns: Vec<String>,
         input_writes: bool,
     ) -> Result<(Option<Vec<ReturnItem>>, Box<dyn Operator>, Vec<String>)> {
@@ -126,16 +119,15 @@ impl super::Planner {
         {
             return Ok((None, input, columns));
         }
+        let mut steps = Steps::over(input);
         let mut lifted = Vec::with_capacity(items.len());
         for item in items {
             let alias = Some(output_column_name(item.alias.as_deref(), &item.expression));
-            let (expression, lifted_input, lifted_columns) =
-                self.lift_subqueries(&item.expression, input, columns, input_writes)?;
-            input = lifted_input;
-            columns = lifted_columns;
+            let expression =
+                self.lift_subqueries(&item.expression, &mut steps, &mut columns, input_writes)?;
             lifted.push(ReturnItem { expression, alias });
         }
-        Ok((Some(lifted), input, columns))
+        Ok((Some(lifted), steps.into_operator(), columns))
     }
 
     /// Lifts the subqueries of `WITH` and `LET` projections (see
@@ -144,7 +136,7 @@ impl super::Planner {
     pub(super) fn lift_projections(
         &self,
         projections: &[Projection],
-        mut input: Box<dyn Operator>,
+        input: Box<dyn Operator>,
         mut columns: Vec<String>,
         input_writes: bool,
     ) -> Result<(Option<Vec<Projection>>, Box<dyn Operator>, Vec<String>)> {
@@ -153,19 +145,22 @@ impl super::Planner {
         }) {
             return Ok((None, input, columns));
         }
+        let mut steps = Steps::over(input);
         let mut lifted = Vec::with_capacity(projections.len());
         for projection in projections {
             let alias = Some(output_column_name(
                 projection.alias.as_deref(),
                 &projection.expression,
             ));
-            let (expression, lifted_input, lifted_columns) =
-                self.lift_subqueries(&projection.expression, input, columns, input_writes)?;
-            input = lifted_input;
-            columns = lifted_columns;
+            let expression = self.lift_subqueries(
+                &projection.expression,
+                &mut steps,
+                &mut columns,
+                input_writes,
+            )?;
             lifted.push(Projection { expression, alias });
         }
-        Ok((Some(lifted), input, columns))
+        Ok((Some(lifted), steps.into_operator(), columns))
     }
 
     /// Whether the edge check answers this `EXISTS` or `COUNT` subquery: one
@@ -220,7 +215,7 @@ impl super::Planner {
         }
     }
 
-    /// Plans `subplan` once per row of `outer`, counting its rows (up to one
+    /// Plans `subplan` once per row of `steps`, counting its rows (up to one
     /// when `exists`), as a correlated `Apply` that adds the count as `column`.
     /// A subquery that shares nothing with the row is counted once and joined
     /// to every row. Below a write (`input_writes`) it is counted after all
@@ -228,10 +223,11 @@ impl super::Planner {
     fn plan_counted_subquery(
         &self,
         run: PerRow<'_>,
+        steps: &mut Steps,
         subplan: LogicalOperator,
         exists: bool,
-    ) -> Result<Box<dyn Operator>> {
-        let (seeded, shared) = seed_with_row(run.outer_columns, subplan)?;
+    ) -> Result<()> {
+        let (seeded, shared, _) = seed_with_row(run.outer_columns, subplan)?;
         let counted_input = if exists {
             LogicalOperator::Limit(LimitOp {
                 count: 1.into(),
@@ -260,17 +256,18 @@ impl super::Planner {
             optional: false,
             skipped: Value::Int64(0),
         };
-        self.join_per_row(run, &counted, shared, &added)
+        self.join_per_row(run, steps, &counted, shared, &added)
     }
 
-    /// Plans a `VALUE` subquery once per row of `outer`: the value of the one
+    /// Plans a `VALUE` subquery once per row of `steps`: the value of the one
     /// column its first row returns, or null when it returns no row, added
     /// as `column` (see [`Self::plan_counted_subquery`] for the rest).
     fn plan_value_subquery(
         &self,
         run: PerRow<'_>,
+        steps: &mut Steps,
         subplan: LogicalOperator,
-    ) -> Result<Box<dyn Operator>> {
+    ) -> Result<()> {
         let returned = returned_column(&subplan).ok_or_else(|| {
             Error::from(QueryError::new(
                 QueryErrorKind::Semantic,
@@ -288,29 +285,29 @@ impl super::Planner {
             })),
             pass_through_input: false,
         });
-        let (seeded, shared) = seed_with_row(run.outer_columns, valued)?;
+        let (seeded, shared, _) = seed_with_row(run.outer_columns, valued)?;
         let added = AddedColumn {
             logical_type: LogicalType::Any,
             optional: true,
             skipped: Value::Null,
         };
-        self.join_per_row(run, &seeded, shared, &added)
+        self.join_per_row(run, steps, &seeded, shared, &added)
     }
 
     /// Joins `inner`, which gives the `added` column and at most one row, to
-    /// each row of `run.outer`, with the `shared` columns of the row as its
+    /// each row of `steps`, with the `shared` columns of the row as its
     /// parameters (with nothing shared it runs once). Below a write it runs
     /// after all the rows are read, so it sees what they wrote. A row the
     /// guard rejects does not run it.
     fn join_per_row(
         &self,
         run: PerRow<'_>,
+        steps: &mut Steps,
         inner: &LogicalOperator,
         shared: Vec<String>,
         added: &AddedColumn,
-    ) -> Result<Box<dyn Operator>> {
+    ) -> Result<()> {
         let PerRow {
-            outer,
             outer_columns,
             input_writes,
             guard,
@@ -328,11 +325,13 @@ impl super::Planner {
             } else {
                 JoinType::Cross
             };
-            let mut join = NestedLoopJoinOperator::new(outer, inner, None, join_type, schema);
-            if input_writes {
-                join = join.with_left_first();
-            }
-            return Ok(Box::new(join));
+            return steps.add(input_writes, |outer| {
+                let mut join = NestedLoopJoinOperator::new(outer, inner, None, join_type, schema);
+                if input_writes {
+                    join = join.with_left_first();
+                }
+                Ok(Box::new(join))
+            });
         }
 
         let state = Arc::new(ParameterState::new(shared.clone()));
@@ -343,17 +342,20 @@ impl super::Planner {
         let (inner, _) = self.plan_beside(outer_columns, || {
             self.plan_for_a_row(Some(&state), input_writes, inner)
         })?;
-        let mut apply = ApplyOperator::new_correlated(outer, inner, state, indices);
-        if added.optional {
-            apply = apply.with_optional(1);
-        }
-        if let Some(guard) = self.row_guard(guard, outer_columns)? {
-            apply = apply.with_guard(Box::new(guard), vec![added.skipped.clone()]);
-        }
-        if input_writes {
-            apply = apply.with_outer_first();
-        }
-        Ok(Box::new(apply))
+        let guard = self.row_guard(guard, outer_columns)?;
+        steps.add(input_writes, |outer| {
+            let mut apply = ApplyOperator::new_correlated(outer, inner, state, indices);
+            if added.optional {
+                apply = apply.with_optional(1);
+            }
+            if let Some(guard) = guard {
+                apply = apply.with_guard(Box::new(guard), vec![added.skipped.clone()]);
+            }
+            if input_writes {
+                apply = apply.with_outer_first();
+            }
+            Ok(Box::new(apply))
+        })
     }
 
     /// The guard (see [`visit_guarded_subqueries`]) as a predicate over the
@@ -406,11 +408,12 @@ struct AddedColumn {
 /// or edge of the outer row matches that node or edge, as a later MATCH does:
 /// with the parameters at its start, the variables they bring are bound, and
 /// the cycle pass turns a pattern variable bound again into a check that it
-/// is the same.
+/// is the same. Also the variables that pass made, which mean nothing outside
+/// the subplan.
 pub(super) fn seed_with_row(
     outer_columns: &[String],
     subplan: LogicalOperator,
-) -> Result<(LogicalOperator, Vec<String>)> {
+) -> Result<(LogicalOperator, Vec<String>, HashSet<String>)> {
     let shared: Vec<String> = match subplan_variables(&subplan) {
         Some(names) => outer_columns
             .iter()
@@ -432,7 +435,8 @@ pub(super) fn seed_with_row(
             "Unsupported subquery: no pattern to start from the outer row".to_string(),
         ));
     }
-    Ok((crate::query::optimizer::close_cycles(seeded), shared))
+    let (closed, made) = crate::query::optimizer::close_cycles(seeded, outer_columns);
+    Ok((closed, shared, made))
 }
 
 /// The name of the one column a subquery's final `RETURN` gives (under its
@@ -459,12 +463,11 @@ fn returned_column(plan: &LogicalOperator) -> Option<String> {
     }
 }
 
-/// Where a lifted subquery runs: once per row of `outer` (whose columns are
+/// Where a lifted subquery runs: once per row (whose columns are
 /// `outer_columns`), adding `column`; after all the rows are read when the
 /// input writes (`input_writes`); and not for a row its `guard` rejects (see
 /// [`visit_guarded_subqueries`]).
 struct PerRow<'a> {
-    outer: Box<dyn Operator>,
     outer_columns: &'a [String],
     column: &'a str,
     input_writes: bool,
@@ -572,62 +575,28 @@ pub(crate) fn visit_guarded_subqueries(
     }
 }
 
-/// [`visit_guarded_subqueries`] of an `AND` chain: each member with the
-/// guard plus the tests of the chain's other subquery-free members.
+/// [`visit_guarded_subqueries`] of an `AND` chain: each member that holds a
+/// subquery with the guard plus the tests of the subquery-free members.
 fn visit_and_chain(
     chain: &mut LogicalExpression,
     guard: Option<&LogicalExpression>,
     f: &mut dyn FnMut(&mut LogicalExpression, Option<&LogicalExpression>) -> Result<()>,
 ) -> Result<()> {
     let mut members = Vec::new();
-    and_chain(chain, &mut members);
-    let tests: Vec<Option<LogicalExpression>> = members
-        .iter()
-        .map(|member| (!has_subquery(member)).then(|| is_not_false((*member).clone())))
-        .collect();
-    let mut members = Vec::new();
     and_chain_mut(chain, &mut members);
-    for (index, member) in members.into_iter().enumerate() {
-        if tests[index].is_some() {
-            continue;
-        }
-        let mut inner = guard.cloned();
-        for test in tests
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .filter_map(|(_, test)| test.as_ref())
-        {
-            inner = Some(match inner {
-                Some(guard) => LogicalExpression::Binary {
-                    left: Box::new(guard),
-                    op: BinaryOp::And,
-                    right: Box::new(test.clone()),
-                },
-                None => test.clone(),
-            });
-        }
-        visit_guarded_subqueries(member, inner.as_ref(), f)?;
+    let (with_subqueries, plain): (Vec<_>, Vec<_>) =
+        members.into_iter().partition(|member| has_subquery(member));
+    if with_subqueries.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let tests = plain.into_iter().map(|member| is_not_false(member.clone()));
+    let guard = LogicalExpression::conjunction(guard.cloned().into_iter().chain(tests));
+    with_subqueries
+        .into_iter()
+        .try_for_each(|member| visit_guarded_subqueries(member, guard.as_ref(), f))
 }
 
-/// The members of the `AND` chain `expression`, in order.
-fn and_chain<'a>(expression: &'a LogicalExpression, out: &mut Vec<&'a LogicalExpression>) {
-    match expression {
-        LogicalExpression::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => {
-            and_chain(left, out);
-            and_chain(right, out);
-        }
-        member => out.push(member),
-    }
-}
-
-/// [`and_chain`], to change the members.
+/// The members of the `AND` chain `expression`, in order, to change them.
 fn and_chain_mut<'a>(
     expression: &'a mut LogicalExpression,
     out: &mut Vec<&'a mut LogicalExpression>,
@@ -731,7 +700,7 @@ fn seed_with_parameters(plan: &mut LogicalOperator, parameters: LogicalOperator)
         LogicalOperator::Join(join) => seed_with_parameters(&mut join.left, parameters),
         LogicalOperator::LeftJoin(join) => seed_with_parameters(&mut join.left, parameters),
         LogicalOperator::AntiJoin(join) => seed_with_parameters(&mut join.left, parameters),
-        LogicalOperator::MarkJoin(join) => seed_with_parameters(&mut join.left, parameters),
+        LogicalOperator::SubqueryJoin(join) => seed_with_parameters(&mut join.left, parameters),
         LogicalOperator::Unwind(unwind) => {
             if matches!(*unwind.input, LogicalOperator::Empty) {
                 *unwind.input = parameters;
@@ -771,6 +740,7 @@ fn starts_with_optional_match(plan: &LogicalOperator) -> bool {
                 || starts_with_optional_match(&join.left)
         }
         LogicalOperator::Join(join) => starts_with_optional_match(&join.left),
+        LogicalOperator::SubqueryJoin(join) => starts_with_optional_match(&join.left),
         LogicalOperator::Filter(op) => starts_with_optional_match(&op.input),
         LogicalOperator::Project(op) => starts_with_optional_match(&op.input),
         LogicalOperator::Return(op) => starts_with_optional_match(&op.input),
@@ -943,10 +913,15 @@ fn plan_names(plan: &LogicalOperator, names: &mut HashSet<String>) -> bool {
         LogicalOperator::AntiJoin(join) => {
             plan_names(&join.left, names) && plan_names(&join.right, names)
         }
-        LogicalOperator::MarkJoin(join) => {
-            names.extend(join.shared.iter().cloned());
-            names.insert(join.column.clone());
-            plan_names(&join.left, names) && plan_names(&join.right, names)
+        LogicalOperator::SubqueryJoin(join) => {
+            names.extend(
+                join.sides
+                    .iter()
+                    .flat_map(|side| side.shared.iter().cloned()),
+            );
+            names.extend(join.marks().map(str::to_string));
+            plan_names(&join.left, names)
+                && join.sides.iter().all(|side| plan_names(&side.plan, names))
         }
         LogicalOperator::Apply(apply) => {
             names.extend(apply.shared_variables.iter().cloned());
@@ -962,6 +937,9 @@ fn plan_names(plan: &LogicalOperator, names: &mut HashSet<String>) -> bool {
     }
 }
 
+/// Adds every name `expression` names, those in its subqueries included; false when a subquery
+/// has an operator this does not look into. The variable of a list expression (the `x` of
+/// `any(x IN list WHERE x = 1)`) is its own, not a name.
 pub(crate) fn expression_names(
     expression: &LogicalExpression,
     names: &mut HashSet<String>,
@@ -1014,31 +992,30 @@ pub(crate) fn expression_names(
                     .is_none_or(|e| expression_names(e, names))
         }
         LogicalExpression::ListComprehension {
+            variable,
             list_expr,
             filter_expr,
             map_expr,
-            ..
         } => {
-            expression_names(list_expr, names)
-                && filter_expr
-                    .as_deref()
-                    .is_none_or(|e| expression_names(e, names))
-                && expression_names(map_expr, names)
+            let each = filter_expr.as_deref().into_iter().chain([&**map_expr]);
+            expression_names(list_expr, names) && names_but(&[variable], each, names)
         }
         LogicalExpression::ListPredicate {
+            variable,
             list_expr,
             predicate,
             ..
-        } => expression_names(list_expr, names) && expression_names(predicate, names),
+        } => expression_names(list_expr, names) && names_but(&[variable], [&**predicate], names),
         LogicalExpression::Reduce {
+            accumulator,
             initial,
+            variable,
             list,
             expression,
-            ..
         } => {
             expression_names(initial, names)
                 && expression_names(list, names)
-                && expression_names(expression, names)
+                && names_but(&[accumulator, variable], [&**expression], names)
         }
         LogicalExpression::MapProjection { base, entries } => {
             names.insert(base.clone());
@@ -1057,10 +1034,76 @@ pub(crate) fn expression_names(
     }
 }
 
+/// [`expression_names`] of `expressions` without `own`, the variables they have of their own.
+///
+/// Not inlined: [`expression_names`] calls itself once per level of the expression.
+#[inline(never)]
+fn names_but<'a>(
+    own: &[&String],
+    expressions: impl IntoIterator<Item = &'a LogicalExpression>,
+    names: &mut HashSet<String>,
+) -> bool {
+    let mut named = HashSet::new();
+    let known = expressions
+        .into_iter()
+        .all(|expression| expression_names(expression, &mut named));
+    named.retain(|name| !own.contains(&name));
+    crate::query::plan::add_all(names, named);
+    known
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::query::plan::{AggregateExpr, AggregateFunction, AggregateOp, NodeScanOp};
+
+    /// The variable of a list expression is not a name where it holds: it is one
+    /// in the list itself, which is read outside it.
+    #[test]
+    fn a_variable_of_a_list_expression_is_not_a_name() {
+        let variable = |name: &str| Box::new(LogicalExpression::Variable(name.into()));
+        let both = || {
+            Box::new(LogicalExpression::List(vec![
+                *variable("x"),
+                *variable("sum"),
+                *variable("row"),
+            ]))
+        };
+        let names = |expression: LogicalExpression| {
+            let mut names = HashSet::new();
+            assert!(expression_names(&expression, &mut names));
+            let mut names: Vec<_> = names.into_iter().collect();
+            names.sort_unstable();
+            names
+        };
+        let comprehension = |list: &str| LogicalExpression::ListComprehension {
+            variable: "x".into(),
+            list_expr: variable(list),
+            filter_expr: Some(both()),
+            map_expr: both(),
+        };
+        assert_eq!(names(comprehension("list")), ["list", "row", "sum"]);
+        assert_eq!(names(comprehension("x")), ["row", "sum", "x"]);
+        assert_eq!(
+            names(LogicalExpression::ListPredicate {
+                kind: crate::query::plan::ListPredicateKind::Any,
+                variable: "x".into(),
+                list_expr: variable("list"),
+                predicate: both(),
+            }),
+            ["list", "row", "sum"]
+        );
+        assert_eq!(
+            names(LogicalExpression::Reduce {
+                accumulator: "sum".into(),
+                initial: variable("start"),
+                variable: "x".into(),
+                list: variable("list"),
+                expression: both(),
+            }),
+            ["list", "row", "start"]
+        );
+    }
 
     /// A subquery grouping by a name its patterns do not bind (here `k`, an
     /// outer `UNWIND` variable) reads that outer value, so it runs per row;

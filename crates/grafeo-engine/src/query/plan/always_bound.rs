@@ -20,7 +20,7 @@ use std::sync::Arc;
 #[cfg(feature = "triple-store")]
 use grafeo_common::collections::GrafeoMap;
 
-use super::{LogicalExpression, LogicalOperator, NamedGraph, TripleComponent};
+use super::{LogicalExpression, LogicalOperator, NamedGraph, TripleComponent, add_all};
 
 /// The variables every row of `op` binds, or `None` for an operator this does
 /// not know.
@@ -146,20 +146,20 @@ fn bound_from<S: Borrow<HashSet<String>>>(
         LogicalOperator::Join(join) => {
             let mut bound = HashSet::new();
             for side in join.passed_on() {
-                bound.extend(owned(of(side)?));
+                add_all(&mut bound, owned(of(side)?));
             }
             bound
         }
         LogicalOperator::MultiWayJoin(join) => {
             let mut bound = HashSet::new();
             for input in &join.inputs {
-                bound.extend(owned(of(input)?));
+                add_all(&mut bound, owned(of(input)?));
             }
             bound
         }
-        LogicalOperator::MarkJoin(join) => {
+        LogicalOperator::SubqueryJoin(join) => {
             let mut bound = owned(of(&join.left)?);
-            bound.insert(join.column.clone());
+            bound.extend(join.marks().map(str::to_string));
             bound
         }
         LogicalOperator::Union(union) => {

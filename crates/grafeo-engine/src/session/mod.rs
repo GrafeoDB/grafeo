@@ -106,7 +106,7 @@ impl Drop for StatementFocus<'_> {
     }
 }
 
-/// How a statement writes (see [`Session::plan_write_kinds`]).
+/// How a statement writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlanWrites {
     /// Whether it writes at all, in its own graph or in another one a
@@ -117,6 +117,18 @@ struct PlanWrites {
     /// that graph: a write in its plan, or a call of a stored procedure whose
     /// body, without a `USE` of its own, writes.
     own_graph: bool,
+}
+
+impl PlanWrites {
+    /// How the statement with the plan `root` writes. Only the LPG languages
+    /// ask.
+    #[cfg(lpg_language)]
+    fn of(root: &crate::query::plan::LogicalOperator) -> Self {
+        Self {
+            any: root.has_mutations(),
+            own_graph: root.writes_its_graph(),
+        }
+    }
 }
 
 impl From<bool> for PlanWrites {
@@ -4579,7 +4591,7 @@ impl SessionInner {
         let check_writes = |plan: &crate::query::plan::LogicalPlan| -> Result<()> {
             let read_only = *self.read_only_tx.lock();
             let need_check = read_only || !self.identity.can_admin();
-            let is_mutation = need_check && !plan.explain && self.plan_writes(&plan.root);
+            let is_mutation = need_check && !plan.explain && plan.root.has_mutations();
             if is_mutation {
                 self.require_permission(crate::auth::StatementKind::Write)?;
             }
@@ -4684,7 +4696,7 @@ impl SessionInner {
             return answer;
         }
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
 
         let result = self.with_auto_commit(writes, || {
@@ -4791,7 +4803,7 @@ impl SessionInner {
             }
             gql::GqlTranslationResult::Plan(plan) => {
                 let plan = self.translated(plan)?;
-                if self.plan_writes(&plan.root) {
+                if plan.root.has_mutations() {
                     return Err(grafeo_common::utils::error::Error::from(
                         grafeo_common::utils::error::QueryError::new(
                             grafeo_common::utils::error::QueryErrorKind::Semantic,
@@ -5066,7 +5078,7 @@ impl SessionInner {
         };
 
         // Check role-based permission for mutations
-        if self.plan_writes(&optimized_plan.root) {
+        if optimized_plan.root.has_mutations() {
             self.require_permission(crate::auth::StatementKind::Write)?;
         }
 
@@ -5082,7 +5094,7 @@ impl SessionInner {
             return answer;
         }
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
 
         let result = self.with_auto_commit(writes, || {
             // Get transaction context for MVCC visibility
@@ -5143,7 +5155,7 @@ impl SessionInner {
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::Gremlin);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5225,7 +5237,7 @@ impl SessionInner {
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::Gremlin);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5291,7 +5303,7 @@ impl SessionInner {
         let optimizer =
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::GraphQL);
         let optimized_plan = optimizer.optimize(logical_plan)?;
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5377,7 +5389,7 @@ impl SessionInner {
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::GraphQL);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5521,7 +5533,7 @@ impl SessionInner {
         ) {
             return answer;
         }
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -6393,11 +6405,8 @@ impl SessionInner {
         result
     }
 
-    /// Whether the statement with the plan `root` writes: a write in the
-    /// plan, or a call of a stored procedure whose body writes, which the
-    /// plan does not show. Such a statement is checked and runs as a write
-    /// (in a transaction, see [`with_auto_commit`](Self::with_auto_commit)),
-    /// so its writes are recorded, logged and undone like any other.
+    /// Whether running `plan` writes: `EXPLAIN` shows the plan and runs nothing.
+    /// A GraphQL operation's kind answers instead.
     #[cfg(any(
         feature = "gql",
         feature = "cypher",
@@ -6405,32 +6414,8 @@ impl SessionInner {
         feature = "sql-pgq",
         feature = "sparql"
     ))]
-    fn plan_writes(&self, root: &crate::query::plan::LogicalOperator) -> bool {
-        root.has_mutations() || self.procedure_writes(root, 0).any
-    }
-
-    /// How the statement with the plan `root` writes (see [`PlanWrites`]):
-    /// whether at all, as [`plan_writes`](Self::plan_writes) answers, and
-    /// whether in the graph it runs on. Only the LPG languages ask.
-    #[cfg(lpg_language)]
-    fn plan_write_kinds(&self, root: &crate::query::plan::LogicalOperator) -> PlanWrites {
-        if root.has_mutations() {
-            return PlanWrites::from(true);
-        }
-        self.procedure_writes(root, 0)
-    }
-
-    /// Whether running `plan` writes (see [`plan_writes`](Self::plan_writes)): `EXPLAIN`
-    /// shows the plan and runs nothing. A GraphQL operation's kind answers instead.
-    #[cfg(any(
-        feature = "gql",
-        feature = "cypher",
-        feature = "gremlin",
-        feature = "sql-pgq",
-        feature = "sparql"
-    ))]
-    fn plan_runs_writes(&self, plan: &crate::query::plan::LogicalPlan) -> bool {
-        !plan.explain && self.plan_writes(&plan.root)
+    fn plan_runs_writes(&self, plan: crate::query::plan::LogicalPlan) -> bool {
+        !plan.explain && self.with_call_writes(plan).root.has_mutations()
     }
 
     #[cfg(query_language)]
@@ -6447,7 +6432,7 @@ impl SessionInner {
                     Gql::SchemaCommand(command) => {
                         return Ok(Self::schema_command_writes(&command));
                     }
-                    Gql::Plan(plan) => self.plan_runs_writes(&plan),
+                    Gql::Plan(plan) => self.plan_runs_writes(plan),
                 }
             }
             #[cfg(feature = "cypher")]
@@ -6456,7 +6441,7 @@ impl SessionInner {
                     CypherTranslationResult as Cypher, translate_full,
                 };
                 match translate_full(query, limits)? {
-                    Cypher::Plan(plan) => self.plan_runs_writes(&plan),
+                    Cypher::Plan(plan) => self.plan_runs_writes(plan),
                     Cypher::SchemaCommand(command) => {
                         return Ok(Self::schema_command_writes(&command));
                     }
@@ -6468,7 +6453,7 @@ impl SessionInner {
                 }
             }
             #[cfg(feature = "gremlin")]
-            "gremlin" => self.plan_runs_writes(&crate::query::translators::gremlin::translate(
+            "gremlin" => self.plan_runs_writes(crate::query::translators::gremlin::translate(
                 query, limits,
             )?),
             // Its kind says so. Translating it takes the values of its parameters.
@@ -6478,12 +6463,12 @@ impl SessionInner {
             "graphql-rdf" => crate::query::translators::graphql_selections::writes(query, limits)?,
             #[cfg(feature = "sql-pgq")]
             "sql" | "sql-pgq" => self.plan_runs_writes(
-                &crate::query::translators::sql_pgq::translate(query, limits)?,
+                crate::query::translators::sql_pgq::translate(query, limits)?,
             ),
             #[cfg(all(feature = "sparql", feature = "triple-store"))]
-            "sparql" => self.plan_runs_writes(&crate::query::translators::sparql::translate(
-                query, limits,
-            )?),
+            "sparql" => {
+                self.plan_runs_writes(crate::query::translators::sparql::translate(query, limits)?)
+            }
             other => return Err(Self::unknown_language(other)),
         })
     }
@@ -6550,65 +6535,6 @@ impl SessionInner {
             grafeo_common::utils::error::QueryErrorKind::Semantic,
             format!("Unknown query language: '{language}'"),
         ))
-    }
-
-    /// How the stored procedures that `op` or an operator below it calls
-    /// write, directly or through the procedures they call (a call nested
-    /// deeper than any procedure that runs reaches is taken to write): at
-    /// all, and in the graph of the statement, which a body without a `USE`
-    /// of its own runs on.
-    #[cfg(stored_procedures)]
-    #[cfg(query_language)]
-    fn procedure_writes(&self, op: &crate::query::plan::LogicalOperator, depth: u8) -> PlanWrites {
-        use crate::query::plan::LogicalOperator;
-
-        if let LogicalOperator::CallProcedure(call) = op
-            // The planner looks a stored procedure up by its whole name.
-            && let Some(procedure) = self.effective_catalog().get_procedure(&call.stored_name())
-        {
-            if depth >= crate::query::executor::user_procedure::MAX_CALL_DEPTH {
-                return PlanWrites::from(true);
-            }
-            // A body that does not translate fails when the call is planned.
-            let Ok(body) = crate::query::translators::gql::translate(
-                &procedure.body,
-                &self.plan_options.parse_limits,
-            ) else {
-                return PlanWrites::from(false);
-            };
-            let writes = if body.root.has_mutations() {
-                PlanWrites::from(true)
-            } else {
-                self.procedure_writes(&body.root, depth + 1)
-            };
-            // A body focused on a graph by its `USE` writes that graph, whose
-            // grant the call checks when it is planned.
-            return PlanWrites {
-                any: writes.any,
-                own_graph: writes.own_graph && body.graph.is_none(),
-            };
-        }
-        let mut writes = PlanWrites::from(false);
-        for child in op.children() {
-            let child = self.procedure_writes(child, depth);
-            writes.any |= child.any;
-            writes.own_graph |= child.own_graph;
-            if writes.own_graph {
-                break;
-            }
-        }
-        writes
-    }
-
-    /// Without stored procedures, no call writes.
-    #[cfg(not(stored_procedures))]
-    #[cfg(query_language)]
-    fn procedure_writes(
-        &self,
-        _op: &crate::query::plan::LogicalOperator,
-        _depth: u8,
-    ) -> PlanWrites {
-        PlanWrites::from(false)
     }
 
     /// Wraps `body` in an automatic begin/commit when [`needs_auto_commit`]
@@ -7211,7 +7137,7 @@ impl SessionInner {
         if plan.explain {
             use crate::query::processor::{annotate_pushdown_hints, explain_result};
             return Some(
-                self.check_graph_access(self.plan_write_kinds(&plan.root))
+                self.check_graph_access(PlanWrites::of(&plan.root))
                     .and_then(|()| self.plan_and_drop(plan, active, language))
                     .map(|()| {
                         let mut plan = plan.clone();
@@ -7227,7 +7153,7 @@ impl SessionInner {
         if !plan.profile {
             return None;
         }
-        let writes = self.plan_write_kinds(&plan.root);
+        let writes = PlanWrites::of(&plan.root);
         Some(self.with_auto_commit(writes, || {
             let (viewing_epoch, transaction_id, _view_pin) = self.get_transaction_context()?;
             // The statement's memory, which its operators capture while it
@@ -7366,6 +7292,8 @@ impl SessionInner {
                     .temporal_comparison(grafeo_common::types::StatementLanguage::Gql),
                 #[cfg(stored_procedures)]
                 call_depth: 0,
+                #[cfg(stored_procedures)]
+                known_writes: None,
                 viewing_epoch,
                 transaction_id,
                 read_only,
@@ -7401,7 +7329,8 @@ impl SessionInner {
     /// reaches outside the database (see
     /// [`check_external_access`](Self::check_external_access)): the first
     /// check of every statement, before its graph, its role, a read-only
-    /// transaction and its arguments.
+    /// transaction and its arguments. The plan then says what its calls of
+    /// stored procedures write.
     ///
     /// # Errors
     ///
@@ -7416,7 +7345,27 @@ impl SessionInner {
         self.check_external_access(&plan)?;
         #[cfg(feature = "testing-warning-probe")]
         let plan = self.probe_translation(plan);
-        Ok(plan)
+        Ok(self.with_call_writes(plan))
+    }
+
+    /// `plan`, with what its calls of stored procedures write (see
+    /// [`mark_writes`](crate::query::executor::user_procedure::mark_writes)).
+    /// The cached plan keeps the answer: a change of the catalog drops it.
+    #[cfg(query_language)]
+    fn with_call_writes(
+        &self,
+        plan: crate::query::plan::LogicalPlan,
+    ) -> crate::query::plan::LogicalPlan {
+        #[cfg(stored_procedures)]
+        let plan = crate::query::plan::LogicalPlan {
+            root: crate::query::executor::user_procedure::mark_writes(
+                plan.root,
+                &self.effective_catalog(),
+                &self.plan_options.parse_limits,
+            ),
+            ..plan
+        };
+        plan
     }
 
     /// Fails when `plan` reaches outside the database (see
@@ -7461,7 +7410,7 @@ impl SessionInner {
         use crate::query::plan::OutsideReach;
 
         #[cfg(stored_procedures)]
-        if !call.writes()
+        if !crate::loader::is_load(&call.name)
             // The planner looks a stored procedure up by its whole name.
             && let Some(procedure) = self.effective_catalog().get_procedure(&call.stored_name())
         {
@@ -11764,5 +11713,44 @@ mod tests {
             )),
             "a write into the dropped graph was logged: {records:?}"
         );
+    }
+
+    /// A plan that says a call reads, made before the procedure was replaced
+    /// by one that writes, fails when it is planned, before anything is
+    /// written; the same plan with its calls looked up again says it writes.
+    #[cfg(stored_procedures)]
+    #[test]
+    fn a_plan_that_takes_a_writing_procedure_for_a_read_fails() {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(
+            "CREATE PROCEDURE add_city() RETURNS (n INTEGER) AS { \
+             INSERT (:City {name: 'Utrecht'}) RETURN 1 AS n }",
+        )
+        .unwrap();
+        let session = db.session();
+        let inner = session.inner().unwrap();
+        let plan = crate::query::translators::gql::translate(
+            "CALL add_city() YIELD n RETURN n",
+            &inner.plan_options.parse_limits,
+        )
+        .unwrap();
+        assert!(!plan.root.has_mutations(), "not looked up yet");
+        let (epoch, transaction, _pin) = inner.get_transaction_context().unwrap();
+        let _memory = inner.enter_statement_memory();
+        let error = inner
+            .create_planner_for_store_with_read_only(
+                inner.active_store(),
+                epoch,
+                transaction,
+                true,
+                grafeo_common::types::StatementLanguage::Gql,
+            )
+            .unwrap()
+            .plan(&plan)
+            .err()
+            .expect("the body writes")
+            .to_string();
+        assert!(error.contains("retry the statement"), "{error}");
+        assert!(inner.with_call_writes(plan).root.writes_its_graph());
     }
 }

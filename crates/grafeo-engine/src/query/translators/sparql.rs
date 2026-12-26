@@ -2765,9 +2765,9 @@ impl SparqlTranslator {
             }
             // A MINUS passes on left rows as they are.
             LogicalOperator::AntiJoin(join) => Self::collect_variables_recursive(&join.left, vars),
-            LogicalOperator::MarkJoin(join) => {
+            LogicalOperator::SubqueryJoin(join) => {
                 Self::collect_variables_recursive(&join.left, vars);
-                add(vars, &join.column);
+                join.marks().for_each(|column| add(vars, column));
             }
             LogicalOperator::Union(union) => {
                 for input in &union.inputs {

@@ -1,0 +1,53 @@
+# A new node named twice in a path of an EXISTS was taken as two nodes (#865).
+# Reported by weeksie in #865.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: EXISTS of a path that comes back to its new node
+  dataset: empty
+
+tests:
+
+  - name: exists_of_a_new_node_named_twice
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person {name: 'Alix'}) WHERE EXISTS { MATCH (n)<--()-->(n) } RETURN count(p)"
+    expect:
+      rows:
+        - [0]
+
+  - name: not_exists_of_a_new_node_named_twice
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person {name: 'Alix'}) WHERE NOT EXISTS { MATCH (n)<--()-->(n) } RETURN count(p)"
+    expect:
+      rows:
+        - [1]
+
+  - name: match_of_a_node_named_twice
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (n)<--()-->(n) RETURN count(*)"
+    expect:
+      rows:
+        - [0]
+
+  - name: count_of_a_new_node_named_twice
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person {name: 'Alix'}) RETURN COUNT { MATCH (n)<--()-->(n) } AS c"
+    expect:
+      rows:
+        - [0]
+
+  - name: delete_after_exists_of_a_new_node_named_twice
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (n)<--()-->(n) } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN count(p)"
+    expect:
+      rows:
+        - [3]

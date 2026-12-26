@@ -1573,6 +1573,9 @@ pub(crate) fn classify_optional_predicates(
 /// comprehension, a subquery inside a list comprehension).
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) fn subquery_reads(expression: &LogicalExpression) -> Option<HashSet<String>> {
+    if !has_subquery(expression) {
+        return Some(HashSet::new());
+    }
     let mut rest = expression.clone();
     let mut read = Some(HashSet::new());
     let _ = crate::query::planner::lpg::subquery::visit_subqueries(&mut rest, &mut |subquery| {
@@ -1584,7 +1587,7 @@ pub(crate) fn subquery_reads(expression: &LogicalExpression) -> Option<HashSet<S
                 read.as_mut(),
                 crate::query::planner::lpg::subquery::subplan_variables(plan),
             ) {
-                (Some(read), Some(names)) => read.extend(names),
+                (Some(read), Some(names)) => crate::query::plan::add_all(read, names),
                 _ => read = None,
             }
         }
@@ -1817,21 +1820,27 @@ fn row_variables(rows: &LogicalOperator, imports: Option<&HashSet<String>>) -> H
 /// which matches count, so it moves there. `imports` is what a subquery's
 /// `WITH *` imports (see [`row_variables`]).
 ///
+/// The caller has checked the depth of `left`, as before each clause that
+/// walks the plan below it, and may have put one projection on it since: a
+/// second measure per clause would take time that grows with the square of
+/// their number.
+///
 /// # Errors
 ///
-/// Returns the plan depth error when a side is too deep to walk: one clause
+/// Returns the plan depth error when `right` is too deep to walk: one clause
 /// may hold thousands of hops or comma-separated patterns.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) fn optional_join(
-    mut left: LogicalOperator,
+    left: LogicalOperator,
     mut right: LogicalOperator,
     imports: Option<&HashSet<String>>,
 ) -> Result<LogicalOperator> {
-    // Both before either error returns: a side too deep to walk is too deep
-    // to drop.
-    let left_fits = crate::query::limits::check_partial_plan_depth(&mut left);
-    crate::query::limits::check_optional_patterns_depth(&mut right)?;
-    left_fits?;
+    use crate::query::limits::{MAX_PLAN_DEPTH, check_optional_patterns_depth, plan_depth};
+    debug_assert!(
+        plan_depth(&left, MAX_PLAN_DEPTH + 2, true) <= MAX_PLAN_DEPTH + 1,
+        "the rows before an OPTIONAL MATCH are not checked"
+    );
+    check_optional_patterns_depth(&mut right)?;
     let left_vars = row_variables(&left, imports);
     let right_vars = row_variables(&right, imports);
     let mut moved = Vec::new();

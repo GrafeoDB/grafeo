@@ -1648,7 +1648,7 @@ impl ExpressionPredicate {
     /// How often the row's edge matches a one-edge pattern between `start`
     /// and `end` (the nodes the row binds, if any): once, or once each way
     /// for an undirected pattern with free ends, as walking the edges of
-    /// every node would find it (a self-loop too).
+    /// every node would find it (a self-loop once: both ways are one).
     fn bound_edge_matches(
         &self,
         edge: EdgeId,
@@ -1666,7 +1666,8 @@ impl ExpressionPredicate {
         // from its target.
         let forward = matches!(pattern.direction, Direction::Outgoing | Direction::Both)
             .then_some((record.src, record.dst));
-        let backward = matches!(pattern.direction, Direction::Incoming | Direction::Both)
+        let backward = (pattern.direction == Direction::Incoming
+            || pattern.direction == Direction::Both && record.src != record.dst)
             .then_some((record.dst, record.src));
         [forward, backward]
             .into_iter()
@@ -1812,6 +1813,20 @@ impl ExpressionPredicate {
             _ => self
                 .entity_id(expr, &LogicalType::Node, chunk, row)
                 .map(NodeId::new),
+        }
+    }
+
+    /// The answer of a test of an element for an `expr` that yields none: null for a null (ISO/IEC
+    /// 39075 19.8 and 19.13, general rule 2 a), else `false`.
+    fn false_unless_null(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        match self.eval_expr(expr, chunk, row)? {
+            Value::Null => None,
+            _ => Some(Value::Bool(false)),
         }
     }
 
@@ -3196,110 +3211,57 @@ impl ExpressionPredicate {
                     return None;
                 };
                 // Try node first, then edge
-                if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    if let Some(nid) = col.get_node_id(row)
-                        && let Some(node) = self.resolve_node(nid)
-                    {
-                        let exists = node
-                            .properties
-                            .iter()
-                            .any(|(k, _)| k.as_str() == key.as_str());
-                        return Some(Value::Bool(exists));
-                    }
-                    if let Some(eid) = col.get_edge_id(row)
-                        && let Some(edge) = self.resolve_edge(eid)
-                    {
-                        let exists = edge
-                            .properties
-                            .iter()
-                            .any(|(k, _)| k.as_str() == key.as_str());
-                        return Some(Value::Bool(exists));
-                    }
-                }
-                Some(Value::Bool(false))
+                let properties = if let Some(node) = self.node_of(&args[0], chunk, row) {
+                    node.properties
+                } else if let Some(edge) = self.edge_of(&args[0], chunk, row) {
+                    edge.properties
+                } else {
+                    return self.false_unless_null(&args[0], chunk, row);
+                };
+                let exists = properties.iter().any(|(k, _)| k.as_str() == key.as_str());
+                Some(Value::Bool(exists))
             }
             BuiltinFunction::HasLabel => {
-                // hasLabel(node, label) - checks if a node has a specific label
+                // hasLabel(element, label): a node's label, or an edge's type, which
+                // matches in any ASCII case as in a pattern
                 if args.len() != 2 {
                     return None;
                 }
-                // First arg is the node variable
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_node_id(row)?
-                } else {
-                    return None;
-                };
-                // Second arg is the label to check
                 let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
                     return None;
                 };
-                // Check if the node has this label
-                self.resolve_has_label(node_id, label.as_str())
-                    .map(Value::Bool)
+                if let Some(node_id) = self.node_id_of(&args[0], chunk, row) {
+                    return self
+                        .resolve_has_label(node_id, label.as_str())
+                        .map(Value::Bool);
+                }
+                let edge_id = self.edge_id_of(&args[0], chunk, row)?;
+                self.seen(self.store.edge_type(edge_id, self.view), None)
+                    .map(|edge_type| Value::Bool(edge_type.eq_ignore_ascii_case(&label)))
             }
-            BuiltinFunction::IsSource => {
-                // isSource(node, edge) - checks if node is the source of edge
+            BuiltinFunction::IsSource | BuiltinFunction::IsDestination => {
+                // isSource(node, edge) and isDestination(node, edge)
                 if args.len() != 2 {
                     return None;
                 }
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_node_id(row)?
+                let node_id = self.node_id_of(&args[0], chunk, row)?;
+                let edge = self.edge_of(&args[1], chunk, row)?;
+                let end = if function == BuiltinFunction::IsSource {
+                    edge.src
                 } else {
-                    return None;
+                    edge.dst
                 };
-                let edge_id = if let FilterExpression::Variable(var) = &args[1] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_edge_id(row)?
-                } else {
-                    return None;
-                };
-                let edge = self.resolve_edge(edge_id)?;
-                Some(Value::Bool(edge.src == node_id))
-            }
-            BuiltinFunction::IsDestination => {
-                // isDestination(node, edge) - checks if node is the destination of edge
-                if args.len() != 2 {
-                    return None;
-                }
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_node_id(row)?
-                } else {
-                    return None;
-                };
-                let edge_id = if let FilterExpression::Variable(var) = &args[1] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_edge_id(row)?
-                } else {
-                    return None;
-                };
-                let edge = self.resolve_edge(edge_id)?;
-                Some(Value::Bool(edge.dst == node_id))
+                Some(Value::Bool(end == node_id))
             }
             BuiltinFunction::IsDirected => {
                 // isDirected(edge) - checks if an edge is directed (always true in LPG)
                 if args.len() != 1 {
                     return None;
                 }
-                // In LPG, all edges are directed
-                if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    // If the column contains an edge ID, it's directed
-                    if col.get_edge_id(row).is_some() {
-                        return Some(Value::Bool(true));
-                    }
+                if self.edge_id_of(&args[0], chunk, row).is_some() {
+                    return Some(Value::Bool(true));
                 }
-                Some(Value::Bool(false))
+                self.false_unless_null(&args[0], chunk, row)
             }
             _ => None,
         }

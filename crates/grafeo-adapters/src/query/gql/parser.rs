@@ -1299,9 +1299,7 @@ impl<'a> Parser<'a> {
         let span_start = self.current.span.start;
         self.expect(TokenKind::Set)?;
 
-        let mut assignments = Vec::new();
-        let mut map_assignments = Vec::new();
-        let mut label_operations = Vec::new();
+        let mut items = Vec::new();
 
         loop {
             // Parse variable name
@@ -1324,7 +1322,7 @@ impl<'a> Parser<'a> {
                     labels.push(self.get_identifier_name());
                     self.advance();
                 }
-                label_operations.push(LabelOperation { variable, labels });
+                items.push(SetItem::Labels(LabelOperation { variable, labels }));
             } else if self.current.kind == TokenKind::Dot {
                 // Property assignment: SET n.prop = value
                 self.advance();
@@ -1339,30 +1337,30 @@ impl<'a> Parser<'a> {
 
                 let value = self.parse_expression()?;
 
-                assignments.push(PropertyAssignment {
+                items.push(SetItem::Property(PropertyAssignment {
                     variable,
                     property,
                     value,
-                });
+                }));
             } else if self.current.kind == TokenKind::Eq {
                 // Map replace: SET n = {key: value, ...}
                 self.advance();
                 let map_expr = self.parse_expression()?;
-                map_assignments.push(MapAssignment {
+                items.push(SetItem::Map(MapAssignment {
                     variable,
                     map_expr,
                     replace: true,
-                });
+                }));
             } else if self.current.kind == TokenKind::Plus {
                 // Map merge: SET n += {key: value, ...}
                 self.advance();
                 self.expect(TokenKind::Eq)?;
                 let map_expr = self.parse_expression()?;
-                map_assignments.push(MapAssignment {
+                items.push(SetItem::Map(MapAssignment {
                     variable,
                     map_expr,
                     replace: false,
-                });
+                }));
             } else {
                 return Err(self.error("Expected '.', ':', '=', or '+=' after variable in SET"));
             }
@@ -1375,9 +1373,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(SetClause {
-            assignments,
-            map_assignments,
-            label_operations,
+            items,
             span: Some(SourceSpan::new(span_start, self.current.span.end, 1, 1)),
         })
     }
@@ -8735,6 +8731,31 @@ mod tests {
         } else {
             panic!("Expected Query statement");
         }
+    }
+
+    /// A SET clause keeps its items in the order written, whatever their kind.
+    #[test]
+    fn the_items_of_a_set_keep_their_order() {
+        let statement = Parser::new(
+            "MATCH (n), (m) SET n:A, n = {id: 9}, n.name = 'x', m += $more, n:B:C, m.age = 3",
+        )
+        .parse()
+        .unwrap();
+        let Statement::Query(query) = statement else {
+            panic!("expected a query");
+        };
+        let items: Vec<String> = query.set_clauses[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                SetItem::Property(set) => format!("{}.{}", set.variable, set.property),
+                SetItem::Map(map) => {
+                    format!("{} {}", map.variable, if map.replace { "=" } else { "+=" })
+                }
+                SetItem::Labels(add) => format!("{}:{}", add.variable, add.labels.join(":")),
+            })
+            .collect();
+        assert_eq!(items, ["n:A", "n =", "n.name", "m +=", "n:B:C", "m.age"]);
     }
 
     #[test]

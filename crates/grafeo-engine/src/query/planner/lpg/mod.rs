@@ -34,7 +34,7 @@
 //!    flattened factorized chain built the whole product first). Disabled
 //!    when `factorized_execution` is false on the planner.
 //!
-//! 2. **EXISTS / NOT EXISTS as semi/anti joins** (`filter::extract_complex_exists`):
+//! 2. **EXISTS / NOT EXISTS as semi/anti joins** (`filter::exists_joins`):
 //!    anything more than a trivial single-hop EXISTS is rewritten to a
 //!    semi-join (EXISTS) or anti-join (NOT EXISTS) before the filter is
 //!    planned. A literal nested re-execution would re-scan the subquery
@@ -312,7 +312,7 @@ pub struct Planner {
     correlated_row: std::cell::RefCell<Option<CorrelatedRow>>,
     /// The left inputs of the delim joins being planned, innermost last: a
     /// `DelimScan` reads the distinct values of the innermost (see
-    /// `plan_delim_join`), each with what its columns hold.
+    /// `plan_subquery_side`), each with what its columns hold.
     delim_buffers: std::cell::RefCell<
         Vec<(
             Arc<grafeo_core::execution::operators::DelimBuffer>,
@@ -1265,8 +1265,7 @@ impl Planner {
         planned
     }
 
-    /// If profiling is enabled, wraps a planned result in `ProfiledOperator`
-    /// and records a [`ProfileEntry`](crate::query::profile::ProfileEntry).
+    /// If profiling is enabled, a planned result as [`Self::profiled`].
     fn maybe_profile(
         &self,
         result: Result<(Box<dyn Operator>, Vec<String>)>,
@@ -1281,14 +1280,21 @@ impl Planner {
                 label.push(' ');
                 label.push_str(mode.marker());
             }
-            let (entry, stats) =
-                crate::query::profile::ProfileEntry::new(physical.profile_name(), label);
-            let profiled = grafeo_core::execution::ProfiledOperator::new(physical, stats);
-            self.profile_entries.borrow_mut().push(entry);
-            Ok((Box::new(profiled), columns))
+            Ok((self.profiled(physical, label), columns))
         } else {
             result
         }
+    }
+
+    /// `physical` in a `ProfiledOperator`, with its
+    /// [`ProfileEntry`](crate::query::profile::ProfileEntry) recorded.
+    fn profiled(&self, physical: Box<dyn Operator>, label: String) -> Box<dyn Operator> {
+        let (entry, stats) =
+            crate::query::profile::ProfileEntry::new(physical.profile_name(), label);
+        self.profile_entries.borrow_mut().push(entry);
+        Box::new(grafeo_core::execution::ProfiledOperator::new(
+            physical, stats,
+        ))
     }
 
     /// Plans the input of an operator that can start a query. `Empty`, the
@@ -1348,7 +1354,7 @@ impl Planner {
             LogicalOperator::Delete(delete) => self.plan_delete(delete),
             LogicalOperator::LeftJoin(left_join) => self.plan_left_join(left_join),
             LogicalOperator::AntiJoin(anti_join) => self.plan_anti_join(anti_join),
-            LogicalOperator::MarkJoin(mark) => self.plan_mark_join(mark),
+            LogicalOperator::SubqueryJoin(join) => self.plan_subquery_join(join),
             LogicalOperator::Unwind(unwind) => self.plan_unwind(unwind),
             LogicalOperator::Merge(merge) => self.plan_merge(merge),
             LogicalOperator::MergeRelationship(merge_rel) => {

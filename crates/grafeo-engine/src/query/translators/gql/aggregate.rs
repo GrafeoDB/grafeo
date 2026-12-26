@@ -436,7 +436,8 @@ impl GqlTranslator {
     /// Grafeo also takes an expression over the incoming variables (`GROUP BY
     /// c.name`), as Microsoft Fabric does. A name that is the alias of a
     /// RETURN item groups by that item's value (`RETURN c.id AS cityId ...
-    /// GROUP BY cityId`, Fabric's documented example); any other name, and
+    /// GROUP BY cityId`, Fabric's documented example), also where an incoming
+    /// variable has that name (14.11 SR 10 a, GR 3 a); any other name, and
     /// every expression, reads the incoming variables. A key that repeats an
     /// earlier one is left out.
     ///
@@ -444,9 +445,10 @@ impl GqlTranslator {
     ///
     /// Returns a semantic error for the alias of an aggregate (it is computed
     /// per group, so it is no key), for an alias that also names an incoming
-    /// variable of another value (the two make different groups), and for
-    /// an alias inside an expression (an alias stands for its item's value
-    /// only on its own).
+    /// variable which another RETURN item reads (that item would read the
+    /// group's value there; one that is a key by its own alias has its value
+    /// per row, before the grouping), and for an alias inside an expression (an
+    /// alias stands for its item's value only on its own).
     pub(super) fn translate_group_by(
         &self,
         group_by: &[ast::Expression],
@@ -463,6 +465,21 @@ impl GqlTranslator {
                     && !matches!(&item.expression, ast::Expression::Variable(v) if v == name)
             })
         };
+        // Whether an item reads the variable `name`, also in a subquery (one that
+        // cannot be read here may).
+        let reads = |item: &ast::ReturnItem, name: &str| -> Result<bool> {
+            let expression = self.translate_expression(&item.expression)?;
+            let mut names = HashSet::new();
+            collect_expression_variables(&expression, &mut names);
+            Ok(names.contains(name)
+                || super::super::common::subquery_reads(&expression)
+                    .is_none_or(|names| names.contains(name)))
+        };
+        let is_key = |item: &ast::ReturnItem| {
+            group_by.iter().any(|key| {
+                matches!(key, ast::Expression::Variable(name) if item.alias.as_ref() == Some(name))
+            })
+        };
         let mut keys = Vec::new();
         let mut key_texts = HashSet::new();
         for element in group_by {
@@ -474,17 +491,21 @@ impl GqlTranslator {
                              computed per group, so it cannot be a grouping key"
                         )));
                     }
-                    Some(item) if is_incoming(name) => {
-                        let value = crate::query::planner::common::expression_to_string(
-                            &self.translate_expression(&item.expression)?,
-                        );
-                        return Err(grouping_error(format!(
-                            "GROUP BY {name} is ambiguous: '{name}' is a variable of the grouped \
-                             rows and the alias of the RETURN item {value} AS {name}, and the two \
-                             make different groups; give that RETURN item another alias"
-                        )));
+                    Some(item) => {
+                        if is_incoming(name) {
+                            for other in items.iter().filter(|other| !is_key(other)) {
+                                if reads(other, name)? {
+                                    return Err(grouping_error(format!(
+                                        "GROUP BY {name} is ambiguous: it groups by the RETURN \
+                                         item with the alias '{name}', and another RETURN item \
+                                         reads the variable '{name}' of the grouped rows; give \
+                                         the first item another alias"
+                                    )));
+                                }
+                            }
+                        }
+                        self.translate_expression(&item.expression)?
                     }
-                    Some(item) => self.translate_expression(&item.expression)?,
                     None => self.translate_expression(element)?,
                 },
                 _ => {

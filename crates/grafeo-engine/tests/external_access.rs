@@ -17,8 +17,10 @@
 
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use grafeo_common::types::Value;
 use grafeo_common::utils::error::Error;
 use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::GrafeoDB;
@@ -574,6 +576,47 @@ fn the_refusal_holds_in_every_view() {
         0,
         "the write before the refused statement ran"
     );
+}
+
+/// A stored procedure that writes and loads a file is refused by its body, also when a session
+/// with access has the statement's plan cached, with and without parameters, and writes nothing.
+#[test]
+fn a_cached_call_of_a_procedure_that_writes_and_loads_is_refused() {
+    let files = files();
+    let run = |session: &Session, query: &str, parameters: bool| {
+        let minimum = HashMap::from([("minimum".to_string(), Value::Int64(1))]);
+        session
+            .execute_language(query, "gql", parameters.then_some(minimum))
+            .map(|result| result.rows().len())
+    };
+    let mut wrong = Vec::new();
+    for (query, parameters) in [
+        ("CALL fetch() YIELD created RETURN created", false),
+        (
+            "CALL fetch() YIELD created WHERE created > $minimum RETURN created",
+            true,
+        ),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(&format!(
+            "CREATE PROCEDURE fetch() RETURNS (created INTEGER) AS {{ \
+             INSERT (:Marker) WITH 1 AS one \
+             CALL grafeo.load_nodes_csv({{path: '{}', labels: ['Person'], key: 'id'}}) \
+             YIELD created RETURN created }}",
+            files.csv
+        ))
+        .unwrap();
+        let denial = role_denial(&db);
+        assert_eq!(run(&with_access(&db), query, parameters).unwrap(), 1);
+        db.execute("MATCH (n:Person|Marker) DELETE n").unwrap();
+        let result = run(&without_access(&db), query, parameters);
+        wrong.extend(refused(result, &denial, query));
+        let left = db.execute("MATCH (n:Person|Marker) RETURN n").unwrap();
+        if !left.rows().is_empty() {
+            wrong.push(format!("{query}: wrote {} nodes", left.rows().len()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// READ ONLY and external access are independent: a session with access runs `LOAD DATA ...

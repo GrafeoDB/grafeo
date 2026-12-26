@@ -627,13 +627,12 @@ impl super::Planner {
                             .iter_mut()
                             .chain(aggregate.expression2.iter_mut())
                     }));
+            let mut steps = grafeo_core::execution::operators::Steps::over(input_op);
             for expression in expressions {
-                let (lifted, lifted_input, lifted_columns) =
-                    self.lift_subqueries(expression, input_op, input_columns, input_writes)?;
-                *expression = lifted;
-                input_op = lifted_input;
-                input_columns = lifted_columns;
+                *expression =
+                    self.lift_subqueries(expression, &mut steps, &mut input_columns, input_writes)?;
             }
+            input_op = steps.into_operator();
             lifted_aggregate = owned;
             &lifted_aggregate
         } else {

@@ -350,14 +350,21 @@ pub struct HavingClause {
 /// A SET clause.
 #[derive(Debug, Clone)]
 pub struct SetClause {
-    /// Property assignments.
-    pub assignments: Vec<PropertyAssignment>,
-    /// Map assignments (SET n = {map} or SET n += {map}).
-    pub map_assignments: Vec<MapAssignment>,
-    /// Label operations (add labels to nodes).
-    pub label_operations: Vec<LabelOperation>,
+    /// The items, in the order written.
+    pub items: Vec<SetItem>,
     /// Source span.
     pub span: Option<SourceSpan>,
+}
+
+/// One item of a SET clause.
+#[derive(Debug, Clone)]
+pub enum SetItem {
+    /// Sets a property: `n.name = value`.
+    Property(PropertyAssignment),
+    /// Sets the properties of a map: `n = {map}` or `n += {map}`.
+    Map(MapAssignment),
+    /// Adds labels: `n:Label1:Label2`.
+    Labels(LabelOperation),
 }
 
 /// A map assignment for SET n = {map} or SET n += {map}.

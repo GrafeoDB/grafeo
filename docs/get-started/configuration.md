@@ -103,6 +103,8 @@ database file), and each refuses 0:
 
 - The query length counts the statement's UTF-8 bytes as given, comments and whitespace
   included; values passed as parameters do not count, so pass large values as parameters.
+  A GraphQL query must also fit with its fragments and type conditions written out, see
+  [Named Fragments](../model-and-query/graphql/aliases.md#named-fragments).
 - A name is counted in bytes as written between its delimiters: identifiers, delimited
   identifiers and parameter names, SPARQL variables, prefixed names and blank node labels,
   Gremlin identifiers and GraphQL names. String literals and IRIs are not names.

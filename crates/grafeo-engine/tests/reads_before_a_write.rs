@@ -62,7 +62,8 @@ fn number(db: &GrafeoDB, language: &str, query: &str) -> i64 {
 /// The graph `name` for statements of `rows` rows:
 /// - `one`: a node with one edge to another;
 /// - `hub`: a node with an edge to each of `rows` nodes;
-/// - `many`: `rows` nodes, and a procedure that writes the node it is given.
+/// - `many`: `rows` nodes, a procedure that writes the node it is given, and
+///   one that reads.
 fn graph(name: &str, rows: usize, indexed: bool, config: Config) -> GrafeoDB {
     let db = GrafeoDB::with_config(config).unwrap();
     let setup: &[&str] = match name {
@@ -75,6 +76,7 @@ fn graph(name: &str, rows: usize, indexed: bool, config: Config) -> GrafeoDB {
             "UNWIND range(1, ROWS) AS i INSERT (:W {i: i, v: 1, c: 0})",
             "CREATE PROCEDURE zero(k INTEGER) RETURNS (done INTEGER) AS \
              { MATCH (m:W {i: $k}) SET m.v = 0 RETURN 1 AS done }",
+            "CREATE PROCEDURE one() RETURNS (done INTEGER) AS { RETURN 1 AS done }",
         ],
         other => panic!("no graph {other}"),
     };
@@ -949,6 +951,12 @@ const STREAMED: &[[&str; 3]] = &[
         "cypher",
         "many",
         "UNWIND range(1, ROWS) AS i MATCH (a:W {i: i}) FOREACH (t IN [1] | CREATE (a)-[:HAS]->(:Item {n: t}))",
+    ],
+    // A stored procedure that only reads.
+    [
+        "both",
+        "many",
+        "UNWIND range(1, ROWS) AS i MATCH (a:W {i: i}) CALL one() YIELD done RETURN count(*) AS c",
     ],
     // A node the pattern makes without a label, and one it only names.
     [

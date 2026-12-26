@@ -186,7 +186,7 @@ enum Node<'a> {
 /// each level of an expression, up to `cap`. Without `count_filters` a filter
 /// is no level, and its predicate is measured on its own. Walks the plan
 /// without recursion, so a plan of any depth is measured on a small stack.
-fn plan_depth(root: &LogicalOperator, cap: usize, count_filters: bool) -> usize {
+pub(crate) fn plan_depth(root: &LogicalOperator, cap: usize, count_filters: bool) -> usize {
     let mut deepest = 0;
     let mut pending = vec![(Node::Operator(root), 1)];
     while let Some((node, depth)) = pending.pop() {
@@ -302,7 +302,7 @@ fn operator_expressions<'a>(
         | LogicalOperator::RowValues(_)
         | LogicalOperator::Union(_)
         | LogicalOperator::AntiJoin(_)
-        | LogicalOperator::MarkJoin(_)
+        | LogicalOperator::SubqueryJoin(_)
         | LogicalOperator::Construct(_)
         | LogicalOperator::MapCollect(_)
         | LogicalOperator::InsertTriple(_)
@@ -501,7 +501,7 @@ fn take_operator_expressions(op: &mut LogicalOperator, out: &mut Vec<LogicalExpr
         | LogicalOperator::RowValues(_)
         | LogicalOperator::Union(_)
         | LogicalOperator::AntiJoin(_)
-        | LogicalOperator::MarkJoin(_)
+        | LogicalOperator::SubqueryJoin(_)
         | LogicalOperator::Construct(_)
         | LogicalOperator::MapCollect(_)
         | LogicalOperator::InsertTriple(_)

@@ -355,7 +355,7 @@ impl super::Planner {
             }),
             None => left_join.right.as_ref().clone(),
         };
-        let (inner, shared) = super::subquery::seed_with_row(&left_columns, inner)?;
+        let (inner, shared, made) = super::subquery::seed_with_row(&left_columns, inner)?;
         let state = if shared.is_empty() {
             None
         } else {
@@ -416,7 +416,9 @@ impl super::Planner {
         }
 
         // As for the hash left join, keep left columns, then only right
-        // columns not already on the left. Use the planned columns, including
+        // columns not already on the left, and none the cycle checks of this
+        // subplan made: a later join would take one for a variable of its own
+        // side with that name. Use the planned columns, including
         // hidden path lengths and edge/node lists; do not materialize node
         // and edge references or register the subplan's outputs as scalars.
         let mut columns = left_columns.clone();
@@ -424,7 +426,7 @@ impl super::Planner {
         let mut types = self.derive_schema_from_columns(&left_columns);
         let right_types = self.derive_schema_from_columns(&right_columns);
         for (index, name) in right_columns.iter().enumerate() {
-            if !left_columns.contains(name) {
+            if !left_columns.contains(name) && !made.contains(name) {
                 keep.push(left_columns.len() + index);
                 columns.push(name.clone());
                 types.push(right_types[index].clone());
@@ -1342,12 +1344,25 @@ impl super::Planner {
             ))
         })?;
         // The body is parsed under the limits of the session that calls it.
-        let plan = bind_body(
+        let (plan, known_writes) = bind_body(
             &proc_def.name,
             &proc_def.body,
             &param_map,
+            session.catalog(),
             &session.parse_limits(),
+            session.known_writes(),
         )?;
+        // The statement, taken from the cache as another session replaced the
+        // procedure, was planned to read: it would lose writes.
+        if !call.writes() && plan.root.has_mutations() {
+            return Err(Error::Transaction(
+                grafeo_common::utils::error::TransactionError::WriteConflict(format!(
+                    "on procedure '{}': it changed while the statement was planned; \
+                     retry the statement",
+                    proc_def.name
+                )),
+            ));
+        }
         // The body runs as the same statement run directly: on the graph its
         // `USE` names, checked here before anything runs, else on the
         // calling statement's, in its transaction.
@@ -1355,7 +1370,8 @@ impl super::Planner {
             &proc_def.name,
             &self.session_context,
             plan.graph.as_deref(),
-            plan.root.has_mutations(),
+            plan.root.writes_its_graph(),
+            known_writes,
         )?;
         let operator = Box::new(UserProcedureOperator::new(
             plan,

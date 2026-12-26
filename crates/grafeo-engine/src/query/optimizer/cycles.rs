@@ -17,10 +17,46 @@ use crate::query::plan::{
 /// instead, under a filter that it is the same node or edge. Binding the
 /// variable itself again would return every path of that shape instead of
 /// the ones through the bound node or edge. A join compares each name both its
-/// sides bind (see [`compare_shared_names`]).
-pub(crate) fn close_cycles(op: LogicalOperator) -> LogicalOperator {
+/// sides bind (see [`compare_shared_names`]). `rows` are the columns of the rows
+/// the plan runs for or joins: no fresh variable has the name of one. Gives the
+/// fresh variables too, which mean nothing outside the plan.
+pub(crate) fn close_cycles(
+    op: LogicalOperator,
+    rows: &[String],
+) -> (LogicalOperator, HashSet<String>) {
     let mut fresh = FreshNames::for_plan(&op);
-    close(op, &mut fresh, None)
+    fresh.taken.extend(rows.iter().cloned());
+    let closed = close(op, &mut fresh, None);
+    (closed, fresh.made)
+}
+
+/// Whether `op` is one pattern that names each node and edge once, which [`close_cycles`]
+/// gives back as it is.
+pub(crate) fn names_each_once(op: &LogicalOperator) -> bool {
+    let mut names: Vec<&String> = Vec::new();
+    let mut at = op;
+    loop {
+        match at {
+            LogicalOperator::Filter(filter) => at = &filter.input,
+            LogicalOperator::Expand(expand) => {
+                let binds = [&expand.to_variable]
+                    .into_iter()
+                    .chain(&expand.edge_variable)
+                    .chain(&expand.path_alias);
+                for name in binds {
+                    if names.contains(&name) {
+                        return false;
+                    }
+                    names.push(name);
+                }
+                at = &expand.input;
+            }
+            LogicalOperator::NodeScan(scan) => {
+                return scan.input.is_none() && !names.contains(&&scan.variable);
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// [`close_cycles`], with the names of the plan, which [`FreshNames::made`] tells the
@@ -93,7 +129,23 @@ fn close(
         apply.subplan = Box::new(close(*apply.subplan, fresh, outer.as_ref()));
         return LogicalOperator::Apply(apply);
     }
-    let mut expand = match op.map_children(|child| close(child, fresh, imports)) {
+    let op = match op {
+        // No row starts at a null, so the scan needs no check of its own.
+        LogicalOperator::Expand(mut expand)
+            if matches!(expand.input.as_ref(), LogicalOperator::NodeScan(scan)
+                if scan.variable == expand.from_variable) =>
+        {
+            expand.input = Box::new(
+                expand
+                    .input
+                    .map_children(|child| close(child, fresh, imports)),
+            );
+            LogicalOperator::Expand(expand)
+        }
+        op => op.map_children(|child| close(child, fresh, imports)),
+    };
+    let mut expand = match op {
+        LogicalOperator::NodeScan(scan) => return never_null(scan, imports),
         LogicalOperator::Expand(expand) => expand,
         LogicalOperator::Join(mut join) => {
             compare_shared_names(&mut join, imports);
@@ -164,6 +216,38 @@ fn close(
     LogicalOperator::Filter(FilterOp {
         predicate,
         input: Box::new(LogicalOperator::Expand(expand)),
+        pushdown_hint: None,
+    })
+}
+
+/// `scan` under a check that its node is not null, where its input binds the node and may
+/// bind a null: such a scan reads nothing (a label it asks for is checked on its own), and
+/// `MATCH (b)` drops the row of a `b` that an `OPTIONAL MATCH` left null.
+fn never_null(scan: NodeScanOp, imports: Option<&HashSet<String>>) -> LogicalOperator {
+    let may_be_null = scan.label.is_none()
+        && scan.input.as_deref().is_some_and(|input| {
+            input
+                .bound_variables(imports)
+                .is_some_and(|bound| bound.contains(&scan.variable))
+                && !always_bound(input).is_some_and(|proven| proven.contains(&scan.variable))
+        });
+    let node = LogicalExpression::Variable(scan.variable.clone());
+    let scan = LogicalOperator::NodeScan(scan);
+    if may_be_null {
+        not_null(node, scan)
+    } else {
+        scan
+    }
+}
+
+/// `input` without the rows whose `element` is null.
+pub(super) fn not_null(element: LogicalExpression, input: LogicalOperator) -> LogicalOperator {
+    LogicalOperator::Filter(FilterOp {
+        predicate: LogicalExpression::Unary {
+            op: UnaryOp::IsNotNull,
+            operand: Box::new(element),
+        },
+        input: Box::new(input),
         pushdown_hint: None,
     })
 }
@@ -326,7 +410,42 @@ pub(crate) fn plan_names_starting_with(
     };
     let taken = bound.into_iter().filter(|name| name.starts_with(prefix));
     names.extend(taken.cloned());
-    for child in op.children() {
+    for child in op.each_child() {
         plan_names_starting_with(child, prefix, names);
+    }
+}
+
+#[cfg(all(test, feature = "gql"))]
+mod tests {
+    use super::*;
+
+    /// A pattern that names each element once needs no check, so [`close_cycles`] gives it
+    /// back as it is; one that comes back to an element gets its check.
+    #[test]
+    fn a_pattern_that_names_each_element_once_is_closed_already() {
+        for (pattern, once) in [
+            ("(n)", true),
+            ("(n:N)-[:E]->(m)", true),
+            ("(n)-[r:E]->(m)<-[s:E]-(k:N) WHERE r.v = 1", true),
+            ("p = (n)-[:E]->(m)", true),
+            ("(n)<-[:E]-()-[:E]->(n)", false),
+            ("(n)-[:E]->(m)-[:E]->(k)-[:E]->(m)", false),
+            ("(n)-[r:E]->(m) MATCH (k)-[r:E]->(l)", false),
+        ] {
+            let query = format!("MATCH {pattern} RETURN 1 AS one");
+            let plan = crate::query::translators::gql::translate(
+                &query,
+                &grafeo_adapters::query::limits::ParseLimits::default(),
+            )
+            .unwrap();
+            let LogicalOperator::Return(ret) = plan.root else {
+                panic!("{query}: no RETURN");
+            };
+            let body = *ret.input;
+            assert_eq!(names_each_once(&body), once, "{query}: {body:?}");
+            let (closed, made) = close_cycles(body.clone(), &[]);
+            let unchanged = format!("{closed:?}") == format!("{body:?}");
+            assert_eq!(unchanged && made.is_empty(), once, "{query}: {closed:?}");
+        }
     }
 }

@@ -243,20 +243,116 @@ fn an_alias_inside_a_grouping_expression_says_to_name_it_alone() {
     );
 }
 
+/// `p` names the incoming node and the alias of `p.gender`: `GROUP BY p` takes
+/// the RETURN item (ISO/IEC 39075:2024, 14.11 SR 10 a and GR 3 a), and so do
+/// the clauses after it.
 #[test]
-fn an_alias_that_shadows_an_incoming_variable_is_ambiguous() {
-    // `p` names the incoming node and the alias of `p.gender`: grouping by
-    // the node and grouping by the gender make different groups.
+fn an_alias_groups_by_its_item_also_when_a_variable_has_its_name() {
     let db = people();
-    let message = error(
-        &db,
-        "gql",
-        "MATCH (p:Person) RETURN p.gender AS p, count(*) AS n GROUP BY p",
-    );
-    assert!(
-        message.contains("'p'") && message.contains("ambiguous"),
-        "{message}"
-    );
+    let grouped = "MATCH (p:Person) RETURN p.gender AS p, count(*) AS n GROUP BY p";
+    let (female, male) = ([text("female"), int(2)], [text("male"), int(4)]);
+    let (columns, rows) = table(&db, "gql", grouped);
+    assert_eq!(columns, ["p", "n"]);
+    assert_eq!(rows, [female.clone(), male.clone()]);
+    for (tail, expected) in [
+        ("ORDER BY p", vec![female.clone(), male.clone()]),
+        ("ORDER BY p DESC", vec![male.clone(), female.clone()]),
+        ("HAVING p = 'male'", vec![male.clone()]),
+        ("HAVING count(*) < 3", vec![female.clone()]),
+    ] {
+        let query = format!("{grouped} {tail}");
+        let result = db
+            .execute(&query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert_eq!(result.rows(), expected, "{query}");
+    }
+    // ORDER BY reads the column `m`, also where the other key reads the
+    // variable.
+    for (query, expected) in [
+        (
+            "UNWIND [2, 1, 3] AS m RETURN -m AS m, m AS o, count(*) AS n GROUP BY m, o \
+             ORDER BY m LIMIT 2",
+            [[int(-3), int(3), int(1)], [int(-2), int(2), int(1)]],
+        ),
+        (
+            "UNWIND [2, 1, 3] AS m RETURN m AS o, -m AS m, count(*) AS n GROUP BY o, m \
+             ORDER BY m + 0 LIMIT 2",
+            [[int(3), int(-3), int(1)], [int(2), int(-2), int(1)]],
+        ),
+    ] {
+        let result = db
+            .execute(query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert_eq!(result.rows(), expected, "{query}");
+    }
+    // Whatever clause binds the variable, and beside a second key.
+    for (query, expected) in [
+        (
+            "UNWIND [1, 2, 3] AS m RETURN m % 2 AS m, count(*) AS n GROUP BY m",
+            vec![[int(0), int(1)], [int(1), int(2)]],
+        ),
+        (
+            "FOR m IN [1, 2, 3] RETURN m % 2 AS m, count(*) AS n GROUP BY m",
+            vec![[int(0), int(1)], [int(1), int(2)]],
+        ),
+        (
+            "MATCH (p:Person)-[:isLocatedIn]->(c:City {id: 19}) \
+             RETURN p.gender AS p, c.id AS c GROUP BY p, c",
+            vec![[text("male"), int(19)]],
+        ),
+        // An item that is a key itself reads the row, and so does a key that is
+        // an expression.
+        (
+            "UNWIND [1, 2, 3] AS m RETURN m % 2 AS m, m % 2 AS k GROUP BY m, k",
+            vec![[int(0), int(0)], [int(1), int(1)]],
+        ),
+        (
+            "UNWIND [1, 2, 3] AS m RETURN 7 AS m, m AS o GROUP BY m, o",
+            vec![[int(7), int(1)], [int(7), int(2)], [int(7), int(3)]],
+        ),
+        (
+            "UNWIND [1, 2, 3] AS m RETURN m % 2 AS m, count(*) AS n GROUP BY m, m % 3",
+            vec![[int(0), int(1)], [int(1), int(1)], [int(1), int(1)]],
+        ),
+        // The aggregates of a HAVING read the rows.
+        (
+            "UNWIND [1, 2, 3] AS m RETURN m % 2 AS m, count(*) AS n GROUP BY m HAVING sum(m) > 3",
+            vec![[int(1), int(2)]],
+        ),
+        (
+            "UNWIND [1, 2, 3] AS m RETURN m AS m, count(m) AS n GROUP BY m",
+            vec![[int(1), int(1)], [int(2), int(1)], [int(3), int(1)]],
+        ),
+    ] {
+        assert_eq!(table(&db, "gql", query).1, expected, "{query}");
+    }
+}
+
+/// Another RETURN item that reads the name reads the group's value in the
+/// standard and the row's here, so the statement is refused.
+#[test]
+fn an_alias_that_another_item_reads_as_a_variable_is_ambiguous() {
+    let db = people();
+    for item in [
+        "count(p)",
+        "sum(p.birthday)",
+        "p.gender",
+        "sum(CASE WHEN p.birthday > 1950 THEN 1 ELSE 0 END)",
+        "sum(COUNT { MATCH (p)-[:isLocatedIn]->(:City) })",
+        "EXISTS { MATCH (p)-[:isLocatedIn]->(:City) }",
+    ] {
+        for items in [
+            format!("p.gender AS p, {item} AS other"),
+            format!("{item} AS other, p.gender AS p"),
+        ] {
+            let query = format!("MATCH (p:Person) RETURN {items} GROUP BY p");
+            let message = error(&db, "gql", &query);
+            assert!(
+                message.contains("'p'") && message.contains("ambiguous"),
+                "{query}: {message}"
+            );
+        }
+    }
 }
 
 // ============================================================================

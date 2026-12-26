@@ -41,8 +41,8 @@ pub enum JoinType {
     /// Anti join: rows from left that have no match in right.
     Anti,
     /// Mark join: every row from left once, with a boolean column after its
-    /// own that says whether it has a match in right (a row with a null key
-    /// has none). An `EXISTS` inside an `OR` reads the column.
+    /// own that says whether it has a match in right. An `EXISTS` inside an
+    /// `OR` reads the column.
     Mark,
 }
 
@@ -71,6 +71,43 @@ pub enum HashKey {
     Node(u64),
     /// An edge, by id, as [`Node`](Self::Node) is a node.
     Edge(u64),
+    /// A number with the kind of its value, for a key that keeps kinds apart
+    /// ([`HashKey::for_row`]).
+    OfKind(KeyKind, i64),
+}
+
+/// The kinds of value [`HashKey::for_row`] writes into a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum KeyKind {
+    /// A float, by its bits.
+    Float64,
+    /// A local datetime.
+    Timestamp,
+    /// A date.
+    Date,
+    /// A time, with its offset if it has one.
+    Time,
+    /// A duration, by its parts.
+    Duration,
+    /// A datetime with its offset.
+    ZonedDatetime,
+    /// A list.
+    List,
+    /// A map.
+    Map,
+    /// A vector.
+    Vector,
+    /// A path.
+    Path,
+    /// A counter that only grows.
+    GCounter,
+    /// A counter that grows and shrinks.
+    OnCounter,
+    /// A decimal, with its scale.
+    Decimal,
+    /// A point.
+    Point,
 }
 
 impl Ord for HashKey {
@@ -102,6 +139,9 @@ impl Ord for HashKey {
             (_, HashKey::Node(_)) => Ordering::Greater,
             (HashKey::Edge(_), _) => Ordering::Less,
             (_, HashKey::Edge(_)) => Ordering::Greater,
+            (HashKey::OfKind(kind, a), HashKey::OfKind(other, b)) => (kind, a).cmp(&(other, b)),
+            (HashKey::OfKind(..), _) => Ordering::Less,
+            (_, HashKey::OfKind(..)) => Ordering::Greater,
             // Equal only for the same term, as `Eq`
             (HashKey::Term(a), HashKey::Term(b)) => grafeo_common::types::sparql_order(a, b),
         }
@@ -206,8 +246,128 @@ impl HashKey {
         }
     }
 
+    /// The key of a value that stands for the row it is in, for a subquery that
+    /// runs once per key: two values share one only when no expression can
+    /// tell them apart. So a null has a key, the kind is part of it (`1`,
+    /// `1.0` and a date), and so are the offset of a time or a datetime, the
+    /// scale of a decimal and the sign of a zero, at any depth.
+    #[must_use]
+    pub fn for_row(value: &Value) -> Self {
+        let bits = |number: f64| HashKey::Int64(number.to_bits().cast_signed());
+        let of = |kind: KeyKind, parts: &mut dyn Iterator<Item = HashKey>| {
+            HashKey::Composite(
+                std::iter::once(HashKey::OfKind(kind, 0))
+                    .chain(parts)
+                    .collect(),
+            )
+        };
+        let counts = |counts: &std::collections::HashMap<String, u64>| {
+            let mut counts: Vec<_> = counts.iter().collect();
+            counts.sort();
+            HashKey::Composite(
+                counts
+                    .into_iter()
+                    .flat_map(|(replica, &count)| {
+                        [
+                            HashKey::String(ArcStr::from(replica.as_str())),
+                            HashKey::Int64(count.cast_signed()),
+                        ]
+                    })
+                    .collect(),
+            )
+        };
+        let list = |items: &[Value]| HashKey::Composite(items.iter().map(Self::for_row).collect());
+        match value {
+            // Each has a kind of key of its own.
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int64(_)
+            | Value::String(_)
+            | Value::Bytes(_)
+            | Value::RdfTerm(_)
+            | Value::NodeRef(_)
+            | Value::EdgeRef(_) => Self::from_value(value),
+            Value::Float64(number) => {
+                HashKey::OfKind(KeyKind::Float64, number.to_bits().cast_signed())
+            }
+            Value::Timestamp(at) => HashKey::OfKind(KeyKind::Timestamp, at.as_micros()),
+            Value::Date(date) => HashKey::OfKind(KeyKind::Date, i64::from(date.as_days())),
+            Value::Time(time) => of(
+                KeyKind::Time,
+                &mut [
+                    HashKey::Int64(time.as_nanos().cast_signed()),
+                    time.offset_seconds()
+                        .map_or(HashKey::Null, |offset| HashKey::Int64(i64::from(offset))),
+                ]
+                .into_iter(),
+            ),
+            Value::ZonedDatetime(at) => of(
+                KeyKind::ZonedDatetime,
+                &mut [
+                    HashKey::Int64(at.as_timestamp().as_micros()),
+                    HashKey::Int64(i64::from(at.offset_seconds())),
+                ]
+                .into_iter(),
+            ),
+            Value::Duration(duration) => of(
+                KeyKind::Duration,
+                &mut [duration.months(), duration.days(), duration.nanos()]
+                    .into_iter()
+                    .map(HashKey::Int64),
+            ),
+            Value::Decimal(decimal) => HashKey::Composite(vec![
+                HashKey::OfKind(KeyKind::Decimal, i64::from(decimal.scale())),
+                HashKey::Decimal(*decimal),
+            ]),
+            Value::List(items) => of(KeyKind::List, &mut items.iter().map(Self::for_row)),
+            Value::Map(map) => of(
+                KeyKind::Map,
+                &mut map.iter().flat_map(|(name, value)| {
+                    [
+                        HashKey::String(ArcStr::from(name.as_str())),
+                        Self::for_row(value),
+                    ]
+                }),
+            ),
+            Value::Vector(items) => of(
+                KeyKind::Vector,
+                &mut items
+                    .iter()
+                    .map(|item| HashKey::Int64(i64::from(item.to_bits()))),
+            ),
+            Value::Path { nodes, edges } => {
+                of(KeyKind::Path, &mut [list(nodes), list(edges)].into_iter())
+            }
+            Value::GCounter(total) => of(KeyKind::GCounter, &mut std::iter::once(counts(total))),
+            Value::OnCounter { pos, neg } => of(
+                KeyKind::OnCounter,
+                &mut [counts(pos), counts(neg)].into_iter(),
+            ),
+            Value::Point(point) => of(
+                KeyKind::Point,
+                &mut [
+                    HashKey::Int64(i64::from(point.srid())),
+                    bits(point.x()),
+                    bits(point.y()),
+                    point.z().map_or(HashKey::Null, bits),
+                ]
+                .into_iter(),
+            ),
+            // Its text tells values apart too, and never makes one a null.
+            other => {
+                debug_assert!(false, "a value of a new kind needs a key: {other:?}");
+                HashKey::String(ArcStr::from(format!("{other:?}").as_str()))
+            }
+        }
+    }
+
     /// Creates a hash key from a column value at a given row.
     pub fn from_column(column: &ValueVector, row: usize) -> Option<Self> {
+        Self::of_column(column, row, Self::from_value)
+    }
+
+    /// The key of `row` in `column`, a value by `key`.
+    fn of_column(column: &ValueVector, row: usize, key: impl Fn(&Value) -> Self) -> Option<Self> {
         // A node or edge column keys by kind, as a reference does.
         match column.data_type() {
             LogicalType::Node if !column.is_null(row) => {
@@ -216,8 +376,42 @@ impl HashKey {
             LogicalType::Edge if !column.is_null(row) => {
                 column.get_edge_id(row).map(|id| HashKey::Edge(id.as_u64()))
             }
-            _ => column.get_value(row).map(|v| Self::from_value(&v)),
+            _ => column.get_value(row).map(|v| key(&v)),
         }
+    }
+
+    /// The key of `row` of `chunk` by its `columns`, each value by `key`.
+    fn of_columns(
+        chunk: &DataChunk,
+        row: usize,
+        columns: &[usize],
+        key: impl Fn(&Value) -> Self,
+    ) -> Result<Self, OperatorError> {
+        let of = |column: usize| {
+            chunk
+                .column(column)
+                .map(|values| Self::of_column(values, row, &key).unwrap_or(HashKey::Null))
+                .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))
+        };
+        match columns {
+            [column] => of(*column),
+            columns => Ok(HashKey::Composite(
+                columns
+                    .iter()
+                    .map(|&column| of(column))
+                    .collect::<Result<_, _>>()?,
+            )),
+        }
+    }
+
+    /// The key of `row` of `chunk` by the `columns` that stand for it (see
+    /// [`for_row`](Self::for_row)).
+    pub(super) fn of_row(
+        chunk: &DataChunk,
+        row: usize,
+        columns: &[usize],
+    ) -> Result<Self, OperatorError> {
+        Self::of_columns(chunk, row, columns, Self::for_row)
     }
 
     /// The key of `value` for a join on `=` (see
@@ -349,6 +543,8 @@ impl HashKey {
 enum KeyMatch {
     /// The same value of the same kind ([`HashKey::from_value`]).
     Exact,
+    /// The same row, as far as an expression can tell ([`HashKey::for_row`]).
+    Row,
     /// As `=` compares values ([`HashKey::for_equality_in`]), a zoned and a
     /// local datetime or time as the query's language reads them.
     ValueEquality(TemporalComparison),
@@ -517,6 +713,14 @@ impl HashJoinOperator {
         self
     }
 
+    /// Matches keys that stand for their row, as the two sides of a subquery that runs once per
+    /// distinct key do (see [`HashKey::for_row`]): a null meets a null.
+    #[must_use]
+    pub fn with_row_keys(mut self) -> Self {
+        self.keys = KeyMatch::Row;
+        self
+    }
+
     /// Sets what `=` gives two values of two kinds, for keys by value equality. Where it raises
     /// (SQL/PGQ), a probe row with a key of another kind than one the build side holds meets
     /// every build row: the filter above the join then compares the pairs in written order, and
@@ -563,6 +767,7 @@ impl HashJoinOperator {
 
                 // Skip null keys for inner/semi/anti joins
                 if matches!(key, HashKey::Null)
+                    && self.keys != KeyMatch::Row
                     && !matches!(
                         self.join_type,
                         JoinType::Left | JoinType::Right | JoinType::Full
@@ -667,23 +872,10 @@ impl HashJoinOperator {
                 HashKey::Composite(keys)
             });
         }
-        if key_columns.len() == 1 {
-            let col = chunk.column(key_columns[0]).ok_or_else(|| {
-                OperatorError::ColumnNotFound(format!("column {}", key_columns[0]))
-            })?;
-            Ok(HashKey::from_column(col, row).unwrap_or(HashKey::Null))
-        } else {
-            let keys: Vec<HashKey> = key_columns
-                .iter()
-                .map(|&col_idx| {
-                    chunk
-                        .column(col_idx)
-                        .and_then(|col| HashKey::from_column(col, row))
-                        .unwrap_or(HashKey::Null)
-                })
-                .collect();
-            Ok(HashKey::Composite(keys))
+        if self.keys == KeyMatch::Row {
+            return HashKey::of_row(chunk, row, key_columns);
         }
+        HashKey::of_columns(chunk, row, key_columns, HashKey::from_value)
     }
 
     /// Whether `=` raises for a key of this probe row and one of the build side (see
@@ -704,7 +896,7 @@ impl HashJoinOperator {
     /// a pattern that starts from it refuses (see [`super::node_at`]). A null
     /// matches nothing, as any null key. Keys by value equality are no pattern's.
     fn check_probe_elements(&self, chunk: &DataChunk) -> Result<(), OperatorError> {
-        if self.keys != KeyMatch::Exact {
+        if matches!(self.keys, KeyMatch::ValueEquality(_)) {
             return Ok(());
         }
         for (&probe, &build) in self.probe_keys.iter().zip(&self.build_keys) {
@@ -2351,6 +2543,103 @@ mod tests {
     /// join skips and an outer join matches with every NULL).
     /// A node or edge reference is keyed by kind and id, as a node or edge
     /// column is: it meets only the same node or edge, and is no NULL key.
+    /// Each of these values gives some expression another answer than every
+    /// other, so none may share a key that stands for its row.
+    #[test]
+    fn values_an_expression_tells_apart_have_different_row_keys() {
+        use grafeo_common::types::{Date, Decimal, Duration, Time, Timestamp, ZonedDatetime};
+
+        let time = |hour| Time::from_hms(hour, 0, 0).unwrap();
+        let noon = Timestamp::from_micros(43_200_000_000);
+        let list = |items: Vec<Value>| Value::List(items.into());
+        let map = |items: Vec<(&str, Value)>| {
+            Value::Map(Arc::new(
+                items
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value))
+                    .collect(),
+            ))
+        };
+        let counter = |of: &[(&str, u64)]| {
+            Arc::new(
+                of.iter()
+                    .map(|&(name, count)| (name.to_string(), count))
+                    .collect(),
+            )
+        };
+        let plain = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int64(0),
+            Value::Int64(1),
+            Value::Float64(0.0),
+            Value::Float64(-0.0),
+            Value::Float64(1.0),
+            Value::Float64(f64::NAN),
+            Value::Int64(1.0_f64.to_bits().cast_signed()),
+            Value::String("".into()),
+            Value::String("1".into()),
+            Value::Bytes(b"1".to_vec().into()),
+            Value::Timestamp(Timestamp::from_micros(1)),
+            Value::Timestamp(noon),
+            Value::Date(Date::from_days(1)),
+            Value::Time(time(12)),
+            Value::Time(time(12).with_offset(0)),
+            Value::Time(time(12).with_offset(7_200)),
+            Value::Time(time(10).with_offset(0)),
+            Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(noon, 0)),
+            Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(noon, 7_200)),
+            Value::Duration(Duration::from_days(1)),
+            Value::Duration(Duration::from_nanos(86_400_000_000_000)),
+            Value::Decimal(Decimal::parse("1.5").unwrap()),
+            Value::Decimal(Decimal::parse("1.50").unwrap()),
+            Value::NodeRef(NodeId::new(1)),
+            Value::EdgeRef(EdgeId::new(1)),
+            Value::Vector(vec![1.0_f32].into()),
+            Value::GCounter(counter(&[("a", 1)])),
+            Value::GCounter(counter(&[("b", 1)])),
+            Value::OnCounter {
+                pos: counter(&[("a", 1)]),
+                neg: counter(&[]),
+            },
+            Value::OnCounter {
+                pos: counter(&[]),
+                neg: counter(&[("a", 1)]),
+            },
+            Value::Path {
+                nodes: vec![Value::NodeRef(NodeId::new(1))].into(),
+                edges: vec![].into(),
+            },
+            Value::Path {
+                nodes: vec![].into(),
+                edges: vec![Value::NodeRef(NodeId::new(1))].into(),
+            },
+            list(vec![]),
+            map(vec![]),
+            list(vec![Value::String("a".into()), Value::Int64(1)]),
+            map(vec![("a", Value::Int64(1))]),
+            map(vec![("a", Value::Null)]),
+        ];
+        let nested = plain.iter().map(|value| list(vec![value.clone()]));
+        let twice = plain.iter().map(|value| map(vec![("b", value.clone())]));
+        let values: Vec<Value> = plain.iter().cloned().chain(nested).chain(twice).collect();
+        let keys: Vec<HashKey> = values.iter().map(HashKey::for_row).collect();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(
+                *key,
+                HashKey::for_row(&values[i].clone()),
+                "{:?}",
+                values[i]
+            );
+            for (j, other) in keys.iter().enumerate().skip(i + 1) {
+                assert_ne!(key, other, "{:?} and {:?}", values[i], values[j]);
+                assert_eq!(key.cmp(other), other.cmp(key).reverse());
+                assert_ne!(key.cmp(other), Ordering::Equal);
+            }
+        }
+    }
+
     #[test]
     fn a_node_or_edge_reference_keys_as_its_column_does() {
         let node = |id| HashKey::from_value(&Value::NodeRef(NodeId::new(id)));

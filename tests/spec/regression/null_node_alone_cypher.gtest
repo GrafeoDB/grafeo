@@ -1,0 +1,107 @@
+# A node that an OPTIONAL MATCH left null counted as found where a later pattern
+# named it alone, so its row stayed and was written to.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: A pattern of a node that is null
+  dataset: empty
+
+tests:
+
+  - name: match_of_a_null_node_alone_drops_the_row
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) MATCH (b) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: optional_match_of_a_null_node_alone_keeps_the_row
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) OPTIONAL MATCH (b) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Mia]
+
+  - name: match_of_a_null_node_without_an_edge_in_the_statement
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "OPTIONAL MATCH (b:Nobody) MATCH (b) RETURN count(*)"
+    expect:
+      rows:
+        - [0]
+
+  - name: exists_of_a_null_node_alone_is_false
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) WITH p, b WHERE EXISTS { MATCH (b) } RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: not_exists_of_a_null_node_alone_is_true
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) WITH p, b WHERE NOT EXISTS { MATCH (b) } RETURN p.name"
+    expect:
+      rows:
+        - [Mia]
+
+  - name: count_of_a_null_node_alone_is_zero
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) RETURN p.name, COUNT { MATCH (b) } AS c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Mia, 0]
+
+  - name: match_of_a_null_node_beside_another_node_drops_the_row
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) MATCH (b), (x:City) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: exists_of_a_null_node_beside_the_row_is_false
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) WITH p, b WHERE EXISTS { MATCH (b), (p) } RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: count_of_a_null_node_beside_another_node_is_zero
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) RETURN p.name, COUNT { MATCH (b), (x:Person) } AS c"
+    expect:
+      rows:
+        - [Alix, 2]
+        - [Mia, 0]
+
+  - name: set_after_a_match_of_a_null_node_changes_no_other_row
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) MATCH (b) SET p.home = b.name"
+      - "MATCH (p:Person) RETURN p.name, p.home"
+    expect:
+      rows:
+        - [Alix, Oslo]
+        - [Mia, null]
+
+  - name: delete_after_exists_of_a_null_node_keeps_the_row_without_one
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'}), (:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(b) WITH p, b WHERE EXISTS { MATCH (b) } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Mia]

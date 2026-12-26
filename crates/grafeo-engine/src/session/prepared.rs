@@ -1015,7 +1015,7 @@ mod filter_route_tests {
             .optimize(plan)
             .unwrap();
         // A write is planned in a transaction, which nothing runs and which rolls back.
-        let read_only = !session.plan_writes(&plan.root);
+        let read_only = !plan.root.has_mutations();
         if !read_only {
             session.begin_transaction().unwrap();
         }

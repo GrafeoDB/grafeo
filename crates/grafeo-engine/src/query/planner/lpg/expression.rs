@@ -10,7 +10,7 @@
 //! into an inline predicate that can evaluate during the scan, avoiding
 //! a semi-join for the common `EXISTS { (n)-[:R]->() }` shape. Multi-hop
 //! or otherwise complex EXISTS instead falls through and is rewritten
-//! at the filter layer via `extract_complex_exists` (see
+//! at the filter layer via `exists_joins` (see
 //! [`super::filter`]). The two entry points are coupled: `plan_filter`
 //! checks for the complex form *before* calling `convert_expression`
 //! so the fast path here only ever sees shapes it can actually handle

@@ -24,6 +24,7 @@ use crate::query::plan::{
     UnwindOp,
 };
 use crate::query::planner::lpg::after_write::Touched;
+use crate::query::planner::lpg::subquery::{expression_names, subplan_variables};
 use grafeo_adapters::query::cypher::{self, ast};
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -425,11 +426,11 @@ impl CypherTranslator {
             ProcedureYield::check_names(items, &bound)?;
         }
 
-        let call_plan = LogicalOperator::CallProcedure(CallProcedureOp {
-            name: call.procedure_name.clone(),
+        let call_plan = LogicalOperator::CallProcedure(CallProcedureOp::new(
+            call.procedure_name.clone(),
             arguments,
             yield_items,
-        });
+        ));
         Ok(match input {
             None | Some(LogicalOperator::Empty) => call_plan,
             Some(input) => LogicalOperator::Apply(ApplyOp {
@@ -2913,6 +2914,15 @@ impl CypherTranslator {
         scope: &SortScope,
         as_planned: bool,
     ) -> Result<LogicalExpression> {
+        // A name is the column's before it is a variable another item reads
+        // (`RETURN DISTINCT -m AS m, m AS o ORDER BY m`)
+        if let ast::Expression::Variable(name) = expression
+            && columns
+                .iter()
+                .any(|column| column.aliased && column.name == *name)
+        {
+            return Ok(LogicalExpression::Variable(name.clone()));
+        }
         let text = self.projection_text(expression)?;
         if let Some(column) = columns.iter().find(|column| column.text == text) {
             if as_planned && !column.aliased {
@@ -3875,23 +3885,24 @@ impl CypherTranslator {
     /// The variables of the row that the pattern comprehension `subplan` and
     /// `projection` name, sorted: at either end of the pattern, in its
     /// property maps and WHERE, and in its projection. `outer` holds the
-    /// row's variables; when they are not known here, the first node of the
-    /// pattern is taken for the row's (`anchor`).
+    /// row's variables; when they are not known here, all of them are imported
+    /// (`*`).
     fn comprehension_imports(
         subplan: &LogicalOperator,
         projection: &LogicalExpression,
-        anchor: &str,
         outer: Option<&HashSet<String>>,
     ) -> Vec<String> {
         let Some(outer) = outer else {
-            return vec![anchor.to_string()];
+            return vec!["*".to_string()];
         };
-        let mut named = HashSet::new();
-        pattern_plan_names(subplan, &mut named);
-        collect_expression_variables(projection, &mut named);
-        let mut imports: Vec<String> = named
-            .into_iter()
-            .filter(|name| outer.contains(name))
+        // Also those a subquery of the pattern or the item reads; every one
+        // where a name may be out of sight.
+        let named = subplan_variables(subplan)
+            .and_then(|mut named| expression_names(projection, &mut named).then_some(named));
+        let mut imports: Vec<String> = outer
+            .iter()
+            .filter(|name| named.as_ref().is_none_or(|named| named.contains(*name)))
+            .cloned()
             .collect();
         imports.sort();
         imports
@@ -4147,10 +4158,16 @@ impl CypherTranslator {
 
                 // 2. Generate alias for the collected list
                 let alias = item.alias.clone().unwrap_or_else(|| self.next_anon_var());
+                // The next one imports this column too when it imports all of
+                // them, so it must not have the name of a variable then
+                let list = if outer.is_some() {
+                    alias.clone()
+                } else {
+                    self.next_anon_var()
+                };
 
                 // 3. Start from the row's variables the comprehension names
-                let imports =
-                    Self::comprehension_imports(subplan, projection, &anchor, outer.as_ref());
+                let imports = Self::comprehension_imports(subplan, projection, outer.as_ref());
                 let rewritten_subplan = if imports.is_empty() {
                     *subplan.clone()
                 } else {
@@ -4165,7 +4182,7 @@ impl CypherTranslator {
                         expression: Some(*projection.clone()),
                         expression2: None,
                         distinct: false,
-                        alias: Some(alias.clone()),
+                        alias: Some(list.clone()),
                         percentile: None,
                         separator: None,
                         keep_nulls: true,
@@ -4185,7 +4202,7 @@ impl CypherTranslator {
 
                 // 6. Replace expression with Variable reference
                 rewritten_items.push(ReturnItem {
-                    expression: LogicalExpression::Variable(alias.clone()),
+                    expression: LogicalExpression::Variable(list),
                     alias: Some(alias),
                 });
             } else {
@@ -4789,27 +4806,6 @@ fn star_item_name(
         )));
     }
     Ok(Some(name))
-}
-
-/// Adds the variables the plan of a pattern (a node scan, its expands and
-/// filters) names: its nodes, edges and paths, and what its filters read.
-fn pattern_plan_names(op: &LogicalOperator, names: &mut HashSet<String>) {
-    match op {
-        LogicalOperator::NodeScan(scan) => {
-            names.insert(scan.variable.clone());
-        }
-        LogicalOperator::Expand(expand) => {
-            names.insert(expand.from_variable.clone());
-            names.insert(expand.to_variable.clone());
-            names.extend(expand.edge_variable.iter().cloned());
-            names.extend(expand.path_alias.iter().cloned());
-        }
-        LogicalOperator::Filter(filter) => collect_expression_variables(&filter.predicate, names),
-        _ => {}
-    }
-    for child in op.children() {
-        pattern_plan_names(child, names);
-    }
 }
 
 /// Whether a property expression of the patterns of `create` reads the graph

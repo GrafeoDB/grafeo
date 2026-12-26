@@ -688,17 +688,22 @@ impl Binder {
                 Ok(())
             }
             LogicalOperator::AntiJoin(aj) => self.bind_join_inputs(&aj.left, &aj.right),
-            LogicalOperator::MarkJoin(mark) => {
-                self.bind_join_inputs(&mark.left, &mark.right)?;
-                self.context.add_variable(
-                    mark.column.clone(),
-                    VariableInfo {
-                        name: mark.column.clone(),
-                        data_type: LogicalType::Bool,
-                        is_node: false,
-                        is_edge: false,
-                    },
-                );
+            LogicalOperator::SubqueryJoin(join) => {
+                self.bind_operator(&join.left)?;
+                for side in &join.sides {
+                    self.bind_operator(&side.plan)?;
+                }
+                for column in join.marks() {
+                    self.context.add_variable(
+                        column.to_string(),
+                        VariableInfo {
+                            name: column.to_string(),
+                            data_type: LogicalType::Bool,
+                            is_node: false,
+                            is_edge: false,
+                        },
+                    );
+                }
                 Ok(())
             }
             LogicalOperator::Bind(bind) => {
@@ -1010,10 +1015,8 @@ impl Binder {
                 // variables. Only the projected output columns should be visible
                 // to the subplan — this prevents variables internal to a sibling
                 // CALL block from leaking into the next CALL block.
-                let mut input_output_ctx = BindingContext::new();
-                Self::register_subplan_columns(&apply.input, &mut input_output_ctx);
                 let input_output_names: HashSet<String> =
-                    input_output_ctx.variable_names().iter().cloned().collect();
+                    apply.input.returned_names().into_iter().collect();
 
                 if !input_output_names.is_empty() {
                     // Input has an explicit projection: remove its internals.
@@ -1080,13 +1083,8 @@ impl Binder {
 
                 // A subquery returns new variables only, as in openCypher: an
                 // outer one, imported or not, would be bound twice.
-                let mut subplan_output_ctx = BindingContext::new();
-                Self::register_subplan_columns(&apply.subplan, &mut subplan_output_ctx);
-                if let Some(clash) = subplan_output_ctx
-                    .variable_names()
-                    .into_iter()
-                    .find(|name| outer_names.contains(name))
-                {
+                let returned = apply.added_names();
+                if let Some(clash) = returned.iter().find(|name| outer_names.contains(*name)) {
                     return Err(binding_error_with_hint(
                         format!("Variable '{clash}' is already declared outside the CALL subquery"),
                         "return it under a new name",
@@ -1096,11 +1094,15 @@ impl Binder {
                 // Register output columns so downstream operators can reference
                 // them. A column is a node or an edge when every part of the
                 // subquery returns one under its name.
-                for (name, mut info) in subplan_output_ctx.variables {
+                for name in returned {
                     let kinds: Vec<&VariableInfo> =
                         bound.iter().filter_map(|part| part.get(&name)).collect();
-                    info.is_node = !kinds.is_empty() && kinds.iter().all(|kind| kind.is_node);
-                    info.is_edge = !kinds.is_empty() && kinds.iter().all(|kind| kind.is_edge);
+                    let info = VariableInfo {
+                        name: name.clone(),
+                        data_type: LogicalType::Any,
+                        is_node: !kinds.is_empty() && kinds.iter().all(|kind| kind.is_node),
+                        is_edge: !kinds.is_empty() && kinds.iter().all(|kind| kind.is_edge),
+                    };
                     self.context.add_variable(name, info);
                 }
                 Ok(())
@@ -1471,103 +1473,6 @@ impl Binder {
         }
 
         Ok(())
-    }
-
-    /// Registers output columns from a subplan into the binding context.
-    /// Walks through wrapping operators to find a Return and extracts column names.
-    fn register_subplan_columns(plan: &LogicalOperator, ctx: &mut BindingContext) {
-        match plan {
-            LogicalOperator::Return(ret) => {
-                for item in &ret.items {
-                    let col_name = if let Some(alias) = &item.alias {
-                        alias.clone()
-                    } else {
-                        match &item.expression {
-                            LogicalExpression::Variable(name) => name.clone(),
-                            LogicalExpression::Property { variable, property } => {
-                                format!("{variable}.{property}")
-                            }
-                            _ => continue,
-                        }
-                    };
-                    ctx.add_variable(
-                        col_name.clone(),
-                        VariableInfo {
-                            name: col_name,
-                            data_type: LogicalType::Any,
-                            is_node: false,
-                            is_edge: false,
-                        },
-                    );
-                }
-            }
-            LogicalOperator::Sort(s) => Self::register_subplan_columns(&s.input, ctx),
-            LogicalOperator::InNamedGraph(g) => {
-                Self::register_subplan_columns(&g.input, ctx);
-                if let NamedGraph::Variable(variable) = &g.graph {
-                    ctx.add_variable(
-                        variable.clone(),
-                        VariableInfo {
-                            name: variable.clone(),
-                            data_type: LogicalType::Any,
-                            is_node: false,
-                            is_edge: false,
-                        },
-                    );
-                }
-            }
-            LogicalOperator::Limit(l) => Self::register_subplan_columns(&l.input, ctx),
-            LogicalOperator::Skip(s) => Self::register_subplan_columns(&s.input, ctx),
-            LogicalOperator::Distinct(d) => Self::register_subplan_columns(&d.input, ctx),
-            // The branches of a set operation return the same columns (the translators check
-            // them).
-            LogicalOperator::Union(_)
-            | LogicalOperator::Except(_)
-            | LogicalOperator::Intersect(_)
-            | LogicalOperator::Otherwise(_) => {
-                if let Some(branch) = plan.set_operation_columns() {
-                    Self::register_subplan_columns(branch, ctx);
-                }
-            }
-            // A procedure call in a query returns the columns it yields, also
-            // under the `WHERE` that follows its `YIELD`.
-            LogicalOperator::CallProcedure(call) => {
-                for item in call.yield_items.iter().flatten() {
-                    let name = item.alias.as_deref().unwrap_or(&item.field_name);
-                    ctx.add_variable(
-                        name.to_string(),
-                        VariableInfo {
-                            name: name.to_string(),
-                            data_type: LogicalType::Any,
-                            is_node: false,
-                            is_edge: false,
-                        },
-                    );
-                }
-            }
-            LogicalOperator::Filter(filter)
-                if matches!(*filter.input, LogicalOperator::CallProcedure(_)) =>
-            {
-                Self::register_subplan_columns(&filter.input, ctx);
-            }
-            LogicalOperator::Aggregate(agg) => {
-                // Aggregate produces named output columns
-                for expr in &agg.aggregates {
-                    if let Some(alias) = &expr.alias {
-                        ctx.add_variable(
-                            alias.clone(),
-                            VariableInfo {
-                                name: alias.clone(),
-                                data_type: LogicalType::Any,
-                                is_node: false,
-                                is_edge: false,
-                            },
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Binds a return operator.
@@ -4434,10 +4339,10 @@ mod tests {
         use crate::query::plan::{CallProcedureOp, ProcedureYield};
 
         // With yield items including an alias.
-        let plan = LogicalPlan::new(LogicalOperator::CallProcedure(CallProcedureOp {
-            name: vec!["grafeo".to_string(), "pagerank".to_string()],
-            arguments: vec![],
-            yield_items: Some(vec![
+        let plan = LogicalPlan::new(LogicalOperator::CallProcedure(CallProcedureOp::new(
+            vec!["grafeo".to_string(), "pagerank".to_string()],
+            vec![],
+            Some(vec![
                 ProcedureYield {
                     field_name: "nodeId".to_string(),
                     alias: None,
@@ -4447,7 +4352,7 @@ mod tests {
                     alias: Some("rank".to_string()),
                 },
             ]),
-        }));
+        )));
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();
         assert!(ctx.contains("nodeId"));
@@ -4455,11 +4360,11 @@ mod tests {
         assert!(!ctx.contains("score"), "aliased yield hides raw name");
 
         // Without yields: nothing to register.
-        let plan2 = LogicalPlan::new(LogicalOperator::CallProcedure(CallProcedureOp {
-            name: vec!["grafeo".to_string(), "noop".to_string()],
-            arguments: vec![],
-            yield_items: None,
-        }));
+        let plan2 = LogicalPlan::new(LogicalOperator::CallProcedure(CallProcedureOp::new(
+            vec!["grafeo".to_string(), "noop".to_string()],
+            vec![],
+            None,
+        )));
         let mut binder2 = Binder::new();
         let ctx2 = binder2.bind(&plan2).unwrap();
         assert!(ctx2.is_empty());
@@ -5048,7 +4953,7 @@ mod tests {
     }
 
     // ========================================================================
-    // Coverage tests: aggregate, register_subplan_columns
+    // Coverage tests: aggregate, the columns of a subquery
     // ========================================================================
 
     #[test]
@@ -5090,7 +4995,7 @@ mod tests {
         };
 
         // Apply whose subplan is Distinct(Aggregate(...)). This exercises the
-        // Distinct -> Aggregate recursion inside register_subplan_columns.
+        // Distinct -> Aggregate recursion inside `returned_names`.
         let subplan = LogicalOperator::Distinct(DistinctOp {
             input: Box::new(LogicalOperator::Aggregate(AggregateOp {
                 group_by: vec![],

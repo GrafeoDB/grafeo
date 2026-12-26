@@ -3,7 +3,7 @@
 //! The order of the rewrite/pushdown attempts in [`Planner::plan_filter`][pf]
 //! is load-bearing, not a performance tweak:
 //!
-//! 1. Subquery rewrites (`extract_complex_exists` for semi-joins, then the
+//! 1. Subquery rewrites (`exists_joins` for semi-joins, then the
 //!    subqueries planned per row, `plan_filter_with_subqueries`) must run
 //!    first. The later steps assume a predicate whose subqueries
 //!    the edge check answers; once a rewrite fires, the rest of the method
@@ -39,8 +39,8 @@ use grafeo_common::collections::GrafeoSet;
 use super::seek::LookupRead;
 use super::subquery::reads_outer_values;
 use grafeo_common::types::{NodeId, TemporalComparison};
-use grafeo_core::execution::operators::find_through_label_indexes;
 use grafeo_core::execution::operators::{KeyColumnChecks, KeyColumnIndexes, KeyColumnScanOperator};
+use grafeo_core::execution::operators::{Steps, find_through_label_indexes};
 use grafeo_core::graph::rowgroup::KeyColumnQuery;
 
 use super::expand::PendingEdgeCondition;
@@ -49,8 +49,9 @@ use super::value_join::ValueJoin;
 use super::{
     Arc, BinaryOp, EmptyOperator, Error, ExpressionPredicate, FilterOp, FilterOperator, GraphStore,
     HashJoinOperator, HashMap, LogicalExpression, LogicalOperator, NodeListOperator, NodeScanOp,
-    Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value,
+    Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value, common,
 };
+use crate::query::optimizer::{close_cycles, names_each_once};
 use crate::query::plan::PushdownHint;
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{BuiltinFunction, Callee};
@@ -59,12 +60,11 @@ use crate::query::plan::{BuiltinFunction, Callee};
 /// guard found that the build reads (see [`filter_route`]). The
 /// variants are in the order their guards are checked.
 pub(super) enum FilterRoute<'a> {
-    /// An `EXISTS` subquery as a semi-join (`NOT EXISTS`: an anti-join), and the rest of the
+    /// `EXISTS` subqueries as semi-joins (`NOT EXISTS`, `true`: anti-joins), and the rest of the
     /// predicate.
     ExistsJoin {
-        subquery: &'a LogicalOperator,
-        negated: bool,
-        remaining: Option<LogicalExpression>,
+        joins: Vec<(&'a LogicalOperator, bool)>,
+        rest: Option<LogicalExpression>,
     },
     /// Subqueries that run per row of the input (see `subquery.rs`).
     LiftedSubqueries,
@@ -439,17 +439,8 @@ impl super::Planner {
             // A build whose reads of the store say no declines (`None`): the next route that
             // applies is built instead.
             let built = match route {
-                FilterRoute::ExistsJoin {
-                    subquery,
-                    negated,
-                    remaining,
-                } => {
-                    return self.plan_exists_as_semi_join(
-                        &filter.input,
-                        subquery,
-                        negated,
-                        remaining,
-                    );
+                FilterRoute::ExistsJoin { joins, rest } => {
+                    return self.plan_exists_joins(&filter.input, joins, rest);
                 }
                 FilterRoute::LiftedSubqueries => return self.plan_filter_with_subqueries(filter),
                 FilterRoute::IntersectionClosing => return self.plan_input(&filter.input),
@@ -559,14 +550,9 @@ impl super::Planner {
         let planner = planner_of!(reads);
         let outer = filter.input.bound_variables(None);
         if !input_writes
-            && let Some((subquery, negated, remaining)) =
-                planner.extract_complex_exists(&filter.predicate, outer.as_ref())
+            && let Some(route) = planner.exists_joins(&filter.predicate, outer.as_ref())
         {
-            return Some(Ok(FilterRoute::ExistsJoin {
-                subquery,
-                negated,
-                remaining,
-            }));
+            return Some(Ok(route));
         }
 
         // EXISTS and COUNT subqueries the edge check cannot answer run per
@@ -762,12 +748,12 @@ impl super::Planner {
     fn filter_rest(
         &self,
         input: Box<dyn Operator>,
-        columns: Vec<String>,
+        mut columns: Vec<String>,
         predicate: &LogicalExpression,
         input_writes: bool,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (predicate, input, columns) =
-            self.lift_subqueries(predicate, input, columns, input_writes)?;
+        let mut steps = Steps::over(input);
+        let predicate = self.lift_subqueries(predicate, &mut steps, &mut columns, input_writes)?;
         let variable_columns: HashMap<String, usize> = columns
             .iter()
             .enumerate()
@@ -781,112 +767,58 @@ impl super::Planner {
         )
         .with_session_context(self.session_context.clone());
         Ok((
-            Box::new(FilterOperator::new(input, Box::new(predicate))),
+            Box::new(FilterOperator::new(
+                steps.into_operator(),
+                Box::new(predicate),
+            )),
             columns,
         ))
     }
 
-    /// Extracts an EXISTS or NOT EXISTS subquery from a filter predicate for
-    /// semi-join rewriting.
+    /// The `EXISTS` and `NOT EXISTS` conjuncts of `predicate` that are joins, in
+    /// written order, and the rest of it: `None` when none is.
     ///
-    /// Returns `(subquery, is_negated, remaining_predicate)`.
-    ///
-    /// At the top level (standalone EXISTS / NOT EXISTS), only complex patterns
-    /// that cannot use the inline fast path in `extract_exists_pattern()` are
-    /// extracted. Within AND trees, ALL EXISTS patterns are extracted regardless
-    /// of complexity: when multiple EXISTS subqueries share a WHERE clause, every
-    /// one must go through the semi-join path so the recursive handler in
-    /// `plan_exists_as_semi_join` can chain them.
-    ///
-    /// The Cypher translator builds left-leaning AND trees from sequential WHERE
-    /// predicates, so EXISTS nodes sit at the right child of AND nodes at various
-    /// depths. The recursive semi-join handler (`plan_exists_as_semi_join`) calls
-    /// this function again on each remaining predicate, peeling off one EXISTS
-    /// per level until only scalar predicates remain.
+    /// Beside another conjunct every one is a join, unless it reads outer
+    /// values. When they are the whole predicate, the last one the edge check
+    /// answers stays with it: it runs over the rows the joins keep.
     ///
     /// `outer` holds the variables of the rows the predicate filters (`None`:
     /// not known), see [`Self::exists_fast_path_fits`].
-    fn extract_complex_exists<'a>(
+    fn exists_joins<'a>(
         &self,
         predicate: &'a LogicalExpression,
         outer: Option<&HashSet<String>>,
-    ) -> Option<(&'a LogicalOperator, bool, Option<LogicalExpression>)> {
-        match predicate {
-            LogicalExpression::ExistsSubquery(subplan) => {
-                // Top-level EXISTS: only use semi-join for complex patterns.
-                // Simple single-hop patterns use the fast path in convert_expression().
-                if self.exists_fast_path_fits(subplan, outer) || reads_outer_values(subplan) {
-                    None
-                } else {
-                    Some((subplan.as_ref(), false, None))
-                }
-            }
-            LogicalExpression::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => {
-                if let LogicalExpression::ExistsSubquery(subplan) = operand.as_ref() {
-                    if self.exists_fast_path_fits(subplan, outer) || reads_outer_values(subplan) {
-                        None
-                    } else {
-                        Some((subplan.as_ref(), true, None))
-                    }
-                } else {
-                    None
-                }
-            }
-            LogicalExpression::Binary {
-                op: BinaryOp::And,
-                left,
-                right,
-            } => {
-                // In AND context, extract ANY EXISTS (simple or complex).
-                // When multiple EXISTS appear in the same WHERE, extracting the
-                // first one (even if simple) lets the recursive semi-join handler
-                // find and extract the remaining complex ones from the rest.
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(left)
-                    && !reads_outer_values(subplan)
-                {
-                    return Some((subplan, negated, Some(right.as_ref().clone())));
-                }
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(right)
-                    && !reads_outer_values(subplan)
-                {
-                    return Some((subplan, negated, Some(left.as_ref().clone())));
-                }
-                // Recurse into left subtree (handles left-leaning AND trees where
-                // EXISTS nodes are buried deeper than immediate children)
-                if let Some((subplan, negated, inner_remaining)) =
-                    self.extract_complex_exists(left, outer)
-                {
-                    let remaining = match inner_remaining {
-                        Some(inner) => LogicalExpression::Binary {
-                            left: Box::new(inner),
-                            op: BinaryOp::And,
-                            right: right.clone(),
-                        },
-                        None => right.as_ref().clone(),
-                    };
-                    return Some((subplan, negated, Some(remaining)));
-                }
-                // Recurse into right subtree
-                if let Some((subplan, negated, inner_remaining)) =
-                    self.extract_complex_exists(right, outer)
-                {
-                    let remaining = match inner_remaining {
-                        Some(inner) => LogicalExpression::Binary {
-                            left: left.clone(),
-                            op: BinaryOp::And,
-                            right: Box::new(inner),
-                        },
-                        None => left.as_ref().clone(),
-                    };
-                    return Some((subplan, negated, Some(remaining)));
-                }
-                None
-            }
-            _ => None,
+    ) -> Option<FilterRoute<'a>> {
+        let mut conjuncts = Vec::new();
+        super::seek::split_conjuncts(predicate, &mut conjuncts);
+        let edge_check = |test| {
+            Self::extract_exists_from_expr(test)
+                .is_some_and(|(subplan, _)| self.exists_fast_path_fits(subplan, outer))
+        };
+        // Asked first: whether a subquery reads outer values takes a walk over all of it.
+        let alone = conjuncts.len() == 1;
+        if alone && edge_check(conjuncts[0]) {
+            return None;
         }
+        let (mut tests, mut rest): (Vec<_>, Vec<_>) =
+            conjuncts.into_iter().partition(|&conjunct| {
+                Self::extract_exists_from_expr(conjunct)
+                    .is_some_and(|(subplan, _)| !reads_outer_values(subplan))
+            });
+        if rest.is_empty()
+            && !alone
+            && let Some(at) = tests.iter().rposition(|&test| edge_check(test))
+        {
+            rest.push(tests.remove(at));
+        }
+        let joins: Vec<_> = tests
+            .into_iter()
+            .filter_map(Self::extract_exists_from_expr)
+            .collect();
+        (!joins.is_empty()).then(|| FilterRoute::ExistsJoin {
+            joins,
+            rest: join_conjuncts(rest.into_iter().cloned().collect()),
+        })
     }
 
     /// Whether an `EXISTS` subplan takes the fast path for rows that bind
@@ -936,157 +868,59 @@ impl super::Planner {
         }
     }
 
-    /// Plans a complex EXISTS/NOT EXISTS as a hash-based semi-join or anti-join.
-    ///
-    /// The inner subquery is planned as a full operator tree via `plan_operator()`.
-    /// Variables shared between the outer input and inner subquery become equi-join
-    /// keys. Uses `HashJoinOperator` for efficient O(N + M) evaluation.
-    ///
-    /// When the inner subquery contains a `ParameterScan` (indicating correlated
-    /// variable references from the outer scope), a correlated `ApplyOperator`
-    /// with EXISTS mode is used instead of a hash-based semi-join.
-    fn plan_exists_as_semi_join(
+    /// Plans `EXISTS` subqueries as hash semi-joins (`NOT EXISTS`, `true`:
+    /// anti-joins) over `input`, in a loop: each is a step over the rows the
+    /// one before it keeps (see [`Steps`]). The variables a subquery shares
+    /// with the rows are the keys. The `rest` of the predicate filters what the
+    /// joins keep.
+    fn plan_exists_joins(
         &self,
-        outer_input: &LogicalOperator,
-        subquery: &LogicalOperator,
-        is_negated: bool,
-        mut remaining_predicate: Option<LogicalExpression>,
+        input: &LogicalOperator,
+        joins: Vec<(&LogicalOperator, bool)>,
+        mut rest: Option<LogicalExpression>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let input_writes = outer_input.has_mutations();
-        // The join refuses a row whose shared variable is not the node or
+        // A join refuses a row whose shared variable is not the node or
         // edge the pattern needs: where one may hold something else, the rest
         // of the predicate first drops the rows it rejects.
-        let rest_first = remaining_predicate
-            .take_if(|rest| joins_on_an_item(outer_input, subquery, rest))
+        let rest_first = rest
+            .take_if(|rest| joins_on_an_item(input, &joins, rest))
             .map(|predicate| FilterOp {
                 predicate,
-                input: Box::new(outer_input.clone()),
+                input: Box::new(input.clone()),
                 pushdown_hint: None,
             });
-        let (left_op, left_columns) = match &rest_first {
+        let (rows, columns) = match &rest_first {
             Some(filter) => self.plan_filter(filter)?,
-            None => self.plan_operator(outer_input)?,
+            None => self.plan_operator(input)?,
         };
-        let (right_op, right_columns) =
-            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
-
-        // Semi/anti join only outputs left (outer) columns
-        let output_columns = left_columns.clone();
-
-        // Find shared variables for equi-join keys
-        let mut probe_keys = Vec::new();
-        let mut build_keys = Vec::new();
-        for (right_idx, right_col) in right_columns.iter().enumerate() {
-            if let Some(left_idx) = left_columns.iter().position(|c| c == right_col) {
-                probe_keys.push(left_idx);
-                build_keys.push(right_idx);
-            }
+        let mut steps = Steps::over(rows);
+        for (subquery, negated) in joins {
+            // A body that comes back to a node of its own (`(n)<--()-->(n)`).
+            let closed =
+                (!names_each_once(subquery)).then(|| close_cycles(subquery.clone(), &columns).0);
+            let subquery = closed.as_ref().unwrap_or(subquery);
+            let (subquery, subquery_columns) =
+                self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
+            let (probe_keys, build_keys) =
+                common::find_shared_join_keys(&columns, &subquery_columns);
+            let join_type = if negated {
+                PhysicalJoinType::Anti
+            } else {
+                PhysicalJoinType::Semi
+            };
+            let schema = self.derive_schema_from_columns(&columns);
+            steps.add(false, |rows| {
+                Ok::<Box<dyn Operator>, Error>(Box::new(HashJoinOperator::new(
+                    rows, subquery, probe_keys, build_keys, join_type, schema,
+                )))
+            })?;
         }
-
-        let output_schema = self.derive_schema_from_columns(&output_columns);
-
-        let join_type = if is_negated {
-            PhysicalJoinType::Anti
-        } else {
-            PhysicalJoinType::Semi
-        };
-
-        let join_op: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            left_op,
-            right_op,
-            probe_keys,
-            build_keys,
-            join_type,
-            output_schema,
-        ));
-
-        // If there's a remaining predicate (from AND splitting), check if it
-        // contains more EXISTS subqueries that need semi-join rewriting.
-        if let Some(ref remaining) = remaining_predicate {
-            // Recursively handle nested EXISTS in the remaining predicate
-            let outer: HashSet<String> = output_columns.iter().cloned().collect();
-            if let Some((nested_sub, nested_neg, nested_rest)) =
-                self.extract_complex_exists(remaining, Some(&outer))
-            {
-                return self.plan_exists_as_semi_join_with_input(
-                    join_op,
-                    &output_columns,
-                    nested_sub,
-                    nested_neg,
-                    nested_rest,
-                    input_writes,
-                );
-            }
-
-            return self.filter_rest(join_op, output_columns, remaining, input_writes);
+        let rows = steps.into_operator();
+        match rest {
+            // The input does not write: a filter over one that does has no joins.
+            Some(rest) => self.filter_rest(rows, columns, &rest, false),
+            None => Ok((rows, columns)),
         }
-
-        Ok((join_op, output_columns))
-    }
-
-    /// Plans an EXISTS/NOT EXISTS semi-join with an already-planned outer input.
-    ///
-    /// Used when the remaining predicate from a prior semi-join contains additional
-    /// EXISTS subqueries that also need semi-join rewriting (nested NOT EXISTS).
-    fn plan_exists_as_semi_join_with_input(
-        &self,
-        left_op: Box<dyn Operator>,
-        left_columns: &[String],
-        subquery: &LogicalOperator,
-        is_negated: bool,
-        remaining_predicate: Option<LogicalExpression>,
-        input_writes: bool,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (right_op, right_columns) =
-            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
-
-        let output_columns = left_columns.to_vec();
-
-        let mut probe_keys = Vec::new();
-        let mut build_keys = Vec::new();
-        for (right_idx, right_col) in right_columns.iter().enumerate() {
-            if let Some(left_idx) = left_columns.iter().position(|c| c == right_col) {
-                probe_keys.push(left_idx);
-                build_keys.push(right_idx);
-            }
-        }
-
-        let output_schema = self.derive_schema_from_columns(&output_columns);
-        let join_type = if is_negated {
-            PhysicalJoinType::Anti
-        } else {
-            PhysicalJoinType::Semi
-        };
-
-        let join_op: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            left_op,
-            right_op,
-            probe_keys,
-            build_keys,
-            join_type,
-            output_schema,
-        ));
-
-        // Recursively handle any further EXISTS in the remaining predicate
-        if let Some(ref remaining) = remaining_predicate {
-            let outer: HashSet<String> = output_columns.iter().cloned().collect();
-            if let Some((nested_sub, nested_neg, nested_rest)) =
-                self.extract_complex_exists(remaining, Some(&outer))
-            {
-                return self.plan_exists_as_semi_join_with_input(
-                    join_op,
-                    &output_columns,
-                    nested_sub,
-                    nested_neg,
-                    nested_rest,
-                    input_writes,
-                );
-            }
-
-            return self.filter_rest(join_op, output_columns, remaining, input_writes);
-        }
-
-        Ok((join_op, output_columns))
     }
 
     /// Checks zone maps for a predicate to see if we can skip the scan entirely.
@@ -2895,6 +2729,7 @@ pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<Bindi
         LogicalOperator::Join(join) => join
             .passed_on()
             .find_map(|side| binding_kind(side, variable)),
+        LogicalOperator::SubqueryJoin(join) => binding_kind(&join.left, variable),
         LogicalOperator::LeftJoin(join) => {
             binding_kind(&join.left, variable).or_else(|| binding_kind(&join.right, variable))
         }
@@ -2902,12 +2737,12 @@ pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<Bindi
     }
 }
 
-/// Whether `subquery`, or an `EXISTS` of `rest`, shares with the rows of
-/// `input` a variable not known to be a node or an edge there (an item of a
-/// list, say).
+/// Whether the subquery of one of `joins`, or an `EXISTS` of `rest`, shares with
+/// the rows of `input` a variable not known to be a node or an edge there (an
+/// item of a list, say).
 fn joins_on_an_item(
     input: &LogicalOperator,
-    subquery: &LogicalOperator,
+    joins: &[(&LogicalOperator, bool)],
     rest: &LogicalExpression,
 ) -> bool {
     let Some(bound) = input.bound_variables(None) else {
@@ -2920,7 +2755,7 @@ fn joins_on_an_item(
                 .any(|name| bound.contains(name) && binding_kind(input, name).is_none())
         })
     };
-    shares_one(subquery)
+    joins.iter().any(|(subquery, _)| shares_one(subquery))
         || crate::query::plan::subqueries::exists_plans(rest)
             .iter()
             .any(shares_one)

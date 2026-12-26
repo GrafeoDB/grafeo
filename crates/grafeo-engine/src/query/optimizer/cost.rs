@@ -698,6 +698,18 @@ impl CostModel {
                 let join_cost = self.left_join_cost(lj, cardinality, left_card, right_card);
                 left_cost + right_cost + join_cost
             }
+            LogicalOperator::SubqueryJoin(join) => {
+                let mut cost = self.estimate_tree_inner(&join.left, card_est);
+                let rows = card_est.estimate(&join.left);
+                for side in &join.sides {
+                    cost += self.estimate_tree_inner(&side.plan, card_est);
+                    // As a semi join of the rows with the subquery.
+                    let lookups = rows + card_est.estimate(&side.plan);
+                    cost += Cost::cpu(lookups * self.hash_lookup_cost)
+                        .with_memory(rows * self.avg_tuple_size);
+                }
+                cost
+            }
             LogicalOperator::Aggregate(agg) => {
                 let child_cost = self.estimate_tree_inner(&agg.input, card_est);
                 child_cost + self.aggregate_cost(agg, cardinality)

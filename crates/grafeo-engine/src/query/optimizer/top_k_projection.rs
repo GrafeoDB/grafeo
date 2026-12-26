@@ -193,6 +193,7 @@ fn binds_entity(op: &LogicalOperator, variable: &str) -> bool {
         }
         LogicalOperator::Filter(filter) => binds_entity(&filter.input, variable),
         LogicalOperator::Join(join) => join.passed_on().any(|side| binds_entity(side, variable)),
+        LogicalOperator::SubqueryJoin(join) => binds_entity(&join.left, variable),
         LogicalOperator::LeftJoin(join) => {
             binds_entity(&join.left, variable) || binds_entity(&join.right, variable)
         }

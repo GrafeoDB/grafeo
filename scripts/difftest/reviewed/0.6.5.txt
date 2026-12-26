@@ -59,6 +59,10 @@ GD3|gql face81c547 The rows before a CALL that writes are read first, so all thr
 GD6|cypher 117873c68e The WHERE before a SET sees the graph as it was, so it keeps all 5,000 rows; 0.6.4 dropped those from row 2,049 on.
 GD7|cypher face81c547 The rows before a MERGE that sets a property are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
 GD8|cypher c34c8cd917 The rows before a FOREACH that writes are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
+GP1|cypher a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
+GP1|gql a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
+GP2|cypher a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
+GP2|gql a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
 GW1|gql 7c550fcd01 An EXISTS whose pattern ends at a node of the row looks for that node; 0.6.4 matched any node there once the EXISTS read another name of the row.
 GW2|gql 5793a1adb6 A NOT EXISTS whose pattern ends at a node of the row looks for that node; 0.6.4 matched any node there and dropped rows.
 GW3|gql 7c550fcd01 As GW1, with the EXISTS beside another condition in an OR.
@@ -71,3 +75,60 @@ GW15|gql dd9aa4a57a What the SETs of the cases before it left: a on the item wit
 GW17|gql 6cacf0590b What the DELETE of the case before it left: only the item with a match goes; 0.6.4 deleted all three.
 GW25|cypher dd9aa4a57a What the SETs of the cases before it left: b on the two items without a match, whose COUNT is 0; 0.6.4 counted the matches of any item and set it on none.
 GW27|cypher 6cacf0590b What the DELETE of the case before it left: only the item with a match goes; 0.6.4 deleted all three.
+GT1|cypher d3a64ea3af NOT of a label test of an edge holds for the edges of another type; 0.6.4 gave null and no row.
+GT1|gql d3a64ea3af NOT of a label test of an edge holds for the edges of another type; 0.6.4 gave null and no row.
+GT2|cypher a1a78969a8 A label test reads the node startNode gives, so only the nodes without such an edge are left; 0.6.4 gave null and kept every node.
+GT2|gql a1a78969a8 A label test reads the node startNode gives, so only the nodes without such an edge are left; 0.6.4 gave null and kept every node.
+GT3|cypher c7a079a234 property_exists of a null is null, so the person without a b goes; 0.6.4 gave false and kept that row.
+GT4|gql c7a079a234 property_exists of a null is null, so the person without a b goes; 0.6.4 gave false and kept that row.
+GA3|gql 3cc29c8482 What GA2 left: a property set after SET p = {...} holds; 0.6.4 lost it without an error.
+GA5|gql 8143cc7922 What GA4 left: a property set after SET p += {...} holds; 0.6.4 kept the map's value.
+GA7|gql b25c193140 What GA6 left: as GA3, on an edge.
+GA9|gql 9fdc337655 What GA8 left: a value on the map's own variable reads the graph after the map, as in Cypher, so y is 7; 0.6.4 read the old n.
+GA11|gql ef93086d7e What GA10 left: properties(q) does not hold what a later item of the same SET writes, so p gets no x; 0.6.4 gave it the 5.
+GA16|gql 6f97b3c260 The items of a SET apply in the order written, as in Cypher, so a takes key 1 while b still holds it, which UNIQUE refuses; 0.6.4 wrote b first.
+GA17|gql 30e17cdb79 What GA16 left: the SET failed, so both keys are as before; 0.6.4 had changed them.
+GA18|gql 0197c21812 The items of a SET apply in the order written, as in Cypher, so a gives up key 10 before b takes it; 0.6.4 wrote b first and refused.
+GA19|gql 83311826bd What GA16 and GA18 left: the second SET wrote and the first did not, where 0.6.4 had it the other way round.
+GE5|gql 4facceec28 A stored procedure that writes runs for all 2,100 rows, also under a LIMIT 1; 0.6.4 stopped after the first 1,024.
+GE7|cypher 4facceec28 A stored procedure that writes runs for all 2,100 rows, also under a LIMIT 1; 0.6.4 stopped after the first 1,024.
+GF2|gql 6b5dc9205d The m that CALL yields is a number, so a pattern cannot end at it: 22G12; 0.6.4 matched any node there and returned its id as m.
+GF9|gql b67c543e7b INSERT cannot make a node under the name CALL yields; 0.6.4 made one and lost the yielded value.
+GF10|gql 57d395cb95 MERGE cannot make a node under the name CALL yields; 0.6.4 merged one and lost the yielded value.
+GF11|cypher 74e4c416a9 WITH * takes the names CALL yields along; 0.6.4 did not know m after it.
+GF12|cypher 2092c788a8 RETURN * holds the names CALL yields and groups by them; 0.6.4 left m out and counted over both of its values.
+GF16|gql 117f2ea393 GROUP BY a means the RETURN item of that name, as in GF15; 0.6.4 refused it because a is a variable of the rows too.
+GF17|gql 78fdfbd00b MERGE cannot give a bound node a label, as Cypher's cannot; 0.6.4 dropped the label without an error.
+GF22|cypher 6b5dc9205d The m that CALL yields is a number, so a pattern cannot end at it: 22G12; 0.6.4 matched any node there and returned its id as m.
+GF29|cypher 17ca9bfb37 CREATE cannot make a node under the name CALL yields; 0.6.4 made one and lost the yielded value.
+GF30|cypher 57d395cb95 MERGE cannot make a node under the name CALL yields; 0.6.4 merged one and lost the yielded value.
+GF33|cypher 5d966be177 An EXISTS reads the m that CALL yields; 0.6.4 found no row for it.
+GF34|cypher 5d966be177 A NOT EXISTS reads the m that CALL yields; 0.6.4 found no row for its EXISTS and kept all four.
+GI1|gql bf809dc25b ORDER BY m sorts by the column m after DISTINCT; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI2|gql 5333d86f3a ORDER BY m sorts by the column m after an aggregate; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI3|gql bf809dc25b As GI1, in a WITH that sorts by an expression over m.
+GI4|gql bf809dc25b As GI2, in a WITH.
+GI6|cypher bf809dc25b ORDER BY m sorts by the column m after DISTINCT; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI7|cypher 5333d86f3a ORDER BY m sorts by the column m after an aggregate; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI8|cypher bf809dc25b As GI6, in a WITH that sorts by an expression over m.
+GI9|cypher bf809dc25b As GI7, in a WITH.
+GX1|cypher c8675a94a3 A condition on the row's node inside a NOT EXISTS stays there (#863); 0.6.4 also asked it of the OPTIONAL MATCH after the filter and gave null for its values.
+GX1|gql c8675a94a3 A condition on the row's node inside a NOT EXISTS stays there (#863); 0.6.4 also asked it of the OPTIONAL MATCH after the filter and gave null for its values.
+GX2|cypher c0e24b7731 As GX1, with the filter over a pair of nodes (#863); 0.6.4 gave null for the f of Jules.
+GX2|gql c0e24b7731 As GX1, with the filter over a pair of nodes (#863); 0.6.4 gave null for the f of Jules.
+GX4|cypher 5961c3291c The list pattern reads the n of its row (#864); 0.6.4 took any person in Amsterdam, so each list had one name.
+GX5|cypher 9a0523f64c The EXISTS in the list pattern reads the n of its row (#864); 0.6.4 found nobody, so each list was empty.
+GX6|cypher 2ece2d5589 A path that comes back to its new node ends at that node (#865), which no city does; 0.6.4 took two nodes and kept all five people.
+GX6|gql 2ece2d5589 A path that comes back to its new node ends at that node (#865), which no city does; 0.6.4 took two nodes and kept all five people.
+GX7|cypher 32e3c346b8 As GX6 with NOT EXISTS (#865), so all five people stay; 0.6.4 dropped them all.
+GX7|gql 32e3c346b8 As GX6 with NOT EXISTS (#865), so all five people stay; 0.6.4 dropped them all.
+GX10|cypher bfdc2047f3 An EXISTS answers for a null of the row too (#867), so the null stays; 0.6.4 gave no row.
+GX10|gql bfdc2047f3 An EXISTS answers for a null of the row too (#867), so the null stays; 0.6.4 gave no row.
+GX11|cypher def6255edd As GX10 with NOT EXISTS (#867), so only the 1 stays; 0.6.4 kept the null as well.
+GX11|gql def6255edd As GX10 with NOT EXISTS (#867), so only the 1 stays; 0.6.4 kept the null as well.
+GX14|cypher 2ece2d5589 A null is no node, so MATCH (b) of a null b drops the row; 0.6.4 kept it.
+GX14|gql 2ece2d5589 A null is no node, so MATCH (b) of a null b drops the row; 0.6.4 kept it.
+GX17|cypher 5122d4197e A null is no node, so the COUNT over it is 0; 0.6.4 gave 1.
+GX17|gql 5122d4197e A null is no node, so the COUNT over it is 0; 0.6.4 gave 1.
+GX24|gql ff5e45002c What the SET and the DELETE of the cases before it left: a = 1 on both nodes with a match, and only node 2 deleted; 0.6.4 wrote a on none.
+GX34|cypher ff5e45002c What the SET and the DELETE of the cases before it left: a = 1 on both nodes with a match, and only node 2 deleted; 0.6.4 wrote a on none.

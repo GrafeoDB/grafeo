@@ -1,0 +1,97 @@
+# An EXISTS that reads one outer value counted as empty where that value is null
+# (#867), and took two offsets of one time or moment for one value.
+# Reported by weeksie in #867.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: EXISTS that reads an outer value that is null
+  dataset: empty
+
+tests:
+
+  - name: exists_that_asks_whether_an_outer_value_is_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "UNWIND [1, null] AS x WITH x WHERE EXISTS { MATCH (:Person) WHERE x IS NULL } RETURN x"
+    expect:
+      rows:
+        - [null]
+
+  - name: not_exists_that_asks_whether_an_outer_value_is_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "UNWIND [1, null] AS x WITH x WHERE NOT EXISTS { MATCH (:Person) WHERE x IS NULL } RETURN x"
+    expect:
+      rows:
+        - [1]
+
+  - name: count_that_asks_whether_an_outer_value_is_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "UNWIND [1, null] AS x WITH x WHERE COUNT { MATCH (:Person) WHERE x IS NULL } > 0 RETURN x"
+    expect:
+      rows:
+        - [null]
+
+  - name: delete_after_not_exists_of_a_null_value_keeps_its_node
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Item {k: 1})"
+      - "CREATE (:Item {n: 2})"
+    statements:
+      - "MATCH (i:Item) WITH i, i.k AS x WHERE NOT EXISTS { MATCH (:Person) WHERE x IS NULL } DELETE i"
+      - "MATCH (i:Item) RETURN i.n"
+    expect:
+      rows:
+        - [2]
+
+  - name: delete_of_a_renamed_node_after_not_exists_of_a_null_value_keeps_it
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Item {k: 1})"
+      - "CREATE (:Item {n: 2})"
+    statements:
+      - "MATCH (i:Item) WITH i AS j, i.k AS x WHERE NOT EXISTS { MATCH (:Person) WHERE x IS NULL } DELETE j"
+      - "MATCH (i:Item) RETURN i.n"
+    expect:
+      rows:
+        - [2]
+
+  - name: set_after_exists_of_a_null_value_changes_its_node
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Item {k: 1})"
+      - "CREATE (:Item {n: 2})"
+    statements:
+      - "MATCH (i:Item) WITH i, i.k AS x WHERE EXISTS { MATCH (:Person) WHERE x IS NULL } SET i.seen = true"
+      - "MATCH (i:Item) WHERE i.seen RETURN i.n"
+    expect:
+      rows:
+        - [2]
+
+  - name: delete_after_not_exists_keeps_two_offsets_of_one_moment
+    setup:
+      - "CREATE (:P)"
+      - "CREATE (:Shift {name: 'a', at: time('12:00:00+02:00')})"
+      - "CREATE (:Shift {name: 'b', at: time('10:00:00Z')})"
+    statements:
+      - "MATCH (s:Shift) WITH s, s.at AS x WHERE NOT EXISTS { MATCH (:P) WHERE x IS NOT NULL } DETACH DELETE s"
+      - "MATCH (s:Shift) RETURN s.name"
+    expect:
+      rows:
+        - [a]
+        - [b]
+
+  - name: delete_after_exists_tells_two_offsets_of_one_time_apart
+    setup:
+      - "CREATE (:P)"
+      - "CREATE (:Shift {name: 'a', at: time('12:00:00+02:00')})"
+      - "CREATE (:Shift {name: 'b', at: time('12:00:00Z')})"
+    statements:
+      - "MATCH (s:Shift) WITH s, s.at AS x WHERE EXISTS { MATCH (:P) WHERE x < time('11:00:00Z') } DETACH DELETE s"
+      - "MATCH (s:Shift) RETURN s.name"
+    expect:
+      rows:
+        - [b]

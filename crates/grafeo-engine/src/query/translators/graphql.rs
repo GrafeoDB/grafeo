@@ -19,12 +19,12 @@ use crate::query::limits::check_partial_plan_depth;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, CountExpr, CreateNodeOp, DeleteOp,
     ExpandDirection, ExpandOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp,
-    PathMode, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnionOp,
+    PathMode, ProjectOp, Projection, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnionOp,
 };
 use grafeo_adapters::query::graphql::{self, ast};
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Translates a GraphQL query string to a logical plan.
 ///
@@ -589,7 +589,10 @@ impl<'d> GraphQLTranslator<'d> {
         let Some(functions) = functions.filter(|functions| !functions.is_empty()) else {
             return Ok(None);
         };
-        let (input, conditions) = apply_conditions(fields, input, var, Some(label))?;
+        let mut shared = Vec::new();
+        let (input, conditions) =
+            self.apply_conditions(fields, input, var, Some(label), &mut shared)?;
+        let input = with_columns(input, shared);
         let aggregates = fields
             .iter()
             .zip(functions)
@@ -635,7 +638,10 @@ impl<'d> GraphQLTranslator<'d> {
         {
             return Ok(aggregates);
         }
-        self.translate_fields(fields, input, var, Some(label))
+        let mut shared = Vec::new();
+        let (plan, columns) =
+            self.translate_fields(fields, input, var, Some(label), &mut shared)?;
+        Ok((with_columns(plan, shared), columns))
     }
 
     fn extract_special_args<'a>(&self, args: &'a [ast::Argument], var: &str) -> ExtractedArgs<'a> {
@@ -707,15 +713,18 @@ impl<'d> GraphQLTranslator<'d> {
     }
 
     /// The columns `fields` give of the nodes `current_var`, which have the label `label`
-    /// when it is given, and the plan that reads them from `input`.
+    /// when it is given, and the plan that reads them from `input`. They read the columns
+    /// this adds to `shared` as well (see [`apply_conditions`](Self::apply_conditions)).
     fn translate_fields(
         &self,
         fields: &[Selected<'d>],
         input: LogicalOperator,
         current_var: &str,
         label: Option<&str>,
+        shared: &mut Vec<Projection>,
     ) -> Result<(LogicalOperator, Vec<Column>)> {
-        let (mut plan, conditions) = apply_conditions(fields, input, current_var, label)?;
+        let (mut plan, conditions) =
+            self.apply_conditions(fields, input, current_var, label, shared)?;
         let mut columns = Vec::new();
         for (selected, condition) in fields.iter().zip(conditions) {
             if selected.selections.is_empty() {
@@ -729,7 +738,7 @@ impl<'d> GraphQLTranslator<'d> {
             } else {
                 // Relationship: its columns are named `<field>_<column>`
                 let (new_plan, nested) =
-                    self.translate_relationship(selected, plan, current_var)?;
+                    self.translate_relationship(selected, plan, current_var, shared)?;
                 plan = new_plan;
                 columns.extend(nested.into_iter().map(|(expression, name)| {
                     let name = name.map(|name| format!("{}_{name}", selected.name()));
@@ -747,6 +756,7 @@ impl<'d> GraphQLTranslator<'d> {
         selected: &Selected<'d>,
         input: LogicalOperator,
         from_var: &str,
+        shared: &mut Vec<Projection>,
     ) -> Result<(LogicalOperator, Vec<Column>)> {
         let field = selected.field;
         let to_var = self.var_gen.next();
@@ -773,7 +783,176 @@ impl<'d> GraphQLTranslator<'d> {
         plan = self.filtered(plan, &filters, &to_var)?;
 
         let fields = self.selections.select(&selected.selections)?;
-        self.translate_fields(&fields, plan, &to_var, None)
+        self.translate_fields(&fields, plan, &to_var, None, shared)
+    }
+
+    /// Whether the node `variable` is of all of `types`; `None` when there are none.
+    ///
+    /// # Errors
+    ///
+    /// When the tests are longer than a statement may be.
+    fn has_types(&self, types: &[&str], variable: &str) -> Result<Option<LogicalExpression>> {
+        let mut tests = Vec::new();
+        for name in types {
+            let mut labels = vec![(*name).to_string()];
+            let capitalized = capitalize_first(name);
+            if capitalized != *name {
+                labels.push(capitalized);
+            }
+            for label in &labels {
+                // As long as `'A' IN labels(n) AND `.
+                self.selections.take(20 + label.len())?;
+            }
+            let labels = labels.into_iter().map(|label| LogicalExpression::Binary {
+                left: Box::new(LogicalExpression::Literal(label.into())),
+                op: BinaryOp::In,
+                right: Box::new(LogicalExpression::Labels(variable.to_string())),
+            });
+            tests.extend(LogicalExpression::disjunction(labels));
+        }
+        Ok(LogicalExpression::conjunction(tests))
+    }
+
+    /// Whether the node `variable` is of all types of one of `each`.
+    fn has_one_of(&self, each: &[Vec<&str>], variable: &str) -> Result<Option<LogicalExpression>> {
+        let mut tests = Vec::new();
+        for types in each {
+            tests.extend(self.has_types(types, variable)?);
+        }
+        Ok(LogicalExpression::disjunction(tests))
+    }
+
+    /// Applies the type conditions around `fields` to the nodes `variable`, which have the
+    /// label `label` when it is given. A condition leaves out fields, not rows: this returns
+    /// the plan and per field the condition its value is null without, `None` for a field
+    /// every row has. The plan filters the rows where that loses nothing:
+    ///
+    /// - a relationship's conditions are part of its match, as is having one at all;
+    /// - without a relationship, a row in which none of the fields is selected goes.
+    ///
+    /// A condition of several fields is a column in `shared`, which the plan has to compute
+    /// before the fields are read (see [`with_columns`]): a copy in each would hold a test
+    /// per type and field.
+    ///
+    /// # Errors
+    ///
+    /// When one relationship stands under different conditions, and when the conditions are
+    /// longer than a statement may be.
+    fn apply_conditions(
+        &self,
+        fields: &[Selected<'_>],
+        input: LogicalOperator,
+        variable: &str,
+        label: Option<&str>,
+        shared: &mut Vec<Projection>,
+    ) -> Result<(LogicalOperator, Vec<Option<LogicalExpression>>)> {
+        /// The entries of `conditions`, each without the types that hold anyway, once.
+        fn open<'d>(
+            conditions: &[Conditions<'d>],
+            label: Option<&str>,
+            held: &HashSet<&'d str>,
+        ) -> Vec<Vec<&'d str>> {
+            let holds =
+                |name: &str| held.contains(name) || label.is_some_and(|label| is_type(name, label));
+            let mut seen = HashSet::new();
+            conditions
+                .iter()
+                .map(|types| types.iter().copied().filter(|name| !holds(name)).collect())
+                .filter(|types: &Vec<_>| seen.insert(types.clone()))
+                .collect()
+        }
+        /// A condition, the number of its fields, and its column once it has one.
+        struct Condition<'d> {
+            each: Vec<Vec<&'d str>>,
+            fields: usize,
+            column: Option<String>,
+        }
+
+        let mut held = HashSet::new();
+        let mut filters = Vec::new();
+        let mut has_relationship = false;
+        for relationship in fields.iter().filter(|field| !field.selections.is_empty()) {
+            has_relationship = true;
+            let [types] = &open(&relationship.conditions, label, &HashSet::new())[..] else {
+                return Err(Error::from(QueryError::new(
+                    QueryErrorKind::Unsupported,
+                    format!(
+                        "'{}' is selected under different type conditions, which is not supported \
+                         for a relationship: give each its own alias",
+                        relationship.name()
+                    ),
+                )));
+            };
+            let types: Vec<_> = types
+                .iter()
+                .copied()
+                .filter(|name| held.insert(*name))
+                .collect();
+            filters.extend(self.has_types(&types, variable)?);
+        }
+        if !has_relationship {
+            let mut seen = HashSet::new();
+            let each: Vec<Vec<&str>> = fields
+                .iter()
+                .flat_map(|field| open(&field.conditions, label, &held))
+                .filter(|types| seen.insert(types.clone()))
+                .collect();
+            if let [types] = &each[..] {
+                filters.extend(self.has_types(types, variable)?);
+                held.extend(types);
+            } else if !each.iter().any(Vec::is_empty) {
+                filters.extend(self.has_one_of(&each, variable)?);
+            }
+        }
+
+        // The different conditions, and per field which one it has.
+        let mut different: Vec<Condition<'_>> = Vec::new();
+        let mut places = HashMap::new();
+        let mut of_fields = Vec::with_capacity(fields.len());
+        for field in fields {
+            let each = open(&field.conditions, label, &held);
+            if each.iter().any(Vec::is_empty) {
+                of_fields.push(None);
+                continue;
+            }
+            let key: BTreeSet<_> = each.iter().cloned().collect();
+            let place = *places.entry(key).or_insert(different.len());
+            match different.get_mut(place) {
+                Some(condition) => condition.fields += 1,
+                None => different.push(Condition {
+                    each,
+                    fields: 1,
+                    column: None,
+                }),
+            }
+            of_fields.push(Some(place));
+        }
+        let mut conditions = Vec::with_capacity(fields.len());
+        for place in of_fields {
+            let Some(place) = place else {
+                conditions.push(None);
+                continue;
+            };
+            let condition = &mut different[place];
+            if condition.fields > 1 && condition.column.is_none() {
+                let name = self.var_gen.next();
+                let test = self.has_one_of(&condition.each, variable)?;
+                shared.extend(test.map(|expression| Projection {
+                    expression,
+                    alias: Some(name.clone()),
+                }));
+                condition.column = Some(name);
+            }
+            conditions.push(match &condition.column {
+                Some(name) => Some(LogicalExpression::Variable(name.clone())),
+                None => self.has_one_of(&condition.each, variable)?,
+            });
+        }
+        let plan = match LogicalExpression::conjunction(filters) {
+            Some(filter) => wrap_filter(input, filter),
+            None => input,
+        };
+        Ok((plan, conditions))
     }
 
     /// The rows of `plan` whose node `var` meets every one of `arguments`:
@@ -948,110 +1127,16 @@ fn only_where(condition: Option<LogicalExpression>, value: LogicalExpression) ->
     }
 }
 
-/// Whether the node `variable` is of all of `types`; `None` when there are none.
-fn has_types(types: &[&str], variable: &str) -> Option<LogicalExpression> {
-    let has_label = |label: String| LogicalExpression::Binary {
-        left: Box::new(LogicalExpression::Literal(label.into())),
-        op: BinaryOp::In,
-        right: Box::new(LogicalExpression::Labels(variable.to_string())),
-    };
-    LogicalExpression::conjunction(types.iter().filter_map(|name| {
-        let mut labels = vec![(*name).to_string()];
-        let capitalized = capitalize_first(name);
-        if capitalized != *name {
-            labels.push(capitalized);
-        }
-        LogicalExpression::disjunction(labels.into_iter().map(has_label))
-    }))
-}
-
-/// Applies the type conditions around `fields` to the nodes `variable`, which have the
-/// label `label` when it is given. A condition leaves out fields, not rows: this returns
-/// the plan and per field the condition its value is null without, `None` for a field
-/// every row has. The plan filters the rows where that loses nothing:
-///
-/// - a relationship's conditions are part of its match, as is having one at all;
-/// - without a relationship, a row in which none of the fields is selected goes.
-///
-/// # Errors
-///
-/// When one relationship stands under different conditions.
-fn apply_conditions(
-    fields: &[Selected<'_>],
-    input: LogicalOperator,
-    variable: &str,
-    label: Option<&str>,
-) -> Result<(LogicalOperator, Vec<Option<LogicalExpression>>)> {
-    /// The entries of `conditions`, each without the types that hold anyway, once.
-    fn open<'d>(
-        conditions: &[Conditions<'d>],
-        label: Option<&str>,
-        held: &HashSet<&'d str>,
-    ) -> Vec<Vec<&'d str>> {
-        let holds =
-            |name: &str| held.contains(name) || label.is_some_and(|label| is_type(name, label));
-        let mut seen = HashSet::new();
-        conditions
-            .iter()
-            .map(|types| types.iter().copied().filter(|name| !holds(name)).collect())
-            .filter(|types: &Vec<_>| seen.insert(types.clone()))
-            .collect()
+/// `plan` with `columns` added to each row; `plan` without any.
+fn with_columns(plan: LogicalOperator, columns: Vec<Projection>) -> LogicalOperator {
+    if columns.is_empty() {
+        return plan;
     }
-
-    let mut held = HashSet::new();
-    let mut filters = Vec::new();
-    let mut has_relationship = false;
-    for relationship in fields.iter().filter(|field| !field.selections.is_empty()) {
-        has_relationship = true;
-        let [types] = &open(&relationship.conditions, label, &HashSet::new())[..] else {
-            return Err(Error::from(QueryError::new(
-                QueryErrorKind::Unsupported,
-                format!(
-                    "'{}' is selected under different type conditions, which is not supported for \
-                     a relationship: give each its own alias",
-                    relationship.name()
-                ),
-            )));
-        };
-        let types: Vec<_> = types
-            .iter()
-            .copied()
-            .filter(|name| held.insert(*name))
-            .collect();
-        filters.extend(has_types(&types, variable));
-    }
-    if !has_relationship {
-        let mut seen = HashSet::new();
-        let each: Vec<Vec<&str>> = fields
-            .iter()
-            .flat_map(|field| open(&field.conditions, label, &held))
-            .filter(|types| seen.insert(types.clone()))
-            .collect();
-        if let [types] = &each[..] {
-            filters.extend(has_types(types, variable));
-            held.extend(types);
-        } else if !each.iter().any(Vec::is_empty) {
-            let each = each.iter().filter_map(|types| has_types(types, variable));
-            filters.extend(LogicalExpression::disjunction(each));
-        }
-    }
-
-    let conditions = fields
-        .iter()
-        .map(|field| {
-            let each = open(&field.conditions, label, &held);
-            if each.iter().any(Vec::is_empty) {
-                return None;
-            }
-            let each = each.iter().filter_map(|types| has_types(types, variable));
-            LogicalExpression::disjunction(each)
-        })
-        .collect();
-    let plan = match LogicalExpression::conjunction(filters) {
-        Some(filter) => wrap_filter(input, filter),
-        None => input,
-    };
-    Ok((plan, conditions))
+    LogicalOperator::Project(ProjectOp {
+        projections: columns,
+        input: Box::new(plan),
+        pass_through_input: true,
+    })
 }
 
 /// `function` of `value` under the name `name`.
@@ -1863,6 +1948,37 @@ mod tests {
         assert!(filters("{ person { ... on Employee { name } } }"));
         // Every row scanned has this label.
         assert!(!filters("{ person { ... on Person { name } } }"));
+    }
+
+    /// The label tests in the plan of `query`, and whether it adds a column to its rows.
+    fn label_tests(query: &str) -> (usize, bool) {
+        let plan = format!("{:?}", translate(query).unwrap().root);
+        (plan.matches("Labels(").count(), plan.contains("Project("))
+    }
+
+    /// 50 types around many fields: a copy per field took gigabytes.
+    #[test]
+    fn a_type_condition_of_many_fields_is_in_the_plan_once() {
+        let query = |fields: usize| {
+            let types = (0..50)
+                .map(|i| format!("... on T{i} {{ "))
+                .collect::<Vec<_>>()
+                .concat();
+            let fields = (0..fields)
+                .map(|i| format!("f{i} "))
+                .collect::<Vec<_>>()
+                .concat();
+            format!("{{ person {{ name {types}{fields}{} }} }}", "}".repeat(50))
+        };
+        assert_eq!(label_tests(&query(2)), (50, true));
+        assert_eq!(label_tests(&query(400)), (50, true));
+        // One field keeps its condition, and so do fields under different ones.
+        assert_eq!(label_tests(&query(1)), (50, false));
+        let two = "{ person { name ... on Employee { age } ... on Manager { level } } }";
+        assert_eq!(label_tests(two), (2, false));
+        // The same types around two fields, opened in another order.
+        let both = "{ person { name ... on A { x } ... on B { x y } ... on A { y } } }";
+        assert_eq!(label_tests(both), (2, true));
     }
 
     // === EXPLAIN/PROFILE tests ===

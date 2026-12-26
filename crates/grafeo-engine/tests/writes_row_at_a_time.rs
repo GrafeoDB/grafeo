@@ -593,6 +593,28 @@ const NAMED_TWICE: [(&str, &str); 4] = [
     ),
 ];
 
+/// `items` in the order GQL applies them: as written, but the values before the maps where a value
+/// follows a map and none follows a map of its own name (it reads the node as it was before the
+/// map, ISO/IEC 39075:2024 13.3 GR 6).
+fn gql_order<'a>(items: &[(&'a Item, &'a str)]) -> Vec<(&'a Item, &'a str)> {
+    let is_map = |item: &Item| item.0.starts_with("V +=");
+    let mut maps = Vec::new();
+    let (mut follows_a_map, mut follows_its_map) = (false, false);
+    for (item, name) in items {
+        if is_map(item) {
+            maps.push(*name);
+        } else if item.0.starts_with("V.") {
+            follows_a_map |= !maps.is_empty();
+            follows_its_map |= maps.contains(name);
+        }
+    }
+    let mut order = items.to_vec();
+    if follows_a_map && !follows_its_map {
+        order.sort_by_key(|(item, _)| is_map(item));
+    }
+    order
+}
+
 /// One `SET` of `items` (each with the name it uses) over `rows` rows against the model.
 fn items_of_one_set(items: &[(&Item, &str)], rows_of_it: i64, wrong: &mut Vec<String>) {
     let set = items
@@ -604,39 +626,36 @@ fn items_of_one_set(items: &[(&Item, &str)], rows_of_it: i64, wrong: &mut Vec<St
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let mut left = Twice {
-        a: 5,
-        b: None,
-        c: None,
-        seen: false,
-    };
-    for i in 1..=rows_of_it {
-        for ((_, apply), _) in items {
-            apply(&mut left, i);
-        }
-    }
     let number = |value: Option<i64>| value.map_or(Value::Null, Value::Int64);
-    let expected = [[
-        Value::Int64(left.a),
-        number(left.b),
-        number(left.c),
-        Value::Bool(left.seen),
-    ]];
-    // GQL applies the maps of a SET after its other values, wherever they are written.
-    let map_before_a_value = items
-        .iter()
-        .skip_while(|((item, _), _)| !item.starts_with("V +="))
-        .any(|((item, _), _)| item.starts_with("V."));
-    for (language, head) in NAMED_TWICE {
-        if language == "gql" && map_before_a_value {
-            continue;
+    let model = |items: &[(&Item, &str)]| {
+        let mut left = Twice {
+            a: 5,
+            b: None,
+            c: None,
+            seen: false,
+        };
+        for i in 1..=rows_of_it {
+            for ((_, apply), _) in items {
+                apply(&mut left, i);
+            }
         }
+        [[
+            Value::Int64(left.a),
+            number(left.b),
+            number(left.c),
+            Value::Bool(left.seen),
+        ]]
+    };
+    let written = model(items);
+    let in_gql = model(&gql_order(items));
+    for (language, head) in NAMED_TWICE {
+        let expected = if language == "gql" { &in_gql } else { &written };
         let db = GrafeoDB::new_in_memory();
         rows(&db, "gql", "INSERT (:P {id: 1, a: 5})");
         let query = format!("{head} SET {set}").replace("ROWS", &rows_of_it.to_string());
         rows(&db, language, &query);
         let found = rows(&db, "cypher", "MATCH (p:P) RETURN p.a, p.b, p.c, p:Seen");
-        if found != expected {
+        if found != *expected {
             wrong.push(format!("{language} `{query}`: {found:?}, not {expected:?}"));
         }
     }

@@ -960,6 +960,14 @@ impl Catalog {
         self.schema.as_ref()?.get_procedure(name)
     }
 
+    /// Whether there is any stored procedure.
+    #[cfg(stored_procedures)]
+    pub(crate) fn has_procedures(&self) -> bool {
+        self.schema
+            .as_ref()
+            .is_some_and(|schema| !schema.procedures.read().is_empty())
+    }
+
     /// Returns all registered node type definitions.
     #[must_use]
     pub fn all_node_type_defs(&self) -> Vec<NodeTypeDefinition> {

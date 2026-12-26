@@ -33,7 +33,7 @@ mod scanned_labels;
 mod top_k_projection;
 mod turn_cost;
 pub(crate) use closing_hops::without_check;
-pub(crate) use cycles::{close_cycles, plan_names_starting_with};
+pub(crate) use cycles::{close_cycles, names_each_once, plan_names_starting_with};
 pub mod join_order;
 
 pub use cardinality::{
@@ -48,7 +48,8 @@ pub use rules::{PlannerRule, PlannerRules};
 use crate::query::plan::Callee;
 use crate::query::plan::{
     BinaryOp, BuiltinFunction, ExpandDirection, ExpandOp, FilterOp, JoinCondition, JoinType,
-    LogicalExpression, LogicalOperator, LogicalPlan, MultiWayJoinOp, NodeScanOp, UnaryOp,
+    LogicalExpression, LogicalOperator, LogicalPlan, MultiWayJoinOp, NodeScanOp, SubqueryJoinOp,
+    SubqueryTest, UnaryOp,
 };
 use crate::query::planner::lpg::seek;
 use grafeo_common::grafeo_debug_span;
@@ -454,13 +455,18 @@ impl Optimizer {
         // A plan that follows no edge has no cycle and nothing for the hop passes.
         let follows_edges = any_operator(&root, &|op| matches!(op, LogicalOperator::Expand(_)));
         // Correctness first: a pattern through a node or edge that was bound
-        // before must be checked, and so must one that both sides of a join bind.
-        let (mut root, names) =
-            if follows_edges || any_operator(&root, &|op| matches!(op, LogicalOperator::Join(_))) {
-                cycles::close_cycles_naming(root)
-            } else {
-                (root, cycles::FreshNames::none())
-            };
+        // before must be checked, and so must one that both sides of a join bind
+        // and a node bound before that a pattern names alone, without a label, which may be null.
+        let (mut root, names) = if follows_edges
+            || any_operator(&root, &|op| match op {
+                LogicalOperator::Join(_) => true,
+                LogicalOperator::NodeScan(scan) => scan.input.is_some() && scan.label.is_none(),
+                _ => false,
+            }) {
+            cycles::close_cycles_naming(root)
+        } else {
+            (root, cycles::FreshNames::none())
+        };
 
         // Only a plan whose written checks may hold a comparison back gets guards.
         #[cfg(feature = "sql-pgq")]
@@ -1289,7 +1295,13 @@ impl Optimizer {
                 if !predicate_vars.is_empty()
                     && predicate_vars.iter().all(|v| shared_vars.contains(v))
                 {
-                    out.push(f.predicate.clone());
+                    // Not a subquery, whose names `extract_variables` does not
+                    // see, nor a random value, which the copy would draw again.
+                    let (moving, _) = self
+                        .keeping_written_order(conjuncts(f.predicate.clone()), |conjunct| {
+                            movable_variables(conjunct).is_none()
+                        });
+                    out.extend(LogicalExpression::conjunction(moving));
                 }
                 self.collect_shared_var_filters(&f.input, shared_vars, out);
             }
@@ -1337,6 +1349,18 @@ impl Optimizer {
             LogicalOperator::Join(j) => {
                 self.collect_shared_var_filters(&j.left, shared_vars, out);
                 self.collect_shared_var_filters(&j.right, shared_vars, out);
+            }
+            // A row kept for its match meets the filters of that subquery; one
+            // kept without a match, or whatever it finds, may not.
+            LogicalOperator::SubqueryJoin(j) => {
+                self.collect_shared_var_filters(&j.left, shared_vars, out);
+                for side in &j.sides {
+                    if side.test == SubqueryTest::Exists {
+                        let shared = side.shared.iter().cloned().collect();
+                        let shared = shared_vars.intersection(&shared).cloned().collect();
+                        self.collect_shared_var_filters(&side.plan, &shared, out);
+                    }
+                }
             }
             // Stop at Apply, Aggregate, Limit, Skip, etc.: too risky to
             // pull predicates across those boundaries.
@@ -1407,10 +1431,8 @@ impl Optimizer {
                 anti_join.right = Box::new(self.push_filters_down(*anti_join.right));
                 LogicalOperator::AntiJoin(anti_join)
             }
-            LogicalOperator::MarkJoin(mut mark) => {
-                mark.left = Box::new(self.push_filters_down(*mark.left));
-                mark.right = Box::new(self.push_filters_down(*mark.right));
-                LogicalOperator::MarkJoin(mark)
+            op @ LogicalOperator::SubqueryJoin(_) => {
+                op.map_children(|child| self.push_filters_down(child))
             }
             LogicalOperator::Apply(mut apply) => {
                 apply.input = Box::new(self.push_filters_down(*apply.input));
@@ -1651,6 +1673,10 @@ impl Optimizer {
                 }
             }
 
+            LogicalOperator::SubqueryJoin(join) if join.marks().next().is_none() => {
+                self.push_filter_below_subqueries(predicate, join)
+            }
+
             // LeftJoin pushdown is semantics-preserving only on the LEFT
             // side: anything that filters out a left row also filters out
             // every (left, NULL) pair the join would have emitted. Pushing
@@ -1866,6 +1892,36 @@ impl Optimizer {
                 pushdown_hint: None,
                 input: Box::new(other),
             }),
+        }
+    }
+
+    /// `join`, whose sides only keep or drop rows, under a filter by `predicate`: the
+    /// conjuncts that read only what its rows bind filter them before the subqueries
+    /// start from them. In a frame of its own: the caller's is on the stack once per
+    /// level of the plan.
+    #[inline(never)]
+    fn push_filter_below_subqueries(
+        &self,
+        predicate: LogicalExpression,
+        mut join: SubqueryJoinOp,
+    ) -> LogicalOperator {
+        let bound = bound_columns(&join.left);
+        let (below, above) = self.keeping_written_order(conjuncts(predicate), |conjunct| {
+            bound
+                .as_ref()
+                .is_none_or(|bound| !self.extract_variables(conjunct).is_subset(bound))
+        });
+        if let Some(predicate) = conjunction(below) {
+            join.left = Box::new(self.try_push_filter_into(predicate, *join.left));
+        }
+        let join = LogicalOperator::SubqueryJoin(join);
+        match conjunction(above) {
+            Some(predicate) => LogicalOperator::Filter(FilterOp {
+                predicate,
+                pushdown_hint: None,
+                input: Box::new(join),
+            }),
+            None => join,
         }
     }
 
@@ -2199,6 +2255,10 @@ impl Optimizer {
                     Self::collect_output_variables_recursive(side, vars);
                 }
             }
+            LogicalOperator::SubqueryJoin(join) => {
+                Self::collect_output_variables_recursive(&join.left, vars);
+                vars.extend(join.marks().map(str::to_string));
+            }
             LogicalOperator::Aggregate(agg) => {
                 for expr in &agg.group_by {
                     Self::collect_variables(expr, vars);
@@ -2397,11 +2457,7 @@ impl Default for Optimizer {
 
 /// Whether `op` or an operator below it is one `wanted` picks.
 fn any_operator(op: &LogicalOperator, wanted: &dyn Fn(&LogicalOperator) -> bool) -> bool {
-    wanted(op)
-        || op
-            .children()
-            .into_iter()
-            .any(|child| any_operator(child, wanted))
+    wanted(op) || op.each_child().any(|child| any_operator(child, wanted))
 }
 
 /// What a join tree's place in the plan lets the search do.
@@ -3841,6 +3897,37 @@ mod tests {
         }
     }
 
+    /// A condition on the row in an `EXISTS` holds for every row it keeps, so an
+    /// `OPTIONAL MATCH` after it reads no other; one in a `NOT EXISTS` or under an `OR`
+    /// says nothing of them.
+    #[cfg(feature = "gql")]
+    #[test]
+    fn an_optional_match_takes_over_the_conditions_of_an_exists_only() {
+        fn optional_side(op: &LogicalOperator) -> Option<&LogicalOperator> {
+            match op {
+                LogicalOperator::LeftJoin(join) => Some(&join.right),
+                other => other.children().into_iter().find_map(optional_side),
+            }
+        }
+        let body = "{ MATCH (n)-[:E]->(m) WHERE n.v = 41 }";
+        for (filter, taken_over) in [
+            (format!("EXISTS {body}"), true),
+            (format!("EXISTS {{ (n)-[:F]->() }} AND EXISTS {body}"), true),
+            (format!("NOT EXISTS {body}"), false),
+            (format!("n.v = 7 OR EXISTS {body}"), false),
+        ] {
+            let query = format!("MATCH (n:N) WHERE {filter} OPTIONAL MATCH (n)-[:E]->(k) RETURN k");
+            let plan = crate::query::translators::gql::translate(
+                &query,
+                &grafeo_adapters::query::limits::ParseLimits::default(),
+            )
+            .unwrap();
+            let plan = Optimizer::new().optimize(plan).unwrap();
+            let side = format!("{:?}", optional_side(&plan.root).expect("an optional side"));
+            assert_eq!(side.contains("Int64(41)"), taken_over, "{query}: {side}");
+        }
+    }
+
     #[test]
     fn test_acyclic_join_uses_binary_joins() {
         use crate::query::plan::JoinCondition;
@@ -4208,11 +4295,13 @@ mod tests {
                     conditions: Vec::new(),
                 }),
             );
-            let expected = LogicalOperator::Join(JoinOp {
+            let expected = LogicalOperator::SubqueryJoin(SubqueryJoinOp {
                 left: Box::new(rows),
-                right: Box::new(subquery),
-                join_type: JoinType::Semi,
-                conditions: Vec::new(),
+                sides: vec![crate::query::plan::SubquerySide {
+                    plan: subquery,
+                    shared: vec!["f".to_string()],
+                    test: crate::query::plan::SubqueryTest::Exists,
+                }],
             });
             assert_eq!(optimized(written), expected.explain_tree());
         }

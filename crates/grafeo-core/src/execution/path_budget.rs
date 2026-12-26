@@ -407,6 +407,29 @@ impl PathBudget {
         self.reconcile(reservation, old, values.allocation_size())
     }
 
+    /// The capacity a list of `len` items of `size` bytes in `capacity` grows
+    /// to for `additional` more, the bytes charged for it, charged now, and
+    /// the bytes it held: the part of [`grow_vec`](Self::grow_vec) and
+    /// [`grow_queue`](Self::grow_queue) that does not depend on the item
+    /// type, so the binary holds it once. Each growth counts as a unit of the
+    /// search's work.
+    #[inline(never)]
+    fn list_step(
+        &mut self,
+        (len, capacity): (usize, usize),
+        additional: usize,
+        size: usize,
+    ) -> Result<(usize, usize, usize), OperatorError> {
+        self.tick()?;
+        let target = self.growth(len, capacity, additional)?;
+        let reservation = target
+            .checked_add(self.scaled(RESERVE_SLACK_ENTRIES))
+            .and_then(|n| n.checked_mul(size))
+            .ok_or_else(|| self.exceeded(usize::MAX))?;
+        self.charge(reservation)?;
+        Ok((target, reservation, capacity.saturating_mul(size)))
+    }
+
     /// Makes room for `additional` more in `values`, charged before it
     /// grows (see [`grow_vec`](Self::grow_vec)). Inline: most calls find
     /// room and return at once.
@@ -424,17 +447,14 @@ impl PathBudget {
 
     /// Grows `values` for `additional` more, to the doubled capacity, charged
     /// first: a refusal leaves it as it was, and a failed allocation gives the
-    /// charge back. Each growth counts as a unit of the search's work.
+    /// charge back (see [`list_step`](Self::list_step)).
     #[inline(never)]
     fn grow_vec<T>(&mut self, values: &mut Vec<T>, additional: usize) -> Result<(), OperatorError> {
-        self.tick()?;
-        let target = self.growth(values.len(), values.capacity(), additional)?;
-        let reservation = target
-            .checked_add(self.scaled(RESERVE_SLACK_ENTRIES))
-            .and_then(|n| n.checked_mul(size_of::<T>()))
-            .ok_or_else(|| self.exceeded(usize::MAX))?;
-        let old = values.capacity().saturating_mul(size_of::<T>());
-        self.charge(reservation)?;
+        let (target, reservation, old) = self.list_step(
+            (values.len(), values.capacity()),
+            additional,
+            size_of::<T>(),
+        )?;
         if values.try_reserve_exact(target - values.len()).is_err() {
             self.release(reservation);
             return Err(self.exceeded(reservation));
@@ -463,21 +483,18 @@ impl PathBudget {
 
     /// Grows `values` for `additional` more, to the doubled capacity, charged
     /// first: a refusal leaves it as it was, and a failed allocation gives the
-    /// charge back. Each growth counts as a unit of the search's work.
+    /// charge back (see [`list_step`](Self::list_step)).
     #[inline(never)]
     fn grow_queue<T>(
         &mut self,
         values: &mut VecDeque<T>,
         additional: usize,
     ) -> Result<(), OperatorError> {
-        self.tick()?;
-        let target = self.growth(values.len(), values.capacity(), additional)?;
-        let reservation = target
-            .checked_add(self.scaled(RESERVE_SLACK_ENTRIES))
-            .and_then(|n| n.checked_mul(size_of::<T>()))
-            .ok_or_else(|| self.exceeded(usize::MAX))?;
-        let old = values.capacity().saturating_mul(size_of::<T>());
-        self.charge(reservation)?;
+        let (target, reservation, old) = self.list_step(
+            (values.len(), values.capacity()),
+            additional,
+            size_of::<T>(),
+        )?;
         if values.try_reserve_exact(target - values.len()).is_err() {
             self.release(reservation);
             return Err(self.exceeded(reservation));
@@ -528,6 +545,63 @@ mod tests {
         ));
         assert_eq!(map.allocation_size(), 0);
         assert_eq!(budget.used(), 0);
+    }
+
+    /// A list grows as a table does: past its deadline or its budget it is
+    /// refused with nothing allocated or charged, and after each growth the
+    /// budget holds exactly the bytes of the capacities, the old buffer given
+    /// back, for a `Vec` and a `VecDeque` of items of different sizes.
+    #[test]
+    fn a_list_growth_charges_its_capacity_or_nothing() {
+        let budget_refused = |error: &OperatorError| {
+            crate::execution::operators::path_budget_message(error).is_some()
+        };
+        let mut list = Vec::<u64>::new();
+        let mut queue = VecDeque::<(u64, u32)>::new();
+        let mut budget = PathBudget::new(1 << 20, Some(Instant::now()));
+        assert!(matches!(
+            budget.reserve_vec(&mut list, 1),
+            Err(OperatorError::Timeout)
+        ));
+        let mut budget = PathBudget::new(1 << 20, Some(Instant::now()));
+        assert!(matches!(
+            budget.reserve_queue(&mut queue, 1),
+            Err(OperatorError::Timeout)
+        ));
+        let mut budget = PathBudget::new(0, None);
+        assert!(
+            budget
+                .reserve_vec(&mut list, 1)
+                .is_err_and(|e| budget_refused(&e))
+        );
+        assert!(
+            budget
+                .reserve_queue(&mut queue, 1)
+                .is_err_and(|e| budget_refused(&e))
+        );
+        assert_eq!(
+            (list.capacity(), queue.capacity(), budget.used()),
+            (0, 0, 0)
+        );
+
+        let mut budget = PathBudget::new(1 << 20, None);
+        let held = |list: &Vec<u64>, queue: &VecDeque<(u64, u32)>| {
+            list.capacity() * size_of::<u64>() + queue.capacity() * size_of::<(u64, u32)>()
+        };
+        for _ in 0..3 {
+            let before = list.capacity();
+            let more = before - list.len() + 1;
+            budget.reserve_vec(&mut list, more).unwrap();
+            assert!(list.capacity() > before, "the list grew");
+            list.resize(list.capacity(), 7);
+            assert_eq!(budget.used(), held(&list, &queue));
+            let before = queue.capacity();
+            let more = before - queue.len() + 1;
+            budget.reserve_queue(&mut queue, more).unwrap();
+            assert!(queue.capacity() > before, "the queue grew");
+            queue.resize(queue.capacity(), (7, 7));
+            assert_eq!(budget.used(), held(&list, &queue));
+        }
     }
 
     /// A charge is a grant of the statement's memory too: past the query memory

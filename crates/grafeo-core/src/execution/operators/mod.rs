@@ -66,6 +66,7 @@ mod shortest_path;
 mod shuffle;
 pub mod single_row;
 mod sort;
+mod steps;
 mod temporal;
 pub mod top_k;
 mod union;
@@ -155,6 +156,7 @@ pub use shortest_path::{
 pub use shuffle::ShuffleOperator;
 pub use single_row::{EmptyOperator, NodeListOperator, SingleRowOperator};
 pub use sort::{NullOrder, SortDirection, SortKey, SortOperator};
+pub use steps::Steps;
 pub use top_k::TopKOperator;
 pub use union::UnionOperator;
 pub use unwind::UnwindOperator;

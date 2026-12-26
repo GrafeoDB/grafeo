@@ -509,7 +509,7 @@ pub(crate) fn build_compatible_anti_join(
 
 /// Finds shared variable names between two column lists and returns
 /// `(left_indices, right_indices)` for use as join keys.
-fn find_shared_join_keys(left: &[String], right: &[String]) -> (Vec<usize>, Vec<usize>) {
+pub(super) fn find_shared_join_keys(left: &[String], right: &[String]) -> (Vec<usize>, Vec<usize>) {
     let mut probe_keys = Vec::new();
     let mut build_keys = Vec::new();
     for (right_idx, right_col) in right.iter().enumerate() {

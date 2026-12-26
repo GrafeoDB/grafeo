@@ -555,11 +555,11 @@ impl SqlPgqTranslator {
             ProcedureYield::check_names(items, &Default::default())?;
         }
 
-        let mut plan = LogicalOperator::CallProcedure(CallProcedureOp {
-            name: call.procedure_name.clone(),
+        let mut plan = LogicalOperator::CallProcedure(CallProcedureOp::new(
+            call.procedure_name.clone(),
             arguments,
             yield_items,
-        });
+        ));
 
         // Apply WHERE filter on yielded rows
         if let Some(where_clause) = &call.where_clause {

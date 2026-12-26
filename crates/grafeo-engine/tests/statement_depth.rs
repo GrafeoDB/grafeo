@@ -445,9 +445,33 @@ fn gql_expressions_nest_up_to_the_nesting_limit_and_no_deeper() {
     assert_eq!(run(Language::Gql, union_chain(HUGE)), Ok(HUGE));
 }
 
+/// One `LET` of `size` definitions, each reading the one before it.
+fn let_chain(size: usize) -> String {
+    let definitions = joined(size, ", ", |i| format!("x{} = x{i} + 1", i + 1));
+    format!("LET x0 = 1, {definitions}")
+}
+
 #[test]
 fn gql_clauses_nest_up_to_the_plan_depth_limit_and_no_deeper() {
-    assert_bounded(Language::Gql, &shared_clause_shapes());
+    let mut shapes = shared_clause_shapes();
+    shapes.push((
+        "chain of the definitions of one LET",
+        |size| format!("{} RETURN x{size} AS x", let_chain(size)),
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 8,
+    ));
+    // An aggregating RETURN walks the plan before its depth is checked.
+    shapes.push((
+        "chain of the definitions of one LET, then an aggregate",
+        |size| format!("{} RETURN count(*) AS c", let_chain(size)),
+        MAX_PLAN_DEPTH,
+        MAX_PLAN_DEPTH - 8,
+    ));
+    assert_bounded(Language::Gql, &shapes);
+    // Refused before the definition that is an error drops so deep a plan.
+    let wrong = format!("{}, y = no_such_function(1) RETURN y", let_chain(HUGE));
+    let refused = run(Language::Gql, wrong).unwrap_err();
+    assert!(names_limit(&refused, MAX_PLAN_DEPTH), "{refused}");
 }
 
 #[cfg(feature = "cypher")]
@@ -485,12 +509,17 @@ fn after_unwinds(size: usize, clause: &str) -> String {
     )
 }
 
-/// A filter on the subquery `form` (`EXISTS` or `COUNT`) whose body is a `MATCH`
-/// and `size` clauses `clause`.
+/// A filter on the subquery `form` (`EXISTS`, `COUNT` or GQL's `VALUE`) whose body
+/// is a `MATCH` and `size` clauses `clause`.
 fn subquery_body(size: usize, form: &str, clause: &str) -> String {
     let clauses = joined(size, " ", |i| format!("{clause} (b{i}:A)"));
-    let test = if form == "COUNT" { " >= 0" } else { "" };
-    format!("MATCH (a) WHERE {form} {{ MATCH (a) {clauses} }}{test} RETURN count(*) AS c")
+    // A VALUE that returns a count is translated as a COUNT.
+    let (result, test) = match form {
+        "VALUE" => ("RETURN max(a.v) AS n ", " >= 0"),
+        "COUNT" => ("", " >= 0"),
+        _ => ("", ""),
+    };
+    format!("MATCH (a) WHERE {form} {{ MATCH (a) {clauses} {result}}}{test} RETURN count(*) AS c")
 }
 
 /// `size` hops from `a`, each with `edge` and `node` in its brackets.
@@ -734,6 +763,21 @@ fn gql_clauses_that_read_the_variables_before_them_stop_at_the_plan_depth_limit(
     );
     let shapes = [insert, union, first_union, before_union, value_count, value];
     assert_plan_walking_clauses_bounded(Language::Gql, &shapes);
+    let chains: [Shape; 2] = [
+        (
+            "OPTIONAL MATCH chain in VALUE",
+            |size| subquery_body(size, "VALUE", "OPTIONAL MATCH"),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 4,
+        ),
+        (
+            "MATCH chain in VALUE",
+            |size| subquery_body(size, "VALUE", "MATCH"),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 4,
+        ),
+    ];
+    assert_refused_beyond_the_limit(Language::Gql, &chains);
 }
 
 #[cfg(feature = "cypher")]
@@ -1407,6 +1451,34 @@ fn the_reported_statements_run() {
         selected(Some(PERSONS), Language::Gql, or_chain(10_000)),
         Ok(vec![3, 19, 88])
     );
+}
+
+/// A chain of procedures, each with a body near the plan depth limit that calls
+/// the next one, is planned on a small stack: the bodies are read one after
+/// another. No row reaches the call, so none of them runs.
+#[test]
+fn a_chain_of_procedures_is_planned_on_a_small_stack() {
+    const CLAUSES: usize = 110;
+    let rows = on_small_stack(|| {
+        let db = GrafeoDB::new_in_memory();
+        db.execute("CREATE PROCEDURE p0() RETURNS (x INTEGER) AS { INSERT (h:Hub) RETURN 1 AS x }")
+            .unwrap();
+        for i in 1..15 {
+            db.execute(&format!(
+                "CREATE PROCEDURE p{i}() RETURNS (x INTEGER) AS {{ \
+                 MATCH (h:Hub) CALL p{}() YIELD x {} RETURN x }}",
+                i - 1,
+                "WITH x + 1 AS x ".repeat(CLAUSES)
+            ))
+            .unwrap();
+        }
+        let query = "MATCH (h:Hub) CALL p14() YIELD x RETURN x LIMIT 1";
+        let plan = db.execute(&format!("EXPLAIN {query}")).unwrap();
+        let plan = format!("{:?}", plan.rows());
+        assert!(plan.contains("[after the write]"), "{plan}");
+        db.execute(query).unwrap().rows().len()
+    });
+    assert_eq!(rows, 0);
 }
 
 #[test]

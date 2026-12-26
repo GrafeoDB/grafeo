@@ -18,7 +18,7 @@ use grafeo_common::utils::hash::FxHashSet;
 use grafeo_core::execution::DataChunk;
 use grafeo_core::execution::operators::{
     FilterExpression, FilterOperator, HashAggregateOperator, Operator, OperatorError,
-    SimpleAggregateOperator, SingleRowOperator, StatementClock,
+    SimpleAggregateOperator, SingleRowOperator, StatementClock, Steps,
 };
 use grafeo_core::execution::vector::ValueVector;
 use grafeo_core::graph::rdf::{Literal, RdfStore, Term, Triple, TriplePattern};
@@ -1208,7 +1208,9 @@ impl RdfPlanner {
             }
         }
         let width = planned.1.len();
-        let (predicate, (input_op, columns, types)) = self.marked(&filter.predicate, planned)?;
+        let mut rows = MarkedRows::over(planned);
+        let predicate = self.marked(&filter.predicate, &mut rows)?;
+        let (input_op, columns, types) = rows.into_planned();
 
         // Build variable to column index mapping
         let variable_columns: HashMap<String, usize> = columns
@@ -1292,15 +1294,15 @@ impl RdfPlanner {
         Ok((result_op, result_columns, left_types))
     }
 
-    /// `expression` with each `EXISTS` in it reading a column, and `planned` with those columns:
-    /// one evaluation for every position an expression holds. The operator that reads a column
-    /// leaves it out of what it returns, so a `SELECT *` or a parent never sees one, and its name
-    /// is none a variable can have.
+    /// `expression` with each `EXISTS` in it reading a column, which `rows` get: one evaluation
+    /// for every position an expression holds. The operator that reads a column leaves it out of
+    /// what it returns, so a `SELECT *` or a parent never sees one, and its name is none a
+    /// variable can have.
     fn marked(
         &self,
         expression: &LogicalExpression,
-        mut planned: PlannedOperator,
-    ) -> Result<(LogicalExpression, PlannedOperator)> {
+        rows: &mut MarkedRows,
+    ) -> Result<LogicalExpression> {
         let mut tests = Vec::new();
         let expression = exists_read::take_exists(expression.clone(), &mut |subquery| {
             let number = self.exists_marks.get();
@@ -1310,9 +1312,9 @@ impl RdfPlanner {
             LogicalExpression::Variable(mark)
         });
         for (mark, subquery) in tests {
-            planned = self.plan_exists_mark(planned, mark, &subquery)?;
+            self.plan_exists_mark(rows, mark, &subquery)?;
         }
-        Ok((expression, planned))
+        Ok(expression)
     }
 
     /// `planned` with the columns `keep` alone, in that order: nothing to do when they are all
@@ -1342,40 +1344,34 @@ impl RdfPlanner {
     fn marked_if_any(
         &self,
         expression: Option<&LogicalExpression>,
-        planned: PlannedOperator,
-    ) -> Result<(Option<LogicalExpression>, PlannedOperator)> {
-        match expression {
-            Some(expression) => {
-                let (expression, planned) = self.marked(expression, planned)?;
-                Ok((Some(expression), planned))
-            }
-            None => Ok((None, planned)),
-        }
+        rows: &mut MarkedRows,
+    ) -> Result<Option<LogicalExpression>> {
+        expression
+            .map(|expression| self.marked(expression, rows))
+            .transpose()
     }
 
-    /// `planned` with a column `mark`: whether `subquery` holds for the row.
+    /// Adds to `rows` a column `mark`: whether `subquery` holds for the row.
     #[inline(never)]
     fn plan_exists_mark(
         &self,
-        (child, mut columns, mut types): PlannedOperator,
+        rows: &mut MarkedRows,
         mark: String,
         subquery: &LogicalOperator,
-    ) -> Result<PlannedOperator> {
-        use exists_pair::{ExistsMarkOperator, ExistsTest, MarkTest, RowCheck};
+    ) -> Result<()> {
+        use exists_pair::{ExistsTest, MarkTest, RowCheck};
 
-        let Some(read) = self.run_once_read(subquery, &columns) else {
+        let columns = &rows.columns;
+        let Some(read) = self.run_once_read(subquery, columns) else {
             self.note_exists_route("ExistsPerRow");
             let test = MarkTest::EachRow(Box::new(ExistsPerRow::new(
                 self.row_plan_parts(),
                 subquery.clone(),
-                &columns,
+                columns,
                 &[],
                 self.row.clone(),
             )));
-            columns.push(mark);
-            types.push(LogicalType::RdfTermId);
-            let operator = ExistsMarkOperator::new(child, test, Arc::clone(&self.terms));
-            return Ok((Box::new(operator), columns, types));
+            return rows.add(mark, test, &self.terms);
         };
         let (operator, subquery_columns, _) = self.plan_exists_subquery(&read.subquery)?;
         let shared = || {
@@ -1393,7 +1389,7 @@ impl RdfPlanner {
                 MarkTest::PerRow(RowCheck::new(
                     operator,
                     shared().collect(),
-                    self.merged_row_condition(&conjuncts, &columns, &subquery_columns)?,
+                    self.merged_row_condition(&conjuncts, columns, &subquery_columns)?,
                 ))
             }
             None => {
@@ -1404,10 +1400,7 @@ impl RdfPlanner {
                 MarkTest::Lookup(ExistsTest::new(operator, false, keys, at))
             }
         };
-        columns.push(mark);
-        types.push(LogicalType::RdfTermId);
-        let operator = ExistsMarkOperator::new(child, test, Arc::clone(&self.terms));
-        Ok((Box::new(operator), columns, types))
+        rows.add(mark, test, &self.terms)
     }
 
     /// The condition of an `OPTIONAL`'s left join, over the merged solution
@@ -1614,15 +1607,13 @@ impl RdfPlanner {
             }
             _ => None,
         };
-        let mut planned = self.plan_operator(&sort.input)?;
-        let width = planned.1.len();
+        let mut rows = MarkedRows::over(self.plan_operator(&sort.input)?);
+        let width = rows.columns.len();
         let mut key_expressions = Vec::with_capacity(sort.keys.len());
         for key in &sort.keys {
-            let (expression, next) = self.marked(&key.expression, planned)?;
-            key_expressions.push(expression);
-            planned = next;
+            key_expressions.push(self.marked(&key.expression, &mut rows)?);
         }
-        let (input_op, mut columns, mut types) = planned;
+        let (input_op, mut columns, mut types) = rows.into_planned();
         let variable_columns = column_map(&columns);
         // The projection below carries the keys' variables: they are the solutions' it reads.
         let context = self.expression_context_over(match sort.input.as_ref() {
@@ -1795,14 +1786,12 @@ impl RdfPlanner {
         &self,
         project: &crate::query::plan::ProjectOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>, Vec<LogicalType>)> {
-        let mut planned = self.plan_operator(&project.input)?;
+        let mut rows = MarkedRows::over(self.plan_operator(&project.input)?);
         let mut expressions = Vec::with_capacity(project.projections.len());
         for proj in &project.projections {
-            let (expression, next) = self.marked(&proj.expression, planned)?;
-            expressions.push(expression);
-            planned = next;
+            expressions.push(self.marked(&proj.expression, &mut rows)?);
         }
-        let (input_op, input_columns, input_types) = planned;
+        let (input_op, input_columns, input_types) = rows.into_planned();
         let variable_columns = column_map(&input_columns);
         let context = self.expression_context_over(&project.input);
 
@@ -1887,10 +1876,10 @@ impl RdfPlanner {
         &self,
         bind: &BindOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>, Vec<LogicalType>)> {
-        let planned = self.plan_operator(&bind.input)?;
-        let width = planned.1.len();
-        let (expression, (input_op, input_columns, mut input_types)) =
-            self.marked(&bind.expression, planned)?;
+        let mut rows = MarkedRows::over(self.plan_operator(&bind.input)?);
+        let width = rows.columns.len();
+        let expression = self.marked(&bind.expression, &mut rows)?;
+        let (input_op, input_columns, mut input_types) = rows.into_planned();
         let variable_columns = column_map(&input_columns);
         let filter_expr = convert_filter_expression(&expression)?;
 
@@ -2002,26 +1991,24 @@ impl RdfPlanner {
 
         use grafeo_core::execution::operators::AggregateExpr as PhysicalAggregateExpr;
 
-        let mut planned = self.plan_operator(&agg.input)?;
+        let mut rows = MarkedRows::over(self.plan_operator(&agg.input)?);
         // The solution's own variables, which `COUNT(DISTINCT *)` tells solutions apart by: a
         // name the translation adds (`_:`) is none.
-        let solution: Vec<usize> = (0..planned.1.len())
-            .filter(|&column| !planned.1[column].starts_with("_:"))
+        let solution: Vec<usize> = (0..rows.columns.len())
+            .filter(|&column| !rows.columns[column].starts_with("_:"))
             .collect();
         let mut group_by = Vec::with_capacity(agg.group_by.len());
         for expr in &agg.group_by {
-            let (expression, next) = self.marked(expr, planned)?;
-            group_by.push(expression);
-            planned = next;
+            group_by.push(self.marked(expr, &mut rows)?);
         }
         let mut arguments = Vec::with_capacity(agg.aggregates.len());
         for agg_expr in &agg.aggregates {
-            let (first, next) = self.marked_if_any(agg_expr.expression.as_ref(), planned)?;
-            let (second, next) = self.marked_if_any(agg_expr.expression2.as_ref(), next)?;
-            arguments.push((first, second));
-            planned = next;
+            arguments.push((
+                self.marked_if_any(agg_expr.expression.as_ref(), &mut rows)?,
+                self.marked_if_any(agg_expr.expression2.as_ref(), &mut rows)?,
+            ));
         }
-        let (input_op, input_columns, input_types) = planned;
+        let (input_op, input_columns, input_types) = rows.into_planned();
         let input_map = column_map(&input_columns);
         let mut variable_columns = input_map.clone();
         let mut projections: Vec<RdfProjectExpr> = (0..input_columns.len())
@@ -2182,8 +2169,9 @@ impl RdfPlanner {
         let Some(having_expr) = &agg.having else {
             return Ok(planned);
         };
-        let (having, (operator, output_columns, output_schema)) =
-            self.marked(having_expr, planned)?;
+        let mut rows = MarkedRows::over(planned);
+        let having = self.marked(having_expr, &mut rows)?;
+        let (operator, output_columns, output_schema) = rows.into_planned();
         let predicate = RdfExpressionPredicate::new(
             convert_filter_expression(&having)?,
             column_map(&output_columns),
@@ -5209,6 +5197,47 @@ fn lookup_limit_against(
 
 /// A planned operator: the operator, its columns and their types.
 type PlannedOperator = (Box<dyn Operator>, Vec<String>, Vec<LogicalType>);
+
+/// Rows that get a column per `EXISTS` of the expressions over them (see
+/// [`RdfPlanner::marked`]): each is a step over the rows of the one before, so any number of them
+/// nests no deeper.
+struct MarkedRows {
+    steps: Steps,
+    columns: Vec<String>,
+    types: Vec<LogicalType>,
+}
+
+impl MarkedRows {
+    fn over((operator, columns, types): PlannedOperator) -> Self {
+        Self {
+            steps: Steps::over(operator),
+            columns,
+            types,
+        }
+    }
+
+    /// Adds the column `mark` with what `test` answers for each row.
+    fn add(
+        &mut self,
+        mark: String,
+        test: exists_pair::MarkTest,
+        terms: &Arc<QueryTermIds>,
+    ) -> Result<()> {
+        self.columns.push(mark);
+        self.types.push(LogicalType::RdfTermId);
+        self.steps.add(false, |rows| {
+            Ok(Box::new(exists_pair::ExistsMarkOperator::new(
+                rows,
+                test,
+                Arc::clone(terms),
+            )))
+        })
+    }
+
+    fn into_planned(self) -> PlannedOperator {
+        (self.steps.into_operator(), self.columns, self.types)
+    }
+}
 
 /// The lookup of a UNION's patterns (see `RdfPlanner::union_lookup`): the
 /// patterns, the names of the columns the join adds, the limit of rows.

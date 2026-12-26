@@ -90,6 +90,30 @@ tests:
       rows:
         - [Amsterdam]
 
+  - name: is_labeled_on_an_edge
+    setup:
+      - "INSERT (alix:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:City {name: 'Prague'})-[:TWIN]->(:City {name: 'Oslo'})"
+    query: "MATCH (a)-[e]->(b) WHERE e IS LABELED KNOWS RETURN a.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: is_not_labeled_on_an_edge
+    setup:
+      - "INSERT (alix:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:City {name: 'Prague'})-[:TWIN]->(:City {name: 'Oslo'})"
+    query: "MATCH (a)-[e]->(b) WHERE e IS NOT LABELED KNOWS RETURN a.name"
+    expect:
+      rows:
+        - [Prague]
+
+  - name: is_labeled_on_the_start_of_an_edge
+    setup:
+      - "INSERT (alix:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:City {name: 'Prague'})-[:TWIN]->(:City {name: 'Oslo'})"
+    query: "MATCH (a)-[e]->(b) WHERE startNode(e) IS NOT LABELED Person RETURN b.name"
+    expect:
+      rows:
+        - [Oslo]
+
   - name: is_source_of
     setup:
       - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"

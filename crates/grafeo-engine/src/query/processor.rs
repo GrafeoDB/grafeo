@@ -860,6 +860,14 @@ fn annotate_hints(
             annotate_hints(right, store, rules, writes, later);
             return;
         }
+        LogicalOperator::SubqueryJoin(join) => {
+            let later = after_a_write || right_side_runs_after_a_write(&join.left);
+            annotate_hints(&mut join.left, store, rules, writes, after_a_write);
+            for side in &mut join.sides {
+                annotate_hints(&mut side.plan, store, rules, writes, later);
+            }
+            return;
+        }
         LogicalOperator::Apply(apply) => {
             let later = after_a_write || subquery_runs_after_a_write(apply);
             annotate_hints(&mut apply.input, store, rules, writes, after_a_write);
@@ -1496,9 +1504,11 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &Substitution<'_>) -
             substitute_in_operator(&mut anti.left, params)?;
             substitute_in_operator(&mut anti.right, params)?;
         }
-        LogicalOperator::MarkJoin(mark) => {
-            substitute_in_operator(&mut mark.left, params)?;
-            substitute_in_operator(&mut mark.right, params)?;
+        LogicalOperator::SubqueryJoin(join) => {
+            substitute_in_operator(&mut join.left, params)?;
+            for side in &mut join.sides {
+                substitute_in_operator(&mut side.plan, params)?;
+            }
         }
         LogicalOperator::Bind(bind) => {
             substitute_in_expression(&mut bind.expression, params)?;

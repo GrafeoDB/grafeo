@@ -45,6 +45,7 @@ Performance release: range filters on number properties run faster, and Cypher r
 - **The CLI's npm platform packages say Apache-2.0**: `@grafeo-db/cli-linux-x64` and the other four named AGPL-3.0-or-later as their licence in every version up to 0.6.4, while Grafeo and `@grafeo-db/cli` are Apache-2.0.
 - **The packages carry the notice for Unicode's data**: every package and archive with a compiled Grafeo now ships `NOTICE` and `LICENSE-UNICODE`, for the Unicode tables `normalize()` uses.
 - **The packages carry the licences of the crates in them**: every package and archive with a compiled Grafeo now ships `LICENSE-THIRD-PARTY`, with the licence and notice texts of the Rust crates and the standard library it is built from. Up to 0.6.4 these texts were missing.
+- **A saved in-memory database keeps its history and its graph model** ([#854](https://github.com/GrafeoDB/grafeo/pull/854)): a file written with `save()` opened without history retention, so its past states could not be read and the next write dropped them, and an RDF database opened as a property graph, also after `to_memory()`. A database made `without_backward_edges()` stays without them in the file too.
 - **A clause before a write no longer sees what the write did for earlier rows**: in GQL and Cypher, a property, label or edge read by a `WITH`, `LET` or `WHERE` before a `SET`, `REMOVE`, `DELETE`, `MERGE`, `FOREACH` or writing `CALL` has its value from before that clause in every row; with one node in several rows, or a `MERGE` over rows it changes, later rows got the new value or were lost. Such a statement now keeps its rows in memory until the write starts, within the query memory limit, and `EXPLAIN` marks it `[rows first]`; bulk loads that `MERGE` edges between nodes they look up still stream.
 - **Rows kept before a write take the memory they are counted for**: a `MERGE` after a `SET`, whose rows come from a lookup per row, kept about 170 KB per row, past the query memory limit. It now keeps the rows' values only (2.2 MiB for 4,000 rows, before 689 MiB).
 - **GraphQL fragments hold relationships, aggregates and other fragments**: `fragment F on Person { name knows { name } }` gives what its fields give in place, where only its plain fields were read and the rest was dropped without an error. Such a query now follows its relationships, so its columns and rows change.
@@ -60,6 +61,10 @@ Performance release: range filters on number properties run faster, and Cypher r
 - **A GraphQL field given twice is one field**: `{ person { knows { name } knows { age } } }` follows the relationship once, where it paired every match with every match, and a repeated `name` no longer fails as a duplicate column.
 - **Several GraphQL root fields line up by column name**: `{ person { name } person { age } }` returns `name` and `age`, null where a root field has no such column, where the ages stood under `name`.
 - **A GraphQL root field over RDF without selections is one column**: `{ a: person(name: "Gus") }` gives the subject as `a`, where the argument added a column with its value and the alias was dropped.
+
+### Contributors
+
+- Thanks to [temporaryfix](https://github.com/temporaryfix) for the graph model a saved or copied in-memory database keeps ([#854](https://github.com/GrafeoDB/grafeo/pull/854)).
 
 ## [0.6.4] - 2026-12-20
 

@@ -27,6 +27,21 @@
   background-image: url("../assets/grafeo-wordmark-light.svg");
 }
 
+/* And in the menu on narrow screens: the name stays text for screen readers, at no size */
+.md-nav--primary .md-nav__title[for="__drawer"] {
+  font-size: 0;
+}
+.md-nav--primary .md-nav__title[for="__drawer"]::after {
+  content: "";
+  width: 3.18em;
+  height: 0.76em;
+  font-size: 0.9rem;
+  background: url("../assets/grafeo-wordmark-dark.svg") left center / contain no-repeat;
+}
+[data-md-color-scheme="default"] .md-nav--primary .md-nav__title[for="__drawer"]::after {
+  background-image: url("../assets/grafeo-wordmark-light.svg");
+}
+
 /* Cards: hairline borders and the template's box corner, no shadow */
 .md-typeset .grid.cards > ul > li,
 .md-typeset .grid > .card {

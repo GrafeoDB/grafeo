@@ -1,0 +1,8 @@
+# Pinned Binaryen (wasm-opt) release for the WASM package build.
+#
+# Bump both values together. scripts/build-wasm.sh downloads and
+# checksum-verifies the x86_64-linux archive (CI and release run there);
+# scripts/build-wasm.ps1 and non-Linux hosts require a wasm-opt on PATH that
+# reports this version. Sourced by the bash script, parsed by the ps1 script.
+BINARYEN_VERSION=version_134.a
+BINARYEN_SHA256_LINUX_X64=1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd

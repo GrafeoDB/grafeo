@@ -342,6 +342,8 @@ npm run build
 
 This builds the variant `@grafeo-db/wasm` publishes into `crates/bindings/wasm/pkg`. Without `--features`, the build has the `edge` profile (GQL only), as `@grafeo-db/wasm-lite` does.
 
+The build optimizes the module with `wasm-opt` (Binaryen). On x86_64 Linux it is downloaded and checksum-verified automatically; on other hosts install the Binaryen release pinned in `scripts/binaryen.version` and put `wasm-opt` on your `PATH`.
+
 ## Next Steps
 
 With Grafeo installed, continue to the [Quick Start](quick-start.md) guide.

@@ -52,7 +52,7 @@ Performance release: range filters on number properties run faster, and Cypher r
 - **`ORDER BY` with a `LIMIT` is faster when a returned text or boolean has the name of the variable**: `RETURN p.name AS p ORDER BY p.k LIMIT 10` reads the returned columns for the ten rows it keeps, not for every row. Before a GQL `NEXT`, that holds only in a statement that writes nothing.
 - **`normalize()` is faster**: in a query over 20,000 texts, ASCII takes about half the time it took in 0.6.4, accented Latin 22% to 72% less, and Greek, Cyrillic, Chinese and Hangul 5% to 32% less. The first text that needs the Unicode tables unpacks them once per process (about 1.5 ms, then 244 KB of memory); the results stay those of Unicode 18.0.
 - **Vectors and long lists enter a property index faster**: storing a vector of 768 numbers and adding it to its property index runs 71% fewer instructions than in 0.6.4.
-- **The WebAssembly packages are smaller**: packed Unicode tables and shared code take 50 KB (gzipped) off `@grafeo-db/wasm-lite` and `@grafeo-db/wasm`, 3% and 2% of the download.
+- **The WebAssembly packages are optimized with `wasm-opt`**: `@grafeo-db/wasm-lite` and `@grafeo-db/wasm` stay within 3% of their download size in 0.6.4. Building them on a host other than x86_64 Linux needs the Binaryen release named in `scripts/binaryen.version` on the `PATH`.
 
 ### Fixed
 

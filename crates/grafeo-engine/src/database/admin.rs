@@ -457,7 +457,7 @@ impl super::Open {
         let Some(root) = self.root_store().filter(|_| !graph_types.is_empty()) else {
             return Ok(warnings);
         };
-        graph_types.sort_by(|a, b| a.name.cmp(&b.name));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut graph_types, |a, b| a.name.cmp(&b.name));
         let bindings = self.catalog.all_graph_type_bindings();
         let mut graph_names = root.graph_names();
         graph_names.sort();

@@ -283,7 +283,9 @@ impl WarningSet {
     #[must_use]
     pub fn to_query_warnings(self) -> Vec<QueryWarning> {
         let mut warnings: Vec<QueryWarning> = self.iter().map(QueryWarning::from).collect();
-        warnings.sort_by(|a, b| a.code.as_str().cmp(b.code.as_str()));
+        crate::utils::sorting::sort_rarely_by(&mut warnings, |a, b| {
+            a.code.as_str().cmp(b.code.as_str())
+        });
         warnings
     }
 }
@@ -364,7 +366,9 @@ impl WarningSink {
         let told = self.told.lock();
         if !told.is_empty() {
             warnings.extend(told.iter().map(|(_, warning)| warning.clone()));
-            warnings.sort_by(|a, b| a.code.as_str().cmp(b.code.as_str()));
+            crate::utils::sorting::sort_rarely_by(&mut warnings, |a, b| {
+                a.code.as_str().cmp(b.code.as_str())
+            });
         }
         warnings
     }

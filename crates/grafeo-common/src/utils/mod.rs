@@ -12,6 +12,7 @@ pub mod file_url;
 pub mod gqlstatus;
 pub mod hash;
 pub mod random;
+pub mod sorting;
 pub mod strings;
 pub mod warning;
 

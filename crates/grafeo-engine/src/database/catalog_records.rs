@@ -608,7 +608,9 @@ pub(crate) fn label_index_records(graphs: &[GraphIndexes]) -> Vec<LabelIndexReco
             })
         })
         .collect();
-    records.sort_by(|a, b| (&a.graph, &a.label, &a.key).cmp(&(&b.graph, &b.label, &b.key)));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut records, |a, b| {
+        (&a.graph, &a.label, &a.key).cmp(&(&b.graph, &b.label, &b.key))
+    });
     records
 }
 

@@ -984,7 +984,7 @@ impl BuiltinProcedures {
             .values()
             .map(|proc| ProcedureInfo::of(format!("grafeo.{}", proc.name()), proc.as_ref()))
             .collect();
-        result.sort_by(|a, b| a.name.cmp(&b.name));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut result, |a, b| a.name.cmp(&b.name));
         result
     }
 }
@@ -1472,7 +1472,7 @@ pub(crate) fn procedures_listing(
             .iter()
             .map(|proc| ProcedureInfo::of(proc.name().to_string(), proc.as_ref())),
     );
-    procedures.sort_by(|a, b| a.name.cmp(&b.name));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut procedures, |a, b| a.name.cmp(&b.name));
     let mut result = AlgorithmResult::new(vec![
         "name".into(),
         "description".into(),

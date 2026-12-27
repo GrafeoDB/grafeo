@@ -260,7 +260,7 @@ pub(crate) fn listed_indexes(
             }
         }
     }
-    unnamed.sort_by(|a, b| {
+    grafeo_common::utils::sorting::sort_rarely_by(&mut unnamed, |a, b| {
         (&a.label, &a.property, kind_rank(a.kind)).cmp(&(&b.label, &b.property, kind_rank(b.kind)))
     });
     listed.append(&mut unnamed);

@@ -671,7 +671,7 @@ impl Catalog {
         };
         let registry = schema.constraints.read();
         let mut constraints: Vec<ConstraintDefinition> = registry.values().cloned().collect();
-        constraints.sort_by(|a, b| a.name.cmp(&b.name));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut constraints, |a, b| a.name.cmp(&b.name));
         let result = f(constraints);
         drop(registry);
         result
@@ -1375,7 +1375,9 @@ impl IndexCatalog {
     fn all(&self) -> Vec<IndexDefinition> {
         let mut all: Vec<IndexDefinition> = self.indexes.read().values().cloned().collect();
         // By name, then by id: one name can cover several indexes.
-        all.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut all, |a, b| {
+            a.name.cmp(&b.name).then(a.id.cmp(&b.id))
+        });
         all
     }
 }
@@ -2480,7 +2482,7 @@ impl SchemaCatalog {
     fn all_constraints(&self) -> Vec<ConstraintDefinition> {
         let mut constraints: Vec<ConstraintDefinition> =
             self.constraints.read().values().cloned().collect();
-        constraints.sort_by(|a, b| a.name.cmp(&b.name));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut constraints, |a, b| a.name.cmp(&b.name));
         constraints
     }
 }

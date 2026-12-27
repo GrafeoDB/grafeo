@@ -299,7 +299,9 @@ impl GraphIndexes {
             .collect();
         #[cfg(not(feature = "vector-index"))]
         let mut vector: Vec<VectorIndexDefinition> = Vec::new();
-        vector.sort_by(|a, b| (&a.label, &a.property).cmp(&(&b.label, &b.property)));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut vector, |a, b| {
+            (&a.label, &a.property).cmp(&(&b.label, &b.property))
+        });
 
         #[cfg(feature = "text-index")]
         let mut text: Vec<TextIndexDefinition> = store
@@ -313,7 +315,9 @@ impl GraphIndexes {
             .collect();
         #[cfg(not(feature = "text-index"))]
         let mut text: Vec<TextIndexDefinition> = Vec::new();
-        text.sort_by(|a, b| (&a.label, &a.property).cmp(&(&b.label, &b.property)));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut text, |a, b| {
+            (&a.label, &a.property).cmp(&(&b.label, &b.property))
+        });
 
         Self {
             graph,
@@ -882,7 +886,7 @@ pub(crate) fn index_names_of(catalog: &Catalog) -> Vec<IndexName> {
             })
         })
         .collect();
-    names.sort_by(|a, b| a.key().cmp(&b.key()));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut names, |a, b| a.key().cmp(&b.key()));
     names
 }
 
@@ -929,11 +933,19 @@ fn catalog_records_with_fallback(
         )
     });
     schema.schemas.sort();
-    schema.node_types.sort_by(|a, b| a.name.cmp(&b.name));
-    schema.edge_types.sort_by(|a, b| a.name.cmp(&b.name));
-    schema.graph_types.sort_by(|a, b| a.name.cmp(&b.name));
-    schema.graph_type_bindings.sort();
-    schema.procedures.sort_by(|a, b| a.name.cmp(&b.name));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.node_types, |a, b| {
+        a.name.cmp(&b.name)
+    });
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.edge_types, |a, b| {
+        a.name.cmp(&b.name)
+    });
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.graph_types, |a, b| {
+        a.name.cmp(&b.name)
+    });
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.graph_type_bindings, Ord::cmp);
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.procedures, |a, b| {
+        a.name.cmp(&b.name)
+    });
     // `DROP GRAPH TYPE` leaves the bindings to the type, which then bind
     // nothing (and a version 1 load dropped them, as binding them failed).
     // They are left out, so every binding written names a graph type

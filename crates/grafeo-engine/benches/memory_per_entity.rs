@@ -17,10 +17,23 @@
 //! literals) and reports the bytes per triple the same two ways. CI checks that build; write the
 //! baseline with `--features triple-store`, since a build without it skips the RDF counts.
 //!
+//! File size and whole-database RAM (#709): built with `wal` (and `triple-store`, `vector-index`,
+//! `text-index`), the bench also opens a file-backed database for LPG (many edge types), RDF, and a
+//! 4,000 by 384 vector workload (once without indexes, once with a vector and a text index). For
+//! each it reports, in megabytes, the heap held and `memory_usage()` after the load and after a
+//! reopen that reads the data; the file's bytes after the first checkpoint, over 40 small
+//! checkpointed changes (new rows and spread updates), after a `save()` copy, after `compact()`
+//! and after a close; the bytes the last checkpoint wrote, reused and moved; the peak heap held
+//! during a full backup (LPG and vector); and, for the indexes, the peak held during a vector and a
+//! text index rebuild against their steady bytes. The run also prints the section-7 acceptance
+//! ratios to the `save()` copy, which `--check-acceptance` turns into failures (not wired into CI
+//! until the 0.6.5 storage patches land).
+//!
 //! ```bash
-//! cargo bench -p grafeo-engine --bench memory_per_entity                      # print the table
-//! cargo bench -p grafeo-engine --bench memory_per_entity -- --check           # and fail on a rise
-//! cargo bench -p grafeo-engine --bench memory_per_entity -- --update-baseline # write the baseline
+//! FEATURES="--no-default-features --features wal,mmap,regex,triple-store,vector-index,text-index"
+//! cargo bench -p grafeo-engine $FEATURES --bench memory_per_entity                      # the table
+//! cargo bench -p grafeo-engine $FEATURES --bench memory_per_entity -- --check           # fail on a rise
+//! cargo bench -p grafeo-engine $FEATURES --bench memory_per_entity -- --update-baseline # write baseline
 //! ```
 //!
 //! `--check` fails when a count moved more than 5% (and half a byte) from
@@ -32,6 +45,15 @@
 #![expect(
     unsafe_code,
     reason = "GlobalAlloc is an unsafe trait; this one forwards every call to System"
+)]
+#![cfg_attr(
+    feature = "wal",
+    expect(
+        deprecated,
+        reason = "the only 0.6.x public path to a checkpoint's CheckpointStats is \
+                  file_manager().last_checkpoint_stats(); it is deprecated for users and removed \
+                  in 0.7.0, like the engine tests that read the file directly"
+    )
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -59,6 +81,14 @@ const PREDICATES: usize = 5;
 const MAX_CHANGE_PERCENT: f64 = 5.0;
 /// A change this small (in bytes per entity) never fails: rounding, not memory.
 const MIN_CHANGE_BYTES: f64 = 0.5;
+/// The same floor for the whole-database and file rows, whose unit is MB (`unit(name) == "MB"`):
+/// 0.02 MB is two steps of the hundredth-MB rounding. Half a byte would be half a megabyte here,
+/// so without this floor a small MB row (an index of under 1 MB) could move far more than 5% unseen.
+const MIN_CHANGE_MB: f64 = 0.02;
+/// The feature set that produces the full row list (the file and whole-database rows need these). A
+/// lesser build measures fewer rows, so the baseline must be written and checked with these.
+const CI_FEATURES: &str =
+    "--no-default-features --features wal,mmap,regex,triple-store,vector-index,text-index";
 
 // ── The counting allocator ──────────────────────────────────────────
 
@@ -78,6 +108,8 @@ unsafe impl GlobalAlloc for Counting {
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+            #[cfg(feature = "wal")]
+            note_peak();
         }
         pointer
     }
@@ -87,6 +119,8 @@ unsafe impl GlobalAlloc for Counting {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+            #[cfg(feature = "wal")]
+            note_peak();
         }
         pointer
     }
@@ -103,6 +137,8 @@ unsafe impl GlobalAlloc for Counting {
         if !moved.is_null() {
             ALLOCATED.fetch_add(new_size, Ordering::Relaxed);
             FREED.fetch_add(layout.size(), Ordering::Relaxed);
+            #[cfg(feature = "wal")]
+            note_peak();
         }
         moved
     }
@@ -116,6 +152,41 @@ fn held() -> usize {
     ALLOCATED
         .load(Ordering::Relaxed)
         .wrapping_sub(FREED.load(Ordering::Relaxed))
+}
+
+/// While true, every allocation raises [`PEAK`] to the high-water mark of [`held`], so a step (a
+/// full backup, or a vector or text index rebuild) reports the most it holds at once, not only its
+/// steady end. The build of an HNSW index is single-threaded (`HnswIndex::insert` takes `&self` and
+/// inserts serially; the `std::thread::scope` in the index is the batch-search path), and the job
+/// has no `parallel`. The large backup peaks repeat exactly; the vector index rebuild's sub-1 MB
+/// peak still varies a little (incidental allocations in its small window), so that one row is
+/// reported but kept out of the gate (see `is_gated`). A rebuild on more threads is not measured.
+#[cfg(feature = "wal")]
+static TRACK_PEAK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The high-water mark of [`held`] while [`TRACK_PEAK`] is set.
+#[cfg(feature = "wal")]
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// Raises [`PEAK`] to the current `held()` when tracking is on. Called from every allocation.
+#[cfg(feature = "wal")]
+fn note_peak() {
+    if TRACK_PEAK.load(Ordering::Relaxed) {
+        PEAK.fetch_max(held(), Ordering::Relaxed);
+    }
+}
+
+/// Start tracking the peak of `held()`, from the current value.
+#[cfg(feature = "wal")]
+fn peak_begin() {
+    PEAK.store(held(), Ordering::Relaxed);
+    TRACK_PEAK.store(true, Ordering::Relaxed);
+}
+
+/// Stop tracking and return the highest `held()` seen since [`peak_begin`].
+#[cfg(feature = "wal")]
+fn peak_end() -> usize {
+    TRACK_PEAK.store(false, Ordering::Relaxed);
+    PEAK.load(Ordering::Relaxed)
 }
 
 // ── The workload ────────────────────────────────────────────────────
@@ -249,6 +320,504 @@ fn per(bytes: usize, count: usize) -> f64 {
     f64::from(u32::try_from(tenths).unwrap_or(u32::MAX)) / 10.0
 }
 
+/// `bytes` as megabytes (1,000,000 bytes), rounded to a hundredth, for the whole-database and file
+/// counts, which are far too large to read per entity.
+#[cfg(feature = "wal")]
+fn mb(bytes: usize) -> f64 {
+    let hundredths = (bytes + 5_000) / 10_000;
+    f64::from(u32::try_from(hundredths).unwrap_or(u32::MAX)) / 100.0
+}
+
+// ── File size and whole-database RAM across a lifecycle (#709) ───────
+//
+// A file-backed database for each model (LPG with many edge types; RDF with `triple-store`; a
+// vector workload with `vector-index`, once without indexes and once with a vector and a text
+// index), measured whole, not per entity:
+//
+// - **RAM**: the bytes the process holds (heap only; a memory-mapped file-backed page does not pass
+//   the global allocator, so `allocated after reopen` is the heap a reopened database keeps, not its
+//   mapped pages) and what `memory_usage()` reports, after the load and after a reopen that reads
+//   the data back.
+// - **Disk**: the `.grafeo` file's own bytes after the first checkpoint, the highest and the last
+//   over 40 small changes that each end in a checkpoint (new rows, and property updates spread over
+//   the whole table, as a running server makes), after a `save()` copy (the dense baseline the
+//   limits are ratios to), after `compact()`, and after a close that wrote.
+// - **Checkpoint**: the bytes the last small checkpoint wrote, reused and moved (`CheckpointStats`).
+// - **Vector only**: the peak heap held while an index is rebuilt, against the steady index bytes:
+//   #709 asks whether a rebuild holds the old and the new index at once (peak extra near the index
+//   bytes = yes, near zero = no).
+//
+// Checkpoints are explicit (the config turns off the size and interval triggers), the vector build
+// is single-threaded with a fixed seed, so every gated count is the same on each run. The one
+// exception, the vector index rebuild's peak, is reported but not gated (see `is_gated`). All in
+// megabytes.
+#[cfg(feature = "wal")]
+mod file_regression {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use grafeo_common::types::{NodeId, Value};
+    use grafeo_engine::{Config, GrafeoDB};
+
+    use super::{held, mb, measure};
+
+    const LPG_NODES: usize = 20_000;
+    const LPG_EDGES_PER_NODE: usize = 3;
+    /// Edge types spread over the edges (#709 has about 3,000), to see per-type growth.
+    const EDGE_TYPES: usize = 3_000;
+    /// Small changes in the series, each ending in a checkpoint.
+    const SERIES_STEPS: usize = 40;
+    /// New nodes added per step.
+    const SERIES_NEW_NODES: usize = 5;
+    /// Property updates spread over the whole table per step (they rewrite many row groups).
+    const SERIES_SPREAD_SETS: usize = 50;
+    #[cfg(feature = "vector-index")]
+    const VEC_NODES: usize = 4_000;
+    #[cfg(feature = "vector-index")]
+    const VEC_DIM: usize = 384;
+
+    /// A fresh, empty directory under the system temp dir for one workload's files.
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("grafeo-mpe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create a temp dir");
+        dir
+    }
+
+    /// The file's bytes, or 0 if it is not there.
+    fn file_len(path: &Path) -> usize {
+        std::fs::metadata(path).map_or(0, |meta| usize::try_from(meta.len()).unwrap_or(usize::MAX))
+    }
+
+    /// A persistent database whose checkpoints only run when `wal_checkpoint()` is called, so the
+    /// counts do not depend on timing: the size trigger off, the interval far beyond any run.
+    fn config(path: &Path) -> Config {
+        Config::persistent(path)
+            .without_checkpoint_wal_size()
+            .with_checkpoint_interval(Duration::from_secs(1_000_000_000))
+    }
+
+    /// The bytes the last checkpoint wrote, reused and moved, read right after it (the next one
+    /// replaces them). Empty if no file manager or no checkpoint yet.
+    fn push_last_checkpoint(prefix: &str, db: &GrafeoDB, out: &mut Vec<(String, f64)>) {
+        if let Some(stats) = db.file_manager().and_then(|fm| fm.last_checkpoint_stats()) {
+            let bytes = |value: u64| mb(usize::try_from(value).unwrap_or(usize::MAX));
+            out.push((
+                format!("{prefix} last checkpoint written"),
+                bytes(stats.bytes_written),
+            ));
+            out.push((
+                format!("{prefix} last checkpoint reused"),
+                bytes(stats.bytes_reused),
+            ));
+            out.push((
+                format!("{prefix} last checkpoint moved"),
+                bytes(stats.bytes_moved),
+            ));
+        }
+    }
+
+    /// Reads every node and edge back, to fault the data a reopen loads lazily: the nodes, and the
+    /// edges with their adjacency and 3,000 types, which are the heart of #709's regrowth.
+    fn read_graph(db: &GrafeoDB) {
+        let mut seen = 0usize;
+        for node in db.iter_nodes().expect("iterate the nodes") {
+            std::hint::black_box(&node);
+            seen += 1;
+        }
+        for edge in db.iter_edges().expect("iterate the edges") {
+            std::hint::black_box(&edge);
+            seen += 1;
+        }
+        std::hint::black_box(seen);
+    }
+
+    /// Sets a scalar property on `count` nodes spread evenly over the table, shifting each step, so
+    /// the updates rewrite many row groups rather than only the last.
+    fn spread_set(db: &GrafeoDB, ids: &[NodeId], key: &str, step: usize) {
+        let len = ids.len();
+        if len == 0 {
+            return;
+        }
+        for j in 0..SERIES_SPREAD_SETS {
+            let pos = (j * len / SERIES_SPREAD_SETS + step) % len;
+            let value = i64::try_from(step * 101 + j).expect("fits an i64");
+            db.set_node_property(ids[pos], key, Value::Int64(value))
+                .expect("set a spread property");
+        }
+    }
+
+    /// The peak heap held during a full backup, beside the index rebuild peak: #709 asks whether a
+    /// backup gathers the whole database at once (a later change batches it). Measured on the database
+    /// after the series.
+    fn backup_peak(prefix: &str, db: &GrafeoDB, dir: &Path, out: &mut Vec<(String, f64)>) {
+        let before = held();
+        super::peak_begin();
+        let segment = db.backup_full(&dir.join("backup")).expect("a full backup");
+        let peak = super::peak_end();
+        std::hint::black_box(&segment);
+        out.push((
+            format!("{prefix} backup peak extra"),
+            mb(peak.saturating_sub(before)),
+        ));
+    }
+
+    /// The tail shared by every model: the `save()` baseline, `compact()`, a write then a close,
+    /// and a reopen that reads the data. `db` is positioned after the series.
+    fn finish(
+        prefix: &str,
+        dir: &Path,
+        mut db: GrafeoDB,
+        small_write: impl Fn(&GrafeoDB),
+        read_all: impl Fn(&GrafeoDB),
+        mut out: Vec<(String, f64)>,
+    ) -> Vec<(String, f64)> {
+        let path = dir.join("db.grafeo");
+        let copy = dir.join("copy.grafeo");
+        db.save(&copy).expect("save a dense copy");
+        out.push((format!("{prefix} save copy"), mb(file_len(&copy))));
+        db.compact().expect("compact");
+        out.push((format!("{prefix} file after compact"), mb(file_len(&path))));
+        // A write, so the close has something to pack.
+        small_write(&db);
+        db.close().expect("close");
+        out.push((format!("{prefix} file after close"), mb(file_len(&path))));
+        drop(db);
+
+        let base = held();
+        let reopened = GrafeoDB::open(&path).expect("reopen");
+        read_all(&reopened);
+        let after = measure(&reopened);
+        out.push((
+            format!("{prefix} allocated after reopen"),
+            mb(after.held.saturating_sub(base)),
+        ));
+        out.push((
+            format!("{prefix} reported after reopen"),
+            mb(after.usage.total_bytes),
+        ));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+        out
+    }
+
+    /// The LPG workload: 20,000 nodes of three integer properties, 60,000 edges over 3,000 types,
+    /// then the series of new nodes and spread updates.
+    fn lpg() -> Vec<(String, f64)> {
+        let dir = fresh_dir("lpg");
+        let path = dir.join("db.grafeo");
+        let base = held();
+        let db = GrafeoDB::with_config(config(&path)).expect("open an LPG database");
+        let mut ids: Vec<NodeId> = Vec::with_capacity(LPG_NODES);
+        for i in 0..LPG_NODES {
+            let id = db.create_node(&["Person"]).expect("create a node");
+            let value = i64::try_from(i).expect("fits an i64");
+            db.set_node_property(id, "id", Value::Int64(value))
+                .expect("set id");
+            db.set_node_property(id, "age", Value::Int64(value % 90))
+                .expect("set age");
+            db.set_node_property(id, "score", Value::Int64((value * 31) % 1000))
+                .expect("set score");
+            ids.push(id);
+        }
+        let mut edge = 0usize;
+        for i in 0..LPG_NODES {
+            for k in 0..LPG_EDGES_PER_NODE {
+                let target = (i * 7 + k * 13 + 1) % LPG_NODES;
+                db.create_edge(ids[i], ids[target], &format!("T{}", edge % EDGE_TYPES))
+                    .expect("create an edge");
+                edge += 1;
+            }
+        }
+        let mut out = Vec::new();
+        let loaded = measure(&db);
+        out.push((
+            "lpg allocated after load".to_string(),
+            mb(loaded.held.saturating_sub(base)),
+        ));
+        out.push((
+            "lpg reported after load".to_string(),
+            mb(loaded.usage.total_bytes),
+        ));
+        db.wal_checkpoint().expect("the first checkpoint");
+        out.push((
+            "lpg file after first checkpoint".to_string(),
+            mb(file_len(&path)),
+        ));
+        let mut high = 0usize;
+        for step in 0..SERIES_STEPS {
+            for n in 0..SERIES_NEW_NODES {
+                let id = db.create_node(&["Person"]).expect("create a node");
+                let value = i64::try_from(LPG_NODES + step * SERIES_NEW_NODES + n).expect("fits");
+                db.set_node_property(id, "id", Value::Int64(value))
+                    .expect("set id");
+                let target = ids[(step * SERIES_NEW_NODES + n) % ids.len()];
+                db.create_edge(id, target, &format!("T{}", edge % EDGE_TYPES))
+                    .expect("edge");
+                edge += 1;
+                ids.push(id);
+            }
+            spread_set(&db, &ids, "score", step);
+            db.wal_checkpoint().expect("a series checkpoint");
+            high = high.max(file_len(&path));
+        }
+        out.push(("lpg file high in series".to_string(), mb(high)));
+        out.push(("lpg file after series".to_string(), mb(file_len(&path))));
+        push_last_checkpoint("lpg", &db, &mut out);
+        backup_peak("lpg", &db, &dir, &mut out);
+        finish(
+            "lpg",
+            &dir,
+            db,
+            |db| {
+                db.create_node(&["Person"]).expect("a closing write");
+            },
+            read_graph,
+            out,
+        )
+    }
+
+    /// A deterministic 384-value vector for node `i`, with no allocator-visible randomness. The base
+    /// pattern repeats every 1,000 nodes, so the first component encodes `i` to make every vector
+    /// distinct (a repeated vector would flatter the index-size rows). `i` stays well under 2^24, so
+    /// the `f32` is exact.
+    #[cfg(feature = "vector-index")]
+    fn vector_for(i: usize) -> std::sync::Arc<[f32]> {
+        let mut values: Vec<f32> = (0..VEC_DIM)
+            .map(|j| {
+                let n = u16::try_from((i * 31 + j * 7) % 1000).expect("under 1000");
+                f32::from(n) / 1000.0
+            })
+            .collect();
+        values[0] = f32::from(u16::try_from(i).expect("node index under 65536")) / 1_000_000.0;
+        values.into()
+    }
+
+    /// The vector workload: 4,000 nodes of a 384-value vector, run once with no indexes and once
+    /// with a vector and a text index (their limits differ). With indexes it also reports the peak
+    /// held during a rebuild and the steady index bytes.
+    #[cfg(feature = "vector-index")]
+    fn vectors(with_indexes: bool) -> Vec<(String, f64)> {
+        let prefix = if with_indexes { "vector+idx" } else { "vector" };
+        let dir = fresh_dir(if with_indexes { "vecidx" } else { "vec" });
+        let path = dir.join("db.grafeo");
+        let base = held();
+        let db = GrafeoDB::with_config(config(&path)).expect("open a vector database");
+        let mut ids: Vec<NodeId> = Vec::with_capacity(VEC_NODES);
+        for i in 0..VEC_NODES {
+            let id = db.create_node(&["Doc"]).expect("create a node");
+            db.set_node_property(id, "embedding", Value::Vector(vector_for(i)))
+                .expect("set vector");
+            if with_indexes {
+                db.set_node_property(
+                    id,
+                    "text",
+                    Value::String(format!("doc {i} topic {}", i % 50).into()),
+                )
+                .expect("set text");
+            }
+            ids.push(id);
+        }
+        let mut out = Vec::new();
+        if with_indexes {
+            db.create_vector_index("Doc", "embedding", Some(VEC_DIM), None, None, None, None)
+                .expect("create the vector index");
+            #[cfg(feature = "text-index")]
+            db.create_text_index("Doc", "text")
+                .expect("create the text index");
+            let before = held();
+            super::peak_begin();
+            db.rebuild_vector_index("Doc", "embedding")
+                .expect("rebuild the vector index");
+            let peak = super::peak_end();
+            out.push((
+                format!("{prefix} rebuild peak extra"),
+                mb(peak.saturating_sub(before)),
+            ));
+            #[cfg(feature = "text-index")]
+            {
+                let before = held();
+                super::peak_begin();
+                db.rebuild_text_index("Doc", "text")
+                    .expect("rebuild the text index");
+                let peak = super::peak_end();
+                out.push((
+                    format!("{prefix} text rebuild peak extra"),
+                    mb(peak.saturating_sub(before)),
+                ));
+            }
+            let usage = db.memory_usage();
+            if let Some(index) = usage.indexes.vector_indexes.first() {
+                out.push((format!("{prefix} vector index bytes"), mb(index.bytes)));
+            }
+            #[cfg(feature = "text-index")]
+            if let Some(index) = usage.indexes.text_indexes.first() {
+                out.push((format!("{prefix} text index bytes"), mb(index.bytes)));
+            }
+        }
+        let loaded = measure(&db);
+        out.push((
+            format!("{prefix} allocated after load"),
+            mb(loaded.held.saturating_sub(base)),
+        ));
+        out.push((
+            format!("{prefix} reported after load"),
+            mb(loaded.usage.total_bytes),
+        ));
+        db.wal_checkpoint().expect("the first checkpoint");
+        out.push((
+            format!("{prefix} file after first checkpoint"),
+            mb(file_len(&path)),
+        ));
+        let mut high = 0usize;
+        for step in 0..SERIES_STEPS {
+            for n in 0..SERIES_NEW_NODES {
+                let i = VEC_NODES + step * SERIES_NEW_NODES + n;
+                let id = db.create_node(&["Doc"]).expect("create a node");
+                db.set_node_property(id, "embedding", Value::Vector(vector_for(i)))
+                    .expect("set vector");
+                if with_indexes {
+                    db.set_node_property(id, "text", Value::String(format!("doc {i}").into()))
+                        .expect("set text");
+                }
+                ids.push(id);
+            }
+            spread_set(&db, &ids, "tag", step);
+            db.wal_checkpoint().expect("a series checkpoint");
+            high = high.max(file_len(&path));
+        }
+        out.push((format!("{prefix} file high in series"), mb(high)));
+        out.push((format!("{prefix} file after series"), mb(file_len(&path))));
+        push_last_checkpoint(prefix, &db, &mut out);
+        backup_peak(prefix, &db, &dir, &mut out);
+        finish(
+            prefix,
+            &dir,
+            db,
+            |db| {
+                let id = db.create_node(&["Doc"]).expect("a closing write");
+                db.set_node_property(id, "embedding", Value::Vector(vector_for(0)))
+                    .expect("set vector");
+            },
+            |db| {
+                read_graph(db);
+                // With indexes, run one search of each so the reopen faults the index pages too;
+                // #709 is about memory with the indexes in use, also for an index restored from the file.
+                if with_indexes {
+                    let query = vector_for(0);
+                    let hits = db
+                        .vector_search("Doc", "embedding", &query, 10, None, None)
+                        .expect("a vector search after reopen");
+                    std::hint::black_box(hits);
+                    #[cfg(feature = "text-index")]
+                    {
+                        let hits = db
+                            .text_search("Doc", "text", "topic", 10, None)
+                            .expect("a text search after reopen");
+                        std::hint::black_box(hits);
+                    }
+                }
+            },
+            out,
+        )
+    }
+
+    /// Five fresh triples for a series step.
+    #[cfg(feature = "triple-store")]
+    fn rdf_step_text(step: usize) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for n in 0..SERIES_NEW_NODES {
+            let subject = super::TRIPLES + step * SERIES_NEW_NODES + n;
+            let _ = writeln!(
+                text,
+                "<http://ex.org/n{subject}> <http://ex.org/p0> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+                subject % 1000
+            );
+        }
+        text
+    }
+
+    /// The RDF workload: the issue's 100,000 N-Triples, then a series of small triple batches. RDF
+    /// has no node to set a property on, so its series only adds.
+    #[cfg(feature = "triple-store")]
+    fn rdf() -> Vec<(String, f64)> {
+        let dir = fresh_dir("rdf");
+        let path = dir.join("db.grafeo");
+        let base = held();
+        let db = GrafeoDB::with_config(config(&path)).expect("open an RDF database");
+        db.load_rdf_text(
+            &super::triples_text(),
+            grafeo_engine::RdfFormat::NTriples,
+            None,
+        )
+        .expect("load the triples");
+        let mut out = Vec::new();
+        let loaded = measure(&db);
+        out.push((
+            "rdf allocated after load".to_string(),
+            mb(loaded.held.saturating_sub(base)),
+        ));
+        out.push((
+            "rdf reported after load".to_string(),
+            mb(loaded.usage.total_bytes),
+        ));
+        db.wal_checkpoint().expect("the first checkpoint");
+        out.push((
+            "rdf file after first checkpoint".to_string(),
+            mb(file_len(&path)),
+        ));
+        let mut high = 0usize;
+        for step in 0..SERIES_STEPS {
+            db.load_rdf_text(
+                &rdf_step_text(step),
+                grafeo_engine::RdfFormat::NTriples,
+                None,
+            )
+            .expect("load a step");
+            db.wal_checkpoint().expect("a series checkpoint");
+            high = high.max(file_len(&path));
+        }
+        out.push(("rdf file high in series".to_string(), mb(high)));
+        out.push(("rdf file after series".to_string(), mb(file_len(&path))));
+        push_last_checkpoint("rdf", &db, &mut out);
+        finish(
+            "rdf",
+            &dir,
+            db,
+            |db| {
+                db.load_rdf_text(
+                    "<http://ex.org/z> <http://ex.org/p0> <http://ex.org/y> .\n",
+                    grafeo_engine::RdfFormat::NTriples,
+                    None,
+                )
+                .expect("a closing write");
+            },
+            // The RDF store loads fully on open (reopen 58.3 MB against 60.4 after the load), so
+            // there is nothing extra to fault; the empty reader is deliberate.
+            |_| {},
+            out,
+        )
+    }
+
+    /// Every file and whole-database count the build's features can measure.
+    pub(super) fn counts() -> Vec<(String, f64)> {
+        #[cfg_attr(
+            not(any(feature = "vector-index", feature = "triple-store")),
+            expect(unused_mut, reason = "only vectors or RDF extend the list")
+        )]
+        let mut out = lpg();
+        #[cfg(feature = "vector-index")]
+        {
+            out.extend(vectors(false));
+            out.extend(vectors(true));
+        }
+        #[cfg(feature = "triple-store")]
+        out.extend(rdf());
+        out
+    }
+}
+
 /// The counts the bench reports, by name, each in bytes per entity.
 fn counts(phases: &[Measure; 4]) -> BTreeMap<&'static str, f64> {
     let [empty, nodes, properties, edges] = phases;
@@ -310,7 +879,18 @@ fn counts(phases: &[Measure; 4]) -> BTreeMap<&'static str, f64> {
 
 /// The unit of a count, as the table prints it.
 fn unit(name: &str) -> &'static str {
-    if name.contains("triple") || name.contains("term") {
+    // The whole-database and file counts (#709) are megabytes; they are named with one of these
+    // phrases, which no per-entity count uses, so they are told apart first.
+    if name.contains("after load")
+        || name.contains("after reopen")
+        || name.contains("file")
+        || name.contains("save copy")
+        || name.contains("checkpoint")
+        || name.contains("index bytes")
+        || name.contains("peak")
+    {
+        "MB"
+    } else if name.contains("triple") || name.contains("term") {
         "B/triple"
     } else if name.contains("property") || name.contains("properties") {
         "B/value"
@@ -337,11 +917,22 @@ fn baseline_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benches/memory_per_entity.baseline.json")
 }
 
-fn to_json(counts: &BTreeMap<&'static str, f64>) -> String {
+/// A count measured and printed, but kept out of the baseline and the 5% `--check`: it is not
+/// deterministic enough to gate. `vector+idx rebuild peak extra` is the HNSW rebuild's transient
+/// heap peak (under 1 MB); across three otherwise bit-identical runs it moved about 9% (0.71 to
+/// 0.78 MB), since the peak is the whole process's live heap and the rebuild's small window catches
+/// incidental allocations. The large backup peaks (3.5 to 18 MB) are stable to three figures and
+/// stay gated. The row still shows in the table and `--out`, as a diagnostic for the #709 patches.
+fn is_gated(name: &str) -> bool {
+    name != "vector+idx rebuild peak extra"
+}
+
+fn to_json(counts: &BTreeMap<String, f64>) -> String {
     let workload = serde_json::json!({
         "nodes": NODES,
         "edges": NODES * EDGES_PER_NODE,
         "properties per node": PROPERTIES.len(),
+        "units": "per-entity rows are bytes; file and whole-database rows (unit MB) are megabytes",
     });
     let document = serde_json::json!({ "workload": workload, "bytes per entity": counts });
     serde_json::to_string_pretty(&document).expect("the counts serialize") + "\n"
@@ -372,28 +963,33 @@ fn read_baseline() -> Result<BTreeMap<String, f64>, String> {
 /// Each count that moved more than the margin from the baseline, up or down, that the baseline
 /// lacks, and each count of the baseline the run did not measure, as a line. A drop fails too, so
 /// the baseline always holds what the store costs now: a later rise back cannot pass unseen.
-fn differences(
-    counts: &BTreeMap<&'static str, f64>,
-    baseline: &BTreeMap<String, f64>,
-) -> Vec<String> {
+fn differences(counts: &BTreeMap<String, f64>, baseline: &BTreeMap<String, f64>) -> Vec<String> {
     let mut found = Vec::new();
     for (name, &now) in counts {
-        match baseline.get(*name) {
-            None => found.push(format!("{name}: {now} B, not in the baseline")),
-            Some(&before) if (now - before).abs() >= MIN_CHANGE_BYTES => {
-                let change = if before > 0.0 {
-                    (now / before - 1.0) * 100.0
+        match baseline.get(name) {
+            None => found.push(format!("{name}: {now}, not in the baseline")),
+            Some(&before) => {
+                // The rounding floor is in the row's own unit: half a byte for a per-entity count,
+                // 0.02 MB for a file or whole-database row.
+                let floor = if unit(name) == "MB" {
+                    MIN_CHANGE_MB
                 } else {
-                    f64::INFINITY
+                    MIN_CHANGE_BYTES
                 };
-                if change.abs() > MAX_CHANGE_PERCENT {
-                    let way = if now > before { "up" } else { "down" };
-                    found.push(format!(
-                        "{name}: {now} B, {way} from {before} B ({change:+.1}%)"
-                    ));
+                if (now - before).abs() >= floor {
+                    let change = if before > 0.0 {
+                        (now / before - 1.0) * 100.0
+                    } else {
+                        f64::INFINITY
+                    };
+                    if change.abs() > MAX_CHANGE_PERCENT {
+                        let way = if now > before { "up" } else { "down" };
+                        found.push(format!(
+                            "{name}: {now}, {way} from {before} ({change:+.1}%)"
+                        ));
+                    }
                 }
             }
-            Some(_) => {}
         }
     }
     for name in baseline.keys() {
@@ -407,19 +1003,29 @@ fn differences(
 /// The comparison `--check` applies, on fixed counts: checked before every check, as a bench
 /// target runs no `#[test]`.
 fn assert_the_comparison_holds() {
-    let counts = BTreeMap::from([
+    let counts: BTreeMap<String, f64> = [
         ("risen", 110.0),
         ("dropped", 90.0),
         ("within", 102.0),
         ("rounding", 1.4),
         ("new", 1.0),
-    ]);
+        // MB rows (the name holds "file", so `unit` is MB and the floor is 0.02 MB).
+        ("file fail", 0.47),   // halved, far over 5%: fails
+        ("file within", 0.57), // +1.8%, under 5%: passes
+        ("file round", 0.11),  // +10% but 0.01 MB, under the floor: passes
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect();
     let baseline: BTreeMap<String, f64> = [
         ("risen", 100.0),
         ("dropped", 100.0),
         ("within", 100.0),
         ("rounding", 1.0),
         ("gone", 5.0),
+        ("file fail", 0.93),
+        ("file within", 0.56),
+        ("file round", 0.10),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_string(), value))
@@ -440,15 +1046,26 @@ fn assert_the_comparison_holds() {
     );
     assert_eq!(named("within:"), 0, "2% passes: {found:?}");
     assert_eq!(named("rounding:"), 0, "under half a byte passes: {found:?}");
-    assert_eq!(found.len(), 4, "{found:?}");
+    assert_eq!(named("file fail:"), 1, "an MB row over 5% fails: {found:?}");
+    assert_eq!(
+        named("file within:"),
+        0,
+        "an MB row under 5% passes: {found:?}"
+    );
+    assert_eq!(
+        named("file round:"),
+        0,
+        "an MB row under 0.02 MB passes though over 5%: {found:?}"
+    );
+    assert_eq!(found.len(), 5, "{found:?}");
 }
 
-fn table(counts: &BTreeMap<&'static str, f64>, baseline: Option<&BTreeMap<String, f64>>) -> String {
+fn table(counts: &BTreeMap<String, f64>, baseline: Option<&BTreeMap<String, f64>>) -> String {
     let mut out =
         String::from("| Count | Bytes | Baseline | Target |\n| --- | --- | --- | --- |\n");
     for (name, value) in counts {
         let before = baseline
-            .and_then(|baseline| baseline.get(*name))
+            .and_then(|baseline| baseline.get(name))
             .map_or_else(String::new, |before| format!("{before} {}", unit(name)));
         let target = match target(name) {
             "" => String::new(),
@@ -461,10 +1078,64 @@ fn table(counts: &BTreeMap<&'static str, f64>, baseline: Option<&BTreeMap<String
     out
 }
 
+/// The section-7 acceptance limits for #709, each a ratio to the model's `save()` copy: targets the
+/// 0.6.5 storage patches must reach. The baseline holds today's pre-patch values, so these are
+/// reported and only fail the run under `--check-acceptance`, never the 5% gate.
+#[cfg(feature = "wal")]
+fn acceptance(counts: &BTreeMap<String, f64>) -> Vec<(String, bool, String)> {
+    let get = |name: &str| counts.get(name).copied();
+    let mut lines = Vec::new();
+    for prefix in ["lpg", "rdf", "vector", "vector+idx"] {
+        let Some(copy) = get(&format!("{prefix} save copy")) else {
+            continue;
+        };
+        if copy <= 0.0 {
+            continue;
+        }
+        let mut check = |label: &str, value: Option<f64>, limit: f64| {
+            if let Some(value) = value {
+                lines.push((
+                    format!("{prefix} {label}"),
+                    value <= limit,
+                    format!("{value} MB <= {limit:.2} MB"),
+                ));
+            }
+        };
+        // Section 7: at most 1.10 times the copy, or at most 256 KiB (0.262144 MB) above it, since a
+        // small store packs to little less than its copy. The larger of the two is the limit.
+        check(
+            "compact <= max(1.10x copy, copy + 256 KiB)",
+            get(&format!("{prefix} file after compact")),
+            (copy * 1.10).max(copy + 0.262_144),
+        );
+        check(
+            "close <= 1.35x copy",
+            get(&format!("{prefix} file after close")),
+            copy * 1.35,
+        );
+        // The copy, plus the bytes the last checkpoint wrote, plus a quarter of the copy; the 4,000
+        // vector case without indexes is held to 1.35 times the copy instead.
+        let limit = if prefix == "vector" {
+            copy * 1.35
+        } else {
+            get(&format!("{prefix} last checkpoint written"))
+                .map_or(copy * 1.35, |written| copy * 1.25 + written)
+        };
+        check(
+            "series high within limit",
+            get(&format!("{prefix} file high in series")),
+            limit,
+        );
+    }
+    lines
+}
+
 fn main() {
     // `cargo bench` passes `--bench`; the bench's own flags follow `--`.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args.iter().any(|arg| arg == "--check");
+    #[cfg(feature = "wal")]
+    let check_acceptance = args.iter().any(|arg| arg == "--check-acceptance");
     let update = args.iter().any(|arg| arg == "--update-baseline");
     let out = args
         .iter()
@@ -473,21 +1144,49 @@ fn main() {
         .map(PathBuf::from);
 
     #[cfg_attr(
-        not(feature = "triple-store"),
-        expect(unused_mut, reason = "only RDF adds counts")
+        not(any(feature = "wal", feature = "triple-store")),
+        expect(unused_mut, reason = "only file or RDF counts extend it")
     )]
-    let mut counts = counts(&run());
+    let mut counts: BTreeMap<String, f64> = counts(&run())
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
     #[cfg(feature = "triple-store")]
-    counts.extend(rdf_counts(&run_rdf()));
-    // A build without RDF measures no triples: the baseline's RDF counts are not its to check.
+    counts.extend(
+        rdf_counts(&run_rdf())
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value)),
+    );
+    #[cfg(feature = "wal")]
+    counts.extend(file_regression::counts());
+
+    // A build measures only the counts its features produce. Drop the baseline's others so
+    // `--check` on a lesser build does not flag them as gone; CI builds the full set.
     #[cfg_attr(
-        feature = "triple-store",
-        expect(unused_mut, reason = "only a build without RDF drops counts")
+        all(
+            feature = "triple-store",
+            feature = "wal",
+            feature = "vector-index",
+            feature = "text-index"
+        ),
+        expect(unused_mut, reason = "only a lesser build drops baseline counts")
     )]
     let mut baseline = read_baseline();
     #[cfg(not(feature = "triple-store"))]
     if let Ok(baseline) = baseline.as_mut() {
-        baseline.retain(|name, _| unit(name) != "B/triple");
+        baseline.retain(|name, _| unit(name) != "B/triple" && !name.starts_with("rdf"));
+    }
+    #[cfg(not(feature = "wal"))]
+    if let Ok(baseline) = baseline.as_mut() {
+        baseline.retain(|name, _| unit(name) != "MB");
+    }
+    #[cfg(not(feature = "vector-index"))]
+    if let Ok(baseline) = baseline.as_mut() {
+        baseline.retain(|name, _| !name.starts_with("vector"));
+    }
+    #[cfg(not(feature = "text-index"))]
+    if let Ok(baseline) = baseline.as_mut() {
+        baseline.retain(|name, _| !name.contains("text "));
     }
     let table = table(&counts, baseline.as_ref().ok());
     println!(
@@ -506,14 +1205,65 @@ fn main() {
             eprintln!("could not write the step summary {summary}: {error}");
         }
     }
+    #[cfg(feature = "wal")]
+    {
+        let lines = acceptance(&counts);
+        if !lines.is_empty() {
+            let header = "Acceptance for #709 (ratios to the save() copy; targets the storage \
+                          patches must reach, not the 5% gate):";
+            println!("\n{header}");
+            for (name, pass, detail) in &lines {
+                println!(
+                    "  [{}] {name}: {detail}",
+                    if *pass { "PASS" } else { "FAIL" }
+                );
+            }
+            if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
+                use std::fmt::Write as _;
+                let mut text = format!("\n### {header}\n\n");
+                for (name, pass, detail) in &lines {
+                    let mark = if *pass { "PASS" } else { "FAIL" };
+                    let _ = writeln!(text, "- **{mark}** {name}: {detail}");
+                }
+                if let Err(error) = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&summary)
+                    .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+                {
+                    eprintln!("could not write the step summary {summary}: {error}");
+                }
+            }
+            if check_acceptance && lines.iter().any(|(_, pass, _)| !pass) {
+                eprintln!(
+                    "An acceptance limit is not met. Expected until the 0.6.5 storage patches \
+                     land; this flag is not wired into CI yet."
+                );
+                std::process::exit(3);
+            }
+        }
+    }
+    // The full counts go to the table and `--out`; the baseline and the check see only the gated
+    // ones, so a non-deterministic row is reported without flaking CI.
+    let gated: BTreeMap<String, f64> = counts
+        .iter()
+        .filter(|(name, _)| is_gated(name))
+        .map(|(name, value)| (name.clone(), *value))
+        .collect();
     let json = to_json(&counts);
     if let Some(out) = out {
         std::fs::write(&out, &json).unwrap_or_else(|error| panic!("{}: {error}", out.display()));
     }
     if update {
         let path = baseline_path();
-        std::fs::write(&path, &json).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        println!("Baseline written to {}", path.display());
+        let baseline_json = to_json(&gated);
+        std::fs::write(&path, &baseline_json)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        println!(
+            "Baseline written to {} (from this build's rows; write it with {CI_FEATURES} so it \
+             holds the file and whole-database rows).",
+            path.display()
+        );
     }
     if check {
         let baseline = baseline.unwrap_or_else(|error| {
@@ -521,12 +1271,13 @@ fn main() {
             std::process::exit(2)
         });
         assert_the_comparison_holds();
-        let differences = differences(&counts, &baseline);
+        let differences = differences(&gated, &baseline);
         if !differences.is_empty() {
             eprintln!(
                 "Memory per entity moved more than {MAX_CHANGE_PERCENT}% from the baseline:\n  {}\n\
                  For a change that is intended (a drop too), run with --update-baseline and commit \
-                 the baseline.",
+                 the baseline. Use the full feature set so every row is measured: \
+                 cargo bench -p grafeo-engine {CI_FEATURES} --bench memory_per_entity -- --check.",
                 differences.join("\n  ")
             );
             std::process::exit(1);

@@ -310,6 +310,7 @@ mod metrics_integration;
 mod migration_image_check;
 mod mixed_kind_columns;
 mod mmr_search;
+mod moved_read_write_class;
 mod multi_label_scan_order;
 mod mutation_planning;
 mod mvcc_integration;

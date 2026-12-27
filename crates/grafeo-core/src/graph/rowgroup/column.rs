@@ -90,6 +90,18 @@ impl Data {
         true
     }
 
+    /// Whether [`put`](Self::put) takes `value` as it is typed.
+    fn takes(&self, value: &Value) -> bool {
+        matches!(
+            (self, value),
+            (Self::Int64(_), Value::Int64(_))
+                | (Self::Float64(_), Value::Float64(_))
+                | (Self::Bool(_), Value::Bool(_))
+                | (Self::String(_), Value::String(_))
+                | (Self::Values(_), _)
+        )
+    }
+
     /// The value at `row`, which the column holds.
     fn get(&self, row: usize) -> Value {
         match self {
@@ -458,6 +470,34 @@ impl Bound {
                 max: max.filter(|&witness| witness != row),
             },
             Self::Empty | Self::Any => self,
+        }
+    }
+
+    /// `self` over `data` with `value` covered too, which only a kept version
+    /// holds: no row names it, so a side it lies beyond, or does not order
+    /// against, goes stale, and both do for one of another type than `data`
+    /// (see [`HotRows::may_keep_another_type`]).
+    fn covering_kept(self, data: &Data, value: &Value) -> Self {
+        use std::cmp::Ordering;
+
+        let side = |witness: Option<usize>, beyond: Ordering| {
+            witness.filter(|&row| {
+                data.takes(value)
+                    && data
+                        .with_value(row, |live| super::read::compare_for_range(value, live))
+                        .is_some_and(|order| order != beyond)
+            })
+        };
+        match self {
+            Self::Any => self,
+            Self::Empty => Self::Range {
+                min: None,
+                max: None,
+            },
+            Self::Range { min, max } => Self::Range {
+                min: side(min, Ordering::Less),
+                max: side(max, Ordering::Greater),
+            },
         }
     }
 }
@@ -1250,6 +1290,21 @@ impl<'a> HotRows<'a> {
     /// The newest value at `row`, if it has one.
     pub(super) fn get(&self, row: usize) -> Option<Value> {
         self.0.get(row)
+    }
+
+    /// Whether a version a reader may see may hold a value of another type than the column's
+    /// values. A column takes another type only once every row's value was taken out, which leaves
+    /// no side of its bound live, as a load of such a version does.
+    pub(super) fn may_keep_another_type(&self) -> bool {
+        !self.0.updates.is_empty()
+            && matches!(
+                self.0.bound,
+                Bound::Any
+                    | Bound::Range {
+                        min: None,
+                        max: None
+                    }
+            )
     }
 
     /// Whether a value the column held in any version a reader may see may equal one of `sorted`,
@@ -3661,7 +3716,8 @@ impl Columns {
     /// Restores the update chains of key `key` a load reads from a file's
     /// history (see [`Updates::load`]), thawing its column: a column with
     /// chains is hot (Q9). A key with no value left in the rows (every row
-    /// had it removed last) gets an empty column to hold them.
+    /// had it removed last) gets an empty column to hold them. The bound,
+    /// so far of the live values, comes to cover the kept ones.
     pub(super) fn load_kept(
         &mut self,
         key: u32,
@@ -3673,6 +3729,12 @@ impl Columns {
         let (hot, before) = column
             .hot_counted()
             .map_err(|chunk| missing(table, group, key, chunk))?;
+        hot.bound = kept
+            .iter()
+            .filter_map(|(_, _, value)| value.as_ref())
+            .fold(hot.bound, |bound, value| {
+                bound.covering_kept(&hot.data, value)
+            });
         hot.updates.load(kept);
         self.counted.moved(before, counts_of_hot(hot));
         Ok(())

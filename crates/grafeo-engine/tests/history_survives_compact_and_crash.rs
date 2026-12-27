@@ -1,10 +1,10 @@
 //! History kept forever survives `compact()` and a crash before `close()` (#712).
 //!
 //! A child process writes values with history kept forever, overwrites one and deletes a
-//! node, runs `compact()`, and exits with the database still open, so no clean close runs.
-//! The parent checks the WAL is still there, reopens the file and reads at the epoch before
-//! the overwrite and the delete: the old value and the deleted node are there, as after a
-//! clean close (the control).
+//! node, runs `compact()`, overwrites the value again, and exits with the database still open,
+//! so no clean close runs. The parent checks the WAL is still there, reopens the file and
+//! reads at the epoch before the overwrites and the delete: the old value, also by a filter,
+//! and the deleted node are there, as after a clean close (the control).
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main history_survives_compact_and_crash::
@@ -70,6 +70,9 @@ fn history_compact_child() {
     // `compact()` takes `&mut self`.
     let mut db = db;
     db.compact().unwrap();
+    // In the WAL alone when the child crashes.
+    db.set_node_property(kept, "name", Value::from("Zwolle"))
+        .unwrap();
     println!(
         "WRITTEN {} {} {}",
         kept.as_u64(),
@@ -119,9 +122,19 @@ fn assert_history(path: &Path, written: &Written, end: &str) {
     assert_eq!(
         db.get_node_property_at_epoch(written.kept, "name", db.current_epoch())
             .unwrap(),
-        Some(Value::from("Haarlem")),
+        Some(Value::from("Zwolle")),
         "{end}: the latest value"
     );
+    for (name, before, now) in [("Amsterdam", 1, 0), ("Utrecht", 1, 0), ("Zwolle", 0, 1)] {
+        let query = format!("MATCH (c:City) WHERE c.name = '{name}' RETURN count(*)");
+        for (epoch, cities) in [(written.before, before), (db.current_epoch(), now)] {
+            assert_eq!(
+                db.execute_at_epoch(&query, epoch).unwrap().rows()[0][0],
+                Value::Int64(cities),
+                "{end}: {query} at {epoch:?}"
+            );
+        }
+    }
     assert_eq!(
         db.get_node_property_at_epoch(written.kept, "name", written.before)
             .unwrap(),

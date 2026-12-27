@@ -440,6 +440,10 @@ impl Targets {
 
     /// Whether a hot column may hold a value it finds, by the bounds of what the column held.
     fn may_be_in(&self, hot: &HotRows<'_>) -> bool {
+        // The tests below look for keys of the values' type alone.
+        if hot.may_keep_another_type() {
+            return true;
+        }
         match hot.values() {
             HotValues::Int64(_) => hot.might_hold_an_integer_of(&self.forms().integers),
             HotValues::Float64(_) => self

@@ -63,9 +63,15 @@ pub fn translate(
     };
 
     let statement = sql_pgq::parse_with(actual_query, limits)?;
-    let translator = SqlPgqTranslator::new(actual_query);
-    let plan = translator.translate_statement(&statement)?;
-    let mut plan = crate::query::limits::check_plan_depth(plan)?;
+    let mut translator = SqlPgqTranslator::new(actual_query);
+    let mut translated = translator.translate_statement(&statement);
+    // As for GQL: the name a condition was refused for may be one of the rows around it
+    if translated.is_err() && translator.graph.refused_a_name() {
+        translator = SqlPgqTranslator::new(actual_query);
+        translator.graph.keep_row_names();
+        translated = translator.translate_statement(&statement);
+    }
+    let mut plan = crate::query::limits::check_plan_depth(translated?)?;
     if translator.graph.makes_lists() {
         crate::query::group_variables::check(&plan.root, true)?;
     }

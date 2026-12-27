@@ -2562,6 +2562,140 @@ fn a_condition_does_not_read_a_node_only_its_own_match_binds_later() {
     assert_eq!(rows(&db, "gql", "MATCH (n) RETURN n.k").len(), 4);
 }
 
+/// The key of each node of the ring and how many matches `pattern` has with it as `d`, its
+/// condition true for the keys in `holds` alone.
+fn matches_per_node(db: &GrafeoDB, pattern: &str, holds: &[i64]) -> Vec<Vec<Value>> {
+    (1..=4)
+        .map(|k| {
+            let holds = if holds.contains(&k) { "1 = 1" } else { "1 = 2" };
+            let pattern = pattern.replace('@', holds);
+            let query = format!("MATCH (d:N {{k: {k}}}) MATCH {pattern} RETURN count(*) AS n");
+            vec![Value::Int64(k), rows(db, "gql", &query)[0][0].clone()]
+        })
+        .collect()
+}
+
+/// The same without a subquery: the clause's own rows bind the node, or the subquery stands in
+/// the WHERE of another element of the MATCH that binds it.
+#[test]
+fn a_clause_reads_the_node_of_its_rows_that_its_pattern_names_later() {
+    let db = ring();
+    for pattern in NAMED_AFTER_THE_PART {
+        for (condition, holds) in [("d.k = 2", [2].as_slice()), ("d.k <> 3", &[1, 2, 4])] {
+            let expected = matches_per_node(&db, pattern, holds);
+            let matched: Vec<Vec<Value>> = (expected.iter())
+                .filter(|row| row[1] != Value::Int64(0))
+                .cloned()
+                .collect();
+            let found: Vec<Vec<Value>> = matched.iter().map(|row| row[..1].to_vec()).collect();
+            let body = format!("MATCH {}", pattern.replace('@', condition));
+            for (query, expected) in [
+                (format!("MATCH (d:N) {body} RETURN d.k, count(*)"), &matched),
+                (
+                    format!("MATCH (d:N) WITH d {body} RETURN d.k, count(*)"),
+                    &matched,
+                ),
+                (
+                    format!("MATCH (d:N) RETURN d NEXT {body} RETURN d.k, count(*)"),
+                    &matched,
+                ),
+                (
+                    format!("MATCH (d:N) CALL {{ {body} RETURN count(*) AS n }} RETURN d.k, n"),
+                    &expected,
+                ),
+                (
+                    format!("MATCH (q {{k: 1}} WHERE EXISTS {{ {body} }}), (d:N) RETURN d.k"),
+                    &found,
+                ),
+                (
+                    format!("MATCH (d:N), (q {{k: 1}} WHERE EXISTS {{ {body} }}) RETURN d.k"),
+                    &found,
+                ),
+            ] {
+                assert_eq!(&rows(&db, "gql", &query), expected, "`{query}`");
+            }
+        }
+    }
+}
+
+/// SQL/PGQ takes its patterns from GQL, so the same holds for a subquery in the WHERE of an
+/// element and for an OPTIONAL MATCH of a GRAPH_TABLE.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_condition_in_a_graph_table_reads_the_node_its_pattern_names_later() {
+    let db = ring();
+    for pattern in NAMED_AFTER_THE_PART {
+        for (condition, holds) in [("d.k = 2", [2].as_slice()), ("d.k <> 3", &[1, 2, 4])] {
+            let expected = matches_per_node(&db, pattern, holds);
+            let keys = |matched: bool| -> Vec<Vec<Value>> {
+                (expected.iter())
+                    .filter(|row| (row[1] != Value::Int64(0)) == matched)
+                    .map(|row| row[..1].to_vec())
+                    .collect()
+            };
+            let (found, missing) = (keys(true), keys(false));
+            let twice: Vec<Vec<Value>> = (found.iter())
+                .flat_map(|row| [row.clone(), row.clone()])
+                .collect();
+            let body = format!("MATCH {}", pattern.replace('@', condition));
+            let nodes = |test: &str| {
+                format!("SELECT k FROM GRAPH_TABLE (MATCH (d:N WHERE {test}) COLUMNS (d.k AS k))")
+            };
+            let exists = format!("EXISTS {{ {body} }}");
+            for (query, expected) in [
+                (nodes(&exists), &found),
+                (nodes(&format!("NOT {exists}")), &missing),
+                (nodes(&format!("COUNT {{ {body} }} > 0")), &found),
+                (nodes(&format!("COUNT {{ {body} }} = 0")), &missing),
+                (
+                    nodes(&format!("VALUE {{ {body} RETURN count(*) }} = 0")),
+                    &missing,
+                ),
+                (
+                    // The row's `d` two levels up
+                    nodes(&format!("EXISTS {{ MATCH (q {{k: 1}} WHERE {exists}) }}")),
+                    &found,
+                ),
+                (
+                    format!("{} UNION ALL {}", nodes(&exists), nodes(&exists)),
+                    &twice,
+                ),
+                (
+                    format!(
+                        "SELECT k, COUNT(c) AS n FROM GRAPH_TABLE (MATCH (d:N) OPTIONAL {body} \
+                         COLUMNS (d.k AS k, c.k AS c)) GROUP BY k"
+                    ),
+                    &expected,
+                ),
+            ] {
+                assert_eq!(&rows(&db, "sql", &query), expected, "`{query}`");
+            }
+        }
+        // A name that only the same MATCH binds, after the part, is refused as before
+        let body = format!("MATCH {}", pattern.replace('@', "d.k = 2"));
+        let inner = format!("(MATCH (q WHERE EXISTS {{ {body} }}) COLUMNS (q.k AS k))");
+        for query in [
+            format!("SELECT k FROM GRAPH_TABLE ({body} COLUMNS (d.k AS k))"),
+            format!("SELECT k FROM GRAPH_TABLE (MATCH (q) OPTIONAL {body} COLUMNS (d.k AS k))"),
+            format!("SELECT k FROM GRAPH_TABLE {inner}"),
+            // The other side of the union has a `d`
+            format!(
+                "SELECT k FROM GRAPH_TABLE (MATCH (d) COLUMNS (d.k AS k)) UNION ALL \
+                 SELECT k FROM GRAPH_TABLE {inner}"
+            ),
+        ] {
+            let error = db
+                .execute_language(&query, "sql", None)
+                .expect_err(&query)
+                .to_string();
+            assert!(
+                error.contains("reads 'd', which the MATCH binds outside it"),
+                "`{query}`: {error}"
+            );
+        }
+    }
+}
+
 /// How many nodes each of the two rings of [`long_rings`] has.
 const RING: usize = 130;
 

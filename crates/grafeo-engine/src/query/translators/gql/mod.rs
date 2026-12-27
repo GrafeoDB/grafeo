@@ -694,6 +694,16 @@ impl GraphPatternTranslator {
         })
     }
 
+    /// Whether a condition was refused for a name it reads.
+    pub(crate) fn refused_a_name(&self) -> bool {
+        self.0.pattern_conditions.refused_a_name()
+    }
+
+    /// Keeps the names of the rows around each clause from here on (see [`RowNames`]).
+    pub(crate) fn keep_row_names(&mut self) {
+        self.0.row_names = RowNames::kept();
+    }
+
     /// The plan of `first`, then of each of `optional`, joined to the rows
     /// before it as GQL joins an `OPTIONAL MATCH`.
     pub(crate) fn translate_matches(
@@ -701,10 +711,13 @@ impl GraphPatternTranslator {
         first: &ast::MatchClause,
         optional: &[ast::MatchClause],
     ) -> Result<LogicalOperator> {
+        self.0
+            .next_clause_reads(&LogicalOperator::Empty, Some(first));
         let mut plan = self.0.translate_match(first)?;
         for clause in optional {
             // The clause walks the plan below it: stop before that is too deep.
             crate::query::limits::check_partial_plan_depth(&mut plan)?;
+            self.0.next_clause_reads(&plan, Some(clause));
             plan = self.0.translate_optional_match(clause, plan)?;
         }
         Ok(plan)

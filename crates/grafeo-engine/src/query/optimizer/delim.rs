@@ -20,6 +20,7 @@
 
 use std::collections::HashSet;
 
+use crate::query::limits::{MAX_PLAN_DEPTH, plan_depth};
 use crate::query::plan::{
     BinaryOp, DelimScanOp, FilterOp, JoinOp, JoinType, LogicalExpression, LogicalOperator,
     SubqueryJoinOp, SubquerySide, SubqueryTest, UnaryOp,
@@ -39,18 +40,19 @@ use crate::query::planner::lpg::subquery::{
 /// does not know.
 pub(super) fn decorrelate_exists(op: LogicalOperator) -> LogicalOperator {
     let mut marks = 0;
-    decorrelate(op, &mut marks)
+    decorrelate(op, &mut marks, 1)
 }
 
-/// [`decorrelate_exists`], naming the mark columns from `marks` on.
-fn decorrelate(op: LogicalOperator, marks: &mut usize) -> LogicalOperator {
+/// [`decorrelate_exists`] of `op`, which is `level` levels deep in the statement's plan, naming
+/// the mark columns from `marks` on.
+fn decorrelate(op: LogicalOperator, marks: &mut usize, level: usize) -> LogicalOperator {
     // This frame is on the stack once per level of the plan (see
     // `crate::query::limits`): the rewrite runs in a frame of its own, and
     // only for a filter whose predicate holds an `EXISTS`.
-    let op = op.map_children(|child| decorrelate(child, marks));
+    let op = op.map_children(|child| decorrelate(child, marks, level + 1));
     match op {
         LogicalOperator::Filter(filter) if has_exists(&filter.predicate) => {
-            decorrelate_filter(filter, marks)
+            decorrelate_filter(filter, marks, level)
         }
         other => other,
     }
@@ -86,7 +88,7 @@ fn has_exists(predicate: &LogicalExpression) -> bool {
 
 /// [`decorrelate_exists`] of one filter that holds an `EXISTS`.
 #[inline(never)]
-fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
+fn decorrelate_filter(filter: FilterOp, marks: &mut usize, level: usize) -> LogicalOperator {
     // The RDF planner has its own EXISTS (and no delim join).
     if filter.input.has_mutations() || holds_triples(&filter.input) {
         return LogicalOperator::Filter(filter);
@@ -101,11 +103,11 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize) -> LogicalOperator {
     let mut other = Vec::new();
     let mut marked = Vec::new();
     for conjunct in conjuncts {
-        match delim_join_of(&conjunct, &bound) {
+        match delim_join_of(&conjunct, &bound, level) {
             Some(side) => sides.push(side),
             None if has_subquery(&conjunct) => {
                 let before = marked.len();
-                let conjunct = mark_exists(conjunct, &bound, marks, &mut marked);
+                let conjunct = mark_exists(conjunct, &bound, marks, &mut marked, level);
                 // The labels a branch of it requires (`(n:A AND EXISTS
                 // {...}) OR (n:B AND ...)`) filter first, so a scan of
                 // every node reads only those labels' nodes and the mark
@@ -164,12 +166,13 @@ fn mark_exists(
     bound: &HashSet<String>,
     marks: &mut usize,
     marked: &mut Vec<SubquerySide>,
+    level: usize,
 ) -> LogicalExpression {
     let _ = visit_guarded_subqueries(&mut conjunct, None, &mut |subquery, guard| {
         if !matches!(subquery, LogicalExpression::ExistsSubquery(_)) {
             return Ok(());
         }
-        let Some(mut side) = delim_join_of(subquery, bound) else {
+        let Some(mut side) = delim_join_of(subquery, bound, level) else {
             return Ok(());
         };
         if let Some(guard) = guard {
@@ -216,8 +219,15 @@ fn mark_column(marks: &mut usize, bound: &HashSet<String>) -> String {
 }
 
 /// The delim join of `conjunct`, an `EXISTS` or `NOT EXISTS` over rows that bind
-/// `bound`, when it fits.
-fn delim_join_of(conjunct: &LogicalExpression, bound: &HashSet<String>) -> Option<SubquerySide> {
+/// `bound`, when it fits. A pattern behind a comma that reads such a row gets its
+/// condition above its join, one level more than the statement was checked for: where that
+/// takes the plan below `level` past [`MAX_PLAN_DEPTH`], the subquery runs per row
+/// instead, and each pattern starts from the row.
+fn delim_join_of(
+    conjunct: &LogicalExpression,
+    bound: &HashSet<String>,
+    level: usize,
+) -> Option<SubquerySide> {
     let (subplan, test) = match conjunct {
         LogicalExpression::ExistsSubquery(subplan) => (subplan.as_ref(), SubqueryTest::Exists),
         LogicalExpression::Unary {
@@ -244,8 +254,13 @@ fn delim_join_of(conjunct: &LogicalExpression, bound: &HashSet<String>) -> Optio
     }
     shared.sort();
     let rewritten = start_from_values(subplan.clone(), &shared)?;
+    let before = plan_depth(&rewritten, usize::MAX, true);
     let row = shared.iter().cloned().collect();
     let rewritten = super::place_conditions(rewritten, Some(&row));
+    let depth = plan_depth(&rewritten, usize::MAX, true);
+    if depth > before && level + depth > MAX_PLAN_DEPTH {
+        return None;
+    }
     // The join matches on the shared variables: the subquery must give them.
     let given = rewritten.bound_variables(None)?;
     shared

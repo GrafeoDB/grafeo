@@ -866,6 +866,183 @@ fn gql_clauses_that_read_the_variables_before_them_stop_at_the_plan_depth_limit(
     assert_refused_beyond_the_limit(Language::Gql, &chains);
 }
 
+/// The body of an `EXISTS` of `size` patterns behind commas, each from the end of the one before
+/// it and with a condition that reads `c` of the row around it: hops, or parts repeated once.
+fn exists_that_reads_the_row(test: &str, size: usize, repeated: bool) -> String {
+    let patterns = joined(size, ", ", |i| {
+        let from = i
+            .checked_sub(1)
+            .map_or("a".to_string(), |i| format!("b{i}"));
+        if repeated {
+            format!("({from}) ((x{i})-[:E]->() WHERE x{i}.k = c.k){{1}} (b{i})")
+        } else {
+            format!("({from})-[:E]->(b{i} WHERE b{i}.k = c.k)")
+        }
+    });
+    format!("{test} {{ MATCH {patterns} }}")
+}
+
+/// A condition that reads the row goes above the join of its pattern where the subquery runs
+/// once over the values of all rows, one level more than the statement was checked for.
+#[test]
+fn an_exists_whose_patterns_read_the_row_runs_on_a_small_stack() {
+    let alone: [Shape; 4] = [
+        (
+            "hops of an EXISTS that read the row",
+            |size| {
+                let test = exists_that_reads_the_row("EXISTS", size, false);
+                format!("MATCH (a), (c) WHERE {test} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "hops of a NOT EXISTS that read the row",
+            |size| {
+                let test = exists_that_reads_the_row("NOT EXISTS", size, false);
+                format!("MATCH (a), (c) WHERE {test} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "repeated parts of an EXISTS that read the row",
+            |size| {
+                let test = exists_that_reads_the_row("EXISTS", size, true);
+                format!("MATCH (a), (c) WHERE {test} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "repeated parts of a VALUE that read the row",
+            |size| {
+                let body = exists_that_reads_the_row("VALUE", size, true)
+                    .replace(" }", " RETURN count(*) AS n }");
+                format!("MATCH (a), (c) RETURN {body} AS n")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+    ];
+    assert_bounded(Language::Gql, &alone);
+}
+
+/// The clauses around such an `EXISTS` are on the stack with it: as many of each kind as the
+/// limit accepts, around a body on either side of where it goes from one run to one per row.
+#[test]
+fn clauses_around_an_exists_that_reads_the_row_run_on_a_small_stack() {
+    type Around = fn(&str, usize) -> String;
+    // A chain of OPTIONAL MATCH and nested EXISTS need more stack than this without any such
+    // condition: they stop at the size here
+    let kinds: [(&str, Around, usize); 8] = [
+        (
+            "hops before",
+            |test, size| {
+                let hops = "-[:E]->()".repeat(size);
+                format!("MATCH (c), (a){hops} WHERE {test} RETURN a.k AS n")
+            },
+            MAX_PLAN_DEPTH,
+        ),
+        (
+            "patterns before",
+            |test, size| {
+                let patterns = joined(size, "", |i| format!(", (p{i})"));
+                format!("MATCH (c), (a){patterns} WHERE {test} RETURN a.k AS n")
+            },
+            MAX_PLAN_DEPTH,
+        ),
+        (
+            "MATCH after",
+            |test, size| {
+                let clauses = joined(size, " ", |i| format!("MATCH (p{i})"));
+                format!("MATCH (c), (a) WHERE {test} {clauses} RETURN a.k AS n")
+            },
+            MAX_PLAN_DEPTH,
+        ),
+        (
+            "LET after",
+            |test, size| {
+                let clauses = joined(size, " ", |i| format!("LET v{i} = a.k + {i}"));
+                format!("MATCH (c), (a) WHERE {test} {clauses} RETURN a.k AS n")
+            },
+            MAX_PLAN_DEPTH,
+        ),
+        (
+            "NEXT after",
+            |test, size| {
+                let clauses = " NEXT RETURN n".repeat(size);
+                format!("MATCH (c), (a) WHERE {test} RETURN a.k AS n{clauses}")
+            },
+            MAX_PLAN_DEPTH,
+        ),
+        (
+            "CALL around",
+            |test, size| {
+                let body = format!("MATCH (c), (a) WHERE {test} RETURN a.k AS n");
+                nested(size, &body, |inner| format!("CALL {{ {inner} }} RETURN n"))
+            },
+            MAX_PLAN_DEPTH,
+        ),
+        (
+            "OPTIONAL MATCH after",
+            |test, size| {
+                let clauses = joined(size, " ", |i| format!("OPTIONAL MATCH (p{i})"));
+                format!("MATCH (c), (a) WHERE {test} {clauses} RETURN a.k AS n")
+            },
+            MAX_PLAN_DEPTH / 4,
+        ),
+        (
+            "EXISTS around",
+            |test, size| {
+                let inner = format!("EXISTS {{ MATCH (c), (a) WHERE {test} }}");
+                let test = nested(size, &inner, |inner| {
+                    format!("EXISTS {{ MATCH (a) WHERE {inner} }}")
+                });
+                format!("MATCH (a) WHERE {test} RETURN a.k AS n")
+            },
+            8,
+        ),
+    ];
+    for (kind, around, most) in kinds {
+        for test in ["EXISTS", "NOT EXISTS"] {
+            for repeated in [false, true] {
+                for size in [20, 40, 62, 63, 90] {
+                    let body = exists_that_reads_the_row(test, size, repeated);
+                    let (mut accepted, mut refused) = (0, most + 1);
+                    if let Err(error) = run(Language::Gql, around(&body, 0)) {
+                        panic!("{kind}, none, {test} of {size}: {error}");
+                    }
+                    while refused - accepted > 1 {
+                        let clauses = accepted + (refused - accepted) / 2;
+                        match run(Language::Gql, around(&body, clauses)) {
+                            Ok(_) => accepted = clauses,
+                            Err(error) => {
+                                assert!(
+                                    names_limit(&error, MAX_PLAN_DEPTH)
+                                        || names_limit(&error, NESTING),
+                                    "{kind}, {clauses}, {test} of {size}: {error}"
+                                );
+                                refused = clauses;
+                            }
+                        }
+                    }
+                    assert!(accepted > 0, "{kind}, {test} of {size}");
+                }
+            }
+        }
+    }
+    // The deepest of the nested ones needs no more than in 0.6.4, which took 740 KiB
+    let (_, around, _) = kinds[7];
+    let deepest = around(&exists_that_reads_the_row("EXISTS", 90, false), 15);
+    on_stack(740 * 1024, move || {
+        GrafeoDB::new_in_memory()
+            .execute(&deepest)
+            .map(drop)
+            .expect("the deepest EXISTS around such an EXISTS runs");
+    });
+}
+
 #[cfg(feature = "cypher")]
 #[test]
 fn cypher_clauses_that_read_the_variables_before_them_stop_at_the_plan_depth_limit() {

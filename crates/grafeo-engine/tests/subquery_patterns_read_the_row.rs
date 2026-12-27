@@ -2561,3 +2561,115 @@ fn a_condition_does_not_read_a_node_only_its_own_match_binds_later() {
     }
     assert_eq!(rows(&db, "gql", "MATCH (n) RETURN n.k").len(), 4);
 }
+
+/// How many nodes each of the two rings of [`long_rings`] has.
+const RING: usize = 130;
+
+/// Two rings of 130 nodes with `k` 1, but for the last node of the second one, which has 2, and
+/// three nodes `C` with `k` 1, 2 and none. An `A` starts each ring, and the second one has
+/// others 20 and 100 nodes further on.
+fn long_rings() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:C {k: 1}), (:C {k: 2}), (:C)").unwrap();
+    for ring in 1..=2 {
+        let nodes: Vec<String> = (0..RING)
+            .map(|i| {
+                let label = match (ring, i) {
+                    (_, 0) | (2, 20 | 100) => "N:A",
+                    _ => "N",
+                };
+                let k = if (ring, i) == (2, RING - 1) { 2 } else { 1 };
+                format!("(r{i}:{label} {{ring: {ring}, i: {i}, k: {k}}})")
+            })
+            .collect();
+        let edges: Vec<String> = (0..RING)
+            .map(|i| format!("(r{i})-[:E]->(r{})", (i + 1) % RING))
+            .collect();
+        db.execute(&format!(
+            "INSERT {}, {}",
+            nodes.join(", "),
+            edges.join(", ")
+        ))
+        .unwrap();
+    }
+    db
+}
+
+/// `size` hops behind commas from `a`, whose nodes meet `condition` (`#`: the node).
+fn hops_behind_commas(size: usize, condition: &str) -> String {
+    (0..size)
+        .map(|i| {
+            let from = i
+                .checked_sub(1)
+                .map_or("a".to_string(), |i| format!("b{i}"));
+            let condition = condition.replace('#', &format!("b{i}"));
+            format!("({from})-[:E]->(b{i} WHERE {condition})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// An EXISTS with more patterns that read the row than one plan for all rows may hold runs per
+/// row, and finds the same.
+#[test]
+fn an_exists_of_any_number_of_patterns_finds_the_same_rows() {
+    let db = long_rings();
+    let mut routes = Vec::new();
+    for size in [2, 19, 40, 60, 63, 64, 90, 110] {
+        // The hops from a node of the second ring reach its last one after `RING - 1 - i`
+        let found: Vec<(i64, i64)> = [(1, 0), (2, 0), (2, 20), (2, 100)]
+            .into_iter()
+            .filter(|&(ring, i)| ring == 1 || i + size < RING - 1)
+            .map(|(ring, i)| (ring, i64::try_from(i).unwrap()))
+            .collect();
+        assert!(size < 40 || (2..4).contains(&found.len()), "{size}");
+        let body = hops_behind_commas(size, "#.k = c.k");
+        let mut expected = [Vec::new(), Vec::new()];
+        for (ring, i) in [(1, 0), (2, 0), (2, 20), (2, 100)] {
+            for (at, k) in [(0, Value::Int64(1)), (1, Value::Int64(2)), (2, Value::Null)] {
+                let holds = at == 0 && found.contains(&(ring, i));
+                expected[usize::from(!holds)].push(vec![Value::Int64(ring), Value::Int64(i), k]);
+            }
+        }
+        for (test, mut expected) in ["EXISTS", "NOT EXISTS"].into_iter().zip(expected) {
+            expected.sort_by_key(|row| format!("{row:?}"));
+            let query = format!(
+                "MATCH (a:A), (c:C) WHERE {test} {{ MATCH {body} }} \
+                 RETURN a.ring AS ring, a.i AS i, c.k AS k"
+            );
+            assert_eq!(rows(&db, "gql", &query), expected, "{test}, {size}");
+            let plan = format!("{:?}", rows(&db, "gql", &format!("EXPLAIN {query}")));
+            routes.push((
+                size,
+                plan.contains("Join (Semi)") || plan.contains("Join (Anti)"),
+            ));
+        }
+    }
+    // One run for all rows below the line, one per row past it
+    assert!(
+        routes.iter().all(|&(size, once)| once == (size < 63)),
+        "{routes:?}"
+    );
+    // A body whose conditions stay where they are keeps the one run at any size
+    let body = hops_behind_commas(118, "#.k = 1");
+    let query = format!("MATCH (a:A), (c:C) WHERE EXISTS {{ MATCH {body} }} RETURN a.i AS i");
+    let plan = format!("{:?}", rows(&db, "gql", &format!("EXPLAIN {query}")));
+    assert!(plan.contains("Join (Semi)"), "{plan}");
+    assert_eq!(rows(&db, "gql", &query).len(), 3 * 2);
+}
+
+/// The writes: a DELETE after such a NOT EXISTS keeps the nodes that have a match.
+#[test]
+fn a_delete_after_a_not_exists_of_many_patterns_keeps_the_matched_nodes() {
+    for size in [60, 64] {
+        let db = long_rings();
+        let body = hops_behind_commas(size, "#.k = c.k");
+        db.execute(&format!(
+            "MATCH (a:A), (c:C {{k: 1}}) WHERE NOT EXISTS {{ MATCH {body} }} DETACH DELETE a"
+        ))
+        .unwrap();
+        let left = rows(&db, "gql", "MATCH (a:A) RETURN a.ring AS ring, a.i AS i");
+        let node = |ring, i| vec![Value::Int64(ring), Value::Int64(i)];
+        assert_eq!(left, [node(1, 0), node(2, 0), node(2, 20)], "{size}");
+    }
+}

@@ -249,6 +249,23 @@ HF4|cypher 44be1cc17b A lower bound that does not fit in 32 bits is an error; 0.
 HG1|cypher b99c1fa978 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 compared the count's own x with it and counted 0.
 HG2|cypher 5a4c8a3414 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 failed, as it was a list where the count wants a node.
 HG3|cypher ad62dbce17 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 failed, as it was a list where the EXISTS wants a node.
+HH1|gql bf47a2e0c6 A name inside a repeated part is the list of its elements outside it, one per repetition; 0.6.4 did not know the name.
+HH2|gql a0b55979cc As HH1 for a part repeated once, whose lists have one element.
+HH3|gql 04dacae874 A property of a list is an error that says how to read one element or all; 0.6.4 gave the first and the last node of the whole match.
+HH4|gql 33c78597e0 As HH1, for the first element of the list alone.
+HH5|gql 3b582b64b4 count(x) over a list of nodes is an error that points to size(x); 0.6.4 counted the matches.
+HH6|gql 9d9bad2e02 size(x) is the number of repetitions; 0.6.4 did not know the name.
+HH8|gql 3f3cb0ebae A name bound before cannot be a list in a repeated part, and the error says to write it beside the part; 0.6.4 took it as the first node.
+HH9|gql 6cfe88594d The way out of HH8: x stands beside the part, and the last y of the list is the end of each match; 0.6.4 gave null.
+HH10|sql 41f87e7ea4 As HH6 in SQL/PGQ, for the nodes and the edges.
+HH11|sql 927db4ddb5 As HH3 in SQL/PGQ, where 0.6.4 did not know the name; the error names what COLUMNS can return instead.
+HH12|gql 12ec88bd3d No repetition asks nothing of the labels and properties inside the part, so each person is a match with themselves too, 5 beside the 2 routes from Alix; 0.6.4 kept Alix alone.
+HH13|gql 02cc2041f7 As HH12 with {0} alone: all 5 persons; 0.6.4 gave Alix.
+HH14|gql 5942d6f0e7 As HH12 with a condition on the node behind the part, which the match without a repetition meets too: Vincent and Jules, and Vincent from Alix; 0.6.4 did not know t.
+HH15|gql 9d9d794e08 As HH13 in an OPTIONAL MATCH: t is there for everyone; 0.6.4 found it for Alix alone.
+HH16|sql 12ec88bd3d As HH12, in SQL/PGQ.
+HH17|gql 7ffe29d89b An aggregate over the nodes of a repeated part is an error that names two ways out; 0.6.4 aggregated the last node of every path (5 names).
+HI2|gql d3ff3c9088 A label on a node beside a repeated part in parentheses of its own is an error that says where to write it; 0.6.4 ignored the label and counted 5 routes, though none starts in a city.
 L16|cypher f406ece0d5 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
 GG1|gql 7286ef2908 An EXISTS after a union of path patterns reads the nodes of every side, so the rows that bind c stay; 0.6.4 gave none.
 GG2|gql a50c548055 As GG1, under NOT, over a node only the second side binds; 0.6.4 failed with a type error.
@@ -335,3 +352,55 @@ HJ37|gql b52639bfd1 A node that a stored procedure yields is that node, so z <> 
 HJ38|cypher b52639bfd1 As HJ37, in Cypher.
 HJ39|gql b52639bfd1 As HJ37 for a list of nodes: NOT z IN q is false for Gus.
 HJ40|cypher b52639bfd1 As HJ39, in Cypher.
+HJ47|cypher 5f93e426e0 WITH DISTINCT * compares what the * returns, here a alone (#873): Alix, who knows two, comes once; 0.6.4 compared the unnamed node and edge too.
+HJ47|gql 5f93e426e0 WITH DISTINCT * compares what the * returns, here a alone (#873): Alix, who knows two, comes once; 0.6.4 compared the unnamed node and edge too.
+HJ50|cypher ee2e439430 As HJ47 where nothing has a name: the rows are all the same, so one is left; 0.6.4 kept all five.
+HJ50|gql ee2e439430 As HJ47 where nothing has a name: the rows are all the same, so one is left; 0.6.4 kept all five.
+HJ51|cypher 5f93e426e0 As HJ47 for a variable whose name starts with _, which the statement writes, so the * has it.
+HJ51|gql 5f93e426e0 As HJ47 for a variable whose name starts with _, which the statement writes, so the * has it.
+HJ53|gql 5f93e426e0 As HJ47 for RETURN DISTINCT * before NEXT.
+HJ54|cypher b3b7bbd270 As HJ47 for a pattern of variable length: each of the five persons comes once; 0.6.4 gave one for each of the 22 paths.
+HJ55|cypher bb9acf9e0c RETURN * returns a variable whose name starts with _; 0.6.4 gave rows without a column.
+HJ55|gql bb9acf9e0c RETURN * returns a variable whose name starts with _; 0.6.4 gave rows without a column.
+HJ56|cypher 3955573dcb As HJ55 with DISTINCT: 1 and 2 are two rows; 0.6.4 compared rows without a column and kept one.
+HJ56|gql 3955573dcb As HJ55 with DISTINCT: 1 and 2 are two rows; 0.6.4 compared rows without a column and kept one.
+HJ57|cypher 5d966be177 As HJ56 in a CALL body, so the count is 2; 0.6.4 counted 1.
+HJ57|gql 5d966be177 As HJ56 in a CALL body, so the count is 2; 0.6.4 counted 1.
+HJ58|cypher eb394578a2 As HJ55 for WITH * beside an aggregate, which groups by _x: 1 once and 2 twice; 0.6.4 did not know _x after it.
+HJ63|cypher f958514a0d RETURN * returns the column a CALL body gives without an alias, so the five ages plus one are five rows; 0.6.4 dropped the column and kept one row.
+HJ63|gql f958514a0d RETURN * returns the column a CALL body gives without an alias, so the five ages plus one are five rows; 0.6.4 dropped the column and kept one row.
+HJ65|cypher ee64f206bb As HJ63 beside an aggregate, which groups by the column: one row for each of the five ages; 0.6.4 dropped it and counted all rows.
+HJ66|cypher 10b3ae94df As HJ63 for an item with a pattern comprehension: the first friend of each person, null for Mia, who knows nobody; 0.6.4 gave rows without a column.
+HJ67|gql 0b37f1a066 A CALL runs for each row before it, also where the rows have no column: 5 persons times 3 cities; 0.6.4 ran it for none.
+HJ68|cypher 0b37f1a066 As HJ67, in Cypher with CALL (*).
+HJ69|gql 0b37f1a066 As HJ67 for OPTIONAL CALL.
+HJ70|gql b8150850be As HJ67 for a body that counts: each of the five rows gets the 3 cities; 0.6.4 gave 0.
+HJ71|cypher d2063c87bc The new column p hides the variable p, and a text has no age, so the key is an error; 0.6.4 left the rows unsorted.
+HJ71|gql d2063c87bc The new column p hides the variable p, and a text has no age, so the key is an error; 0.6.4 left the rows unsorted.
+HJ73|cypher 7bdc7edf1e The key p.age repeats the item age, so it sorts by the ages and Gus, who is 25, comes first; 0.6.4 read age of the name, sorted by the name and gave Alix.
+HJ73|gql 7bdc7edf1e The key p.age repeats the item age, so it sorts by the ages and Gus, who is 25, comes first; 0.6.4 read age of the name, sorted by the name and gave Alix.
+HJ76|cypher d2063c87bc As HJ71 for a computed key after a RETURN; 0.6.4 left the rows unsorted.
+HJ76|gql d2063c87bc As HJ71 for a computed key after a RETURN; 0.6.4 left the rows unsorted.
+HJ77|cypher 75e5187dc8 As HJ71 after an aggregate, where the way out is a column of its own for the key; 0.6.4 left the rows unsorted.
+HJ77|gql 75e5187dc8 As HJ71 after an aggregate, where the way out is a column of its own for the key; 0.6.4 left the rows unsorted.
+HJ80|cypher d2063c87bc As HJ71 for a RETURN in a CALL body with a LIMIT; 0.6.4 gave Alix, who is not the youngest.
+HJ80|gql d2063c87bc As HJ71 for a RETURN in a CALL body with a LIMIT; 0.6.4 gave Alix, who is not the youngest.
+HJ81|gql d2063c87bc As HJ71 for a LET that gives p a new value; 0.6.4 left the rows unsorted.
+HJ82|cypher d2063c87bc As HJ71 for a map projection, which reads the same property; 0.6.4 left the rows unsorted.
+HJ83|cypher 75e5187dc8 As HJ77 for an aggregate called p: a count has no age; 0.6.4 left the rows unsorted.
+HJ83|gql 75e5187dc8 As HJ77 for an aggregate called p: a count has no age; 0.6.4 left the rows unsorted.
+HJ86|cypher d2063c87bc As HJ71: z is the variable `p.age`, not the property p.age, so the key repeats no item; 0.6.4 left the rows unsorted.
+HJ86|gql d2063c87bc As HJ71: z is the variable `p.age`, not the property p.age, so the key repeats no item; 0.6.4 left the rows unsorted.
+HJ87|cypher 7bdc7edf1e As HJ73 beside a variable called `p.age`: the key is the property, so Gus, who is 25, comes first; 0.6.4 gave Alix.
+HJ87|gql 7bdc7edf1e As HJ73 beside a variable called `p.age`: the key is the property, so Gus, who is 25, comes first; 0.6.4 gave Alix.
+HJ89|gql 38a89b4633 A key before NEXT reads the returned column when that is a node, so the youngest person somebody knows comes first; 0.6.4 sorted by the variable the column hides.
+HJ90|gql d2063c87bc A computed key before NEXT over a column that holds a text and hides the variable is an error, as at the end of a statement: the text has no age; 0.6.4 read the variable and gave the right person.
+HJ92|cypher 75e5187dc8 A column beside an aggregate hides the variable in a CALL body with an import too, and a text has no age, so the key is an error; 0.6.4 gave Alix, who is not the youngest.
+HJ92|gql 75e5187dc8 A column beside an aggregate hides the variable in a CALL body with an import too, and a text has no age, so the key is an error; 0.6.4 gave Alix, who is not the youngest.
+HS1|cypher 6b2ed28539 An aggregate may have the text of a grouping key as its name, so a is the age (#877); 0.6.4 gave it the count.
+HS1|gql 6b2ed28539 As HS1 in Cypher (#877).
+HS2|cypher c0bc7d4e7b An aggregate may have the name of the variable the RETURN groups by, so y is the value of x; 0.6.4 gave it the count.
+HS2|gql c0bc7d4e7b As HS2 in Cypher.
+HS3|cypher b08d57093e As HS2 in a WITH: a is the person, so a.name is their name; 0.6.4 read it from the count and gave null.
+HS3|gql b08d57093e As HS3 in Cypher.
+HS4|cypher 8133434ea5 count(`*`) counts the values of a variable called `*`, here none but null; 0.6.4 counted the rows.

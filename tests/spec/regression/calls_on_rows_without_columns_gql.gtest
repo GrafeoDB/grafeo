@@ -1,0 +1,146 @@
+# A CALL after rows that have no column: `CALL { MATCH (:W) RETURN * }` returns a row for each
+# node and names nothing. A CALL ran for none of them, so its rows were missing and its writes were lost.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A CALL on rows without a column
+  dataset: empty
+
+tests:
+
+  - name: body_with_rows
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } CALL { MATCH (n:W) RETURN n.i AS v } RETURN count(*) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [9]
+
+  - name: body_without_rows
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } CALL { MATCH (n:Z) RETURN n.i AS v } RETURN count(*) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [0]
+
+  - name: body_values
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } CALL { MATCH (n:W) RETURN sum(n.i) AS s } RETURN s"
+    expect:
+      columns: [s]
+      rows:
+        - [5]
+        - [5]
+        - [5]
+
+  - name: body_with_a_union
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } CALL { RETURN 1 AS v UNION ALL RETURN 2 AS v } RETURN sum(v) AS s"
+    expect:
+      columns: [s]
+      rows:
+        - [9]
+
+  - name: after_a_with_star
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } WITH * CALL { MATCH (n:W) RETURN n.i AS v } RETURN count(*) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [9]
+
+  - name: after_an_unnamed_match
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "MATCH (:W) CALL { MATCH (n:W) RETURN n.i AS v } RETURN count(*) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [9]
+
+  - name: no_rows_before_it
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:Z) RETURN * } CALL { MATCH (n:W) RETURN n.i AS v } RETURN count(*) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [0]
+
+  - name: after_a_next
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } RETURN * NEXT CALL { MATCH (n:W) RETURN n.i AS v } RETURN count(*) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [9]
+
+  - name: optional_with_rows
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } OPTIONAL CALL { MATCH (n:W) RETURN n.i AS v } RETURN count(*) AS c, count(v) AS found"
+    expect:
+      columns: [c, found]
+      rows:
+        - [9, 9]
+
+  - name: optional_without_rows
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { MATCH (:W) RETURN * } OPTIONAL CALL { MATCH (n:Z) RETURN n.i AS v } RETURN count(*) AS c, count(v) AS found"
+    expect:
+      columns: [c, found]
+      rows:
+        - [3, 0]
+
+  - name: body_creates
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { MATCH (:W) RETURN * } CALL { CREATE (:Log) }"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [3]
+
+  - name: body_deletes
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { MATCH (:W) RETURN * } CALL { MATCH (n:W {i: 1}) DETACH DELETE n }"
+    query: "MATCH (w:W) RETURN w.i AS i"
+    expect:
+      columns: [i]
+      rows:
+        - [2]
+        - [2]
+
+  - name: body_sets
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { MATCH (:W) RETURN * } CALL { MATCH (n:W {i: 1}) SET n.i = 5 }"
+    query: "MATCH (w:W) RETURN w.i AS i"
+    expect:
+      columns: [i]
+      rows:
+        - [2]
+        - [2]
+        - [5]
+
+  - name: create_after_it
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { MATCH (:W) RETURN * } CALL { MATCH (n:W) RETURN n.i AS v } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [9]

@@ -1,0 +1,99 @@
+# A name that a clause leaves out is free in a later INSERT
+#
+# WITH, an aggregating WITH and RETURN ... NEXT keep only what they return
+# (ISO/IEC 39075:2024 14.11), so an INSERT behind one may use a dropped name
+# for a new node or edge. It was refused as a bound variable, and
+# `WITH b INSERT (x)` wrote nothing.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Insert after a clause that drops a name
+  tags: [insert, with, next, scope]
+  dataset: empty
+
+tests:
+  - name: a_node_with_a_label_after_with
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (b)-[e:KNOWS]->(x) WITH b INSERT (x:Log {k: b.name})"
+    query: "MATCH (z:Log) RETURN z.k AS k"
+    expect:
+      rows:
+        - [Richard]
+        - [Jared]
+
+  - name: a_node_after_an_aggregate
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (b)-[e:KNOWS]->(x) WITH count(*) AS c INSERT (x:Log {k: c})"
+    query: "MATCH (z:Log) RETURN z.k AS k"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_node_after_return_next
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (b)-[e:KNOWS]->(x) RETURN b NEXT INSERT (x:Log {k: b.name})"
+    query: "MATCH (z:Log) RETURN z.k AS k"
+    expect:
+      rows:
+        - [Richard]
+        - [Jared]
+
+  - name: a_bare_node
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (b)-[e:KNOWS]->(x) WITH b INSERT (x)"
+    query: "MATCH (n) RETURN count(n) AS c"
+    expect:
+      rows:
+        - [5]
+
+  - name: the_bare_end_of_an_edge
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (b)-[e:KNOWS]->(x) WITH b INSERT (b)-[:MADE]->(x)"
+    query: "MATCH (b)-[:MADE]->(n) RETURN b.name AS b, n.name AS n"
+    expect:
+      rows:
+        - [Richard, null]
+        - [Jared, null]
+
+  - name: an_edge
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (b)-[e:KNOWS]->(x) WITH b INSERT (b)-[e:MADE]->(x:Log {k: 1})"
+    query: "MATCH (b)-[:MADE]->(n:Log) RETURN b.name AS b, n.k AS n"
+    expect:
+      rows:
+        - [Richard, 1]
+        - [Jared, 1]
+
+  - name: a_name_inside_a_repeated_pattern
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (a) ((x)-[:KNOWS]->(y)){2} (b) WITH b INSERT (x:Log {k: b.name})"
+    query: "MATCH (z:Log) RETURN z.k AS k"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: a_kept_name_is_the_node_it_was
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+      - "MATCH (b)-[e:KNOWS]->(x) WITH b, x INSERT (b)-[:MADE]->(x)"
+    query: "MATCH (b)-[:MADE]->(n) RETURN b.name AS b, n.name AS n"
+    expect:
+      rows:
+        - [Richard, Jared]
+        - [Jared, Dinesh]
+
+  - name: a_kept_name_takes_no_label
+    setup:
+      - "INSERT (:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Jared'})"
+    query: "MATCH (b)-[e:KNOWS]->(x) WITH x INSERT (x:Log)"
+    expect:
+      error: "bound variable 'x'"

@@ -148,3 +148,4 @@ HomeGraph
 Info
 Schema
 Nullif
+SortKeyError

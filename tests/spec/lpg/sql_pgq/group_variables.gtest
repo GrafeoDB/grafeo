@@ -1,0 +1,104 @@
+# SQL/PGQ group variables: ISO/IEC 9075-16, which takes the patterns of
+# ISO/IEC 39075:2024 sec 16.7
+#
+# A name inside a repeated pattern is a list in COLUMNS, with one item for
+# each repetition, and a property of it is refused. Richard knows Jared and
+# Gilfoyle, and both know Dinesh.
+
+meta:
+  language: sql-pgq
+  model: lpg
+  section: "4.39"
+  title: Group variables
+  dataset: empty
+
+tests:
+
+  - name: names_are_lists_in_columns
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t)
+        COLUMNS (s.name AS first, size(x) AS starts, size(e) AS hops, t.name AS last)
+      )
+    expect:
+      rows:
+        - [Richard, 2, 2, Dinesh]
+        - [Richard, 2, 2, Dinesh]
+
+  - name: a_property_of_the_list_is_refused
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH ((x)-[e:KNOWS]->(y)){1,2}
+        COLUMNS (y.name AS name)
+      )
+    expect:
+      error: "'y' is a list here"
+
+  - name: a_name_beside_the_pattern_is_refused
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (x) ((x)-[e:KNOWS]->(y)){1,2} (t)
+        COLUMNS (t.name AS name)
+      )
+    expect:
+      error: "write the one node beside the pattern"
+
+  - name: a_name_beside_and_twice_inside_the_pattern_is_refused
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (x)((x)-[:KNOWS]->(x)){2}
+        COLUMNS (1 AS one)
+      )
+    expect:
+      error: "write the one node beside the pattern"
+
+  - name: a_node_beside_the_pattern_is_the_way_out
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (s {name: 'Jared'}) ((x)-[e:KNOWS]->(y)){1,2} (t)
+        COLUMNS (t.name AS name)
+      )
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: a_part_repeated_zero_times_asks_nothing_of_the_node
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (paris:City {name: 'Paris'}), (richard)-[:KNOWS]->(jared), (jared)-[:LIVES_IN]->(paris)"
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (s) ((:Person)-[:KNOWS]->()-[:LIVES_IN]->(:City)){0,1} (t)
+        COLUMNS (s.name AS s, t.name AS t)
+      )
+    expect:
+      rows:
+        - [Richard, Richard]
+        - [Jared, Jared]
+        - [Paris, Paris]
+        - [Richard, Paris]
+
+  - name: one_edge_named_in_a_repeated_pattern_is_refused
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (a)-[e:KNOWS]->(b), (c)-[e:KNOWS]->{1,2}(d) COLUMNS (a.name AS a))"
+    expect:
+      error: "with WHERE e IN es"
+
+  - name: two_lists_of_edges_are_compared
+    setup_gql:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "SELECT * FROM GRAPH_TABLE (MATCH ((a)-[e:KNOWS]->(b)){1}, (c)-[e:KNOWS]->{1}(d) COLUMNS (c.name AS c, d.name AS d))"
+    expect:
+      rows:
+        - [Richard, Jared]
+        - [Jared, Dinesh]

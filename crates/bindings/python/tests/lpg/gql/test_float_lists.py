@@ -319,7 +319,8 @@ def test_a_distance_is_the_same_for_a_list_and_a_vector(stored, function):
 
 # tests/fixtures/released/write_float_lists.py of grafeo-engine wrote it with
 # the released wheel, whose lists of floats are vectors in it. Its nodes by
-# id: :Doc Alix, :Reading Gus, :Event Mia, :Event Jules, :Item Django.
+# id: :Doc Alix, :Reading Gus, :Event Mia, :Event Jules, :Item Django. It holds
+# a vector index, so only a build with that feature opens it.
 RELEASED = (
     Path(__file__).resolve().parents[5]
     / "grafeo-engine/tests/fixtures/released/0.6.4/float-lists.grafeo"
@@ -327,7 +328,12 @@ RELEASED = (
 ALIX, GUS, _MIA, JULES, DJANGO = range(5)
 
 
-@pytest.fixture(params=[False, True], ids=["no index", "property index"])
+@pytest.fixture(
+    params=[
+        pytest.param(False, id="no index", marks=pytest.mark.requires("vector-index")),
+        pytest.param(True, id="property index", marks=pytest.mark.requires("vector-index")),
+    ]
+)
 def released(request, tmp_path):
     if not RELEASED.exists():
         pytest.skip(f"{RELEASED} is in the repository only")
@@ -367,7 +373,6 @@ def test_a_unique_list_of_a_released_file_is_not_written_twice(released):
     assert one(released.execute("MATCH (r:Reading) RETURN count(r) AS n")) == 1
 
 
-@pytest.mark.requires("vector-index")
 @pytest.mark.parametrize(
     ("tag", "finds"),
     [

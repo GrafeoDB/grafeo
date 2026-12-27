@@ -4776,6 +4776,52 @@ for number, query in enumerate(
     start=1,
 ):
     case(f"HC{number}", query)
+# HH: a name inside a repeated part of a pattern is the list of its elements, one per step (it was
+#     the first or the last element, and an undefined variable between two nodes); where one element
+#     is needed, or another clause binds the name, it is an error that says how to write it.
+HH_PART = "MATCH (a:Person) ((x)-[e:KNOWS]->(y)){1,2} (b)"
+for number, query in enumerate(
+    [
+        f"{HH_PART} RETURN a.name AS a, [n IN x | n.name] AS x, [n IN y | n.name] AS y, size(e) AS e",
+        "MATCH (a:Person) ((x)-[:KNOWS]->(y)){1} (b) RETURN a.name AS a, x[0].name AS x, y[0].name AS y",
+        "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN x.name AS x, y.name AS y",
+        f"{HH_PART} RETURN x[0].name AS x",
+        "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN count(x) AS n",
+        f"{HH_PART} RETURN size(x) AS n",
+        f"{HH_PART} RETURN count(e) AS n",
+        "MATCH (x:Person) MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN x.name AS x",
+        "MATCH (x:Person) MATCH (x) (()-[:KNOWS]->(y)){1,2} () RETURN x.name AS x, y[-1].name AS y",
+    ],
+    start=1,
+):
+    case(f"HH{number}", query, GQL)
+for number, columns in enumerate(["SIZE(x) AS x, SIZE(e) AS e", "x.name AS x"], start=10):
+    case(f"HH{number}", f"SELECT * FROM GRAPH_TABLE ({HH_PART} COLUMNS ({columns})) AS t", SQL)
+# HH12 on: a part of several edges repeated zero times is one node, which meets what the nodes
+#     beside the part ask (it was asked the labels and maps of the part's own ends too)
+HH_NONE = "((:Person {name: 'Alix'})-[:KNOWS]->()-[:KNOWS]->(:Person))"
+for number, query in enumerate(
+    [
+        f"MATCH (s:Person) {HH_NONE}{{0,1}} (t) RETURN s.name AS s, t.name AS t",
+        f"MATCH (s) {HH_NONE}{{0}} (t:Person) RETURN s.name AS s",
+        f"MATCH (s) {HH_NONE}{{0,1}} (t:Person WHERE t.age > 30) RETURN s.name AS s, t.name AS t",
+        f"MATCH (s:Person) OPTIONAL MATCH (s) {HH_NONE}{{0}} (t) RETURN s.name AS s, t IS NULL AS missing",
+    ],
+    start=12,
+):
+    case(f"HH{number}", query, GQL)
+case(
+    "HH16",
+    f"SELECT * FROM GRAPH_TABLE (MATCH (s:Person) {HH_NONE}{{0,1}} (t) COLUMNS (s.name AS s, t.name AS t)) AS g",
+    SQL,
+)
+# HH17: an aggregate over a property of the nodes is an error; HH18: its way out, as in 0.6.4
+case("HH17", "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN count(DISTINCT y.name) AS n", GQL)
+case("HH18", "MATCH (s) ((x)-[:KNOWS]->(y)){1,2} (t) RETURN count(DISTINCT t.name) AS n", GQL)
+# HI: a node beside a repeated part that holds another one: without a condition it changes nothing
+#     (HI1), and its label, which was left out, is an error (HI2)
+for number, label in enumerate(["", ":City"], start=1):
+    case(f"HI{number}", f"MATCH (s{label}) ((()-[:KNOWS]->()){{2}}){{1}} (t) RETURN count(*) AS n", GQL)
 # GS: ORDER BY of a variable the RETURN renames (#857, 0.6.5; the rows stayed unsorted, or an
 #     internal error), and of a new column beside a variable of the input
 for number, query in enumerate(
@@ -4992,5 +5038,83 @@ case("GO1", f"MATCH (n:Person) RETURN n.name AS n, COUNT {{ {GO_BODY} WHERE b.ag
 case("GO2", f"MATCH (n:Person) RETURN n.name AS n, COUNT {{ {GO_BODY} WHERE b.age > n.age }} AS m ORDER BY n")
 case("GO3", f"MATCH (n:Person) WHERE NOT EXISTS {{ {GO_BODY} WHERE b.age > 30 }} RETURN n.name AS n ORDER BY n")
 case("GO4", f"MATCH (n:Person) WHERE EXISTS {{ {GO_BODY} MATCH (n)-[:KNOWS]->(c) WHERE c.age > 30 }} RETURN n.name AS n ORDER BY n")
+
+# HJ47 on: `WITH DISTINCT *` compares the variables of the statement, not the columns of its unnamed
+# nodes and edges (#873, 0.6.5)
+for number, query in enumerate(
+    [
+        "MATCH (a:Person)-[:KNOWS]->() WITH DISTINCT * RETURN a.name AS name",
+        "MATCH (a:Person)-[:KNOWS]->(b) WITH DISTINCT * RETURN a.name AS a, b.name AS b",
+        "MATCH p = (a:Person)-[:KNOWS]->() WITH DISTINCT * RETURN a.name AS name, length(p) AS l",
+        "MATCH (:Person)-[:KNOWS]->() WITH DISTINCT * RETURN count(*) AS c",
+        "MATCH (_a:Person)-[:KNOWS]->() WITH DISTINCT * RETURN _a.name AS name",
+        "UNWIND [1, 2, 2] AS _x WITH DISTINCT * RETURN _x AS x",
+    ],
+    start=47,
+):
+    case(f"HJ{number}", query)
+case("HJ53", "MATCH (a:Person)-[:KNOWS]->() RETURN DISTINCT * NEXT RETURN a.name AS name", GQL)
+case("HJ54", "MATCH (a:Person)-[:KNOWS*1..2]-() WITH DISTINCT * RETURN a.name AS name", CYPHER)
+# HJ60 on: no name in a repeated pattern tells its rows apart, and a body gives its columns
+# whether they have an alias or not
+case("HJ60", "MATCH (a:Person) (()-[:KNOWS]->()){2} (b) WITH DISTINCT * RETURN a.name AS a, b.name AS b", GQL)
+case("HJ61", "CALL { MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.name] } WITH DISTINCT * RETURN count(*) AS c", CYPHER)
+case("HJ62", "CALL { MATCH (n:Person) RETURN n.name } WITH DISTINCT * RETURN count(*) AS c", CYPHER)
+
+# HJ55 on: a `*` gives a variable whose name starts with `_` (0.6.5)
+case("HJ55", "MATCH (_a:Person)-[:KNOWS]->() RETURN *")
+case("HJ56", "UNWIND [1, 2, 2] AS _x RETURN DISTINCT *")
+case("HJ57", "CALL { UNWIND [1, 2, 2] AS _x RETURN DISTINCT * } RETURN count(*) AS c")
+case("HJ58", "UNWIND [1, 2, 2] AS _x WITH *, count(*) AS c RETURN _x AS x, c", CYPHER)
+case("HJ59", "MATCH p = (a:Person)-[:KNOWS]->() RETURN * // _path_length_p _anon_0 _anon_edge_0")
+# HJ63 on: a `*` gives a column a body returns without an alias (0.6.5)
+case("HJ63", "CALL { CALL { MATCH (n:Person) RETURN n.age + 1 } RETURN DISTINCT * } RETURN *")
+case("HJ64", "CALL { CALL { MATCH (n:Person) RETURN n.age } RETURN * } RETURN count(*) AS c")
+case("HJ65", "CALL { MATCH (n:Person) RETURN n.age } RETURN *, count(*) AS c", CYPHER)
+case("HJ66", "CALL { MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.name][0] } RETURN *", CYPHER)
+case("HJ67", "CALL { MATCH (:Person) RETURN * } CALL { MATCH (c:City) RETURN c.name AS v } RETURN count(*) AS c")
+case("HJ68", "CALL { MATCH (:Person) RETURN * } CALL (*) { MATCH (c:City) RETURN c.name AS v } RETURN count(*) AS c", CYPHER)
+case("HJ69", "CALL { MATCH (:Person) RETURN * } OPTIONAL CALL { MATCH (c:City) RETURN c.name AS v } RETURN count(v) AS c", GQL)
+case("HJ70", "CALL { MATCH (:Person) RETURN * } WITH * CALL { MATCH (c:City) RETURN count(c) AS v } RETURN v")
+# HJ71 on: a sort key `p.age` beside a new column `p` reads the column, and the plain key of a
+# RETURN the variable after it (0.6.5; a column without properties left the rows unsorted)
+for number, query in enumerate(
+    [
+        "MATCH (p:Person) WITH p.name AS p ORDER BY p.age RETURN p",
+        "MATCH (p:Person) WITH p.name AS p, p.age AS age ORDER BY p.age + 0, p RETURN p",
+        "MATCH (p:Person) WITH p.name AS p, p.age AS age ORDER BY p.age, p LIMIT 1 RETURN p",
+        "MATCH (p:Person) WITH p.name AS n, {age: -p.age} AS p ORDER BY p.age, n RETURN n",
+        "MATCH (p:Person) WITH p.name AS n, {x: 1} AS p ORDER BY p.age, n RETURN n",
+        "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age + 0",
+        "MATCH (p:Person) RETURN p.name AS p, count(*) AS c ORDER BY p.age",
+        "MATCH (p:Person) RETURN {x: 1} AS p, p.name AS n ORDER BY p.age, n",
+        "CALL { MATCH (p:Person) RETURN p.name AS p ORDER BY p.name LIMIT 1 } RETURN p",
+        "CALL { MATCH (p:Person) RETURN p.name AS p ORDER BY p.age LIMIT 1 } RETURN p",
+    ],
+    start=71,
+):
+    case(f"HJ{number}", query)
+case("HJ81", "MATCH (p:Person) LET p = p.name ORDER BY p.age RETURN p", GQL)
+case("HJ82", "MATCH (p:Person) WITH p.name AS p ORDER BY p {.age} RETURN p", CYPHER)
+case("HJ83", "MATCH (p:Person) RETURN p.name AS n, count(*) AS p ORDER BY p.age")
+case("HJ84", "MATCH (p:Person) RETURN p.name AS n, p.age AS a, count(*) AS p ORDER BY p.age, n")
+case("HJ85", "MATCH (q:Person)-[:KNOWS]->(p:Person) RETURN q.name AS p, q.age AS a ORDER BY p.age, a LIMIT 1")
+case("HJ86", "MATCH (p:Person) WITH p, 0 - p.age AS `p.age` WITH p.name AS p, `p.age` AS z ORDER BY p.age RETURN p")
+case("HJ87", "MATCH (p:Person) WITH p, 0 - p.age AS `p.age` WITH p.name AS p, `p.age` AS z, p.age AS a ORDER BY p.age, p LIMIT 1 RETURN p")
+# A sort before NEXT reads its keys as at the end of a statement; HJ88, HJ90 and HJ91 are right in
+# 0.6.4, and HJ90 is an error now
+case("HJ88", "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN q AS p ORDER BY p.age + 0, p.name LIMIT 1 NEXT RETURN p.name AS n", GQL)
+case("HJ89", "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN coalesce(q, null) AS p ORDER BY p.age, p.name LIMIT 1 NEXT RETURN p.name AS n", GQL)
+case("HJ90", "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age + 0 LIMIT 1 NEXT RETURN p", GQL)
+case("HJ91", "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age LIMIT 1 NEXT RETURN p", GQL)
+case("HJ92", "UNWIND [1] AS z CALL (z) { MATCH (p:Person) WITH p.name AS p, count(*) AS c ORDER BY p.age LIMIT 1 RETURN p } RETURN p")
+
+# HS: an aggregate with the name of a grouped variable, and a quoted alias that reads like the key
+#     (0.6.5, #877; both columns had the aggregate's value). HS5 is right
+case("HS1", "MATCH (n:Person) RETURN n.age AS a, count(*) AS `n.age` ORDER BY a")
+case("HS2", "UNWIND [5, 5, 7] AS x RETURN x AS y, count(*) AS x ORDER BY y")
+case("HS3", "MATCH (n:Person) WITH n AS a, count(*) AS n RETURN a.name AS name, n ORDER BY name")
+case("HS4", "MATCH (n:Person) WITH n, null AS `*` RETURN count(`*`) AS c")
+case("HS5", "UNWIND [5, 5, 7] AS x RETURN x + 1 AS y, count(*) AS x ORDER BY y")
 
 # fmt: on

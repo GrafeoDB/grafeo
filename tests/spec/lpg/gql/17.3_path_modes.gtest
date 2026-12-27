@@ -27,7 +27,7 @@ tests:
       - "INSERT (:Person {name: 'Vincent', age: 35})"
       - "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) INSERT (a)-[:KNOWS]->(b)"
       - "MATCH (b:Person {name: 'Gus'}), (c:Person {name: 'Vincent'}) INSERT (b)-[:KNOWS]->(c)"
-    query: "MATCH (TRAIL (a)-[:KNOWS]->(b)){1,3} RETURN DISTINCT b.name AS name ORDER BY name"
+    query: "MATCH (s) (TRAIL (a)-[:KNOWS]->(b)){1,3} (t) RETURN DISTINCT t.name AS name ORDER BY name"
     expect:
       ordered: true
       count: 2
@@ -87,7 +87,7 @@ tests:
       - "INSERT (:Person {name: 'Vincent', age: 35})"
       - "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) INSERT (a)-[:KNOWS]->(b)"
       - "MATCH (b:Person {name: 'Gus'}), (c:Person {name: 'Vincent'}) INSERT (b)-[:KNOWS]->(c)"
-    query: "MATCH ((a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 26){1,2} RETURN DISTINCT b.name AS name ORDER BY name"
+    query: "MATCH (s) ((a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 26){1,2} (t) RETURN DISTINCT t.name AS name ORDER BY name"
     expect:
       ordered: true
       rows:
@@ -100,7 +100,7 @@ tests:
       - "INSERT (:Person {name: 'Vincent', age: 35})"
       - "MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'}) INSERT (a)-[:KNOWS]->(b)"
       - "MATCH (b:Person {name: 'Gus'}), (c:Person {name: 'Vincent'}) INSERT (b)-[:KNOWS]->(c)"
-    query: "MATCH (TRAIL (a)-[e:KNOWS]->(b) WHERE b.age >= 25){1,3} RETURN DISTINCT b.name AS name ORDER BY name"
+    query: "MATCH (s) (TRAIL (a)-[e:KNOWS]->(b) WHERE b.age >= 25){1,3} (t) RETURN DISTINCT t.name AS name ORDER BY name"
     expect:
       ordered: true
       count: 2
@@ -252,7 +252,7 @@ tests:
   - name: different_edges_with_a_repeated_pattern_of_two_edges
     setup:
       - "INSERT (alix:Person {name: 'Alix'}), (gus:Person {name: 'Gus'}), (vincent:Person {name: 'Vincent'}), (mia:Person {name: 'Mia'}), (alix)-[:KNOWS {w: 3}]->(gus), (gus)-[:KNOWS {w: 19}]->(vincent), (vincent)-[:KNOWS {w: 88}]->(mia), (alix)-[:KNOWS {w: 38}]->(vincent)"
-    query: "MATCH DIFFERENT EDGES ((a)-[e:KNOWS]->(b)-[f:KNOWS]->(c)){1,2} RETURN a.name, c.name"
+    query: "MATCH DIFFERENT EDGES (s) ((a)-[e:KNOWS]->(b)-[f:KNOWS]->(c)){1,2} (t) RETURN s.name, t.name"
     expect:
       rows:
         - [Alix, Vincent]

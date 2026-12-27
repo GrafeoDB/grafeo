@@ -1,0 +1,123 @@
+# A variable whose name starts with `_` is one like any other: `*` lost it.
+# The names the engine makes up start with `_` too, and stay hidden.
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Variables that start with an underscore
+  dataset: empty
+
+tests:
+
+  - name: star_returns_it
+    query: "LET _x = 1, a = 2 RETURN *"
+    expect:
+      columns: [_x, a]
+      rows:
+        - [1, 2]
+
+  - name: star_distinct_and_ordered
+    query: "LET _x = 1, a = 2 RETURN DISTINCT * ORDER BY _x"
+    expect:
+      columns: [_x, a]
+      rows:
+        - [1, 2]
+
+  - name: a_name_in_backquotes
+    query: "LET `_a b` = 1, a = 2 RETURN *"
+    expect:
+      columns: ["_a b", a]
+      rows:
+        - [1, 2]
+
+  - name: star_at_the_end_of_a_call
+    query: "CALL { LET _x = 1, a = 2 RETURN * } RETURN _x, a"
+    expect:
+      columns: [_x, a]
+      rows:
+        - [1, 2]
+
+  - name: star_after_a_call
+    query: "CALL { RETURN 1 AS _x, 2 AS a } RETURN *"
+    expect:
+      columns: [_x, a]
+      rows:
+        - [1, 2]
+
+  - name: star_before_a_next
+    query: "LET _x = 1, a = 2 RETURN * NEXT RETURN *"
+    expect:
+      columns: [_x, a]
+      rows:
+        - [1, 2]
+
+  - name: made_up_names_stay_hidden
+    setup:
+      - "INSERT (:X)-[:R]->(:Y)"
+    query: "MATCH (_a:X)-->()-[]->() RETURN * // _anon_0, _anon_1"
+    expect:
+      columns: [_a]
+      rows: []
+
+  - name: a_star_gives_a_value_per_row
+    query: "UNWIND [1, 2, 2] AS _x RETURN *"
+    expect:
+      columns: [_x]
+      rows:
+        - [1]
+        - [2]
+        - [2]
+
+  - name: a_create_after_a_distinct_star_runs_per_row
+    setup:
+      - "CALL { UNWIND [1, 2, 2] AS _x RETURN DISTINCT * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_create_after_a_union_of_stars_runs_per_row
+    setup:
+      - "CALL { UNWIND [1, 2] AS _x RETURN * UNION UNWIND [2, 3] AS _x RETURN * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [3]
+
+  - name: a_star_returns_the_column_of_a_procedure
+    setup:
+      - "CREATE PROCEDURE twice() RETURNS (_x INTEGER) AS { UNWIND [1, 2, 2] AS y RETURN y AS _x }"
+    query: "CALL twice() RETURN DISTINCT *"
+    expect:
+      columns: [_x]
+      rows:
+        - [1]
+        - [2]
+
+  - name: a_star_at_the_end_of_a_call_keeps_a_column_without_an_alias
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { CALL { MATCH (n:W) RETURN n.i + 1 } RETURN DISTINCT * } RETURN *"
+    expect:
+      columns: ["n.i + 1"]
+      rows:
+        - [2]
+        - [3]
+
+  - name: a_create_after_a_distinct_star_runs_per_row_of_a_column_without_an_alias
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { CALL { MATCH (n:W) RETURN n.i } RETURN DISTINCT * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_create_after_a_union_of_stars_runs_per_row_of_a_column_without_an_alias
+    setup:
+      - "INSERT (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { CALL { MATCH (n:W) RETURN abs(n.i) } RETURN * UNION CALL { MATCH (n:W) RETURN abs(n.i) } RETURN * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]

@@ -1,0 +1,1096 @@
+# A sort key `p.k` beside a new column `p` reads the column. A text, a number or a list has no
+# properties: the rows stayed unsorted without an error, so a LIMIT and a DELETE after it took the
+# wrong node. Now the query fails, a key that repeats an item reads the item, and the plain key of a
+# RETURN reads the variable that the column hides.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A sort key over a column that hides a variable
+  dataset: empty
+
+tests:
+
+  - name: with_another_property
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_descending_and_limit
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY p.k DESC LIMIT 1 RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_two_keys
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY p, p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_number_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.k AS p ORDER BY p.name RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_list_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH [p.name] AS p ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_map_as_the_variable
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "UNWIND [{name: 'Gus', k: 2}, {name: 'Alix', k: 3}, {name: 'Mia', k: 1}] AS p WITH p.name AS p ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_where
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p WHERE p <> 'Gus' ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY p.k + 0 RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_function
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY abs(p.k) RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_case
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY CASE WHEN p.k > 2 THEN 0 ELSE 1 END RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_an_id
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY id(p) RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_keys
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY keys(p) RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_distinct
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH DISTINCT p.name AS p ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_count
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p, count(*) AS c ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: return_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS p ORDER BY p.k + 0"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: return_a_count
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS p, count(*) AS c ORDER BY p.k"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: return_distinct_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k + 0"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: call_body
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "CALL { MATCH (p:P) RETURN p.name AS p ORDER BY p.k LIMIT 1 } RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY p.name RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_the_property_beside_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p, p.k AS k ORDER BY p.k RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: with_a_sum_of_the_property_beside_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p, p.k AS k ORDER BY p.k + 0 RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: with_distinct_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH DISTINCT p.name AS p ORDER BY p.name RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_distinct_the_property_beside_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH DISTINCT p.name AS p, p.k AS k ORDER BY abs(p.k) RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: with_a_count_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p, count(*) AS c ORDER BY p.name RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_a_count_the_property_beside_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p, p.k AS k, count(*) AS c ORDER BY p.k + 0 RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: call_body_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "CALL { MATCH (p:P) RETURN p.name AS p ORDER BY p.name LIMIT 1 } RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Alix]
+
+  - name: with_the_column_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS p ORDER BY p DESC RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: with_a_node_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P), (q:P) WHERE q.name = p.o WITH q AS p, p.name AS n ORDER BY p.k RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_a_sum_and_a_node_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P), (q:P) WHERE q.name = p.o WITH q AS p, p.name AS n ORDER BY p.k + 0 RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_a_map_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, {k: -p.k} AS p ORDER BY p.k RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_a_map_without_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, {x: 1} AS p ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_a_null_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, p.nothing AS p ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_a_date_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, date('2024-01-0' + toString(4 - p.k)) AS p ORDER BY p.day RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: with_a_list_item_of_that_name
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, p.name AS p ORDER BY [p IN [{k: 1}] | p.k], n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: without_a_row
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:Nobody) WITH p.name AS p ORDER BY p.k RETURN count(*) AS p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [0]
+
+  - name: a_dropped_node
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n WITH n, 9 AS p ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: a_dropped_node_after_a_count
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, count(*) AS c WITH n, 9 AS p ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: a_dropped_node_before_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, count(*) AS c WITH n, 9 AS p, sum(c) AS s ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: a_dropped_relationship_after_a_count
+    setup:
+      - "INSERT (a:P {name: 'Gus', k: 2, o: 'Gus'}), (b:P {name: 'Alix', k: 3, o: 'Mia'}), (c:P {name: 'Mia', k: 1, o: 'Alix'}), (a)-[:R {k: 1}]->(b), (b)-[:R {k: 3}]->(c), (c)-[:R {k: 2}]->(a)"
+    query: "MATCH (p:P)-[r:R]->() WITH p.name AS n, count(*) AS c WITH n, 9 AS r ORDER BY r.k, type(r), n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: return_another_property
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: return_another_property_with_limit
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS p ORDER BY p.k DESC LIMIT 1"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Alix]
+
+  - name: return_a_map_with_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, {k: -p.k} AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Alix, {k: -3}]
+        - [Gus, {k: -2}]
+        - [Mia, {k: -1}]
+
+  - name: return_a_map_without_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, {x: 1} AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Mia, {x: 1}]
+        - [Gus, {x: 1}]
+        - [Alix, {x: 1}]
+
+  - name: return_a_map_or_nothing
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, CASE WHEN p.k > 2 THEN {k: 0} END AS p ORDER BY p.k, n"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Alix, {k: 0}]
+        - [Gus, null]
+        - [Mia, null]
+
+  - name: return_a_map_or_nothing_with_limit
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, CASE WHEN p.k > 2 THEN {k: 0} END AS p ORDER BY p.k, n LIMIT 2"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Alix, {k: 0}]
+        - [Gus, null]
+
+  - name: return_a_map_or_nothing_descending
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, CASE WHEN p.k > 2 THEN {k: 0} END AS p ORDER BY p.k DESC NULLS LAST, n"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Alix, {k: 0}]
+        - [Gus, null]
+        - [Mia, null]
+
+  - name: return_a_map_or_nothing_of_a_with
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, CASE WHEN p.k > 2 THEN {k: 0, who: p} END AS x RETURN p.name AS n, x AS p ORDER BY p.k, n SKIP 1"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Gus, null]
+        - [Mia, null]
+
+  - name: return_a_text_or_nothing
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, CASE WHEN p.k > 2 THEN p.name END AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Mia, null]
+        - [Gus, null]
+        - [Alix, Alix]
+
+  - name: return_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS p ORDER BY p.name DESC LIMIT 1"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+
+  - name: return_distinct_another_property
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: return_distinct_a_name_twice
+    setup:
+      - "INSERT (:P {name: 'Mia', k: 4}), (:P {name: 'Butch', k: 2}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 3})"
+    query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Butch]
+        - [Jules]
+
+  - name: return_distinct_a_name_twice_descending
+    setup:
+      - "INSERT (:P {name: 'Mia', k: 4}), (:P {name: 'Butch', k: 2}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 3})"
+    query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k DESC"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Jules]
+        - [Butch]
+
+  - name: return_distinct_a_name_twice_and_limit
+    setup:
+      - "INSERT (:P {name: 'Mia', k: 2}), (:P {name: 'Butch', k: 3}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 4})"
+    query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k LIMIT 2"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Butch]
+
+  - name: return_distinct_a_name_twice_skip_and_limit
+    setup:
+      - "INSERT (:P {name: 'Mia', k: 2}), (:P {name: 'Butch', k: 3}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 4})"
+    query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k SKIP 1 LIMIT 2"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Butch]
+        - [Jules]
+
+  - name: let_another_property
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) LET p = p.name ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: let_the_property_beside_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) LET p = p.name, k = p.k ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: let_the_property_before_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) LET k = p.k LET p = p.name ORDER BY k RETURN p"
+    expect:
+      ordered: true
+      columns: [p]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: for_another_property
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) FOR p IN [p.name] ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: let_over_a_node_the_with_keeps
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, count(*) AS c LET p = p.name ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: let_over_a_dropped_node
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n LET p = 9 ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: let_over_a_dropped_node_after_a_count
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, count(*) AS c LET p = 9 ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: let_over_a_dropped_node_after_distinct
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH DISTINCT p.name AS n LET p = 9 ORDER BY p.k, n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: let_over_a_dropped_relationship
+    setup:
+      - "INSERT (a:P {name: 'Gus', k: 2, o: 'Gus'}), (b:P {name: 'Alix', k: 3, o: 'Mia'}), (c:P {name: 'Mia', k: 1, o: 'Alix'}), (a)-[:R {k: 1}]->(b), (b)-[:R {k: 3}]->(c), (c)-[:R {k: 2}]->(a)"
+    query: "MATCH (p:P)-[r:R]->() WITH p.name AS n LET r = 9 ORDER BY r.k, type(r), n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: let_over_a_dropped_relationship_after_a_count
+    setup:
+      - "INSERT (a:P {name: 'Gus', k: 2, o: 'Gus'}), (b:P {name: 'Alix', k: 3, o: 'Mia'}), (c:P {name: 'Mia', k: 1, o: 'Alix'}), (a)-[:R {k: 1}]->(b), (b)-[:R {k: 3}]->(c), (c)-[:R {k: 2}]->(a)"
+    query: "MATCH (p:P)-[r:R]->() WITH p.name AS n, count(*) AS c LET r = 9 ORDER BY r.k, type(r), n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: for_over_a_dropped_relationship_after_a_count
+    setup:
+      - "INSERT (a:P {name: 'Gus', k: 2, o: 'Gus'}), (b:P {name: 'Alix', k: 3, o: 'Mia'}), (c:P {name: 'Mia', k: 1, o: 'Alix'}), (a)-[:R {k: 1}]->(b), (b)-[:R {k: 3}]->(c), (c)-[:R {k: 2}]->(a)"
+    query: "MATCH (p:P)-[r:R]->() WITH p.name AS n, count(*) AS c FOR r IN [9] ORDER BY r.k, type(r), n RETURN n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: no_delete_after_with_another_property
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p AS n, p.name AS p ORDER BY p.k DESC LIMIT 1 DETACH DELETE n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_set_after_with_another_property
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p AS n, p.name AS p ORDER BY p.k DESC LIMIT 1 SET n.first = true"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_delete_after_with_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p AS n, p.name AS p ORDER BY p.k + 0 DESC LIMIT 1 DETACH DELETE n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_set_after_with_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p AS n, p.name AS p ORDER BY p.k + 0 DESC LIMIT 1 SET n.first = true"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_delete_after_with_a_where
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p AS n, p.name AS p WHERE p <> 'Mia' ORDER BY p.k DESC LIMIT 1 DETACH DELETE n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_set_after_with_a_where
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p AS n, p.name AS p WHERE p <> 'Mia' ORDER BY p.k DESC LIMIT 1 SET n.first = true"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_delete_after_call_body
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "CALL { MATCH (p:P) RETURN p AS n, p.name AS p ORDER BY p.k DESC LIMIT 1 } DETACH DELETE n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_set_after_call_body
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "CALL { MATCH (p:P) RETURN p AS n, p.name AS p ORDER BY p.k DESC LIMIT 1 } SET n.first = true"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_delete_after_call_body_with_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "CALL { MATCH (p:P) RETURN p AS n, p.name AS p ORDER BY p.k + 0 DESC LIMIT 1 } DETACH DELETE n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_set_after_call_body_with_a_sum
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "CALL { MATCH (p:P) RETURN p AS n, p.name AS p ORDER BY p.k + 0 DESC LIMIT 1 } SET n.first = true"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: delete_after_with_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) WITH p AS n, p.name AS p ORDER BY p.name LIMIT 1 DETACH DELETE n"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: set_after_with_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) WITH p AS n, p.name AS p ORDER BY p.name LIMIT 1 SET n.first = true"
+      - "MATCH (p:P) WHERE p.first RETURN p.name AS name"
+    expect:
+      columns: [name]
+      rows:
+        - [Alix]
+
+  - name: delete_after_with_the_property_beside_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) WITH p AS n, p.name AS p, p.k AS k ORDER BY p.k + 0 DESC LIMIT 1 DETACH DELETE n"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: set_after_with_the_property_beside_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) WITH p AS n, p.name AS p, p.k AS k ORDER BY p.k + 0 DESC LIMIT 1 SET n.first = true"
+      - "MATCH (p:P) WHERE p.first RETURN p.name AS name"
+    expect:
+      columns: [name]
+      rows:
+        - [Alix]
+
+  - name: delete_after_with_a_node_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P), (q:P) WHERE q.name = p.o WITH q AS n, q AS p ORDER BY p.k DESC LIMIT 1 DETACH DELETE n"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: set_after_with_a_node_as_the_column
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P), (q:P) WHERE q.name = p.o WITH q AS n, q AS p ORDER BY p.k DESC LIMIT 1 SET n.first = true"
+      - "MATCH (p:P) WHERE p.first RETURN p.name AS name"
+    expect:
+      columns: [name]
+      rows:
+        - [Alix]
+
+  - name: delete_after_call_body_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "CALL { MATCH (p:P) RETURN p AS n, p.name AS p ORDER BY p.name LIMIT 1 } DETACH DELETE n"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: set_after_call_body_the_property_itself
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "CALL { MATCH (p:P) RETURN p AS n, p.name AS p ORDER BY p.name LIMIT 1 } SET n.first = true"
+      - "MATCH (p:P) WHERE p.first RETURN p.name AS name"
+    expect:
+      columns: [name]
+      rows:
+        - [Alix]
+
+  - name: a_count_named_like_the_variable
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN count(*) AS p ORDER BY p.k"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: a_distinct_count_named_like_the_variable
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN DISTINCT count(*) AS p ORDER BY p.k"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: a_grouped_count_named_like_the_variable
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, count(*) AS p ORDER BY p.k"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: a_grouped_distinct_count_named_like_the_variable
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN DISTINCT p.name AS n, count(*) AS p ORDER BY p.k"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: a_count_of_a_with_named_like_the_variable
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p.name AS n, count(*) AS p ORDER BY p.k RETURN n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: a_count_named_like_the_variable_beside_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, p.k AS m, count(*) AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [n, m, p]
+      rows:
+        - [Mia, 1, 1]
+        - [Gus, 2, 1]
+        - [Alix, 3, 1]
+
+  - name: a_sum_named_like_the_variable_as_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS n, sum(p.k) AS p ORDER BY p"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows:
+        - [Mia, 1]
+        - [Gus, 2]
+        - [Alix, 3]
+
+  - name: a_grouped_node_beside_a_count
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, count(*) AS c ORDER BY p.k RETURN p.name AS n"
+    expect:
+      ordered: true
+      columns: [n]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: a_count_named_like_the_variable_of_no_group
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:Nobody) RETURN p.name AS n, count(*) AS p ORDER BY p.k"
+    expect:
+      ordered: true
+      columns: [n, p]
+      rows: []
+
+  - name: return_a_column_named_like_another_node
+    setup:
+      - "INSERT (:P {name: 'Alix', text: 'a'})-[:R]->(:Q {age: 30}), (:P {name: 'Gus', text: 'g'})-[:R]->(:Q {age: 10}), (:P {name: 'Mia', text: 'm'})-[:R]->(:Q {age: 20})"
+    query: "MATCH (q:P)-[:R]->(p:Q) RETURN q.name AS p, q.text AS t ORDER BY p.age"
+    expect:
+      ordered: true
+      columns: [p, t]
+      rows:
+        - [Gus, g]
+        - [Mia, m]
+        - [Alix, a]
+
+  - name: return_a_column_named_like_another_node_and_limit
+    setup:
+      - "INSERT (:P {name: 'Alix', text: 'a'})-[:R]->(:Q {age: 30}), (:P {name: 'Gus', text: 'g'})-[:R]->(:Q {age: 10}), (:P {name: 'Mia', text: 'm'})-[:R]->(:Q {age: 20})"
+    query: "MATCH (q:P)-[:R]->(p:Q) RETURN q.name AS p, q.text AS t ORDER BY p.age LIMIT 1"
+    expect:
+      ordered: true
+      columns: [p, t]
+      rows:
+        - [Gus, g]
+
+  - name: return_a_column_named_like_another_node_descending_and_limit
+    setup:
+      - "INSERT (:P {name: 'Alix', text: 'a'})-[:R]->(:Q {age: 30}), (:P {name: 'Gus', text: 'g'})-[:R]->(:Q {age: 10}), (:P {name: 'Mia', text: 'm'})-[:R]->(:Q {age: 20})"
+    query: "MATCH (q:P)-[:R]->(p:Q) RETURN q.name AS p, q.text AS t ORDER BY p.age DESC LIMIT 2"
+    expect:
+      ordered: true
+      columns: [p, t]
+      rows:
+        - [Alix, a]
+        - [Mia, m]
+
+  - name: with_a_variable_quoted_like_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH p.name AS p, `p.k` AS z ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_distinct_a_variable_quoted_like_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH DISTINCT p.name AS p, `p.k` AS z ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: with_a_count_a_variable_quoted_like_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH p.name AS p, `p.k` AS z, count(*) AS c ORDER BY p.k RETURN p"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_delete_after_with_a_variable_quoted_like_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH p AS n, p.name AS p, `p.k` AS z ORDER BY p.k LIMIT 1 DETACH DELETE n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_delete_after_with_distinct_a_variable_quoted_like_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH DISTINCT p AS n, p.name AS p, `p.k` AS z ORDER BY p.k LIMIT 1 DETACH DELETE n"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: no_set_after_with_a_count_a_variable_quoted_like_the_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH p AS n, p.name AS p, `p.k` AS z, count(*) AS c ORDER BY p.k LIMIT 1 SET n.first = true"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: delete_after_with_the_property_beside_a_variable_quoted_like_it
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH p AS n, p.name AS p, `p.k` AS z, p.k AS k ORDER BY p.k LIMIT 1 DETACH DELETE n"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: delete_after_with_a_quoted_key_beside_the_property_it_reads_like
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) WITH p, 0 - p.k AS `p.k` WITH p AS n, p.name AS p, p.k AS k, `p.k` AS z ORDER BY `p.k` LIMIT 1 DETACH DELETE n"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: delete_after_next_a_node_by_a_computed_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN q AS p ORDER BY p.k + 0 LIMIT 1 NEXT DETACH DELETE p"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: delete_after_next_a_node_from_coalesce
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN coalesce(q, null) AS p ORDER BY p.k LIMIT 1 NEXT DETACH DELETE p"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: delete_after_next_a_map
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) RETURN p.name AS n, {k: 0 - p.k} AS p ORDER BY p.k LIMIT 1 NEXT MATCH (x:P {name: n}) DETACH DELETE x"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: delete_after_next_a_text_by_its_plain_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "MATCH (p:P) RETURN p.name AS p ORDER BY p.k LIMIT 1 NEXT MATCH (x:P {name: p}) DETACH DELETE x"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: no_delete_after_next_a_text_by_a_computed_key
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS p ORDER BY p.k + 0 LIMIT 1 NEXT MATCH (x:P {name: p}) DETACH DELETE x"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: next_after_a_case_over_a_new_name_and_a_variable
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "MATCH (p:P) RETURN p.name AS name ORDER BY CASE WHEN name = 'Gus' THEN 0 ELSE 1 END, p.k NEXT RETURN name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Gus]
+        - [Mia]
+        - [Alix]
+
+  - name: no_delete_after_a_call_body_with_a_count_beside_an_import
+    setup:
+      - "INSERT (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "UNWIND [1] AS z CALL (z) { MATCH (p:P) WITH p.name AS n, p.name AS p, count(*) AS c ORDER BY p.k LIMIT 1 RETURN n } MATCH (x:P {name: n}) DETACH DELETE x"
+    expect:
+      error: "reads the column p, which hides the variable p"

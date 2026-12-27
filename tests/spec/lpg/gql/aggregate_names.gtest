@@ -1,0 +1,71 @@
+# The columns of an aggregation keep their names apart: an aggregate whose alias is the
+# name of a variable the clause groups by, and a quoted alias that reads like an expression.
+
+meta:
+  language: gql
+  model: lpg
+  title: Names of aggregates
+  dataset: empty
+
+tests:
+
+  - name: count_named_like_the_grouped_variable
+    query: "UNWIND [5, 5, 7] AS x RETURN x AS y, count(*) AS x ORDER BY y"
+    expect:
+      ordered: true
+      rows:
+        - [5, 2]
+        - [7, 1]
+
+  - name: sum_in_a_with_named_like_its_variable
+    query: "UNWIND [5, 5, 7] AS x WITH x AS y, sum(x) AS x RETURN y, x ORDER BY y"
+    expect:
+      ordered: true
+      rows:
+        - [5, 10]
+        - [7, 7]
+
+  - name: count_named_like_the_grouped_node
+    setup:
+      - "INSERT (:P {k: 1, g: 'a'}), (:P {k: 2, g: 'a'}), (:P {k: 3, g: 'b'})"
+    query: "MATCH (n:P) WITH n AS a, count(*) AS n RETURN a.k, n ORDER BY a.k"
+    expect:
+      ordered: true
+      rows:
+        - [1, 1]
+        - [2, 1]
+        - [3, 1]
+
+  # Reported by weeksie in #877.
+  - name: quoted_alias_that_reads_like_the_key
+    setup:
+      - "INSERT (:P {k: 1, g: 'a'}), (:P {k: 2, g: 'a'}), (:P {k: 3, g: 'b'})"
+    query: "MATCH (a:P) RETURN a.g AS x, count(*) AS `a.g` ORDER BY x"
+    expect:
+      ordered: true
+      rows:
+        - [a, 2]
+        - [b, 1]
+
+  # Reported by weeksie in #877.
+  - name: count_of_a_variable_named_star
+    setup:
+      - "INSERT (:P {k: 1, g: 'a'}), (:P {k: 2, g: 'a'}), (:P {k: 3, g: 'b'})"
+    query: "MATCH (a:P) WITH a, null AS `*` RETURN count(`*`) AS c, count(*) AS d"
+    expect:
+      rows:
+        - [0, 3]
+
+  - name: a_write_after_a_count_named_like_its_variable
+    setup:
+      - "INSERT (:P {k: 1}), (:P {k: 2}), (:P {k: 3})"
+      - |
+        UNWIND [2, 2, 3] AS x WITH x AS y, count(*) AS x
+        MATCH (n:P {k: y}) SET n.c = x
+    query: "MATCH (n:P) RETURN n.k AS k, n.c AS c ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [1, null]
+        - [2, 2]
+        - [3, 1]

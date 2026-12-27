@@ -5,8 +5,11 @@
 //! Each function takes already-planned input operators and column lists,
 //! plus a schema derivation function to handle LPG vs RDF type differences.
 
+use std::collections::BTreeSet;
+
 use crate::query::plan::{
-    BinaryOp, ListPredicateKind, LogicalExpression, LogicalOperator, MapProjectionEntry, UnaryOp,
+    BinaryOp, DistinctColumns, ListPredicateKind, LogicalExpression, LogicalOperator,
+    MapProjectionEntry, UnaryOp, is_unnamed,
 };
 use grafeo_common::types::{LogicalType, TemporalComparison, Value};
 use grafeo_common::utils::error::{Error, Result};
@@ -38,25 +41,36 @@ pub(crate) fn build_skip(
 
 /// Builds a DISTINCT physical operator.
 ///
-/// Handles both full-row dedup and column-specific dedup (when `distinct.columns` is set).
+/// It compares the columns `compared` says; over none of them every row is the same.
+/// `written` holds the names of the statement that start with `_`, which a `*` stands for.
 /// The keys read a local datetime against a zoned one as `temporal` reads it
 /// (the statement's `=`; `TypesApart` for SPARQL, which compares its terms as
 /// they are).
 pub(crate) fn build_distinct(
     input: Box<dyn Operator>,
     columns: Vec<String>,
-    distinct_columns: Option<&[String]>,
+    compared: &DistinctColumns,
+    written: &BTreeSet<String>,
     temporal: TemporalComparison,
 ) -> (Box<dyn Operator>, Vec<String>) {
-    let col_indices: Vec<usize> = distinct_columns
-        .into_iter()
-        .flatten()
-        .filter_map(|name| columns.iter().position(|c| c == name))
-        .collect();
-    let operator = if col_indices.is_empty() {
-        DistinctOperator::new(input)
-    } else {
-        DistinctOperator::on_columns(input, col_indices)
+    let positions = match compared {
+        DistinctColumns::All => None,
+        DistinctColumns::Only(names) => {
+            let found: Vec<usize> = names
+                .iter()
+                .filter_map(|name| columns.iter().position(|column| column == name))
+                .collect();
+            (!found.is_empty()).then_some(found)
+        }
+        DistinctColumns::Star(unnamed) => Some(
+            (0..columns.len())
+                .filter(|&position| !is_unnamed(&columns[position], unnamed, written))
+                .collect(),
+        ),
+    };
+    let operator = match positions {
+        None => DistinctOperator::new(input),
+        Some(positions) => DistinctOperator::on_columns(input, positions),
     };
     (Box::new(operator.with_temporal(temporal)), columns)
 }

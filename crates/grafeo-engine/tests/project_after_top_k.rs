@@ -220,6 +220,15 @@ fn the_plan_defers_only_what_it_may() {
             "m.id AS id ORDER BY id LIMIT 3"
         ),
         "MATCH (m:C) RETURN {n: m} AS wrapped, m.content AS content, m.id AS id ORDER BY id LIMIT 3",
+        // `node` is a new name, and `m` the variable itself
+        "MATCH (m:C) RETURN m AS node, m.content AS content ORDER BY node.id LIMIT 3",
+        "MATCH (m:C) RETURN m, m.content AS content ORDER BY m.id LIMIT 3",
+        // a key that reads the column itself, though it has the name of a variable
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p LIMIT 3",
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p DESC LIMIT 3",
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY toLower(p) LIMIT 3",
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m AS p, m.content AS content ORDER BY -p.length LIMIT 3",
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN {k: m.length} AS p, m.content AS content ORDER BY -p.k LIMIT 3",
     ] {
         let text = plan(&db, query, all);
         assert!(
@@ -234,6 +243,10 @@ fn the_plan_defers_only_what_it_may() {
         "MATCH (m:C) RETURN m.id AS id ORDER BY id LIMIT 3",
         "MATCH (n:C) RETURN n AS m, n.content AS content ORDER BY m._id LIMIT 3",
         "MATCH (m:C) RETURN m.id AS id, m.content AS content ORDER BY id",
+        // a property of a column that has the name of a variable, which it may read
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p.name LIMIT 3",
+        "MATCH (m:C)-[r:REPLY]->(:P) RETURN m.id AS r, m.content AS content ORDER BY r.w LIMIT 3",
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p, p.name LIMIT 3",
     ] {
         let text = plan(&db, query, all);
         assert!(

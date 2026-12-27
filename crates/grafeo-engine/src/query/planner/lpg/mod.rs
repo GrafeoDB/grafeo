@@ -276,6 +276,10 @@ pub struct Planner {
     /// The addresses of the operators that give the statement its result (see
     /// [`results_of`]). Empty for a body that passes its nodes on.
     results: std::cell::RefCell<Vec<usize>>,
+    /// The names a `*` stands for that start with `_`: the statement's words
+    /// (see [`LogicalPlan::written_names`]) and the columns of the procedures
+    /// planned so far, which a call without `YIELD` binds unspelled.
+    pub(super) written_names: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Edge conditions a filter hands to the variable-length expand that
     /// binds their path, to check during its search (see
     /// `plan_filter_into_variable_length_expand`).
@@ -435,6 +439,7 @@ impl Planner {
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
             results: std::cell::RefCell::new(Vec::new()),
+            written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -520,6 +525,7 @@ impl Planner {
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
             results: std::cell::RefCell::new(Vec::new()),
+            written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -1200,9 +1206,12 @@ impl Planner {
     }
 
     /// Records the names of `logical_plan` that the column names the planner
-    /// makes up for anonymous edges skip.
-    fn take_edge_names(&self, logical_plan: &LogicalPlan) {
+    /// makes up for anonymous edges skip, and the ones a `*` stands for.
+    fn take_names(&self, logical_plan: &LogicalPlan) {
         *self.taken_edge_names.borrow_mut() = edge_names_of(&logical_plan.root);
+        self.written_names
+            .borrow_mut()
+            .clone_from(&logical_plan.written_names);
     }
 
     /// Records which operators of `logical_plan` give the statement its result.
@@ -1235,7 +1244,7 @@ impl Planner {
         let warnings = self.warnings();
         warnings.raise_all(logical_plan.warnings);
         let _warnings = grafeo_core::execution::warnings::enter(warnings);
-        self.take_edge_names(logical_plan);
+        self.take_names(logical_plan);
         self.no_rows_first.set(logical_plan.no_rows_first);
         self.find_reachability_expands(&logical_plan.root);
         let (operator, columns) = self.plan_operator(&logical_plan.root)?;
@@ -1264,7 +1273,7 @@ impl Planner {
         let warnings = self.warnings();
         warnings.raise_all(logical_plan.warnings);
         let _warnings = grafeo_core::execution::warnings::enter(warnings);
-        self.take_edge_names(logical_plan);
+        self.take_names(logical_plan);
         self.take_results(logical_plan);
         self.no_rows_first.set(logical_plan.no_rows_first);
         self.find_reachability_expands(&logical_plan.root);
@@ -1470,10 +1479,17 @@ impl Planner {
             LogicalOperator::SetProperty(set_prop) => self.plan_set_property(set_prop),
             LogicalOperator::ShortestPath(sp) => self.plan_shortest_path(sp),
             LogicalOperator::MapCollect(mc) => self.plan_map_collect(mc),
-            LogicalOperator::CallProcedure(call) if load::is_load(call) => {
-                self.plan_load_call(call)
+            LogicalOperator::CallProcedure(call) => {
+                let (operator, columns) = if load::is_load(call) {
+                    self.plan_load_call(call)?
+                } else {
+                    self.plan_call_procedure(call)?
+                };
+                self.written_names
+                    .borrow_mut()
+                    .extend(columns.iter().cloned());
+                Ok((operator, columns))
             }
-            LogicalOperator::CallProcedure(call) => self.plan_call_procedure(call),
             LogicalOperator::ParameterScan(param_scan) => self.plan_parameter_scan(param_scan),
             LogicalOperator::DelimScan(scan) => self.plan_delim_scan(scan),
             LogicalOperator::MultiWayJoin(mwj) => self.plan_multi_way_join(mwj),
@@ -2607,7 +2623,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
-                columns: None,
+                columns: crate::query::plan::DistinctColumns::All,
             })),
         }));
 
@@ -2633,7 +2649,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
-                columns: Some(vec!["n".to_string()]),
+                columns: crate::query::plan::DistinctColumns::Only(vec!["n".to_string()]),
             })),
         }));
 
@@ -2660,7 +2676,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
-                columns: Some(vec!["nonexistent".to_string()]),
+                columns: crate::query::plan::DistinctColumns::Only(vec!["nonexistent".to_string()]),
             })),
         }));
 
@@ -4044,6 +4060,7 @@ mod tests {
             ],
             input: Box::new(scan_person("n")),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let logical = LogicalPlan::new(LogicalOperator::MapCollect(MapCollectOp {
             key_var: "k".to_string(),

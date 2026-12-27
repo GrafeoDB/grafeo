@@ -137,9 +137,9 @@ pub(crate) const EDGE_WRITERS: [&str; 3] = [
 ];
 
 /// Beside a column `p` that hides the variable `p`, a key `p.k` of a body is the column's, as after
-/// a WITH. A RETURN that ends a statement, a procedure or a VALUE leaves it to the variable where
-/// the column may hold no map. The map's `k` runs against the node's, so the first row is the node
-/// with 3 by the column and the node with 1 by the variable.
+/// a WITH. A RETURN that ends a statement, a procedure or a VALUE reads the column first too, and
+/// the variable where that ties. The map's `k` runs against the node's, so the first row is the
+/// node with 3 by the column and the node with 1 by the variable.
 #[test]
 fn a_sorted_body_reads_the_column_that_hides_a_variable() {
     let database = || {
@@ -177,8 +177,8 @@ fn a_sorted_body_reads_the_column_that_hides_a_variable() {
             // After DISTINCT and after an aggregate the key is the item it repeats
             (format!("CALL {{ {repeated} }} RETURN n"), &[1]),
             (format!("CALL {{ {grouped} }} RETURN n"), &[1]),
-            (sorted.to_string(), &[1]),
-            ("CALL w() YIELD n RETURN n".to_string(), &[1]),
+            (sorted.to_string(), &[3]),
+            ("CALL w() YIELD n RETURN n".to_string(), &[3]),
         ] {
             let first: Vec<Value> = (rows(&database(), language, &query).iter())
                 .map(|row| row[0].clone())
@@ -198,7 +198,7 @@ fn a_sorted_body_reads_the_column_that_hides_a_variable() {
     }
     let value = "RETURN VALUE { MATCH (p:P) RETURN p.m AS p ORDER BY p.k LIMIT 1 } AS v \
                  NEXT RETURN 0 - v.k";
-    assert_eq!(rows(&database(), "gql", value), [[Value::Int64(1)]]);
+    assert_eq!(rows(&database(), "gql", value), [[Value::Int64(3)]]);
 }
 
 /// A body that leaves the node with `k` 3, once.

@@ -590,6 +590,10 @@ impl Recipe {
             .taken_edge_names
             .borrow_mut()
             .clone_from(&self.names);
+        planner
+            .written_names
+            .borrow_mut()
+            .clone_from(&plan.written_names);
         planner.warnings().raise_all(plan.warnings);
         let Some((operator, columns)) = open_step(&self.root, &plan.root, plan.count_clauses, ctx)?
         else {

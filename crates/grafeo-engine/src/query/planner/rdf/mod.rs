@@ -1552,7 +1552,8 @@ impl RdfPlanner {
         let (op, cols) = common::build_distinct(
             input_op,
             columns,
-            distinct.columns.as_deref(),
+            &distinct.columns,
+            &std::collections::BTreeSet::new(),
             grafeo_common::types::TemporalComparison::TypesApart,
         );
         Ok((op, cols, types))
@@ -5881,7 +5882,7 @@ mod tests {
         // Wrap in Distinct
         let distinct = LogicalOperator::Distinct(DistinctOp {
             input: Box::new(scan.clone()),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         });
         let (_op, _cols, distinct_types) = planner.plan_operator(&distinct).unwrap();
         assert_eq!(scan_types, distinct_types, "Distinct preserves types");
@@ -6794,6 +6795,7 @@ mod tests {
             ],
             input: Box::new(scan),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let physical = planner.plan(&LogicalPlan::new(project)).unwrap();
         assert_eq!(physical.columns, vec!["n", "c"]);
@@ -7569,6 +7571,7 @@ mod tests {
                 }],
                 input: Box::new(input),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })
         };
         let skip = |input: LogicalOperator, count: usize| {
@@ -7580,7 +7583,7 @@ mod tests {
         let distinct = |input: LogicalOperator| {
             LogicalOperator::Distinct(DistinctOp {
                 input: Box::new(input),
-                columns: None,
+                columns: crate::query::plan::DistinctColumns::All,
             })
         };
         let k_of = |input: LogicalOperator, count: usize| {

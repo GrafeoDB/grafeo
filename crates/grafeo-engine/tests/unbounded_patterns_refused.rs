@@ -196,9 +196,7 @@ fn a_bounded_quantifier_needs_nothing() {
 #[test]
 fn sql_pgq_refuses_an_unbounded_pattern_too() {
     let db = cycle();
-    let table = |r#match: &str| {
-        format!("SELECT * FROM GRAPH_TABLE ({match} COLUMNS (a.name AS a, b.name AS b))")
-    };
+    let table = |r#match: &str| format!("SELECT * FROM GRAPH_TABLE ({match} COLUMNS (1 AS one))");
     for pattern in UNBOUNDED {
         for refused in [
             format!("MATCH {pattern}"),

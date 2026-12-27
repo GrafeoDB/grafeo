@@ -1,6 +1,6 @@
 //! Where the conditions inside the patterns of a MATCH are put in its plan.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -32,6 +32,9 @@ pub(crate) struct PatternConditions {
     elsewhere: RefCell<HashSet<String>>,
     /// The conditions that wait, in the order they are written.
     waiting: RefCell<Vec<LogicalExpression>>,
+    /// Whether a condition without a subquery waits for a later element too
+    /// (see [`Self::reading_ahead`]).
+    all_wait: Cell<bool>,
 }
 
 impl PatternConditions {
@@ -51,7 +54,9 @@ impl PatternConditions {
         let shared = self.shared.replace(shared);
         let elsewhere = self.elsewhere.take();
         let refused = self.refused.take();
+        let all_wait = self.all_wait.replace(false);
         let translated = self.apart(elements, translate);
+        self.all_wait.set(all_wait);
         self.refused.replace(refused);
         self.elsewhere.replace(elsewhere);
         self.shared.replace(shared);
@@ -156,6 +161,19 @@ impl PatternConditions {
         Ok(waiting.into_iter().fold(translated?, wrap_filter))
     }
 
+    /// Translates a pattern that is there once by its quantifier (`{1}`): as in
+    /// one that repeats, any condition may read the elements after its own.
+    #[cfg(feature = "gql")]
+    pub(crate) fn reading_ahead(
+        &self,
+        translate: impl FnOnce() -> Result<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        let before = self.all_wait.replace(true);
+        let translated = translate();
+        self.all_wait.set(before);
+        translated
+    }
+
     /// Translates elements whose conditions may not read the names of
     /// `refused`, each with the message of the error.
     pub(crate) fn refusing(
@@ -242,7 +260,8 @@ impl PatternConditions {
     }
 
     /// `plan` with `condition` on its rows, unless it waits: when a subquery in
-    /// it names an element that `plan` does not bind, or when it may raise an
+    /// it (or it, see [`Self::reading_ahead`]) names an element that `plan` does
+    /// not bind, or when it may raise an
     /// error and one written before it waits, which may keep the row from it.
     /// `imports` is what a `WITH *` in `plan` imports.
     ///
@@ -259,7 +278,7 @@ impl PatternConditions {
         let waits = {
             let elements = self.elements.borrow();
             !elements.is_empty()
-                && (has_subquery(&condition) && {
+                && ((self.all_wait.get() || has_subquery(&condition)) && {
                     let mut names = HashSet::new();
                     let known = condition_reads(&condition, &mut names);
                     names.retain(|name| elements.contains(name));

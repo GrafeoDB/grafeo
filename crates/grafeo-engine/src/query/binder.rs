@@ -253,6 +253,9 @@ struct GivenVariable {
 pub struct BindingContext {
     /// Map from variable name to its info, in definition order.
     variables: IndexMap<String, VariableInfo>,
+    /// The columns a `CALL { ... }` returns without an alias, by the text of
+    /// their expression: a `*` stands for them, and no other clause names one.
+    columns: HashSet<String>,
 }
 
 impl BindingContext {
@@ -261,6 +264,7 @@ impl BindingContext {
     pub fn new() -> Self {
         Self {
             variables: IndexMap::new(),
+            columns: HashSet::new(),
         }
     }
 
@@ -545,6 +549,7 @@ impl Binder {
                 }
                 let subqueries = self.read_by_subqueries.len();
                 let mut given = Vec::with_capacity(project.projections.len());
+                let mut columns = HashSet::new();
                 for projection in &project.projections {
                     self.note_projected(&projection.expression);
                     self.validate_expression(&projection.expression)?;
@@ -557,6 +562,10 @@ impl Binder {
                         let name = crate::query::planner::common::expression_to_string(
                             &projection.expression,
                         );
+                        if self.context.columns.contains(&name) {
+                            columns.insert(name);
+                            continue;
+                        }
                         let info = self.context.get(&name).cloned().unwrap_or(VariableInfo {
                             name,
                             data_type: LogicalType::Any,
@@ -574,7 +583,10 @@ impl Binder {
                 // ends the scope of what it leaves out: its rows hold only
                 // the projected columns.
                 if !project.pass_through_input {
-                    self.context = BindingContext::new();
+                    self.context = BindingContext {
+                        columns,
+                        ..BindingContext::new()
+                    };
                 }
                 for variable in given {
                     // A pattern's path variable (`p = (a)-->()-->(b)`),
@@ -1198,13 +1210,25 @@ impl Binder {
 
                 // A subquery returns new variables only, as in openCypher: an
                 // outer one, imported or not, would be bound twice.
-                let returned = apply.added_names();
+                // A column without an alias that a `*` stands for is no variable.
+                let of_a_star = apply.subplan.returned_variables();
+                let mut returned = apply.added_names();
+                returned.retain(|name| {
+                    !of_a_star.contains(name)
+                        || !bound.iter().any(|part| part.columns.contains(name))
+                });
                 if let Some(clash) = returned.iter().find(|name| outer_names.contains(*name)) {
                     return Err(binding_error_with_hint(
                         format!("Variable '{clash}' is already declared outside the CALL subquery"),
                         "return it under a new name",
                     ));
                 }
+
+                let nameless = |name: &String| {
+                    (bound.iter()).any(|part| part.columns.contains(name) || !part.contains(name))
+                };
+                let columns = apply.added_columns().into_iter().filter(nameless);
+                self.context.columns.extend(columns);
 
                 // Register output columns so downstream operators can reference
                 // them. A column is a node or an edge when every part of the
@@ -1474,9 +1498,11 @@ impl Binder {
     ) -> Result<()> {
         let before = self.context.clone();
         let mut after: IndexMap<String, VariableInfo> = IndexMap::new();
+        let mut columns = HashSet::new();
         for branch in branches {
             self.context = before.clone();
             self.bind_operator(branch)?;
+            columns.extend(self.context.columns.iter().cloned());
             for (name, info) in &self.context.variables {
                 match after.get_mut(name) {
                     Some(seen) if seen.is_node != info.is_node || seen.is_edge != info.is_edge => {
@@ -1491,7 +1517,10 @@ impl Binder {
                 }
             }
         }
-        self.context = BindingContext { variables: after };
+        self.context = BindingContext {
+            variables: after,
+            columns,
+        };
         Ok(())
     }
 
@@ -1523,7 +1552,7 @@ impl Binder {
         // be a list of relationships bound before (`WITH [r1, r2] AS rs MATCH
         // (a)-[rs*]->(b)`, TCK Match4 [8]).
         if let Some(ref edge_var) = expand.edge_variable {
-            let a_bound_list = expand.max_hops != Some(1)
+            let a_bound_list = !expand.binds_one_edge()
                 && self
                     .context
                     .get(edge_var)
@@ -1650,7 +1679,7 @@ impl Binder {
                 if name == "*" {
                     return Ok(());
                 }
-                if !self.context.contains(name) {
+                if !self.context.contains(name) && !self.context.columns.contains(name) {
                     return Err(undefined_variable_error(name, &self.context, ""));
                 }
                 Ok(())
@@ -2046,6 +2075,7 @@ impl Binder {
         for (name, info) in since.variables {
             self.context.add_variable(name, info);
         }
+        self.context.columns.extend(since.columns);
     }
 
     /// Binds an aggregate operator.
@@ -2086,7 +2116,7 @@ impl Binder {
         // can reference them (e.g. "n.city" from Property(n, city)).
         for expr in &agg.group_by {
             let col_name = crate::query::planner::common::expression_to_string(expr);
-            if !self.context.contains(&col_name) {
+            if !self.context.contains(&col_name) && !self.context.columns.contains(&col_name) {
                 self.context.add_variable(
                     col_name.clone(),
                     VariableInfo {
@@ -2648,6 +2678,7 @@ mod tests {
                     input: None,
                 })),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })),
         }));
 
@@ -2670,6 +2701,7 @@ mod tests {
             }],
             input: Box::new(LogicalOperator::Empty),
             pass_through_input: false,
+            group_variables: Vec::new(),
         }));
 
         let mut binder = Binder::new();
@@ -2695,6 +2727,7 @@ mod tests {
                 input: None,
             })),
             pass_through_input,
+            group_variables: Vec::new(),
         });
         LogicalPlan::new(LogicalOperator::Return(ReturnOp {
             items: vec![ReturnItem {
@@ -2739,6 +2772,7 @@ mod tests {
                 input: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         }));
         let ctx = Binder::new().bind(&plan).unwrap();
         assert_eq!(ctx.variable_names(), ["n.name"]);
@@ -2763,6 +2797,7 @@ mod tests {
             }],
             input: Box::new(scan("b")),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let plan = LogicalPlan::new(LogicalOperator::Join(JoinOp {
             left: Box::new(scan("a")),
@@ -3771,7 +3806,7 @@ mod tests {
                 label: None,
                 input: None,
             })),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         }));
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();
@@ -4837,6 +4872,7 @@ mod tests {
                 }],
                 input: Box::new(LogicalOperator::Empty),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })),
         }));
         let mut binder = Binder::new();
@@ -4881,6 +4917,7 @@ mod tests {
                 ],
                 input: Box::new(LogicalOperator::Empty),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })),
         }));
         let mut binder = Binder::new();
@@ -5010,6 +5047,7 @@ mod tests {
             projections,
             input: Box::new(LogicalOperator::Empty),
             pass_through_input: false,
+            group_variables: Vec::new(),
         }));
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();
@@ -5092,6 +5130,7 @@ mod tests {
                 input: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         }));
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();
@@ -5171,7 +5210,7 @@ mod tests {
                 })),
                 having: None,
             })),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         });
 
         let plan = LogicalPlan::new(LogicalOperator::Apply(ApplyOp {

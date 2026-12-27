@@ -288,6 +288,7 @@ impl<'d> GraphQLRdfTranslator<'_, 'd> {
                         .collect(),
                     input: Box::new(root.input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 if let Some(skip) = root.skip {
                     plan = wrap_skip(plan, skip);

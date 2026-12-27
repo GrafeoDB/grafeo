@@ -1945,6 +1945,7 @@ mod tests {
                 input: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
 
         let cardinality = estimator.estimate(&project);
@@ -1985,7 +1986,7 @@ mod tests {
                 label: Some("Person".to_string()),
                 input: None,
             })),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         });
 
         let cardinality = estimator.estimate(&distinct);
@@ -2483,7 +2484,7 @@ mod tests {
                 label: Some("Person".to_string()),
                 input: None,
             })),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         });
 
         let cardinality = estimator.estimate(&distinct);

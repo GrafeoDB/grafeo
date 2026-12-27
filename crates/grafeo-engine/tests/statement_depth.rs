@@ -542,6 +542,25 @@ fn hops_from_a(size: usize, edge: &str, node: &str) -> String {
     format!("(a){hops}")
 }
 
+/// `clause` of `size` repeated GQL patterns, each from the end of the one before, whose nodes and
+/// edges read `c` of the rows before the clause, and a `RETURN` of the lists of their edges
+/// (`read`) or of none.
+fn repeated_from_a(size: usize, clause: &str, read: bool) -> String {
+    let parts = joined(size, ", ", |i| {
+        let from = i
+            .checked_sub(1)
+            .map_or("a".to_string(), |i| format!("b{i}"));
+        format!("({from})((x{i} {{k: c.k}})-[e{i}:E {{k: c.k}}]->(y{i})){{1,2}}(b{i})")
+    });
+    let lists = joined(size, ", ", |i| format!("e{i}"));
+    let returned = if read {
+        lists
+    } else {
+        "count(*) AS c".to_string()
+    };
+    format!("MATCH (a), (c) {clause} {parts} RETURN {returned}")
+}
+
 /// An `OPTIONAL MATCH` whose `WHERE` is `before`, `size` hops and `after`: where it goes depends
 /// on what its subquery reads.
 fn optional_where(size: usize, before: &str, after: &str) -> String {
@@ -775,7 +794,60 @@ fn gql_clauses_that_read_the_variables_before_them_stop_at_the_plan_depth_limit(
         MAX_PLAN_DEPTH,
         MAX_PLAN_DEPTH - 16,
     );
-    let shapes = [insert, union, first_union, before_union, value_count, value];
+    let shapes = [
+        insert,
+        union,
+        first_union,
+        before_union,
+        value_count,
+        value,
+        (
+            "nodes repeated once of one OPTIONAL MATCH that read the row before",
+            |size| {
+                let nodes = joined(size, ", ", |i| {
+                    format!("((x{i}:A) WHERE x{i}.k = c.k){{1}}")
+                });
+                format!("MATCH (c) OPTIONAL MATCH {nodes} RETURN size(x0) AS s")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 2 - 8,
+        ),
+        (
+            "nodes repeated once of one MATCH that read the row before",
+            |size| {
+                let nodes = joined(size, ", ", |i| {
+                    format!("((x{i}:A) WHERE x{i}.k = c.k){{1}}")
+                });
+                format!("MATCH (c) MATCH {nodes} RETURN size(x0) AS s")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 4,
+        ),
+        (
+            "repeated patterns of one MATCH whose lists are read",
+            |size| repeated_from_a(size, "MATCH", true),
+            MAX_PLAN_DEPTH,
+            16,
+        ),
+        (
+            "repeated patterns of one MATCH whose lists nothing reads",
+            |size| repeated_from_a(size, "MATCH", false),
+            MAX_PLAN_DEPTH,
+            16,
+        ),
+        (
+            "repeated patterns of one OPTIONAL MATCH whose lists are read",
+            |size| repeated_from_a(size, "OPTIONAL MATCH", true),
+            MAX_PLAN_DEPTH,
+            16,
+        ),
+        (
+            "repeated patterns of one OPTIONAL MATCH whose lists nothing reads",
+            |size| repeated_from_a(size, "OPTIONAL MATCH", false),
+            MAX_PLAN_DEPTH,
+            16,
+        ),
+    ];
     assert_plan_walking_clauses_bounded(Language::Gql, &shapes);
     let chains: [Shape; 2] = [
         (

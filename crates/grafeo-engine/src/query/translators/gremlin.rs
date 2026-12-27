@@ -9,10 +9,10 @@ use crate::query::limits::{MAX_PLAN_DEPTH, plan_depth_error};
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CreateEdgeOp, CreateNodeOp,
-    DeleteOp, DistinctOp, ExpandDirection, ExpandOp, FilterOp, JoinOp, JoinType, LogicalExpression,
-    LogicalOperator, LogicalPlan, MapCollectOp, NodeScanOp, OtherwiseOp, ParameterScanOp, PathMode,
-    ProjectOp, Projection, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnaryOp, UnionOp,
-    UnwindOp,
+    DeleteOp, DistinctColumns, DistinctOp, ExpandDirection, ExpandOp, FilterOp, JoinOp, JoinType,
+    LogicalExpression, LogicalOperator, LogicalPlan, MapCollectOp, NodeScanOp, OtherwiseOp,
+    ParameterScanOp, PathMode, ProjectOp, Projection, ReturnItem, SetPropertyOp, SortKey,
+    SortOrder, UnaryOp, UnionOp, UnwindOp,
 };
 use grafeo_adapters::query::gremlin::{self, ast};
 use grafeo_common::types::Value;
@@ -373,6 +373,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(plan),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 current_var = alias;
                 edge_ctx = None;
@@ -493,6 +494,7 @@ impl GremlinTranslator {
                             }],
                             input: Box::new(plan),
                             pass_through_input: false,
+                            group_variables: Vec::new(),
                         });
                         current_var = alias;
                     }
@@ -531,6 +533,7 @@ impl GremlinTranslator {
                             projections,
                             input: Box::new(plan),
                             pass_through_input: false,
+                            group_variables: Vec::new(),
                         });
                         if let Some(alias) = first_alias {
                             current_var = alias;
@@ -1105,9 +1108,9 @@ impl GremlinTranslator {
                 // Gremlin dedup() deduplicates on the current traverser variable.
                 // When keys are empty, dedup on current_var (not all columns).
                 let columns = if keys.is_empty() {
-                    Some(vec![current_var.to_string()])
+                    DistinctColumns::Only(vec![current_var.to_string()])
                 } else {
-                    Some(keys.clone())
+                    DistinctColumns::Only(keys.clone())
                 };
                 let plan = LogicalOperator::Distinct(DistinctOp {
                     input: Box::new(input),
@@ -1159,6 +1162,7 @@ impl GremlinTranslator {
                         }],
                         input: Box::new(input),
                         pass_through_input: false,
+                        group_variables: Vec::new(),
                     });
                     let plan = LogicalOperator::Unwind(UnwindOp {
                         expression: LogicalExpression::Variable(list_alias),
@@ -1187,6 +1191,7 @@ impl GremlinTranslator {
                                 }],
                                 input: Box::new(input.clone()),
                                 pass_through_input: false,
+                                group_variables: Vec::new(),
                             });
                             // Filter out nulls: non-existent properties
                             // must not emit a traverser
@@ -1209,6 +1214,7 @@ impl GremlinTranslator {
                         }],
                         input: Box::new(input),
                         pass_through_input: false,
+                        group_variables: Vec::new(),
                     });
                     // Filter out nulls: Gremlin values() skips entities
                     // that lack the requested property
@@ -1224,6 +1230,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some("id".to_string())))
             }
@@ -1238,6 +1245,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some("label".to_string())))
             }
@@ -1582,6 +1590,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some(alias)))
             }
@@ -1672,6 +1681,7 @@ impl GremlinTranslator {
                     projections,
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 // Set first key as current_var so Return uses a valid column.
                 // The full Return items are set below.
@@ -1862,6 +1872,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some(alias)))
             }
@@ -1882,6 +1893,7 @@ impl GremlinTranslator {
                     projections,
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 let first_key = keys.first().cloned();
                 Ok((plan, first_key))
@@ -1919,6 +1931,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some(alias)))
             }
@@ -1950,6 +1963,7 @@ impl GremlinTranslator {
                     projections,
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 // Return "id" as the variable so Return uses a valid output column.
                 // The multi-column return items override is set in the main loop.
@@ -3519,11 +3533,9 @@ mod tests {
 
         let distinct = find_distinct_op(&plan.root).expect("Expected Distinct for dedup()");
         // dedup() with no keys should deduplicate on the current variable
-        assert!(
-            distinct.columns.is_some(),
-            "Distinct should have column specification"
-        );
-        let cols = distinct.columns.as_ref().unwrap();
+        let DistinctColumns::Only(cols) = &distinct.columns else {
+            panic!("Distinct should have column specification");
+        };
         assert_eq!(cols.len(), 1, "Should deduplicate on a single column");
     }
 
@@ -3768,10 +3780,9 @@ mod tests {
         let plan = result.unwrap();
 
         let distinct = find_distinct_op(&plan.root).expect("Expected Distinct");
-        let cols = distinct
-            .columns
-            .as_ref()
-            .expect("dedup() should specify columns");
+        let DistinctColumns::Only(cols) = &distinct.columns else {
+            panic!("dedup() should specify columns");
+        };
         assert_eq!(cols.len(), 1, "dedup() with no keys should use 1 column");
     }
 

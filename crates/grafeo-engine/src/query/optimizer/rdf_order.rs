@@ -636,8 +636,9 @@ impl Split {
                     .collect(),
                 input: Box::new(anchor),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         });
         let mut d_leaves = vec![(anchor_d, self.keep.clone())];
         d_leaves.extend(self.half_d.iter().map(|&i| take(i)));

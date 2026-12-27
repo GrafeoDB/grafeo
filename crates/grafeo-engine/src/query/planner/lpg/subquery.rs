@@ -290,6 +290,7 @@ impl super::Planner {
                 input: Box::new(output),
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let added = AddedColumn {
             logical_type: LogicalType::Any,
@@ -1598,6 +1599,7 @@ mod tests {
                 }],
                 input: Box::new(input),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })
         };
         let bound = side(LogicalExpression::Variable("a".into()), node("a"));

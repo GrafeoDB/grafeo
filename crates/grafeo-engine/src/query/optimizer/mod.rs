@@ -33,6 +33,8 @@ mod same_term;
 mod scanned_labels;
 mod top_k_projection;
 mod turn_cost;
+#[cfg(feature = "gql")]
+mod unread_lists;
 pub(crate) use closing_hops::without_check;
 pub(crate) use conditions::{holds_conditions, place_conditions};
 pub(crate) use cycles::{close_cycles, names_each_once, plan_names_starting_with};
@@ -443,6 +445,10 @@ impl Optimizer {
         // A last RETURN that gives its aggregates as they are adds nothing, and every pass after
         // would walk it.
         let root = identity_return::without_identity_return(plan.root);
+        // Before a subquery that names an element of a repeated pattern is decorrelated: a list
+        // that nothing reads would keep it from that.
+        #[cfg(feature = "gql")]
+        let root = unread_lists::drop_unread_lists(root);
         // Correctness first: a condition of a pattern runs where the names it reads are bound
         // (before the next step gives a filter's EXISTS the place of the filter).
         let root = if holds_conditions(&root) {
@@ -559,6 +565,7 @@ impl Optimizer {
             count_clauses: plan.count_clauses,
             warnings: plan.warnings,
             no_rows_first,
+            written_names: plan.written_names,
         })
     }
 
@@ -3257,6 +3264,7 @@ mod tests {
                     input: None,
                 })),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })),
         }));
 
@@ -3297,6 +3305,7 @@ mod tests {
                     input: None,
                 })),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })),
         }));
 
@@ -3385,7 +3394,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
-                columns: None,
+                columns: crate::query::plan::DistinctColumns::All,
             })),
         }));
 

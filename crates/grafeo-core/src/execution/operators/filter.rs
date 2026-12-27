@@ -3284,6 +3284,12 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<Value> {
         match function {
+            BuiltinFunction::SortKeyError => match self.eval_expr(args.first()?, chunk, row)? {
+                Value::String(message) => {
+                    self.fail(OperatorError::InvalidValue(message.to_string()))
+                }
+                _ => None,
+            },
             BuiltinFunction::ToString => {
                 if args.len() != 1 {
                     return None;

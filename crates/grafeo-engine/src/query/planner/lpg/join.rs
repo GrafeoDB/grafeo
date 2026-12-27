@@ -4,12 +4,13 @@ use super::{
     ApplyOp, ApplyOperator, DistinctOp, Error, ExceptOp, HashJoinOperator, IntersectOp, JoinOp,
     JoinType, LeapfrogJoinOperator, LogicalExpression, LogicalOperator, MultiWayJoinOp, Operator,
     OtherwiseOp, ParameterScanOperator, PhysicalJoinType, ProjectExpr, ProjectOperator, Result,
-    UnionOp, Value, common, resolved_column_name,
+    UnionOp, Value, common,
 };
 use crate::query::plan::{
-    BuiltinFunction, DelimScanOp, LimitOp, ParameterScanOp, ProjectOp, Projection, ReturnItem,
-    ReturnOp, SkipOp, SortKey, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
+    DelimScanOp, DistinctColumns, LimitOp, ParameterScanOp, ProjectOp, Projection, ReturnOp,
+    SkipOp, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
 };
+use crate::query::sort_by_column::read_new_column_in_a_call;
 use grafeo_common::types::LogicalType;
 use grafeo_core::execution::operators::{DelimBuffer, DelimReplayOperator, Steps};
 
@@ -315,7 +316,8 @@ impl super::Planner {
         Ok(common::build_distinct(
             input_op,
             columns,
-            distinct.columns.as_deref(),
+            &distinct.columns,
+            &self.written_names.borrow(),
             self.session_context.temporal_comparison,
         ))
     }
@@ -634,7 +636,7 @@ impl super::Planner {
 /// An `ORDER BY`, `SKIP`, `LIMIT` or `DISTINCT` after the `RETURN` stays on
 /// top; an `ORDER BY` may read what the `RETURN` leaves out, so the sort plans
 /// the `RETURN` itself (see [`SortOp::passes_on`]). `of_a_call` says that it is the
-/// body of a `CALL { }` (see [`key_of_a_call`]). `None` when no `RETURN` ends the
+/// body of a `CALL { }` (see [`read_new_column_in_a_call`]). `None` when no `RETURN` ends the
 /// subquery.
 pub(super) fn subquery_output(
     subplan: &LogicalOperator,
@@ -644,10 +646,10 @@ pub(super) fn subquery_output(
         LogicalOperator::Return(ret) => Some(return_as_projection(ret)),
         LogicalOperator::Sort(sort) => Some(LogicalOperator::Sort(SortOp {
             keys: match sort.input.as_ref() {
-                LogicalOperator::Return(ret) if of_a_call => sort
+                ret @ LogicalOperator::Return(_) if of_a_call => sort
                     .keys
                     .iter()
-                    .map(|key| key_of_a_call(key, ret))
+                    .map(|key| read_new_column_in_a_call(ret, key))
                     .collect(),
                 _ => sort.keys.clone(),
             },
@@ -731,29 +733,6 @@ fn side_outputs(
     Some((sides.next()?, sides.next()?))
 }
 
-/// `key` of the `ORDER BY` over `ret`, the `RETURN` of a `CALL { }` body. Beside a column `p` that
-/// hides the variable `p`, a plain `p.k` reads the column whatever it holds, as after a `WITH`; the
-/// `RETURN` of a statement leaves it to the variable where the column may have no properties. A
-/// computed key reads the column in both, so the plain one becomes such a key. After DISTINCT a key
-/// that repeats an item is that item.
-fn key_of_a_call(key: &SortKey, ret: &ReturnOp) -> SortKey {
-    let mut key = key.clone();
-    if let LogicalExpression::Property { variable, .. } = &key.expression
-        && super::project::gives_anew(&ret.items, variable)
-        && !(ret.distinct && ret.items.iter().any(|item| repeats(&key.expression, item)))
-        && (ret.input.bound_variables(None)).is_none_or(|bound| bound.contains(variable))
-    {
-        key.expression =
-            LogicalExpression::builtin(BuiltinFunction::Coalesce, vec![key.expression.clone()]);
-    }
-    key
-}
-
-/// Whether `item` is the property that `key` reads.
-fn repeats(key: &LogicalExpression, item: &ReturnItem) -> bool {
-    resolved_column_name(key) == resolved_column_name(&item.expression)
-}
-
 /// A `RETURN` as the projection that passes its values on.
 fn return_as_projection(ret: &ReturnOp) -> LogicalOperator {
     let project = LogicalOperator::Project(ProjectOp {
@@ -767,11 +746,12 @@ fn return_as_projection(ret: &ReturnOp) -> LogicalOperator {
             .collect(),
         input: ret.input.clone(),
         pass_through_input: false,
+        group_variables: Vec::new(),
     });
     if ret.distinct {
         LogicalOperator::Distinct(DistinctOp {
             input: Box::new(project),
-            columns: None,
+            columns: DistinctColumns::All,
         })
     } else {
         project

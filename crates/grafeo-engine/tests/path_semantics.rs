@@ -418,7 +418,7 @@ fn different_edges_covers_the_edges_of_a_repeated_pattern() {
     // Every node starts such a path, so none is deleted.
     db.execute(
         "MATCH (n:N) WHERE NOT EXISTS { \
-         MATCH DIFFERENT EDGES (n)-[:R]->(m), ((m)-[e:R]->(b)-[f:R]->(c)){1,1} } DETACH DELETE n",
+         MATCH DIFFERENT EDGES (n)-[:R]->(m), (m) (()-[e:R]->(b)-[f:R]->(c)){1,1} () } DETACH DELETE n",
     )
     .unwrap();
     assert_eq!(count(db.execute("MATCH (n:N) RETURN count(*)")), 4);

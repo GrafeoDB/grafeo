@@ -43,6 +43,8 @@ impl GqlTranslator {
     /// the edges `e` of a quantified edge pattern, is computed for each row
     /// over the variable's list (horizontal aggregation, ISO/IEC 39075:2024
     /// 20.9 <aggregate function>; a group variable, 16.7): not over the rows.
+    /// One over the nodes (`avg(y.age)`) stays an aggregate over the rows, which
+    /// the check of the plan refuses (see [`group_variables::check`]).
     /// Each one becomes a [`HorizontalAggregateOp`] on `plan`, into a column
     /// of its own that the returned items read instead, so the items keep a
     /// regular aggregate only where they have one beside it, and group by
@@ -62,7 +64,7 @@ impl GqlTranslator {
         having: Option<&ast::Expression>,
         mut plan: LogicalOperator,
     ) -> Result<WithoutHorizontalAggregates> {
-        if self.group_list_variables.borrow().is_empty() {
+        if !self.makes_lists.get() {
             return Ok(WithoutHorizontalAggregates {
                 items: items.to_vec(),
                 order_by: order_by.cloned(),
@@ -168,12 +170,10 @@ impl GqlTranslator {
                             .rev()
                             .find(|(name, _)| name == variable)
                             .map_or_else(|| Some(variable.clone()), |(_, target)| target.clone());
-                        variable
-                            .filter(|variable| {
-                                self.group_list_variables.borrow().contains_key(variable)
-                                    && binds_edge_list(plan, variable)
-                            })
-                            .map(|variable| (variable, property.clone()))
+                        variable.and_then(|variable| {
+                            let kind = group_variables::list_in(plan, &variable)?;
+                            (kind == EntityKind::Edge).then(|| (variable, property.clone()))
+                        })
                     }
                     _ => None,
                 }
@@ -400,6 +400,7 @@ impl GqlTranslator {
                     &mut aggregates,
                     input,
                 )?;
+                subqueries.note_read(&substitute);
                 // Unaliased, the column is named after the written expression
                 // (`sum(n.v) + 1`), not the substitute (`_agg_0 + 1`).
                 let alias = item.alias.clone().or_else(|| {
@@ -740,9 +741,7 @@ impl GqlTranslator {
         mode: AggregateSubstitutionMode,
     ) -> Result<()> {
         let take_aggregates = matches!(mode, AggregateSubstitutionMode::Scalar);
-        if take_aggregates
-            && matches!(expr, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
-        {
+        if take_aggregates && is_aggregate_call(expr) {
             if let ast::Expression::FunctionCall { args, .. } = expr {
                 for arg in args {
                     if let Some(name) = self.aggregate_local_origin(arg, bindings, locals)? {
@@ -1028,6 +1027,7 @@ impl GqlTranslator {
                             }],
                             pass_through_input: true,
                             input: Box::new(previous),
+                            group_variables: Vec::new(),
                         });
                         scope
                             .projected
@@ -1183,62 +1183,6 @@ fn grouping_error(message: String) -> Error {
     Error::from(QueryError::new(QueryErrorKind::Semantic, message))
 }
 
-/// Whether the rows of `plan` hold `variable` as the edge list of a quantified
-/// edge pattern (a group variable): the nearest clause that binds the name is
-/// such a pattern, or passes its list on unchanged (`WITH b, e`). A later
-/// pattern, UNWIND or WITH that binds the name to something else hides it.
-fn binds_edge_list(plan: &LogicalOperator, variable: &str) -> bool {
-    let named = |name: &Option<String>| name.as_deref() == Some(variable);
-    match plan {
-        LogicalOperator::Expand(expand) if named(&expand.edge_variable) => {
-            !expand.binds_one_edge()
-        }
-        LogicalOperator::ShortestPath(search) if named(&search.edge_variable) => {
-            search.quantified
-        }
-        LogicalOperator::ShortestPath(search)
-            if search.steps.iter().any(|step| named(&step.edge_variable)) =>
-        {
-            search
-                .steps
-                .iter()
-                .any(|step| named(&step.edge_variable) && step.quantified)
-        }
-        LogicalOperator::Project(project) => {
-            match project
-                .projections
-                .iter()
-                .find(|projection| match (&projection.alias, &projection.expression) {
-                    (Some(alias), _) => alias == variable,
-                    (None, LogicalExpression::Variable(name)) => name == variable,
-                    _ => false,
-                }) {
-                Some(projection) => {
-                    matches!(&projection.expression, LogicalExpression::Variable(name) if name == variable)
-                        && binds_edge_list(&project.input, variable)
-                }
-                None => project.pass_through_input && binds_edge_list(&project.input, variable),
-            }
-        }
-        LogicalOperator::Return(ret) => ret.items.iter().any(|item| {
-            matches!(&item.expression, LogicalExpression::Variable(name) if name == variable || name == "*")
-                && item.alias.as_deref().is_none_or(|alias| alias == variable)
-        }) && binds_edge_list(&ret.input, variable),
-        LogicalOperator::Aggregate(aggregate) => {
-            aggregate.group_by.iter().any(
-                |key| matches!(key, LogicalExpression::Variable(name) if name == variable),
-            ) && binds_edge_list(&aggregate.input, variable)
-        }
-        LogicalOperator::NodeScan(scan) if scan.variable == variable => false,
-        LogicalOperator::Unwind(unwind) if unwind.variable == variable => false,
-        LogicalOperator::Bind(bind) if bind.variable == variable => false,
-        other => other
-            .children()
-            .into_iter()
-            .any(|child| binds_edge_list(child, variable)),
-    }
-}
-
 /// A RETURN or WITH clause whose horizontal aggregates are computed by its
 /// input `plan` (see `GqlTranslator::take_horizontal_aggregates`): its
 /// items, ORDER BY and HAVING read their columns instead.
@@ -1251,6 +1195,11 @@ pub(super) struct WithoutHorizontalAggregates {
     pub(super) having: Option<ast::Expression>,
     /// The input of the clause, with the horizontal aggregates.
     pub(super) plan: LogicalOperator,
+}
+
+/// Checks if an AST expression is an aggregate function call itself.
+pub(super) fn is_aggregate_call(expr: &ast::Expression) -> bool {
+    matches!(expr, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
 }
 
 /// Checks if an AST expression contains an aggregate function call.

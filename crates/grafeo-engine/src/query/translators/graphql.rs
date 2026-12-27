@@ -1136,6 +1136,7 @@ fn with_columns(plan: LogicalOperator, columns: Vec<Projection>) -> LogicalOpera
         projections: columns,
         input: Box::new(plan),
         pass_through_input: true,
+        group_variables: Vec::new(),
     })
 }
 

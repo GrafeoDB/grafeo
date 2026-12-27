@@ -890,10 +890,9 @@ impl<'a> Parser<'a> {
         };
 
         let mut args = Vec::new();
-        if self.current.kind == TokenKind::Star {
-            // Handle COUNT(*)
+        if self.current.kind == TokenKind::Star && !distinct && name.eq_ignore_ascii_case("count") {
+            // COUNT(*) has no argument; no other call takes a `*`
             self.advance();
-            args.push(Expression::Variable("*".to_string()));
         } else if self.current.kind != TokenKind::RParen {
             args.push(self.parse_expression()?);
             while self.current.kind == TokenKind::Comma {

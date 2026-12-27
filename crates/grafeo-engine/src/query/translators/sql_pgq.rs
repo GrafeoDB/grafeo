@@ -10,12 +10,13 @@ use std::collections::HashSet;
 
 use super::common::{
     HavingScope, check_branch_columns, collect_expression_variables, is_aggregate_function,
-    is_binary_set_function, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    is_binary_set_function, name_aggregates_apart, wrap_filter, wrap_limit, wrap_return, wrap_skip,
+    wrap_sort,
 };
 use crate::query::functions::resolve_call;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, CallProcedureOp, CountExpr,
-    CreatePropertyGraphOp, DistinctOp, DropPropertyGraphOp, ExceptOp, IntersectOp,
+    CreatePropertyGraphOp, DistinctColumns, DistinctOp, DropPropertyGraphOp, ExceptOp, IntersectOp,
     LogicalExpression, LogicalOperator, LogicalPlan, ProcedureYield, PropertyGraphColumn,
     PropertyGraphEdgeTable, PropertyGraphNodeTable, ReturnItem, SortKey, SortOrder, UnaryOp,
     UnionOp,
@@ -65,6 +66,9 @@ pub fn translate(
     let translator = SqlPgqTranslator::new(actual_query);
     let plan = translator.translate_statement(&statement)?;
     let mut plan = crate::query::limits::check_plan_depth(plan)?;
+    if translator.graph.makes_lists() {
+        crate::query::group_variables::check(&plan.root, true)?;
+    }
     plan.explain = explain;
     plan.profile = profile;
     plan.graph = statement_graph(&statement)?;
@@ -150,7 +154,7 @@ impl SqlPgqTranslator {
                 } else {
                     LogicalOperator::Distinct(DistinctOp {
                         input: Box::new(union_op),
-                        columns: None,
+                        columns: DistinctColumns::All,
                     })
                 }
             }
@@ -426,6 +430,19 @@ impl SqlPgqTranslator {
                     });
                 }
 
+                // `SELECT age AS y, COUNT(*) AS age`: the key has the column `age`.
+                let is_key = |column: &str| key_columns.contains(column);
+                name_aggregates_apart(
+                    &mut return_items,
+                    &mut aggregates,
+                    &|place| {
+                        matches!(&items[place].expression,
+                            ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
+                    },
+                    &is_key,
+                    &is_key,
+                );
+
                 // Translate HAVING clause, extracting any inline aggregate
                 // calls (e.g. COUNT(*) > 0) into the aggregates list so the
                 // Aggregate operator can evaluate them.
@@ -601,7 +618,7 @@ impl SqlPgqTranslator {
         if select.distinct {
             plan = LogicalOperator::Distinct(DistinctOp {
                 input: Box::new(plan),
-                columns: None,
+                columns: DistinctColumns::All,
             });
         }
 
@@ -749,7 +766,6 @@ impl SqlPgqTranslator {
         crate::query::functions::check_aggregate_call(name, function, args.len())?;
         let expression = match args.first() {
             None => None,
-            Some(ast::Expression::Variable(v)) if v == "*" => None, // COUNT(*)
             Some(argument) => Some(self.translate_expression(argument, table_alias)?),
         };
         // COUNT(expr) should skip NULLs, unlike COUNT(*)

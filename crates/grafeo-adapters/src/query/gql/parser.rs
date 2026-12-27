@@ -2203,27 +2203,42 @@ impl<'a> Parser<'a> {
         } else if self.current.kind == TokenKind::LParen {
             // G047: Parenthesized quantified path continuation: (a)(-[]->(x)){2,5}(b)
             // The `(` after a node starts a parenthesized subpattern.
-            let (pattern, quantifier, subpath_var, path_mode, where_clause) =
-                match self.parse_parenthesized_pattern()? {
-                    Pattern::Quantified {
-                        pattern,
-                        quantifier,
-                        subpath_var,
-                        path_mode,
-                        where_clause,
-                        anchors,
-                    } if anchors.source.is_none() && anchors.target.is_none() => {
-                        (pattern, quantifier, subpath_var, path_mode, where_clause)
-                    }
-                    plain => (Box::new(plain), None, None, None, None),
+            let parenthesized = self.parse_parenthesized_pattern()?;
+            let parts = match &parenthesized {
+                Pattern::Quantified {
+                    pattern, anchors, ..
+                } if anchors.source.is_none() && anchors.target.is_none() => pattern.as_ref(),
+                plain => plain,
+            };
+            if !matches!(parts, Pattern::Path(_) | Pattern::Node(_)) {
+                let is_a_union = matches!(parts, Pattern::Union(_) | Pattern::MultisetUnion(_));
+                let after = if self.current.kind == TokenKind::LParen {
+                    Some(self.parse_node_pattern()?)
+                } else {
+                    None
                 };
-            if !matches!(pattern.as_ref(), Pattern::Path(_) | Pattern::Node(_)) {
-                return Err(self.error(
-                    "A node pattern beside a parenthesized union or a parenthesized pattern of \
-                     more than one part is not supported",
-                ));
+                if ![Some(&node), after.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .all(|node| self.asks_nothing(node))
+                {
+                    return Err(self.node_beside_parts(is_a_union));
+                }
+                return Ok(parenthesized);
             }
-
+            let (pattern, quantifier, subpath_var, path_mode, where_clause) = match parenthesized {
+                Pattern::Quantified {
+                    pattern,
+                    quantifier,
+                    subpath_var,
+                    path_mode,
+                    where_clause,
+                    anchors,
+                } if anchors.source.is_none() && anchors.target.is_none() => {
+                    (pattern, quantifier, subpath_var, path_mode, where_clause)
+                }
+                plain => (Box::new(plain), None, None, None, None),
+            };
             // Parse optional trailing target node: ...{2,5}(b)
             let trailing_target = if self.current.kind == TokenKind::LParen {
                 Some(self.parse_node_pattern()?)
@@ -2248,6 +2263,71 @@ impl<'a> Parser<'a> {
         } else {
             Ok(Pattern::Node(node))
         }
+    }
+
+    /// Whether `node`, beside a parenthesized pattern whose own first or last node it is, asks
+    /// nothing of that node and gives it no name that the statement reads: the pattern is the same
+    /// without it.
+    fn asks_nothing(&self, node: &NodePattern) -> bool {
+        node.labels.is_empty()
+            && node.label_expression.is_none()
+            && node.properties.is_empty()
+            && node.where_clause.is_none()
+            && node
+                .variable
+                .as_ref()
+                .is_none_or(|name| self.stands_once(name) && !self.returns_every_name())
+    }
+
+    /// Whether `name` stands in the statement once. Text in a string or a comment counts too, and
+    /// a name that holds a quote, which the text may write in another way, never stands once.
+    fn stands_once(&self, name: &str) -> bool {
+        let in_a_name = |c: char| c.is_alphanumeric() || c == '_';
+        !name.contains(['`', '"'])
+            && self
+                .source
+                .match_indices(name)
+                .filter(|(at, _)| {
+                    !self.source[..*at].ends_with(in_a_name)
+                        && !self.source[at + name.len()..].starts_with(in_a_name)
+                })
+                .count()
+                == 1
+    }
+
+    /// Whether a `RETURN *`, `WITH *` or GQL `SELECT *` of the statement passes every name on.
+    fn returns_every_name(&self) -> bool {
+        let mut lexer = Lexer::new(self.source);
+        let mut after_clause = false;
+        loop {
+            let token = lexer.next_token();
+            after_clause = match token.kind {
+                TokenKind::Eof => return false,
+                TokenKind::Star if after_clause => return true,
+                TokenKind::Distinct | TokenKind::All => after_clause,
+                TokenKind::Return | TokenKind::With => true,
+                // The star of a SQL/PGQ SELECT is of the table's columns
+                TokenKind::Identifier => {
+                    self.name_quote == '`' && token.text.eq_ignore_ascii_case("SELECT")
+                }
+                _ => false,
+            };
+        }
+    }
+
+    /// The error for a node beside a parenthesized union, or beside a parenthesized pattern of
+    /// more than one part, that is more than [nothing](Self::asks_nothing).
+    fn node_beside_parts(&self, is_a_union: bool) -> Error {
+        self.error(if is_a_union {
+            "A node beside a parenthesized union cannot have a label, properties, a WHERE or a \
+             name used elsewhere yet: write the node in each branch, without a quantifier on the \
+             union, as in \
+             '((s:A)-[:F]->() | (s:A)-[:F]->()-[:F]->())'"
+        } else {
+            "A node beside a repeated pattern in parentheses of its own cannot have a label, \
+             properties, a WHERE or a name used elsewhere yet: where the outer parentheses repeat \
+             once, leave them out, as in '(s:A) (()-[:F]->()){2} (t)'"
+        })
     }
 
     /// The error for `|` and `|+|` beside each other: a path pattern

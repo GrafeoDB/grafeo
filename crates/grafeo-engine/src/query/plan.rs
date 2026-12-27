@@ -4,12 +4,13 @@
 //! and physical execution. Both GQL and Cypher queries are translated to this
 //! common representation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use grafeo_common::types::Value;
 
 use crate::auth::ExternalAccess;
+use crate::query::planner::common::output_column_name;
 pub use grafeo_core::execution::operators::BuiltinFunction;
 
 mod always_bound;
@@ -189,6 +190,11 @@ pub struct LogicalPlan {
     /// planner then decides for each write. It follows from the plan alone, so
     /// it holds as long as the plan does.
     pub(crate) no_rows_first: bool,
+    /// The words of the statement that start with `_`, as the names the
+    /// engine makes up do: a `*` stands for a column of such a name only when
+    /// the statement writes it (set by the GQL and Cypher translators, see
+    /// [`is_spelled`]).
+    pub(crate) written_names: BTreeSet<String>,
 }
 
 impl LogicalPlan {
@@ -204,6 +210,7 @@ impl LogicalPlan {
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
             no_rows_first: false,
+            written_names: BTreeSet::new(),
         }
     }
 
@@ -219,6 +226,7 @@ impl LogicalPlan {
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
             no_rows_first: false,
+            written_names: BTreeSet::new(),
         }
     }
 
@@ -233,9 +241,15 @@ impl LogicalPlan {
             .iter()
             .map(|(name, value)| name.capacity() + value.estimated_size_bytes())
             .fold(0, usize::saturating_add);
+        let written = self
+            .written_names
+            .iter()
+            .map(|name| std::mem::size_of::<String>() + name.capacity())
+            .fold(0, usize::saturating_add);
         std::mem::size_of::<Self>()
             .saturating_add(operator_heap_bytes(&self.root))
             .saturating_add(params)
+            .saturating_add(written)
             .saturating_add(self.graph.as_ref().map_or(0, String::capacity))
     }
 
@@ -258,6 +272,7 @@ impl LogicalPlan {
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
             no_rows_first: false,
+            written_names: BTreeSet::new(),
         }
     }
 }
@@ -1557,8 +1572,13 @@ impl LogicalOperator {
         &self,
         imports: Option<&HashSet<String>>,
     ) -> Option<HashSet<String>> {
+        // A pattern has a few filters for each of its elements: they take no stack
+        let mut op = self;
+        while let Self::Filter(filter) = op {
+            op = &filter.input;
+        }
         let mut bound = HashSet::new();
-        match self {
+        match op {
             Self::Empty => {}
             Self::NodeScan(scan) => {
                 if let Some(input) = &scan.input {
@@ -1645,7 +1665,7 @@ impl LogicalOperator {
             // `CALL { ... }` adds the columns its subquery returns to each row.
             Self::Apply(apply) => {
                 bound = apply.input.bound_variables(imports)?;
-                for name in apply.added_names() {
+                for name in apply.added_columns() {
                     if name == "*" {
                         return None;
                     }
@@ -1654,18 +1674,11 @@ impl LogicalOperator {
             }
             Self::Return(ret) => {
                 for item in &ret.items {
-                    match (&item.alias, &item.expression) {
-                        (Some(alias), _) => {
-                            bound.insert(alias.clone());
-                        }
-                        (None, LogicalExpression::Variable(name)) if name == "*" => {
-                            return ret.input.bound_variables(imports);
-                        }
-                        (None, LogicalExpression::Variable(name)) => {
-                            bound.insert(name.clone());
-                        }
-                        _ => {}
+                    let name = output_column_name(item.alias.as_deref(), &item.expression);
+                    if name == "*" && item.alias.is_none() {
+                        return ret.input.bound_variables(imports);
                     }
+                    bound.insert(name);
                 }
             }
             // A write passes its input's rows on, with what it creates.
@@ -1747,7 +1760,7 @@ impl LogicalOperator {
                 return Some(bound);
             }
             Self::Union(_) | Self::Except(_) | Self::Intersect(_) | Self::Otherwise(_) => {
-                return self.set_operation_columns()?.bound_variables(imports);
+                return op.set_operation_columns()?.bound_variables(imports);
             }
             Self::MultiWayJoin(join) => {
                 for input in &join.inputs {
@@ -1777,25 +1790,42 @@ impl LogicalOperator {
         Some(bound)
     }
 
-    /// The names of the columns this subquery adds to each row, in their order,
-    /// with `*` for a `RETURN *` (the translators expand the one that ends a
-    /// `CALL` subquery, so one left here returns variables not known here). A
-    /// procedure called without `YIELD` gives none: its columns are not known
-    /// here.
+    /// The names this subquery's columns have in the query around it, in their
+    /// order, with `*` for a `RETURN *` (the translators expand the one that
+    /// ends a `CALL` subquery, so one left here returns variables not known
+    /// here). Of the items without an alias only a variable and a property have
+    /// one. A procedure called without `YIELD` gives none: its columns are not
+    /// known here.
     pub(crate) fn returned_names(&self) -> Vec<String> {
+        self.returned(&|item| match (&item.alias, &item.expression) {
+            (Some(alias), _) => Some(alias.clone()),
+            (None, LogicalExpression::Variable(_) | LogicalExpression::Property { .. }) => {
+                Some(output_column_name(None, &item.expression))
+            }
+            _ => None,
+        })
+    }
+
+    /// The columns this subquery adds to each row, which a `*` after it stands
+    /// for: [`Self::returned_names`], and the items without an alias, by the
+    /// text of their expression.
+    pub(crate) fn returned_columns(&self) -> Vec<String> {
+        self.returned(&|item| Some(output_column_name(item.alias.as_deref(), &item.expression)))
+    }
+
+    /// The columns this subquery returns as a bare variable, which is how the
+    /// translators write out a `*`.
+    pub(crate) fn returned_variables(&self) -> Vec<String> {
+        self.returned(&|item| match (&item.alias, &item.expression) {
+            (None, LogicalExpression::Variable(name)) => Some(name.clone()),
+            _ => None,
+        })
+    }
+
+    /// The columns this subquery returns, those of a `RETURN` as `name` has them.
+    fn returned(&self, name: &dyn Fn(&ReturnItem) -> Option<String>) -> Vec<String> {
         match self {
-            Self::Return(ret) => ret
-                .items
-                .iter()
-                .filter_map(|item| match (&item.alias, &item.expression) {
-                    (Some(alias), _) => Some(alias.clone()),
-                    (None, LogicalExpression::Variable(name)) => Some(name.clone()),
-                    (None, LogicalExpression::Property { variable, property }) => {
-                        Some(format!("{variable}.{property}"))
-                    }
-                    _ => None,
-                })
-                .collect(),
+            Self::Return(ret) => ret.items.iter().filter_map(name).collect(),
             Self::CallProcedure(call) => call
                 .yield_items
                 .iter()
@@ -1804,7 +1834,7 @@ impl LogicalOperator {
                 .collect(),
             // The `WHERE` that follows a procedure's `YIELD`.
             Self::Filter(filter) if matches!(*filter.input, Self::CallProcedure(_)) => {
-                filter.input.returned_names()
+                filter.input.returned(name)
             }
             Self::Aggregate(aggregate) => aggregate
                 .aggregates
@@ -1812,22 +1842,59 @@ impl LogicalOperator {
                 .filter_map(|aggregate| aggregate.alias.clone())
                 .collect(),
             Self::InNamedGraph(graph) => {
-                let mut names = graph.input.returned_names();
+                let mut names = graph.input.returned(name);
                 if let NamedGraph::Variable(variable) = &graph.graph {
                     names.push(variable.clone());
                 }
                 names
             }
-            Self::Sort(sort) => sort.input.returned_names(),
-            Self::Limit(limit) => limit.input.returned_names(),
-            Self::Skip(skip) => skip.input.returned_names(),
-            Self::Distinct(distinct) => distinct.input.returned_names(),
+            Self::Sort(sort) => sort.input.returned(name),
+            Self::Limit(limit) => limit.input.returned(name),
+            Self::Skip(skip) => skip.input.returned(name),
+            Self::Distinct(distinct) => distinct.input.returned(name),
             // The branches of a set operation return the same names.
             Self::Union(_) | Self::Except(_) | Self::Intersect(_) | Self::Otherwise(_) => self
                 .set_operation_columns()
-                .map_or_else(Vec::new, Self::returned_names),
+                .map_or_else(Vec::new, |side| side.returned(name)),
             _ => Vec::new(),
         }
+    }
+
+    /// The names that two columns of a row have: a `CALL { ... }` may return a
+    /// column without an alias beside one of its name (`CALL { ... RETURN 1 }
+    /// CALL { ... RETURN 1 }`), and no name can tell the two apart.
+    #[cfg(any(feature = "gql", feature = "cypher"))]
+    pub(crate) fn repeated_columns(&self, imports: Option<&HashSet<String>>) -> HashSet<String> {
+        fn add(
+            plan: &LogicalOperator,
+            imports: Option<&HashSet<String>>,
+            repeated: &mut HashSet<String>,
+        ) {
+            match plan {
+                // These give columns of their own.
+                LogicalOperator::Return(_)
+                | LogicalOperator::Aggregate(_)
+                | LogicalOperator::Union(_)
+                | LogicalOperator::Except(_)
+                | LogicalOperator::Intersect(_)
+                | LogicalOperator::Otherwise(_) => {}
+                LogicalOperator::Project(project) if !project.pass_through_input => {}
+                LogicalOperator::Apply(apply) => {
+                    let held = apply.input.bound_variables(imports).unwrap_or_default();
+                    let added = apply.added_columns().into_iter();
+                    repeated.extend(added.filter(|name| held.contains(name)));
+                    add(&apply.input, imports, repeated);
+                }
+                _ => {
+                    for child in plan.children() {
+                        add(child, imports, repeated);
+                    }
+                }
+            }
+        }
+        let mut repeated = HashSet::new();
+        add(self, imports, &mut repeated);
+        repeated
     }
 
     /// The branch whose columns a set operation returns: the first input of a `UNION`, the left
@@ -3309,6 +3376,10 @@ pub struct ProjectOp {
     /// projections are appended as additional output columns. Used by GQL
     /// LET clauses which add bindings without replacing the existing scope.
     pub pass_through_input: bool,
+    /// The names that a repeated GQL pattern binds here, or below for this to
+    /// pass on, each to the list of the elements it names, one per repetition
+    /// (group variables, ISO/IEC 39075:2024 16.7), with what its items are.
+    pub group_variables: Vec<(String, EntityKind)>,
 }
 
 /// A single projection (column selection or computation).
@@ -3347,7 +3418,7 @@ pub struct SortOp {
     pub input: Box<LogicalOperator>,
     /// Whether the nodes and edges of the RETURN it sorts go on as references, for a query around
     /// it, where a statement's own result gets their records. The planner sets it for the body of
-    /// a `CALL` or a `VALUE`.
+    /// a `CALL` or a `VALUE`, and the GQL translator for a RETURN before `NEXT`.
     pub passes_on: bool,
 }
 
@@ -3394,9 +3465,83 @@ pub struct EagerOp {
 pub struct DistinctOp {
     /// Input operator.
     pub input: Box<LogicalOperator>,
-    /// Optional columns to use for deduplication.
-    /// If None, all columns are used.
-    pub columns: Option<Vec<String>>,
+    /// The columns to compare.
+    pub columns: DistinctColumns,
+}
+
+/// The columns a [`DistinctOp`] compares.
+#[derive(Debug, Clone)]
+pub enum DistinctColumns {
+    /// Every column.
+    All,
+    /// The columns with these names, or every column when there is none.
+    Only(Vec<String>),
+    /// The columns a `*` stands for: every one but those the engine adds for
+    /// what a pattern leaves unnamed (see `is_unnamed`). It holds the names
+    /// the translator made up for such a node, edge or path.
+    Star(BTreeSet<String>),
+}
+
+/// How the names start that the planner and the optimizer give to what a
+/// pattern leaves unnamed, and to the parts of a path beside the path itself.
+const PATTERN_COLUMNS: [&str; 6] = [
+    "_anon_edge_",
+    "_cycle_end_",
+    "_bound_edge_",
+    "_path_nodes_",
+    "_path_edges_",
+    "_path_length_",
+];
+
+/// Whether the column `name` is one the engine added for what a pattern leaves
+/// unnamed: a name of `unnamed`, or one the planner makes up for a pattern, and
+/// none of `written` (see [`is_spelled`]).
+pub(crate) fn is_unnamed(
+    name: &str,
+    unnamed: &BTreeSet<String>,
+    written: &BTreeSet<String>,
+) -> bool {
+    let made_up = unnamed.contains(name)
+        || PATTERN_COLUMNS
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+    made_up && !is_spelled(name, written)
+}
+
+/// Whether a statement can name the column `name`. The names the engine makes
+/// up (for an unnamed node or edge, the parts of a path, a helper column) are
+/// one word that starts with `_` and that the statement does not spell;
+/// `written` holds the words of the statement that start so. A name in
+/// backquotes can be more than its first word.
+pub(crate) fn is_spelled(name: &str, written: &BTreeSet<String>) -> bool {
+    let word = name
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or(name);
+    !name.starts_with('_') || written.contains(word) || written.contains(name)
+}
+
+/// Whether a `RETURN *` gives the column `name`: one [`is_spelled`], and not
+/// of a form the engine names its own columns by without asking `written`,
+/// which holds the words of comments and strings too. A `DISTINCT` asks
+/// [`is_unnamed`] instead: a column too many repeats a row, one too few loses it.
+pub(crate) fn is_in_star(name: &str, written: &BTreeSet<String>) -> bool {
+    const HELPER_COLUMNS: [&str; 12] = [
+        "_edge_count",
+        "_vscore_",
+        "_tscore_",
+        "__subquery_",
+        "__delete_expr_",
+        "__set_expr_",
+        "__expr_",
+        "__list__",
+        "__unwind_list__",
+        "__mark_",
+        "__tp_",
+        "__counted",
+    ];
+    is_spelled(name, written)
+        && !(PATTERN_COLUMNS.iter().chain(&HELPER_COLUMNS)).any(|form| name.starts_with(form))
 }
 
 /// Create the nodes and edges of the patterns of an `INSERT` or `CREATE`
@@ -3931,6 +4076,16 @@ impl ApplyOp {
             Vec::new()
         } else {
             self.subplan.returned_names()
+        }
+    }
+
+    /// The columns the subplan adds to each row, as [`Self::added_names`] and
+    /// with those that only a `*` reads (see [`LogicalOperator::returned_columns`]).
+    pub(crate) fn added_columns(&self) -> Vec<String> {
+        if self.unit {
+            Vec::new()
+        } else {
+            self.subplan.returned_columns()
         }
     }
 }
@@ -5714,6 +5869,7 @@ mod tests {
                 pushdown_hint: Some(PushdownHint::LabelFirst),
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
 
         let tree = plan.explain_tree();
@@ -5765,6 +5921,7 @@ mod tests {
                 pushdown_hint: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         assert!(with_mutation.has_mutations());
 
@@ -5781,6 +5938,7 @@ mod tests {
                 pushdown_hint: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         assert!(!read_only.has_mutations());
     }
@@ -6031,6 +6189,7 @@ mod tests {
             projections: vec![],
             input: Box::new(base()),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         assert!(project.has_mutations());
 
@@ -6063,7 +6222,7 @@ mod tests {
 
         let distinct = LogicalOperator::Distinct(DistinctOp {
             input: Box::new(base()),
-            columns: None,
+            columns: DistinctColumns::All,
         });
         assert!(distinct.has_mutations());
 
@@ -6541,6 +6700,7 @@ mod tests {
             ],
             input: leaf_empty(),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let s = proj.display_label();
         assert!(s.contains("person"));
@@ -6596,7 +6756,7 @@ mod tests {
 
         let distinct = LogicalOperator::Distinct(DistinctOp {
             input: leaf_empty(),
-            columns: None,
+            columns: DistinctColumns::All,
         });
         assert_eq!(distinct.display_label(), "");
 
@@ -6972,6 +7132,7 @@ mod tests {
             ],
             input: leaf_empty(),
             pass_through_input: true,
+            group_variables: Vec::new(),
         });
         let s = proj.explain_tree();
         assert!(s.contains("Project"));
@@ -7046,7 +7207,7 @@ mod tests {
 
         let distinct = LogicalOperator::Distinct(DistinctOp {
             input: leaf_empty(),
-            columns: None,
+            columns: DistinctColumns::All,
         });
         assert!(distinct.explain_tree().contains("Distinct"));
     }

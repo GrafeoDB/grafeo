@@ -237,6 +237,7 @@ impl GqlTranslator {
                                 }],
                                 input: Box::new(inner_plan),
                                 pass_through_input: false,
+                                group_variables: Vec::new(),
                             }));
                         }
                     }

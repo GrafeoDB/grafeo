@@ -619,7 +619,7 @@ fn test_parenthesized_path_mode_trail() {
     // Alix -> Gus -> Vincent, with TRAIL mode (no repeated edges)
     let result = session
         .execute(
-            "MATCH (TRAIL (a)-[:KNOWS]->(b)){1,3} RETURN DISTINCT b.name AS name ORDER BY name",
+            "MATCH (s) (TRAIL (a)-[:KNOWS]->(b)){1,3} (t) RETURN DISTINCT t.name AS name ORDER BY name",
         )
         .unwrap();
     // Should find paths: Alix->Gus, Gus->Vincent, Alix->Gus->Vincent
@@ -638,7 +638,7 @@ fn test_parenthesized_where_clause() {
     // Only follow KNOWS edges where the target's age > 26
     let result = session
         .execute(
-            "MATCH ((a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 26){1,2} RETURN DISTINCT b.name AS name ORDER BY name",
+            "MATCH (s) ((a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 26){1,2} (t) RETURN DISTINCT t.name AS name ORDER BY name",
         )
         .unwrap();
     // Gus (age 25) should be filtered out; only Vincent (age 35) qualifies
@@ -667,7 +667,7 @@ fn test_parenthesized_path_mode_with_where() {
     let db = setup_db();
     let session = db.session();
     let result = session
-        .execute("MATCH (TRAIL (a)-[e:KNOWS]->(b) WHERE b.age >= 25){1,3} RETURN DISTINCT b.name AS name ORDER BY name")
+        .execute("MATCH (s) (TRAIL (a)-[e:KNOWS]->(b) WHERE b.age >= 25){1,3} (t) RETURN DISTINCT t.name AS name ORDER BY name")
         .unwrap();
     assert!(
         !result.rows().is_empty(),

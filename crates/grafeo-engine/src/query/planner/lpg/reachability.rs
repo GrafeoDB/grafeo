@@ -20,8 +20,8 @@ use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
 
 use super::filter::edge_conditions;
 use crate::query::plan::{
-    AggregateExpr, AggregateFunction, AggregateOp, ExpandDirection, ExpandOp, LogicalExpression,
-    LogicalOperator, MapProjectionEntry, PathMode, SortKey,
+    AggregateExpr, AggregateFunction, AggregateOp, DistinctColumns, ExpandDirection, ExpandOp,
+    LogicalExpression, LogicalOperator, MapProjectionEntry, PathMode, SortKey,
 };
 use crate::query::planner::common::{
     aggregate_column_name, expression_to_string, output_column_name,
@@ -160,7 +160,10 @@ fn consumed_expand<'a>(
             }
             ret.input.as_ref()
         }
-        LogicalOperator::Distinct(distinct) if distinct.columns.is_none() => {
+        // A `*` is read as every column too: it may name the edges
+        LogicalOperator::Distinct(distinct)
+            if !matches!(distinct.columns, DistinctColumns::Only(_)) =>
+        {
             all_columns = true;
             distinct.input.as_ref()
         }

@@ -609,7 +609,7 @@ fn a_step_between_one_node_is_a_loop() {
     .unwrap();
     for ((left, right), bounds) in [("-", "->"), ("<-", "-"), ("-", "-")]
         .into_iter()
-        .flat_map(|arrow| ["{1,1}", "{1,2}", "{2}"].map(|bounds| (arrow, bounds)))
+        .flat_map(|arrow| ["", "{1,1}", "{1,2}", "{2}"].map(|bounds| (arrow, bounds)))
     {
         for (before, after) in [("", ""), ("(s)", "(t)")] {
             let read = |step: &str| {
@@ -684,7 +684,7 @@ fn a_node_beside_the_pattern_is_not_repeated() {
                 rows(
                     &db,
                     &format!(
-                        "MATCH ({})((a{own})-[:R]->(b)){{1,1}} RETURN DISTINCT a.name",
+                        "MATCH ({})((a{own})-[:R]->(b)){{1,1}} RETURN DISTINCT a[0].name",
                         beside.trim_start()
                     ),
                 ),

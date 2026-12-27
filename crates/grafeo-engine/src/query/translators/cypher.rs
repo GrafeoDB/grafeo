@@ -86,9 +86,12 @@ pub fn translate_full(
     let statement = cypher::parse_with(query, limits)?;
     let translator = CypherTranslator::new(query);
     match translator.translate_statement_full(&statement)? {
-        CypherTranslationResult::Plan(plan) => Ok(CypherTranslationResult::Plan(
-            crate::query::limits::check_plan_depth(plan)?,
-        )),
+        CypherTranslationResult::Plan(mut plan) => {
+            plan.written_names = translator.names.into_written();
+            Ok(CypherTranslationResult::Plan(
+                crate::query::limits::check_plan_depth(plan)?,
+            ))
+        }
         other => Ok(other),
     }
 }
@@ -187,6 +190,11 @@ impl CypherTranslator {
     /// not spell: a user variable named `_anon_0` stays the user's.
     fn next_anon_var(&self) -> String {
         self.names.next("_anon_")
+    }
+
+    /// A name for a node, an edge or a path that a pattern leaves unnamed.
+    fn unnamed_element(&self) -> String {
+        self.names.next_unnamed("_anon_")
     }
 
     fn translate_statement(&self, stmt: &ast::Statement) -> Result<LogicalPlan> {
@@ -516,6 +524,7 @@ impl CypherTranslator {
                 scope,
                 input.is_some(),
                 outer_names.as_ref(),
+                !unions.is_empty() && !union_all,
             )?;
             for name in imported {
                 if !shared_variables.contains(&name) {
@@ -580,13 +589,15 @@ impl CypherTranslator {
     }
 
     /// Translates one part of a `CALL` subquery (the whole body, or one side
-    /// of a `UNION` in it): its plan and the outer variables it imports.
+    /// of a `UNION` in it): its plan and the outer variables it imports. The
+    /// rows of a side are `compared` unless it is a `UNION ALL`.
     fn translate_call_subquery_part(
         &self,
         inner: &ast::Query,
         scope: Option<&[String]>,
         has_input: bool,
         outer_names: Option<&HashSet<String>>,
+        compared: bool,
     ) -> Result<(LogicalOperator, Vec<String>)> {
         let mut shared_variables = Vec::new();
         let mut clauses_iter = inner.clauses.iter();
@@ -642,7 +653,7 @@ impl CypherTranslator {
                 "CALL subquery requires at least one clause",
             ))
         })?;
-        expand_subquery_return_star(&mut inner_plan, outer_names)?;
+        expand_subquery_return_star(&mut inner_plan, outer_names, &self.names, compared)?;
         Ok((inner_plan, shared_variables))
     }
 
@@ -898,7 +909,7 @@ impl CypherTranslator {
             .collect();
         for &index in groups.iter().flatten() {
             if relationships[index].variable.is_none() {
-                let name = self.next_anon_var();
+                let name = self.unnamed_element();
                 relationships[index].variable = Some(name.clone());
                 edges[index].variable = name;
             }
@@ -1044,7 +1055,7 @@ impl CypherTranslator {
         let variable = node
             .variable
             .clone()
-            .unwrap_or_else(|| self.next_anon_var());
+            .unwrap_or_else(|| self.unnamed_element());
         let label = node.labels.first().cloned();
 
         let mut plan = LogicalOperator::NodeScan(NodeScanOp {
@@ -1146,7 +1157,7 @@ impl CypherTranslator {
         for rel in &path.chain {
             // A variable-length hop has a path of its own, read for its
             // nodes and edges
-            let segment = rel.length.is_some().then(|| self.next_anon_var());
+            let segment = rel.length.is_some().then(|| self.unnamed_element());
             let (next, hop) = self.translate_relationship(rel, plan, segment, true)?;
             plan = next;
             hops.push(hop);
@@ -1243,12 +1254,12 @@ impl CypherTranslator {
             .start
             .variable
             .clone()
-            .unwrap_or_else(|| self.next_anon_var());
+            .unwrap_or_else(|| self.unnamed_element());
         let target_var = rel
             .target
             .variable
             .clone()
-            .unwrap_or_else(|| self.next_anon_var());
+            .unwrap_or_else(|| self.unnamed_element());
 
         // A property map of an end holds for all paths between two ends, or
         // for none, so it cannot read what differs between them
@@ -1317,7 +1328,7 @@ impl CypherTranslator {
         let bound_edge = rel.variable.as_ref().filter(|name| bound.contains(*name));
         let candidate = match (&rel.variable, bound_edge) {
             (Some(name), None) => name.clone(),
-            _ => self.next_anon_var(),
+            _ => self.unnamed_element(),
         };
         let mut conditions = Vec::new();
         if let Some(name) = bound_edge {
@@ -1418,14 +1429,14 @@ impl CypherTranslator {
         let edge_variable = rel
             .variable
             .clone()
-            .or_else(|| (!rel.properties.is_empty() || name_edge).then(|| self.next_anon_var()));
+            .or_else(|| (!rel.properties.is_empty() || name_edge).then(|| self.unnamed_element()));
         let edge_variable_for_filter = edge_variable.clone();
         let edge_types = rel.types.clone();
         let to_variable = rel
             .target
             .variable
             .clone()
-            .unwrap_or_else(|| self.next_anon_var());
+            .unwrap_or_else(|| self.unnamed_element());
 
         let direction = match rel.direction {
             ast::Direction::Outgoing => ExpandDirection::Outgoing,
@@ -1450,7 +1461,7 @@ impl CypherTranslator {
         let per_hop_properties =
             rel.length.is_some() && (!rel.properties.is_empty() || rel.where_clause.is_some());
         let path_alias = if per_hop_properties {
-            path_alias.or_else(|| Some(self.next_anon_var()))
+            path_alias.or_else(|| Some(self.unnamed_element()))
         } else {
             path_alias
         };
@@ -1460,7 +1471,7 @@ impl CypherTranslator {
         // The expand must use a temporary target, then filter for equality.
         let is_cycle = to_variable == from_variable;
         let expand_target = if is_cycle {
-            self.next_anon_var()
+            self.unnamed_element()
         } else {
             to_variable.clone()
         };
@@ -1656,7 +1667,6 @@ impl CypherTranslator {
                 (None, _) => None,
             })
             .collect();
-        let missing = self.call_imports.left_out(&projected);
 
         // Check if WITH contains aggregate functions (e.g. WITH collect(n) AS people)
         let has_aggregates = with_clause
@@ -1673,6 +1683,7 @@ impl CypherTranslator {
             star_items = self.star_items("WITH", &with_clause.items, &input)?;
             &star_items
         } else {
+            self.call_imports.left_out(&projected);
             let mut plan = if with_clause.items.is_empty() {
                 input
             } else {
@@ -1685,7 +1696,7 @@ impl CypherTranslator {
             }
 
             if with_clause.distinct {
-                plan = wrap_distinct(plan);
+                plan = self.names.distinct_star(plan);
             }
 
             self.sort_scope.replace(Some(SortScope {
@@ -1699,10 +1710,19 @@ impl CypherTranslator {
             return Ok(plan);
         };
 
+        // The items still read the imports the WITH gives another value.
+        let missing;
         let mut plan = if has_aggregates {
             let mut subqueries = SubqueryKeys::new(&self.names);
             let (mut aggregates, group_by, mut post_return) =
                 self.extract_aggregates_and_groups_from_items(items, &mut subqueries)?;
+            subqueries.name_aggregates_apart(
+                &group_by,
+                &mut post_return,
+                &mut aggregates,
+                &|place| is_aggregate_call(&items[place].expression),
+                &|| input.bound_variables(self.call_scope.borrow().as_ref()),
+            );
             let imports_read = super::common::resolve_implicitly_grouped(
                 "WITH",
                 &mut post_return,
@@ -1712,6 +1732,7 @@ impl CypherTranslator {
                 &subqueries,
                 || input.bound_variables(self.call_scope.borrow().as_ref()),
             )?;
+            missing = self.call_imports.left_out(&projected);
             let input = self.lift_aggregate_pattern_comprehensions(
                 input,
                 &mut aggregates,
@@ -1741,8 +1762,10 @@ impl CypherTranslator {
                 projections,
                 input: Box::new(agg_op),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })
         } else {
+            missing = self.call_imports.left_out(&projected);
             let mut projections: Vec<Projection> = items
                 .iter()
                 .map(|item| {
@@ -1761,6 +1784,7 @@ impl CypherTranslator {
                 projections,
                 input: Box::new(input),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })
         };
         plan = with_imports(plan, missing, has_aggregates);
@@ -1819,9 +1843,11 @@ impl CypherTranslator {
                 ),
             )));
         };
+        let repeated = input.repeated_columns(self.call_scope.borrow().as_ref());
+        super::common::check_no_repeated_column(clause, &repeated)?;
         let mut names: Vec<String> = bound
             .iter()
-            .filter(|name| !name.starts_with('_'))
+            .filter(|name| self.names.is_in_star(name))
             .cloned()
             .collect();
         names.sort();
@@ -1881,6 +1907,7 @@ impl CypherTranslator {
             projections,
             input: Box::new(input),
             pass_through_input: true,
+            group_variables: Vec::new(),
         }))
     }
 
@@ -1981,7 +2008,7 @@ impl CypherTranslator {
         let variable = node
             .variable
             .clone()
-            .unwrap_or_else(|| self.next_anon_var());
+            .unwrap_or_else(|| self.unnamed_element());
         let labels: Vec<String> = node.labels.clone();
 
         let match_properties: Vec<(String, LogicalExpression)> = node
@@ -2088,7 +2115,9 @@ impl CypherTranslator {
         // and a match of several relationships gives a row each.
         let mut path = path;
         let name = |variable: &mut Option<String>| {
-            variable.get_or_insert_with(|| self.next_anon_var()).clone()
+            variable
+                .get_or_insert_with(|| self.unnamed_element())
+                .clone()
         };
         let mut elements = vec![name(&mut path.start.variable)];
         for rel in &mut path.chain {
@@ -2213,12 +2242,14 @@ impl CypherTranslator {
             Some(&imports),
             has_input,
             Some(&outer_names),
+            false,
         )?;
         let (create, _) = self.translate_call_subquery_part(
             &create,
             Some(&imports),
             has_input,
             Some(&outer_names),
+            false,
         )?;
         let create = super::common::claim_merge_pattern(create, claim_nodes, &claim_relationships)?;
         Ok(LogicalOperator::Apply(ApplyOp {
@@ -2400,6 +2431,13 @@ impl CypherTranslator {
             let mut subqueries = SubqueryKeys::new(&self.names);
             let (mut aggregates, group_by, mut post_return) =
                 self.extract_aggregates_and_groups_from_items(items, &mut subqueries)?;
+            subqueries.name_aggregates_apart(
+                &group_by,
+                &mut post_return,
+                &mut aggregates,
+                &|place| is_aggregate_call(&items[place].expression),
+                &|| input.bound_variables(self.call_scope.borrow().as_ref()),
+            );
             let imports_read = super::common::resolve_implicitly_grouped(
                 "RETURN",
                 &mut post_return,
@@ -2477,10 +2515,15 @@ impl CypherTranslator {
             };
 
             let mut items = items;
+            let lifts =
+                (items.iter()).any(|item| crate::query::plan::has_subquery(&item.expression));
             let input = self.lift_pattern_comprehensions(
                 input,
                 items.iter_mut().map(|item| &mut item.expression),
             )?;
+            if lifts {
+                self.names.note_returned(&items);
+            }
             Ok(wrap_return(input, items, distinct))
         }
     }
@@ -2539,12 +2582,13 @@ impl CypherTranslator {
                     &mut agg_counter,
                     &mut aggregates,
                 )?;
+                subqueries.note_read(&substitute);
                 // Unaliased, the column is named after the written expression
                 // (`sum(n.v) + 1`), not the substitute (`_agg_0 + 1`).
                 let alias = item.alias.clone().or_else(|| {
                     self.translate_expression(&item.expression)
                         .ok()
-                        .map(|expr| crate::query::planner::common::expression_to_string(&expr))
+                        .map(heading)
                 });
                 post_return_items.push(ReturnItem {
                     expression: substitute,
@@ -2612,9 +2656,7 @@ impl CypherTranslator {
         locals: &[String],
         mode: AggregateSubstitutionMode,
     ) -> Result<()> {
-        if matches!(mode, AggregateSubstitutionMode::Scalar)
-            && matches!(expr, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
-        {
+        if matches!(mode, AggregateSubstitutionMode::Scalar) && is_aggregate_call(expr) {
             // Visit local scopes in each argument without extracting an
             // aggregate nested inside this aggregate's argument.
             if let ast::Expression::FunctionCall { args, .. } = expr {
@@ -2814,15 +2856,11 @@ impl CypherTranslator {
             } => {
                 if let Some(function) = AggregateFunction::from_name(name) {
                     crate::query::functions::check_aggregate_call(name, function, args.len())?;
-                    // count(*) is represented as FunctionCall with Variable("*") arg
-                    let is_count_star = function == AggregateFunction::Count
-                        && args.len() == 1
-                        && matches!(&args[0], ast::Expression::Variable(v) if v == "*");
-                    let expression = if args.is_empty() || is_count_star {
-                        None
-                    } else {
-                        Some(self.translate_expression(&args[0])?)
-                    };
+                    // count(*) has no argument
+                    let expression = args
+                        .first()
+                        .map(|argument| self.translate_expression(argument))
+                        .transpose()?;
                     // The percentile, as written; the planner evaluates it.
                     let percentile = if matches!(
                         function,
@@ -2857,10 +2895,7 @@ impl CypherTranslator {
 
                     // COUNT(expr) uses CountNonNull to skip NULLs;
                     // COUNT(*) uses Count to count all rows.
-                    let function = if function == AggregateFunction::Count
-                        && !is_count_star
-                        && expression.is_some()
-                    {
+                    let function = if function == AggregateFunction::Count && expression.is_some() {
                         AggregateFunction::CountNonNull
                     } else {
                         function
@@ -2975,6 +3010,8 @@ impl CypherTranslator {
                 })
             })
             .collect::<Result<_>>()?;
+        let aggregating = scope.is_some_and(|scope| scope.aggregating);
+        let keys = crate::query::sort_by_column::read_new_columns(&input, keys, aggregating);
 
         if let Some(scope) = scope
             && scope.keeps_input
@@ -3039,10 +3076,8 @@ impl CypherTranslator {
             ),
             None => {
                 let expression = self.translate_expression(expression)?;
-                (
-                    crate::query::planner::common::expression_to_string(&expression),
-                    self.names.identity(&expression),
-                )
+                let identity = self.names.identity(&expression);
+                (heading(expression), identity)
             }
         })
     }
@@ -3197,7 +3232,9 @@ impl CypherTranslator {
                     Some(outside) => {
                         read.extend(outside.into_iter().filter(|name| bound.contains(name)));
                     }
-                    None => read.extend(bound.into_iter().filter(|name| !name.starts_with('_'))),
+                    None => {
+                        read.extend(bound.into_iter().filter(|name| self.names.is_in_star(name)));
+                    }
                 }
             }
         }
@@ -3430,7 +3467,7 @@ impl CypherTranslator {
         let variable = node
             .variable
             .clone()
-            .unwrap_or_else(|| self.next_anon_var());
+            .unwrap_or_else(|| self.unnamed_element());
         elements.push(CreateElement::Node {
             variable: variable.clone(),
             labels: node.labels.clone(),
@@ -5115,6 +5152,32 @@ fn reads_graph(expr: &ast::Expression) -> bool {
     }
 }
 
+/// The column name of an item without an alias: its text, with the `*` of a
+/// `count(*)` in it (`count(*) + 1`), which has no argument here.
+fn heading(expression: LogicalExpression) -> String {
+    fn with_star(mut expression: LogicalExpression) -> LogicalExpression {
+        if let LogicalExpression::FunctionCall {
+            name,
+            args,
+            distinct: false,
+            ..
+        } = &mut expression
+            && args.is_empty()
+            && name == "count"
+        {
+            args.push(LogicalExpression::Variable("*".to_string()));
+            return expression;
+        }
+        expression.map_children(with_star)
+    }
+    crate::query::planner::common::expression_to_string(&with_star(expression))
+}
+
+/// Checks if an AST expression is an aggregate function call itself.
+fn is_aggregate_call(expr: &ast::Expression) -> bool {
+    matches!(expr, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
+}
+
 /// Checks if an AST expression contains an aggregate function call.
 fn contains_aggregate(expr: &ast::Expression) -> bool {
     match expr {
@@ -5297,6 +5360,7 @@ fn project_columns(input: LogicalOperator, columns: Vec<String>) -> LogicalOpera
             .collect(),
         input: Box::new(input),
         pass_through_input: false,
+        group_variables: Vec::new(),
     })
 }
 

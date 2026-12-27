@@ -1989,10 +1989,9 @@ impl<'a> Parser<'a> {
         };
 
         let mut args = Vec::new();
-        // Handle count(*) special case
-        if self.current.kind == TokenKind::Star {
+        if self.current.kind == TokenKind::Star && !distinct && name.eq_ignore_ascii_case("count") {
+            // count(*) has no argument; no other call takes a `*`
             self.advance();
-            args.push(Expression::Variable("*".to_string()));
         } else if self.current.kind != TokenKind::RParen {
             args.push(self.parse_expression()?);
             while self.current.kind == TokenKind::Comma {
@@ -2284,7 +2283,7 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::RBrace)?;
                     Ok(Expression::CountSubquery(Box::new(inner_query)))
                 } else {
-                    self.parse_aggregate_function("count")
+                    self.parse_function_call("count".to_string())
                 }
             }
             _ if self.can_be_schema_name() => {
@@ -2292,39 +2291,6 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.error("Expected expression")),
         }
-    }
-
-    fn parse_aggregate_function(&mut self, name: &str) -> Result<Expression> {
-        self.expect(TokenKind::LParen)?;
-
-        let distinct = if self.current.kind == TokenKind::Distinct {
-            self.advance();
-            true
-        } else {
-            false
-        };
-
-        let mut args = Vec::new();
-        // Handle COUNT(*) special case
-        if self.current.kind == TokenKind::Star {
-            self.advance();
-            // For COUNT(*), we use a special marker
-            args.push(Expression::Variable("*".to_string()));
-        } else if self.current.kind != TokenKind::RParen {
-            args.push(self.parse_expression()?);
-            while self.current.kind == TokenKind::Comma {
-                self.advance();
-                args.push(self.parse_expression()?);
-            }
-        }
-
-        self.expect(TokenKind::RParen)?;
-
-        Ok(Expression::FunctionCall {
-            name: name.to_string(),
-            distinct,
-            args,
-        })
     }
 
     fn parse_case_expression(&mut self) -> Result<Expression> {

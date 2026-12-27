@@ -1610,6 +1610,7 @@ mod tests {
                 input: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let scan = LogicalOperator::NodeScan(NodeScanOp {
             variable: "h".to_string(),

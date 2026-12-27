@@ -603,7 +603,7 @@ pub enum LabelExpression {
 }
 
 /// A node pattern like (n:Person) or (n IS Person | Employee).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodePattern {
     /// Variable name (optional).
     pub variable: Option<String>,

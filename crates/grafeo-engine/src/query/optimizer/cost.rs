@@ -997,6 +997,7 @@ mod tests {
             ],
             input: Box::new(LogicalOperator::Empty),
             pass_through_input: false,
+            group_variables: Vec::new(),
         };
         let cost = model.project_cost(&project, 1000.0);
 
@@ -1236,7 +1237,7 @@ mod tests {
         let model = CostModel::new();
         let distinct = DistinctOp {
             input: Box::new(LogicalOperator::Empty),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         };
         let cost = model.distinct_cost(&distinct, 1000.0);
 

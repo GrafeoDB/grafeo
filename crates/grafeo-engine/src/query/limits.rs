@@ -159,7 +159,9 @@ fn dismantle(root: LogicalOperator) {
     let mut expressions = Vec::new();
     while !operators.is_empty() || !expressions.is_empty() {
         if let Some(mut op) = operators.pop() {
-            take_operator_expressions(&mut op, &mut expressions);
+            operator_expressions_mut(&mut op, &mut |expression| {
+                expressions.push(std::mem::replace(expression, hole()));
+            });
             let shell = op.map_children(|child| {
                 operators.push(child);
                 LogicalOperator::Empty
@@ -167,7 +169,11 @@ fn dismantle(root: LogicalOperator) {
             drop(shell);
         }
         if let Some(mut expression) = expressions.pop() {
-            take_expression_children(&mut expression, &mut expressions, &mut operators);
+            expression_children_mut(
+                &mut expression,
+                &mut |child| expressions.push(std::mem::replace(child, hole())),
+                &mut |body| operators.push(std::mem::replace(body, LogicalOperator::Empty)),
+            );
             drop(expression);
         }
     }
@@ -179,7 +185,8 @@ fn hole() -> LogicalExpression {
 }
 
 /// A node of a plan: an operator or an expression inside one.
-enum Node<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Node<'a> {
     Operator(&'a LogicalOperator),
     Expression(&'a LogicalExpression),
 }
@@ -256,7 +263,7 @@ pub(crate) fn names_bound_inside(expression: &LogicalExpression, names: &mut Has
 
 /// Calls `visit` with each expression `op` holds itself (not those of its
 /// input operators).
-fn operator_expressions<'a>(
+pub(crate) fn operator_expressions<'a>(
     op: &'a LogicalOperator,
     visit: &mut impl FnMut(&'a LogicalExpression),
 ) {
@@ -366,7 +373,10 @@ fn operator_expressions<'a>(
 
 /// Calls `visit` with each expression and subquery operator directly inside
 /// `expression`.
-fn expression_children<'a>(expression: &'a LogicalExpression, visit: &mut impl FnMut(Node<'a>)) {
+pub(crate) fn expression_children<'a>(
+    expression: &'a LogicalExpression,
+    visit: &mut impl FnMut(Node<'a>),
+) {
     let mut expressions = |expressions: &mut dyn Iterator<Item = &'a LogicalExpression>| {
         for child in expressions {
             visit(Node::Expression(child));
@@ -450,12 +460,12 @@ fn expression_children<'a>(expression: &'a LogicalExpression, visit: &mut impl F
     }
 }
 
-/// Moves the expressions `op` holds itself into `out` (see
-/// [`operator_expressions`]), leaving placeholders.
-fn take_operator_expressions(op: &mut LogicalOperator, out: &mut Vec<LogicalExpression>) {
-    let mut take = |expression: &mut LogicalExpression| {
-        out.push(std::mem::replace(expression, hole()));
-    };
+/// Calls `take` with each expression `op` holds itself, to change or replace
+/// (see [`operator_expressions`]).
+pub(crate) fn operator_expressions_mut(
+    op: &mut LogicalOperator,
+    mut take: &mut dyn FnMut(&mut LogicalExpression),
+) {
     match op {
         LogicalOperator::Filter(op) => take(&mut op.predicate),
         LogicalOperator::Project(op) => {
@@ -563,20 +573,14 @@ fn take_operator_expressions(op: &mut LogicalOperator, out: &mut Vec<LogicalExpr
     }
 }
 
-/// Moves the expressions and subquery operators directly inside
-/// `expression` into `expressions` and `operators` (see
-/// [`expression_children`]), leaving placeholders.
-fn take_expression_children(
+/// Calls `take` with each expression directly inside `expression`, and
+/// `take_operator` with each subquery operator, to change or replace (see
+/// [`expression_children`]).
+pub(crate) fn expression_children_mut(
     expression: &mut LogicalExpression,
-    expressions: &mut Vec<LogicalExpression>,
-    operators: &mut Vec<LogicalOperator>,
+    mut take: &mut dyn FnMut(&mut LogicalExpression),
+    take_operator: &mut dyn FnMut(&mut LogicalOperator),
 ) {
-    let mut take = |child: &mut LogicalExpression| {
-        expressions.push(std::mem::replace(child, hole()));
-    };
-    let mut take_operator = |subplan: &mut LogicalOperator| {
-        operators.push(std::mem::replace(subplan, LogicalOperator::Empty));
-    };
     match expression {
         LogicalExpression::Binary { left, right, .. } => {
             take(left);

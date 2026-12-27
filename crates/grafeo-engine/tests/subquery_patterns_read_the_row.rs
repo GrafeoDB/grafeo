@@ -1432,8 +1432,8 @@ fn the_where_of_one_side_of_a_union_reads_null_for_what_only_another_side_binds(
         ("((d)-[:R]->(b) WHERE a.k = 4)", &[]),
         ("((d)-[:R]->(b) WHERE NOT a.k = 4)", &[]),
         ("((d)-[:R]->(m)-[:R]->(b) WHERE a.k IS NULL)", &[1]),
-        ("((d)-[:R]->(b) WHERE a.k IS NULL){1,2}", &[1, 1, 2]),
-        ("((d)-[:R]->(b) WHERE a.k = 4){1,2}", &[]),
+        ("(d)(()-[:R]->() WHERE a.k IS NULL){1,2}()", &[1, 1, 2]),
+        ("(d)(()-[:R]->() WHERE a.k = 4){1,2}()", &[]),
         (
             "((d)-[:R]->(b) WHERE any(a IN [1, 2] WHERE a = d.k))",
             &[1, 2],
@@ -1549,19 +1549,19 @@ fn a_name_that_cannot_be_known_where_the_condition_holds_is_an_error() {
         ),
         (
             "gql",
-            "MATCH ((d)-[:R]->(b)-[:R]->(c) WHERE d.k < a.k){1,1}, (c)-[:R]->(a) RETURN c.k",
+            "MATCH (s) ((d)-[:R]->(b)-[:R]->(c) WHERE d.k < a.k){1,1} (t), (t)-[:R]->(a) RETURN t.k",
         ),
         (
             "gql",
-            "MATCH ((d)-[:R]->(b) WHERE EXISTS { MATCH (a:P) }){1,2}, (b)-[:R]->(a) RETURN b.k",
+            "MATCH (s) ((d)-[:R]->(b) WHERE EXISTS { MATCH (a:P) }){1,2} (t), (t)-[:R]->(a) RETURN t.k",
         ),
         (
             "gql",
-            "MATCH ((d)-[:R]->(b) WHERE d.k < a.k){2}, (b)-[:R]->(a) RETURN b.k",
+            "MATCH (s) ((d)-[:R]->(b) WHERE d.k < a.k){2} (t), (t)-[:R]->(a) RETURN t.k",
         ),
         (
             "gql",
-            "MATCH ((d)-[:R]->(b WHERE EXISTS { MATCH (a:P) })){1,2}, (b)-[:R]->(a) RETURN b.k",
+            "MATCH (s) ((d)-[:R]->(b WHERE EXISTS { MATCH (a:P) })){1,2} (t), (t)-[:R]->(a) RETURN t.k",
         ),
         (
             "cypher",
@@ -1596,12 +1596,12 @@ fn the_where_of_a_parenthesized_pattern_reads_the_names_before_it() {
             "MATCH (b)-[:R]->(a), (d)-[:R]->(b) WHERE d.k < a.k RETURN d.k, b.k, a.k",
         ),
         (
-            "MATCH (b)-[:R]->(a), ((d)-[:R]->(b) WHERE d.k < a.k){2} RETURN b.k, a.k",
+            "MATCH (b)-[:R]->(a), (s) ((d)-[:R]->() WHERE d.k < a.k){2} (b) RETURN b.k, a.k",
             "MATCH (b)-[:R]->(a), (d)-[:R]->(m)-[:R]->(b) WHERE d.k < a.k AND m.k < a.k RETURN b.k, a.k",
         ),
         (
-            "MATCH (a:N {k: 3}) MATCH ((d)-[:R]->(b) WHERE d.k < a.k){1,2} RETURN b.k",
-            "MATCH ((d)-[:R]->(b) WHERE d.k < 3){1,2} RETURN b.k",
+            "MATCH (a:N {k: 3}) MATCH (s) ((d)-[:R]->() WHERE d.k < a.k){1,2} (b) RETURN b.k",
+            "MATCH (s) ((d)-[:R]->() WHERE d.k < 3){1,2} (b) RETURN b.k",
         ),
     ] {
         assert_eq!(
@@ -1610,11 +1610,11 @@ fn the_where_of_a_parenthesized_pattern_reads_the_names_before_it() {
             "`{placed}`"
         );
     }
-    for condition in ["d.k < a.k", "e.w < a.k"] {
+    for (condition, of_the_step) in [("d.k < a.k", "x.k < a.k"), ("e.w < a.k", "e.w < a.k")] {
         for refused in [
             format!("MATCH ((d)-[e:R]->(b) WHERE {condition}), (b)-[:R]->(a) DETACH DELETE d"),
             format!(
-                "MATCH (d) WHERE NOT EXISTS {{ MATCH ((d)-[e:R]->(b) WHERE {condition}){{1,1}}, \
+                "MATCH (d) WHERE NOT EXISTS {{ MATCH (d) ((x)-[e:R]->() WHERE {of_the_step}){{1,1}} (b), \
                  (b)-[:R]->(a) }} DETACH DELETE d"
             ),
         ] {
@@ -1711,11 +1711,11 @@ fn a_parenthesized_pattern_without_a_quantifier_is_the_pattern_in_it() {
         ("(d)((x)-[:R]->(y)) RETURN d.k", "(d)-[:R]->(y) RETURN d.k"),
         // With one, lists as before
         (
-            "((d)-[e:R]->(b) WHERE d.k > 1){1,1} RETURN d.k, size(e), b.k",
+            "((d)-[e:R]->(b) WHERE d.k > 1){1,1} RETURN d[0].k, size(e), b[0].k",
             "(d)-[e:R]->{1,1}(b) WHERE d.k > 1 RETURN d.k, size(e), b.k",
         ),
         (
-            "(p = (d)-[:R]->()-[:R]->(b) WHERE length(p) = 2){1,1} RETURN d.k, b.k",
+            "(p = (d)-[:R]->()-[:R]->(b) WHERE length(p) = 2){1,1} RETURN d[0].k, b[0].k",
             "(d)-[:R]->()-[:R]->(b) RETURN d.k, b.k",
         ),
     ] {
@@ -1830,6 +1830,146 @@ fn a_node_beside_a_parenthesized_pattern_has_both_names() {
     }
 }
 
+/// Parts of more than one path, without a node beside them.
+const PARTS: [&str; 5] = [
+    "((()-[:R]->()){2}){1}",
+    "((()-[:R]->()){1,2}){1}",
+    "(()-[:R]->() | ()-[:R]->()-[:R]->()){1}",
+    "(()-[:R]->() |+| ()-[:R]->()-[:R]->()){1}",
+    "(()-[:R]->() | ()-[:R]->()-[:R]->())",
+];
+
+/// A node beside a parenthesized union or a repeated pattern in parentheses that asks nothing, and
+/// whose name nothing reads, changes nothing.
+#[test]
+fn a_node_that_asks_nothing_beside_several_parts_changes_nothing() {
+    let db = ring();
+    for part in PARTS {
+        let alone = rows(&db, "gql", &format!("MATCH {part} RETURN count(*) AS c"));
+        assert_ne!(alone, [[Value::Int64(0)]], "`{part}`");
+        for (before, behind, rest) in [
+            ("()", "()", "RETURN count(*) AS c"),
+            ("()", "", "RETURN count(*) AS c"),
+            ("(s)", "(t)", "RETURN count(*) AS c"),
+            ("(s)", "", "RETURN count(*) AS c"),
+            ("(s)", "()", "RETURN count(*) AS c"),
+            ("()", "(t)", "RETURN DISTINCT count(*) AS c"),
+            (
+                "(`a node`)",
+                "(ss)",
+                "RETURN count(*) AS c, 's' AS s NEXT RETURN c",
+            ),
+            ("(s)", "(t)", ", (n:P {k: 1}) RETURN count(*) AS c"),
+        ] {
+            let query = format!("MATCH {before}{part}{behind} {rest}");
+            assert_eq!(rows(&db, "gql", &query), alone, "`{query}`");
+        }
+    }
+}
+
+/// Every other node there is refused, before anything is written: its label, its condition or its
+/// name would be left out.
+#[test]
+fn a_node_that_asks_something_beside_several_parts_is_refused() {
+    let db = ring();
+    let store = |db: &GrafeoDB| rows(db, "gql", "MATCH (n) RETURN n.k AS k, labels(n) AS l");
+    let before = store(&db);
+    for part in PARTS {
+        let around = if part.contains('|') {
+            "write the node in each branch"
+        } else {
+            "leave them out"
+        };
+        for query in [
+            "MATCH (s:P)#(t) RETURN count(*) AS c",
+            "MATCH (s IS P)#(t) RETURN count(*) AS c",
+            "MATCH (s)#(t:P) RETURN count(*) AS c",
+            "MATCH (:P)# RETURN count(*) AS c",
+            "MATCH ({k: 1})#() RETURN count(*) AS c",
+            "MATCH (s WHERE s.k = 1)#(t) RETURN count(*) AS c",
+            // A name that stands elsewhere: after it, before it, around it
+            "MATCH (s)#(s) RETURN count(*) AS c",
+            "MATCH (s)#(t) WHERE s.k = 1 RETURN count(*) AS c",
+            "MATCH (s)#(t) RETURN `s`.k AS c",
+            "MATCH (s)#(t), (s)-[:R]->(n) RETURN count(*) AS c",
+            "MATCH (s)#(t) MATCH (t)-[:R]->(n) RETURN count(*) AS c",
+            "MATCH (s:P) MATCH (s)#(t) RETURN count(*) AS c",
+            "MATCH (s:P) MATCH (`s`)#(t) RETURN count(*) AS c",
+            "MATCH (s:P) WHERE NOT EXISTS { MATCH (s)#(t) } DETACH DELETE s",
+            "MATCH (s:P) CALL (s) { MATCH (s)#(t) RETURN count(*) AS c } RETURN c",
+            "MATCH (s)#(t) DETACH DELETE t",
+            "MATCH (s)#(t) SET s.k = 0",
+            // Every name is returned
+            "MATCH (s)#(t) RETURN *",
+            "MATCH (s)#(t) RETURN DISTINCT *",
+            "MATCH (s)#(t) RETURN /* all */ *",
+            "MATCH (s)#(t) WITH * RETURN count(*) AS c",
+            "MATCH (s)#(t) WITH DISTINCT * RETURN count(*) AS c",
+            "SELECT * FROM MATCH (s)#(t)",
+        ] {
+            let query = query.replace('#', part);
+            let error = db
+                .execute(&query)
+                .err()
+                .unwrap_or_else(|| panic!("`{query}` ran"))
+                .to_string();
+            assert!(error.contains(around), "`{query}`: {error}");
+            assert_eq!(store(&db), before, "`{query}`");
+        }
+    }
+}
+
+/// What the errors say to write has the rows of the node they refuse.
+#[test]
+fn the_ways_around_a_node_beside_several_parts_ask_it() {
+    let db = ring();
+    for (around, apart) in [
+        ("(s:P) (()-[:R]->()){2} (t)", "(s:P)-[:R]->()-[:R]->(t)"),
+        (
+            "((s:P)-[:R]->() |+| (s:P)-[:R]->()-[:R]->())",
+            "(s:P)-[:R]->{1,2}()",
+        ),
+        // The two sides are different paths, so the set keeps them all
+        (
+            "((s:P)-[:R]->() | (s:P)-[:R]->()-[:R]->())",
+            "(s:P)-[:R]->{1,2}()",
+        ),
+    ] {
+        // The second reads the name, which the refused forms could not
+        for result in ["count(*) AS c", "s.k AS k"] {
+            let read =
+                |pattern: &str| rows(&db, "gql", &format!("MATCH {pattern} RETURN {result}"));
+            let found = read(around);
+            assert!(!found.is_empty(), "`{around}` {result}");
+            assert_eq!(found, read(apart), "`{around}` {result}");
+        }
+    }
+}
+
+/// A SQL/PGQ pattern follows the same rule: a name in `COLUMNS` counts, and `SELECT *` is of the
+/// table's columns.
+#[test]
+#[cfg(feature = "sql-pgq")]
+fn a_node_beside_several_parts_in_a_graph_table() {
+    let db = ring();
+    let query = |columns: &str| {
+        format!(
+            "SELECT * FROM GRAPH_TABLE (MATCH (s) ((()-[:R]->()){{2}}){{1}} (t), (n:P {{k: 1}}) \
+             COLUMNS ({columns}))"
+        )
+    };
+    let alone = rows(&db, "gql", "MATCH (()-[:R]->()){2} RETURN count(*) AS c");
+    let found = rows(&db, "sql", &query("n.k AS k"));
+    assert_eq!(alone, [[Value::Int64(i64::try_from(found.len()).unwrap())]]);
+    for columns in ["s.k AS k", "\"s\".k AS k"] {
+        let error = db.session().execute_sql(&query(columns)).unwrap_err();
+        assert!(
+            error.to_string().contains("leave them out"),
+            "{columns}: {error}"
+        );
+    }
+}
+
 /// The same before a write: a condition on the edge read a list, so it was
 /// null for every row.
 #[test]
@@ -1877,8 +2017,8 @@ fn an_edge_in_a_parenthesized_pattern_keeps_its_quantifier() {
             "((d)-[:R]->?(b) WHERE b.k > 1)",
             "(d)-[:R]->{0,1}(b) WHERE b.k > 1",
         ),
-        ("((d)-[:R]->{2}(b)){2}", "(d)-[:R]->{4}(b)"),
-        ("TRAIL ((d)-[:R]->{1,1}(b))+", "TRAIL (d)-[:R]->+(b)"),
+        ("(d)(()-[:R]->{2}()){2}(b)", "(d)-[:R]->{4}(b)"),
+        ("TRAIL (d)(()-[:R]->{1,1}())+(b)", "TRAIL (d)-[:R]->+(b)"),
         ("(d)((x)-[:R]->{2}(y)){1,1}(b)", "(d)-[:R]->{2}(b)"),
     ] {
         let read = |pattern: &str| rows(&db, "gql", &format!("MATCH {pattern} RETURN d.k, b.k"));

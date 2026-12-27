@@ -1490,6 +1490,7 @@ mod tests {
                 .collect(),
             input: Box::new(input),
             pass_through_input: false,
+            group_variables: Vec::new(),
         })
     }
 
@@ -1834,6 +1835,7 @@ mod tests {
                     .collect(),
                 input: Box::new(scan("n")),
                 pass_through_input: true,
+                group_variables: Vec::new(),
             })
         };
         let unwound = |variable: &str, ordinality: Option<&str>, offset: Option<&str>| {

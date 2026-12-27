@@ -302,13 +302,22 @@ builtin_functions! {
     Info => ["info"], "0", Session, stable;
     Schema => ["schema"], "0", Session, stable;
     Nullif => ["nullif"], "2", Session, immutable;
+    SortKeyError => ["sort key error"], "1", Type, volatile;
 }
 
 impl BuiltinFunction {
+    /// Whether a query can call it by a name. `SortKeyError` fails the query with its argument, for
+    /// a sort key that has nothing to read; only the engine puts it in a plan.
+    #[must_use]
+    pub fn is_callable(self) -> bool {
+        self != Self::SortKeyError
+    }
+
     /// The function a call names, in any case.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|function| {
+        let mut callable = Self::ALL.iter().copied().filter(|f| f.is_callable());
+        callable.find(|function| {
             function
                 .aliases()
                 .iter()
@@ -411,6 +420,7 @@ pub fn function_support(name: &str) -> FunctionSupport {
 pub fn function_names() -> impl Iterator<Item = &'static str> {
     BuiltinFunction::ALL
         .iter()
+        .filter(|function| function.is_callable())
         .flat_map(|function| function.aliases().iter().copied())
 }
 
@@ -538,7 +548,8 @@ mod tests {
 
     #[test]
     fn every_alias_resolves_in_any_case() {
-        for &function in BuiltinFunction::ALL {
+        let callable = |function: &&BuiltinFunction| function.is_callable();
+        for &function in BuiltinFunction::ALL.iter().filter(callable) {
             for alias in function.aliases() {
                 for spelling in [
                     alias.to_string(),
@@ -554,6 +565,9 @@ mod tests {
             }
             assert_eq!(BuiltinFunction::from_name(function.name()), Some(function));
         }
+        let error = BuiltinFunction::SortKeyError.name();
+        assert_eq!(BuiltinFunction::from_name(error), None);
+        assert!(function_names().all(|name| name != error));
         assert_eq!(BuiltinFunction::from_name("upperr"), None);
         assert_eq!(BuiltinFunction::from_name("upper/1"), None);
         assert_eq!(BuiltinFunction::from_name(""), None);
@@ -568,7 +582,7 @@ mod tests {
                 assert!(previous.is_none_or(|p| p == function), "{alias}");
             }
         }
-        assert_eq!(BuiltinFunction::ALL.len(), 148);
+        assert_eq!(BuiltinFunction::ALL.len(), 149);
     }
 
     #[test]

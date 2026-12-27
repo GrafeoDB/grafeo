@@ -7,6 +7,7 @@ use crate::query::plan::{
     LimitOp, LogicalExpression, LogicalOperator, ProjectOp, Projection, ReturnItem, ReturnOp,
     has_subquery, reads_a_record,
 };
+use crate::query::sort_by_column::hiding_columns;
 
 impl Optimizer {
     /// Moves the items of the `RETURN` under the statement's `ORDER BY ... LIMIT`
@@ -17,10 +18,13 @@ impl Optimizer {
     /// every other item, and the variables the moved items read; the one above
     /// gives the columns in their order and with their names.
     ///
-    /// Nothing moves under `DISTINCT` (its set needs every item), for an item
-    /// without a name, when a sort key reads a name the `RETURN` does not make or
-    /// has a subquery (which may read any variable of the row, #868), when one reads what
+    /// Nothing moves under `DISTINCT` (its set needs every item), in a `RETURN` whose
+    /// rows go on to another query (one above would make records of its nodes and
+    /// edges), for an item without a name, when a sort key reads a name the
+    /// `RETURN` does not make or has a subquery (which may read any variable of the row, #868), when one reads what
     /// only the record of a returned node or edge has (`ORDER BY m._id`, #882),
+    /// when one is a property of a column that hides a variable (`RETURN q.name AS
+    /// p ORDER BY p.age`: it may read the variable, which the projection below drops),
     /// or when no property moves (nothing to gain): an unaliased property
     /// (`RETURN m.content ORDER BY ...`) and a `SKIP` under the `LIMIT` (which
     /// puts no sort right under it) keep today's plan. A function call or a
@@ -54,12 +58,14 @@ impl Optimizer {
         let LogicalOperator::Sort(sort) = limit.input.as_mut() else {
             return LogicalOperator::Limit(limit);
         };
+        let passes_on = sort.passes_on;
         let LogicalOperator::Return(ret) = sort.input.as_mut() else {
             return LogicalOperator::Limit(limit);
         };
         // Only a property read gains anything: nothing is built for a `RETURN`
         // without one (an aggregate's columns, plain variables).
-        if ret.distinct
+        if passes_on
+            || ret.distinct
             || !ret
                 .items
                 .iter()
@@ -118,7 +124,18 @@ impl Optimizer {
                 && passed.contains(name)
                 && !matches!(&item.expression, LogicalExpression::Variable(variable) if variable == name)
         });
-        if clashes {
+        // Only a plain `p.age` may read the variable a column `p` hides: any other key reads the
+        // column (see `read_new_columns`).
+        let plain: Vec<&str> = sort
+            .keys
+            .iter()
+            .filter_map(|key| match &key.expression {
+                LogicalExpression::Property { variable, .. } => Some(variable.as_str()),
+                _ => None,
+            })
+            .collect();
+        let hidden = || hiding_columns(ret).iter().any(|name| plain.contains(name));
+        if clashes || (!plain.is_empty() && hidden()) {
             return LogicalOperator::Limit(limit);
         }
 
@@ -169,6 +186,7 @@ impl Optimizer {
                 .collect(),
             input,
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         LogicalOperator::Return(ReturnOp {
             items: above,

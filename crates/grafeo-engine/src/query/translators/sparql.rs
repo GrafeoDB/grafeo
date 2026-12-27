@@ -725,6 +725,7 @@ impl SparqlTranslator {
                 projections,
                 input: Box::new(plan),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             });
         }
 
@@ -743,6 +744,7 @@ impl SparqlTranslator {
                     .collect(),
                 input: Box::new(plan),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             });
         }
 
@@ -814,6 +816,7 @@ impl SparqlTranslator {
             }],
             input: Box::new(counted),
             pass_through_input: false,
+            group_variables: Vec::new(),
         }))
         .with_result_kind(ResultKind::Boolean))
     }
@@ -3075,6 +3078,7 @@ impl SparqlTranslator {
             projections,
             input: Box::new(input),
             pass_through_input: false,
+            group_variables: Vec::new(),
         })
     }
 

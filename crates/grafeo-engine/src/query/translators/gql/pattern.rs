@@ -388,17 +388,14 @@ impl GqlTranslator {
         patterns: &[ast::Pattern],
         plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let mut bound = insert_input_variables(&plan);
         // When the input's variables are known exactly, a bare variable of a
         // path that none of them binds is a new node, as in an INSERT that
         // starts the statement (`INSERT (a) INSERT (a)-[:R]->(b)` creates
-        // `b`); when they are not, it refers to a node of the input rows.
-        let bare_is_new = match plan.bound_variables(None) {
-            Some(known) => {
-                bound.extend(known);
-                true
-            }
-            None => false,
+        // `b`), also one that a WITH left out; when they are not, it refers to
+        // a node of the input rows.
+        let (mut bound, bare_is_new) = match plan.bound_variables(None) {
+            Some(known) => (known, true),
+            None => (insert_input_variables(&plan), false),
         };
         let mut elements = Vec::new();
         for pattern in patterns {
@@ -673,12 +670,14 @@ impl GqlTranslator {
                 || (edge.questioned && tracks_hops))
                 && expand_path_alias.is_none()
             {
-                Some(self.names.next("_auto_path_"))
+                Some(self.names.next_unnamed("_auto_path_"))
             } else {
                 expand_path_alias
             };
 
             // Track group-list variables for horizontal aggregation detection
+            self.makes_lists
+                .set(self.makes_lists.get() || (is_variable_length && edge.variable.is_some()));
             if is_variable_length
                 && let (Some(ev), Some(pa)) = (&edge_var_for_filter, &expand_path_alias)
             {
@@ -691,7 +690,7 @@ impl GqlTranslator {
             // The expand must use a temporary target, then filter for equality.
             let is_cycle = target_var == current_source;
             let expand_target = if is_cycle {
-                self.names.next("_cycle_")
+                self.names.next_unnamed("_cycle_")
             } else {
                 target_var.clone()
             };
@@ -937,7 +936,7 @@ pub(super) fn insert_endpoint(
     names: &GeneratedNames,
 ) -> Result<(String, bool)> {
     let Some(variable) = &node.variable else {
-        return Ok((names.next("_anon_"), true));
+        return Ok((names.next_unnamed("_anon_"), true));
     };
     let declares =
         !node.labels.is_empty() || node.label_expression.is_some() || !node.properties.is_empty();
@@ -960,8 +959,9 @@ pub(super) fn insert_endpoint(
     Ok((variable.clone(), is_new))
 }
 
-/// The variables the rows of `plan` bind: pattern variables, and the nodes
-/// and edges created by an earlier INSERT clause of the same query.
+/// The variables `plan` binds anywhere, for one whose rows' variables are not
+/// known: pattern variables, and the nodes and edges created by an earlier
+/// INSERT clause of the same query.
 fn insert_input_variables(plan: &LogicalOperator) -> HashSet<String> {
     fn collect(op: &LogicalOperator, vars: &mut HashSet<String>) {
         match op {
@@ -1000,7 +1000,7 @@ pub(super) fn with_named_edges(
             ast::Pattern::Path(path) => {
                 for edge in &mut path.edges {
                     if edge.variable.is_none() {
-                        edge.variable = Some(names.next("_anon_"));
+                        edge.variable = Some(names.next_unnamed("_anon_"));
                     }
                 }
             }
@@ -1063,12 +1063,8 @@ pub(super) fn different_edges(patterns: &[&ast::Pattern]) -> Result<Option<Logic
             ast::Pattern::Quantified {
                 pattern,
                 quantifier,
-                anchors,
                 ..
-            } => {
-                let repeated = super::as_written(pattern, *quantifier, anchors).is_none();
-                collect(pattern, repeated, seen, edges)?;
-            }
+            } => collect(pattern, group || quantifier.is_some(), seen, edges)?,
             ast::Pattern::Union(_) | ast::Pattern::MultisetUnion(_) => {
                 return Err(Error::from(QueryError::new(
                     QueryErrorKind::Unsupported,

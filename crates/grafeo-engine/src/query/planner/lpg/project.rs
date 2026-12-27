@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use grafeo_common::collections::GrafeoSet;
 use grafeo_common::types::Value;
-use grafeo_core::execution::operators::{EntityValue, LimitOperator, Steps};
+use grafeo_core::execution::operators::{EntityValue, FunctionGroup, LimitOperator, Steps};
 
 use super::subquery::{names_in_subqueries, subquery_reads, unbound_reads};
 use super::{
@@ -14,7 +14,8 @@ use super::{
     resolved_column_name, value_to_logical_type,
 };
 use crate::query::plan::{
-    BinaryOp, BuiltinFunction, Callee, DistinctColumns, ReturnItem, is_in_star, reads_a_record,
+    BinaryOp, BuiltinFunction, Callee, DistinctColumns, ReturnItem, UnaryOp, is_in_star,
+    reads_a_record,
 };
 
 impl super::Planner {
@@ -992,6 +993,129 @@ impl super::Planner {
         })
     }
 
+    /// Whether every one of `items` with the name `name` gives [plain](Self::is_plain) values.
+    fn holds_plain_values(&self, items: &[ReturnItem], name: &str) -> bool {
+        (items.iter())
+            .filter(|item| item.alias.as_deref() == Some(name))
+            .all(|item| self.is_plain(&item.expression))
+    }
+
+    /// Whether `value` is certain to be a text, a number, a boolean or a null in every row, which
+    /// have no properties: a property of which the store holds one of these kinds alone, in every
+    /// version a reader can see (no answer after a write of the statement), and what operators,
+    /// functions, `coalesce` and `CASE` make of such values.
+    fn is_plain(&self, value: &LogicalExpression) -> bool {
+        use grafeo_core::execution::operators::value_utils::ValueKinds;
+
+        match value {
+            LogicalExpression::Literal(value) => matches!(
+                value,
+                Value::Null
+                    | Value::Bool(_)
+                    | Value::Int64(_)
+                    | Value::Float64(_)
+                    | Value::Decimal(_)
+                    | Value::String(_)
+            ),
+            LogicalExpression::Property { variable, property } => {
+                let nodes = match self.column_entity(variable) {
+                    Some(EntityValue::Node) => true,
+                    Some(EntityValue::Edge) => false,
+                    _ => return false,
+                };
+                let booleans = ValueKinds::of(&Value::Bool(true));
+                self.reads_the_store_as_planned()
+                    && [ValueKinds::STRINGS, ValueKinds::NUMBERS, booleans]
+                        .into_iter()
+                        .any(|kind| {
+                            self.store.column_holds_only_kind(nodes, property, kind) == Some(true)
+                        })
+            }
+            LogicalExpression::Unary { op, operand } => match op {
+                UnaryOp::Neg | UnaryOp::Pos => self.is_plain(operand),
+                UnaryOp::Not | UnaryOp::IsNull | UnaryOp::IsNotNull => true,
+            },
+            LogicalExpression::Binary { left, op, right } => match op {
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::Pow
+                | BinaryOp::Concat => self.is_plain(left) && self.is_plain(right),
+                _ => true,
+            },
+            LogicalExpression::Case {
+                when_clauses,
+                else_clause,
+                ..
+            } => (when_clauses.iter().map(|(_, result)| result))
+                .chain(else_clause.as_deref())
+                .all(|result| self.is_plain(result)),
+            LogicalExpression::FunctionCall {
+                callee: Callee::Builtin(function),
+                args,
+                ..
+            } => match (function, function.group()) {
+                (BuiltinFunction::Split, _) => false,
+                (_, FunctionGroup::String | FunctionGroup::Numeric) => true,
+                (BuiltinFunction::Coalesce, _) => args.iter().all(|arg| self.is_plain(arg)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether computing `item` over a row raises on none: a value, a property of a node or an
+    /// edge, and the string functions of those (null of what is no text).
+    fn raises_on_no_row(&self, item: &LogicalExpression) -> bool {
+        match item {
+            LogicalExpression::Variable(_)
+            | LogicalExpression::Literal(_)
+            | LogicalExpression::Parameter(_) => true,
+            LogicalExpression::Property { variable, .. } => matches!(
+                self.column_entity(variable),
+                Some(EntityValue::Node | EntityValue::Edge)
+            ),
+            call => string_call(call)
+                .is_some_and(|args| args.iter().all(|arg| self.raises_on_no_row(arg))),
+        }
+    }
+
+    /// Whether `ret`, which `sort` sorts by keys that read no column of it, can be made of the
+    /// sorted rows, so a LIMIT reads its properties for the rows it keeps: every key is a property
+    /// of a variable of its input, whose `columns` are given, and no item can raise, as an error
+    /// must not go with a row the LIMIT drops. Not in a statement that writes: a write after NEXT
+    /// runs while the sorted rows come out, and would change what they still read. Only for a key
+    /// whose variable a column hides: the optimizer moves the others, without the store's answer
+    /// (`project_after_top_k`).
+    fn returns_what_the_sort_keeps(
+        &self,
+        sort: &SortOp,
+        ret: &ReturnOp,
+        columns: &[String],
+    ) -> bool {
+        // PROFILE shows the RETURN below the sort.
+        !self.profiling.get()
+            && !ret.distinct
+            && (self.statement_writes.get()).is_some_and(|statement| !statement.writes)
+            && sort.keys.iter().all(|key| {
+                matches!(&key.expression, LogicalExpression::Property { variable, .. }
+                    if columns.contains(variable))
+            })
+            && sort.keys.iter().any(|key| {
+                matches!(&key.expression, LogicalExpression::Property { variable, .. }
+                    if gives_anew(&ret.items, variable))
+            })
+            && (ret.items.iter()).any(|item| {
+                matches!(
+                    item.expression,
+                    LogicalExpression::Property { .. } | LogicalExpression::FunctionCall { .. }
+                )
+            })
+            && (ret.items.iter()).all(|item| self.raises_on_no_row(&item.expression))
+    }
+
     /// Whether `value` is certain to be a node, an edge or a map with `property` (or null instead
     /// of one). Of several results (`CASE`, `coalesce`) each is. A node or an edge counts without
     /// the property too: null is what it has.
@@ -1279,19 +1403,40 @@ impl super::Planner {
         };
         // Whether a plain key `a.p` reads a column `a` first, and then the variable that it hides:
         // where the column may have no `p`, all its keys tie and the variable sorts the rows. After
-        // DISTINCT a key that repeats an item is that item.
+        // DISTINCT a key that repeats an item is that item. A column of texts or of numbers alone
+        // has no `p` in any row, and the second key costs a copy of every row.
         let by_column_first = |key: &LogicalExpression| match (key, sort.input.as_ref()) {
             (LogicalExpression::Property { variable, property }, LogicalOperator::Return(ret)) => {
                 inner_columns.contains(variable)
                     && gives_anew(&ret.items, variable)
                     && !of_a_column.contains(&(variable.as_str(), property.as_str()))
                     && !(ret.distinct && repeats_an_item(key, &ret.items))
+                    && (sort.input.has_mutations()
+                        || !self.holds_plain_values(&ret.items, variable))
             }
             _ => false,
         };
         let by_column_first: Vec<bool> = (sort.keys.iter())
             .map(|key| by_column_first(&key.expression))
             .collect();
+
+        if let LogicalOperator::Return(ret) = sort.input.as_ref()
+            && top_k.is_some()
+            && of_a_column.is_empty()
+            && !by_column_first.contains(&true)
+            && self.returns_what_the_sort_keeps(sort, ret, &inner_columns)
+        {
+            let of_the_input = SortOp {
+                keys: sort.keys.clone(),
+                input: Box::new(LogicalOperator::Empty),
+                passes_on: false,
+            };
+            let (sorted, columns) =
+                self.sort_over(&of_the_input, top_k, inner_op, inner_columns)?;
+            // A query around it reads the nodes and edges themselves.
+            let mut records = sort.passes_on.then(Vec::new);
+            return self.plan_return_over(ret, sorted, columns, records.as_mut());
+        }
 
         // Number of extra sort-key columns appended after Return items
         let mut sort_extra_count: usize = 0;
@@ -2291,6 +2436,18 @@ pub(super) fn sort_input(sort: &SortOp) -> &LogicalOperator {
     }
 }
 
+/// The arguments of the string function that `expression` calls.
+fn string_call(expression: &LogicalExpression) -> Option<&[LogicalExpression]> {
+    match expression {
+        LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(function),
+            args,
+            ..
+        } if function.group() == FunctionGroup::String => Some(args),
+        _ => None,
+    }
+}
+
 /// Whether `projections` give the first columns of their input as they are.
 fn passes_through(projections: &[ProjectExpr]) -> bool {
     projections
@@ -2538,7 +2695,8 @@ pub(super) fn text_score_column_name(
 #[cfg(all(test, feature = "vector-index"))]
 mod tests {
     use super::super::{Arc, GraphStore, LogicalExpression, Planner, Value};
-    use crate::query::plan::Callee;
+    use crate::query::plan::{BinaryOp, Callee, ReturnItem, UnaryOp};
+    use grafeo_common::types::Date;
     use grafeo_core::graph::rowgroup::RowGroupStore;
 
     fn planner() -> Planner {
@@ -2546,6 +2704,120 @@ mod tests {
             Arc::new(RowGroupStore::new()) as Arc<dyn GraphStore>,
             grafeo_common::types::EpochId::LATEST,
         )
+    }
+
+    /// A key over a returned property reads the variable alone when the store holds texts, numbers
+    /// or booleans alone of it, not after a write of the statement. So does one over what operators
+    /// and functions make of those, but none over what can be a list, a map or a date.
+    #[test]
+    fn texts_and_numbers_of_the_store_are_plain_values() {
+        let store = Arc::new(RowGroupStore::new());
+        let mia = store.create_node(&["P"]);
+        let gus = store.create_node(&["P"]);
+        for (property, of_mia, of_gus) in [
+            ("text", Value::from("a"), Value::from("b")),
+            ("number", Value::Int64(1), Value::Float64(2.5)),
+            ("both", Value::Int64(1), Value::from("b")),
+            ("flag", Value::Bool(true), Value::Bool(false)),
+            ("day", Value::Date(Date::from_days(1)), Value::Null),
+            ("list", Value::List(Arc::new([])), Value::Null),
+            ("map", Value::from("a"), Value::Map(Arc::default())),
+        ] {
+            store.set_node_property(mia, property, of_mia);
+            store.set_node_property(gus, property, of_gus);
+        }
+        let planner = Planner::new(
+            Arc::clone(&store) as Arc<dyn GraphStore>,
+            grafeo_common::types::EpochId::LATEST,
+        );
+        planner.set_column_entity("number", None);
+        let property = |variable: &str, property: &str| LogicalExpression::Property {
+            variable: variable.to_string(),
+            property: property.to_string(),
+        };
+        let plain = |expressions: Vec<LogicalExpression>| {
+            let items: Vec<ReturnItem> = expressions
+                .into_iter()
+                .map(|expression| ReturnItem {
+                    expression,
+                    alias: Some("p".to_string()),
+                })
+                .collect();
+            planner.holds_plain_values(&items, "p")
+        };
+        for (name, expected) in [
+            ("text", true),
+            ("number", true),
+            ("nowhere", true),
+            ("both", false),
+            ("flag", true),
+            ("day", false),
+            ("list", false),
+            ("map", false),
+        ] {
+            assert_eq!(plain(vec![property("p", name)]), expected, "{name}");
+        }
+        assert!(!plain(vec![property("number", "text")]), "of a value");
+        assert!(!plain(vec![property("p", "text"), property("p", "map")]));
+        let call = |name: &str, args: &[&LogicalExpression]| LogicalExpression::FunctionCall {
+            callee: Callee::named(name),
+            name: name.to_string(),
+            args: args.iter().copied().cloned().collect(),
+            distinct: false,
+        };
+        let binary = |op, right: &LogicalExpression| LogicalExpression::Binary {
+            left: Box::new(property("p", "number")),
+            op,
+            right: Box::new(right.clone()),
+        };
+        let unary = |op, operand: &LogicalExpression| LogicalExpression::Unary {
+            op,
+            operand: Box::new(operand.clone()),
+        };
+        let case = |result: &LogicalExpression, otherwise: Option<&LogicalExpression>| {
+            LogicalExpression::Case {
+                operand: None,
+                when_clauses: vec![(property("p", "flag"), result.clone())],
+                else_clause: otherwise.map(|result| Box::new(result.clone())),
+            }
+        };
+        let (text, map) = (&property("p", "text"), &property("p", "map"));
+        let one = &LogicalExpression::Literal(Value::Int64(1));
+        let of_maps = &LogicalExpression::Literal(Value::Map(Arc::default()));
+        for (value, expected) in [
+            (one.clone(), true),
+            (of_maps.clone(), false),
+            (LogicalExpression::Variable("p".into()), false),
+            (LogicalExpression::Parameter("a".into()), false),
+            (LogicalExpression::Map(Vec::new()), false),
+            (call("toUpper", &[map]), true),
+            (call("char_length", &[map]), true),
+            (call("abs", &[map]), true),
+            (call("split", &[text, text]), false),
+            (call("properties", &[map]), false),
+            (call("head", &[map]), false),
+            (call("date", &[text]), false),
+            (call("coalesce", &[text, one]), true),
+            (call("coalesce", &[text, map]), false),
+            (binary(BinaryOp::Add, one), true),
+            (binary(BinaryOp::Add, &property("p", "day")), false),
+            (binary(BinaryOp::Concat, &property("p", "list")), false),
+            (binary(BinaryOp::Eq, map), true),
+            (unary(UnaryOp::Neg, one), true),
+            (unary(UnaryOp::Neg, map), false),
+            (unary(UnaryOp::IsNull, map), true),
+            (case(text, None), true),
+            (case(text, Some(one)), true),
+            (case(map, Some(one)), false),
+            (case(text, Some(map)), false),
+        ] {
+            assert_eq!(plain(vec![value.clone()]), expected, "{value:?}");
+        }
+        assert!(!plain(vec![call("toUpper", &[map]), map.clone()]));
+        planner.after_a_write.set(true);
+        assert!(!plain(vec![property("p", "text")]), "after a write");
+        assert!(plain(vec![call("toUpper", &[map])]), "of any value");
+        assert!(!plain(vec![binary(BinaryOp::Add, one)]), "after a write");
     }
 
     /// A vector function never reuses the `VectorScan`'s score column, in

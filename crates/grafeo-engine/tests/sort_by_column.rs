@@ -9,8 +9,11 @@
 
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use grafeo_common::types::Value;
-use grafeo_engine::GrafeoDB;
+use grafeo_engine::{GrafeoDB, Session};
 
 const LANGUAGES: [&str; 2] = ["gql", "cypher"];
 
@@ -33,6 +36,13 @@ fn first_column(db: &GrafeoDB, language: &str, query: &str) -> Vec<Value> {
     let result = db
         .execute_language(query, language, None)
         .unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+    result.rows().iter().map(|row| row[0].clone()).collect()
+}
+
+/// [`first_column`] in `session`.
+fn column_in(session: &RefCell<Session>, language: &str, query: &str) -> Vec<Value> {
+    let result = session.borrow().execute_language(query, language, None);
+    let result = result.unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
     result.rows().iter().map(|row| row[0].clone()).collect()
 }
 
@@ -575,6 +585,511 @@ fn a_limit_keeps_the_first_rows_of_the_same_order() {
     }
 }
 
+/// The people of [`stored`]: the name, the key of the variable, and the property `v` as written with
+/// the key that `v` has.
+type Stored<'a> = [(&'a str, i64, &'a str, Option<i64>)];
+
+/// A person for each of `rows`, with a `v` where it has one, and an edge to itself with the same.
+fn insert(db: &GrafeoDB, rows: &Stored) {
+    for (name, k, v, _) in rows {
+        let v = if v.is_empty() {
+            String::new()
+        } else {
+            format!(", v: {v}")
+        };
+        let properties = format!("{{name: '{name}', k: {k}{v}}}");
+        db.execute(&format!(
+            "INSERT (p:P {properties}), (p)-[:R {properties}]->(p)"
+        ))
+        .unwrap();
+    }
+}
+
+/// The names by the key of `v`, those without one last, and then by the key of the variable: what
+/// `RETURN p.v AS p ORDER BY p.k` sorts by, whatever the plan knows of `v`.
+fn by_v_and_then_k(rows: &Stored) -> Vec<Value> {
+    let mut rows: Vec<_> = rows.to_vec();
+    rows.sort_by_key(|(_, k, _, of_v)| (of_v.is_none(), *of_v, *k));
+    rows.iter().map(|(name, ..)| Value::from(*name)).collect()
+}
+
+const OVER_V: [&str; 2] = [
+    "MATCH (p:P) RETURN p.name AS n, p.v AS p ORDER BY p.k",
+    "MATCH ()-[p:R]->() RETURN p.name AS n, p.v AS p ORDER BY p.k",
+];
+
+/// Gives every `v` another type: each value goes before the first new one comes, so the column
+/// starts anew as one of texts, or takes them one by one.
+fn set_texts(db: &GrafeoDB, removes_first: bool) {
+    for of in ["(p:P)", "()-[p:R]->()"] {
+        if removes_first {
+            db.execute(&format!("MATCH {of} REMOVE p.v")).unwrap();
+        }
+        db.execute(&format!("MATCH {of} SET p.v = 'x'")).unwrap();
+    }
+}
+
+/// Both queries of [`OVER_V`] give `expected` through `run`, with a LIMIT and before a NEXT too.
+#[track_caller]
+fn gives_over_v(what: &str, expected: &[Value], run: impl Fn(&str, &str) -> Vec<Value>) {
+    for language in LANGUAGES {
+        for query in OVER_V {
+            assert_eq!(
+                run(language, query),
+                expected,
+                "{what}, {language}: {query}"
+            );
+            let first = format!("{query} LIMIT 2");
+            assert_eq!(
+                run(language, &first),
+                expected[..2],
+                "{what}, {language}: {first}"
+            );
+            if language == "gql" {
+                for (query, count) in [(query, expected.len()), (first.as_str(), 2)] {
+                    let next = format!("{query} NEXT RETURN n");
+                    assert_eq!(run(language, &next), expected[..count], "{what}: {next}");
+                }
+            }
+        }
+    }
+}
+
+const TEXTS: &Stored = &[
+    ("Alix", 3, "'a'", None),
+    ("Gus", 1, "'c'", None),
+    ("Mia", 2, "'b'", None),
+];
+const MAPS: &Stored = &[
+    ("Alix", 3, "{k: 7}", Some(7)),
+    ("Gus", 1, "{k: 9}", Some(9)),
+    ("Mia", 2, "{k: 8}", Some(8)),
+];
+
+/// The variable sorts the rows whose returned property has no key of its own, whichever kinds of
+/// value the property has in the graph: the plan asks the store for them.
+#[test]
+fn a_returned_property_of_any_kind_sorts_by_the_same_keys() {
+    let kinds: [(&str, &Stored); 12] = [
+        ("texts", TEXTS),
+        ("maps", MAPS),
+        (
+            "numbers",
+            &[
+                ("Alix", 3, "1", None),
+                ("Gus", 1, "2.5", None),
+                ("Mia", 2, "-4", None),
+            ],
+        ),
+        (
+            "booleans",
+            &[
+                ("Alix", 3, "true", None),
+                ("Gus", 1, "false", None),
+                ("Mia", 2, "true", None),
+            ],
+        ),
+        (
+            "dates",
+            &[
+                ("Alix", 3, "date('2020-01-01')", None),
+                ("Gus", 1, "date('2024-01-01')", None),
+                ("Mia", 2, "date('2010-01-01')", None),
+            ],
+        ),
+        (
+            "lists",
+            &[
+                ("Alix", 3, "[1]", None),
+                ("Gus", 1, "[3]", None),
+                ("Mia", 2, "[2]", None),
+            ],
+        ),
+        (
+            "texts and numbers",
+            &[
+                ("Alix", 3, "1", None),
+                ("Gus", 1, "'b'", None),
+                ("Mia", 2, "'a'", None),
+            ],
+        ),
+        (
+            "texts and maps",
+            &[
+                ("Alix", 3, "{k: 7}", Some(7)),
+                ("Gus", 1, "'z'", None),
+                ("Mia", 2, "'a'", None),
+                ("Hans", 4, "{k: 5}", Some(5)),
+            ],
+        ),
+        (
+            "a map between numbers",
+            &[
+                ("Alix", 3, "1", None),
+                ("Gus", 1, "{x: 1}", None),
+                ("Mia", 2, "{k: 5}", Some(5)),
+                ("Hans", 4, "9", None),
+            ],
+        ),
+        (
+            "texts and none",
+            &[
+                ("Alix", 3, "", None),
+                ("Gus", 1, "'z'", None),
+                ("Mia", 2, "null", None),
+            ],
+        ),
+        (
+            "maps and none",
+            &[
+                ("Alix", 3, "{k: 7}", Some(7)),
+                ("Gus", 1, "", None),
+                ("Mia", 2, "null", None),
+            ],
+        ),
+        (
+            "no such property",
+            &[
+                ("Alix", 3, "", None),
+                ("Gus", 1, "", None),
+                ("Mia", 2, "", None),
+            ],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (index, (what, rows)) in kinds.into_iter().enumerate() {
+        let expected = by_v_and_then_k(rows);
+        let path = dir.path().join(format!("{index}.grafeo"));
+        let db = GrafeoDB::open(&path).unwrap();
+        insert(&db, rows);
+        gives_over_v(what, &expected, |l, q| first_column(&db, l, q));
+        db.close().unwrap();
+        drop(db);
+        let db = GrafeoDB::open(&path).unwrap();
+        gives_over_v(&format!("{what}, reopened"), &expected, |l, q| {
+            first_column(&db, l, q)
+        });
+    }
+}
+
+/// What an expression makes of the variable's own values sorts by the variable, unless it may be a
+/// map with the key: `x` is `{k: 10 - p.k}` for all but Mia.
+#[test]
+fn a_computed_column_sorts_by_the_variable_unless_it_is_a_map() {
+    let db = people();
+    db.execute("MATCH (p:P) WHERE p.name <> 'Mia' SET p.x = {k: 10 - p.k}")
+        .unwrap();
+    db.execute("MATCH (p:P) SET p.day = date({year: 2050 - p.k, month: 1, day: 1})")
+        .unwrap();
+    for (item, key, expected) in [
+        ("p.k + 1", "k", BY_KEY),
+        ("-p.k", "k", BY_KEY),
+        ("abs(p.k)", "k", BY_KEY),
+        ("p.name + '!'", "k", BY_KEY),
+        ("p.k > 26", "k", BY_KEY),
+        ("p.x IS NULL", "k", BY_KEY),
+        ("coalesce(p.none, p.name)", "k", BY_KEY),
+        ("CASE WHEN p.k > 26 THEN p.name END", "k", BY_KEY),
+        // By the map first: Alix has the least k, and Mia's is null
+        ("coalesce(p.x, p.name)", "k", ["Alix", "Gus", "Mia"]),
+        (
+            "CASE WHEN p.k > 26 THEN p.x ELSE p.name END",
+            "k",
+            ["Alix", "Gus", "Mia"],
+        ),
+        ("coalesce(p.name, p.x)", "k", BY_KEY),
+        // A date has a year of its own, and no node has one
+        ("p.day", "year", BY_COLUMN),
+        ("p.day + duration('P1D')", "year", BY_COLUMN),
+        ("coalesce(p.none, p.day)", "year", BY_COLUMN),
+        ("p.day", "k", BY_KEY),
+    ] {
+        for language in LANGUAGES {
+            for cut in ["", " LIMIT 3", " LIMIT 1"] {
+                let query =
+                    format!("MATCH (p:P) RETURN p.name AS n, {item} AS p ORDER BY p.{key}{cut}");
+                let found = first_column(&db, language, &query);
+                let count = if cut == " LIMIT 1" { 1 } else { 3 };
+                assert_eq!(
+                    found,
+                    expected[..count]
+                        .iter()
+                        .copied()
+                        .map(Value::from)
+                        .collect::<Vec<_>>(),
+                    "{language}: {query}"
+                );
+            }
+        }
+    }
+}
+
+/// What the nodes have under the name of a property says nothing about the edges, nor the other way
+/// around.
+#[test]
+fn the_kinds_of_the_nodes_and_of_the_edges_are_apart() {
+    for [nodes, edges] in [[TEXTS, MAPS], [MAPS, TEXTS]] {
+        let db = GrafeoDB::new_in_memory();
+        insert(&db, nodes);
+        db.execute("MATCH ()-[r:R]->() DELETE r").unwrap();
+        for (name, k, v, _) in edges {
+            db.execute(&format!(
+                "MATCH (p:P {{name: '{name}'}}) INSERT (p)-[:R {{name: '{name}', k: {k}, v: {v}}}]->(p)"
+            ))
+            .unwrap();
+        }
+        for language in LANGUAGES {
+            for (query, rows) in OVER_V.into_iter().zip([nodes, edges]) {
+                let expected = by_v_and_then_k(rows);
+                assert_eq!(first_column(&db, language, query), expected, "{query}");
+                let first = format!("{query} LIMIT 2");
+                let kept = first_column(&db, language, &first);
+                assert_eq!(kept, expected[..2], "{language}: {first}");
+            }
+        }
+    }
+}
+
+/// `DISTINCT` and further columns and keys beside such a property.
+#[test]
+fn a_returned_text_beside_other_columns_and_keys() {
+    let db = GrafeoDB::new_in_memory();
+    insert(&db, TEXTS);
+    insert(&db, &[("Hans", 1, "'d'", None)]);
+    for language in LANGUAGES {
+        for (query, expected) in [
+            (
+                "RETURN DISTINCT p.v AS p ORDER BY p.k, p",
+                &["c", "d", "b", "a"][..],
+            ),
+            (
+                "RETURN DISTINCT p.v AS p ORDER BY p.k DESC, p DESC LIMIT 3",
+                &["a", "b", "d"],
+            ),
+            (
+                "RETURN p.v AS p, p.k AS k ORDER BY p.k, p DESC",
+                &["d", "c", "b", "a"],
+            ),
+            (
+                "RETURN p.v AS p, p AS q ORDER BY p.k, p",
+                &["c", "d", "b", "a"],
+            ),
+            (
+                "RETURN p.v AS p ORDER BY p.k, p.name DESC",
+                &["d", "c", "b", "a"],
+            ),
+        ] {
+            let query = format!("MATCH (p:P) {query}");
+            assert_eq!(
+                first_column(&db, language, &query),
+                expected
+                    .iter()
+                    .copied()
+                    .map(Value::from)
+                    .collect::<Vec<_>>(),
+                "{language}: {query}"
+            );
+        }
+    }
+}
+
+/// Maps written after a run of the same statement count: another transaction's once they are
+/// committed, the own one's at once, and no longer after its rollback.
+#[test]
+fn maps_written_later_sort_the_same_statement() {
+    const TO_MAPS: &str = "MATCH (p:P) SET p.v = {k: 10 - p.k}";
+    const EDGES_TO_MAPS: &str = "MATCH ()-[p:R]->() SET p.v = {k: 10 - p.k}";
+    let db = GrafeoDB::new_in_memory();
+    insert(&db, TEXTS);
+    let (texts, maps) = (by_v_and_then_k(TEXTS), by_v_and_then_k(MAPS));
+    let main = |l: &str, q: &str| first_column(&db, l, q);
+    gives_over_v("texts", &texts, main);
+
+    let writer = RefCell::new(db.session());
+    let in_writer = |l: &str, q: &str| column_in(&writer, l, q);
+    for commits in [false, true] {
+        let reader = RefCell::new(db.session());
+        let in_reader = |l: &str, q: &str| column_in(&reader, l, q);
+        reader.borrow_mut().begin_transaction().unwrap();
+        gives_over_v("the older reader before", &texts, in_reader);
+        writer.borrow_mut().begin_transaction().unwrap();
+        in_writer("gql", TO_MAPS);
+        in_writer("gql", EDGES_TO_MAPS);
+        gives_over_v("the own uncommitted maps", &maps, in_writer);
+        gives_over_v("another's uncommitted maps", &texts, main);
+        if commits {
+            writer.borrow_mut().commit().unwrap();
+        } else {
+            writer.borrow_mut().rollback().unwrap();
+        }
+        gives_over_v("the older reader after", &texts, in_reader);
+        reader.borrow_mut().rollback().unwrap();
+        gives_over_v("after the end", if commits { &maps } else { &texts }, main);
+    }
+
+    // And texts over the maps, which an older reader still has
+    for removes_first in [false, true] {
+        let db = GrafeoDB::new_in_memory();
+        insert(&db, MAPS);
+        let reader = RefCell::new(db.session());
+        reader.borrow_mut().begin_transaction().unwrap();
+        let in_reader = |l: &str, q: &str| column_in(&reader, l, q);
+        gives_over_v("maps, before the texts", &maps, in_reader);
+        set_texts(&db, removes_first);
+        gives_over_v("texts over the maps", &texts, |l, q| {
+            first_column(&db, l, q)
+        });
+        gives_over_v("maps under the texts", &maps, in_reader);
+    }
+}
+
+/// A map in a version that the history keeps sorts a read as of then, after a reopen too.
+#[test]
+fn a_map_of_an_older_version_sorts_a_read_as_of_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let config = grafeo_engine::Config::persistent(dir.path().join(name));
+        GrafeoDB::with_config(
+            config.with_history_retention(grafeo_engine::HistoryRetention::Forever),
+        )
+        .unwrap()
+    };
+    let (texts, maps) = (by_v_and_then_k(TEXTS), by_v_and_then_k(MAPS));
+    let check = |db: &GrafeoDB, then| {
+        gives_over_v("now", &texts, |l, q| first_column(db, l, q));
+        for query in OVER_V {
+            for (query, count) in [
+                (query.to_string(), 3),
+                (format!("{query} LIMIT 2"), 2),
+                (format!("{query} LIMIT 2 NEXT RETURN n"), 2),
+            ] {
+                let result = db.execute_at_epoch(&query, then).unwrap();
+                let names: Vec<Value> = result.rows().iter().map(|row| row[0].clone()).collect();
+                assert_eq!(names, maps[..count], "{query}");
+            }
+        }
+    };
+    for (name, removes_first) in [("one by one.grafeo", false), ("anew.grafeo", true)] {
+        let db = open(name);
+        insert(&db, MAPS);
+        let then = db.current_epoch();
+        set_texts(&db, removes_first);
+        check(&db, then);
+        db.close().unwrap();
+        drop(db);
+        check(&open(name), then);
+    }
+}
+
+/// A variable that holds a map and no node: what the nodes have under the name of its property says
+/// nothing about it.
+#[test]
+fn a_property_of_a_map_is_not_the_nodes_property_of_that_name() {
+    let db = GrafeoDB::new_in_memory();
+    insert(&db, TEXTS);
+    let two = "[{v: {k: 2}, name: 'Hans'}, {v: {k: 1}, name: 'Jules'}]";
+    for language in LANGUAGES {
+        for (start, expected) in [
+            (format!("UNWIND {two} AS p"), &["Jules", "Hans"][..]),
+            (
+                format!("CALL {{ MATCH (p:P) RETURN p UNION ALL UNWIND {two} AS p RETURN p }}"),
+                &["Jules", "Hans", "Gus", "Mia", "Alix"],
+            ),
+            (
+                format!("CALL {{ UNWIND {two} AS p RETURN p UNION ALL MATCH (p:P) RETURN p }}"),
+                &["Jules", "Hans", "Gus", "Mia", "Alix"],
+            ),
+            (
+                "MATCH (p:P) WITH {v: {k: 10 - p.k}, name: p.name} AS p".to_string(),
+                &["Alix", "Mia", "Gus"],
+            ),
+            (
+                "MATCH (p:P) WITH collect({v: {k: 10 - p.k}, name: p.name}) AS l UNWIND l AS p"
+                    .to_string(),
+                &["Alix", "Mia", "Gus"],
+            ),
+        ] {
+            let query = format!("{start} RETURN p.name AS n, p.v AS p ORDER BY p.k");
+            assert_eq!(
+                first_column(&db, language, &query),
+                expected
+                    .iter()
+                    .copied()
+                    .map(Value::from)
+                    .collect::<Vec<_>>(),
+                "{language}: {query}"
+            );
+        }
+    }
+}
+
+/// Each way to give a map a name: the plan knows of none of them that they hold no node.
+#[test]
+fn a_map_under_any_name_is_no_node() {
+    let db = GrafeoDB::new_in_memory();
+    insert(&db, TEXTS);
+    let two = "[{v: {k: 2}, name: 'Hans'}, {v: {k: 1}, name: 'Jules'}]";
+    let map = |k: i64, name: &str| {
+        let v = Value::Map(Arc::new([("k".into(), Value::Int64(k))].into()));
+        Value::Map(Arc::new(
+            [("v".into(), v), ("name".into(), Value::from(name))].into(),
+        ))
+    };
+    let ps = Value::List(vec![map(2, "Hans"), map(1, "Jules")].into());
+    for (language, start) in [
+        ("gql", "FOR p IN $ps".to_string()),
+        ("gql", format!("FOR i IN [0, 1] LET p = {two}[i]")),
+        (
+            "gql",
+            "FOR i IN [2, 1] LET p = {v: {k: i}, name: CASE WHEN i = 2 THEN 'Hans' ELSE 'Jules' \
+             END}"
+                .to_string(),
+        ),
+        ("gql", format!("FOR q IN {two} LET p = coalesce(null, q)")),
+        (
+            "gql",
+            format!("FOR q IN {two} LET p = CASE WHEN true THEN q END"),
+        ),
+        ("gql", format!("FOR q IN {two} RETURN q AS p NEXT")),
+        ("cypher", "UNWIND $ps AS p".to_string()),
+        ("cypher", format!("UNWIND [0, 1] AS i WITH {two}[i] AS p")),
+        (
+            "cypher",
+            format!("UNWIND {two} AS q CALL (q) {{ RETURN q AS p }}"),
+        ),
+    ] {
+        let query = format!("{start} RETURN p.name AS n, p.v AS p ORDER BY p.k");
+        let params = [("ps".to_string(), ps.clone())].into();
+        let result = db.execute_language(&query, language, Some(params));
+        let result = result.unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+        let names: Vec<Value> = result.rows().iter().map(|row| row[0].clone()).collect();
+        assert_eq!(names, ["Jules", "Hans"].map(Value::from), "{query}");
+    }
+}
+
+/// The maps that the statement itself writes before its RETURN.
+#[test]
+fn a_map_written_by_the_statement_sorts_its_rows() {
+    for language in LANGUAGES {
+        for before in [
+            "MATCH (p:P) SET p.v = {k: 10 - p.k}",
+            "MATCH (p:P) SET p.v = {k: 10 - p.k} WITH p",
+            "MATCH ()-[p:R]->() SET p.v = {k: 10 - p.k}",
+            "MATCH (q:P) SET q.v = {k: 10 - q.k} WITH count(*) AS c MATCH (p:P)",
+            "MATCH (q:P) SET q.v = {k: 10 - q.k} WITH q MATCH (q)-[:R]->(p)",
+        ] {
+            let db = GrafeoDB::new_in_memory();
+            insert(&db, TEXTS);
+            let query = format!("{before} RETURN p.name AS n, p.v AS p ORDER BY p.k");
+            assert_eq!(
+                first_column(&db, language, &query),
+                by_v_and_then_k(MAPS),
+                "{language}: {query}"
+            );
+        }
+    }
+}
+
 /// The body of a `CALL` passes its rows on as a WITH does, so its plain key reads the column.
 #[test]
 fn a_call_body_reads_the_column() {
@@ -945,6 +1460,151 @@ fn a_limit_before_next_is_right_over_a_sorted_return() {
                  ORDER BY CASE WHEN n = 'Gus' THEN 0 ELSE 1 END, q.k LIMIT 1";
     for (next, expected) in [("labels(q)[0]", "P"), ("q.name", "Gus"), ("o", "Gus")] {
         sorts("gql", &format!("{query} NEXT RETURN {next}"), &[expected]);
+    }
+}
+
+/// A LIMIT's items are made of the rows it keeps where none of them can raise: they are those that
+/// a RETURN with an item computed for every row gives, ties in their order, at the end and before
+/// NEXT, beside a node, an edge's property and a null, and for a string function of a property.
+#[test]
+fn the_items_of_the_kept_rows_are_those_of_every_row() {
+    let db = people();
+    // As many as Gus, and without an edge
+    db.execute("INSERT (:P {name: 'Zed', k: 30, o: 'Gus'})")
+        .unwrap();
+    let rows = |query: &str| {
+        let result = db.execute(query);
+        let result = result.unwrap_or_else(|error| panic!("`{query}`: {error}"));
+        result.rows().to_vec()
+    };
+    let keys = ["p.k", "p.k DESC", "p.o, p.k DESC", "p.k, p.none"];
+    let limits = [("", 4), (" LIMIT 1", 1), (" LIMIT 3", 3), (" LIMIT 9", 4)];
+    for item in [
+        "p.name",
+        "upper(p.name)",
+        "left(toLower(p.name), 2)",
+        "upper(p.k)",
+    ] {
+        for (key, (limit, count)) in keys.iter().flat_map(|key| limits.map(|l| (key, l))) {
+            for next in ["", " NEXT RETURN p, e, q.name, one"] {
+                let query = |one: &str| {
+                    format!(
+                        "MATCH (p:P) OPTIONAL MATCH (p)-[e:R]->(q) \
+                         RETURN {item} AS p, e.k AS e, q AS q, {one} AS one \
+                         ORDER BY {key}{limit}{next}"
+                    )
+                };
+                let kept = rows(&query("1"));
+                assert_eq!(kept.len(), count, "`{}`", query("1"));
+                let every = rows(&query("size(p.name) - size(p.name) + 1"));
+                assert_eq!(kept, every, "`{}`", query("1"));
+            }
+        }
+    }
+    // Alix comes last and its item raises, which the LIMIT does not hide
+    for next in ["", " NEXT RETURN one"] {
+        let query = format!(
+            "MATCH (p:P) RETURN p.name AS p, 1 / (p.k - 41) AS one ORDER BY p.k LIMIT 1{next}"
+        );
+        assert!(db.execute(&query).is_err(), "`{query}`");
+    }
+}
+
+/// A write after NEXT takes the rows as they were before it, also past one batch of rows (2,048),
+/// whether it is a clause, in a CALL body or in a procedure, and when the plan is used again: the
+/// same as where no column hides the variable.
+#[test]
+fn a_write_after_next_takes_the_rows_as_they_were() {
+    let after = |column: &str, write: &str, limit: &str| {
+        let db = GrafeoDB::new_in_memory();
+        db.execute("INSERT (:P {name: 'Alix', k: 1}), (:P {name: 'Gus', k: 2})")
+            .unwrap();
+        db.execute(
+            "CREATE PROCEDURE rename() RETURNS (n INT64) AS \
+             { MATCH (z:P) SET z.name = z.name || '?' RETURN count(*) AS n }",
+        )
+        .unwrap();
+        let query = format!(
+            "MATCH (p:P) FOR i IN RANGE(1, 1500) RETURN p AS q, p.name AS {column}, i AS i \
+             ORDER BY p.k{limit} NEXT {}",
+            write.replace("$p", column)
+        );
+        let rows = |query: &str| {
+            let params = [("n".to_string(), Value::Int64(2_990))].into();
+            let result = db.execute_language(query, "gql", Some(params));
+            let result = result.unwrap_or_else(|error| panic!("`{query}`: {error}"));
+            result.rows().to_vec()
+        };
+        // Twice: the second call uses the plan of the first
+        let results = [rows(&query), rows(&query)];
+        let people = rows("MATCH (p:P) RETURN p.name AS n, p.k AS k ORDER BY k");
+        let logs = rows("MATCH (l:Log) RETURN l.n AS n, count(*) AS c ORDER BY n");
+        (results, people, logs)
+    };
+    for write in [
+        "FILTER i >= 0 SET q.name = $p || '!'",
+        "LET y = $p || '!' SET q.name = y",
+        "FILTER i >= 0 SET q.name = 'z' RETURN $p AS n, count(*) AS c ORDER BY n",
+        "INSERT (:Log {n: $p}) SET q.name = 'z'",
+        "INSERT (:Log {n: $p}) REMOVE q.name",
+        "CALL (q, $p) { SET q.name = $p || '!' } RETURN count(*) AS c",
+        "RETURN q AS q, $p AS n NEXT INSERT (:Log {n: n}) SET q.name = 'z'",
+        "CALL rename() YIELD n RETURN $p AS n, count(*) AS c ORDER BY n",
+        "CALL rename() YIELD n INSERT (:Log {n: $p})",
+    ] {
+        for limit in ["", " LIMIT 2990", " LIMIT $n", " SKIP 5 LIMIT 2990"] {
+            assert_eq!(
+                after("p", write, limit),
+                after("t", write, limit),
+                "`{write}`{limit}"
+            );
+        }
+    }
+}
+
+/// A node beside the text that hides its variable goes on as a node: Mia, the lowest, is deleted,
+/// and an edge likewise.
+#[test]
+fn a_node_beside_a_hiding_text_before_next_is_the_one_that_is_deleted() {
+    for (item, left, count) in [
+        (
+            "p AS q, p.name AS p ORDER BY p.k LIMIT 1 NEXT DETACH DELETE q",
+            "(x:P)",
+            2,
+        ),
+        (
+            "p AS q, upper(p.name) AS p ORDER BY p.k LIMIT 2 NEXT DETACH DELETE q",
+            "(x:P)",
+            1,
+        ),
+        (
+            "e AS q, p.name AS p ORDER BY p.k LIMIT 1 NEXT DELETE q",
+            "()-[x:R]->()",
+            2,
+        ),
+    ] {
+        let db = people();
+        let query = format!("MATCH (p:P)-[e:R]->() RETURN {item}");
+        db.execute(&query).unwrap();
+        let left = first_column(
+            &db,
+            "gql",
+            &format!("MATCH {left} RETURN x.k AS k ORDER BY abs(k) DESC"),
+        );
+        let all = if item.starts_with("e ") {
+            [-41, -30]
+        } else {
+            [41, 30]
+        };
+        assert_eq!(
+            left,
+            all[..count]
+                .iter()
+                .copied()
+                .map(Value::Int64)
+                .collect::<Vec<_>>(),
+            "`{query}`"
+        );
     }
 }
 

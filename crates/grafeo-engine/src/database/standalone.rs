@@ -245,9 +245,15 @@ pub(crate) fn apply_to_catalog(op: &StandaloneOp, catalog: &Catalog) -> Result<(
 pub(crate) fn copy_of_catalog(catalog: &Catalog) -> Result<Catalog> {
     let names = super::catalog_section::index_names_of(catalog);
     let copy = Catalog::new();
+    let mut constraints = Vec::new();
     for record in super::catalog_section::catalog_records(catalog, Vec::new(), &names, true)? {
-        apply_to_catalog(&StandaloneOp::PutCatalog(record), &copy)?;
+        match record {
+            // The node types hold its rules already.
+            CatalogRecord::Constraint(record) => constraints.push(constraint_definition(record)),
+            record => apply_to_catalog(&StandaloneOp::PutCatalog(record), &copy)?,
+        }
     }
+    copy.restore_constraint_names(constraints);
     Ok(copy)
 }
 

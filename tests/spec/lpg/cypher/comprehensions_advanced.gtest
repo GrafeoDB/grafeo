@@ -315,3 +315,59 @@ tests:
         - [Alix, 4]
         - [Beatrix, 4]
         - [Butch, 4]
+
+  # ---------------------------------------------------------------------------
+  # Pattern comprehensions as grouping keys
+  # ---------------------------------------------------------------------------
+
+  # Reported by Meehai in #862.
+  - name: pattern_comprehension_as_a_grouping_key
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) RETURN [(p)-->(f) | f.name] AS friends, min(p.name) AS name ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [[Gus], Alix]
+        - [[], Gus]
+
+  # Reported by Meehai in #862.
+  - name: size_of_a_pattern_comprehension_as_a_grouping_key
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) RETURN size([(p)-->(f) | f.name]) AS friends, min(p.name) AS name ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [1, Alix]
+        - [0, Gus]
+
+  # Reported by Meehai in #862.
+  - name: pattern_comprehension_key_beside_a_count
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) RETURN [(p)-->(f) | f.name] AS friends, count(*) AS people"
+    expect:
+      rows:
+        - [[Gus], 1]
+        - [[], 1]
+
+  # Reported by Meehai in #862.
+  - name: size_of_a_pattern_comprehension_key_beside_a_count
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) RETURN size([(p)-->(f) | f.name]) AS friends, count(*) AS people"
+    expect:
+      rows:
+        - [1, 1]
+        - [0, 1]
+
+  # Reported by Meehai in #862.
+  - name: a_with_groups_by_a_name_and_a_pattern_comprehension
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) WITH p.name AS name, [(p)-->(f) | f.name] AS friends, count(*) AS n RETURN name, friends"
+    expect:
+      rows:
+        - [Alix, [Gus]]
+        - [Gus, []]

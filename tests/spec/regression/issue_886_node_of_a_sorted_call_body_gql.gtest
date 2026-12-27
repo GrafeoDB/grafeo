@@ -1,0 +1,58 @@
+# A node that a CALL body returns under ORDER BY ... LIMIT (#886): it was no longer that node, so IN and EXISTS gave false and a DELETE removed the nodes to keep.
+# Reported by Sawmonabo in #886.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A node from a CALL body with ORDER BY and LIMIT
+  dataset: empty
+
+tests:
+
+  - name: a_node_is_in_the_list_of_a_sorted_body
+    setup:
+      - "INSERT (a:P {i: 1})-[:K]->(b:P {i: 2})-[:K]->(c:P {i: 3}), (a)-[:K]->(c)"
+    query: "MATCH (e:P) CALL (e) { MATCH p = (e)-[:K]->(s) RETURN nodes(p) AS ns ORDER BY s.i LIMIT 1 } RETURN e.i AS i, e IN ns AS found"
+    expect:
+      rows:
+        - [1, true]
+        - [2, true]
+
+  - name: a_pattern_reaches_the_node_of_a_sorted_body
+    setup:
+      - "INSERT (a:P {i: 1})-[:K]->(b:P {i: 2})-[:K]->(c:P {i: 3}), (a)-[:K]->(c)"
+    query: "MATCH (e:P) CALL (e) { MATCH (e)-[:K]->(s) RETURN s AS t ORDER BY s.i LIMIT 1 } RETURN e.i AS i, EXISTS { MATCH (e)-[:K]->(t) } AS linked"
+    expect:
+      rows:
+        - [1, true]
+        - [2, true]
+
+  - name: a_match_starts_at_the_node_of_a_sorted_body
+    setup:
+      - "INSERT (a:P {i: 1})-[:K]->(b:P {i: 2})-[:K]->(c:P {i: 3}), (a)-[:K]->(c)"
+    query: "MATCH (e:P) CALL (e) { MATCH (e)-[:K]->(s) RETURN s AS t ORDER BY s.i LIMIT 1 } MATCH (e)-[:K]->(t) RETURN e.i AS i, t.i AS t"
+    expect:
+      rows:
+        - [1, 2]
+        - [2, 3]
+
+  - name: delete_all_but_the_node_of_a_sorted_body
+    setup:
+      - "INSERT (a:P {i: 1})-[:K]->(b:P {i: 2})-[:K]->(c:P {i: 3}), (a)-[:K]->(c)"
+      - "CALL { MATCH (a:P)-[:K]->(s:P) RETURN s AS t ORDER BY a.i DESC LIMIT 1 } WITH collect(t) AS kept MATCH (z:P) WHERE NOT z IN kept DETACH DELETE z"
+    query: "MATCH (z:P) RETURN z.i AS i"
+    expect:
+      rows:
+        - [3]
+
+  - name: set_on_the_node_of_a_sorted_body
+    setup:
+      - "INSERT (a:P {i: 1})-[:K]->(b:P {i: 2})-[:K]->(c:P {i: 3}), (a)-[:K]->(c)"
+      - "CALL { MATCH (a:P)-[:K]->(s:P) RETURN s AS t ORDER BY a.i DESC LIMIT 1 } SET t.seen = true"
+    query: "MATCH (z:P) RETURN z.i AS i, z.seen AS seen"
+    expect:
+      rows:
+        - [1, null]
+        - [2, null]
+        - [3, true]

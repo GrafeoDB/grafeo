@@ -114,7 +114,7 @@ pub fn find_indexed_as_compared(
         && !value.is_null()
         && !store
             .index_kinds(labels, property)
-            .is_some_and(|held| held.within(ValueKinds::of(value)))
+            .is_some_and(|held| held.within(ValueKinds::of(value).comparable()))
     {
         return Ok(None);
     }

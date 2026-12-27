@@ -375,8 +375,82 @@ impl Value {
     pub fn as_vector_component(&self) -> Option<f32> {
         match self {
             Value::Float64(f) => Some(*f as f32),
-            Value::Int64(i) => Some(*i as f32),
+            // By way of `f64`, as the float and the decimal `=` finds equal to it go.
+            Value::Int64(i) => Some(*i as f64 as f32),
             Value::Decimal(d) => Some(d.to_f64() as f32),
+            _ => None,
+        }
+    }
+
+    /// The vector a list of numbers is stored as where a vector is asked for: a property
+    /// with a vector index, `vector()`, a distance function. `None` for any other value, a
+    /// list with an item that is no number too.
+    #[must_use]
+    pub fn list_as_vector(&self) -> Option<Self> {
+        let Value::List(items) = self else {
+            return None;
+        };
+        let vector: Option<Vec<f32>> = items.iter().map(Self::as_vector_component).collect();
+        vector.map(|vector| Value::Vector(vector.into()))
+    }
+
+    /// This value with every list of numbers in it, at any depth, as the vector it equals: a value
+    /// that holds a vector has one form with each value `=` finds equal to it. `None` when it holds
+    /// no such list.
+    #[must_use]
+    pub fn lists_as_vectors(&self) -> Option<Self> {
+        self.with_vectors(&|_| true)
+    }
+
+    /// The other form this value may be stored in: a list of numbers as a vector, as a vector index
+    /// on its property stores it, and otherwise each list of only floats in it as one, as the Python
+    /// package stored them before 0.6.5. `None` when there is no other form.
+    #[must_use]
+    pub fn stored_with_vectors(&self) -> Option<Self> {
+        self.list_as_vector().or_else(|| {
+            self.with_vectors(&|items| {
+                !items.is_empty() && items.iter().all(|item| matches!(item, Value::Float64(_)))
+            })
+        })
+    }
+
+    /// This value with the lists of numbers that `takes` accepts, at any depth, as vectors; `None`
+    /// when that changes nothing.
+    fn with_vectors(&self, takes: &impl Fn(&[Value]) -> bool) -> Option<Self> {
+        match self {
+            Value::List(items) => {
+                if takes(items)
+                    && let Some(vector) = self.list_as_vector()
+                {
+                    return Some(vector);
+                }
+                let changed: Vec<Option<Self>> =
+                    items.iter().map(|item| item.with_vectors(takes)).collect();
+                changed.iter().any(Option::is_some).then(|| {
+                    let items = changed.into_iter().zip(items.iter());
+                    Value::List(
+                        items
+                            .map(|(new, item)| new.unwrap_or_else(|| item.clone()))
+                            .collect(),
+                    )
+                })
+            }
+            Value::Map(map) => {
+                let changed: Vec<Option<Self>> = map
+                    .values()
+                    .map(|value| value.with_vectors(takes))
+                    .collect();
+                changed.iter().any(Option::is_some).then(|| {
+                    let entries = changed.into_iter().zip(map.iter());
+                    Value::Map(Arc::new(
+                        entries
+                            .map(|(new, (key, value))| {
+                                (key.clone(), new.unwrap_or_else(|| value.clone()))
+                            })
+                            .collect(),
+                    ))
+                })
+            }
             _ => None,
         }
     }

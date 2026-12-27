@@ -11,6 +11,29 @@ tags:
 
 Complete reference for vector search operations from Python.
 
+## Storing Embeddings
+
+A Python list of floats is stored as a list of 64-bit floats, as it is. An embedding is better stored as a
+vector, whose 32-bit floats take less memory and make distance functions faster. There are two ways:
+
+```python
+import grafeo
+
+db = grafeo.GrafeoDB()
+
+# 1. grafeo.vector: a list, a tuple or a NumPy array becomes a vector
+db.create_node(["Document"], {"embedding": grafeo.vector([0.1, 0.2, 0.3])})
+
+# 2. A vector index: every list of numbers written to its property is stored as a vector,
+#    and so are the lists already there when the index is created
+db.create_vector_index("Document", "embedding", dimensions=3)
+db.create_node(["Document"], {"embedding": [0.4, 0.5, 0.6]})
+```
+
+`batch_create_nodes()` always stores vectors. A vector comes back as a plain `list` of floats: write it
+back with `grafeo.vector` where the property has no vector index. Before 0.6.5 every list of only floats
+became a vector.
+
 ## Quantization Types
 
 ### QuantizationType
@@ -235,7 +258,7 @@ for doc in documents:
     embedding = get_embedding(doc["content"])
     db.execute(
         "INSERT (:Document {title: $title, embedding: $embedding})",
-        {"title": doc["title"], "embedding": embedding}
+        {"title": doc["title"], "embedding": grafeo.vector(embedding)}
     )
 
 # Train quantizer for efficient storage

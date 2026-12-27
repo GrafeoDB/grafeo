@@ -1292,6 +1292,10 @@ impl<'a> Parser<'a> {
                     } else {
                         Direction::Undirected
                     }
+                } else if direction == Direction::Undirected {
+                    // `(a)-[r](b)` lacks the end of its arrow, so it does not
+                    // say which direction it means.
+                    return Err(self.error("Expected '-' or '->' after the relationship's ']'"));
                 } else {
                     direction
                 };
@@ -3186,6 +3190,12 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&self, message: &str) -> grafeo_common::utils::error::Error {
+        // The lexer's error token of a comment without its end.
+        let message = if self.current.text.starts_with("/*") {
+            "The comment is not closed: '*/' is missing"
+        } else {
+            message
+        };
         QueryError::new(QueryErrorKind::Syntax, format!("[Cypher] {message}"))
             .with_span(self.current.span)
             .with_source(self.source.to_string())
@@ -3658,6 +3668,68 @@ mod tests {
             } else {
                 panic!("Expected Path pattern");
             }
+        }
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_relationship_needs_the_end_of_its_arrow() {
+        for pattern in [
+            "(a)-[r](b)",
+            "(a)-[](b)",
+            "(a)-[:KNOWS] (b)",
+            "(a)-[r:KNOWS*1..2 {since: 2020}](b)",
+            "(a)-[r]->(b)-[s](c)",
+            "p = (a)-[r](b)",
+        ] {
+            for query in [
+                format!("MATCH {pattern} RETURN a"),
+                format!("OPTIONAL MATCH {pattern} RETURN a"),
+                format!("MATCH (a) WHERE EXISTS {{ MATCH {pattern} }} RETURN a"),
+                format!("MERGE {pattern} RETURN a"),
+                format!("CREATE {pattern}"),
+            ] {
+                let message = parse_error_message(&query);
+                assert!(
+                    message.contains("Expected '-' or '->' after the relationship's ']'"),
+                    "{query}: {message}"
+                );
+            }
+        }
+        for arrow in [
+            "-[r]-", "-[r]->", "<-[r]-", "<-[r]->", "--", "-->", "<--", "<-->",
+        ] {
+            let query = format!("MATCH (a){arrow}(b) RETURN a");
+            assert!(Parser::new(&query).parse().is_ok(), "{query}");
+        }
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_comment_that_is_not_closed_is_a_syntax_error() {
+        for query in [
+            "MATCH (a:Person) RETURN a.name /* LIMIT 1",
+            "MATCH (a:Person) RETURN a.name; /* the end",
+            "MATCH (a:Person) RETURN a.name /*/ LIMIT 1",
+            "MATCH (a:Person) /* RETURN a.name",
+            "MATCH (a:Person) WHERE a.age > /* 30 RETURN a.name",
+            "MATCH (a:Person) DETACH DELETE a /* WHERE a.age > 30",
+            "/* MATCH (a:Person) RETURN a.name",
+        ] {
+            let message = parse_error_message(query);
+            assert!(
+                message.contains("The comment is not closed"),
+                "{query}: {message}"
+            );
+        }
+        for query in [
+            "MATCH (a:Person) RETURN a.name /* LIMIT 1 */",
+            "/**/ MATCH (a:Person) /* a\nb */ RETURN a.name /* c */ ; /* d */",
+            "RETURN '/* text' AS t",
+            "RETURN 1 AS `/* name`",
+            "RETURN 1 AS x // /* one line",
+        ] {
+            assert!(Parser::new(query).parse().is_ok(), "{query}");
         }
     }
 

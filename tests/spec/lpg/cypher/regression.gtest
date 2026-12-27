@@ -27,6 +27,27 @@ tests:
     expect:
       count: 5
 
+  # Reported by weeksie in #870. An OPTIONAL MATCH alone binds the row's variable: the body has a row for
+  # every row, so NOT EXISTS keeps none.
+  - name: exists_with_the_variable_of_the_row_in_its_optional_part
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (a:Person) WHERE EXISTS { MATCH (b:Person) OPTIONAL MATCH (b)-[:KNOWS]->(a) } RETURN a.name AS a ORDER BY a"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: a_delete_after_not_exists_with_an_optional_part_removes_nothing
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    statements:
+      - "MATCH (a:Person) WHERE NOT EXISTS { MATCH (b:Person) OPTIONAL MATCH (b)-[:KNOWS]->(a) } DETACH DELETE a"
+      - "MATCH (n:Person) RETURN count(n) AS n"
+    expect:
+      rows:
+        - [2]
+
   # ---------------------------------------------------------------------------
   # Bug 2: CASE WHEN inside aggregate functions
   # ---------------------------------------------------------------------------

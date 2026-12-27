@@ -241,6 +241,26 @@ impl GraphWriter {
         self
     }
 
+    /// Replaces each list that a new node with `labels` stores as a vector, because one of them has
+    /// a vector index on the property, by that vector: a MERGE claims the value it stores.
+    pub(super) fn store_lists_as_vectors(
+        &self,
+        labels: &[String],
+        properties: &mut [(String, Value)],
+    ) {
+        let Some(validator) = &self.validator else {
+            return;
+        };
+        for (key, value) in properties {
+            if matches!(value, Value::List(_))
+                && let Some(vector @ Value::Vector(_)) =
+                    validator.convert_node_property(labels, key, value)
+            {
+                *value = vector;
+            }
+        }
+    }
+
     /// Claims the MERGE pattern `key` for the writer's transaction before a
     /// MERGE creates it (see [`ConstraintValidator::claim_pattern`]); nothing
     /// without a validator.
@@ -441,7 +461,7 @@ impl GraphWriter {
             validator.validate_node_properties_declared(labels, &properties)?;
             self.check_node_values(validator.as_ref(), labels, &properties, None)?;
             validator.validate_node_complete(labels, &properties)?;
-            validator.check_unique_node(labels, &properties, None)?;
+            validator.check_unique_node(labels, &properties, None, None)?;
         }
         let _writing = self.write_in_progress();
         self.insert_node(labels, &properties)
@@ -483,7 +503,7 @@ impl GraphWriter {
             self.check_node_values(validator.as_ref(), labels, &derived, Some(id))?;
             let all = overlay(properties, &derived);
             validator.validate_node_complete(labels, &all)?;
-            validator.check_unique_node(labels, &all, Some(id))?;
+            validator.check_unique_node(labels, &all, Some(id), None)?;
         }
         let _writing = self.write_in_progress();
         self.write_values(Entity::Node(id), &derived)?;
@@ -613,7 +633,7 @@ impl GraphWriter {
                 // checks cannot find the node itself.
                 self.check_node_values(validator.as_ref(), &added, &values, None)?;
                 validator.validate_node_complete(&added, &values)?;
-                validator.check_unique_node(&added, &values, Some(id))?;
+                validator.check_unique_node(&added, &values, Some(id), None)?;
             }
         }
         let _writing = self.write_in_progress();
@@ -974,7 +994,7 @@ impl GraphWriter {
                 validator.validate_node_properties_declared(labels, &properties)?;
                 self.check_node_values(validator.as_ref(), labels, &properties, None)?;
                 validator.validate_node_complete(labels, &properties)?;
-                validator.check_unique_node(labels, &properties, None)?;
+                validator.check_unique_node(labels, &properties, None, None)?;
             }
             let id = NodeId::new(raw);
             chunk.push(DataOp::CreateNode {
@@ -1224,7 +1244,7 @@ impl GraphWriter {
                 None => false,
             };
             if !unchanged {
-                validator.check_unique_node_property(labels, name, value)?;
+                validator.check_unique_node_property(labels, name, value, own)?;
             }
         }
         Ok(())
@@ -1244,7 +1264,12 @@ impl GraphWriter {
         let changes = expand_assignments(&existing, assignments, replace);
         validator.validate_node_properties_declared(&labels, &changes)?;
         self.check_node_values(validator, &labels, &changes, Some(node.id))?;
-        validator.check_unique_node(&labels, &overlay(existing, &changes), Some(node.id))
+        validator.check_unique_node(
+            &labels,
+            &overlay(existing, &changes),
+            Some(node.id),
+            Some(node),
+        )
     }
 
     /// Checks an edge's type and endpoint labels.
@@ -2019,6 +2044,7 @@ mod tests {
             _: &[String],
             _: &str,
             _: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), OperatorError> {
             Ok(())
         }

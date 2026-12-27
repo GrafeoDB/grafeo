@@ -448,6 +448,20 @@ WHERE mutual_count > 3
 RETURN friend_name
 ```
 
+A node or an edge that a procedure returns stays that node or edge in the statement that calls it, also inside a list, a map or a path, so it can be matched from, compared, updated and deleted:
+
+```sql
+CREATE PROCEDURE oldest() RETURNS (person NODE) AS {
+    MATCH (p:Person) RETURN p AS person ORDER BY p.age DESC LIMIT 1
+}
+
+CALL oldest() YIELD person
+MATCH (person)-[:KNOWS]->(friend)
+RETURN friend.name
+```
+
+A node or an edge in a column declared `MAP` or `RECORD` is a map instead, with its properties, `_id` and `_labels` or `_type`. So is every node and edge of a procedure whose body starts with `USE GRAPH`.
+
 ### Dropping Procedures
 
 ```sql

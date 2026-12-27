@@ -363,11 +363,13 @@ impl GqlTranslator {
     /// node and edge ids back as nodes and edges (without it, `RETURN n,
     /// count(n)` gave `n`'s id), unwraps a wrapped aggregate (`count(n) > 0 AS
     /// exists`), renames, restores the item order, and leaves out GROUP BY keys
-    /// that are not returned.
+    /// that are not returned. The keys that have a subquery go to
+    /// `subqueries`.
     pub(super) fn extract_aggregates_and_groups(
         &self,
         items: &[ast::ReturnItem],
         input: &mut LogicalOperator,
+        subqueries: &mut SubqueryKeys<'_>,
     ) -> Result<(Vec<AggregateExpr>, Vec<LogicalExpression>, Vec<ReturnItem>)> {
         let mut aggregates = Vec::new();
         let mut group_by = Vec::new();
@@ -417,11 +419,13 @@ impl GqlTranslator {
                 // Keys come first in the Aggregate's output; the post-Return
                 // restores the item order.
                 let expr = self.translate_expression(&item.expression)?;
-                group_by.push(expr.clone());
+                let name = subqueries.column_name(item.alias.as_ref(), &expr);
+                let key = subqueries.take(expr);
                 post_return_items.push(ReturnItem {
-                    expression: crate::query::translators::common::group_key_reference(&expr),
-                    alias: item.alias.clone(),
+                    expression: crate::query::translators::common::group_key_reference(&key),
+                    alias: name,
                 });
+                group_by.push(key);
             }
         }
 
@@ -439,7 +443,8 @@ impl GqlTranslator {
     /// GROUP BY cityId`, Fabric's documented example), also where an incoming
     /// variable has that name (14.11 SR 10 a, GR 3 a); any other name, and
     /// every expression, reads the incoming variables. A key that repeats an
-    /// earlier one is left out.
+    /// earlier one is left out, and one that has a subquery goes to
+    /// `subqueries`.
     ///
     /// # Errors
     ///
@@ -454,6 +459,7 @@ impl GqlTranslator {
         group_by: &[ast::Expression],
         items: &[ast::ReturnItem],
         plan: &LogicalOperator,
+        subqueries: &mut SubqueryKeys<'_>,
     ) -> Result<Vec<LogicalExpression>> {
         let incoming = plan.bound_variables(None);
         let is_incoming = |name: &str| incoming.as_ref().is_some_and(|names| names.contains(name));
@@ -526,6 +532,7 @@ impl GqlTranslator {
                     key
                 }
             };
+            let key = subqueries.take(key);
             if key_texts.insert(crate::query::planner::common::expression_to_string(&key)) {
                 keys.push(key);
             }
@@ -537,7 +544,8 @@ impl GqlTranslator {
     /// `keys`, read the output of the Aggregate. `post_return` holds what
     /// [`extract_aggregates_and_groups`](Self::extract_aggregates_and_groups)
     /// made of them (one item each, in order), and `aggregates` are their
-    /// aggregates.
+    /// aggregates; `subqueries` are the keys that have a subquery, and `plan`
+    /// gives the grouped rows.
     ///
     /// The result has one row per group, so an item may read the grouping
     /// keys, the aggregates and constants, which have one value per group:
@@ -561,6 +569,8 @@ impl GqlTranslator {
         post_return: &mut [ReturnItem],
         keys: &[LogicalExpression],
         aggregates: &[AggregateExpr],
+        subqueries: &SubqueryKeys<'_>,
+        plan: &LogicalOperator,
     ) -> Result<Vec<String>> {
         let scope = HavingScope::new(keys, None);
         let key_texts: Vec<String> = keys
@@ -571,6 +581,9 @@ impl GqlTranslator {
             .iter()
             .filter_map(|aggregate| aggregate.alias.as_deref())
             .collect();
+        let kept = |name: &str| {
+            key_texts.iter().any(|key| key == name) || self.call_imports.contains(name)
+        };
         let mut imports_read = Vec::new();
         for (item, returned) in items.iter().zip(post_return.iter_mut()) {
             // A key or a direct aggregate already reads its column.
@@ -589,8 +602,10 @@ impl GqlTranslator {
                 });
                 expression
             };
-            let resolved = scope.resolve(expression);
-            let mut names = HashSet::new();
+            let resolved = scope.resolve(subqueries.resolve(expression));
+            let mut names = grouped_subquery_reads(&resolved, &kept, || {
+                plan.bound_variables(self.call_scope.borrow().as_ref())
+            });
             collect_expression_variables(&resolved, &mut names);
             let mut read: Vec<&String> = names
                 .iter()
@@ -622,13 +637,69 @@ impl GqlTranslator {
                     "RETURN item {item_text} reads {name}, which is not a grouping key: with \
                      GROUP BY {}, a RETURN item may read the grouping keys, aggregates and \
                      constants, which have one value per group; add {name} to GROUP BY or \
-                     aggregate it",
-                    key_texts.join(", ")
+                     aggregate it{}",
+                    subqueries.texts(keys),
+                    if crate::query::plan::has_subquery(&resolved) {
+                        " (a subquery is a grouping key when GROUP BY repeats it with the \
+                         same names, or has its alias)"
+                    } else {
+                        ""
+                    }
                 )));
             }
             returned.expression = resolved;
         }
         Ok(imports_read)
+    }
+
+    /// Checks that the subqueries of the `HAVING` condition `having`, which
+    /// reads the output of the Aggregate of the rows of `plan` by `keys`,
+    /// read no variable of those rows that is not a grouping key, and gives
+    /// the imports of a `CALL` body the condition reads that are no column of
+    /// that output, whose `aggregates` these are: it must have them back (see
+    /// `with_imports`) before the condition reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a semantic error naming such a variable: it has a value per
+    /// grouped row, not per group.
+    pub(super) fn check_having_subqueries(
+        &self,
+        having: &LogicalExpression,
+        keys: &[LogicalExpression],
+        aggregates: &[AggregateExpr],
+        subqueries: &SubqueryKeys<'_>,
+        plan: &LogicalOperator,
+    ) -> Result<Vec<String>> {
+        let is_key = |name: &str| {
+            keys.iter()
+                .any(|key| crate::query::planner::common::expression_to_string(key) == name)
+        };
+        let is_aggregate = |name: &str| {
+            aggregates
+                .iter()
+                .any(|aggregate| aggregate.alias.as_deref() == Some(name))
+        };
+        let kept =
+            |name: &str| is_key(name) || is_aggregate(name) || self.call_imports.contains(name);
+        let mut names = grouped_subquery_reads(having, &kept, || {
+            plan.bound_variables(self.call_scope.borrow().as_ref())
+        });
+        if let Some(name) = names.iter().filter(|name| !kept(name)).min() {
+            return Err(grouping_error(format!(
+                "HAVING reads {name}, which is not a grouping key: the grouping keys are \
+                 ({}), and HAVING may read only them, aggregates and constants, which have one \
+                 value per group; add {name} to GROUP BY or aggregate it",
+                subqueries.texts(keys)
+            )));
+        }
+        collect_expression_variables(having, &mut names);
+        let mut imports: Vec<String> = names
+            .into_iter()
+            .filter(|name| self.call_imports.contains(name) && !is_key(name) && !is_aggregate(name))
+            .collect();
+        imports.sort();
+        Ok(imports)
     }
 
     /// Extracts all aggregates from a wrapping expression, assigning each a

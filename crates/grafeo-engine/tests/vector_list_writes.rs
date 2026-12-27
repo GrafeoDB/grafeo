@@ -1,7 +1,7 @@
 //! A numeric list written to a vector-indexed property is an embedding
 //! (#587): it is stored as a VECTOR and the index finds it. Before, a GQL or
 //! Cypher list literal, a list parameter (what a JavaScript array or a Python
-//! list with an integer becomes) or a list given to the direct API was stored
+//! list becomes) or a list given to the direct API was stored
 //! as a LIST and left out of the index, with no error, so `vector_search`
 //! returned nothing for it.
 //!

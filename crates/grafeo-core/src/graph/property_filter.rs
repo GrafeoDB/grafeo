@@ -5,7 +5,9 @@
 
 use std::cmp::Ordering;
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{TemporalComparison, Value};
+
+use crate::execution::operators::value_utils::{holds_vector, values_equal};
 
 /// Whether a node's value `node_value` matches the filter `filter_value`:
 /// with a map of `$`-prefixed operator keys, every operator holds (an
@@ -25,13 +27,13 @@ pub fn matches_filter(node_value: &Value, filter_value: &Value) -> bool {
                     compare_values(node_value, op_val),
                     Some(Ordering::Less | Ordering::Equal)
                 ),
-                "$ne" => node_value != op_val,
+                "$ne" => !is_value(node_value, op_val),
                 "$in" => match op_val {
-                    Value::List(items) => items.iter().any(|v| v == node_value),
+                    Value::List(items) => items.iter().any(|v| is_value(node_value, v)),
                     _ => false,
                 },
                 "$nin" => match op_val {
-                    Value::List(items) => !items.iter().any(|v| v == node_value),
+                    Value::List(items) => !items.iter().any(|v| is_value(node_value, v)),
                     _ => true,
                 },
                 "$contains" => match (node_value, op_val) {
@@ -41,8 +43,21 @@ pub fn matches_filter(node_value: &Value, filter_value: &Value) -> bool {
                 _ => false,
             })
         }
-        _ => node_value == filter_value,
+        _ => is_value(node_value, filter_value),
     }
+}
+
+/// Whether a node's value is `value`, or equals it with a list of numbers where the other has the
+/// vector (see [`values_equal`]).
+fn is_value(node_value: &Value, value: &Value) -> bool {
+    node_value == value || is_other_form(node_value, value, holds_vector(value))
+}
+
+/// Whether a node's value equals `value` with a list of numbers where the other has the vector.
+/// `has_vector` is [`holds_vector`] of `value`, worked out once for all nodes.
+pub(crate) fn is_other_form(node_value: &Value, value: &Value, has_vector: bool) -> bool {
+    (has_vector || holds_vector(node_value))
+        && values_equal(node_value, value, TemporalComparison::default())
 }
 
 /// The operators a filter map may hold.

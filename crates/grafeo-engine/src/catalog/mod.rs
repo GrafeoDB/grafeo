@@ -20,7 +20,9 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::{Mutex, RwLock};
 
 use grafeo_common::collections::{GrafeoConcurrentMap, grafeo_concurrent_map};
-use grafeo_common::types::{EdgeTypeId, IndexId, LabelId, PropertyKeyId, Value, exact_float};
+use grafeo_common::types::{
+    EdgeTypeId, IndexId, LabelId, PropertyKeyId, TemporalComparison, Value, exact_float,
+};
 
 /// The database's schema dictionary - maps names to compact internal IDs.
 ///
@@ -2442,18 +2444,36 @@ impl SchemaCatalog {
             .remove(name)
             .ok_or_else(|| CatalogError::ConstraintNotFound(name.to_string()))?;
         for constraint in def.type_constraints() {
-            self.remove_constraint_from_type(&def.label, &constraint);
+            let others = constraints
+                .values()
+                .filter(|other| {
+                    other.label == def.label && other.type_constraints().contains(&constraint)
+                })
+                .count();
+            self.remove_constraint_from_type(&def.label, &constraint, others);
         }
         Ok(())
     }
 
-    /// Removes one occurrence of `constraint` from the node type `label`:
-    /// another named constraint may have added the same one.
-    fn remove_constraint_from_type(&self, label: &str, constraint: &TypeConstraint) {
-        if let Some(def) = self.node_types.write().get_mut(label)
-            && let Some(position) = def.constraints.iter().position(|c| c == constraint)
-        {
-            def.constraints.remove(position);
+    /// Removes `constraint`, which a dropped named constraint added, from the
+    /// node type `label`. The `others` with the same rule keep theirs, and so
+    /// does the type if it declares the rule itself (`PRIMARY KEY`).
+    ///
+    /// Up to 0.6.4 a transaction that changed several types gave each named
+    /// constraint of the later ones its rule twice more, one per copy of the
+    /// catalog (its base and its own). These go as well: their number is
+    /// always even, so an odd one over the named constraints is the type's own.
+    fn remove_constraint_from_type(&self, label: &str, constraint: &TypeConstraint, others: usize) {
+        if let Some(def) = self.node_types.write().get_mut(label) {
+            let named = others + 1;
+            let held = def.constraints.iter().filter(|c| *c == constraint).count();
+            let declared = held.saturating_sub(named) % 2;
+            let mut extra = held.saturating_sub(declared + others);
+            def.constraints.retain(|c| {
+                let goes = extra > 0 && c == constraint;
+                extra -= usize::from(goes);
+                !goes
+            });
         }
     }
 
@@ -2571,6 +2591,7 @@ impl std::error::Error for CatalogError {}
 use grafeo_core::execution::operators::ConstraintValidator;
 use grafeo_core::execution::operators::OperatorError;
 use grafeo_core::execution::operators::merge_claim::PatternKey;
+use grafeo_core::execution::operators::value_utils::{holds_vector, values_equal};
 
 /// Validates schema constraints during mutation operations using the Catalog.
 ///
@@ -2651,6 +2672,12 @@ impl CatalogConstraintValidator {
     /// Claims the values `values` of the properties `keys` of a constraint on
     /// `label` for the writing transaction (see
     /// [`with_key_claims`](Self::with_key_claims)).
+    ///
+    /// A list of numbers and the vector it equals are two claims: of two
+    /// transactions that write them at the same time, neither seeing the
+    /// other's, both can commit. One claim for both would make two lists of
+    /// large numbers that are one vector in 32 bits conflict, as for a MERGE
+    /// (`merge_claim`).
     fn claim_key(
         &self,
         label: &str,
@@ -2941,7 +2968,7 @@ impl CatalogConstraintValidator {
     /// as a vector's ([`validate_node_property`](ConstraintValidator::validate_node_property)).
     #[cfg(feature = "vector-index")]
     fn list_as_vector(&self, labels: &[String], key: &str, value: &Value) -> Option<Value> {
-        let (Value::List(items), Some(store)) = (value, &self.store) else {
+        let (Value::List(_), Some(store)) = (value, &self.store) else {
             return None;
         };
         if !labels
@@ -2950,8 +2977,7 @@ impl CatalogConstraintValidator {
         {
             return None;
         }
-        let vector: Option<Vec<f32>> = items.iter().map(Value::as_vector_component).collect();
-        vector.map(|vector| Value::Vector(vector.into()))
+        value.list_as_vector()
     }
 }
 
@@ -2962,7 +2988,8 @@ impl CatalogConstraintValidator {
     ///
     /// # Errors
     ///
-    /// The schema violation a write of it would meet. A write conflict for a list the
+    /// The schema violation a write of it would meet: values of a uniqueness rule it has as
+    /// the `committed` node does are no write of them. A write conflict for a list the
     /// transaction wrote (its value differs from the `committed` node's) that a vector index
     /// on the property takes as a vector: the write that converts it runs before the commit,
     /// so the transaction has to run again. A list committed before is left to the index
@@ -2979,8 +3006,6 @@ impl CatalogConstraintValidator {
             .map(|(key, value)| (key.as_str().to_string(), value.clone()))
             .collect();
         self.check_node_values(&labels, &properties, true)?;
-        #[cfg(not(feature = "vector-index"))]
-        let _ = committed;
         #[cfg(feature = "vector-index")]
         for (key, value) in &properties {
             let unchanged = committed.is_some_and(|before| {
@@ -3023,6 +3048,9 @@ impl CatalogConstraintValidator {
                 let (Some(values), Some(first)) = (values, keys.first()) else {
                     continue;
                 };
+                if committed.is_some_and(|before| has_values(before, label, keys, &values)) {
+                    continue;
+                }
                 let duplicate = self
                     .nodes_with_value(store.as_ref(), label, first, values[0])?
                     .into_iter()
@@ -3049,6 +3077,18 @@ impl CatalogConstraintValidator {
 }
 
 impl CatalogConstraintValidator {
+    /// The keys of each uniqueness rule on the nodes with `label`.
+    pub(crate) fn uniqueness_rules(&self, label: &str) -> Vec<Vec<String>> {
+        self.node_type(label)
+            .into_iter()
+            .flat_map(|def| def.constraints)
+            .filter_map(|rule| match rule {
+                TypeConstraint::Unique(keys) | TypeConstraint::PrimaryKey(keys) => Some(keys),
+                TypeConstraint::NotNull(_) => None,
+            })
+            .collect()
+    }
+
     /// Whether the graph's closed type lists the node type of `label`.
     pub(crate) fn closed_type_lists_node(&self, label: &str) -> bool {
         self.closed_type()
@@ -3178,6 +3218,11 @@ pub(crate) struct RuleScope {
     /// Whether what is read is also checked against what the graph's closed type allows, as it
     /// always is with `whole_graph`: a changed type the closed type lists.
     pub in_its_type: bool,
+    /// By label, the keys of the uniqueness rules its type had before the change and after each
+    /// step of it. They are not checked: every write met them, and what a file of an earlier
+    /// release holds against one is not the change's doing. A transaction that takes a rule away
+    /// and gives it back wrote without it, so that rule is none of these.
+    pub kept_rules: HashMap<String, Vec<Vec<String>>>,
 }
 
 /// Checks what `view` sees in `store` against `validator`'s catalog, as a write of each
@@ -3226,8 +3271,11 @@ pub(crate) fn check_data_against_rules(
         let Some(type_def) = validator.node_type(label) else {
             continue;
         };
+        let kept = scope.kept_rules.get(label);
         for constraint in &type_def.constraints {
-            if let TypeConstraint::Unique(keys) | TypeConstraint::PrimaryKey(keys) = constraint {
+            if let TypeConstraint::Unique(keys) | TypeConstraint::PrimaryKey(keys) = constraint
+                && !kept.is_some_and(|kept| kept.contains(keys))
+            {
                 check_rule_over_nodes(
                     &ConstraintDefinition {
                         name: format!("{label}({})", keys.join(", ")),
@@ -3264,11 +3312,6 @@ pub(crate) fn check_data_against_rules(
     Ok(())
 }
 
-/// Checks the rule `def` against the nodes of its label that `view` sees: at the rule's
-/// statement, and at its commit. One read of each node, so an index need not exist yet.
-///
-/// # Errors
-///
 /// A key value as a UNIQUE rule tells values apart: by the identity grouping and `DISTINCT` read,
 /// so values `=` finds equal are one value (`1` and `1.0`, and `[1]` and `[1.0]`), and a string
 /// and a number, of two kinds, are two.
@@ -3297,11 +3340,37 @@ fn claim_error(error: grafeo_common::utils::error::Error) -> OperatorError {
     }
 }
 
-/// Whether two key values are one value to a UNIQUE rule (see [`key_identity`]).
+/// Whether two key values are one value to a UNIQUE rule (see [`key_identity`]): also a list of
+/// numbers and the vector it equals, which `=` finds equal and grouping keeps apart. Two lists are
+/// one value by their own numbers only.
 fn same_key_value(held: &Value, value: &Value) -> bool {
     key_identity(held) == key_identity(value)
+        || (holds_vector(held) || holds_vector(value))
+            && values_equal(held, value, TemporalComparison::default())
 }
 
+/// Whether `node` has the label and exactly these values. A write that leaves them so makes no
+/// new duplicate, and one that is there already does not hold it up: a file of 0.6.4 may have a
+/// list beside the vector it equals, which were two values to a rule then.
+fn has_values(
+    node: &grafeo_core::graph::lpg::Node,
+    label: &str,
+    keys: &[String],
+    values: &[&Value],
+) -> bool {
+    node.has_label(label)
+        && keys.iter().zip(values).all(|(key, value)| {
+            node.properties
+                .get(&grafeo_common::types::PropertyKey::from(key.as_str()))
+                == Some(*value)
+        })
+}
+
+/// Checks the rule `def` against the nodes of its label that `view` sees: at the rule's
+/// statement, and at its commit. It reads the nodes, so an index need not exist yet.
+///
+/// # Errors
+///
 /// A schema violation naming the rule and a value that breaks it.
 pub(crate) fn check_rule_over_nodes(
     def: &ConstraintDefinition,
@@ -3318,7 +3387,16 @@ pub(crate) fn check_rule_over_nodes(
         .iter()
         .map(|property| grafeo_common::types::PropertyKey::from(property.as_str()))
         .collect();
+    let duplicate = |values: &[&Value]| {
+        OperatorError::schema_violation(format!(
+            "constraint '{}' does not hold: more than one node of :{} has ({}) = {values:?}",
+            def.name,
+            def.label,
+            def.properties.join(", ")
+        ))
+    };
     let mut seen: HashSet<Vec<grafeo_core::execution::operators::HashableValue>> = HashSet::new();
+    let (mut vectors, mut lists) = (false, false);
     for id in store.nodes_by_label(&def.label, view)? {
         let Some(node) = store.node(id, view)? else {
             continue;
@@ -3340,14 +3418,57 @@ pub(crate) fn check_rule_over_nodes(
             let key: Vec<grafeo_core::execution::operators::HashableValue> =
                 values.iter().map(|value| key_identity(value)).collect();
             if !seen.insert(key) {
-                return Err(OperatorError::schema_violation(format!(
-                    "constraint '{}' does not hold: more than one node of :{} has ({}) = \
-                     {values:?}",
-                    def.name,
-                    def.label,
-                    def.properties.join(", ")
-                )));
+                return Err(duplicate(&values));
             }
+            vectors |= values.iter().any(|value| holds_vector(value));
+            lists |= values
+                .iter()
+                .any(|value| matches!(value, Value::List(_) | Value::Map(_)));
+        }
+    }
+    if !(vectors && lists) {
+        return Ok(());
+    }
+    // A list and the vector it equals are one value with two identities: the nodes with either
+    // are read again, and those that are the same as vectors compared, a vector with each other.
+    let mut alike: HashMap<Vec<_>, [Vec<Vec<Value>>; 2]> = HashMap::new();
+    for id in store.nodes_by_label(&def.label, view)? {
+        let Some(node) = store.node(id, view)? else {
+            continue;
+        };
+        let values: Option<Vec<&Value>> = keys
+            .iter()
+            .map(|key| node.properties.get(key).filter(|value| !value.is_null()))
+            .collect();
+        let Some(values) = values else {
+            continue;
+        };
+        let with_vector = values.iter().any(|value| holds_vector(value));
+        if !with_vector
+            && values
+                .iter()
+                .all(|value| value.lists_as_vectors().is_none())
+        {
+            continue;
+        }
+        let as_vectors: Vec<_> = values
+            .iter()
+            .map(|value| key_identity(value.lists_as_vectors().as_ref().unwrap_or(value)))
+            .collect();
+        let [without, with] = alike.entry(as_vectors).or_default();
+        let same = |held: &Vec<Value>| {
+            held.iter()
+                .zip(&values)
+                .all(|(held, value)| same_key_value(held, value))
+        };
+        if with.iter().any(same) || with_vector && without.iter().any(same) {
+            return Err(duplicate(&values));
+        }
+        let held = values.into_iter().cloned().collect();
+        if with_vector {
+            with.push(held);
+        } else {
+            without.push(held);
         }
     }
     Ok(())
@@ -3505,6 +3626,7 @@ impl ConstraintValidator for CatalogConstraintValidator {
         labels: &[String],
         key: &str,
         value: &Value,
+        node: Option<grafeo_common::types::NodeId>,
     ) -> Result<(), OperatorError> {
         // Skip uniqueness check for NULL values (NULLs are never duplicates)
         if *value == Value::Null {
@@ -3522,9 +3644,10 @@ impl ConstraintValidator for CatalogConstraintValidator {
                         _ => false,
                     };
                     if is_unique && let Some(ref store) = self.store {
-                        if !self
+                        if self
                             .nodes_with_value(store.as_ref(), label, key, value)?
-                            .is_empty()
+                            .iter()
+                            .any(|other| Some(other.id) != node)
                         {
                             return Err(OperatorError::schema_violation(format!(
                                 "UNIQUE constraint violation: property '{key}' \
@@ -3544,6 +3667,7 @@ impl ConstraintValidator for CatalogConstraintValidator {
         labels: &[String],
         properties: &[(String, Value)],
         node: Option<grafeo_common::types::NodeId>,
+        before: Option<&grafeo_core::graph::lpg::Node>,
     ) -> Result<(), OperatorError> {
         let Some(ref store) = self.store else {
             return Ok(());
@@ -3576,6 +3700,9 @@ impl ConstraintValidator for CatalogConstraintValidator {
                 else {
                     continue;
                 };
+                if before.is_some_and(|before| has_values(before, label, keys, &values)) {
+                    continue;
+                }
                 let duplicate = self
                     .nodes_with_value(store.as_ref(), label, &keys[0], values[0])?
                     .into_iter()
@@ -4235,6 +4362,64 @@ mod tests {
         catalog.drop_constraint("email_key").unwrap();
         assert!(catalog.is_property_unique(person, email));
         assert!(catalog.is_property_required(person, email));
+    }
+
+    /// A type of a file up to 0.6.4 may hold a rule more often than its constraints and its own
+    /// declaration give it, by an even number.
+    #[test]
+    fn dropping_a_constraint_removes_the_rules_repeated_for_it() {
+        let rule = TypeConstraint::PrimaryKey(vec!["row".to_string()]);
+        let key = |n: usize| ConstraintDefinition {
+            name: format!("key_{n}"),
+            label: "Room".to_string(),
+            properties: vec!["row".to_string()],
+            kind: ConstraintType::NodeKey,
+        };
+        let catalog_of = |held: usize, named: usize| {
+            let catalog = Catalog::new();
+            catalog.register_or_replace_node_type(NodeTypeDefinition {
+                name: "Room".to_string(),
+                properties: Vec::new(),
+                constraints: vec![rule.clone(); held],
+                parent_types: Vec::new(),
+                key_labels: Vec::new(),
+                standalone: true,
+            });
+            catalog.restore_constraint_names((0..named).map(key).collect());
+            catalog
+        };
+        let held = |catalog: &Catalog| catalog.get_node_type("Room").unwrap().constraints;
+        for (rules, named, declared) in [
+            (1, 1, 0),
+            (3, 1, 0),
+            (5, 1, 0),
+            (2, 1, 1),
+            (4, 1, 1),
+            (6, 1, 1),
+            (2, 2, 0),
+            // The second constraint made after the first one's rule was repeated
+            (4, 2, 0),
+            (6, 2, 0),
+            (3, 2, 1),
+            (5, 2, 1),
+            (7, 2, 1),
+        ] {
+            let catalog = catalog_of(rules, named);
+            for left in (0..named).rev() {
+                catalog.drop_constraint(&format!("key_{left}")).unwrap();
+                assert_eq!(
+                    held(&catalog),
+                    vec![rule.clone(); declared + left],
+                    "{rules} rules, {named} named, {declared} declared, {left} left"
+                );
+            }
+        }
+
+        // 0.6.4 dropped the constraint and left two of its three rules
+        let catalog = catalog_of(2, 0);
+        catalog.create_constraint(key(0)).unwrap();
+        catalog.drop_constraint("key_0").unwrap();
+        assert_eq!(held(&catalog), Vec::new(), "made again and dropped");
     }
 
     #[test]

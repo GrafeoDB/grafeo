@@ -124,6 +124,10 @@ const QUERIES: &[&str] = &[
         "m.id AS id ORDER BY id LIMIT 3"
     ),
     "MATCH (m:C) RETURN {n: m} AS wrapped, m.content AS content, m.id AS id ORDER BY id LIMIT 3",
+    // a key that reads the record of a renamed node or edge
+    "MATCH (n:C) RETURN n AS m, n.content AS content ORDER BY m._id DESC LIMIT 2",
+    "MATCH (n:C) RETURN n AS m, n.content AS content ORDER BY -m._id LIMIT 2",
+    "MATCH (:C)-[r:REPLY]->(:P) RETURN r AS e, r.w AS w ORDER BY e._source DESC LIMIT 2",
     // an item that raises fails as it does without the rule
     "MATCH (m:C) RETURN m.id AS id, m.length / 0 AS broken, m.content AS content ORDER BY id LIMIT 3",
 ];
@@ -145,6 +149,37 @@ fn every_shape_answers_as_without_the_rule() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `ORDER BY m._id` reads the record of the returned node, so the limit keeps the first rows of
+/// that order: the rule sorted by a property no node has.
+///
+/// Reported by Threadwise in #882.
+#[test]
+fn a_limit_keeps_the_first_rows_by_the_id_in_the_record() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:Note {id: 1, text: 'b'})-[:R {w: 1}]->(:Note {id: 2, text: 'a'})-[:R {w: 2}]->(:Tag)")
+        .unwrap();
+    for language in ["gql", "cypher"] {
+        for (query, expected) in [
+            (
+                "MATCH (n:Note) RETURN n AS m, n.text AS text ORDER BY m._id DESC LIMIT 1",
+                Value::from("a"),
+            ),
+            (
+                "MATCH (n:Note) RETURN n AS m, n.text AS text ORDER BY -m._id LIMIT 1",
+                Value::from("a"),
+            ),
+            (
+                "MATCH ()-[r:R]->() RETURN r AS e, r.w AS w ORDER BY e._target DESC LIMIT 1",
+                Value::Int64(2),
+            ),
+        ] {
+            let result = db.execute_language(query, language, None).unwrap();
+            let found: Vec<&Value> = result.rows().iter().map(|row| &row[1]).collect();
+            assert_eq!(found, [&expected], "{language} `{query}`");
+        }
+    }
 }
 
 /// An old snapshot reads its own view through the deferred items: content changed after it began
@@ -197,6 +232,7 @@ fn the_plan_defers_only_what_it_may() {
         "MATCH (m:C) RETURN m.id AS id, toUpper(m.content) AS loud ORDER BY id LIMIT 3",
         "MATCH (m:C) WITH m, {a: m.content} AS r RETURN m.id AS id, r.a AS a ORDER BY id LIMIT 3",
         "MATCH (m:C) RETURN m.id AS id ORDER BY id LIMIT 3",
+        "MATCH (n:C) RETURN n AS m, n.content AS content ORDER BY m._id LIMIT 3",
         "MATCH (m:C) RETURN m.id AS id, m.content AS content ORDER BY id",
     ] {
         let text = plan(&db, query, all);

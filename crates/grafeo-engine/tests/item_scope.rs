@@ -252,20 +252,29 @@ fn a_subquery_of_an_item_does_not_read_an_alias_of_the_clause() {
             "RETURN 26 AS a, [x IN [1] | COUNT { MATCH (n:P) WHERE n.age > a + x }] AS c",
             "a",
         );
-        // Such a COUNT has no plan yet, so the error is that one
-        let query = "RETURN 1 AS x, [x IN [20, 30] | COUNT { MATCH (n:P) WHERE n.age > x }] AS c";
-        match db.execute_language(query, language, None) {
-            Ok(result) => assert_eq!(
-                result.rows(),
-                [[int(1), Value::List(vec![int(3), int(1)].into())]],
-                "{language} `{query}`"
+        // A subquery in a list expression has no plan yet, so the error is that one
+        for (query, expected) in [
+            (
+                "RETURN 1 AS x, [x IN [20, 30] | COUNT { MATCH (n:P) WHERE n.age > x }] AS c",
+                Value::List(vec![int(3), int(1)].into()),
             ),
-            Err(error) => assert!(
-                error
-                    .to_string()
-                    .contains("an EXISTS or COUNT subquery is supported here only when"),
-                "{language} `{query}`: {error}"
+            (
+                "UNWIND [26] AS a RETURN 1 AS b, EXISTS { MATCH (n:P) WHERE \
+                 any(x IN [1] WHERE EXISTS { MATCH (m:P) WHERE m.age > a }) } AS c",
+                Value::Bool(true),
             ),
+        ] {
+            match db.execute_language(query, language, None) {
+                Ok(result) => {
+                    assert_eq!(result.rows(), [[int(1), expected]], "{language} `{query}`");
+                }
+                Err(error) => assert!(
+                    error
+                        .to_string()
+                        .contains("an EXISTS or COUNT subquery is supported here only when"),
+                    "{language} `{query}`: {error}"
+                ),
+            }
         }
         for body in [
             "COUNT { MATCH (n:P) WHERE n.age > a }",
@@ -273,6 +282,7 @@ fn a_subquery_of_an_item_does_not_read_an_alias_of_the_clause() {
             "NOT EXISTS { MATCH (n:P) WHERE n.age > a }",
             "COUNT { MATCH (n:P {age: a}) } + 1",
             "COUNT { MATCH (n:P) WHERE any(x IN [1] WHERE x < a) }",
+            "EXISTS { MATCH (n:P) WHERE any(x IN [1] WHERE EXISTS { MATCH (m:P) WHERE m.age > a }) }",
         ] {
             undefined(&db, language, &format!("RETURN 26 AS a, {body} AS b"), "a");
             undefined(

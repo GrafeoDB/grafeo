@@ -1110,6 +1110,25 @@ fn resolve_entities(
     })
 }
 
+/// `value` as its record when it is a node or an edge itself, null when `view`
+/// does not see it. Any other value stays as it is, with the references inside.
+///
+/// # Errors
+///
+/// An error of the store reading the node or edge.
+pub fn record_of(
+    store: &dyn GraphStore,
+    view: ReadView,
+    value: Value,
+) -> Result<Value, OperatorError> {
+    match value {
+        Value::NodeRef(_) | Value::EdgeRef(_) => {
+            resolve_entities(store, view, &value, &LogicalType::Any)
+        }
+        other => Ok(other),
+    }
+}
+
 /// The shape of `value` for [`resolve_entities`]: where in it the node and
 /// edge references sit (`Node`, `Edge`, a tuple per list item, a struct per
 /// map key, a path), `Any` for a value that holds none.

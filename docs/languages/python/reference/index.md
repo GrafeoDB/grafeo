@@ -173,7 +173,7 @@ is `"boolean"`; CONSTRUCT and DESCRIBE give rows of `subject`, `predicate` and
 | `grafeo.features()` | Features compiled into this build, by Cargo feature name: the query languages (`gql`, `cypher`, `sparql`, `gremlin`, `graphql`, `sql-pgq`) and optional capabilities such as `algos`, `vector-index` or `triple-store` |
 | `grafeo.build_info()` | Dict describing the build: `version`, `commit` (git commit, or `None` outside a git checkout unless the build sets `GRAFEO_BUILD_COMMIT`), `dirty` (uncommitted changes at build time), `features` and `profile` (`"release"` or `"debug"`) |
 | `grafeo.simd_support()` | SIMD instruction set used for vector operations: `"avx2"`, `"sse"`, `"neon"` or `"scalar"` |
-| `grafeo.vector(values)` | Builds a vector value from a list of floats |
+| `grafeo.vector(values)` | Makes a vector of 32-bit floats from a list, a tuple or a NumPy array of numbers: a `list` that is stored as a vector, the small form for embeddings. A plain list of floats is stored as a list of 64-bit floats, unless its property has a vector index |
 
 Check at startup that a build has what your application needs:
 

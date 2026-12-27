@@ -1147,8 +1147,9 @@ pub trait GraphStore: Send + Sync {
         None
     }
 
-    /// The nodes `view` sees whose `property` equals `value`, by ascending
-    /// id.
+    /// The nodes `view` sees whose `property` is `value`, by ascending id. A
+    /// list of numbers also finds the vector it equals, and a vector the list,
+    /// inside a list or a map too (see [`Value::list_as_vector`]).
     ///
     /// # Errors
     ///

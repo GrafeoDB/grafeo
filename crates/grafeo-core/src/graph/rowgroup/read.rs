@@ -33,8 +33,10 @@ use super::column::Columns;
 use super::index::TextLimit;
 use super::residency::Missing;
 use super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore, StoreIdentity, locate};
+use crate::execution::operators::value_utils::holds_vector;
 use crate::graph::Direction;
 use crate::graph::lpg::{CompareOp, Edge, Node};
+use crate::graph::property_filter::is_other_form;
 use crate::graph::traits::GraphStore;
 use crate::graph::traits::{
     CommonEdge, EdgeTypeFilter, FilteredHop, HopFrom, IdCursor, KeyColumnGroup, ListLengths,
@@ -591,19 +593,21 @@ impl Inner {
         Ok(false)
     }
 
-    /// Every node row `read` sees whose values meet `conditions`, ascending.
-    fn nodes_matching_at(
+    /// Every node row `read` sees whose value of each key of `conditions` `is` the one wanted,
+    /// ascending.
+    fn nodes_matching_at<T>(
         &self,
-        conditions: &[(&str, Value)],
+        conditions: &[(&str, T)],
         read: Read,
+        is: impl Fn(&Value, &T) -> bool,
     ) -> std::result::Result<Vec<NodeId>, Missing> {
         // The first chunk on file a condition meets: the read loads it and runs again.
         let mut on_file = None;
         let found = self.node_rows(|versions, group, row| {
             versions.get(row).visible(read)
-                && conditions.iter().all(|(key, value)| {
+                && conditions.iter().all(|(key, wanted)| {
                     match self.value_at(&group.columns, row, key, read) {
-                        Ok(seen) => seen.as_ref() == Some(value),
+                        Ok(seen) => seen.is_some_and(|seen| is(&seen, wanted)),
                         Err(missing) => {
                             on_file.get_or_insert(missing);
                             false
@@ -2561,7 +2565,12 @@ impl GraphStore for RowGroupStore {
         self.read_with(
             |inner| match inner.indexed_equal_at(property, value, read)? {
                 Some(found) => Ok(found),
-                None => inner.nodes_matching_at(&[(property, value.clone())], read),
+                None => {
+                    let has_vector = holds_vector(value);
+                    inner.nodes_matching_at(&[(property, value)], read, |seen, value| {
+                        seen == *value || is_other_form(seen, value, has_vector)
+                    })
+                }
             },
         )
     }
@@ -2587,7 +2596,7 @@ impl GraphStore for RowGroupStore {
         self.read_with(
             |inner| match inner.indexed_matching_at(labels, conditions, read)? {
                 Some(found) => Ok(found),
-                None => inner.nodes_matching_at(conditions, read),
+                None => inner.nodes_matching_at(conditions, read, |seen, value| seen == value),
             },
         )
     }

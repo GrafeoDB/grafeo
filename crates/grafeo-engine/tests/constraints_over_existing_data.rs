@@ -41,6 +41,53 @@ fn constraints(session: &Session) -> Vec<String> {
     rows
 }
 
+/// Several types changed in one transaction keep each rule once: `DROP CONSTRAINT` then removes it.
+/// Every type after the first one changed got the rules of its constraints three times.
+#[test]
+fn types_changed_in_one_transaction_keep_each_rule_once() {
+    for kind in ["UNIQUE", "NODE KEY", "NOT NULL"] {
+        let db = GrafeoDB::new_in_memory();
+        let labels = ["Reading", "Room", "Seat"];
+        for label in labels {
+            db.execute(&format!(
+                "CREATE CONSTRAINT rule_{label} FOR (n:{label}) ON (n.row) {kind}"
+            ))
+            .unwrap();
+            db.execute(&format!("INSERT (:{label} {{row: 7}})"))
+                .unwrap();
+        }
+        let types = || {
+            let mut rows = db.execute("SHOW NODE TYPES").unwrap().rows().to_vec();
+            rows.sort_by_key(|row| format!("{row:?}"));
+            rows.into_iter()
+                .map(|row| (row[0].clone(), row[2].clone()))
+                .collect::<Vec<_>>()
+        };
+        let before = types();
+        let mut session = db.session();
+        session.begin_transaction().unwrap();
+        for label in labels {
+            session
+                .execute(&format!("ALTER NODE TYPE {label} ADD PROPERTY note STRING"))
+                .unwrap();
+        }
+        session.commit().unwrap();
+        assert_eq!(types(), before, "{kind}");
+        for label in labels {
+            let broken = if kind == "NOT NULL" {
+                format!("INSERT (:{label} {{note: 'none'}})")
+            } else {
+                format!("INSERT (:{label} {{row: 7}})")
+            };
+            assert!(db.execute(&broken).is_err(), "{kind}: `{broken}`");
+            db.execute(&format!("DROP CONSTRAINT rule_{label}"))
+                .unwrap();
+            db.execute(&broken)
+                .unwrap_or_else(|error| panic!("{kind}: `{broken}`: {error}"));
+        }
+    }
+}
+
 /// `(name, language, the rule, data that breaks it, a later write it must not refuse)`.
 const BROKEN: [(&str, Language, &str, &str, &str); 10] = [
     (
@@ -492,6 +539,93 @@ fn a_type_rule_in_a_transaction_checks_what_others_committed_meanwhile() {
         "a rule the data breaks committed"
     );
     assert_eq!(node_types(&db.session()), before);
+}
+
+/// A type that gets a uniqueness rule, here from the type it now extends, has it checked over its
+/// data: at the statement, by itself and in a transaction, and at the commit for what another
+/// session wrote meanwhile.
+#[test]
+fn a_changed_type_that_gains_a_uniqueness_rule_checks_it_over_the_data() {
+    let replace = "CREATE OR REPLACE NODE TYPE Harbour EXTENDS Place (size INT64)";
+    let twice = "INSERT (:Harbour {code: 1}), (:Harbour {code: 1})";
+    for (when, in_transaction, written_first) in [
+        ("the statement", false, true),
+        ("the statement in a transaction", true, true),
+        ("the commit", true, false),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        for statement in [
+            "CREATE NODE TYPE Place (name STRING)",
+            "CREATE CONSTRAINT one_code FOR (p:Place) ON (p.code) UNIQUE",
+            "CREATE NODE TYPE Harbour (size INT64)",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        let before = node_types(&db.session());
+        if written_first {
+            db.execute(twice).unwrap();
+        }
+        let mut session = db.session();
+        if in_transaction {
+            session.begin_transaction().unwrap();
+        }
+        let refused = if written_first {
+            let refused = session.execute(replace).map(|_| ());
+            if in_transaction {
+                session.rollback().unwrap();
+            }
+            refused
+        } else {
+            session.execute(replace).unwrap();
+            db.execute(twice).unwrap();
+            session.commit()
+        };
+        let error = refused.expect_err(when).to_string();
+        assert!(error.contains("GRAFEO-V001"), "{when}: {error}");
+        assert!(error.contains("Harbour(code)"), "{when}: {error}");
+        assert_eq!(node_types(&db.session()), before, "{when}");
+    }
+}
+
+/// A transaction may take a uniqueness rule away and give it back. What it wrote in between met no
+/// rule and claimed no value, so the commit checks the rule over the data, which has what another
+/// session wrote meanwhile.
+#[test]
+fn a_uniqueness_rule_taken_away_and_given_back_is_checked_at_the_commit() {
+    let without = "CREATE OR REPLACE NODE TYPE Harbour (size INT64)";
+    let with = "CREATE OR REPLACE NODE TYPE Harbour EXTENDS Place (size INT64)";
+    let alter = "ALTER NODE TYPE Harbour ADD PROPERTY note STRING";
+    for (name, away, back) in [
+        ("replaced twice", without, vec![with]),
+        ("replaced twice and altered", without, vec![with, alter]),
+        (
+            "dropped and created",
+            "DROP NODE TYPE Harbour",
+            vec!["CREATE NODE TYPE Harbour EXTENDS Place (size INT64)"],
+        ),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        for statement in [
+            "CREATE NODE TYPE Place (name STRING)",
+            "CREATE CONSTRAINT one_code FOR (p:Place) ON (p.code) UNIQUE",
+            "CREATE NODE TYPE Harbour EXTENDS Place (size INT64)",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        let write = "INSERT (:Harbour {code: 7})";
+        let mut session = db.session();
+        session.begin_transaction().unwrap();
+        for statement in [away, write].into_iter().chain(back) {
+            session
+                .execute(statement)
+                .unwrap_or_else(|error| panic!("{name}: `{statement}`: {error}"));
+        }
+        db.execute(write).unwrap();
+        let error = session.commit().expect_err(name).to_string();
+        assert!(error.contains("GRAFEO-V001"), "{name}: {error}");
+        let held = db.execute("MATCH (h:Harbour) RETURN h.code").unwrap();
+        assert_eq!(held.row_count(), 1, "{name}");
+    }
 }
 
 /// A type with no properties or constraints has nothing to check, over any data.

@@ -233,7 +233,7 @@ class TestDataFramePaths:
 
     def test_node_vectors_are_python_lists(self, dataframe_path):
         db = grafeo.GrafeoDB()
-        db.create_node(["Doc"], {"name": "Alix", "embedding": [0.5, 3.0, 19.0]})
+        db.create_node(["Doc"], {"name": "Alix", "embedding": grafeo.vector([0.5, 3.0, 19.0])})
         df = db.nodes_df()
         embedding = df["embedding"].iloc[0]
         assert type(embedding) is list, f"{dataframe_path}: {type(embedding)}"
@@ -243,7 +243,7 @@ class TestDataFramePaths:
         db = grafeo.GrafeoDB()
         alix = db.create_node(["Person"], {"name": "Alix"})
         gus = db.create_node(["Person"], {"name": "Gus"})
-        db.create_edge(alix.id, gus.id, "KNOWS", {"weights": [0.5, 88.0]})
+        db.create_edge(alix.id, gus.id, "KNOWS", {"weights": grafeo.vector([0.5, 88.0])})
         df = db.edges_df()
         weights = df["weights"].iloc[0]
         assert type(weights) is list, f"{dataframe_path}: {type(weights)}"

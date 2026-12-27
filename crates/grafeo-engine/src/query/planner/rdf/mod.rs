@@ -6291,6 +6291,7 @@ mod tests {
                 nulls: None,
             }],
             input: Box::new(scan),
+            passes_on: false,
         });
         let physical = planner.plan(&LogicalPlan::new(sort)).unwrap();
         assert_eq!(physical.columns, vec!["s", "v"]);
@@ -6354,6 +6355,7 @@ mod tests {
                     right: Box::new(scan("age", "age")),
                     condition: None,
                 })),
+                passes_on: false,
             });
             let physical = RdfPlanner::new(
                 Arc::clone(&store),
@@ -7556,6 +7558,7 @@ mod tests {
                     nulls: None,
                 }],
                 input: Box::new(LogicalOperator::Empty),
+                passes_on: false,
             })
         };
         let project = |input: LogicalOperator| {

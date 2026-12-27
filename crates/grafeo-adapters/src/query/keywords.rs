@@ -243,11 +243,37 @@ impl CommonKeyword {
     }
 }
 
+/// The character of a Unicode escape, read from the text after its `\u` (four
+/// hex digits) or `\U` (eight), and how many characters of that text it takes.
+/// Two `\u` escapes that hold a surrogate pair are one character. `None` when
+/// the digits give no character, such as half a pair.
+pub(crate) fn unicode_escape(
+    mut rest: impl Iterator<Item = char>,
+    digits: usize,
+) -> Option<(char, usize)> {
+    let first = hex_code(&mut rest, digits)?;
+    if let Some(ch) = char::from_u32(first) {
+        return Some((ch, digits));
+    }
+    if digits != 4 || rest.next() != Some('\\') || rest.next() != Some('u') {
+        return None;
+    }
+    let second = hex_code(&mut rest, digits)?;
+    let pair = [u16::try_from(first).ok()?, u16::try_from(second).ok()?];
+    let ch = char::decode_utf16(pair).next()?.ok()?;
+    Some((ch, 2 * digits + 2))
+}
+
+/// The number that the next `digits` characters give in hexadecimal.
+fn hex_code(chars: &mut impl Iterator<Item = char>, digits: usize) -> Option<u32> {
+    (0..digits).try_fold(0, |code, _| Some((code << 4) | chars.next()?.to_digit(16)?))
+}
+
 /// Unescapes backslash-escaped characters in a string literal.
 ///
 /// Supports standard escapes (`\n`, `\r`, `\t`, `\\`, `\'`, `\"`) as well as
-/// Unicode escapes: `\uXXXX` (4-hex-digit BMP) and `\UXXXXXXXX` (8-hex-digit
-/// full Unicode range).
+/// Unicode escapes: `\uXXXX` (4-hex-digit BMP, or two of them for a surrogate
+/// pair) and `\UXXXXXXXX` (8-hex-digit full Unicode range).
 #[must_use]
 pub fn unescape_string(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
@@ -261,40 +287,17 @@ pub fn unescape_string(s: &str) -> String {
                 Some('\\') => result.push('\\'),
                 Some('\'') => result.push('\''),
                 Some('"') => result.push('"'),
-                Some('u') => {
-                    // \uXXXX: 4-hex-digit Unicode escape (BMP)
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if hex.len() == 4 {
-                        if let Some(cp) =
-                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
-                        {
-                            result.push(cp);
-                        } else {
-                            // Invalid codepoint (e.g. surrogate): preserve literal
-                            result.push_str("\\u");
-                            result.push_str(&hex);
-                        }
+                Some(kind @ ('u' | 'U')) => {
+                    let digits = if kind == 'u' { 4 } else { 8 };
+                    if let Some((escaped, read)) = unicode_escape(chars.clone(), digits) {
+                        result.push(escaped);
+                        chars.nth(read - 1);
                     } else {
-                        // Not enough hex digits: preserve literal
-                        result.push_str("\\u");
-                        result.push_str(&hex);
-                    }
-                }
-                Some('U') => {
-                    // \UXXXXXXXX: 8-hex-digit Unicode escape (full range)
-                    let hex: String = chars.by_ref().take(8).collect();
-                    if hex.len() == 8 {
-                        if let Some(cp) =
-                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
-                        {
-                            result.push(cp);
-                        } else {
-                            result.push_str("\\U");
-                            result.push_str(&hex);
-                        }
-                    } else {
-                        result.push_str("\\U");
-                        result.push_str(&hex);
+                        // No character: the escape stays as written, and so
+                        // does what stands in place of its digits.
+                        result.push('\\');
+                        result.push(kind);
+                        result.extend(chars.by_ref().take(digits));
                     }
                 }
                 Some(other) => {
@@ -469,5 +472,47 @@ mod tests {
     fn test_unescape_unicode_case_insensitive_hex() {
         assert_eq!(unescape_string(r"\u00e9"), "\u{00E9}");
         assert_eq!(unescape_string(r"\u00E9"), "\u{00E9}");
+    }
+
+    /// Reported by Meehai in #858.
+    #[test]
+    fn a_surrogate_pair_is_one_character() {
+        assert_eq!(unescape_string(r"\ud83d\ude00"), "\u{1F600}");
+        assert_eq!(unescape_string(r"a\uD83D\uDE00\u0041"), "a\u{1F600}A");
+        // The first and the last character that need a pair.
+        assert_eq!(unescape_string(r"\ud800\udc00"), "\u{10000}");
+        assert_eq!(unescape_string(r"\udbff\udfff"), "\u{10FFFF}");
+        // The first half stays text, the pair after it is read.
+        assert_eq!(unescape_string(r"\ud83d\ud83d\ude00"), "\\ud83d\u{1F600}");
+    }
+
+    #[test]
+    fn half_a_surrogate_pair_stays_text() {
+        for text in [
+            r"\ud83d",
+            r"\ude00",
+            r"\ude00\ud83d",
+            r"\ud83d\u0",
+            r"\ud83dude00",
+            r"\ud83d-\ude00",
+            r"\U0000D83D\U0000DE00",
+        ] {
+            assert_eq!(unescape_string(text), text);
+        }
+        // What follows it is read as usual.
+        assert_eq!(unescape_string(r"\ud83d\n"), "\\ud83d\n");
+        assert_eq!(unescape_string(r"\ud83d\u0041"), "\\ud83dA");
+    }
+
+    #[test]
+    fn a_path_after_a_unicode_escape_without_digits_stays_text() {
+        assert_eq!(unescape_string(r"C:\usr\tmp"), r"C:\usr\tmp");
+        assert_eq!(unescape_string(r"\u12\n"), r"\u12\n");
+    }
+
+    #[test]
+    fn a_sign_is_no_hex_digit() {
+        assert_eq!(unescape_string(r"\u+041"), r"\u+041");
+        assert_eq!(unescape_string(r"\U+0000041"), r"\U+0000041");
     }
 }

@@ -4523,8 +4523,10 @@ impl QueryResult {
     /// - `Int64` / `Float64` / `Bool` / `String` / `Bytes`: direct Arrow equivalents
     /// - `Timestamp` / `ZonedDatetime`: `Timestamp(Microsecond, UTC)`
     /// - `Date`: `Date32`, `Time`: `Time64(Nanosecond)`
-    /// - `Vector`: `FixedSizeList(Float32, dim)`
-    /// - `Duration` / `List` / `Map` / `Path`: serialized as `Utf8`
+    /// - `Vector`: `FixedSizeList(Float32, dim)`; beside a list, or a vector of
+    ///   another length, `List(Float64)`
+    /// - `List`: `List` of its elements' type; `Map` and `Duration`: `Struct`
+    /// - `Path`: serialized as `Utf8`
     ///
     /// Heterogeneous columns (mixed types) fall back to `Utf8`.
     ///

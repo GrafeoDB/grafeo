@@ -1171,6 +1171,32 @@ fn a_string_and_a_number_are_two_values_to_a_rule() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A node may be given the value it has in another form, which the rule counts as the same: it is
+/// no second node with it. Another node's value is refused in either form.
+#[test]
+fn a_node_takes_its_own_value_in_another_form() {
+    for index in [Index::TheRules, Index::MadeFirst, Index::Dropped] {
+        let db = ruled(index);
+        let session = db.session();
+        run_all(
+            &session,
+            &[
+                "INSERT (:File {id: 1, name: 'a'}), (:File {id: 2, name: 'b'})",
+                "MATCH (n:File {name: 'a'}) SET n.id = 1.0",
+                "MATCH (n:File {name: 'a'}) SET n.id = 1",
+            ],
+        );
+        for value in ["2", "2.0"] {
+            assert!(
+                session
+                    .execute(&format!("MATCH (n:File {{name: 'a'}}) SET n.id = {value}"))
+                    .is_err(),
+                "{index:?}: {value}"
+            );
+        }
+    }
+}
+
 /// What no reading of `=` can move, whatever the index.
 #[test]
 fn the_plain_verdicts_hold() {

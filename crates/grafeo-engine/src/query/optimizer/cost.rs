@@ -930,6 +930,7 @@ mod tests {
         let sort = SortOp {
             keys: vec![],
             input: Box::new(LogicalOperator::Empty),
+            passes_on: false,
         };
 
         let cost_100 = model.sort_cost(&sort, 100.0);
@@ -1330,6 +1331,7 @@ mod tests {
                 nulls: None,
             }],
             input: Box::new(LogicalOperator::Empty),
+            passes_on: false,
         };
         let sort_multi = SortOp {
             keys: vec![
@@ -1345,6 +1347,7 @@ mod tests {
                 },
             ],
             input: Box::new(LogicalOperator::Empty),
+            passes_on: false,
         };
 
         let cost_single = model.sort_cost(&sort_single, 1000.0);

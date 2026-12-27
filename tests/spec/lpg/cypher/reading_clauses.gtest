@@ -333,6 +333,82 @@ tests:
         - [Alix]
         - [Amsterdam]
 
+  # A side of a UNION in a CALL body without a RETURN, beside one with it
+  - name: union_in_a_call_body_with_a_write_side_rejected
+    setup:
+      - "CREATE (:P {k: 1}), (:P {k: 2})"
+    query: "CALL { MATCH (q:P {k: 1}) RETURN q UNION ALL MATCH (q:P) SET q.x = 1 } RETURN q"
+    expect:
+      error: "same columns"
+
+  - name: union_in_a_call_body_with_only_write_sides_runs
+    setup:
+      - "CREATE (:P {k: 1}), (:P {k: 2})"
+      - "CALL { MATCH (q:P {k: 1}) SET q.x = 1 UNION ALL MATCH (q:P {k: 2}) SET q.x = 2 }"
+    query: "MATCH (q:P) RETURN q.k AS k, q.x AS x"
+    expect:
+      rows:
+        - [1, 1]
+        - [2, 2]
+
+  - name: union_in_a_call_body_with_a_procedure_side_runs
+    setup:
+      - "CREATE (:P {k: 1})"
+    query: "CALL { RETURN 'Q' AS label UNION ALL CALL grafeo.labels() YIELD label } RETURN label"
+    expect:
+      rows:
+        - [Q]
+        - [P]
+
+  - name: union_in_a_call_body_with_a_procedure_side_first_runs
+    setup:
+      - "CREATE (:P {k: 1})"
+    query: "CALL { CALL grafeo.labels() YIELD label UNION ALL RETURN 'Q' AS label } RETURN label"
+    expect:
+      rows:
+        - [P]
+        - [Q]
+
+  - name: union_in_a_call_body_with_a_procedure_after_a_match_rejected
+    setup:
+      - "CREATE (:P {k: 1})"
+    query: "CALL { RETURN 'Q' AS label UNION ALL MATCH (a:P) CALL grafeo.labels() YIELD label } RETURN label"
+    expect:
+      error: "needs a RETURN after its YIELD"
+
+  - name: union_in_a_call_body_with_imports_and_a_procedure_side_rejected
+    setup:
+      - "CREATE (:P {k: 1})"
+    query: "MATCH (w:P) CALL (w) { RETURN w.k AS label UNION ALL CALL grafeo.labels() YIELD label } RETURN label"
+    expect:
+      error: "needs a RETURN after its YIELD"
+
+  - name: union_in_a_call_body_with_imports_and_a_returned_procedure_runs
+    setup:
+      - "CREATE (:P {k: 1})"
+    query: "MATCH (w:P) CALL (w) { RETURN w.k AS label UNION ALL CALL grafeo.labels() YIELD label RETURN label } RETURN label"
+    expect:
+      rows:
+        - [1]
+        - [P]
+
+  # The lost value of the first side was the one to keep, so this deleted every node
+  - name: union_in_a_call_body_with_imports_and_a_procedure_side_deletes_nothing
+    setup:
+      - "CREATE (:P {k: 1}), (:P {k: 2})"
+    query: "MATCH (w:P {k: 2}) CALL (w) { RETURN w.k AS label UNION ALL CALL grafeo.labels() YIELD label } WITH collect(label) AS kept MATCH (z:P) WHERE NOT z.k IN kept DETACH DELETE z"
+    expect:
+      error: "needs a RETURN after its YIELD"
+
+  - name: union_in_a_call_body_with_imports_and_a_returned_procedure_keeps_the_node
+    setup:
+      - "CREATE (:P {k: 1}), (:P {k: 2})"
+      - "MATCH (w:P {k: 2}) CALL (w) { RETURN w.k AS label UNION ALL CALL grafeo.labels() YIELD label RETURN label } WITH collect(label) AS kept MATCH (z:P) WHERE NOT z.k IN kept DETACH DELETE z"
+    query: "MATCH (q:P) RETURN q.k AS k"
+    expect:
+      rows:
+        - [2]
+
   - name: union_third_branch_name_rejected
     query: "RETURN 1 AS a UNION RETURN 2 AS a UNION RETURN 3 AS b"
     expect:

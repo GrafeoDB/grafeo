@@ -8,6 +8,7 @@
 //! logged as one group with the data; they apply once the data is stamped, under the
 //! commit lock. A rollback drops the queue and the copy, and leaves nothing to undo.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use grafeo_common::change::StandaloneOp;
@@ -578,7 +579,32 @@ impl SessionInner {
         {
             return Ok(());
         }
-        let what_if = Arc::new(what_if_catalog(ops.iter().copied(), base)?);
+        let what_if = Arc::new(copy_of_catalog(base)?);
+        let mut kept_rules: Vec<HashMap<String, Vec<Vec<String>>>> = graphs
+            .iter()
+            .map(|(key, _)| {
+                let validator = validator_of(&what_if, key.as_deref());
+                changed_labels
+                    .iter()
+                    .map(|label| (label.clone(), validator.uniqueness_rules(label)))
+                    .filter(|(_, rules)| !rules.is_empty())
+                    .collect()
+            })
+            .collect();
+        for op in ops {
+            apply_to_catalog(op, &what_if)?;
+            for ((key, _), kept) in graphs.iter().zip(&mut kept_rules) {
+                if kept.is_empty() {
+                    continue;
+                }
+                let validator = validator_of(&what_if, key.as_deref());
+                kept.retain(|label, rules| {
+                    let now = validator.uniqueness_rules(label);
+                    rules.retain(|keys| now.contains(keys));
+                    !rules.is_empty()
+                });
+            }
+        }
         for def in &constraints {
             for (key, store) in &graphs {
                 // Only where a write of the label would meet it.
@@ -592,7 +618,7 @@ impl SessionInner {
             }
         }
         let bindings = what_if.all_graph_type_bindings();
-        for (key, store) in graphs {
+        for ((key, store), kept_rules) in graphs.into_iter().zip(kept_rules) {
             let whole_graph = key.as_ref().is_some_and(|key| {
                 bound_graphs.contains(key)
                     || bindings
@@ -602,6 +628,12 @@ impl SessionInner {
             let validator = validator_of(&what_if, key.as_deref());
             let mut scope = RuleScope {
                 whole_graph,
+                // A graph whose own type changes is checked whole.
+                kept_rules: if whole_graph {
+                    HashMap::new()
+                } else {
+                    kept_rules
+                },
                 ..scope.clone()
             };
             // On this graph, a changed type its closed type lists is checked as a write of its
@@ -939,6 +971,7 @@ fn short_name(name: &str) -> &str {
 }
 
 /// A copy of `base` with `ops` applied, to check data against before they apply.
+#[cfg(feature = "gql")]
 fn what_if_catalog<'a>(
     ops: impl Iterator<Item = &'a StandaloneOp>,
     base: &Catalog,

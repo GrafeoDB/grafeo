@@ -201,3 +201,8 @@ tests:
     query: "SELECT * FROM GRAPH_TABLE (MATCH (n:Person) COLUMNS (n.age AS a, a + 1 AS b))"
     expect:
       error: "Undefined variable"
+  - name: a_block_comment_that_is_not_closed_is_a_syntax_error
+    # Reported by weeksie in #881. It hid the rest of the query: the LIMIT.
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (n:Person) COLUMNS (n.name AS name)) /* LIMIT 1"
+    expect:
+      error: "The comment is not closed"

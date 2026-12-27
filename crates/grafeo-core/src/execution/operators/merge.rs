@@ -648,7 +648,7 @@ impl MergeOperator {
     ) -> Result<Vec<NodeId>, super::OperatorError> {
         // Match properties cannot reference the MERGE variable (ISO §15.5),
         // so they resolve against the input chunk directly.
-        let resolved_match = resolve_match_properties(
+        let mut resolved_match = resolve_match_properties(
             &self.config.match_properties,
             chunk,
             row,
@@ -683,6 +683,8 @@ impl MergeOperator {
         // Nothing matched: the pattern is claimed before it is created, so
         // of two transactions that MERGE it the second fails and its retry
         // matches (see `merge_claim`).
+        self.writer
+            .store_lists_as_vectors(&self.created_labels, &mut resolved_match);
         if let Some(key) =
             super::merge_claim::PatternKey::node(&self.config.labels, &resolved_match)
         {
@@ -1657,6 +1659,7 @@ mod tests {
             _labels: &[String],
             _key: &str,
             _value: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), super::super::OperatorError> {
             Ok(())
         }
@@ -1718,6 +1721,7 @@ mod tests {
             _labels: &[String],
             key: &str,
             value: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), super::super::OperatorError> {
             self.seen
                 .lock()

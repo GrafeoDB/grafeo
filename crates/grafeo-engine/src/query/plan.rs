@@ -1430,6 +1430,35 @@ impl LogicalOperator {
     }
 }
 
+/// Whether one of the sort `keys` reads, through an alias of `ret`, a name
+/// that the record of a node or an edge has and the node or edge itself has
+/// not (`RETURN n AS m ORDER BY m._id`).
+pub(crate) fn reads_a_record(keys: &[SortKey], ret: &ReturnOp) -> bool {
+    fn reads(expression: &LogicalExpression, ret: &ReturnOp) -> bool {
+        match expression {
+            LogicalExpression::Variable(_) | LogicalExpression::Literal(_) => false,
+            LogicalExpression::Property { variable, property } => {
+                matches!(
+                    property.as_str(),
+                    "_id" | "_labels" | "_type" | "_source" | "_target"
+                ) && ret
+                    .items
+                    .iter()
+                    .any(|item| item.alias.as_ref() == Some(variable))
+            }
+            nested => {
+                let mut found = false;
+                let _ = nested.clone().map_children(|child| {
+                    found |= reads(&child, ret);
+                    child
+                });
+                found
+            }
+        }
+    }
+    keys.iter().any(|key| reads(&key.expression, ret))
+}
+
 /// Whether `expr` has an `EXISTS`, `COUNT` or value subquery or a pattern
 /// comprehension, whose plan may read variables of the row that
 /// `collect_expression_variables` does not list, and reads the store
@@ -1500,6 +1529,12 @@ pub(crate) fn has_subquery(expr: &LogicalExpression) -> bool {
         } => has_subquery(initial) || has_subquery(list) || has_subquery(expression),
     }
 }
+
+/// What the generated name of a path starts with where a GQL `MATCH` gives a path
+/// the name `p` of a bound variable: a filter `p = _joined_path_0` above the
+/// match keeps the rows with the same path. The binder refuses a `p` that
+/// cannot hold a path.
+pub(crate) const JOINED_PATH: &str = "_joined_path_";
 
 /// Adds `more` to `bound`, with room for all of it first: a set that grows on
 /// the way allocates by the random order of `more`, and Work per Query counts
@@ -3310,6 +3345,10 @@ pub struct SortOp {
     pub keys: Vec<SortKey>,
     /// Input operator.
     pub input: Box<LogicalOperator>,
+    /// Whether the nodes and edges of the RETURN it sorts go on as references, for a query around
+    /// it, where a statement's own result gets their records. The planner sets it for the body of
+    /// a `CALL` or a `VALUE`.
+    pub passes_on: bool,
 }
 
 /// A sort key.
@@ -6018,6 +6057,7 @@ mod tests {
         let sort = LogicalOperator::Sort(SortOp {
             keys: vec![],
             input: Box::new(base()),
+            passes_on: false,
         });
         assert!(sort.has_mutations());
 
@@ -6548,6 +6588,7 @@ mod tests {
                 },
             ],
             input: leaf_empty(),
+            passes_on: false,
         });
         let s = sort.display_label();
         assert!(s.contains("a ASC"));
@@ -6975,6 +7016,7 @@ mod tests {
                 nulls: None,
             }],
             input: leaf_empty(),
+            passes_on: false,
         });
         assert!(sort.explain_tree().contains("age DESC"));
 

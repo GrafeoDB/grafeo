@@ -796,7 +796,7 @@ impl super::Planner {
         let (mut tests, mut rest): (Vec<_>, Vec<_>) =
             conjuncts.into_iter().partition(|&conjunct| {
                 Self::extract_exists_from_expr(conjunct)
-                    .is_some_and(|(subplan, _)| !reads_outer_values(subplan))
+                    .is_some_and(|(subplan, _)| !reads_outer_values(subplan, outer))
             });
         if rest.is_empty()
             && !alone
@@ -898,10 +898,20 @@ impl super::Planner {
             let closed =
                 (!names_each_once(subquery)).then(|| close_cycles(subquery.clone(), &columns).0);
             let subquery = closed.as_ref().unwrap_or(subquery);
+            // A path the body names is its own, also when the row has one of that name.
+            let mut own = Vec::new();
+            crate::query::optimizer::named_paths(subquery, &mut own);
+            let columns_of = |path: &String| crate::query::optimizer::path_columns(path);
+            own.extend(own.iter().flat_map(columns_of).collect::<Vec<_>>());
             let (subquery, subquery_columns) =
                 self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
-            let (probe_keys, build_keys) =
-                common::find_shared_join_keys(&columns, &subquery_columns);
+            let (probe_keys, build_keys): (Vec<_>, Vec<_>) = {
+                let (probe, build) = common::find_shared_join_keys(&columns, &subquery_columns);
+                let shared = probe.into_iter().zip(build);
+                shared
+                    .filter(|&(_, at)| !own.contains(&subquery_columns[at]))
+                    .unzip()
+            };
             let join_type = if negated {
                 PhysicalJoinType::Anti
             } else {

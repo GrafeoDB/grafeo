@@ -83,6 +83,8 @@ use super::residency::Missing;
 use super::{
     Inner, NodeGroup, PENDING, READ_RELOADS, ROWS_PER_GROUP, Read, RowGroupStore, Touched,
 };
+use crate::execution::operators::value_utils::holds_vector;
+use crate::graph::property_filter::is_other_form;
 
 /// The property index on one label of a key.
 #[derive(Debug)]
@@ -921,9 +923,10 @@ impl Inner {
             .is_some_and(|index| index.candidates_within(value, limit))
     }
 
-    /// The nodes `read` sees whose `property` is `value`, through the index
-    /// on the key: the candidates the index holds for the value, each read
-    /// again at the view. `None` without an index on the key.
+    /// The nodes `read` sees whose `property` is `value` in either form, with
+    /// lists or with the vectors they equal, through the index on the key: the
+    /// candidates the index holds for each, read again at the view. `None`
+    /// without an index on the key.
     pub(super) fn indexed_equal_at(
         &self,
         property: &str,
@@ -933,14 +936,28 @@ impl Inner {
         let Some(index) = self.indexes.serving(&[], property) else {
             return Ok(None);
         };
-        let wanted = HashableValue::new(value.clone());
-        let mut found = index.nodes(&wanted);
+        let mut wanted = vec![HashableValue::new(value.clone())];
+        if index.held_vector() {
+            wanted.extend(value.stored_with_vectors().map(HashableValue::new));
+        }
+        let mut found: Vec<NodeId> = wanted.iter().flat_map(|value| index.nodes(value)).collect();
+        let has_vector = holds_vector(value);
+        // A list in a list or a map has more forms than one: any of its lists may be a vector.
+        let nested = || value.list_as_vector().is_none() && value.lists_as_vectors().is_some();
+        if has_vector || index.held_vector() && nested() {
+            found.extend(index.nodes_maybe_equal(value));
+        }
         retain_found(&mut found, |id| {
             Ok(self
                 .node_value_at(id.as_u64(), property, read)?
-                .is_some_and(|seen| same(&seen, &wanted)))
+                .is_some_and(|seen| {
+                    wanted.iter().any(|value| same(&seen, value))
+                        || is_other_form(&seen, value, has_vector)
+                }))
         })?;
         found.sort_unstable();
+        // A node may be filed under two of them, in two versions.
+        found.dedup();
         Ok(Some(found))
     }
 

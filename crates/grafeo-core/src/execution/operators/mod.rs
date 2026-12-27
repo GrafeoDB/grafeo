@@ -127,7 +127,9 @@ pub use node_seek::{
 };
 pub use parameter_scan::{ParameterScanOperator, ParameterState};
 pub use path_expansions::{DEFAULT_PATH_EXPANSION_LIMIT, PathExpansions};
-pub use project::{EntityValue, ProjectExpr, ProjectOperator, SortedProjectPushOperator};
+pub use project::{
+    EntityValue, ProjectExpr, ProjectOperator, SortedProjectPushOperator, record_of,
+};
 pub use push::{
     AggregatePushOperator, DistinctMaterializingOperator, DistinctPushOperator, FilterPushOperator,
     LimitPushOperator, ProjectPushOperator, SkipLimitPushOperator, SkipPushOperator,

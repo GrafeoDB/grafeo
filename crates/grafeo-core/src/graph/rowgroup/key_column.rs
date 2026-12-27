@@ -1060,7 +1060,7 @@ impl Inner {
         // kind than the keys' fails the read, as the scan's `=` would meet it. A column of the
         // keys' one kind has such a value only in a chain.
         if let Some(kind_scope) = kind_scope {
-            let keys = targets.kinds();
+            let keys = targets.kinds().comparable();
             let of_their_kind = targets.column_is_of_their_kind(&column, &span)?;
             let mut met = None;
             words_to_read(
@@ -1094,7 +1094,7 @@ impl Inner {
                         };
                         if let Some(value) = value
                             && !value.is_null()
-                            && ValueKinds::of(&value) != keys
+                            && ValueKinds::of(&value).comparable() != keys
                         {
                             met = Some(value);
                             return;

@@ -161,6 +161,31 @@ use crate::transaction::TransactionManager;
 /// What the column name of an anonymous edge starts with; a number follows.
 const ANONYMOUS_EDGE: &str = "_anon_edge_";
 
+/// The operators under `root` that give a statement its result: the sides of
+/// its set operations, which are compared as they are returned, or `root`
+/// itself without one.
+fn results_of(root: &LogicalOperator) -> Vec<&LogicalOperator> {
+    fn sides<'a>(
+        left: &'a LogicalOperator,
+        right: &'a LogicalOperator,
+    ) -> Vec<&'a LogicalOperator> {
+        [left, right].into_iter().flat_map(results_of).collect()
+    }
+    match root {
+        LogicalOperator::Union(union) => union.inputs.iter().flat_map(results_of).collect(),
+        LogicalOperator::Except(except) => sides(&except.left, &except.right),
+        LogicalOperator::Intersect(intersect) => sides(&intersect.left, &intersect.right),
+        LogicalOperator::Otherwise(otherwise) => sides(&otherwise.left, &otherwise.right),
+        // The DISTINCT of a UNION
+        LogicalOperator::Distinct(distinct)
+            if matches!(distinct.input.as_ref(), LogicalOperator::Union(_)) =>
+        {
+            results_of(&distinct.input)
+        }
+        root => vec![root],
+    }
+}
+
 /// The names the plan under `root` binds that a column name made up for an anonymous edge could
 /// be. The planner reads them for every statement it plans, so no other name is copied.
 fn edge_names_of(root: &LogicalOperator) -> GrafeoSet<String> {
@@ -248,6 +273,9 @@ pub struct Planner {
     /// binds, which an anonymous edge's column name skips (a user variable
     /// `_anon_edge_0` stays the user's).
     pub(super) taken_edge_names: std::cell::RefCell<GrafeoSet<String>>,
+    /// The addresses of the operators that give the statement its result (see
+    /// [`results_of`]). Empty for a body that passes its nodes on.
+    results: std::cell::RefCell<Vec<usize>>,
     /// Edge conditions a filter hands to the variable-length expand that
     /// binds their path, to check during its search (see
     /// `plan_filter_into_variable_length_expand`).
@@ -406,6 +434,7 @@ impl Planner {
             viewing_epoch: epoch,
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
+            results: std::cell::RefCell::new(Vec::new()),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -490,6 +519,7 @@ impl Planner {
             viewing_epoch,
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
+            results: std::cell::RefCell::new(Vec::new()),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -1076,7 +1106,7 @@ impl Planner {
             if index > 0 {
                 self.set_column_kinds(before.clone());
             }
-            let (operator, columns) = self.plan_operator(branch)?;
+            let (operator, columns) = self.with_records(branch, self.plan_operator(branch)?);
             held.push(
                 columns
                     .iter()
@@ -1175,6 +1205,14 @@ impl Planner {
         *self.taken_edge_names.borrow_mut() = edge_names_of(&logical_plan.root);
     }
 
+    /// Records which operators of `logical_plan` give the statement its result.
+    fn take_results(&self, logical_plan: &LogicalPlan) {
+        *self.results.borrow_mut() = results_of(&logical_plan.root)
+            .into_iter()
+            .map(|op| std::ptr::from_ref(op).addr())
+            .collect();
+    }
+
     /// Plans a logical plan into a physical operator.
     ///
     /// # Errors
@@ -1182,6 +1220,15 @@ impl Planner {
     /// Returns an error if the logical plan contains unsupported operators
     /// or invalid expressions.
     pub fn plan(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
+        self.take_results(logical_plan);
+        let PhysicalPlan { operator, columns } = self.plan_columns(logical_plan)?;
+        let (operator, columns) = self.with_records(&logical_plan.root, (operator, columns));
+        Ok(PhysicalPlan { operator, columns })
+    }
+
+    /// [`plan`](Self::plan) of a statement or a stored procedure's body whose
+    /// columns pass its nodes and edges on, as references.
+    pub(crate) fn plan_columns(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
         let _span = grafeo_debug_span!("grafeo::query::plan");
         grafeo_common::work::count(grafeo_common::work::Work::PlanBuilt, 1);
         self.check_statement_scope();
@@ -1218,6 +1265,7 @@ impl Planner {
         warnings.raise_all(logical_plan.warnings);
         let _warnings = grafeo_core::execution::warnings::enter(warnings);
         self.take_edge_names(logical_plan);
+        self.take_results(logical_plan);
         self.no_rows_first.set(logical_plan.no_rows_first);
         self.find_reachability_expands(&logical_plan.root);
 
@@ -1227,7 +1275,55 @@ impl Planner {
         let (operator, columns) = result?;
         let entries = self.profile_entries.borrow_mut().drain(..).collect();
 
+        let (operator, columns) = self.with_records(&logical_plan.root, (operator, columns));
         Ok((PhysicalPlan { operator, columns }, entries))
+    }
+
+    /// `planned`, the plan of `op`, with records for the nodes and edges a stored
+    /// procedure passes on where `op` gives a statement its result (see
+    /// [`results_of`]) and no RETURN makes them: `CALL mine()`, or a `YIELD`
+    /// that ends the statement.
+    fn with_records(
+        &self,
+        op: &LogicalOperator,
+        planned: (Box<dyn Operator>, Vec<String>),
+    ) -> (Box<dyn Operator>, Vec<String>) {
+        fn ends_in_a_call(op: &LogicalOperator) -> bool {
+            match op {
+                LogicalOperator::CallProcedure(_) => true,
+                LogicalOperator::Return(_) => false,
+                op => op.children().into_iter().any(ends_in_a_call),
+            }
+        }
+        let address = std::ptr::from_ref(op).addr();
+        if !self.references.get()
+            || !self.results.borrow().contains(&address)
+            || !ends_in_a_call(op)
+        {
+            return planned;
+        }
+        let (operator, columns) = planned;
+        for column in &columns {
+            self.set_column_entity(column, None);
+        }
+        let operator = ProjectOperator::with_store(
+            operator,
+            (0..columns.len()).map(ProjectExpr::Column).collect(),
+            vec![LogicalType::Any; columns.len()],
+            Arc::clone(&self.store) as Arc<dyn GraphStore>,
+            self.read_view(),
+        )
+        .resolving_references();
+        (Box::new(operator), columns)
+    }
+
+    /// `value` as its record when it is a node or an edge itself.
+    #[cfg(stored_procedures)]
+    pub(crate) fn record_of(
+        &self,
+        value: Value,
+    ) -> std::result::Result<Value, grafeo_core::execution::operators::OperatorError> {
+        grafeo_core::execution::operators::record_of(self.store.as_ref(), self.read_view(), value)
     }
 
     /// Finds the variable-length expands of `root` that run as a
@@ -2343,6 +2439,7 @@ mod tests {
                     })),
                     pushdown_hint: None,
                 })),
+                passes_on: false,
             })),
         }));
 
@@ -2453,6 +2550,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
+                passes_on: false,
             })),
         }));
 
@@ -2483,6 +2581,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
+                passes_on: false,
             })),
         }));
 
@@ -3340,6 +3439,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
+                passes_on: false,
             })),
         }));
 

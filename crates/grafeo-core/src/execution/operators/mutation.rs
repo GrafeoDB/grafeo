@@ -16,6 +16,7 @@ use super::{GraphWriter, IdKind, Operator, OperatorError, OperatorResult, Sessio
 use crate::execution::chunk::{DataChunk, DataChunkBuilder, copied_column_types};
 use crate::execution::vector::{DEFAULT_VECTOR_CAPACITY, ValueVector};
 use crate::graph::GraphStore;
+use crate::graph::lpg::Node;
 
 /// Trait for validating schema constraints during mutation operations.
 ///
@@ -49,22 +50,27 @@ pub trait ConstraintValidator: Send + Sync {
         properties: &[(String, Value)],
     ) -> Result<(), OperatorError>;
 
-    /// Checks UNIQUE constraint for a node property value.
+    /// Checks UNIQUE constraint for a node property value. `node` is the node
+    /// itself, if it exists already, which the check leaves out: it may have
+    /// the value in another form (`1` and `1.0`).
     ///
     /// # Errors
     ///
-    /// Returns `Err` if a node with the same label already has this value.
+    /// Returns `Err` if another node with the same label already has this value.
     fn check_unique_node_property(
         &self,
         labels: &[String],
         key: &str,
         value: &Value,
+        node: Option<NodeId>,
     ) -> Result<(), OperatorError>;
 
     /// Checks the UNIQUE and NODE KEY constraints on several properties,
     /// which hold for the combination of values, against the full set of
     /// properties a node gets. `node` is the node itself, which the check
-    /// leaves out. ([`check_unique_node_property`](Self::check_unique_node_property)
+    /// leaves out, and `before` the node as a SET finds it: a combination the
+    /// SET does not change needs no check.
+    /// ([`check_unique_node_property`](Self::check_unique_node_property)
     /// covers constraints on one property.)
     ///
     /// # Errors
@@ -76,8 +82,9 @@ pub trait ConstraintValidator: Send + Sync {
         labels: &[String],
         properties: &[(String, Value)],
         node: Option<NodeId>,
+        before: Option<&Node>,
     ) -> Result<(), OperatorError> {
-        let _ = (labels, properties, node);
+        let _ = (labels, properties, node, before);
         Ok(())
     }
 
@@ -1022,12 +1029,12 @@ impl Operator for CreateOperator {
                         | CreateStep::Edge { properties, .. } => properties,
                     };
                     for row in 0..rows.len() {
-                        resolved.push(expressions.resolve_row(
-                            properties,
-                            &out,
-                            row,
-                            &self.writer,
-                        )?);
+                        let mut values =
+                            expressions.resolve_row(properties, &out, row, &self.writer)?;
+                        if let CreateStep::Node { labels, .. } = step {
+                            self.writer.store_lists_as_vectors(labels, &mut values);
+                        }
+                        resolved.push(values);
                     }
                 }
                 for row in 0..rows.len() {
@@ -2318,6 +2325,7 @@ mod tests {
                 _labels: &[String],
                 _key: &str,
                 _value: &Value,
+                _: Option<NodeId>,
             ) -> Result<(), OperatorError> {
                 Ok(())
             }
@@ -2577,6 +2585,7 @@ mod tests {
             _labels: &[String],
             _key: &str,
             _value: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), OperatorError> {
             Ok(())
         }

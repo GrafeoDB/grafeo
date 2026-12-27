@@ -1092,6 +1092,75 @@ pub(super) fn different_edges(patterns: &[&ast::Pattern]) -> Result<Option<Logic
     ))
 }
 
+/// Refuses a name that two parts of `match_clause` give a path, each to its
+/// own (`p = (a)-->(b)`) or to a parenthesized one in it (`(p = (a)-->(b))`): a
+/// graph pattern declares a path variable once (ISO/IEC 39075:2024 16.4 SR 4).
+/// The sides of a union are one part, and may share it.
+pub(super) fn check_path_names(match_clause: &ast::MatchClause) -> Result<()> {
+    let [_, _, ..] = match_clause.patterns.as_slice() else {
+        return Ok(());
+    };
+    let mut given: HashSet<String> = HashSet::new();
+    for part in &match_clause.patterns {
+        let names = path_names(part);
+        if let Some(name) = names.iter().find(|name| given.contains(*name)) {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "Variable '{name}' names two paths of one MATCH: give each path a name of \
+                     its own"
+                ),
+            )));
+        }
+        given.extend(names);
+    }
+    Ok(())
+}
+
+/// Refuses a parenthesized path of `match_clause` with the name of a variable
+/// that the rows before it have (`bound`, called only when there is such a
+/// path; `None` when they are not known here): the standard joins a later
+/// MATCH on the path of a whole part alone (ISO/IEC 39075:2024 16.3 SR 7).
+pub(super) fn check_subpath_names(
+    match_clause: &ast::MatchClause,
+    bound: impl FnOnce() -> Option<HashSet<String>>,
+) -> Result<()> {
+    let mut names = Vec::new();
+    for part in &match_clause.patterns {
+        add_subpath_names(&part.pattern, &mut names);
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let bound = bound().unwrap_or_default();
+    match names.iter().find(|name| bound.contains(*name)) {
+        None => Ok(()),
+        Some(name) => Err(Error::from(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!(
+                "Variable '{name}' is already bound, so a parenthesized path cannot have its \
+                 name: give the path another name"
+            ),
+        ))),
+    }
+}
+
+/// The names `part` gives a path: its own, and those of the parenthesized ones.
+pub(super) fn path_names(part: &ast::AliasedPattern) -> Vec<String> {
+    let mut names: Vec<String> = part.alias.iter().cloned().collect();
+    add_subpath_names(&part.pattern, &mut names);
+    names
+}
+
+/// Adds the names of the parenthesized paths in `pattern` to `names`.
+fn add_subpath_names(pattern: &ast::Pattern, names: &mut Vec<String>) {
+    GqlTranslator::each_pattern_variable(pattern, &mut |name, kind| {
+        if kind.is_none() {
+            names.push(name.clone());
+        }
+    });
+}
+
 /// Refuses a path pattern of `match_clause` that can match without end: a
 /// quantifier without an upper bound (`*`, `+`, `{m,}`, `-[*]->`) must be in
 /// the scope of a selector (ANY, ANY k, ANY SHORTEST, ALL SHORTEST,

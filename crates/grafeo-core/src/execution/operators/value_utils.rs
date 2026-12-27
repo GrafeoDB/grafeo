@@ -129,11 +129,16 @@ pub fn compare_values_total(a: &Value, b: &Value) -> Ordering {
 
 /// Whether `a` and `b` are of two kinds, which `=` keeps apart and `<` orders by each
 /// language's rule: numbers are one kind, and a zoned and a local datetime or time are one too,
-/// compared as the statement's temporal mode reads them. A null is of no kind. A node and the
-/// integer its id is are of two kinds.
+/// compared as the statement's temporal mode reads them. A list and a vector are not two kinds
+/// either: a vector equals the list of its numbers (see [`values_equal`]). A null is of no kind. A
+/// node and the integer its id is are of two kinds.
 #[must_use]
 pub fn of_two_kinds(a: &Value, b: &Value) -> bool {
-    matches!((kind_of(a), kind_of(b)), (Some(a), Some(b)) if a != b)
+    let sequence = |kind: u8| matches!(kind, LIST_RANK | VECTOR_RANK);
+    matches!(
+        (kind_of(a), kind_of(b)),
+        (Some(a), Some(b)) if a != b && !(sequence(a) && sequence(b))
+    )
 }
 
 /// The kind of `value` that `=` keeps apart from the others (see [`of_two_kinds`]): its type's
@@ -159,6 +164,8 @@ impl ValueKinds {
     pub const NUMBERS: Self = Self(1 << NUMBER_RANK);
     /// Strings.
     pub const STRINGS: Self = Self(1 << STRING_RANK);
+    /// Lists.
+    pub const LISTS: Self = Self(1 << LIST_RANK);
 
     /// The kind of `value`; no kind for a null.
     #[must_use]
@@ -176,6 +183,18 @@ impl ValueKinds {
     #[must_use]
     pub const fn is_one(self) -> bool {
         self.0.is_power_of_two()
+    }
+
+    /// Its kinds, and those `=` compares with them (see [`of_two_kinds`]): with lists, vectors, and
+    /// the other way round. A column keeps the two apart, for `<` does not order them.
+    #[must_use]
+    pub const fn comparable(self) -> Self {
+        const SEQUENCES: u32 = 1 << LIST_RANK | 1 << VECTOR_RANK;
+        if self.0 & SEQUENCES == 0 {
+            self
+        } else {
+            Self(self.0 | SEQUENCES)
+        }
     }
 
     /// Whether it holds no kind but those of `other`.
@@ -531,6 +550,18 @@ pub fn holds_nan(value: &Value) -> bool {
     }
 }
 
+/// Whether `value` is a vector or holds one at any depth: `=` may then find it equal to a value
+/// with a list of numbers in its place (see [`values_equal`]).
+#[must_use]
+pub fn holds_vector(value: &Value) -> bool {
+    match value {
+        Value::Vector(_) => true,
+        Value::List(items) => items.iter().any(holds_vector),
+        Value::Map(map) => map.values().any(holds_vector),
+        _ => false,
+    }
+}
+
 /// Whether two values are equal with nulls not distinct, at the top and
 /// inside a list or map: the leaf of [`equals`], which decides Unknown above
 /// it, with `temporal` as there.
@@ -539,7 +570,9 @@ pub fn holds_nan(value: &Value) -> bool {
 /// different kinds are never equal (ISO/IEC 39075 19.3, and openCypher): a
 /// string is not the number it spells (`'5' = 5` is false). Two strings, and
 /// the other values, compare as themselves; lists, maps and paths element by
-/// element.
+/// element. A list of numbers equals the vector it would be stored as (see
+/// [`Value::list_as_vector`]), so an embedding is found by the list it was
+/// written from.
 ///
 /// `MaybeEqual`'s probes (`graph/rowgroup/index/property.rs`), the values an
 /// index or a column read may find equal, restate these rules without building
@@ -562,6 +595,13 @@ pub fn values_equal(left: &Value, right: &Value, temporal: TemporalComparison) -
         }
         (Value::List(a), Value::List(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| equal(x, y))
+        }
+        (Value::List(list), Value::Vector(vector)) | (Value::Vector(vector), Value::List(list)) => {
+            list.len() == vector.len()
+                && list
+                    .iter()
+                    .zip(vector.iter())
+                    .all(|(item, component)| item.as_vector_component() == Some(*component))
         }
         (Value::Map(a), Value::Map(b)) => {
             a.len() == b.len()
@@ -1043,7 +1083,8 @@ mod tests {
     }
 
     /// Each type has a kind of its own, which `=` keeps apart from the others and `<` orders in
-    /// GQL; only a zoned and a local datetime, and a zoned and a local time, are one.
+    /// GQL; only a zoned and a local datetime, a zoned and a local time, and a list and a vector,
+    /// are one.
     #[test]
     fn every_two_types_are_two_kinds() {
         let values = one_of_each_type();
@@ -1053,6 +1094,8 @@ mod tests {
                 (Value::ZonedDatetime(_), Value::Timestamp(_))
                     | (Value::Timestamp(_), Value::ZonedDatetime(_))
                     | (Value::Time(_), Value::Time(_))
+                    | (Value::List(_), Value::Vector(_))
+                    | (Value::Vector(_), Value::List(_))
             )
         };
         for (i, a) in values.iter().enumerate() {

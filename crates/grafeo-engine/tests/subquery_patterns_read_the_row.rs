@@ -180,6 +180,176 @@ fn a_subquery_keeps_the_rows_its_pattern_matches_as_a_second_match() {
     }
 }
 
+/// A repeated part of several edges gives its own names to what follows it in the body, and
+/// the row's stay known there: held against the same edges written out. They were null, so a
+/// `DELETE` with a `NOT EXISTS` took every node.
+#[test]
+fn a_repeated_part_in_a_body_keeps_the_row_around_it() {
+    let path = || {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(
+            "INSERT (:N:P {k: 1, v: 1})-[:F]->(:N {k: 2, v: 2})-[:F]->(:N:P {k: 3, v: 3}) \
+             -[:F]->(:N {k: 4})-[:F]->(:N:P {k: 5, v: 5})-[:F]->(:N {k: 6, v: 6})",
+        )
+        .unwrap();
+        db
+    };
+    let two = "()-[:F]->()-[:F]->()";
+    let patterns = [
+        (format!("(s)({two}){{1}}(t)"), "(s)-[:F]->()-[:F]->(t)"),
+        (
+            "(s)((x)-[:F]->(y)-[:F]->(z)){2}(t)".to_string(),
+            "(s)-[:F]->()-[:F]->()-[:F]->()-[:F]->(t)",
+        ),
+        (format!("({two}){{1}}"), two),
+        (format!("(n)({two}){{1}}(t)"), "(n)-[:F]->()-[:F]->(t)"),
+        (format!("(s)({two}){{1}}(n)"), "(s)-[:F]->()-[:F]->(n)"),
+        (
+            "(s)(()-[:F]->()){2}(t)".to_string(),
+            "(s)-[:F]->()-[:F]->(t)",
+        ),
+    ];
+    let conditions = [
+        ("MATCH (n:N)", " WHERE n.v < 3"),
+        ("MATCH (n:N)", " WHERE n.v IS NULL"),
+        ("MATCH (n:N)", " WHERE n IS LABELED P"),
+        ("MATCH (n:N)", " WHERE n.v = 1 OR n.k = 4"),
+        ("MATCH (n:N)", " WHERE s.k < n.k"),
+        ("MATCH (n:N)", " WHERE t.k > n.k AND n.v > 1"),
+        ("MATCH (n:N)", " MATCH (n)-[:F]->(q)"),
+        ("MATCH (n:N)", " MATCH (n)-[:F]->(q) WHERE q.k = t.k"),
+        ("FOR j IN [2, 4] MATCH (n:N)", " WHERE n.k < j"),
+        ("MATCH (n:N) LET j = n.k + 1", " WHERE s.k = j"),
+        ("MATCH (n:N), (m:N)", " WHERE t.k = m.k AND n.v > 3"),
+    ];
+    let places = [
+        "FILTER EXISTS { @ } RETURN n.k AS k",
+        "FILTER NOT EXISTS { @ } RETURN n.k AS k",
+        "FILTER COUNT { @ } > 0 RETURN n.k AS k",
+        "RETURN n.k AS k, EXISTS { @ } AS e, COUNT { @ } AS c",
+        "RETURN n.k AS k, VALUE { @ RETURN count(*) } AS c",
+        "RETURN n.k AS k, VALUE { @ RETURN n.k + 1 LIMIT 1 } AS c",
+        "FILTER EXISTS { @ } DETACH DELETE n",
+        "FILTER NOT EXISTS { @ } DETACH DELETE n",
+    ];
+    let mut wrong = Vec::new();
+    for (repeated, written_out) in &patterns {
+        let has = |name: &str| written_out.contains(&format!("({name})"));
+        for (outer, condition) in conditions.iter().filter(|(_, condition)| {
+            ["s", "t"]
+                .iter()
+                .all(|n| has(n) || !condition.contains(&format!("{n}.k")))
+        }) {
+            for place in places {
+                let query = |pattern: &str| {
+                    let body = format!("MATCH {pattern}{condition}");
+                    format!("{outer} {}", place.replace('@', &body))
+                };
+                let of = |query: &str| {
+                    let db = path();
+                    let found = rows(&db, "gql", query);
+                    (found, rows(&db, "gql", "MATCH (n) RETURN n.k AS k"))
+                };
+                let (found, expected) = (of(&query(repeated)), of(&query(written_out)));
+                if found != expected {
+                    wrong.push(format!(
+                        "`{}`: {found:?}, not {expected:?}",
+                        query(repeated)
+                    ));
+                }
+            }
+        }
+        // The same in the condition of an OPTIONAL MATCH
+        if has("t") {
+            let optional = |pattern: &str| {
+                format!(
+                    "MATCH (n:N) OPTIONAL MATCH {pattern} \
+                     WHERE EXISTS {{ MATCH (t)-[:F]->(q) WHERE q.k > n.k + 3 }} \
+                     RETURN n.k AS n, t.k AS t"
+                )
+            };
+            let query = optional(repeated);
+            let db = path();
+            let (found, expected) = (
+                rows(&db, "gql", &query),
+                rows(&db, "gql", &optional(written_out)),
+            );
+            if found != expected {
+                wrong.push(format!("`{query}`: {found:?}, not {expected:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same with a range: the rows of every length together. With no repetition the first
+/// node is the last one, which is the row's.
+#[test]
+fn a_repeated_part_with_a_range_in_a_body_keeps_the_row_around_it() {
+    let path = || {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(
+            "INSERT (:N {k: 1})-[:F]->(:N {k: 2})-[:F]->(:N {k: 3})-[:F]->(:N {k: 4}) \
+             -[:F]->(:N {k: 5})-[:F]->(:N {k: 6})",
+        )
+        .unwrap();
+        db
+    };
+    // Each range, and its two lengths written out
+    let ranges = [
+        (
+            "(s)(()-[:F]->()-[:F]->()){1,2}(t)",
+            [
+                "(s)-[:F]->()-[:F]->(t) WHERE ",
+                "(s)-[:F]->()-[:F]->()-[:F]->()-[:F]->(t) WHERE ",
+            ],
+            [
+                "n.k < 3",
+                "s.k > 1 AND s.k < n.k",
+                "t.k = n.k + 1",
+                "t.k > 4 AND n.k > 1",
+            ],
+        ),
+        (
+            "(s)(()-[:F]->()-[:F]->()){0,1}(n)",
+            ["(s) WHERE s.k = n.k AND ", "(s)-[:F]->()-[:F]->(n) WHERE "],
+            ["n.k < 3", "s.k < n.k", "s.k = n.k AND n.k > 2", "s.k = 2"],
+        ),
+    ];
+    for (range, lengths, conditions) in ranges {
+        for condition in conditions {
+            let body = format!("{{ MATCH {range} WHERE {condition} }}");
+            let [one, two] = lengths.map(|length| format!("{{ MATCH {length}{condition} }}"));
+            let pairs = [
+                (
+                    format!("MATCH (n:N) RETURN n.k AS k, COUNT {body} AS c"),
+                    format!("MATCH (n:N) RETURN n.k AS k, COUNT {one} + COUNT {two} AS c"),
+                ),
+                (
+                    format!("MATCH (n:N) FILTER EXISTS {body} RETURN n.k AS k"),
+                    format!("MATCH (n:N) FILTER EXISTS {one} OR EXISTS {two} RETURN n.k AS k"),
+                ),
+                (
+                    format!("MATCH (n:N) FILTER NOT EXISTS {body} DETACH DELETE n"),
+                    format!(
+                        "MATCH (n:N) FILTER NOT EXISTS {one} AND NOT EXISTS {two} DETACH DELETE n"
+                    ),
+                ),
+            ];
+            for (query, written_out) in &pairs {
+                let of = |query: &str| {
+                    let db = path();
+                    let found = rows(&db, "gql", query);
+                    (found, rows(&db, "gql", "MATCH (n) RETURN n.k AS k"))
+                };
+                let expected = of(written_out);
+                assert!((1..=6).contains(&expected.1.len()), "`{written_out}`");
+                assert_eq!(of(query), expected, "`{query}`");
+            }
+        }
+    }
+}
+
 /// The only condition of the query, wherever it stands: a plan without one skips the step that
 /// moves conditions.
 #[test]
@@ -1141,10 +1311,6 @@ fn a_subquery_in_a_pattern_names_the_elements_of_the_whole_match() {
                 " } RETURN i.k AS i".to_string(),
             ),
         ] {
-            // A body that goes on from the row's node cannot start with a union
-            if before.contains("COUNT {") && plain.starts_with("((") {
-                continue;
-            }
             let query = format!("{before}{placed}{after}");
             let apart = format!("{before}{plain} WHERE {condition}{after}");
             for language in LANGUAGES {

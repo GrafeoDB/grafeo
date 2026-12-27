@@ -345,6 +345,12 @@ fn a_name_the_statement_does_not_give_is_an_error_in_a_subquery() {
             "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person) WHERE any(x IN [40] WHERE x = zzz.age) } RETURN p.name AS n",
             "zzz",
         ),
+        // Read only by a subquery in a list expression of the body
+        (
+            "gql cypher",
+            "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person) WHERE any(x IN [40] WHERE EXISTS { MATCH (c:Person) WHERE c.age = zzz.age }) } DETACH DELETE p",
+            "zzz",
+        ),
     ] {
         for language in languages.split(' ') {
             let error = outcome(language, query).expect_err(query);
@@ -386,6 +392,27 @@ fn a_subquery_in_the_where_of_a_pattern_comprehension_reads_its_pattern() {
             (text("Mia"), vec![]),
         ]
     );
+}
+
+/// The variable of a list expression is no unknown name in a subquery of its body.
+#[test]
+fn a_list_variable_is_known_in_a_subquery_of_the_list_expression() {
+    let query = "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person) \
+                 WHERE any(x IN [40] WHERE EXISTS { MATCH (c:Person) WHERE c.age = x }) } \
+                 RETURN p.name AS n ORDER BY n";
+    for language in ["gql", "cypher"] {
+        match outcome(language, query) {
+            Ok(rows) => {
+                let want = ["Alix", "Gus", "Mia"].map(|name| vec![Value::from(name)]);
+                assert_eq!(rows, want, "{language}");
+            }
+            // A subquery in a list expression has no plan yet
+            Err(error) => assert!(
+                error.contains("an EXISTS or COUNT subquery is supported here only when"),
+                "{language}: {error}"
+            ),
+        }
+    }
 }
 
 /// The error names the variable that was meant, and nothing is deleted.

@@ -4,8 +4,9 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    CallImports, EdgeOccurrence, GeneratedNames, add_write_clause, build_left_join_with_predicates,
-    call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
+    CallImports, EdgeOccurrence, GeneratedNames, SubqueryKeys, add_write_clause,
+    branch_columns_differ, branch_output_columns, build_left_join_with_predicates, call_imports,
+    check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, condition_reads, different_edges,
     edges_to_compare, expand_subquery_return_star, has_all_labels, is_aggregate_function,
     is_binary_set_function, no_result, optional_join, push_set_property, with_imports,
@@ -158,7 +159,8 @@ struct SortScope {
 /// The column of a projection item and the text an ORDER BY key that repeats
 /// the item's expression has (the aggregate's own name for an aggregate).
 struct ProjectedColumn {
-    text: String,
+    /// What tells its expression from another one.
+    identity: String,
     name: String,
     /// Whether the item has an alias, which names its column.
     aliased: bool,
@@ -264,8 +266,12 @@ impl CypherTranslator {
     fn translate_query(&self, query: &ast::Query) -> Result<LogicalPlan> {
         // As in Neo4j, the rows of a CALL subquery that returns some are not
         // the result of a query: a RETURN after it says what is.
-        if let Some(ast::Clause::CallSubquery { query: inner, .. }) = query.clauses.last()
-            && returns_rows(inner)
+        if let Some(ast::Clause::CallSubquery {
+            query: inner,
+            unions,
+            ..
+        }) = query.clauses.last()
+            && std::iter::once(inner).chain(unions).any(returns_rows)
         {
             return Err(Error::from(QueryError::new(
                 QueryErrorKind::Semantic,
@@ -521,9 +527,37 @@ impl CypherTranslator {
         if shared_variables.iter().any(|name| name == "*") {
             shared_variables = vec!["*".to_string()];
         }
+        let sides = || std::iter::once(inner).chain(unions);
+        let returning = sides().position(returns_rows);
         let subplan = if parts.len() == 1 {
             parts.remove(0)
         } else {
+            // openCypher wants a RETURN on every side or on none: the variables
+            // of a side without one are not its columns. Those of a side that is
+            // the call of a procedure alone are
+            if let Some(returning) = returning
+                && let Some((bare, side)) = sides()
+                    .enumerate()
+                    .find(|(at, side)| !returns_rows(side) && !is_a_procedure_call(&parts[*at]))
+            {
+                if ends_in_a_procedure(side) {
+                    return Err(Error::from(QueryError::new(
+                        QueryErrorKind::Semantic,
+                        concat!(
+                            "All UNION branches must return the same columns: a branch that ends ",
+                            "in a procedure call after another clause, or with imported ",
+                            "variables, needs a RETURN after its YIELD"
+                        ),
+                    )));
+                }
+                let named = branch_output_columns(&parts[returning])
+                    .unwrap_or_else(|| vec![Some("*".to_string())]);
+                return Err(if returning < bare {
+                    branch_columns_differ("UNION", &named, &[])
+                } else {
+                    branch_columns_differ("UNION", &[], &named)
+                });
+            }
             check_branch_columns("UNION", &parts)?;
             let union = LogicalOperator::Union(UnionOp { inputs: parts });
             if union_all {
@@ -534,14 +568,14 @@ impl CypherTranslator {
         };
 
         // A CALL that comes first runs once, on one empty row. A body
-        // without a final RETURN (a unit subquery) runs for its writes and
-        // passes each row on once, as it came in (openCypher).
+        // without a final RETURN on any side (a unit subquery) runs for its
+        // writes and passes each row on once, as it came in (openCypher).
         Ok(LogicalOperator::Apply(ApplyOp {
             input: Box::new(input.unwrap_or(LogicalOperator::Empty)),
             subplan: Box::new(subplan),
             shared_variables,
             optional: false,
-            unit: !returns_rows(inner),
+            unit: returning.is_none(),
         }))
     }
 
@@ -958,6 +992,7 @@ impl CypherTranslator {
         match_clause: &ast::MatchClause,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
+        self.check_match_paths("MATCH", &match_clause.patterns, input.as_ref())?;
         self.translate_comma_patterns(&match_clause.patterns, input)
     }
 
@@ -969,6 +1004,7 @@ impl CypherTranslator {
         // OPTIONAL MATCH uses LEFT JOIN semantics; one that comes first
         // joins one empty row, so no match is one row of nulls.
         let input = input.unwrap_or(LogicalOperator::Empty);
+        self.check_match_paths("OPTIONAL MATCH", &match_clause.patterns, Some(&input))?;
 
         // Build the right side with proper shared variable joins
         let right = self.translate_comma_patterns(&match_clause.patterns, None)?;
@@ -1664,17 +1700,24 @@ impl CypherTranslator {
         };
 
         let mut plan = if has_aggregates {
-            let (mut aggregates, mut group_by, mut post_return) =
-                self.extract_aggregates_and_groups_from_items(items)?;
+            let mut subqueries = SubqueryKeys::new(&self.names);
+            let (mut aggregates, group_by, mut post_return) =
+                self.extract_aggregates_and_groups_from_items(items, &mut subqueries)?;
             let imports_read = super::common::resolve_implicitly_grouped(
                 "WITH",
                 &mut post_return,
                 &group_by,
                 &aggregates,
                 &self.call_imports,
+                &subqueries,
+                || input.bound_variables(self.call_scope.borrow().as_ref()),
             )?;
-            let input =
-                self.lift_aggregate_pattern_comprehensions(input, &mut aggregates, &mut group_by)?;
+            let input = self.lift_aggregate_pattern_comprehensions(
+                input,
+                &mut aggregates,
+                subqueries.expressions_mut(),
+            )?;
+            let input = subqueries.below(input);
 
             let agg_op = super::common::with_imports(
                 LogicalOperator::Aggregate(AggregateOp {
@@ -1731,6 +1774,12 @@ impl CypherTranslator {
         if let Some(where_clause) = &with_clause.where_clause {
             let predicate = self.translate_predicate(&where_clause.predicate)?;
             plan = if has_aggregates {
+                super::common::check_condition_reads_projection(
+                    &predicate,
+                    &plan,
+                    &self.call_imports,
+                    self.call_scope.borrow().as_ref(),
+                )?;
                 wrap_filter(plan, predicate)
             } else {
                 self.filter_keeping_input(plan, predicate, items, with_clause.distinct)?
@@ -2348,17 +2397,24 @@ impl CypherTranslator {
             //   2. A post-aggregate projection (`_agg_0 > 0 AS exists`)
             // With aliases (e.g. `n.city AS city`) the post-Return renames the
             // columns, which ORDER BY alias resolution and result naming need.
-            let (mut aggregates, mut group_by, mut post_return) =
-                self.extract_aggregates_and_groups_from_items(items)?;
+            let mut subqueries = SubqueryKeys::new(&self.names);
+            let (mut aggregates, group_by, mut post_return) =
+                self.extract_aggregates_and_groups_from_items(items, &mut subqueries)?;
             let imports_read = super::common::resolve_implicitly_grouped(
                 "RETURN",
                 &mut post_return,
                 &group_by,
                 &aggregates,
                 &self.call_imports,
+                &subqueries,
+                || input.bound_variables(self.call_scope.borrow().as_ref()),
             )?;
-            let input =
-                self.lift_aggregate_pattern_comprehensions(input, &mut aggregates, &mut group_by)?;
+            let input = self.lift_aggregate_pattern_comprehensions(
+                input,
+                &mut aggregates,
+                subqueries.expressions_mut(),
+            )?;
+            let input = subqueries.below(input);
 
             // Register aggregate output column names so ORDER BY can
             // reference them. Group-by columns use expression_to_string
@@ -2437,10 +2493,12 @@ impl CypherTranslator {
     /// `post_return` holds one item per RETURN item, reading that output:
     /// the caller always chains it, so an item that wraps an aggregate
     /// (`count(n) > 0 AS exists`), an alias, the item order and the entity
-    /// type of a grouping key come out as the items ask.
+    /// type of a grouping key come out as the items ask. The keys that have a
+    /// subquery go to `subqueries`.
     fn extract_aggregates_and_groups_from_items(
         &self,
         items: &[ast::ProjectionItem],
+        subqueries: &mut SubqueryKeys<'_>,
     ) -> Result<(Vec<AggregateExpr>, Vec<LogicalExpression>, Vec<ReturnItem>)> {
         let mut aggregates = Vec::new();
         let mut group_by = Vec::new();
@@ -2497,14 +2555,16 @@ impl CypherTranslator {
                 // the Aggregate's output; the post-return restores the item
                 // order.
                 let expr = self.translate_expression(&item.expression)?;
-                group_by.push(expr.clone());
+                let name = subqueries.column_name(item.alias.as_ref(), &expr);
+                let key = subqueries.take(expr);
                 // In the post-return, reference the Aggregate's output column
                 // by its generated name. The Aggregate already extracts
                 // property values, so we reference the column, not re-evaluate.
                 post_return_items.push(ReturnItem {
-                    expression: super::common::group_key_reference(&expr),
-                    alias: item.alias.clone(),
+                    expression: super::common::group_key_reference(&key),
+                    alias: name,
                 });
+                group_by.push(key);
             }
         }
 
@@ -2884,7 +2944,14 @@ impl CypherTranslator {
                             scope,
                             false,
                         )?;
-                        check_reads_projection(&resolved, columns, scope)?;
+                        check_reads_projection(
+                            &resolved,
+                            columns,
+                            scope,
+                            &input,
+                            &self.call_imports,
+                            self.call_scope.borrow().as_ref(),
+                        )?;
                         if scope.aggregating {
                             resolved
                         } else {
@@ -2950,10 +3017,10 @@ impl CypherTranslator {
         items
             .iter()
             .map(|item| {
-                let text = self.projection_text(&item.expression)?;
-                let name = item.alias.clone().unwrap_or_else(|| text.clone());
+                let (text, identity) = self.projection_text(&item.expression)?;
+                let name = item.alias.clone().unwrap_or(text);
                 Ok(ProjectedColumn {
-                    text,
+                    identity,
                     name,
                     aliased: item.alias.is_some(),
                 })
@@ -2962,13 +3029,21 @@ impl CypherTranslator {
     }
 
     /// The text of a projected expression: the name of its column when it
-    /// has no alias (an aggregate's own name, `count(DISTINCT n)`).
-    fn projection_text(&self, expression: &ast::Expression) -> Result<String> {
+    /// has no alias (an aggregate's own name, `count(DISTINCT n)`), and what
+    /// tells it from another one (see [`GeneratedNames::identity`]).
+    fn projection_text(&self, expression: &ast::Expression) -> Result<(String, String)> {
         Ok(match self.try_extract_aggregate(expression, &None)? {
-            Some(aggregate) => crate::query::planner::common::aggregate_column_name(&aggregate),
-            None => crate::query::planner::common::expression_to_string(
-                &self.translate_expression(expression)?,
+            Some(aggregate) => (
+                crate::query::planner::common::aggregate_column_name(&aggregate),
+                self.names.aggregate_identity(&aggregate),
             ),
+            None => {
+                let expression = self.translate_expression(expression)?;
+                (
+                    crate::query::planner::common::expression_to_string(&expression),
+                    self.names.identity(&expression),
+                )
+            }
         })
     }
 
@@ -2996,8 +3071,8 @@ impl CypherTranslator {
         {
             return Ok(LogicalExpression::Variable(name.clone()));
         }
-        let text = self.projection_text(expression)?;
-        if let Some(column) = columns.iter().find(|column| column.text == text) {
+        let (text, identity) = self.projection_text(expression)?;
+        if let Some(column) = columns.iter().find(|column| column.identity == identity) {
             if as_planned && !column.aliased {
                 return self.translate_expression(expression);
             }
@@ -3041,7 +3116,15 @@ impl CypherTranslator {
                     scope.clause
                 ),
             ))),
-            other => self.translate_expression(other),
+            // A subquery the projection returns, in a call or a CASE
+            other => {
+                let expression = self.translate_expression(other)?;
+                Ok(self.names.read_columns(expression, &|identity| {
+                    let mut named = columns.iter().filter(|c| c.aliased || !as_planned);
+                    let column = named.find(|column| column.identity == identity)?;
+                    Some(column.name.clone())
+                }))
+            }
         }
     }
 
@@ -3085,9 +3168,9 @@ impl CypherTranslator {
         // A subquery reads the input's variables it names, which the walk
         // above does not enter. Names it reads that the WITH projects need
         // nothing; any other is kept when the input binds it, and is the
-        // subquery's own otherwise. A subquery whose names cannot be read
-        // (one inside a list comprehension or a list predicate) keeps every
-        // variable of the input: more columns, never a row it should not see.
+        // subquery's own otherwise. A subquery whose names are not known
+        // keeps every variable of the input: more columns, never a row it
+        // should not see.
         if super::common::has_subquery(&predicate) {
             let outside: Option<Vec<String>> =
                 super::common::subquery_reads(&predicate).map(|names| {
@@ -3203,6 +3286,20 @@ impl CypherTranslator {
             Some(input) => input.bound_variables(self.call_scope.borrow().as_ref()),
             None => Some(HashSet::new()),
         }
+    }
+
+    /// [`check_path_names`] for a MATCH or an OPTIONAL MATCH (`clause`) on `input`.
+    fn check_match_paths(
+        &self,
+        clause: &str,
+        patterns: &[ast::Pattern],
+        input: Option<&LogicalOperator>,
+    ) -> Result<()> {
+        // Reading what the plan binds walks it, so only for a path.
+        if !patterns.iter().any(names_a_path) {
+            return Ok(());
+        }
+        check_path_names(clause, patterns, self.bound_before(input).as_ref())
     }
 
     /// A CREATE right after another (`after_create`, no clause between them),
@@ -3981,15 +4078,16 @@ impl CypherTranslator {
         imports
     }
 
-    /// Rewrites the pattern comprehensions in the arguments and group keys of
-    /// an aggregation into `Apply`s over its input (see
+    /// Rewrites the pattern comprehensions in the arguments and grouping keys
+    /// (`keys`, the ones with a subquery) of an aggregation into `Apply`s over
+    /// its input (see
     /// [`lift_pattern_comprehensions`](Self::lift_pattern_comprehensions)),
     /// so `sum(size([(b)-->(c) | c]))` aggregates their lists.
-    fn lift_aggregate_pattern_comprehensions(
+    fn lift_aggregate_pattern_comprehensions<'e>(
         &self,
         input: LogicalOperator,
-        aggregates: &mut [AggregateExpr],
-        group_by: &mut [LogicalExpression],
+        aggregates: &'e mut [AggregateExpr],
+        keys: impl Iterator<Item = &'e mut LogicalExpression>,
     ) -> Result<LogicalOperator> {
         let expressions = aggregates
             .iter_mut()
@@ -3998,7 +4096,7 @@ impl CypherTranslator {
                     .into_iter()
                     .flatten()
             })
-            .chain(group_by.iter_mut());
+            .chain(keys);
         self.lift_pattern_comprehensions(input, expressions)
     }
 
@@ -4293,6 +4391,35 @@ fn returns_rows(body: &ast::Query) -> bool {
         .any(|clause| matches!(clause, ast::Clause::Return(_)))
 }
 
+/// Whether `plan` is the call of a procedure alone (a `WHERE`, `ORDER BY`,
+/// `SKIP` or `LIMIT` may follow its `YIELD`): its columns are then the ones the
+/// procedure gives. A clause before the call or an imported variable adds more.
+fn is_a_procedure_call(plan: &LogicalOperator) -> bool {
+    match plan {
+        LogicalOperator::CallProcedure(_) => true,
+        LogicalOperator::Filter(filter) => is_a_procedure_call(&filter.input),
+        LogicalOperator::Sort(sort) => is_a_procedure_call(&sort.input),
+        LogicalOperator::Skip(skip) => is_a_procedure_call(&skip.input),
+        LogicalOperator::Limit(limit) => is_a_procedure_call(&limit.input),
+        _ => false,
+    }
+}
+
+/// Whether `body` ends with the call of a procedure (a `WHERE`, `ORDER BY`,
+/// `SKIP` or `LIMIT` may follow its `YIELD`).
+fn ends_in_a_procedure(body: &ast::Query) -> bool {
+    let last = body.clauses.iter().rfind(|clause| {
+        !matches!(
+            clause,
+            ast::Clause::Where(_)
+                | ast::Clause::OrderBy(_)
+                | ast::Clause::Skip(_)
+                | ast::Clause::Limit(_)
+        )
+    });
+    matches!(last, Some(ast::Clause::Call(_)))
+}
+
 /// The node patterns of `pattern`, in order.
 fn node_patterns(pattern: &ast::Pattern) -> Vec<&ast::NodePattern> {
     match pattern {
@@ -4342,6 +4469,35 @@ fn chain_of(pattern: &ast::Pattern) -> &[ast::RelationshipPattern] {
     }
 }
 
+/// Whether `pattern` names its path (`p = (a)-->(b)`).
+fn names_a_path(pattern: &ast::Pattern) -> bool {
+    matches!(pattern, ast::Pattern::NamedPath { .. })
+}
+
+/// Checks that each path of a clause has a name that no variable `bound` before
+/// it has (`None` when they are not known here), nor another path of its
+/// `patterns` (openCypher's VariableAlreadyBound). A path of a name given
+/// before took its place, so a write after it changed what the clause before
+/// matched.
+fn check_path_names(
+    clause: &str,
+    patterns: &[ast::Pattern],
+    bound: Option<&HashSet<String>>,
+) -> Result<()> {
+    let mut paths: HashSet<&str> = HashSet::new();
+    for pattern in patterns {
+        if let ast::Pattern::NamedPath { name, .. } = pattern
+            && (!paths.insert(name) || bound.is_some_and(|bound| bound.contains(name)))
+        {
+            return Err(already_bound(format!(
+                "Variable '{name}' is already bound, so {clause} cannot give its name to a path: \
+                 give the path another name"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `pattern` names a variable: its path, a node or a relationship.
 fn names_a_variable(pattern: &ast::Pattern) -> bool {
     match pattern {
@@ -4361,8 +4517,8 @@ fn names_a_variable(pattern: &ast::Pattern) -> bool {
 /// variables bound before it (`bound`, called only when a pattern names a
 /// variable; `None` when they are not known here) and in it: a bound node
 /// takes no labels or properties (an empty `{}` included), a MERGE never
-/// makes a bound node a pattern of its own (`MATCH (a) MERGE (a)`), and a
-/// relationship is new, and of one hop in a CREATE (openCypher's
+/// makes a bound node a pattern of its own (`MATCH (a) MERGE (a)`), a path is
+/// new (see [`check_path_names`]), and so is a relationship, of one hop in a CREATE (openCypher's
 /// VariableAlreadyBound and CreatingVarLength). `MATCH (a) CREATE (a)` makes
 /// nothing and still runs, as in 0.6.3, until 0.7.0.
 fn check_created_names(
@@ -4385,7 +4541,9 @@ fn check_created_names(
     if !patterns.iter().any(names_a_variable) {
         return Ok(());
     }
-    let Some(mut bound) = bound() else {
+    let bound = bound();
+    check_path_names(clause, patterns, bound.as_ref())?;
+    let Some(mut bound) = bound else {
         return Ok(());
     };
     for pattern in patterns {
@@ -4827,14 +4985,25 @@ fn hop_bounds(rel: &ast::RelationshipPattern) -> (u32, Option<u32>) {
 }
 
 /// Checks that the ORDER BY key `key`, translated after an aggregating or
-/// DISTINCT projection (`scope`), reads only the projection's `columns`.
+/// DISTINCT projection (`scope`, the end of `plan`), reads only the
+/// projection's `columns`.
 fn check_reads_projection(
     key: &LogicalExpression,
     columns: &[ProjectedColumn],
     scope: &SortScope,
+    plan: &LogicalOperator,
+    imports: &CallImports,
+    call_scope: Option<&HashSet<String>>,
 ) -> Result<()> {
     let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
-    super::common::check_sort_reads_projection(key, &names, scope.clause, scope.aggregating)
+    super::common::check_sort_reads_projection(
+        key,
+        &names,
+        scope.clause,
+        scope.aggregating,
+        || super::common::variables_at_sort(plan, scope.clause, scope.aggregating, call_scope),
+        imports,
+    )
 }
 
 /// The column name of `item`, an item after `*` in a WITH or RETURN

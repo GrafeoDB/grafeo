@@ -456,7 +456,7 @@ class TestTypeRoundtrips:
         assert v["b"] == "two"
 
     def test_vector_roundtrip(self, db):
-        node = db.create_node(["T"], {"val": [1.0, 2.0, 3.0]})
+        node = db.create_node(["T"], {"val": grafeo.vector([1.0, 2.0, 3.0])})
         result = db.execute(f"MATCH (n) WHERE id(n) = {node.id} RETURN n.val AS v")
         v = list(result)[0]["v"]
         assert len(v) == 3

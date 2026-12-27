@@ -840,6 +840,19 @@ fn a_subquery_in_an_order_by_reads_the_new_value_of_a_name() {
                  RETURN *",
                 &["Mia", "Alix", "Vincent", "Gus"],
             ),
+            // Only the subquery in the list expression reads `p`
+            (
+                "MATCH (p:P) WITH p.name AS name ORDER BY \
+                 size([y IN [1] WHERE EXISTS { MATCH (p)-[:KNOWS]->() } | y]) DESC, name DESC \
+                 LIMIT 3 RETURN name",
+                &["Vincent", "Mia", "Alix"],
+            ),
+            // The key is a subquery of its own, not the one the WITH returns
+            (
+                "MATCH (p:P) WITH DISTINCT p, COUNT { MATCH (p)-[:KNOWS]->() } AS c \
+                 ORDER BY COUNT { MATCH (p)<-[:KNOWS]-() } LIMIT 3 RETURN p.name",
+                &["Mia", "Alix", "Vincent"],
+            ),
         ] {
             assert_eq!(
                 rows(&db, language, clauses),
@@ -1122,6 +1135,152 @@ fn an_order_by_after_return_distinct_reads_its_columns() {
             names(&["Alix", "Gus", "Mia"]),
             "{language}: an alias"
         );
+    }
+}
+
+/// A subquery in a key may read a variable that the RETURN DISTINCT does not return. Each result
+/// comes once then, at its first place in the order: it came once for each value of the key, so a
+/// CALL body wrote it twice and a LIMIT counted it twice. 1 knows 2 and 3, 2 knows 3.
+#[test]
+fn a_distinct_result_comes_once_whatever_the_order_by_reads() {
+    let graph = || {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(
+            "INSERT (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c), \
+             (c)-[:S]->(:Q)",
+        )
+        .unwrap();
+        db
+    };
+    let db = graph();
+    let numbers = |values: &[i64]| -> Vec<Vec<Value>> {
+        (values.iter())
+            .map(|value| vec![Value::Int64(*value)])
+            .collect()
+    };
+    let count = "COUNT { MATCH (p)-[:R]->() }";
+    let distinct = "MATCH (p:P)-[:R]->(q:P) RETURN DISTINCT";
+    for language in LANGUAGES {
+        for (order, expected) in [
+            (count.to_string(), &[3, 2][..]),
+            (format!("{count}, k"), &[3, 2]),
+            (format!("{count} DESC, k"), &[2, 3]),
+            (format!("{count} DESC, k DESC"), &[3, 2]),
+            // 3 is there with 4 and 5, 2 with 4
+            (format!("{count} + k, k DESC"), &[3, 2]),
+            (format!("0 - {count} - k"), &[3, 2]),
+            (format!("k, {count}"), &[2, 3]),
+            // The two rows of 3 come first
+            (format!("k DESC, {count} LIMIT 1"), &[3]),
+            (format!("k DESC, {count} LIMIT 2"), &[3, 2]),
+            (format!("k DESC, {count} LIMIT 3"), &[3, 2]),
+            (format!("k DESC, {count} SKIP 1 LIMIT 1"), &[2]),
+            (format!("k DESC, {count} SKIP 2"), &[]),
+            // One row for each `k` already
+            ("COUNT { MATCH (q)-[:S]->() } DESC, k".to_string(), &[3, 2]),
+        ] {
+            let query = format!("{distinct} q.k AS k ORDER BY {order}");
+            assert_eq!(
+                rows(&db, language, &query),
+                numbers(expected),
+                "{language} `{query}`"
+            );
+        }
+        let limited = format!("{distinct} q.k AS k ORDER BY k DESC, {count} LIMIT $n");
+        let two = std::collections::HashMap::from([("n".to_string(), Value::Int64(2))]);
+        let result = db.execute_language(&limited, language, Some(two)).unwrap();
+        assert_eq!(result.rows(), numbers(&[3, 2]), "{language} `{limited}`");
+
+        // One count for the three groups
+        let mut grouped = vec![
+            format!("MATCH (p:P) WITH p, count(*) AS c RETURN DISTINCT c ORDER BY {count}"),
+            format!("MATCH (p:P) WITH p, count(*) AS c RETURN DISTINCT c ORDER BY {count} LIMIT 2"),
+        ];
+        if language == "gql" {
+            grouped.push(format!(
+                "MATCH (p:P) RETURN DISTINCT count(*) AS c GROUP BY p ORDER BY {count} DESC"
+            ));
+        }
+        for query in grouped {
+            assert_eq!(
+                rows(&db, language, &query),
+                numbers(&[1]),
+                "{language} `{query}`"
+            );
+        }
+
+        // A node, and a node beside a value
+        for (items, column) in [("q", 0), ("1 AS one, q", 1)] {
+            let query = format!("{distinct} {items} ORDER BY {count}, q.k LIMIT 3");
+            let nodes: Vec<Value> = (rows(&db, language, &query).iter())
+                .map(|row| match &row[column] {
+                    Value::Map(node) => node[&grafeo_common::types::PropertyKey::new("k")].clone(),
+                    other => panic!("{language} `{query}`: {other:?} is no node"),
+                })
+                .collect();
+            assert_eq!(nodes, [3, 2].map(Value::Int64), "{language} `{query}`");
+        }
+
+        // The result has the name of the variable the key reads
+        let named = format!("{distinct} q.k AS p ORDER BY {count}, q.k");
+        for query in [named.clone(), format!("{named} LIMIT 2")] {
+            assert_eq!(
+                rows(&db, language, &query),
+                numbers(&[3, 2]),
+                "{language} `{query}`"
+            );
+        }
+        // A key with a value of its own in every row, beside one of the result
+        for items in ["q ORDER BY q.k, rand()", "q AS x ORDER BY x.k, rand()"] {
+            let query = format!("{distinct} {items}");
+            assert_eq!(rows(&db, language, &query).len(), 2, "{language} `{query}`");
+        }
+
+        // Values that DISTINCT takes as one, and the key does not
+        let equal = "MATCH (p:P {k: 1}) UNWIND [1, 1.0] AS x RETURN DISTINCT p, x \
+                     ORDER BY p.k, toString(x)";
+        assert_eq!(rows(&db, language, equal).len(), 1, "{language} `{equal}`");
+
+        // More rows than a chunk holds, two for each result
+        let many = "UNWIND range(1, 3000) AS i UNWIND [0, 1] AS j RETURN DISTINCT i AS k \
+                    ORDER BY COUNT { MATCH (x:P) WHERE x.k > j }, k";
+        let expected: Vec<i64> = (1..=3000).collect();
+        assert_eq!(rows(&db, language, many), numbers(&expected), "{language}");
+
+        // What a write after it gets
+        let body = format!("CALL {{ {distinct} q.k AS k ORDER BY {count} }}");
+        let create = if language == "gql" {
+            "INSERT"
+        } else {
+            "CREATE"
+        };
+        let written = graph();
+        for statement in [
+            format!("{body} MATCH (x:P {{k: k}}) SET x.n = coalesce(x.n, 0) + 1"),
+            format!("{body} {create} (:Made {{k: k}})"),
+            format!("CALL {{ {named} }} {create} (:Named {{k: p}})"),
+            format!("CALL {{ {distinct} q ORDER BY q.k, rand() }} {create} (:Drawn {{k: q.k}})"),
+        ] {
+            (written.execute_language(&statement, language, None))
+                .unwrap_or_else(|e| panic!("{language} `{statement}`: {e}"));
+        }
+        assert_eq!(
+            rows(
+                &written,
+                language,
+                "MATCH (x:P) RETURN x.n AS n ORDER BY x.k"
+            ),
+            [[Value::Null], [Value::Int64(1)], [Value::Int64(1)]],
+            "{language}"
+        );
+        for label in ["Made", "Named", "Drawn"] {
+            let query = format!("MATCH (x:{label}) RETURN x.k AS k ORDER BY k");
+            assert_eq!(
+                rows(&written, language, &query),
+                numbers(&[2, 3]),
+                "{language} {label}"
+            );
+        }
     }
 }
 

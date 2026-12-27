@@ -1967,6 +1967,7 @@ mod tests {
                 label: Some("Person".to_string()),
                 input: None,
             })),
+            passes_on: false,
         });
 
         let cardinality = estimator.estimate(&sort);

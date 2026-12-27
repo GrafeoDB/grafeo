@@ -7,6 +7,8 @@ use std::str::Chars;
 
 use grafeo_common::utils::error::SourceSpan;
 
+use crate::query::keywords::unicode_escape;
+
 /// Token types for Gremlin.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -402,6 +404,16 @@ impl<'a> Lexer<'a> {
                             '\\' => value.push('\\'),
                             '"' => value.push('"'),
                             '\'' => value.push('\''),
+                            'u' => {
+                                if let Some((c, length)) = unicode_escape(self.chars.clone(), 4) {
+                                    value.push(c);
+                                    for _ in 0..length {
+                                        self.advance();
+                                    }
+                                } else {
+                                    value.push('u');
+                                }
+                            }
                             _ => value.push(escaped),
                         }
                     }
@@ -665,5 +677,24 @@ mod tests {
         assert_eq!(tokens[1].kind, TokenKind::Dot);
         assert_eq!(tokens[2].kind, TokenKind::Has);
         assert_eq!(tokens[3].kind, TokenKind::LParen);
+    }
+
+    #[test]
+    fn unicode_escapes_are_read_by_character() {
+        for (text, expected) in [
+            (r"'caf\u00e9'", "café"),
+            (r"'\ud83d\ude00!'", "\u{1F600}!"),
+            // Without a character it is an escape like any other.
+            (r"'\u00'", "u00"),
+            (r"'\ud83d\n'", "ud83d\n"),
+            (r"'\d\$5'", "d$5"),
+        ] {
+            let token = Lexer::new(text).next_token();
+            assert_eq!(
+                token.kind,
+                TokenKind::String(expected.to_string()),
+                "{text}"
+            );
+        }
     }
 }

@@ -2664,7 +2664,7 @@ fn is_search_call(expr: &LogicalExpression) -> bool {
 /// Whether a conjunct must stay where it is written: it holds a subquery,
 /// whose outer references [`Optimizer::collect_variables`] does not see, or a
 /// volatile function, which would run a different number of times lower down.
-fn stays_in_place(expr: &LogicalExpression) -> bool {
+pub(crate) fn stays_in_place(expr: &LogicalExpression) -> bool {
     let any = |items: &[LogicalExpression]| items.iter().any(stays_in_place);
     let maybe = |expr: &Option<Box<LogicalExpression>>| expr.as_deref().is_some_and(stays_in_place);
     match expr {
@@ -2783,12 +2783,22 @@ fn bound_columns(op: &LogicalOperator) -> Option<HashSet<String>> {
     Some(bound)
 }
 
-/// The named paths of the expands and shortest-path searches of `op` and its
-/// inputs.
-fn named_paths(op: &LogicalOperator, out: &mut Vec<String>) {
+/// The named paths of the patterns of `op` and its inputs: of an expand, a
+/// shortest-path search, and the projection that binds a path of more than one
+/// edge pattern (`bind_whole_path` of the translators).
+pub(crate) fn named_paths(op: &LogicalOperator, out: &mut Vec<String>) {
     match op {
         LogicalOperator::Expand(expand) => out.extend(expand.path_alias.iter().cloned()),
         LogicalOperator::ShortestPath(path) => out.push(path.path_alias.clone()),
+        LogicalOperator::Project(project) => out.extend(
+            project
+                .projections
+                .iter()
+                .filter_map(|projection| projection.alias.as_deref()?.strip_prefix("_path_nodes_"))
+                .map(str::to_string),
+        ),
+        // The paths of its subqueries are theirs.
+        LogicalOperator::SubqueryJoin(join) => return named_paths(&join.left, out),
         _ => {}
     }
     for child in op.children() {
@@ -2798,7 +2808,7 @@ fn named_paths(op: &LogicalOperator, out: &mut Vec<String>) {
 
 /// The columns the planner adds for the named path `path`: its length, its
 /// nodes and its edges.
-fn path_columns(path: &str) -> Vec<String> {
+pub(crate) fn path_columns(path: &str) -> Vec<String> {
     vec![
         format!("_path_length_{path}"),
         format!("_path_nodes_{path}"),
@@ -3347,6 +3357,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
+                passes_on: false,
             })),
         }));
 

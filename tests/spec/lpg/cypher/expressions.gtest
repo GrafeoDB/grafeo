@@ -418,3 +418,65 @@ tests:
     query: "MATCH (p:Person) WITH p.age AS age, age > 18 AS adult WHERE adult RETURN count(*) AS adults"
     expect:
       error: "Undefined variable"
+  # Two \u escapes that hold a surrogate pair are one character.
+  # Reported by Meehai in #858.
+  - name: surrogate_pair_escape_is_one_character
+    query: RETURN size('\ud83d\ude00') AS size
+    expect:
+      rows:
+        - [1]
+
+  - name: half_a_surrogate_pair_stays_text
+    query: |
+      RETURN size('\ud83d') AS half, size('\ud83d\n') AS half_and_newline, size('\ud83d\ud83d\ude00') AS half_and_pair, size('\u+041') AS sign, '\uD83D\uDE00' = '😀' AS same
+    expect:
+      rows:
+        - [6, 7, 7, 6, true]
+
+  # Reported by Meehai in #858.
+  - name: a_surrogate_pair_escape_is_stored_as_its_character
+    setup:
+      - "CREATE (:Message {text: 'Hi \\ud83d\\ude00'})"
+    query: "MATCH (m:Message) RETURN m.text, size(m.text)"
+    expect:
+      rows:
+        - ["Hi 😀", 4]
+
+  # Reported by Meehai in #858.
+  - name: a_text_stored_with_a_surrogate_pair_is_found_by_its_character
+    setup:
+      - "CREATE (:Message {text: 'Hi \\ud83d\\ude00'})"
+    query: "MATCH (m:Message {text: 'Hi 😀'}) RETURN count(m)"
+    expect:
+      rows:
+        - [1]
+
+  # Reported by Meehai in #858.
+  - name: backspace_and_form_feed_escapes_are_one_character
+    xfail:
+      spec: "openCypher grammar (openCypher.bnf): <escaped backspace> and <escaped form feed>"
+      issue: "fix in 0.7.0"
+    query: RETURN size('\b') AS backspace, size('\f') AS form_feed
+    expect:
+      rows:
+        - [1, 1]
+
+  # Reported by Meehai in #858.
+  - name: a_backspace_escape_is_one_character
+    xfail:
+      spec: "openCypher grammar (openCypher.bnf): <escaped backspace> and <escaped form feed>"
+      issue: "fix in 0.7.0"
+    query: RETURN size('\b')
+    expect:
+      rows:
+        - [1]
+
+  # Reported by Meehai in #858.
+  - name: a_form_feed_escape_is_one_character
+    xfail:
+      spec: "openCypher grammar (openCypher.bnf): <escaped backspace> and <escaped form feed>"
+      issue: "fix in 0.7.0"
+    query: RETURN size('\f')
+    expect:
+      rows:
+        - [1]

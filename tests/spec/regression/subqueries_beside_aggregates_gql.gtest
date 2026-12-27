@@ -1,0 +1,161 @@
+# Two subqueries in one clause have the same text without their patterns: each
+# keeps its own value as a grouping key, in an item and in ORDER BY.
+# Reported by Meehai in #860.
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Subqueries beside an aggregate in GQL
+  dataset: empty
+
+tests:
+
+  - name: two_counts_as_grouping_keys
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, count(*) AS c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+        - [1, 2, 1]
+
+  - name: two_exists_as_grouping_keys
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN EXISTS { MATCH (n)-[:R]->() } AS a, EXISTS { MATCH (n)-[:S]->() } AS b, count(*) AS c ORDER BY c"
+    expect:
+      ordered: true
+      rows:
+        - [true, true, 1]
+        - [true, false, 2]
+
+  - name: two_counts_as_grouping_keys_of_a_with
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) WITH COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, sum(n.n) AS c RETURN a, b, c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 5]
+        - [1, 2, 1]
+
+  - name: an_item_with_an_aggregate_repeats_one_of_two_counts
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, COUNT { MATCH (n)-[:S]->() } * 10 + count(*) AS c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+        - [1, 2, 21]
+
+  - name: order_by_repeats_one_of_two_counts
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN DISTINCT n.n AS n1, COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b ORDER BY COUNT { MATCH (n)-[:S]->() }, n1"
+    expect:
+      ordered: true
+      rows:
+        - [2, 1, 0]
+        - [3, 1, 0]
+        - [1, 1, 2]
+
+  - name: group_by_the_aliases_of_two_counts
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, count(*) AS c GROUP BY a, b ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+        - [1, 2, 1]
+
+  - name: two_value_subqueries_as_grouping_keys
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN VALUE { MATCH (n)-[:R]->(m) RETURN count(m) } AS a, VALUE { MATCH (n)-[:S]->(m) RETURN count(m) } AS b, count(*) AS c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+        - [1, 2, 1]
+
+  - name: having_repeats_one_of_two_counts
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, count(*) AS c HAVING COUNT { MATCH (n)-[:S]->() } = 0"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+
+  - name: a_count_over_an_ungrouped_variable_is_refused
+    setup:
+      - "INSERT (:X {n: 1})"
+      - "INSERT (:X {n: 2})"
+      - "INSERT (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) INSERT (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) INSERT (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN n.n AS k, COUNT { MATCH (n)-[:S]->() } + count(*) AS x"
+    expect:
+      error: "reads n"

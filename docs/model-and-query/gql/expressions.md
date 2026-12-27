@@ -254,6 +254,18 @@ RETURN p.name,
     } AS friend_count
 ```
 
+A node or an edge it returns can be used as one, for example to match from it:
+
+```sql
+MATCH (p:Person)
+LET oldest = VALUE {
+    MATCH (p)-[:KNOWS]->(friend)
+    RETURN friend ORDER BY friend.age DESC LIMIT 1
+}
+MATCH (oldest)-[:LIVES_IN]->(city:City)
+RETURN p.name, oldest.name, city.name
+```
+
 ## Index Access
 
 Access list elements by index (0-based):

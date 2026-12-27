@@ -8041,6 +8041,12 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&self, message: &str) -> Error {
+        // The lexer's error token of a comment without its end.
+        let message = if self.current.text.starts_with("/*") {
+            "The comment is not closed: '*/' is missing"
+        } else {
+            message
+        };
         Error::from(
             QueryError::new(QueryErrorKind::Syntax, format!("[GQL] {message}"))
                 .with_span(self.current.span)
@@ -9084,6 +9090,32 @@ mod tests {
             "MATCH (n) RETURN n -- trailing comment",
             "MATCH (n) RETURN n /* trailing comment */ ;",
             "INSERT (:Person {name: 'Alix'});",
+        ] {
+            assert!(Parser::new(query).parse().is_ok(), "{query}");
+        }
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_comment_that_is_not_closed_is_a_syntax_error() {
+        for query in [
+            "MATCH (a:Person) RETURN a.name /* LIMIT 1",
+            "MATCH (a:Person) RETURN a.name; /* the end",
+            "MATCH (a:Person) RETURN a.name /*/ LIMIT 1",
+            "MATCH (a:Person) /* RETURN a.name",
+            "MATCH (a:Person) WHERE a.age > /* 30 RETURN a.name",
+            "MATCH (a:Person) DETACH DELETE a /* WHERE a.age > 30",
+            "/* MATCH (a:Person) RETURN a.name",
+        ] {
+            let err = parse_err(query);
+            assert!(err.contains("The comment is not closed"), "{query}: {err}");
+        }
+        for query in [
+            "/**/ MATCH (a:Person) /* a\nb */ RETURN a.name /* c */ ; /* d */",
+            "RETURN '/* text' AS t",
+            "RETURN 1 AS `/* name`",
+            "RETURN 1 AS x // /* one line",
+            "RETURN 1 AS x -- /* one line",
         ] {
             assert!(Parser::new(query).parse().is_ok(), "{query}");
         }

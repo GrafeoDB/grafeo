@@ -19,7 +19,7 @@ Properties are key-value pairs stored on nodes and edges. Grafeo supports a rich
 | `Float64` | `3.14e0`, `-0.5e0` | 64-bit floating point |
 | `Decimal` | `3.14`, `1.50`, `-0.5` | Exact decimal of up to 38 digits, keeping its scale (GQL and SQL/PGQ write it with a point; Cypher with `toDecimal('3.14')`) |
 | `String` | `'hello'` | UTF-8 text |
-| `Vector` | `[0.1, 0.2, 0.3]` | f32 array for embeddings |
+| `Vector` | `vector([0.1, 0.2, 0.3])` | f32 array for embeddings; a list of numbers on a property with a vector index becomes one |
 | `List` | `[1, 2, 3]` | Ordered collection |
 | `Map` | `{key: 'value'}` | Key-value collection |
 | `Date` | `'2024-01-15'` | Calendar date (ISO 8601) |
@@ -196,13 +196,13 @@ Vectors store dense embeddings for similarity search. See the [Vector Search Gui
 -- Store embeddings on nodes
 INSERT (:Document {
     title: 'Introduction to Graphs',
-    embedding: [0.1, 0.2, 0.3, -0.1, 0.5]
+    embedding: vector([0.1, 0.2, 0.3, -0.1, 0.5])
 })
 
 -- Store with specific dimensions (384-dimensional embedding)
 INSERT (:Product {
     name: 'Widget',
-    description_embedding: $embedding  -- Passed as parameter
+    description_embedding: vector($embedding)  -- Passed as parameter
 })
 ```
 

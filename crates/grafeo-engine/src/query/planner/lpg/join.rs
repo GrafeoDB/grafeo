@@ -4,11 +4,11 @@ use super::{
     ApplyOp, ApplyOperator, DistinctOp, Error, ExceptOp, HashJoinOperator, IntersectOp, JoinOp,
     JoinType, LeapfrogJoinOperator, LogicalExpression, LogicalOperator, MultiWayJoinOp, Operator,
     OtherwiseOp, ParameterScanOperator, PhysicalJoinType, ProjectExpr, ProjectOperator, Result,
-    UnionOp, Value, common,
+    UnionOp, Value, common, resolved_column_name,
 };
 use crate::query::plan::{
-    DelimScanOp, LimitOp, ParameterScanOp, ProjectOp, Projection, ReturnOp, SkipOp, SortKey,
-    SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
+    BuiltinFunction, DelimScanOp, LimitOp, ParameterScanOp, ProjectOp, Projection, ReturnItem,
+    ReturnOp, SkipOp, SortKey, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
 };
 use grafeo_common::types::LogicalType;
 use grafeo_core::execution::operators::{DelimBuffer, DelimReplayOperator, Steps};
@@ -537,7 +537,7 @@ impl super::Planner {
         };
         // After a write the subquery reads the store as the write left it.
         let after_a_write = super::after_write::subquery_runs_after_a_write(apply);
-        let output = subquery_output(&apply.subplan);
+        let output = subquery_output(&apply.subplan, true);
         let subplan = output.as_ref().unwrap_or(&apply.subplan);
         // A call of a procedure that returns nothing keeps each row once.
         let unit = apply.unit || self.calls_a_void_procedure(subplan);
@@ -632,91 +632,130 @@ impl super::Planner {
 /// nodes and edges stay references, so the outer query can match from them,
 /// compare them and take their ids, and resolves them when it returns them.
 /// An `ORDER BY`, `SKIP`, `LIMIT` or `DISTINCT` after the `RETURN` stays on
-/// top. `None` when the subquery does not end in such a `RETURN`, or when its
-/// `ORDER BY` reads a variable the `RETURN` leaves out (only the `RETURN`'s
-/// own planning keeps those for the sort).
-fn subquery_output(subplan: &LogicalOperator) -> Option<LogicalOperator> {
+/// top; an `ORDER BY` may read what the `RETURN` leaves out, so the sort plans
+/// the `RETURN` itself (see [`SortOp::passes_on`]). `of_a_call` says that it is the
+/// body of a `CALL { }` (see [`key_of_a_call`]). `None` when no `RETURN` ends the
+/// subquery.
+pub(super) fn subquery_output(
+    subplan: &LogicalOperator,
+    of_a_call: bool,
+) -> Option<LogicalOperator> {
     match subplan {
-        LogicalOperator::Return(ret) => return_as_projection(ret),
-        LogicalOperator::Sort(sort) => {
-            if let LogicalOperator::Return(ret) = sort.input.as_ref()
-                && !sort_reads_only_returned(&sort.keys, ret)
-            {
-                return None;
-            }
-            Some(LogicalOperator::Sort(SortOp {
-                keys: sort.keys.clone(),
-                input: Box::new(subquery_output(&sort.input)?),
-            }))
-        }
+        LogicalOperator::Return(ret) => Some(return_as_projection(ret)),
+        LogicalOperator::Sort(sort) => Some(LogicalOperator::Sort(SortOp {
+            keys: match sort.input.as_ref() {
+                LogicalOperator::Return(ret) if of_a_call => sort
+                    .keys
+                    .iter()
+                    .map(|key| key_of_a_call(key, ret))
+                    .collect(),
+                _ => sort.keys.clone(),
+            },
+            input: if matches!(sort.input.as_ref(), LogicalOperator::Return(_)) {
+                sort.input.clone()
+            } else {
+                Box::new(subquery_output(&sort.input, of_a_call)?)
+            },
+            passes_on: true,
+        })),
         LogicalOperator::Limit(limit) => Some(LogicalOperator::Limit(LimitOp {
             count: limit.count.clone(),
-            input: Box::new(subquery_output(&limit.input)?),
+            input: Box::new(subquery_output(&limit.input, of_a_call)?),
         })),
         LogicalOperator::Skip(skip) => Some(LogicalOperator::Skip(SkipOp {
             count: skip.count.clone(),
-            input: Box::new(subquery_output(&skip.input)?),
+            input: Box::new(subquery_output(&skip.input, of_a_call)?),
         })),
         LogicalOperator::Distinct(distinct) => Some(LogicalOperator::Distinct(DistinctOp {
-            input: Box::new(subquery_output(&distinct.input)?),
+            input: Box::new(subquery_output(&distinct.input, of_a_call)?),
             columns: distinct.columns.clone(),
         })),
         // A UNION of such subqueries passes on what each branch returns.
         LogicalOperator::Union(union) => Some(LogicalOperator::Union(UnionOp {
-            inputs: union
-                .inputs
-                .iter()
-                .map(subquery_output)
-                .collect::<Option<_>>()?,
+            inputs: branch_outputs(&union.inputs, of_a_call)?,
         })),
         // So does an OTHERWISE (a MERGE's match, or else its create).
-        LogicalOperator::Otherwise(otherwise) => Some(LogicalOperator::Otherwise(OtherwiseOp {
-            left: Box::new(subquery_output(&otherwise.left)?),
-            right: Box::new(subquery_output(&otherwise.right)?),
-        })),
+        LogicalOperator::Otherwise(otherwise) => {
+            let (left, right) = side_outputs(&otherwise.left, &otherwise.right, of_a_call)?;
+            Some(LogicalOperator::Otherwise(OtherwiseOp { left, right }))
+        }
         // An EXCEPT or INTERSECT of such subqueries passes on what its left branch returns,
         // comparing the elements themselves.
-        LogicalOperator::Except(except) => Some(LogicalOperator::Except(ExceptOp {
-            left: Box::new(subquery_output(&except.left)?),
-            right: Box::new(subquery_output(&except.right)?),
-            all: except.all,
-        })),
-        LogicalOperator::Intersect(intersect) => Some(LogicalOperator::Intersect(IntersectOp {
-            left: Box::new(subquery_output(&intersect.left)?),
-            right: Box::new(subquery_output(&intersect.right)?),
-            all: intersect.all,
-        })),
+        LogicalOperator::Except(except) => {
+            let (left, right) = side_outputs(&except.left, &except.right, of_a_call)?;
+            Some(LogicalOperator::Except(ExceptOp {
+                left,
+                right,
+                all: except.all,
+            }))
+        }
+        LogicalOperator::Intersect(intersect) => {
+            let (left, right) = side_outputs(&intersect.left, &intersect.right, of_a_call)?;
+            Some(LogicalOperator::Intersect(IntersectOp {
+                left,
+                right,
+                all: intersect.all,
+            }))
+        }
         _ => None,
     }
 }
 
-/// Whether every variable the sort `keys` read is a column `ret` returns.
-fn sort_reads_only_returned(keys: &[SortKey], ret: &ReturnOp) -> bool {
-    let returned: Vec<&str> = ret
-        .items
-        .iter()
-        .filter_map(|item| match (&item.alias, &item.expression) {
-            (Some(alias), _) => Some(alias.as_str()),
-            (None, LogicalExpression::Variable(name)) => Some(name.as_str()),
-            _ => None,
+/// The branches of a set operation, each as [`subquery_output`] gives it, and one
+/// without a `RETURN` (the call of a procedure) as it is. `None` when no branch has one.
+fn branch_outputs<'a>(
+    branches: impl IntoIterator<Item = &'a LogicalOperator>,
+    of_a_call: bool,
+) -> Option<Vec<LogicalOperator>> {
+    let mut found = false;
+    let outputs = branches
+        .into_iter()
+        .map(|branch| {
+            let output = subquery_output(branch, of_a_call);
+            found |= output.is_some();
+            output.unwrap_or_else(|| branch.clone())
         })
         .collect();
-    let mut read = Vec::new();
-    for key in keys {
-        super::project::collect_vars(&key.expression, &mut read);
+    found.then_some(outputs)
+}
+
+/// [`branch_outputs`] of a set operation with two sides.
+fn side_outputs(
+    left: &LogicalOperator,
+    right: &LogicalOperator,
+    of_a_call: bool,
+) -> Option<(Box<LogicalOperator>, Box<LogicalOperator>)> {
+    let mut sides = branch_outputs([left, right], of_a_call)?
+        .into_iter()
+        .map(Box::new);
+    Some((sides.next()?, sides.next()?))
+}
+
+/// `key` of the `ORDER BY` over `ret`, the `RETURN` of a `CALL { }` body. Beside a column `p` that
+/// hides the variable `p`, a plain `p.k` reads the column whatever it holds, as after a `WITH`; the
+/// `RETURN` of a statement leaves it to the variable where the column may have no properties. A
+/// computed key reads the column in both, so the plain one becomes such a key. After DISTINCT a key
+/// that repeats an item is that item.
+fn key_of_a_call(key: &SortKey, ret: &ReturnOp) -> SortKey {
+    let mut key = key.clone();
+    if let LogicalExpression::Property { variable, .. } = &key.expression
+        && super::project::gives_anew(&ret.items, variable)
+        && !(ret.distinct && ret.items.iter().any(|item| repeats(&key.expression, item)))
+        && (ret.input.bound_variables(None)).is_none_or(|bound| bound.contains(variable))
+    {
+        key.expression =
+            LogicalExpression::builtin(BuiltinFunction::Coalesce, vec![key.expression.clone()]);
     }
-    read.iter().all(|name| returned.contains(&name.as_str()))
+    key
+}
+
+/// Whether `item` is the property that `key` reads.
+fn repeats(key: &LogicalExpression, item: &ReturnItem) -> bool {
+    resolved_column_name(key) == resolved_column_name(&item.expression)
 }
 
 /// A `RETURN` as the projection that passes its values on.
-fn return_as_projection(ret: &ReturnOp) -> Option<LogicalOperator> {
-    if ret
-        .items
-        .iter()
-        .any(|item| matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"))
-    {
-        return None;
-    }
+fn return_as_projection(ret: &ReturnOp) -> LogicalOperator {
     let project = LogicalOperator::Project(ProjectOp {
         projections: ret
             .items
@@ -729,12 +768,12 @@ fn return_as_projection(ret: &ReturnOp) -> Option<LogicalOperator> {
         input: ret.input.clone(),
         pass_through_input: false,
     });
-    Some(if ret.distinct {
+    if ret.distinct {
         LogicalOperator::Distinct(DistinctOp {
             input: Box::new(project),
             columns: None,
         })
     } else {
         project
-    })
+    }
 }

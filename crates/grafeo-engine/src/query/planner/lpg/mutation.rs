@@ -1333,9 +1333,7 @@ impl super::Planner {
         }
 
         // Determine output columns
-        let return_columns: Vec<String> = proc_def.returns.iter().map(|r| r.0.clone()).collect();
-
-        let output_columns = if let Some(yield_items) = &call.yield_items {
+        let output_columns: Vec<String> = if let Some(yield_items) = &call.yield_items {
             yield_items
                 .iter()
                 .map(|item| {
@@ -1345,7 +1343,7 @@ impl super::Planner {
                 })
                 .collect()
         } else {
-            return_columns.clone()
+            proc_def.returns.iter().map(|r| r.0.clone()).collect()
         };
 
         let yield_columns = call.yield_items.as_ref().map(|items| {
@@ -1364,7 +1362,7 @@ impl super::Planner {
             ))
         })?;
         // The body is parsed under the limits of the session that calls it.
-        let (plan, known_writes) = bind_body(
+        let (mut plan, known_writes) = bind_body(
             &proc_def.name,
             &proc_def.body,
             &param_map,
@@ -1383,6 +1381,18 @@ impl super::Planner {
                 )),
             ));
         }
+        // The nodes and edges of a body on this graph stay those for the
+        // calling statement, as an inline CALL's do. A body on another graph
+        // gives records: its ids name other nodes here.
+        if plan.graph.is_none() {
+            // A body without a result gives no rows, and its RETURN without items says so.
+            if !proc_def.returns.is_empty()
+                && let Some(output) = super::join::subquery_output(&plan.root, false)
+            {
+                plan.root = output;
+            }
+            self.references.set(true);
+        }
         // The body runs as the same statement run directly: on the graph its
         // `USE` names, checked here before anything runs, else on the
         // calling statement's, in its transaction.
@@ -1395,7 +1405,7 @@ impl super::Planner {
         )?;
         let operator = Box::new(UserProcedureOperator::new(
             plan,
-            return_columns,
+            &proc_def.returns,
             yield_columns,
             ProcedureContext {
                 planning,
@@ -1405,7 +1415,8 @@ impl super::Planner {
             },
         ));
 
-        // Procedure outputs are scalar values, not node/edge IDs
+        // Procedure outputs are values, not node/edge IDs: a node or an edge
+        // among them is a reference, which says so itself.
         for col in &output_columns {
             self.set_column_entity(col, None);
         }

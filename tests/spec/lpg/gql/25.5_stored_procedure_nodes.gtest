@@ -1,0 +1,117 @@
+# A node or an edge that a stored procedure yields is that node or edge, also inside a list
+# (0.6.5): it was a map, so `z <> q` and `NOT z IN q` held for every node and a DELETE after one
+# removed the nodes to keep.
+
+meta:
+  language: gql
+  model: lpg
+  title: Nodes and edges a stored procedure yields
+  dataset: empty
+
+tests:
+
+  - name: a_yielded_node_equals_itself
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE second() RETURNS (q NODE) AS { MATCH (q:P {k: 2}) RETURN q }"
+    query: "CALL second() YIELD q MATCH (z:P) WHERE z = q RETURN z.k AS k"
+    expect:
+      rows:
+        - [2]
+
+  - name: the_other_nodes_are_not_the_yielded_one
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE second() RETURNS (q NODE) AS { MATCH (q:P {k: 2}) RETURN q }"
+    query: "CALL second() YIELD q MATCH (z:P) WHERE z <> q RETURN z.k AS k"
+    expect:
+      rows:
+        - [1]
+        - [3]
+
+  - name: the_other_nodes_are_not_in_a_yielded_list
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE listed() RETURNS (q LIST) AS { MATCH (p:P {k: 2}) RETURN collect(p) AS q }"
+    query: "CALL listed() YIELD q MATCH (z:P) WHERE NOT z IN q RETURN z.k AS k"
+    expect:
+      rows:
+        - [1]
+        - [3]
+
+  - name: a_match_reaches_the_yielded_node
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE second() RETURNS (q NODE) AS { MATCH (q:P {k: 2}) RETURN q }"
+    query: "CALL second() YIELD q MATCH (z)-[:R]->(q) RETURN z.k AS k, labels(q) AS l"
+    expect:
+      rows:
+        - [1, [P]]
+
+  - name: a_node_of_a_yielded_list_has_labels_and_properties
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE listed() RETURNS (q LIST) AS { MATCH (p:P {k: 2}) RETURN collect(p) AS q }"
+    query: "CALL listed() YIELD q RETURN labels(q[0]) AS l, q[0].k AS k"
+    expect:
+      rows:
+        - [[P], 2]
+
+  - name: a_procedure_passes_on_the_node_of_another
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE second() RETURNS (q NODE) AS { MATCH (q:P {k: 2}) RETURN q }"
+      - "CREATE PROCEDURE outer_one() RETURNS (q NODE) AS { CALL second() YIELD q RETURN q }"
+    query: "CALL outer_one() YIELD q MATCH (z:P) WHERE z = q RETURN z.k AS k"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_column_declared_as_a_map_holds_a_map
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE mapped() RETURNS (q MAP) AS { MATCH (q:P {k: 2}) RETURN q }"
+    query: "CALL mapped() YIELD q RETURN q._labels AS l, labels(q) AS none, q.k AS k"
+    expect:
+      rows:
+        - [[P], null, 2]
+
+  - name: delete_all_but_the_yielded_node
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE second() RETURNS (q NODE) AS { MATCH (q:P {k: 2}) RETURN q }"
+      - "CALL second() YIELD q MATCH (z:P) WHERE z <> q DETACH DELETE z"
+    query: "MATCH (z:P) RETURN z.k AS k"
+    expect:
+      rows:
+        - [2]
+
+  - name: delete_all_but_the_nodes_of_a_yielded_list
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE listed() RETURNS (q LIST) AS { MATCH (p:P {k: 2}) RETURN collect(p) AS q }"
+      - "CALL listed() YIELD q MATCH (z:P) WHERE NOT z IN q DETACH DELETE z"
+    query: "MATCH (z:P) RETURN z.k AS k"
+    expect:
+      rows:
+        - [2]
+
+  - name: set_a_property_of_the_yielded_node
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE second() RETURNS (q NODE) AS { MATCH (q:P {k: 2}) RETURN q }"
+      - "CALL second() YIELD q SET q.n = 5"
+    query: "MATCH (z:P) RETURN z.k AS k, z.n AS n"
+    expect:
+      rows:
+        - [1, null]
+        - [2, 5]
+        - [3, null]
+
+  - name: a_call_beside_a_return_in_an_except
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2}), (:P {k: 3})"
+      - "CREATE PROCEDURE second() RETURNS (q NODE) AS { MATCH (q:P {k: 2}) RETURN q }"
+    query: "MATCH (q:P) RETURN q EXCEPT CALL second()"
+    expect:
+      count: 2

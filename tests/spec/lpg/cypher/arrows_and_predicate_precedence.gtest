@@ -104,3 +104,47 @@ tests:
     expect:
       rows:
         - [false]
+
+  # ---------------------------------------------------------------------------
+  # Text openCypher's grammar does not have
+  # ---------------------------------------------------------------------------
+
+  - name: a_relationship_without_the_end_of_its_arrow_is_a_syntax_error
+    # Reported by weeksie in #881. It matched either direction.
+    query: "MATCH (a:Person)-[r](b) RETURN a.name, b.name"
+    expect:
+      error: "Expected '-' or '->' after the relationship's ']'"
+
+  - name: a_pattern_predicate_without_the_end_of_its_arrow_is_a_syntax_error
+    # Reported by weeksie in #881.
+    query: "MATCH (a:Person), (b:Person) WHERE (a)-[:KNOWS](b) RETURN a.name, b.name"
+    expect:
+      error: "syntax error"
+
+  - name: a_relationship_with_an_arrow_and_no_closing_dash_has_that_direction
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (a:Person)<-[r](b) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Gus, Alix]
+
+  - name: a_relationship_with_an_arrow_before_it_has_that_direction
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (a:Person)->[r](b) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: a_comment_that_is_not_closed_is_a_syntax_error
+    # Reported by weeksie in #881. It hid the rest of the query: the LIMIT.
+    query: "MATCH (a:Person) RETURN a.name /* LIMIT 1"
+    expect:
+      error: "The comment is not closed"
+
+  - name: a_closed_comment_and_one_in_a_string_are_read
+    query: "RETURN '/* text' AS s /* a comment */"
+    expect:
+      rows:
+        - ["/* text"]

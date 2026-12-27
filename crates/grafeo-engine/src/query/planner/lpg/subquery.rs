@@ -10,11 +10,12 @@
 //! Below a write, every subquery runs so, after the whole input is read: it
 //! then sees what all the rows wrote, also those after its own.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
+use super::join::subquery_output;
 use super::{Arc, Error, LogicalExpression, LogicalOperator, Operator, Result, Value};
 use crate::query::plan::{
-    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, LimitOp, MapProjectionEntry,
+    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, FilterOp, LimitOp, MapProjectionEntry,
     ParameterScanOp, ProjectOp, Projection, ReturnItem, add_all, collect_expression_variables,
 };
 use crate::query::planner::common::output_column_name;
@@ -261,7 +262,8 @@ impl super::Planner {
 
     /// Plans a `VALUE` subquery once per row of `steps`: the value of the one
     /// column its first row returns, or null when it returns no row, added
-    /// as `column` (see [`Self::plan_counted_subquery`] for the rest).
+    /// as `column` (see [`Self::plan_counted_subquery`] for the rest). A node
+    /// or an edge stays one, as with a `CALL` (see [`subquery_output`]).
     fn plan_value_subquery(
         &self,
         run: PerRow<'_>,
@@ -274,6 +276,10 @@ impl super::Planner {
                 "A VALUE subquery returns one column",
             ))
         })?;
+        // Seeded while its RETURN is one: the name it gives (`RETURN x AS a`) is
+        // no variable of the row, whatever the row calls its own
+        let (seeded, shared, _) = seed_with_row(run.outer_columns, subplan)?;
+        let output = subquery_output(&seeded, false).unwrap_or(seeded);
         let valued = LogicalOperator::Project(ProjectOp {
             projections: vec![Projection {
                 expression: LogicalExpression::Variable(returned),
@@ -281,17 +287,16 @@ impl super::Planner {
             }],
             input: Box::new(LogicalOperator::Limit(LimitOp {
                 count: 1.into(),
-                input: Box::new(subplan),
+                input: Box::new(output),
             })),
             pass_through_input: false,
         });
-        let (seeded, shared, _) = seed_with_row(run.outer_columns, valued)?;
         let added = AddedColumn {
             logical_type: LogicalType::Any,
             optional: true,
             skipped: Value::Null,
         };
-        self.join_per_row(run, steps, &seeded, shared, &added)
+        self.join_per_row(run, steps, &valued, shared, &added)
     }
 
     /// Joins `inner`, which gives the `added` column and at most one row, to
@@ -427,10 +432,10 @@ pub(super) fn seed_with_row(
             .collect(),
     };
     let mut seeded = subplan;
-    let parameters = LogicalOperator::ParameterScan(ParameterScanOp {
+    let parameters = ParameterScanOp {
         columns: shared.clone(),
-    });
-    if !shared.is_empty() && !seed_with_parameters(&mut seeded, parameters) {
+    };
+    if !shared.is_empty() && !seed_with_parameters(&mut seeded, &parameters) {
         return Err(Error::Internal(
             "Unsupported subquery: no pattern to start from the outer row".to_string(),
         ));
@@ -648,9 +653,9 @@ fn is_not_false(expression: LogicalExpression) -> LogicalExpression {
 /// scan of an outer variable reuses its value). A parameter scan the
 /// translator joined with the pattern (a join without a condition, which would
 /// pair every outer row with every match) gives way to the pattern, seeded the
-/// same way; one on its own is replaced. Returns false when the plan has no
-/// scan to start from.
-fn seed_with_parameters(plan: &mut LogicalOperator, parameters: LogicalOperator) -> bool {
+/// same way; one on its own is replaced. Every side of a union starts from the
+/// outer row. Returns false when the plan has no scan to start from.
+fn seed_with_parameters(plan: &mut LogicalOperator, parameters: &ParameterScanOp) -> bool {
     if let LogicalOperator::Join(join) = plan
         && (matches!(*join.left, LogicalOperator::ParameterScan(_))
             || matches!(*join.right, LogicalOperator::ParameterScan(_)))
@@ -667,27 +672,30 @@ fn seed_with_parameters(plan: &mut LogicalOperator, parameters: LogicalOperator)
         // The one empty row a subquery that starts with OPTIONAL MATCH
         // starts from becomes the outer row.
         LogicalOperator::ParameterScan(_) | LogicalOperator::Empty => {
-            *plan = parameters;
+            *plan = LogicalOperator::ParameterScan(parameters.clone());
             true
         }
         LogicalOperator::NodeScan(scan) => match &mut scan.input {
             Some(input) => seed_with_parameters(input, parameters),
             None => {
-                scan.input = Some(Box::new(parameters));
+                scan.input = Some(Box::new(LogicalOperator::ParameterScan(parameters.clone())));
                 true
             }
         },
         LogicalOperator::EdgeScan(scan) => match &mut scan.input {
             Some(input) => seed_with_parameters(input, parameters),
             None => {
-                scan.input = Some(Box::new(parameters));
+                scan.input = Some(Box::new(LogicalOperator::ParameterScan(parameters.clone())));
                 true
             }
         },
         LogicalOperator::Expand(expand) => seed_with_parameters(&mut expand.input, parameters),
         LogicalOperator::ShortestPath(path) => seed_with_parameters(&mut path.input, parameters),
         LogicalOperator::Filter(filter) => seed_with_parameters(&mut filter.input, parameters),
-        LogicalOperator::Project(project) => seed_with_parameters(&mut project.input, parameters),
+        LogicalOperator::Project(project) => {
+            keep_parameters(project, parameters);
+            seed_with_parameters(&mut project.input, parameters)
+        }
         LogicalOperator::Return(ret) => seed_with_parameters(&mut ret.input, parameters),
         LogicalOperator::Aggregate(aggregate) => {
             seed_with_parameters(&mut aggregate.input, parameters)
@@ -705,13 +713,60 @@ fn seed_with_parameters(plan: &mut LogicalOperator, parameters: LogicalOperator)
         LogicalOperator::SubqueryJoin(join) => seed_with_parameters(&mut join.left, parameters),
         LogicalOperator::Unwind(unwind) => {
             if matches!(*unwind.input, LogicalOperator::Empty) {
-                *unwind.input = parameters;
+                *unwind.input = LogicalOperator::ParameterScan(parameters.clone());
                 true
             } else {
                 seed_with_parameters(&mut unwind.input, parameters)
             }
         }
+        LogicalOperator::Union(union) => union
+            .inputs
+            .iter_mut()
+            .all(|side| seed_with_parameters(side, parameters)),
         _ => false,
+    }
+}
+
+/// Lets the `parameters`, columns of the outer row, through `project`, which gives
+/// the columns of a union of patterns or of a repeated one: what comes after it reads
+/// them too. A side of a union that does not bind such a name holds the row's value
+/// for it, not null, and a node a side gives that name must be the row's.
+///
+/// Not inlined: [`seed_with_parameters`] calls itself once per level of the plan.
+#[inline(never)]
+fn keep_parameters(project: &mut ProjectOp, parameters: &ParameterScanOp) {
+    if project.pass_through_input {
+        return;
+    }
+    for name in &parameters.columns {
+        let row = LogicalExpression::Variable(name.clone());
+        let given = project.projections.iter_mut().find(|projection| {
+            output_column_name(projection.alias.as_deref(), &projection.expression) == *name
+        });
+        let Some(given) = given else {
+            project.projections.push(Projection {
+                expression: row,
+                alias: Some(name.clone()),
+            });
+            continue;
+        };
+        match &given.expression {
+            LogicalExpression::Literal(Value::Null) => given.expression = row,
+            LogicalExpression::Variable(node) if node != name => {
+                let input = std::mem::replace(&mut *project.input, LogicalOperator::Empty);
+                *project.input = LogicalOperator::Filter(FilterOp {
+                    predicate: LogicalExpression::Binary {
+                        left: Box::new(given.expression.clone()),
+                        op: BinaryOp::SameElement,
+                        right: Box::new(row.clone()),
+                    },
+                    input: Box::new(input),
+                    pushdown_hint: None,
+                });
+                given.expression = row;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -721,8 +776,14 @@ fn seed_with_parameters(plan: &mut LogicalOperator, parameters: LogicalOperator)
 /// `UNWIND` variable, a parameter scan of outer variables). Such a subquery
 /// runs per row; one tied to the row by shared pattern variables alone can be
 /// a semi-join on them. One that starts with OPTIONAL MATCH is not tied by
-/// its patterns (its row of nulls binds none of them), so it runs per row too.
-pub(super) fn reads_outer_values(subplan: &LogicalOperator) -> bool {
+/// its patterns (its row of nulls binds none of them), so it runs per row too,
+/// and so does one that binds a name of the row in some of its rows only.
+///
+/// `outer` holds the names of the row (`None`: not known, any name may be one).
+pub(super) fn reads_outer_values(
+    subplan: &LogicalOperator,
+    outer: Option<&HashSet<String>>,
+) -> bool {
     if starts_with_optional_match(subplan) {
         return true;
     }
@@ -731,112 +792,162 @@ pub(super) fn reads_outer_values(subplan: &LogicalOperator) -> bool {
     };
     let mut bound = HashSet::new();
     bound_names(subplan, &mut bound);
-    used.iter().any(|name| !bound.contains(name))
+    if used.iter().any(|name| !bound.contains(name)) {
+        return true;
+    }
+    let mut partly = HashSet::new();
+    partly_bound_names(subplan, &mut partly);
+    partly
+        .iter()
+        .any(|name| used.contains(name) && outer.is_none_or(|outer| outer.contains(name)))
 }
 
-/// The names the expressions of `subplan` read, those of its own subqueries included, and it does
-/// not bind: variables of the outer row, or unknown ones. None of a plan with an operator
-/// [`subplan_variables`] does not look into, and not those that only a list expression with a
-/// subquery in it reads.
-pub(crate) fn names_from_outside(subplan: &LogicalOperator) -> HashSet<String> {
-    fn read(plan: &LogicalOperator, names: &mut HashSet<String>) {
+/// The names the patterns of `plan` bind in some of its rows and leave null in
+/// others: those only an OPTIONAL MATCH binds, and those a side of a union of
+/// patterns lacks (its projection gives them as null). A row without a value is
+/// tied to no outer row, so a join on the name would miss it.
+fn partly_bound_names(plan: &LogicalOperator, names: &mut HashSet<String>) {
+    match plan {
+        LogicalOperator::LeftJoin(join) => {
+            let (mut kept, mut optional) = (HashSet::new(), HashSet::new());
+            bound_names(&join.left, &mut kept);
+            bound_names(&join.right, &mut optional);
+            names.extend(optional.into_iter().filter(|name| !kept.contains(name)));
+        }
+        LogicalOperator::Project(project) => {
+            let nulls = project.projections.iter().filter(|projection| {
+                matches!(
+                    projection.expression,
+                    LogicalExpression::Literal(Value::Null)
+                )
+            });
+            names.extend(nulls.filter_map(|projection| projection.alias.clone()));
+        }
+        _ => {}
+    }
+    for child in plan.children() {
+        partly_bound_names(child, names);
+    }
+}
+
+/// The variables the subqueries and pattern comprehensions of `expression`
+/// name (see [`subplan_variables`]), or `None` when one names what is not known
+/// here. In the body of a list comprehension, a list predicate or a `reduce`
+/// the names those bind are their own.
+pub(crate) fn subquery_reads(expression: &LogicalExpression) -> Option<HashSet<String>> {
+    names_in_subqueries(expression, &subplan_variables)
+}
+
+/// The names the expressions of `plan` read that nothing in `plan` binds. A
+/// name that a subquery or a comprehension in one binds is its own. `None`
+/// when one names what is not known here.
+pub(crate) fn unbound_reads(plan: &LogicalOperator) -> Option<HashSet<String>> {
+    fn read(plan: &LogicalOperator, names: &mut HashSet<String>) -> Option<()> {
         for expression in plan.expressions() {
-            outer_reads(expression, names);
+            add_all(names, names_in_subqueries(expression, &unbound_reads)?);
+            collect_expression_variables(&without_comprehensions(expression.clone()), names);
         }
-        for child in plan.children() {
-            read(child, names);
-        }
+        (plan.children().into_iter()).try_for_each(|child| read(child, names))
     }
+
+    subplan_variables(plan)?;
     let mut names = HashSet::new();
-    if subplan_variables(subplan).is_some() {
-        read(subplan, &mut names);
-        let mut bound = HashSet::new();
-        bound_names(subplan, &mut bound);
-        names.retain(|name| !bound.contains(name));
-    }
-    names
+    read(plan, &mut names)?;
+    let mut bound = HashSet::new();
+    bound_names(plan, &mut bound);
+    names.retain(|name| !bound.contains(name));
+    Some(names)
 }
 
-/// Adds the names `expression` reads, those its subqueries and pattern comprehensions read from
-/// outside included (see [`names_from_outside`]).
-fn outer_reads(expression: &LogicalExpression, names: &mut HashSet<String>) {
-    /// `expression` without its pattern comprehensions, whose names go to `names`.
-    fn take(expression: LogicalExpression, names: &mut HashSet<String>) -> LogicalExpression {
+/// [`subquery_reads`], with `in_plan` giving the names of a subquery's plan.
+pub(crate) fn names_in_subqueries(
+    expression: &LogicalExpression,
+    in_plan: &dyn Fn(&LogicalOperator) -> Option<HashSet<String>>,
+) -> Option<HashSet<String>> {
+    /// Adds the names in `expression` to `names`, and clears `known` when it
+    /// has some that are not known; gives what is left of it.
+    fn read(
+        expression: LogicalExpression,
+        in_plan: &dyn Fn(&LogicalOperator) -> Option<HashSet<String>>,
+        names: &mut HashSet<String>,
+        known: &mut bool,
+    ) -> LogicalExpression {
+        let mut own = HashSet::new();
         match expression {
+            LogicalExpression::ExistsSubquery(plan)
+            | LogicalExpression::CountSubquery(plan)
+            | LogicalExpression::ValueSubquery(plan) => match in_plan(&plan) {
+                Some(read) => own = read,
+                None => *known = false,
+            },
             LogicalExpression::PatternComprehension {
                 subplan,
                 projection,
+            } => match in_plan(&subplan) {
+                Some(in_pattern) => {
+                    own = in_pattern;
+                    let mut projected = HashSet::new();
+                    collect_expression_variables(
+                        &without_comprehensions((*projection).clone()),
+                        &mut projected,
+                    );
+                    read(*projection, in_plan, &mut projected, known);
+                    // `in_plan` has decided on the names of the pattern.
+                    let pattern = subplan_variables(&subplan).unwrap_or_default();
+                    projected.retain(|name| !pattern.contains(name));
+                    add_all(&mut own, projected);
+                }
+                None => *known = false,
+            },
+            LogicalExpression::ListComprehension {
+                variable,
+                list_expr,
+                filter_expr,
+                map_expr,
             } => {
-                let mut read = names_from_outside(&subplan);
-                outer_reads(&projection, &mut read);
-                let mut own = HashSet::new();
-                bound_names(&subplan, &mut own);
-                read.retain(|name| !own.contains(name));
-                add_all(names, read);
-                LogicalExpression::Literal(Value::Null)
+                read(*map_expr, in_plan, &mut own, known);
+                if let Some(filter) = filter_expr {
+                    read(*filter, in_plan, &mut own, known);
+                }
+                own.remove(&variable);
+                read(*list_expr, in_plan, names, known);
             }
-            LogicalExpression::ListComprehension { .. }
-            | LogicalExpression::ListPredicate { .. }
-            | LogicalExpression::Reduce { .. }
-                if crate::query::plan::has_subquery(&expression) =>
-            {
-                LogicalExpression::Literal(Value::Null)
+            LogicalExpression::ListPredicate {
+                variable,
+                list_expr,
+                predicate,
+                ..
+            } => {
+                read(*predicate, in_plan, &mut own, known);
+                own.remove(&variable);
+                read(*list_expr, in_plan, names, known);
             }
-            other => other.map_children(|child| take(child, names)),
+            LogicalExpression::Reduce {
+                accumulator,
+                initial,
+                variable,
+                list,
+                expression,
+            } => {
+                read(*expression, in_plan, &mut own, known);
+                own.remove(&accumulator);
+                own.remove(&variable);
+                read(*initial, in_plan, names, known);
+                read(*list, in_plan, names, known);
+            }
+            other => return other.map_children(|child| read(child, in_plan, names, known)),
         }
+        add_all(names, own);
+        LogicalExpression::Literal(Value::Null)
     }
-    if !crate::query::plan::has_subquery(expression) {
-        collect_expression_variables(expression, names);
-        return;
-    }
-    let rest = take(expression.clone(), names);
-    collect_expression_variables(&rest, names);
-    add_all(names, subquery_names(&rest).1);
-}
 
-/// Adds to `names` the names that `subplan` reads and nothing up to it binds: `outside`, what
-/// [`names_from_outside`] gives for it, without the names of `around`, and those of the subqueries
-/// in its expressions, and of what stands beside them, at any depth.
-pub(crate) fn unbound_names(
-    subplan: &LogicalOperator,
-    outside: &HashSet<String>,
-    around: &HashSet<String>,
-    names: &mut BTreeSet<String>,
-) {
-    fn nesting<'a>(plan: &'a LogicalOperator, found: &mut Vec<&'a LogicalExpression>) {
-        let expressions = plan.expressions().into_iter();
-        found.extend(expressions.filter(|expression| crate::query::plan::has_subquery(expression)));
-        for child in plan.children() {
-            nesting(child, found);
-        }
+    if !crate::query::plan::has_subquery(expression) {
+        return Some(HashSet::new());
     }
-    names.extend(outside.difference(around).cloned());
-    let mut expressions = Vec::new();
-    nesting(subplan, &mut expressions);
-    if expressions.is_empty() || subplan_variables(subplan).is_none() {
-        return;
-    }
-    let mut bound = around.clone();
-    bound_names(subplan, &mut bound);
-    for expression in expressions {
-        let mut beside = expression.clone();
-        let _ = visit_subqueries(&mut beside, &mut |subquery| {
-            let found = std::mem::replace(subquery, LogicalExpression::Literal(Value::Null));
-            if let LogicalExpression::ExistsSubquery(plan)
-            | LogicalExpression::CountSubquery(plan)
-            | LogicalExpression::ValueSubquery(plan) = found
-            {
-                unbound_names(&plan, &names_from_outside(&plan), &bound, names);
-            }
-            Ok(())
-        });
-        // A pattern comprehension, whose projection reads names of its own pattern, stays.
-        if !crate::query::plan::has_subquery(&beside) {
-            let mut read = HashSet::new();
-            collect_expression_variables(&beside, &mut read);
-            names.extend(read.difference(&bound).cloned());
-        }
-    }
+    let mut names = HashSet::new();
+    let mut known = true;
+    read(expression.clone(), in_plan, &mut names, &mut known);
+    known.then_some(names)
 }
 
 /// Adds to `names` every name `plan` gives a variable at any place, in its subqueries too.
@@ -877,27 +988,6 @@ fn names_given_in_subqueries(plan: &LogicalOperator, names: &mut HashSet<String>
         });
     }
     known
-}
-
-/// The names the subqueries of `expression` have (see [`subplan_variables`]), and those of them
-/// they read from outside (see [`names_from_outside`]).
-pub(super) fn subquery_names(expression: &LogicalExpression) -> (HashSet<String>, HashSet<String>) {
-    let mut names = HashSet::new();
-    let mut outside = HashSet::new();
-    if !crate::query::plan::has_subquery(expression) {
-        return (names, outside);
-    }
-    let _ = visit_subqueries(&mut expression.clone(), &mut |subquery| {
-        if let LogicalExpression::ExistsSubquery(plan)
-        | LogicalExpression::CountSubquery(plan)
-        | LogicalExpression::ValueSubquery(plan) = subquery
-        {
-            add_all(&mut names, subplan_variables(plan).unwrap_or_default());
-            add_all(&mut outside, names_from_outside(plan));
-        }
-        Ok(())
-    });
-    (names, outside)
 }
 
 /// Whether `plan` starts with an OPTIONAL MATCH: a left join of one empty row.
@@ -976,11 +1066,92 @@ pub(crate) fn bound_names(plan: &LogicalOperator, names: &mut HashSet<String>) {
     }
 }
 
-/// Every variable name `plan` binds or reads, also in the subqueries of its
-/// expressions; `None` when it has an operator this does not look into.
+/// Every variable name `plan`, the body of a subquery, binds or reads, also in
+/// the subqueries of its expressions; `None` when it has an operator this does
+/// not look into. Not the paths its patterns name: each is the body's own, also
+/// when the row has a path of that name, and no name the two share.
 pub(crate) fn subplan_variables(plan: &LogicalOperator) -> Option<HashSet<String>> {
     let mut names = HashSet::new();
-    plan_names(plan, &mut names).then_some(names)
+    if !plan_names(plan, &mut names) {
+        return None;
+    }
+    let mut paths = Vec::new();
+    crate::query::optimizer::named_paths(plan, &mut paths);
+    for path in &paths {
+        names.remove(path);
+    }
+    Some(names)
+}
+
+/// Adds the [`subplan_variables`] of `body`, a subquery in a plan; false when
+/// they are not known.
+///
+/// Not inlined: [`expression_names`] calls itself once per level of the expression.
+#[inline(never)]
+fn body_names(body: &LogicalOperator, names: &mut HashSet<String>) -> bool {
+    subplan_variables(body)
+        .map(|own| crate::query::plan::add_all(names, own))
+        .is_some()
+}
+
+/// [`subplan_variables`] without the names `plan` gives a column of its own:
+/// an alias of a `RETURN`, a `WITH` or an aggregate that nothing below it
+/// names. What names it above (an `ORDER BY`, a `HAVING`) reads that column. An
+/// alias in one part leaves the name out for all of `plan`, which can be a name
+/// too few and never one too many.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn subplan_reads(plan: &LogicalOperator) -> Option<HashSet<String>> {
+    fn given(plan: &LogicalOperator, names: &mut HashSet<String>) {
+        let mut below = HashSet::new();
+        let (aliases, known): (Vec<&String>, bool) = match plan {
+            LogicalOperator::Return(ret) => (
+                ret.items.iter().filter_map(|i| i.alias.as_ref()).collect(),
+                plan_names(plan, &mut below),
+            ),
+            LogicalOperator::Project(project) => (
+                (project.projections.iter())
+                    .filter_map(|p| p.alias.as_ref())
+                    .collect(),
+                plan_names(plan, &mut below),
+            ),
+            LogicalOperator::Aggregate(aggregate) => {
+                let mut without_having = aggregate.clone();
+                without_having.having = None;
+                (
+                    (aggregate.aggregates.iter())
+                        .filter_map(|a| a.alias.as_ref())
+                        .collect(),
+                    plan_names(&LogicalOperator::Aggregate(without_having), &mut below),
+                )
+            }
+            _ => (Vec::new(), false),
+        };
+        if known {
+            let own = aliases.into_iter().filter(|alias| !below.contains(*alias));
+            names.extend(own.cloned());
+        }
+        for expression in plan.expressions() {
+            let mut expression = expression.clone();
+            let _ = visit_subqueries(&mut expression, &mut |subquery| {
+                if let LogicalExpression::ExistsSubquery(plan)
+                | LogicalExpression::CountSubquery(plan)
+                | LogicalExpression::ValueSubquery(plan) = subquery
+                {
+                    given(plan, names);
+                }
+                Ok(())
+            });
+        }
+        for child in plan.children() {
+            given(child, names);
+        }
+    }
+
+    let mut read = subplan_variables(plan)?;
+    let mut own = HashSet::new();
+    given(plan, &mut own);
+    read.retain(|name| !own.contains(name));
+    Some(read)
 }
 
 fn plan_names(plan: &LogicalOperator, names: &mut HashSet<String>) -> bool {
@@ -1089,7 +1260,7 @@ fn plan_names(plan: &LogicalOperator, names: &mut HashSet<String>) -> bool {
             );
             names.extend(join.marks().map(str::to_string));
             plan_names(&join.left, names)
-                && join.sides.iter().all(|side| plan_names(&side.plan, names))
+                && join.sides.iter().all(|side| body_names(&side.plan, names))
         }
         LogicalOperator::Apply(apply) => {
             names.extend(apply.shared_variables.iter().cloned());
@@ -1191,6 +1362,7 @@ pub(crate) fn expression_names(
                     .as_deref()
                     .is_none_or(|e| expression_names(e, names))
         }
+        // The names these bind are their own in their bodies.
         LogicalExpression::ListComprehension {
             variable,
             list_expr,
@@ -1226,7 +1398,7 @@ pub(crate) fn expression_names(
         }
         LogicalExpression::ExistsSubquery(subplan)
         | LogicalExpression::CountSubquery(subplan)
-        | LogicalExpression::ValueSubquery(subplan) => plan_names(subplan, names),
+        | LogicalExpression::ValueSubquery(subplan) => body_names(subplan, names),
         LogicalExpression::PatternComprehension {
             subplan,
             projection,
@@ -1305,6 +1477,44 @@ mod tests {
         );
     }
 
+    /// What a body with an operator that is not looked into (here a `CALL`) reads
+    /// is not known, also below another body: the `x` it yields is no read.
+    #[test]
+    fn the_reads_of_a_body_with_an_unknown_operator_are_not_known() {
+        use crate::query::plan::{CallProcedureOp, CallWrites, ReturnOp};
+
+        let returned = |expression, input| {
+            LogicalOperator::Return(ReturnOp {
+                items: vec![ReturnItem {
+                    expression,
+                    alias: None,
+                }],
+                distinct: false,
+                input: Box::new(input),
+            })
+        };
+        let body = |input| returned(LogicalExpression::Variable("x".into()), input);
+        let above = |body| {
+            let exists = LogicalExpression::ExistsSubquery(Box::new(body));
+            returned(exists, LogicalOperator::Empty)
+        };
+        let call = || {
+            LogicalOperator::CallProcedure(CallProcedureOp {
+                name: vec!["mine".into()],
+                arguments: Vec::new(),
+                yield_items: None,
+                writes: CallWrites::Nothing,
+            })
+        };
+        assert_eq!(unbound_reads(&body(call())), None);
+        assert_eq!(unbound_reads(&above(body(call()))), None);
+
+        let read = Some(HashSet::from(["x".to_string()]));
+        let empty = || LogicalOperator::Empty;
+        assert_eq!(unbound_reads(&body(empty())), read);
+        assert_eq!(unbound_reads(&above(body(empty()))), read);
+    }
+
     /// A subquery grouping by a name its patterns do not bind (here `k`, an
     /// outer `UNWIND` variable) reads that outer value, so it runs per row;
     /// grouping by its own pattern variable does not.
@@ -1331,8 +1541,8 @@ mod tests {
                 having: None,
             })
         };
-        assert!(reads_outer_values(&grouped_by("k")));
-        assert!(!reads_outer_values(&grouped_by("p")));
+        assert!(reads_outer_values(&grouped_by("k"), None));
+        assert!(!reads_outer_values(&grouped_by("p"), None));
     }
 
     /// A VALUE subquery returns the one column of its RETURN, also through
@@ -1359,6 +1569,49 @@ mod tests {
         assert_eq!(returned_column(&returning("n")), Some("n".to_string()));
         assert_eq!(returned_column(&union("n", "n")), Some("n".to_string()));
         assert_eq!(returned_column(&union("n", "m")), None);
+    }
+
+    /// A name only the optional part binds, or one a side of a union gives as
+    /// null, ties no row of the body to the outer row: such a body runs per row
+    /// when that row has the name, and stays a join when it is the body's own.
+    #[test]
+    fn a_name_bound_in_part_runs_per_row_when_the_row_has_it() {
+        use crate::query::plan::{LeftJoinOp, UnionOp};
+
+        let node = |variable: &str| {
+            LogicalOperator::NodeScan(NodeScanOp {
+                variable: variable.into(),
+                label: None,
+                input: None,
+            })
+        };
+        let optional = LogicalOperator::LeftJoin(LeftJoinOp {
+            left: Box::new(node("b")),
+            right: Box::new(node("a")),
+            condition: None,
+        });
+        let side = |value: LogicalExpression, input| {
+            LogicalOperator::Project(ProjectOp {
+                projections: vec![Projection {
+                    expression: value,
+                    alias: Some("a".into()),
+                }],
+                input: Box::new(input),
+                pass_through_input: false,
+            })
+        };
+        let bound = side(LogicalExpression::Variable("a".into()), node("a"));
+        let null = side(LogicalExpression::Literal(Value::Null), node("b"));
+        let union = |inputs| LogicalOperator::Union(UnionOp { inputs });
+        let row = |name: &str| HashSet::from([name.to_string()]);
+        for body in [&optional, &union(vec![bound.clone(), null])] {
+            assert!(reads_outer_values(body, Some(&row("a"))));
+            assert!(!reads_outer_values(body, Some(&row("z"))));
+            assert!(reads_outer_values(body, None));
+        }
+        assert!(!reads_outer_values(&optional, Some(&row("b"))));
+        let every_side = union(vec![bound.clone(), bound]);
+        assert!(!reads_outer_values(&every_side, Some(&row("a"))));
     }
 
     /// A subquery that starts with OPTIONAL MATCH runs per row (its row of
@@ -1388,8 +1641,8 @@ mod tests {
             edge_types: Vec::new(),
             input: Some(optional()),
         });
-        assert!(reads_outer_values(&optional()));
-        assert!(reads_outer_values(&under_a_node_scan));
-        assert!(reads_outer_values(&under_an_edge_scan));
+        assert!(reads_outer_values(&optional(), None));
+        assert!(reads_outer_values(&under_a_node_scan, None));
+        assert!(reads_outer_values(&under_an_edge_scan, None));
     }
 }

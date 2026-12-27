@@ -25,7 +25,7 @@ In production you would use a model (OpenAI, sentence-transformers, etc.). Here 
 
 ```python
 import numpy as np
-from grafeo import GrafeoDB
+from grafeo import GrafeoDB, vector
 
 np.random.seed(42)
 
@@ -68,7 +68,7 @@ for doc, embedding in zip(documents, embeddings):
             "title": doc["title"],
             "category": doc["category"],
             "year": doc["year"],
-            "embedding": embedding,
+            "embedding": vector(embedding),  # stored as 32-bit floats
         },
     )
     doc_nodes.append(node)

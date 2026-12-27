@@ -156,7 +156,12 @@ fn hash_labels<H: Hasher>(labels: &[String], state: &mut H) {
 }
 
 /// Hashes one match entry, its value by its identity (see
-/// [`HashableValue`]), so values `=` finds equal hash alike.
+/// [`HashableValue`]), so values `=` finds equal hash alike, except a list of
+/// numbers and the vector it equals: a list is claimed by its own numbers, or
+/// two lists that are one vector in 32 bits would conflict (timestamps a minute
+/// apart do). Where a vector index stores the list as the vector, the vector is
+/// claimed. Without one, two transactions that MERGE a list and its vector at
+/// the same time each create a node.
 fn hash_entry<H: Hasher>(name: &str, value: &Value, state: &mut H) {
     name.hash(state);
     HashableValue::from(value).hash(state);
@@ -442,6 +447,12 @@ mod tests {
         assert_ne!(
             node_key(&["A"], &[("k", Value::Int64(1))]),
             node_key(&["A"], &[("k", Value::from("1"))])
+        );
+        // Two lists that are one vector in 32 bits are two values.
+        let at = |n: i64| Value::List(vec![Value::Int64(1_766_500_000_000 + n)].into());
+        assert_ne!(
+            node_key(&["A"], &[("k", at(0))]),
+            node_key(&["A"], &[("k", at(1))])
         );
     }
 

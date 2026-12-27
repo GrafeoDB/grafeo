@@ -23,7 +23,7 @@ use super::{
 use crate::query::functions::check_pattern_match;
 use crate::query::plan::{BinaryOp, Callee};
 use grafeo_common::utils::error::QueryError;
-use grafeo_core::execution::operators::{InSet, UnaryFilterOp};
+use grafeo_core::execution::operators::{FunctionGroup, InSet, UnaryFilterOp};
 use std::sync::Arc;
 
 /// The right side of an `IN` that needs no evaluation per row: its items once, and as a set when
@@ -50,6 +50,24 @@ fn constant_in_list(list: &LogicalExpression) -> Option<(Arc<[Value]>, Option<In
         }
         _ => None,
     }
+}
+
+/// An argument that takes a vector: a constant list of numbers becomes its vector here, once,
+/// where the evaluator would convert it for every row.
+fn constant_vector(argument: FilterExpression) -> FilterExpression {
+    let vector = match &argument {
+        FilterExpression::Literal(list) => list.list_as_vector(),
+        FilterExpression::List(items) => items
+            .iter()
+            .map(|item| match item {
+                FilterExpression::Literal(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<Value>>>()
+            .and_then(|items| Value::List(items.into()).list_as_vector()),
+        _ => None,
+    };
+    vector.map_or(argument, FilterExpression::Literal)
 }
 
 impl super::Planner {
@@ -129,6 +147,24 @@ impl super::Planner {
                     .map(|a| self.convert_expression(a))
                     .collect::<Result<Vec<_>>>()?;
                 match callee {
+                    Callee::Builtin(BuiltinFunction::Vector) => {
+                        let args: Vec<_> = filter_args.into_iter().map(constant_vector).collect();
+                        Ok(match args.as_slice() {
+                            [FilterExpression::Literal(Value::Vector(vector))] => {
+                                FilterExpression::Literal(Value::Vector(Arc::clone(vector)))
+                            }
+                            _ => FilterExpression::FunctionCall {
+                                function: BuiltinFunction::Vector,
+                                args,
+                            },
+                        })
+                    }
+                    Callee::Builtin(function) if function.group() == FunctionGroup::Vector => {
+                        Ok(FilterExpression::FunctionCall {
+                            function: *function,
+                            args: filter_args.into_iter().map(constant_vector).collect(),
+                        })
+                    }
                     Callee::Builtin(function) => Ok(FilterExpression::FunctionCall {
                         function: *function,
                         args: filter_args,
@@ -307,11 +343,11 @@ impl super::Planner {
                 })
             }
             LogicalExpression::ValueSubquery(_) => {
-                // VALUE subqueries should be lifted into Apply at the translator level
-                // before reaching the expression converter. If we get here, it was not lifted.
-                Err(Error::Internal(
-                    "VALUE subquery should have been lifted into Apply by the translator".into(),
-                ))
+                // It runs as a subquery of its own, which this place has no plan for.
+                Err(Error::from(QueryError::unsupported(
+                    "a VALUE subquery is not supported here; compute it in a LET or WITH before \
+                     this clause and use its name",
+                )))
             }
             LogicalExpression::MapProjection { base, entries } => {
                 let physical_entries: Vec<(String, FilterExpression)> = entries

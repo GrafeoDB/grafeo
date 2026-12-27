@@ -203,6 +203,9 @@ pub struct UserProcedureOperator {
     plan: LogicalPlan,
     /// Return column names (from procedure definition).
     return_columns: Vec<String>,
+    /// The output columns declared as a map: a node or an edge there is its
+    /// record.
+    record_columns: Vec<usize>,
     /// YIELD column filter (if specified by caller).
     yield_columns: Option<Vec<String>>,
     /// How the body's planner is built.
@@ -232,21 +235,35 @@ pub struct UserProcedureOperator {
 
 impl UserProcedureOperator {
     /// Creates a new user procedure operator running `plan`, a body
-    /// `bind_body` bound.
+    /// `bind_body` bound, whose columns the procedure declares as `returns`:
+    /// each a name and a type.
     pub(crate) fn new(
         plan: LogicalPlan,
-        return_columns: Vec<String>,
+        returns: &[(String, String)],
         yield_columns: Option<Vec<String>>,
         ctx: ProcedureContext,
     ) -> Self {
+        let return_columns: Vec<String> = returns.iter().map(|(name, _)| name.clone()).collect();
         let output_columns = if let Some(ref yields) = yield_columns {
             yields.clone()
         } else {
             return_columns.clone()
         };
+        let is_map = |column: &String| {
+            returns.iter().any(|(name, declared)| {
+                name == column
+                    && ["MAP", "RECORD"]
+                        .iter()
+                        .any(|map| declared.eq_ignore_ascii_case(map))
+            })
+        };
+        let record_columns = (0..output_columns.len())
+            .filter(|&index| is_map(&output_columns[index]))
+            .collect();
         Self {
             plan,
             return_columns,
+            record_columns,
             yield_columns,
             planning: ctx.planning,
             write_counter: ctx.write_counter,
@@ -282,13 +299,19 @@ impl UserProcedureOperator {
                 .clone()
                 .unwrap_or(grafeo_core::execution::StatementMemory::Unbudgeted),
         );
-        let physical = planner.plan(logical_plan).map_err(OperatorError::from)?;
+        // A body on another graph gives records, any other its nodes and edges.
+        let physical = match logical_plan.graph {
+            Some(_) => planner.plan(logical_plan),
+            None => planner.plan_columns(logical_plan),
+        }
+        .map_err(OperatorError::from)?;
         // Checked before the body runs, so a body that does not fit writes
         // nothing.
         let column_indices = self.projection(physical.columns())?;
 
         // Execute
-        let executor = crate::query::executor::Executor::with_columns(physical.columns().to_vec());
+        let executor = crate::query::executor::Executor::with_columns(physical.columns().to_vec())
+            .keeping_references();
         let mut root_op = physical.into_operator();
         let result: QueryResult = executor
             .execute(root_op.as_mut())
@@ -302,7 +325,7 @@ impl UserProcedureOperator {
             )));
         }
 
-        let rows = match column_indices {
+        let mut rows: Vec<Vec<Value>> = match column_indices {
             None => result.rows,
             Some(indices) => result
                 .rows
@@ -310,6 +333,13 @@ impl UserProcedureOperator {
                 .map(|row| indices.iter().map(|&i| row[i].clone()).collect())
                 .collect(),
         };
+
+        for row in &mut rows {
+            for &column in &self.record_columns {
+                let value = std::mem::replace(&mut row[column], Value::Null);
+                row[column] = planner.record_of(value)?;
+            }
+        }
 
         // The result kept until its rows are read, against the statement's
         // memory: the rows, their values and what those hold on the heap (one

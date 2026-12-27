@@ -182,6 +182,14 @@ fn and_chain(size: usize) -> String {
     format!("MATCH (n:Person) WHERE {terms} RETURN n.v")
 }
 
+/// A `+` chain over an aggregate and a subquery that is also a grouping key,
+/// which the item looks for at each of its levels.
+fn grouped_subquery_sums(size: usize) -> String {
+    let count = "COUNT { MATCH (n)-->() }";
+    let ones = " + 1".repeat(size);
+    format!("MATCH (n) RETURN {count} AS a, count(*) + {count}{ones} AS b")
+}
+
 fn sum_chain(size: usize) -> String {
     format!(
         "RETURN {} AS v",
@@ -365,6 +373,12 @@ fn shared_expression_shapes() -> Vec<Shape> {
         // `+` is not associative (strings, overflow), so its chain is built
         // from the left, one level per operator.
         ("sum chain", sum_chain, NESTING, NESTING - 2),
+        (
+            "sum chain over a grouping subquery",
+            grouped_subquery_sums,
+            NESTING,
+            NESTING - 8,
+        ),
         ("key access chain", key_chain, NESTING, NESTING / 2 - 2),
         ("nested lists", nested_lists, NESTING, NESTING - 2),
         (

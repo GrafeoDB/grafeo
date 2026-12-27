@@ -1,0 +1,47 @@
+# A node that a VALUE subquery gives: it was a map, equal to no node, so a DELETE of the other nodes removed it too.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A node from a VALUE subquery
+  dataset: empty
+
+tests:
+
+  - name: the_node_is_found
+    setup:
+      - "INSERT (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+    query: "LET q = VALUE { MATCH (:P)-[r:R]->(x:P) RETURN x ORDER BY r.s DESC LIMIT 1 } MATCH (z:P) WHERE z = q RETURN z.k AS k"
+    expect:
+      rows:
+        - [3]
+
+  - name: a_match_starts_at_the_node
+    setup:
+      - "INSERT (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+    query: "LET q = VALUE { MATCH (:P)-[r:R]->(x:P) RETURN x ORDER BY r.s DESC LIMIT 1 } MATCH (q)<-[e:R]-(y) RETURN e.s AS s, y.k AS k"
+    expect:
+      rows:
+        - [2, 1]
+        - [3, 2]
+
+  - name: delete_the_other_nodes
+    setup:
+      - "INSERT (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+      - "LET q = VALUE { MATCH (:P)-[r:R]->(x:P) RETURN x ORDER BY r.s DESC LIMIT 1 } MATCH (z:P) WHERE z <> q DETACH DELETE z"
+    query: "MATCH (z:P) RETURN z.k AS k"
+    expect:
+      rows:
+        - [3]
+
+  - name: set_on_the_node
+    setup:
+      - "INSERT (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+      - "LET q = VALUE { MATCH (:P)-[r:R]->(x:P) RETURN x ORDER BY r.s DESC LIMIT 1 } SET q.n = 1"
+    query: "MATCH (z:P) RETURN z.k AS k, z.n AS n"
+    expect:
+      rows:
+        - [1, null]
+        - [2, null]
+        - [3, 1]

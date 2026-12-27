@@ -11,16 +11,22 @@
 //! number its integer, its float and its decimal), and the values no such
 //! probe finds (a list or a map of numbers) wait in a side table by their `=`
 //! class, which is empty for a property that holds none of them.
+//!
+//! A vector equals the list of its numbers, whose class would be shared by every
+//! list with the same numbers in 32 bits, so each keeps a class of its own: a
+//! lookup of a list asks its class and, once the index has held a vector, the
+//! class of the vector it equals; a lookup of a vector asks its class and reads
+//! the lists, if the index has held any.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use grafeo_common::types::{Decimal, HashableValue, NodeId, Value};
+use grafeo_common::types::{Decimal, HashableValue, NodeId, TemporalComparison, Value};
 use grafeo_common::utils::hash::FxHashSet;
 
 use crate::execution::operators::HashKey;
-use crate::execution::operators::value_utils::ValueKinds;
+use crate::execution::operators::value_utils::{ValueKinds, holds_null, holds_vector};
 
 /// The index of one node property.
 #[derive(Debug, Default)]
@@ -35,6 +41,8 @@ pub(crate) struct PropertyIndex {
     /// cleared, so it errs toward a read of the values themselves after a delete. Built again with
     /// the index when a database opens, as the index is.
     kinds: AtomicU32,
+    /// Whether it has held a value that is or holds a vector; never cleared, as `kinds`.
+    vectors: AtomicBool,
     /// The heap bytes the index holds by [`entry_bytes`], kept as its entries change (see
     /// [`counted_bytes`](Self::counted_bytes)).
     counted: AtomicUsize,
@@ -114,6 +122,9 @@ impl PropertyIndex {
             }
             Entry::Vacant(entry) => {
                 let (mut bytes, mut freed) = (0, 0);
+                if holds_vector(entry.key().inner()) {
+                    self.vectors.store(true, Ordering::Relaxed);
+                }
                 if let Some(class) = other_class(entry.key().inner()) {
                     let mut others = self.others_by_class.entry(class).or_default();
                     // A new class's set is empty: its bytes before are the class's own.
@@ -177,23 +188,19 @@ impl PropertyIndex {
             .map_or_default(|nodes| nodes.iter().copied().collect())
     }
 
+    /// Whether it has held a value that is or holds a vector.
+    pub(crate) fn held_vector(&self) -> bool {
+        self.vectors.load(Ordering::Relaxed)
+    }
+
     /// The nodes whose value `=` may find equal to `key`: every one it finds
     /// equal, and maybe others, for a filter to decide.
     pub(crate) fn nodes_maybe_equal(&self, key: &Value) -> Vec<NodeId> {
-        let Some(class) = HashKey::for_equality(key) else {
+        let Some(classes) = Classes::of(key) else {
             return Vec::new(); // NULL equals nothing
         };
         let mut found = FxHashSet::default();
-        for probe in probes(key) {
-            if let Some(nodes) = self.values.get(&probe) {
-                found.extend(nodes.iter().copied());
-            }
-        }
-        let others: Vec<HashableValue> = self
-            .others_by_class
-            .get(&class)
-            .map_or_default(|others| others.iter().cloned().collect());
-        for value in &others {
+        for value in probes(key).iter().chain(&self.others(&classes)) {
             if let Some(nodes) = self.values.get(value) {
                 found.extend(nodes.iter().copied());
             }
@@ -203,11 +210,48 @@ impl PropertyIndex {
         found
     }
 
+    /// The values no probe finds that a lookup of a key with `classes` finds. A copy: a value's
+    /// entry is locked before its class, so none is read here under a lock of its class.
+    fn others(&self, classes: &Classes) -> Vec<HashableValue> {
+        let of_class = |class: &HashKey| {
+            self.others_by_class
+                .get(class)
+                .map_or_default(|others| others.iter().cloned().collect::<Vec<_>>())
+        };
+        match classes {
+            Classes::Probed => Vec::new(),
+            Classes::Own { own, beside } => {
+                let mut others = of_class(own);
+                if own != beside && self.held_vector() {
+                    others.extend(of_class(beside));
+                }
+                others
+            }
+            Classes::HoldsVector { beside, kinds } => {
+                let mut others = of_class(beside);
+                if kinds.within(self.kinds()) {
+                    for class in &self.others_by_class {
+                        others.extend(
+                            class
+                                .value()
+                                .iter()
+                                .filter(|other| {
+                                    !holds_vector(other.inner()) && classes.meet(other.inner())
+                                })
+                                .cloned(),
+                        );
+                    }
+                }
+                others
+            }
+        }
+    }
+
     /// Whether [`nodes_maybe_equal`](Self::nodes_maybe_equal) finds at most
     /// `limit` nodes for `key`, stopping once it is sure: a node under two
     /// values counts twice, so it may answer no for a key just within the limit.
     pub(crate) fn candidates_within(&self, key: &Value, limit: usize) -> bool {
-        let Some(class) = HashKey::for_equality(key) else {
+        let Some(classes) = Classes::of(key) else {
             return true; // NULL equals nothing
         };
         let probes = probes(key);
@@ -220,11 +264,10 @@ impl PropertyIndex {
             .iter()
             .enumerate()
             .all(|(index, value)| probes[..index].contains(value) || within(value))
-            && self.others_by_class.get(&class).is_none_or(|others| {
-                others
-                    .iter()
-                    .all(|value| probes.contains(value) || within(value))
-            })
+            && self
+                .others(&classes)
+                .iter()
+                .all(|value| probes.contains(value) || within(value))
     }
 
     /// How many distinct values the index holds.
@@ -240,7 +283,7 @@ impl PropertyIndex {
 /// would find for the value the reader sees.
 #[derive(Debug)]
 pub(crate) struct MaybeEqual {
-    class: HashKey,
+    classes: Classes,
     probes: Vec<HashableValue>,
 }
 
@@ -249,7 +292,7 @@ impl MaybeEqual {
     /// to (NULL).
     pub(crate) fn new(key: &Value) -> Option<Self> {
         Some(Self {
-            class: HashKey::for_equality(key)?,
+            classes: Classes::of(key)?,
             probes: probes(key),
         })
     }
@@ -308,10 +351,63 @@ impl MaybeEqual {
     /// Whether the lookup finds `value`: a probe of the key, or a value no
     /// probe finds in the key's `=` class.
     pub(crate) fn finds(&self, value: &Value) -> bool {
-        let value = HashableValue::new(value.clone());
-        self.probes.contains(&value)
-            || other_class(value.inner()).is_some_and(|class| class == self.class)
+        self.classes.meet(value) || self.probes.contains(&HashableValue::new(value.clone()))
     }
+}
+
+/// The `=` classes in which a lookup of one key finds the values that no probe of it does.
+#[derive(Debug)]
+enum Classes {
+    /// None: every value equal to the key is found by a probe.
+    Probed,
+    /// A key without a vector: the class of the values without one, and that of the values that
+    /// hold one.
+    Own { own: HashKey, beside: HashKey },
+    /// A key that is or holds a vector: its class, and the kinds of the values without one that it
+    /// may equal (a list for a vector), which each have a class of their own.
+    HoldsVector { beside: HashKey, kinds: ValueKinds },
+}
+
+impl Classes {
+    /// The classes of `key`; `None` for one `=` finds nothing equal to (it is or holds a null).
+    fn of(key: &Value) -> Option<Self> {
+        if is_found_by_probes(key) {
+            return (!holds_null(key)).then_some(Self::Probed);
+        }
+        let beside = beside_vectors(key)?;
+        Some(if holds_vector(key) {
+            let kinds = match key {
+                Value::Vector(_) => ValueKinds::LISTS,
+                other => ValueKinds::of(other),
+            };
+            Self::HoldsVector { beside, kinds }
+        } else {
+            Self::Own {
+                own: HashKey::for_equality(key)?,
+                beside,
+            }
+        })
+    }
+
+    /// Whether `value`, in the class [`other_class`] gives it, is among them.
+    fn meet(&self, value: &Value) -> bool {
+        if is_found_by_probes(value) {
+            return false;
+        }
+        match self {
+            Self::Probed => false,
+            Self::Own { own, beside } => {
+                let class = if holds_vector(value) { beside } else { own };
+                other_class(value).as_ref() == Some(class)
+            }
+            Self::HoldsVector { beside, .. } => beside_vectors(value).as_ref() == Some(beside),
+        }
+    }
+}
+
+/// The `=` class of a value beside vectors: a list of numbers has the class of the vector it equals.
+fn beside_vectors(value: &Value) -> Option<HashKey> {
+    HashKey::for_equality_beside_vectors_in(value, TemporalComparison::default())
 }
 
 /// The values a key is looked up as: the key itself; for an integer, its
@@ -417,10 +513,13 @@ fn is_found_by_probes(value: &Value) -> bool {
 }
 
 /// The `=` class of `value` when no probe finds it (see
-/// [`is_found_by_probes`]).
+/// [`is_found_by_probes`]): among the values that hold a vector for one that
+/// does, and among those that hold none for any other.
 fn other_class(value: &Value) -> Option<HashKey> {
     if is_found_by_probes(value) {
         None
+    } else if holds_vector(value) {
+        beside_vectors(value)
     } else {
         HashKey::for_equality(value)
     }
@@ -432,6 +531,7 @@ impl Clone for PropertyIndex {
             values: self.values.clone(),
             others_by_class: self.others_by_class.clone(),
             kinds: AtomicU32::new(self.kinds.load(Ordering::Relaxed)),
+            vectors: AtomicBool::new(self.vectors.load(Ordering::Relaxed)),
             // A clone of a set keeps its capacity: the same bytes.
             counted: AtomicUsize::new(self.counted_bytes()),
         }
@@ -656,6 +756,72 @@ mod tests {
         assert!(!is_found_by_probes(&list), "{list:?}");
     }
 
+    fn numbers(items: &[f64]) -> Value {
+        Value::List(items.iter().copied().map(Value::Float64).collect())
+    }
+
+    fn vector(items: &[f32]) -> Value {
+        Value::Vector(items.into())
+    }
+
+    fn in_a_map(value: Value) -> Value {
+        let entries = std::collections::BTreeMap::from([("a".into(), value)]);
+        Value::Map(std::sync::Arc::new(entries))
+    }
+
+    /// Every value `=` finds equal to a key is found, a list for a vector and the other way round,
+    /// at any depth: with the vector inserted before the lists, and after them.
+    #[test]
+    fn a_lookup_finds_every_value_equality_does() {
+        use crate::execution::operators::value_utils::equals;
+        let near = f64::from(0.1_f32);
+        let mut values = vec![
+            vector(&[0.1, 2.0]),
+            numbers(&[0.1, 2.0]),
+            numbers(&[near, 2.0]),
+            Value::List(vec![Value::Float64(0.1), Value::Int64(2)].into()),
+            numbers(&[0.1]),
+            in_a_map(vector(&[0.1])),
+            in_a_map(numbers(&[0.1])),
+            in_a_map(numbers(&[near])),
+            Value::List(vec![vector(&[0.1]), numbers(&[0.5])].into()),
+            Value::List(vec![numbers(&[near]), vector(&[0.5])].into()),
+            Value::List(vec![numbers(&[near]), numbers(&[0.5])].into()),
+            Value::List(vec![Value::Null, vector(&[0.1])].into()),
+        ];
+        for _ in 0..2 {
+            let index = index(&values);
+            for key in &values {
+                let found = found(&index, key.clone());
+                for (n, value) in values.iter().enumerate() {
+                    if equals(value, key, TemporalComparison::default()) == Some(true) {
+                        assert!(found.contains(&(n as u64)), "{key:?} finds {value:?}");
+                    }
+                }
+                assert!(index.candidates_within(key, found.len()), "{key:?}");
+            }
+            values.reverse();
+        }
+    }
+
+    /// Without a vector a list finds its own class only, however many lists are the same numbers
+    /// in 32 bits, as timestamps in milliseconds are: a lookup reads one node, not hundreds.
+    #[test]
+    fn lists_of_large_numbers_are_found_one_by_one() {
+        let at =
+            |n: i64| Value::List(vec![Value::Int64(1_766_500_000_000 + n), Value::Int64(7)].into());
+        let lists: Vec<Value> = (0..600).map(at).collect();
+        let index = index(&lists);
+        assert_eq!(found(&index, at(0)), vec![0]);
+        assert_eq!(found(&index, at(599)), vec![599]);
+        assert!(index.candidates_within(&at(0), 1));
+        // The vector equals every one of them, and each of them the vector.
+        let equal = vector(&[1_766_499_942_400.0, 7.0]);
+        assert_eq!(found(&index, equal.clone()).len(), 600);
+        index.insert(HashableValue::new(equal), NodeId::new(600));
+        assert_eq!(found(&index, at(0)), vec![0, 600]);
+    }
+
     /// `MaybeEqual` finds a value exactly when the index's lookup of the key
     /// returns a node holding it.
     #[test]
@@ -673,6 +839,17 @@ mod tests {
             Value::from("abc"),
             Value::List(vec![Value::Int64(42)].into()),
             Value::Bool(true),
+            numbers(&[0.1, 2.0]),
+            numbers(&[f64::from(0.1_f32), 2.0]),
+            vector(&[0.1, 2.0]),
+            vector(&[42.0]),
+            numbers(&[0.0]),
+            vector(&[-0.0]),
+            in_a_map(numbers(&[0.1, 2.0])),
+            in_a_map(vector(&[0.1, 2.0])),
+            Value::List(vec![vector(&[0.1]), numbers(&[0.5])].into()),
+            Value::List(vec![numbers(&[0.1]), vector(&[0.5])].into()),
+            Value::List(vec![Value::Null, vector(&[0.1])].into()),
         ];
         let index = index(&values);
         for key in values.iter().chain(&[Value::Null, Value::from("4.2e1")]) {

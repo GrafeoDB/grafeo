@@ -373,3 +373,22 @@ tests:
     expect:
       rows:
         - [Gus]
+
+  # A \u escape is its character, and two that hold a surrogate pair are one.
+  # Reported by Meehai in #858.
+  - name: unicode_escapes_are_their_characters
+    statements:
+      - "g.addV('Escaped').property('name', 'Mia').property('text', 'caf\\u00e9 \\ud83d\\ude00')"
+      - "g.V().hasLabel('Escaped').has('text', 'café 😀').values('name')"
+    expect:
+      rows:
+        - [Mia]
+
+  # Any other escape without a meaning gives the characters after the backslash
+  - name: a_unicode_escape_without_four_digits_is_plain_text
+    statements:
+      - "g.addV('Escaped').property('name', 'Mia').property('text', '\\u00 \\ud83d \\$5')"
+      - "g.V().hasLabel('Escaped').has('text', 'u00 ud83d $5').values('name')"
+    expect:
+      rows:
+        - [Mia]

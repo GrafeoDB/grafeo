@@ -3635,19 +3635,8 @@ impl ExpressionPredicate {
                 }
                 let val = self.eval_expr(&args[0], chunk, row)?;
                 match val {
-                    Value::List(items) => {
-                        let floats: Vec<f32> = items
-                            .iter()
-                            .filter_map(Value::as_vector_component)
-                            .collect();
-                        if floats.len() == items.len() {
-                            Some(Value::Vector(floats.into()))
-                        } else {
-                            None
-                        }
-                    }
                     Value::Vector(v) => Some(Value::Vector(v)),
-                    _ => None,
+                    list => list.list_as_vector(),
                 }
             }
             BuiltinFunction::AllDifferent => {

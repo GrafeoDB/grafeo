@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use super::Optimizer;
 use crate::query::plan::{
     LimitOp, LogicalExpression, LogicalOperator, ProjectOp, Projection, ReturnItem, ReturnOp,
-    has_subquery,
+    has_subquery, reads_a_record,
 };
 
 impl Optimizer {
@@ -19,7 +19,8 @@ impl Optimizer {
     ///
     /// Nothing moves under `DISTINCT` (its set needs every item), for an item
     /// without a name, when a sort key reads a name the `RETURN` does not make or
-    /// has a subquery (which may read any variable of the row, #868),
+    /// has a subquery (which may read any variable of the row, #868), when one reads what
+    /// only the record of a returned node or edge has (`ORDER BY m._id`, #882),
     /// or when no property moves (nothing to gain): an unaliased property
     /// (`RETURN m.content ORDER BY ...`) and a `SKIP` under the `LIMIT` (which
     /// puts no sort right under it) keep today's plan. A function call or a
@@ -64,6 +65,7 @@ impl Optimizer {
                 .iter()
                 .any(|item| matches!(item.expression, LogicalExpression::Property { .. }))
             || sort.keys.iter().any(|key| has_subquery(&key.expression))
+            || reads_a_record(&sort.keys, ret)
         {
             return LogicalOperator::Limit(limit);
         }

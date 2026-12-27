@@ -407,6 +407,11 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 TokenKind::Star
             }
+            // A comment that is closed was skipped above.
+            '/' if self.rest().starts_with("/*") => {
+                self.position = self.input.len();
+                TokenKind::Error
+            }
             '/' => {
                 self.advance();
                 TokenKind::Slash
@@ -534,8 +539,13 @@ impl<'a> Lexer<'a> {
                     self.column += 1;
                 }
                 self.position += ch.len_utf8();
-            } else if self.rest().starts_with("/*") {
-                // Block comment: skip to */
+            } else if self
+                .rest()
+                .strip_prefix("/*")
+                .is_some_and(|comment| comment.contains("*/"))
+            {
+                // Block comment: skip to */. One that is not closed stays: it
+                // is an error token.
                 self.position += 2;
                 self.column += 2;
                 while self.position < self.input.len() {
@@ -1054,6 +1064,27 @@ mod tests {
         assert_eq!(lexer.next_token().kind, TokenKind::Return);
         assert_eq!(lexer.next_token().kind, TokenKind::Identifier); // n
         assert_eq!(lexer.next_token().kind, TokenKind::Eof);
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_block_comment_that_is_not_closed_is_an_error_token() {
+        for comment in ["/*", "/*/", "/* LIMIT 1", "/* a\n* / b", "/* é // /*"] {
+            let source = format!("MATCH /* closed */ {comment}");
+            let mut lexer = Lexer::new(&source);
+            assert_eq!(lexer.next_token().kind, TokenKind::Match);
+            let token = lexer.next_token();
+            assert_eq!(token.kind, TokenKind::Error, "{source}");
+            assert_eq!(token.text, comment);
+            assert_eq!(token.span.start, source.len() - comment.len());
+            assert_eq!(lexer.next_token().kind, TokenKind::Eof, "{source}");
+        }
+        for comment in ["/**/", "/***/", "/*/*/", "/* // */", "/* /* */"] {
+            let source = format!("MATCH {comment}");
+            let mut lexer = Lexer::new(&source);
+            assert_eq!(lexer.next_token().kind, TokenKind::Match);
+            assert_eq!(lexer.next_token().kind, TokenKind::Eof, "{source}");
+        }
     }
 
     #[test]

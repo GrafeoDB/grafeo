@@ -385,7 +385,9 @@ pub fn convert_filter_expression(expr: &LogicalExpression) -> Result<FilterExpre
 pub(crate) fn value_to_logical_type(value: &grafeo_common::types::Value) -> LogicalType {
     use grafeo_common::types::Value;
     match value {
-        Value::Null => LogicalType::String,
+        // A null says nothing about its column: one side of a union gives null
+        // where the next gives nodes.
+        Value::Null => LogicalType::Any,
         Value::Bool(_) => LogicalType::Bool,
         Value::Int64(_) => LogicalType::Int64,
         Value::Float64(_) => LogicalType::Float64,

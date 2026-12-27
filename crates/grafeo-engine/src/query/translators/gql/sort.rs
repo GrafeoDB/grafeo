@@ -10,10 +10,10 @@
 use super::GqlTranslator;
 use super::aggregate::contains_aggregate;
 use crate::query::functions::resolve_call;
-use crate::query::plan::{LogicalExpression, SortKey};
+use crate::query::plan::{LogicalExpression, LogicalOperator, SortKey};
 use crate::query::translators::common::{
     check_sort_reads_projection, collect_expression_variables, is_aggregate_function,
-    subquery_reads,
+    subquery_reads, variables_at_sort,
 };
 use grafeo_adapters::query::gql::ast;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -32,14 +32,16 @@ pub(super) struct SortScope {
 /// The column of a projected item and the text an ORDER BY key that repeats
 /// the item's expression has (the aggregate's own name for an aggregate).
 struct ProjectedColumn {
-    text: String,
+    /// What tells its expression from another one.
+    identity: String,
     name: String,
     /// Whether the item has an alias, which names its column.
     aliased: bool,
 }
 
 impl GqlTranslator {
-    /// The sort keys of `order_by` after the WITH of `scope`: plain keys after
+    /// The sort keys of `order_by` after the WITH of `scope`, which `plan` ends
+    /// with: plain keys after
     /// one that neither aggregates nor is DISTINCT (the caller keeps the input
     /// variables they read, see `common::sort_keeping_input`), keys that read
     /// its columns after one that does.
@@ -52,9 +54,16 @@ impl GqlTranslator {
         &self,
         order_by: &ast::OrderByClause,
         scope: &SortScope,
+        plan: &LogicalOperator,
     ) -> Result<Vec<SortKey>> {
         if scope.aggregating || scope.distinct {
-            return self.projected_sort_keys(order_by, &scope.items, "WITH", scope.aggregating);
+            return self.projected_sort_keys(
+                order_by,
+                &scope.items,
+                "WITH",
+                scope.aggregating,
+                Some(plan),
+            );
         }
         order_by
             .items
@@ -105,7 +114,8 @@ impl GqlTranslator {
     /// The sort keys of `order_by` after a RETURN or WITH (`clause`) of
     /// `items` that aggregates (`aggregating`) or is DISTINCT: an expression
     /// the clause returns, whole or inside the key (`max(a.age) + 1`), reads
-    /// its column.
+    /// its column. `plan` ends with the clause, `None` before a RETURN that
+    /// does not aggregate: its sort still has every variable.
     ///
     /// # Errors
     ///
@@ -118,14 +128,15 @@ impl GqlTranslator {
         items: &[ast::ReturnItem],
         clause: &str,
         aggregating: bool,
+        plan: Option<&LogicalOperator>,
     ) -> Result<Vec<SortKey>> {
         let columns = items
             .iter()
             .map(|item| {
-                let text = self.projection_text(&item.expression)?;
-                let name = item.alias.clone().unwrap_or_else(|| text.clone());
+                let (text, identity) = self.projection_text(&item.expression)?;
+                let name = item.alias.clone().unwrap_or(text);
                 Ok(ProjectedColumn {
-                    text,
+                    identity,
                     name,
                     aliased: item.alias.is_some(),
                 })
@@ -138,7 +149,21 @@ impl GqlTranslator {
             .map(|item| {
                 let expression =
                     self.translate_projected_sort_key(&item.expression, &columns, clause, false)?;
-                check_sort_reads_projection(&expression, &names, clause, aggregating)?;
+                check_sort_reads_projection(
+                    &expression,
+                    &names,
+                    clause,
+                    aggregating,
+                    || {
+                        variables_at_sort(
+                            plan?,
+                            clause,
+                            aggregating,
+                            self.call_scope.borrow().as_ref(),
+                        )
+                    },
+                    &self.call_imports,
+                )?;
                 if aggregating {
                     return Ok(super::sort_key(item, expression));
                 }
@@ -150,13 +175,21 @@ impl GqlTranslator {
     }
 
     /// The text of a projected expression: the name of its column when it
-    /// has no alias (an aggregate's own name, `count(DISTINCT n)`).
-    fn projection_text(&self, expression: &ast::Expression) -> Result<String> {
+    /// has no alias (an aggregate's own name, `count(DISTINCT n)`), and what
+    /// tells it from another one (see `GeneratedNames::identity`).
+    fn projection_text(&self, expression: &ast::Expression) -> Result<(String, String)> {
         Ok(match self.try_extract_aggregate(expression, &None)? {
-            Some(aggregate) => crate::query::planner::common::aggregate_column_name(&aggregate),
-            None => crate::query::planner::common::expression_to_string(
-                &self.translate_expression(expression)?,
+            Some(aggregate) => (
+                crate::query::planner::common::aggregate_column_name(&aggregate),
+                self.names.aggregate_identity(&aggregate),
             ),
+            None => {
+                let expression = self.translate_expression(expression)?;
+                (
+                    crate::query::planner::common::expression_to_string(&expression),
+                    self.names.identity(&expression),
+                )
+            }
         })
     }
 
@@ -182,8 +215,8 @@ impl GqlTranslator {
         {
             return Ok(LogicalExpression::Variable(name.clone()));
         }
-        let text = self.projection_text(expression)?;
-        if let Some(column) = columns.iter().find(|column| column.text == text) {
+        let (text, identity) = self.projection_text(expression)?;
+        if let Some(column) = columns.iter().find(|column| column.identity == identity) {
             if as_planned && !column.aliased {
                 return self.translate_expression(expression);
             }
@@ -229,7 +262,15 @@ impl GqlTranslator {
                      aggregate the {clause} returns"
                 ),
             ))),
-            other => self.translate_expression(other),
+            // A subquery the projection returns, in a call or a CASE
+            other => {
+                let expression = self.translate_expression(other)?;
+                Ok(self.names.read_columns(expression, &|identity| {
+                    let mut named = columns.iter().filter(|c| c.aliased || !as_planned);
+                    let column = named.find(|column| column.identity == identity)?;
+                    Some(column.name.clone())
+                }))
+            }
         }
     }
 }

@@ -27,6 +27,36 @@ tests:
       rows:
         - [Gus]
 
+  # Reported by weeksie in #870. An OPTIONAL MATCH alone binds the row's variable: the body has a row for
+  # every row, so NOT EXISTS keeps none.
+  - name: exists_with_the_variable_of_the_row_in_its_optional_part
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (a:Person) WHERE EXISTS { MATCH (b:Person) OPTIONAL MATCH (b)-[:KNOWS]->(a) } RETURN a.name AS a ORDER BY a"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: a_delete_after_not_exists_with_an_optional_part_removes_nothing
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    statements:
+      - "MATCH (a:Person) WHERE NOT EXISTS { MATCH (b:Person) OPTIONAL MATCH (b)-[:KNOWS]->(a) } DETACH DELETE a"
+      - "MATCH (n:Person) RETURN count(n) AS n"
+    expect:
+      rows:
+        - [2]
+
+  - name: exists_with_the_variable_of_the_row_on_one_side_of_a_union
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (a:Person) RETURN a.name AS a, EXISTS { MATCH ((b)-[:KNOWS]->(a) | (b:Person {name: 'Gus'})) } AS e, COUNT { MATCH ((b)-[:KNOWS]->(a) | (b:Person {name: 'Gus'})) } AS n ORDER BY a"
+    expect:
+      rows:
+        - [Alix, true, 1]
+        - [Gus, true, 2]
+
   - name: exists_correlated_variable
     setup:
       - "INSERT (:Person {name: 'Alix', city: 'Amsterdam'})"
@@ -170,6 +200,50 @@ tests:
       rows:
         - [31]
 
+  # The WHERE of a body belongs to its last MATCH: after an OPTIONAL MATCH it
+  # keeps the rows before it (ISO/IEC 39075:2024 16.4). Setup: Alix -> Gus ->
+  # Vincent -> Alix.
+  - name: a_where_after_the_optional_match_of_a_count_keeps_the_row
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    query: "MATCH (n:Person) RETURN n.name AS n, COUNT { MATCH (n) OPTIONAL MATCH (n)-[:KNOWS]->(b) WHERE b.name = 'Gus' } AS m"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 1]
+        - [Vincent, 1]
+
+  - name: a_delete_on_a_not_exists_with_an_optional_match_removes_nothing
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    statements:
+      - "MATCH (n:Person) WHERE NOT EXISTS { MATCH (n) OPTIONAL MATCH (n)-[:KNOWS]->(b) WHERE b.name = 'Gus' } DETACH DELETE n"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]
+
+  # An EXISTS in one part of a MATCH reads the parts before it. Same setup.
+  - name: an_exists_in_a_second_part_reads_the_first
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    query: "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b), (b)-[:KNOWS]->(c WHERE EXISTS { MATCH (a)-[:KNOWS]->(c) }) RETURN count(*) AS n"
+    expect:
+      rows:
+        - [0]
+
+  - name: a_delete_after_an_exists_in_a_second_part_removes_nothing
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    statements:
+      - "MATCH (a:Person {name: 'Alix'})-[:KNOWS]->(b), (b)-[:KNOWS]->(c WHERE EXISTS { MATCH (a)-[:KNOWS]->(c) }) DETACH DELETE c"
+      - "MATCH (n:Person) RETURN count(n) AS n"
+    expect:
+      rows:
+        - [3]
+
   - name: value_without_an_outer_row
     setup:
       - "INSERT (alix:Person {name: 'Alix', age: 30, w: 100}), (gus:Person {name: 'Gus', age: 25, w: 101}), (vincent:Person {name: 'Vincent', age: 40, w: 103}), (jules:Person {name: 'Jules', age: 35}), (mia:Person {name: 'Mia', age: 28}), (ams:City {name: 'Amsterdam', w: 104}), (ber:City {name: 'Berlin'}), (par:City {name: 'Paris', w: 105}), (alix)-[:KNOWS {since: 2010, w: 1}]->(gus), (gus)-[:KNOWS {since: 2012, w: 2}]->(vincent), (vincent)-[:KNOWS {since: 2015, w: 3}]->(alix), (jules)-[:KNOWS {since: 2020, w: 4}]->(mia), (alix)-[:KNOWS {since: 2018, w: 5}]->(jules), (alix)-[:LIVES_IN {years: 5, w: 6}]->(ams), (gus)-[:LIVES_IN {years: 3, w: 7}]->(ber), (mia)-[:LIVES_IN {years: 1, w: 8}]->(par)"
@@ -177,6 +251,39 @@ tests:
     expect:
       rows:
         - [Alix]
+
+  - name: value_of_a_count_keeps_its_group_by
+    setup:
+      - "INSERT (:Person {name: 'Alix', city: 'Amsterdam'}), (:Person {name: 'Gus', city: 'Berlin'}), (:Person {name: 'Mia', city: 'Berlin'}), (:Person {name: 'Vincent', city: 'Berlin'})"
+    query: "RETURN VALUE { MATCH (p:Person) RETURN count(*) AS n GROUP BY p.city ORDER BY n DESC LIMIT 1 } AS most, VALUE { MATCH (p:Person) RETURN count(*) AS n GROUP BY p.city ORDER BY n LIMIT 1 } AS fewest"
+    expect:
+      rows:
+        - [3, 1]
+
+  - name: value_of_a_count_of_the_groups_of_a_row
+    setup:
+      - "INSERT (:Person {name: 'Alix', city: 'Amsterdam'}), (:Person {name: 'Gus', city: 'Berlin'}), (:Person {name: 'Mia', city: 'Berlin'}), (:Person {name: 'Vincent', city: 'Berlin'})"
+    query: "MATCH (p:Person) WHERE p.name IN ['Alix', 'Gus'] RETURN p.name AS p, VALUE { MATCH (o:Person) WHERE o.city = p.city AND o.name <> p.name RETURN count(*) AS n GROUP BY o.city } AS others"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, 2]
+
+  - name: value_of_a_count_keeps_its_skip
+    setup:
+      - "INSERT (:Person {name: 'Alix', city: 'Amsterdam'}), (:Person {name: 'Gus', city: 'Berlin'}), (:Person {name: 'Mia', city: 'Berlin'}), (:Person {name: 'Vincent', city: 'Berlin'})"
+    query: "RETURN VALUE { MATCH (p:Person) RETURN count(*) AS n SKIP 1 } AS none, VALUE { MATCH (p:Person) RETURN count(p) AS n SKIP 0 } AS all_of_them"
+    expect:
+      rows:
+        - [null, 4]
+
+  - name: value_of_a_count_keeps_its_limit
+    setup:
+      - "INSERT (:Person {name: 'Alix', city: 'Amsterdam'}), (:Person {name: 'Gus', city: 'Berlin'}), (:Person {name: 'Mia', city: 'Berlin'}), (:Person {name: 'Vincent', city: 'Berlin'})"
+    query: "RETURN VALUE { MATCH (p:Person) RETURN count(*) AS n LIMIT 0 } AS none, VALUE { MATCH (p:Person) RETURN count(*) AS n LIMIT 1 } AS all_of_them"
+    expect:
+      rows:
+        - [null, 4]
 
   - name: value_with_two_columns_is_rejected
     setup:

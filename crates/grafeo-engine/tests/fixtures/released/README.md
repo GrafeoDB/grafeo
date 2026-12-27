@@ -42,3 +42,16 @@ its first lines say how.
 `0.6.3/backed-up.grafeo`, with its WAL, and its full backup `0.6.3/backed-up-chain/` hold three people at epoch 2. The
 WAL directory has the backup cursor, so a later release continues the chain. `write_backed_up.py` wrote them with the
 released wheel, run in the same way.
+
+## Float lists stored as vectors
+
+`0.6.4/float-lists.grafeo` holds what the Python package of 0.6.4 made of lists of floats: vectors, also inside a dict,
+where a list with an integer stayed a list. It has a document, a reading under a UNIQUE rule, two events with
+timestamps, and an item with a vector index and a list to filter by. `tests/list_equals_vector.rs` and the Python
+package's `test_float_lists.py` open copies of it and look its values up with the lists they were written from.
+
+`0.6.4/float-lists-twice.grafeo` and `0.6.4/float-lists-twice-unflushed.grafeo` hold one value twice under a UNIQUE rule
+and two NODE KEY rules, as 0.6.4 allowed: the vector the Python package stored for a list, and the same list written in
+GQL. The first was closed; of the second all of it is in the WAL. `tests/list_equals_vector.rs` opens copies of both.
+
+`write_float_lists.py` wrote them with the released wheel, run in the same way with `grafeo==0.6.4`.

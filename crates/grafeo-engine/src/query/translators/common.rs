@@ -31,6 +31,10 @@ use crate::query::plan::{
     test
 ))]
 use crate::query::plan::{ReturnItem, ReturnOp};
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+pub(crate) use crate::query::planner::lpg::subquery::subquery_reads;
+#[cfg(any(feature = "gql", feature = "cypher"))]
+use crate::query::planner::lpg::subquery::{names_in_subqueries, unbound_reads};
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 use grafeo_common::types::Value;
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
@@ -199,7 +203,8 @@ impl CallImports {
     }
 
     /// Ends the import `name`: a clause gives the name to a new value
-    /// (`UNWIND`, `FOR`, `LET`), as a `WITH` item does.
+    /// (`UNWIND`, `FOR`, `LET`, a path of a bare GQL `CALL`), as a `WITH` item
+    /// does.
     pub(crate) fn end(&self, name: &str) {
         self.0.borrow_mut().retain(|import| import != name);
     }
@@ -314,6 +319,166 @@ impl HavingScope {
     }
 }
 
+/// The grouping keys of an Aggregate that have a subquery. The text of such a
+/// key (`COUNT {...}`) is that of any other, so it cannot name the key's
+/// column: each is computed below the Aggregate into a column of its own,
+/// which is the key.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) struct SubqueryKeys<'a> {
+    names: &'a GeneratedNames,
+    keys: Vec<SubqueryKey>,
+}
+
+#[cfg(any(feature = "gql", feature = "cypher"))]
+struct SubqueryKey {
+    /// See [`GeneratedNames::identity`].
+    identity: String,
+    column: String,
+    expression: LogicalExpression,
+}
+
+#[cfg(any(feature = "gql", feature = "cypher"))]
+impl<'a> SubqueryKeys<'a> {
+    pub(crate) fn new(names: &'a GeneratedNames) -> Self {
+        Self {
+            names,
+            keys: Vec::new(),
+        }
+    }
+
+    /// The grouping key for `key`: itself, or the column it is computed into
+    /// when it has a subquery.
+    pub(crate) fn take(&mut self, key: LogicalExpression) -> LogicalExpression {
+        if !has_subquery(&key) {
+            return key;
+        }
+        let identity = self.names.identity(&key);
+        if let Some(taken) = self.keys.iter().find(|taken| taken.identity == identity) {
+            return LogicalExpression::Variable(taken.column.clone());
+        }
+        let column = self.names.next("_key_");
+        self.keys.push(SubqueryKey {
+            identity,
+            column: column.clone(),
+            expression: key,
+        });
+        LogicalExpression::Variable(column)
+    }
+
+    /// The name of the result's column for the item `key AS alias`: `None`
+    /// where the key's own column gives it, which the column made up for a
+    /// key with a subquery does not.
+    pub(crate) fn column_name(
+        &self,
+        alias: Option<&String>,
+        key: &LogicalExpression,
+    ) -> Option<String> {
+        alias.cloned().or_else(|| {
+            has_subquery(key).then(|| crate::query::planner::common::expression_to_string(key))
+        })
+    }
+
+    /// `expression`, over the Aggregate's output, reading the columns of the
+    /// keys it repeats (see [`GeneratedNames::read_columns`]).
+    pub(crate) fn resolve(&self, expression: LogicalExpression) -> LogicalExpression {
+        if self.keys.is_empty() {
+            return expression;
+        }
+        self.names.read_columns(expression, &|identity| {
+            let key = self.keys.iter().find(|key| key.identity == identity)?;
+            Some(key.column.clone())
+        })
+    }
+
+    /// The expressions the keys are computed from.
+    #[cfg(feature = "cypher")]
+    pub(crate) fn expressions_mut(&mut self) -> impl Iterator<Item = &mut LogicalExpression> {
+        self.keys.iter_mut().map(|key| &mut key.expression)
+    }
+
+    /// The texts of the grouping keys `keys`, for messages.
+    pub(crate) fn texts(&self, keys: &[LogicalExpression]) -> String {
+        let texts: Vec<String> = keys
+            .iter()
+            .map(|key| {
+                let taken = self.keys.iter().find(|taken| {
+                    matches!(key, LogicalExpression::Variable(name) if *name == taken.column)
+                });
+                crate::query::planner::common::expression_to_string(
+                    taken.map_or(key, |taken| &taken.expression),
+                )
+            })
+            .collect();
+        texts.join(", ")
+    }
+
+    /// Leaves out what was taken for an item that is no key of the explicit
+    /// `GROUP BY` `group_by`: it is computed per group, or refused.
+    #[cfg(feature = "gql")]
+    pub(crate) fn keep(&mut self, group_by: &[LogicalExpression]) {
+        self.keys.retain(|key| {
+            group_by
+                .iter()
+                .any(|by| matches!(by, LogicalExpression::Variable(name) if *name == key.column))
+        });
+    }
+
+    /// The rows of `input` with the columns of the keys.
+    pub(crate) fn below(self, input: LogicalOperator) -> LogicalOperator {
+        let projections: Vec<Projection> = self
+            .keys
+            .into_iter()
+            .map(|key| Projection {
+                expression: key.expression,
+                alias: Some(key.column),
+            })
+            .collect();
+        if projections.is_empty() {
+            return input;
+        }
+        LogicalOperator::Project(crate::query::plan::ProjectOp {
+            projections,
+            input: Box::new(input),
+            pass_through_input: true,
+        })
+    }
+}
+
+/// The names the subqueries of `expression` read, of those that are left after
+/// an aggregation or `DISTINCT` (`kept`: its columns, its grouping keys, the
+/// imports of a `CALL` body) and of the variables of the rows before it
+/// (`bound`), which the walk over its own variables does not list. Empty when
+/// the variables, or the names in a subquery, are not known here.
+///
+/// A variable that is gone leaves its name free, so a subquery that reads a kept
+/// name can bind it in a pattern of its own, and does not read it then. In one
+/// that reads none, the pattern was meant to start at the variable.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn grouped_subquery_reads(
+    expression: &LogicalExpression,
+    kept: &dyn Fn(&str) -> bool,
+    bound: impl FnOnce() -> Option<HashSet<String>>,
+) -> HashSet<String> {
+    use crate::query::planner::lpg::subquery::subplan_reads;
+
+    if !has_subquery(expression) {
+        return HashSet::new();
+    }
+    let read = names_in_subqueries(expression, &|plan| {
+        let mut read = subplan_reads(plan)?;
+        if read.iter().any(|name| kept(name)) {
+            let unbound = unbound_reads(plan)?;
+            read.retain(|name| kept(name) || unbound.contains(name));
+        }
+        Some(read)
+    });
+    let (Some(mut read), Some(bound)) = (read, bound()) else {
+        return HashSet::new();
+    };
+    read.retain(|name| bound.contains(name) || kept(name));
+    read
+}
+
 #[cfg(any(feature = "gql", feature = "cypher"))]
 /// Makes the items of an implicitly grouped RETURN or WITH `clause` (one
 /// without GROUP BY, whose grouping keys `keys` are its items without an
@@ -328,6 +493,9 @@ impl HavingScope {
 /// this returns the imports the items read, which the Aggregate's output
 /// must have back (see [`with_imports`]) before the items read it.
 ///
+/// `subqueries` are the keys that have a subquery, and `bound` gives the
+/// variables of the grouped rows (see [`grouped_subquery_reads`]).
+///
 /// # Errors
 ///
 /// Returns a semantic error naming the first item that reads another
@@ -339,6 +507,8 @@ pub(crate) fn resolve_implicitly_grouped(
     keys: &[LogicalExpression],
     aggregates: &[crate::query::plan::AggregateExpr],
     imports: &CallImports,
+    subqueries: &SubqueryKeys<'_>,
+    bound: impl Fn() -> Option<HashSet<String>>,
 ) -> Result<Vec<String>> {
     let scope = HavingScope::new(keys, None);
     let key_texts: Vec<String> = keys
@@ -349,10 +519,11 @@ pub(crate) fn resolve_implicitly_grouped(
         .iter()
         .filter_map(|aggregate| aggregate.alias.as_deref())
         .collect();
+    let kept = |name: &str| key_texts.iter().any(|key| key == name) || imports.contains(name);
     let mut imports_read = Vec::new();
     for returned in post_return {
-        let resolved = scope.resolve(returned.expression.clone());
-        let mut names = HashSet::new();
+        let resolved = scope.resolve(subqueries.resolve(returned.expression.clone()));
+        let mut names = grouped_subquery_reads(&resolved, &kept, &bound);
         collect_expression_variables(&resolved, &mut names);
         let mut read: Vec<&String> = names
             .iter()
@@ -380,7 +551,7 @@ pub(crate) fn resolve_implicitly_grouped(
             let keys = if key_texts.is_empty() {
                 "it has none".to_string()
             } else {
-                key_texts.join(", ")
+                subqueries.texts(keys)
             };
             return Err(Error::from(QueryError::new(
                 QueryErrorKind::Semantic,
@@ -631,12 +802,48 @@ pub(crate) fn sort_keeping_input(
     }))
 }
 
+/// The variables of the rows a WITH or RETURN (`clause`, the end of `plan`)
+/// projects, and those of them a subquery in its ORDER BY can still read: the
+/// sort of a RETURN runs before the projection, so it has the grouping keys,
+/// and every variable when the RETURN does not aggregate. `None` when nothing
+/// is lost, or the variables are not known. `imports` is what an enclosing
+/// `CALL` with `*` imports (see `LogicalOperator::bound_variables`).
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn variables_at_sort(
+    plan: &LogicalOperator,
+    clause: &str,
+    aggregating: bool,
+    imports: Option<&HashSet<String>>,
+) -> Option<(HashSet<String>, HashSet<String>)> {
+    match plan {
+        LogicalOperator::Aggregate(aggregate) if aggregating => {
+            let keys = (aggregate.group_by.iter())
+                .filter_map(|key| match key {
+                    LogicalExpression::Variable(name) if clause == "RETURN" => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            Some((aggregate.input.bound_variables(imports)?, keys))
+        }
+        LogicalOperator::Return(_) if !aggregating => None,
+        LogicalOperator::Project(project) if !aggregating => {
+            Some((project.input.bound_variables(imports)?, HashSet::new()))
+        }
+        _ => (plan.children().into_iter())
+            .find_map(|child| variables_at_sort(child, clause, aggregating, imports)),
+    }
+}
+
 /// Checks that the ORDER BY key `key`, after a WITH or RETURN (`clause`)
 /// that aggregates or (otherwise) is DISTINCT, reads only the clause's
 /// columns, `columns`: after an aggregation the variables of its input are
 /// gone, and with DISTINCT rows that differ only in one of them are one row,
 /// so it has no single value to sort by (openCypher TCK ReturnOrderBy2, and
-/// SQL's rule for SELECT DISTINCT).
+/// SQL's rule for SELECT DISTINCT). A subquery in the key may also read the
+/// grouping keys that `variables` gives (see [`variables_at_sort`]), and not
+/// the other variables: one that repeats a subquery the clause returns reads
+/// its column already, and any other would not find them. An import of a CALL
+/// body has one value for all rows.
 ///
 /// # Errors
 ///
@@ -647,15 +854,30 @@ pub(crate) fn check_sort_reads_projection(
     columns: &[&str],
     clause: &str,
     aggregating: bool,
+    variables: impl FnOnce() -> Option<(HashSet<String>, HashSet<String>)>,
+    imports: &CallImports,
 ) -> Result<()> {
     let mut read = HashSet::new();
     collect_expression_variables(key, &mut read);
-    let Some(name) = read
+    let other = read
         .into_iter()
         .filter(|name| !columns.contains(&name.as_str()))
-        .min()
-    else {
-        return Ok(());
+        .min();
+    let Some(name) = other else {
+        let Some((bound, keys)) = has_subquery(key).then(variables).flatten() else {
+            return Ok(());
+        };
+        let kept =
+            |name: &str| columns.contains(&name) || keys.contains(name) || imports.contains(name);
+        let read = grouped_subquery_reads(key, &kept, || Some(bound));
+        return match read.into_iter().filter(|name| !kept(name)).min() {
+            None => Ok(()),
+            Some(name) => Err(Error::from(QueryError::invalid_reference(format!(
+                "ORDER BY has a subquery that reads '{name}', which the {clause} does not \
+                 return: repeat a subquery of the {clause} with the same names, or sort by its \
+                 alias; a variable of the subquery's own needs another name"
+            )))),
+        };
     };
     let message = if aggregating {
         format!(
@@ -671,6 +893,40 @@ pub(crate) fn check_sort_reads_projection(
     };
     // The variable is out of scope: a name that resolves to nothing.
     Err(Error::from(QueryError::invalid_reference(message)))
+}
+
+/// Checks that the subqueries in the condition of a WHERE after a WITH that
+/// aggregates (`plan`, its projection) read only the WITH's columns and the
+/// imports of a CALL body. A variable that is gone leaves its name free: one a
+/// subquery binds is a new variable.
+///
+/// # Errors
+///
+/// Returns a semantic error naming the first variable that is gone.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn check_condition_reads_projection(
+    condition: &LogicalExpression,
+    plan: &LogicalOperator,
+    imports: &CallImports,
+    call_scope: Option<&HashSet<String>>,
+) -> Result<()> {
+    if !has_subquery(condition) {
+        return Ok(());
+    }
+    let variables = variables_at_sort(plan, "WITH", true, call_scope);
+    let (Some(columns), Some((bound, _))) = (plan.bound_variables(call_scope), variables) else {
+        return Ok(());
+    };
+    let read = names_in_subqueries(condition, &unbound_reads).unwrap_or_default();
+    let gone =
+        |name: &String| bound.contains(name) && !columns.contains(name) && !imports.contains(name);
+    match read.into_iter().filter(gone).min() {
+        None => Ok(()),
+        Some(name) => Err(Error::from(QueryError::invalid_reference(format!(
+            "WHERE has a subquery that reads '{name}', which the WITH does not return: return \
+             it, or give the subquery an alias in the WITH and filter by that"
+        )))),
+    }
 }
 
 /// The error for a `WITH` item that is an expression without a name. As in
@@ -959,6 +1215,85 @@ impl GeneratedNames {
                 return name;
             }
         }
+    }
+
+    /// What tells `expression` from another one of the statement. Its text
+    /// does, unless it has a subquery: every one reads `COUNT {...}`, so its
+    /// plan is added. The names made up in that plan are numbered as they
+    /// appear, so a subquery written twice is the same both times (the
+    /// `_agg_N` ones are numbered per clause, so they already are).
+    pub(crate) fn identity(&self, expression: &LogicalExpression) -> String {
+        let mut identity = crate::query::planner::common::expression_to_string(expression);
+        if !has_subquery(expression) {
+            return identity;
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let plan = format!(" {expression:?}");
+        let mut made_up: Vec<&str> = Vec::new();
+        let mut rest = plan.as_str();
+        while let Some(start) = rest.find(is_word) {
+            identity.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let (word, after) = rest.split_at(rest.find(|c| !is_word(c)).unwrap_or(rest.len()));
+            rest = after;
+            match word.rsplit_once('_') {
+                Some((prefix, number))
+                    if prefix != "_agg" && !self.spelled(word) && number.parse::<u32>().is_ok() =>
+                {
+                    let position = made_up.iter().position(|made| *made == number);
+                    let position = position.unwrap_or_else(|| {
+                        made_up.push(number);
+                        made_up.len() - 1
+                    });
+                    identity.extend([prefix, "_", &position.to_string()]);
+                }
+                _ => identity.push_str(word),
+            }
+        }
+        identity.push_str(rest);
+        identity
+    }
+
+    /// `expression` with each part that has a subquery reading the column
+    /// `column` gives for its [`Self::identity`]. The body of a comprehension
+    /// is left alone: it can read a variable of its own that has the name of a
+    /// gone one.
+    pub(crate) fn read_columns(
+        &self,
+        expression: LogicalExpression,
+        column: &dyn Fn(&str) -> Option<String>,
+    ) -> LogicalExpression {
+        if !has_subquery(&expression) {
+            return expression;
+        }
+        match column(&self.identity(&expression)) {
+            Some(column) => LogicalExpression::Variable(column),
+            None if matches!(
+                expression,
+                LogicalExpression::ListComprehension { .. }
+                    | LogicalExpression::ListPredicate { .. }
+                    | LogicalExpression::Reduce { .. }
+            ) =>
+            {
+                expression
+            }
+            None => expression.map_children(|child| self.read_columns(child, column)),
+        }
+    }
+
+    /// What tells `aggregate` from another one of the statement (see
+    /// [`Self::identity`]).
+    pub(crate) fn aggregate_identity(
+        &self,
+        aggregate: &crate::query::plan::AggregateExpr,
+    ) -> String {
+        let mut identity = crate::query::planner::common::aggregate_column_name(aggregate);
+        for argument in aggregate.expression.iter().chain(&aggregate.expression2) {
+            if has_subquery(argument) {
+                identity.push_str(&self.identity(argument));
+            }
+        }
+        identity
     }
 
     /// Whether the statement spells `name`, so that a name made up another
@@ -1668,39 +2003,6 @@ pub(crate) fn classify_optional_predicates(
     }
 }
 
-/// The variables the `EXISTS`, `COUNT` and `VALUE` subqueries of
-/// `expression` name (see `subplan_variables`), or `None` when one names
-/// what is not known here or `expression` holds another kind (a pattern
-/// comprehension, a subquery inside a list comprehension).
-#[cfg(any(feature = "gql", feature = "cypher", test))]
-pub(crate) fn subquery_reads(expression: &LogicalExpression) -> Option<HashSet<String>> {
-    if !has_subquery(expression) {
-        return Some(HashSet::new());
-    }
-    let mut rest = expression.clone();
-    let mut read = Some(HashSet::new());
-    let _ = crate::query::planner::lpg::subquery::visit_subqueries(&mut rest, &mut |subquery| {
-        if let LogicalExpression::ExistsSubquery(plan)
-        | LogicalExpression::CountSubquery(plan)
-        | LogicalExpression::ValueSubquery(plan) = subquery
-        {
-            match (
-                read.as_mut(),
-                crate::query::planner::lpg::subquery::subplan_variables(plan),
-            ) {
-                (Some(read), Some(names)) => crate::query::plan::add_all(read, names),
-                _ => read = None,
-            }
-        }
-        *subquery = LogicalExpression::Literal(Value::Null);
-        Ok(())
-    });
-    if has_subquery(&rest) {
-        return None;
-    }
-    read
-}
-
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) use crate::query::plan::has_subquery;
 #[cfg(any(feature = "gql", feature = "cypher"))]
@@ -1867,7 +2169,9 @@ pub(crate) fn comma_part_join_variables(
 /// an unwound value, or a node of another part, as in `UNWIND [3, 19] AS w
 /// MATCH (b:City), (b)<-[:VISITED {w: w}]-(a)`. On its own the part has no
 /// such value and matches nothing, so it goes on from the rows before it
-/// instead, like a part that shares no variable with them.
+/// instead, like a part that shares no variable with them. A subquery in a
+/// filter reads what it names, and one whose names are not known here may
+/// read any of them.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) fn comma_part_reads_earlier_rows(
     part: &LogicalOperator,
@@ -2300,6 +2604,7 @@ pub(crate) fn wrap_sort(input: LogicalOperator, keys: Vec<SortKey>) -> LogicalOp
     LogicalOperator::Sort(SortOp {
         keys,
         input: Box::new(input),
+        passes_on: false,
     })
 }
 
@@ -2325,7 +2630,7 @@ pub(crate) fn wrap_limit(input: LogicalOperator, count: impl Into<CountExpr>) ->
 /// is implementation-defined. Returns `None` when the branch does not end in a
 /// `RETURN` or uses `RETURN *` (columns unknown before planning).
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
-fn branch_output_columns(op: &LogicalOperator) -> Option<Vec<Option<String>>> {
+pub(crate) fn branch_output_columns(op: &LogicalOperator) -> Option<Vec<Option<String>>> {
     match op {
         LogicalOperator::Return(ret) => {
             if ret
@@ -2425,13 +2730,6 @@ fn branch_output_columns(op: &LogicalOperator) -> Option<Vec<Option<String>>> {
 /// Returns a semantic error naming both column lists on the first mismatch.
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 pub(crate) fn check_branch_columns(operation: &str, branches: &[LogicalOperator]) -> Result<()> {
-    let render = |columns: &[Option<String>]| -> String {
-        columns
-            .iter()
-            .map(|c| c.as_deref().unwrap_or("<expression>"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let mut expected: Option<Vec<Option<String>>> = None;
     for branch in branches {
         let Some(columns) = branch_output_columns(branch) else {
@@ -2446,18 +2744,35 @@ pub(crate) fn check_branch_columns(operation: &str, branches: &[LogicalOperator]
             .zip(&columns)
             .any(|(a, b)| matches!((a, b), (Some(a), Some(b)) if a != b));
         if first.len() != columns.len() || names_conflict {
-            return Err(Error::from(QueryError::new(
-                QueryErrorKind::Semantic,
-                format!(
-                    "All {operation} branches must return the same columns in the same order: \
-                     [{}] vs [{}]",
-                    render(first),
-                    render(&columns)
-                ),
-            )));
+            return Err(branch_columns_differ(operation, first, &columns));
         }
     }
     Ok(())
+}
+
+/// The error for two branches of a set operation whose columns differ.
+#[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
+pub(crate) fn branch_columns_differ(
+    operation: &str,
+    first: &[Option<String>],
+    other: &[Option<String>],
+) -> Error {
+    let render = |columns: &[Option<String>]| -> String {
+        columns
+            .iter()
+            .map(|c| c.as_deref().unwrap_or("<expression>"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Error::from(QueryError::new(
+        QueryErrorKind::Semantic,
+        format!(
+            "All {operation} branches must return the same columns in the same order: \
+             [{}] vs [{}]",
+            render(first),
+            render(other)
+        ),
+    ))
 }
 
 /// Wraps an operator with DISTINCT.
@@ -2798,6 +3113,44 @@ mod tests {
         let made: Vec<String> = (0..3).map(|_| names.next("_anon_")).collect();
         assert_eq!(made, ["_anon_1", "_anon_4", "_anon_5"]);
         assert_eq!(names.next("_path_"), "_path_6");
+    }
+
+    /// A subquery written twice is one expression, whatever the names made up
+    /// for it; another one is not, though its text is the same.
+    #[cfg(any(feature = "gql", feature = "cypher"))]
+    #[test]
+    fn an_identity_tells_subqueries_apart() {
+        use crate::query::plan::NodeScanOp;
+
+        let names = GeneratedNames::new("MATCH (n:_l_1:_l_2) RETURN `_v_7`, `_v_8`");
+        let count = |variable: &str, label: &str| {
+            LogicalExpression::CountSubquery(Box::new(LogicalOperator::NodeScan(NodeScanOp {
+                variable: variable.into(),
+                label: Some(label.into()),
+                input: None,
+            })))
+        };
+        let identity = |variable: &str, label: &str| names.identity(&count(variable, label));
+        assert_eq!(identity("_anon_3", "A"), identity("_anon_12", "A"));
+        assert_ne!(identity("_anon_3", "A"), identity("_anon_3", "B"));
+        assert_ne!(identity("_anon_3", "A"), identity("_rep_3", "A"));
+        // Words of the statement stay as they are.
+        assert_ne!(identity("_anon_3", "_l_1"), identity("_anon_3", "_l_2"));
+        assert_ne!(identity("_v_7", "A"), identity("_v_8", "A"));
+        assert_ne!(identity("x_7", "A"), identity("x_8", "A"));
+        // Two made-up names keep apart.
+        let both = |left: &str, right: &str| {
+            names.identity(&LogicalExpression::List(vec![
+                count(left, "A"),
+                count(right, "A"),
+            ]))
+        };
+        assert_eq!(both("_anon_1", "_anon_2"), both("_anon_5", "_anon_4"));
+        assert_ne!(both("_anon_1", "_anon_2"), both("_anon_5", "_anon_5"));
+        assert_eq!(both("_agg_0", "_anon_0"), both("_agg_0", "_anon_3"));
+        // Without a subquery the text is enough.
+        let variable = LogicalExpression::Variable("n".into());
+        assert_eq!(names.identity(&variable), "n");
     }
 
     // --- capitalize_first ---

@@ -315,3 +315,24 @@ tests:
     expect:
       rows:
         - [Beatrix, -3.14]
+
+  # Two \u escapes that hold a surrogate pair are one character.
+  # Reported by Meehai in #858.
+  - name: create_with_a_surrogate_pair_escape
+    statements:
+      - "mutation { createPerson(name: \"Mia\", nickname: \"\\ud83d\\ude00!\") { name } }"
+      - "{ person(nickname: \"😀!\") { name } }"
+    expect:
+      rows:
+        - [Mia]
+
+  # The characters after such a \u were dropped, the closing quote included
+  - name: half_a_surrogate_pair_is_an_error
+    query: "mutation { createPerson(name: \"Mia\", nickname: \"a\\ud83d-\") { name } }"
+    expect:
+      error: "escape"
+
+  - name: a_unicode_escape_without_digits_is_an_error
+    query: "mutation { createPerson(name: \"Mia\", nickname: \"C:\\usr\") { name } }"
+    expect:
+      error: "escape"

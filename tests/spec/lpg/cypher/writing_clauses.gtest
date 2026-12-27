@@ -515,6 +515,20 @@ tests:
         - [Gus, Alix, 3]
         - [Vincent, Gus, 19]
 
+  # A path takes no name that is bound (openCypher's VariableAlreadyBound): it
+  # took the place of the bound path, so the DELETE removed too many nodes.
+  - name: a_path_of_a_bound_name_is_an_error
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(a)"
+    query: "MATCH p = (a)-[:KNOWS]->(b) MATCH p = (c {name: 'Alix'})-[:KNOWS]->(d) DETACH DELETE a"
+    expect:
+      error: "Variable 'p' is already bound"
+
+  - name: two_created_paths_need_two_names
+    query: "CREATE p = (:Person {name: 'Alix'}), p = (:Person {name: 'Gus'})"
+    expect:
+      error: "Variable 'p' is already bound"
+
   - name: create_undirected_relationship_is_an_error
     query: "CREATE (:Person {name: 'Alix'})-[:KNOWS]-(:Person {name: 'Gus'})"
     expect:

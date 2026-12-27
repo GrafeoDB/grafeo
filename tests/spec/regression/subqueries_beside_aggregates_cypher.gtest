@@ -1,0 +1,145 @@
+# Two subqueries in one clause have the same text without their patterns: each
+# keeps its own value as a grouping key, in an item and in ORDER BY.
+# Reported by Meehai in #860 and #862.
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: Subqueries beside an aggregate in Cypher
+  dataset: empty
+
+tests:
+
+  - name: two_counts_as_grouping_keys
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, count(*) AS c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+        - [1, 2, 1]
+
+  - name: two_exists_as_grouping_keys
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN EXISTS { MATCH (n)-[:R]->() } AS a, EXISTS { MATCH (n)-[:S]->() } AS b, count(*) AS c ORDER BY c"
+    expect:
+      ordered: true
+      rows:
+        - [true, true, 1]
+        - [true, false, 2]
+
+  - name: two_counts_as_grouping_keys_of_a_with
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) WITH COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, sum(n.n) AS c RETURN a, b, c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 5]
+        - [1, 2, 1]
+
+  - name: an_item_with_an_aggregate_repeats_one_of_two_counts
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b, COUNT { MATCH (n)-[:S]->() } * 10 + count(*) AS c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+        - [1, 2, 21]
+
+  - name: order_by_repeats_one_of_two_counts
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN DISTINCT n.n AS n1, COUNT { MATCH (n)-[:R]->() } AS a, COUNT { MATCH (n)-[:S]->() } AS b ORDER BY COUNT { MATCH (n)-[:S]->() }, n1"
+    expect:
+      ordered: true
+      rows:
+        - [2, 1, 0]
+        - [3, 1, 0]
+        - [1, 1, 2]
+
+  - name: two_pattern_predicates_as_grouping_keys
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN exists((n)-[:R]->()) AS a, exists((n)-[:S]->()) AS b, count(*) AS c ORDER BY c"
+    expect:
+      ordered: true
+      rows:
+        - [true, true, 1]
+        - [true, false, 2]
+
+  - name: two_pattern_comprehensions_as_grouping_keys
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN size([(n)-[:R]->(m) | m.v]) AS a, size([(n)-[:S]->(m) | m.v]) AS b, count(*) AS c ORDER BY b"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, 2]
+        - [1, 2, 1]
+
+  - name: a_count_over_an_ungrouped_variable_is_refused
+    setup:
+      - "CREATE (:X {n: 1})"
+      - "CREATE (:X {n: 2})"
+      - "CREATE (:X {n: 3})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 2}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 3}) CREATE (a)-[:R]->(:Y {v: 1})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 2})"
+      - "MATCH (a:X {n: 1}) CREATE (a)-[:S]->(:Y {v: 3})"
+    query: "MATCH (n:X) RETURN n.n AS k, COUNT { MATCH (n)-[:S]->() } + count(*) AS x"
+    expect:
+      error: "reads n"

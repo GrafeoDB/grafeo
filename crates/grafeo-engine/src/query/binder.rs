@@ -7,17 +7,17 @@
 //!
 //! Better to catch these errors early than waste time executing a broken query.
 
-use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, NamedGraph};
+use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, JOINED_PATH, NamedGraph};
 use crate::query::plan::{
     BinaryOp, CreateElement, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan,
     NodeScanOp, Projection, ReturnItem, ReturnOp, TripleScanOp, UnaryOp,
 };
-use crate::query::planner::lpg::subquery::{names_from_outside, names_given, unbound_names};
+use crate::query::planner::lpg::subquery::{names_given, unbound_reads};
 use grafeo_common::types::LogicalType;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use grafeo_common::utils::strings::{find_similar, format_suggestion};
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 /// Creates a semantic binding error.
 fn binding_error(message: impl Into<String>) -> Error {
@@ -494,21 +494,20 @@ impl Binder {
         }
     }
 
-    /// Notes the names of `outside`, which `body` reads of the row around it, and of the subqueries
-    /// in `body` that nothing binds there. Not those the translators make: they start with `_` or
-    /// are no plain word.
-    fn note_unknown_names(&mut self, body: &LogicalOperator, outside: &HashSet<String>) {
+    /// Notes the names of `outside`, which a body reads of the row around it, that nothing binds
+    /// there. Not those the translators make: they start with `_` or are no plain word.
+    fn note_unknown_names(&mut self, outside: &HashSet<String>) {
         if self.unknown_names == UnknownNames::Unbound {
             return;
         }
-        let mut names = BTreeSet::new();
-        unbound_names(body, outside, &HashSet::new(), &mut names);
+        let mut names: Vec<&String> = outside.iter().collect();
+        names.sort();
         for name in names {
             let is_a_word = name.starts_with(char::is_alphabetic)
                 && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-            if is_a_word && !self.context.contains(&name) {
-                let error = undefined_variable_error(&name, &self.context, " in subquery");
-                self.unknown_in_subqueries.push((name, error));
+            if is_a_word && !self.context.contains(name) {
+                let error = undefined_variable_error(name, &self.context, " in subquery");
+                self.unknown_in_subqueries.push((name.clone(), error));
             }
         }
     }
@@ -1407,6 +1406,26 @@ impl Binder {
     /// of IDs. A name bound to the same kind, or to something of unknown
     /// kind (an UNWIND variable, a procedure result), is bound again.
     fn bind_element(&mut self, name: &str, element: Element) -> Result<()> {
+        self.check_element(name, element)?;
+        self.context.add_variable(
+            name.to_string(),
+            VariableInfo {
+                name: name.to_string(),
+                data_type: match element {
+                    Element::Node => LogicalType::Node,
+                    Element::Edge => LogicalType::Edge,
+                    Element::Path => LogicalType::Path,
+                },
+                is_node: element == Element::Node,
+                is_edge: element == Element::Edge,
+            },
+        );
+        Ok(())
+    }
+
+    /// Checks that a bound `name` may hold `element` (see
+    /// [`bind_element`](Self::bind_element)).
+    fn check_element(&mut self, name: &str, element: Element) -> Result<()> {
         if let Some(info) = self.context.get(name) {
             let conflict = match element {
                 Element::Node if info.is_edge => Some("is an edge, so it cannot also be a node"),
@@ -1441,19 +1460,6 @@ impl Binder {
             self.matches_a_parameter |=
                 !info.is_node && !info.is_edge && self.typed_by_a_parameter.contains(name);
         }
-        self.context.add_variable(
-            name.to_string(),
-            VariableInfo {
-                name: name.to_string(),
-                data_type: match element {
-                    Element::Node => LogicalType::Node,
-                    Element::Edge => LogicalType::Edge,
-                    Element::Path => LogicalType::Path,
-                },
-                is_node: element == Element::Node,
-                is_edge: element == Element::Edge,
-            },
-        );
         Ok(())
     }
 
@@ -1576,6 +1582,19 @@ impl Binder {
     fn bind_filter(&mut self, filter: &FilterOp) -> Result<()> {
         // First bind the input
         self.bind_operator(&filter.input)?;
+
+        // A path of a bound name: the name must be able to hold one
+        if let LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = &filter.predicate
+            && let (LogicalExpression::Variable(name), LogicalExpression::Variable(path)) =
+                (left.as_ref(), right.as_ref())
+            && path.starts_with(JOINED_PATH)
+        {
+            self.check_element(name, Element::Path)?;
+        }
 
         // Validate the predicate expression
         let outer = std::mem::replace(&mut self.in_filter, true);
@@ -1747,8 +1766,8 @@ impl Binder {
             | LogicalExpression::ValueSubquery(subquery) => {
                 // The body is not bound: only a name of it that is an alias of
                 // the clause around it, or unknown to the statement, is refused
-                let outside = names_from_outside(subquery);
-                self.note_unknown_names(subquery, &outside);
+                let outside = unbound_reads(subquery).unwrap_or_default();
+                self.note_unknown_names(&outside);
                 self.read_by_subqueries.extend(outside);
                 Ok(())
             }
@@ -3328,6 +3347,7 @@ mod tests {
                 label: None,
                 input: None,
             })),
+            passes_on: false,
         }));
 
         let mut binder = Binder::new();
@@ -5211,6 +5231,7 @@ mod tests {
                         input: None,
                     })),
                 })),
+                passes_on: false,
             })),
         });
 

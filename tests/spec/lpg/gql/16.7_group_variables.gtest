@@ -373,3 +373,35 @@ tests:
     expect:
       rows:
         - [2]
+
+  - name: an_edge_repeated_once_is_a_list_in_the_condition_of_its_part
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS]->{1}(b) WHERE size(r) = 1 AND r[0].w > 1){1,3} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [3]
+
+  - name: an_edge_repeated_once_keeps_its_properties_in_the_condition_of_its_part
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS]->{1}(b) WHERE r.w > 1){1,3} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [3]
+
+  - name: an_edge_repeated_once_keeps_its_properties_in_parentheses
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS]->{1}(b) WHERE r.w > 1 AND size(r) = 1) RETURN a.name AS a, r[0].w AS w"
+    expect:
+      rows:
+        - [Jared, 2]
+        - [Dinesh, 3]
+
+  - name: a_questioned_edge_and_a_repeated_edge_with_one_name_are_refused
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH (a)-[k:KNOWS]->?(m)-[k:KNOWS]->{1,2}(b) RETURN 1 AS one"
+    expect:
+      error: "Variable 'k' is in a repeated pattern"

@@ -265,6 +265,8 @@ HH14|gql 5942d6f0e7 As HH12 with a condition on the node behind the part, which 
 HH15|gql 9d9d794e08 As HH13 in an OPTIONAL MATCH: t is there for everyone; 0.6.4 found it for Alix alone.
 HH16|sql 12ec88bd3d As HH12, in SQL/PGQ.
 HH17|gql 7ffe29d89b An aggregate over the nodes of a repeated part is an error that names two ways out; 0.6.4 aggregated the last node of every path (5 names).
+HH19|gql bad5d44068 An edge with {1} of its own is also a list in the WHERE of its part, so size(e) = 1 holds for all 10 matches; 0.6.4 found none.
+HH23|gql 270a3c3a35 SAME and ALL_DIFFERENT compare what an expression yields, here the ends of the edge: true for all 5 edges; 0.6.4 gave null for anything but a plain name.
 HI2|gql d3ff3c9088 A label on a node beside a repeated part in parentheses of its own is an error that says where to write it; 0.6.4 ignored the label and counted 5 routes, though none starts in a city.
 L16|cypher f406ece0d5 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
 GG1|gql 7286ef2908 An EXISTS after a union of path patterns reads the nodes of every side, so the rows that bind c stay; 0.6.4 gave none.

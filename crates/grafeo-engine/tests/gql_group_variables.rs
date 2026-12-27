@@ -2678,3 +2678,589 @@ fn a_part_that_is_there_once_asks_the_nodes_at_its_ends_for_both_labels() {
         }
     }
 }
+
+/// An edge with `{1}` of its own is a list of one edge where only a list can stand in the
+/// `WHERE` of its part, and that edge in every other place, with and without a quantifier on the
+/// part.
+#[test]
+fn an_edge_repeated_once_is_a_list_only_where_the_condition_of_its_part_needs_one() {
+    let all: &[i64] = &[1, 2, 3];
+    let heavy: &[i64] = &[2, 3];
+    let alone = [
+        ("r.w > 1", heavy),
+        ("size(r) = 1", all),
+        ("size(r) = 0", &[]),
+        ("cardinality(r) = 1", all),
+        ("r[0].w > 1", heavy),
+        ("r[-1].w > 1", heavy),
+        ("r[size(r) - 1].w > 1", heavy),
+        ("r[0..1][0].w > 1", heavy),
+        ("r['w'] > 1", heavy),
+        ("[r][0].w > 1", heavy),
+        ("head(r).w > 1", heavy),
+        ("last(r).w > 1", heavy),
+        ("size(tail(r)) = 0", all),
+        ("reverse(r)[0].w > 1", heavy),
+        ("ALL(x IN r WHERE x.w > 1)", heavy),
+        ("ANY(r IN r WHERE r.w > 1)", heavy),
+        ("size([x IN r WHERE x.w > 1 | x.w]) = 1", heavy),
+        ("[r IN r | r.w][0] > 1", heavy),
+        ("reduce(s = 0, x IN r | s + x.w) > 1", heavy),
+        ("r IN r", all),
+        ("size(r || r) = 2", all),
+        ("r.w > 1 AND size(r) = 1", heavy),
+        ("size(r) = 1 AND r.w > 1 AND a.k > 2", &[3]),
+        ("size(r) = 1 AND b.k < 4", &[1, 2]),
+        ("size(r) = 2 OR r[0].w = a.k", all),
+        ("coalesce(r, null).w > 1", heavy),
+        ("type(r) = 'R'", all),
+        ("id(r) >= 0", all),
+        ("startNode(r) = a", all),
+        ("r IS NOT NULL", all),
+        ("r = r", all),
+        ("SAME(r, r)", all),
+        ("SAME(r[0], r)", all),
+        ("NOT SAME(r, r)", &[]),
+        ("ALL_DIFFERENT(r, a, b)", all),
+        ("ALL_DIFFERENT(r, r)", &[]),
+        ("property_values(r)[0] > 1", heavy),
+        ("a.k > 1", heavy),
+    ];
+    let subqueries = [
+        ("EXISTS { MATCH (a)-[r]->() }", all),
+        ("COUNT { MATCH (a)-[r]->() } = 1 AND r.w > 1", heavy),
+        ("EXISTS { MATCH (a)-[r]->() } AND size(r) = 1", all),
+    ];
+    let conditions =
+        (alone.iter().map(|case| (case, true))).chain(subqueries.iter().map(|case| (case, false)));
+    let db = chain();
+    for ((condition, kept), in_a_body) in conditions {
+        for inner in ["{1}", "{1,1}"] {
+            for (outer, most) in [("", 1), ("{1}", 1), ("{1,1}", 1), ("{1,3}", 3)] {
+                let part = format!("((a)-[r:R]->{inner}(b) WHERE {condition}){outer}");
+                // The walks of up to `most` steps along edges that are kept
+                let from = |start: i64| {
+                    (0..most)
+                        .take_while(|step| kept.contains(&(start + step)))
+                        .count()
+                };
+                let walks: usize = (1..=3).map(from).sum();
+                assert_eq!(
+                    rows(&db, &format!("MATCH {part} RETURN count(*) AS c")),
+                    [[walks.to_string()]],
+                    "{part}"
+                );
+                if !in_a_body {
+                    continue;
+                }
+                let starts: Vec<i64> = (1..=4).filter(|start| from(*start) > 0).collect();
+                for (query, expected) in [
+                    (
+                        format!("MATCH (s) MATCH (s) {part} (t) RETURN count(t) AS c"),
+                        walks,
+                    ),
+                    (
+                        format!("MATCH (s) OPTIONAL MATCH (s) {part} (t) RETURN count(t) AS c"),
+                        walks,
+                    ),
+                    (
+                        format!("MATCH (s) RETURN sum(COUNT {{ MATCH (s) {part} (t) }}) AS c"),
+                        walks,
+                    ),
+                    (
+                        format!(
+                            "MATCH (s) WHERE EXISTS {{ MATCH (s) {part} (t) }} RETURN count(*) AS c"
+                        ),
+                        starts.len(),
+                    ),
+                ] {
+                    assert_eq!(rows(&db, &query), [[expected.to_string()]], "{query}");
+                }
+                let db = chain();
+                let query = format!(
+                    "MATCH (s) WHERE NOT EXISTS {{ MATCH (s) {part} (t) }} DETACH DELETE s"
+                );
+                db.execute(&query).unwrap();
+                let left: Vec<Vec<String>> = starts.iter().map(|k| vec![k.to_string()]).collect();
+                assert_eq!(
+                    rows(&db, "MATCH (n) RETURN n.k AS k ORDER BY k"),
+                    left,
+                    "{query}"
+                );
+            }
+        }
+    }
+}
+
+/// `r[index]` is a property of the edge for a text and an item of its list for a number: the value
+/// says which when the index is no literal.
+#[test]
+fn the_index_on_an_edge_repeated_once_is_a_property_or_a_position_by_its_value() {
+    let open = || {
+        let db = chain();
+        db.execute("MATCH (n) SET n.key = 'w', n.at = 0").unwrap();
+        db
+    };
+    let parameters = std::collections::HashMap::from([
+        ("key".to_string(), Value::from("w")),
+        ("at".to_string(), Value::Int64(0)),
+        ("none".to_string(), Value::Null),
+    ]);
+    for (condition, kept) in [
+        ("r[$key] > 1", 2),
+        ("r[$at].w > 1", 2),
+        ("r[$none] IS NULL", 3),
+        ("r[$none] > 0", 0),
+        ("r[a.key] > 1", 2),
+        ("r[a.at].w > 1", 2),
+        ("r[a.missing] IS NULL", 3),
+        ("r['' || 'w'] > 1", 2),
+        ("r[size(r) - 1].w > 1", 2),
+        ("r[CASE WHEN size(r) = 1 THEN 'w' ELSE 0 END] > 1", 2),
+        ("r[$key] > 1 AND size(r) = 1", 2),
+        // One that changes is evaluated once: a text and a number both give something
+        (
+            "r[CASE WHEN rand() < 0.5 THEN 'w' ELSE 0 END] IS NOT NULL",
+            3,
+        ),
+    ] {
+        for outer in ["", "{1}", "{1,1}"] {
+            let part = format!("((a)-[r:R]->{{1}}(b) WHERE {condition}){outer}");
+            let query = format!("MATCH {part} RETURN count(*) AS c");
+            let result = open()
+                .execute_with_params(&query, parameters.clone())
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert_eq!(result.rows()[0][0], Value::Int64(kept), "{query}");
+            let query =
+                format!("MATCH (s) WHERE NOT EXISTS {{ MATCH (s) {part} (t) }} DETACH DELETE s");
+            let db = open();
+            db.execute_with_params(&query, parameters.clone())
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert_eq!(
+                rows(&db, "MATCH (n) RETURN count(*) AS c"),
+                [[kept.to_string()]],
+                "{query}"
+            );
+        }
+    }
+}
+
+/// An index inside an index is there once, so that the work does not double with each.
+#[test]
+fn an_index_inside_the_index_on_an_edge_repeated_once_stands_there_once() {
+    let db = chain();
+    // No edge has that property or that many items, so each index is null and so is the next
+    for (first, more) in [("a.k", ""), ("a.k", " + 0"), ("'x'", " || ''")] {
+        for depth in [1, 2, 3, 40] {
+            let (open, close) = ("r[".repeat(depth), format!("{more}]").repeat(depth));
+            let query = format!(
+                "MATCH ((a)-[r:R]->{{1}}(b) WHERE {open}{first}{close} IS NULL) \
+                 RETURN count(*) AS c"
+            );
+            match db.execute(&query) {
+                Ok(result) => assert_eq!(result.rows()[0][0], Value::Int64(3), "{query}"),
+                Err(error) => {
+                    assert_eq!(depth, 40, "{query}: {error}");
+                    assert!(error.to_string().contains("depth"), "{query}: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// Every function that takes an element takes the one of an edge repeated once, which its
+/// condition reads from the list, as it takes an edge by its name.
+#[test]
+fn a_function_takes_an_edge_repeated_once_as_it_takes_an_edge() {
+    use grafeo_core::execution::operators::{BuiltinFunction, FunctionGroup};
+    let db = chain();
+    let functions = BuiltinFunction::ALL.iter().filter(|function| {
+        matches!(
+            function.group(),
+            FunctionGroup::GraphElement | FunctionGroup::Collection
+        )
+    });
+    for function in functions {
+        let condition = match function {
+            BuiltinFunction::Id => "id(r) >= 0",
+            BuiltinFunction::ElementId => "element_id(r) = element_id(r)",
+            BuiltinFunction::Labels => "labels(r) IS NULL",
+            BuiltinFunction::Type => "type(r) = 'R'",
+            BuiltinFunction::StartNode => "startNode(r) = a AND SAME(startNode(r), a)",
+            BuiltinFunction::EndNode => "endNode(r) = b AND SAME(endNode(r), b)",
+            BuiltinFunction::PropertyExists => "PROPERTY_EXISTS(r, 'w')",
+            BuiltinFunction::HasLabel => "hasLabel(r, 'R')",
+            BuiltinFunction::IsSource => "isSource(a, r)",
+            BuiltinFunction::IsDestination => "isDestination(b, r)",
+            BuiltinFunction::IsDirected => "isDirected(r)",
+            BuiltinFunction::Coalesce => "coalesce(null, r) = r",
+            BuiltinFunction::Exists => "exists(r)",
+            BuiltinFunction::Keys => "keys(r) = ['w']",
+            BuiltinFunction::Properties => "properties(r).w = r.w",
+            BuiltinFunction::PropertyValues => "property_values(r) = [r.w]",
+            BuiltinFunction::AllDifferent => "ALL_DIFFERENT(r, a)",
+            BuiltinFunction::Same => "SAME(r, r)",
+            // They take a list, which an edge by its name is not
+            BuiltinFunction::Size
+            | BuiltinFunction::Head
+            | BuiltinFunction::Tail
+            | BuiltinFunction::Last
+            | BuiltinFunction::Reverse
+            | BuiltinFunction::Vector
+            | BuiltinFunction::Range
+            | BuiltinFunction::StringJoin => continue,
+            other => panic!("{other:?}: does it take an element?"),
+        };
+        // Of the edge alone, which the search checks, and with a node, which a filter does
+        let with_a_node = format!("({condition}) OR a.k < 0");
+        for (quantifier, condition) in [
+            ("", condition),
+            ("{1}", condition),
+            ("", with_a_node.as_str()),
+            ("{1}", with_a_node.as_str()),
+        ] {
+            let part = format!("((a)-[r:R]->{quantifier}(b) WHERE {condition})");
+            let query = format!("MATCH {part} RETURN count(*) AS c");
+            assert_eq!(rows(&db, &query), [["3"]], "{query}");
+            let db = chain();
+            let query =
+                format!("MATCH (s) WHERE NOT EXISTS {{ MATCH (s) {part} (t) }} DETACH DELETE s");
+            db.execute(&query).unwrap();
+            assert_eq!(
+                rows(&db, "MATCH (n) RETURN n.k AS k"),
+                [["1"], ["2"], ["3"]],
+                "{query}"
+            );
+        }
+    }
+    // The element of any expression, not of a name only
+    for (query, expected) in [
+        (
+            "MATCH (a)-[r:R]->{1,2}(b) RETURN SAME(head(r), last(r)) AS s, count(*) AS c",
+            vec![vec!["false", "2"], vec!["true", "3"]],
+        ),
+        (
+            "MATCH (a)-[r:R]->(b) \
+             RETURN SAME(startNode(r), b) AS s, ALL_DIFFERENT(startNode(r), b) AS d, count(*) AS c",
+            vec![vec!["false", "true", "3"]],
+        ),
+        (
+            "MATCH (a)-[r:R]->{2}(b) RETURN property_values(r[1]) AS v, SAME(r[0], r[7]) AS s",
+            vec![vec!["[2]", "null"], vec!["[3]", "null"]],
+        ),
+        (
+            "MATCH (a {k: 1}) \
+             RETURN SAME(a, a.k) AS s, ALL_DIFFERENT(1, a) AS d, property_values({k: 1}) AS v",
+            vec![vec!["null", "null", "null"]],
+        ),
+    ] {
+        assert_eq!(rows(&db, query), expected, "{query}");
+    }
+}
+
+/// A subquery in the condition that needs the list of such an edge is an error, as one that needs
+/// anything but one edge from a variable: never a condition that holds nowhere.
+#[test]
+fn a_subquery_does_not_read_the_list_of_an_edge_repeated_once() {
+    let db = chain();
+    for condition in [
+        "EXISTS { MATCH (a)-[q:R]->() WHERE size(r) = 1 }",
+        "NOT EXISTS { MATCH (a)-[q:R]->() WHERE size(r) = 1 }",
+        "EXISTS { MATCH (a)-[q:R]->() WHERE q IN r }",
+        "EXISTS { MATCH (a)-[q:R WHERE size(r) = 1]->() }",
+        "EXISTS { MATCH (a)-[:R {w: size(r)}]->() }",
+        "EXISTS { MATCH (a)-[:R]->({k: size(r)}) }",
+        "COUNT { MATCH (a)-[q:R]->() WHERE ALL(x IN r WHERE x.w > 0) } = 1",
+        "VALUE { MATCH (a)-[q:R]->() RETURN size(r) AS s } = 1",
+        "VALUE { MATCH (a)-[q:R]->() WHERE size(r) = 1 RETURN count(*) AS s } = 1",
+    ] {
+        for outer in ["", "{1}", "{1,2}"] {
+            let part = format!("((a)-[r:R]->{{1}}(b) WHERE {condition}){outer}");
+            for query in [
+                format!("MATCH {part} RETURN count(*) AS c"),
+                format!("MATCH (s) WHERE NOT EXISTS {{ MATCH (s) {part} (t) }} DETACH DELETE s"),
+            ] {
+                let error = db.execute(&query).err();
+                let error = error.unwrap_or_else(|| panic!("{query} ran"));
+                assert!(
+                    error.to_string().contains("subquery is"),
+                    "{query}: {error}"
+                );
+            }
+        }
+    }
+    assert_eq!(rows(&db, "MATCH (n) RETURN count(*) AS c"), [["4"]]);
+}
+
+/// The condition reads the edge from its list in place: only a subquery needs the edge in a column
+/// of its own.
+#[test]
+fn a_condition_on_an_edge_repeated_once_adds_no_step_to_the_plan() {
+    let db = chain();
+    let query = |condition: &str| {
+        format!("MATCH ((a)-[r:R]->{{1}}(b) WHERE {condition}) RETURN a.k AS a, b.k AS b")
+    };
+    for condition in [
+        "r.w > 1",
+        "r.w > 1 AND a.k > 0",
+        "size(r) = 1",
+        "type(r) = 'R'",
+    ] {
+        let plan = plan(&db, &query(condition));
+        assert!(!plan.contains("Project"), "{condition}: {plan}");
+    }
+    let subquery = query("EXISTS { MATCH (a)-[r]->() }");
+    assert!(plan(&db, &subquery).contains("Project"), "{subquery}");
+}
+
+/// The search checks such a condition edge by edge, as it does for an edge without `{1}`.
+#[test]
+fn a_condition_on_an_edge_repeated_once_is_checked_in_the_search() {
+    let db = chain();
+    let query = |edge: &str, condition: &str, outer: &str| {
+        format!("MATCH ((a)-{edge}(b) WHERE {condition}){outer} RETURN count(*) AS c")
+    };
+    let by_key = "(CASE WHEN a.k STARTS WITH '' THEN r ELSE [r] END)[a.k] IS NULL";
+    let by_text = "(CASE WHEN 'w' || '' STARTS WITH '' THEN r ELSE [r] END)['w' || ''] > 1";
+    for (condition, on_one_edge) in [
+        ("r.w > 1", "r.w > 1"),
+        ("size(r) = 1", "size([r]) = 1"),
+        ("r[0].w > 1", "[r][0].w > 1"),
+        ("ALL(x IN r WHERE x.w > 1)", "ALL(x IN [r] WHERE x.w > 1)"),
+        ("r['w' || ''] > 1", by_text),
+        ("r[a.k] IS NULL", by_key),
+    ] {
+        for outer in ["{1,1}", "{1,3}"] {
+            let once = query("[r:R]->{1}", condition, outer);
+            let plain = query("[r:R]->", on_one_edge, outer);
+            assert_eq!(plan(&db, &once), plan(&db, &plain), "{once}");
+            assert_eq!(rows(&db, &once), rows(&db, &plain), "{once}");
+        }
+        // Without a quantifier on its part, as the `WHERE` of the edge itself
+        let once = query("[r:R]->{1}", condition, "");
+        let own = format!("MATCH ((a)-[r:R WHERE {on_one_edge}]->{{1}}(b)) RETURN count(*) AS c");
+        assert_eq!(plan(&db, &once), plan(&db, &own), "{once}");
+        assert_eq!(rows(&db, &once), rows(&db, &own), "{once}");
+    }
+}
+
+/// There it still comes after what is written before it: an edge that is ruled out by then raises
+/// nothing.
+#[test]
+fn a_condition_on_an_edge_repeated_once_overtakes_no_other() {
+    let db = chain();
+    let error = db
+        .execute("MATCH ((a)-[r:R]->{1}(b) WHERE 6 / (r.w - 3) < 0) RETURN count(*) AS c")
+        .unwrap_err();
+    assert!(error.to_string().contains("zero"), "{error}");
+    let has_an_edge = "EXISTS { MATCH (a)-[:R]->() }";
+    for (outer, expected) in [("", "2"), ("{1}", "2"), ("{1,1}", "2"), ("{1,3}", "3")] {
+        for condition in ["6 / (r.w - 3) < 0", "size(r) = 1 AND 6 / (r[0].w - 3) < 0"] {
+            for part in [
+                format!("(a WHERE a.k < 3)-[r:R]->{{1}}(b) WHERE {condition}"),
+                format!("(a WHERE a.k < 3 AND {has_an_edge})-[r:R]->{{1}}(b) WHERE {condition}"),
+                format!("(a)-[r:R]->{{1}}(b WHERE b.k < 4) WHERE {condition}"),
+                format!("(a)-[r:R]->{{1}}(b) WHERE b.k < 4 AND {condition}"),
+                format!("(a)-[r:R]->{{1}}(b) WHERE a.k < 3 AND {condition}"),
+                format!("(a)-[r:R]->{{1}}(b) WHERE r.w < 3 AND {condition}"),
+            ] {
+                let query = format!("MATCH ({part}){outer} RETURN count(*) AS c");
+                assert_eq!(rows(&db, &query), [[expected]], "{query}");
+            }
+        }
+    }
+}
+
+/// It reads the rows before its part, and a name that nothing binds is an error.
+#[test]
+fn a_condition_on_an_edge_repeated_once_reads_the_rows_before_its_part() {
+    let db = chain();
+    for (outer, expected) in [
+        ("", ["3", "6"]),
+        ("{1}", ["3", "6"]),
+        ("{1,3}", ["4", "12"]),
+    ] {
+        for (condition, expected) in [
+            ("r.w > o.k", expected[0]),
+            ("size(r) = 1 AND r[0].w > o.k", expected[0]),
+            ("r['w' || ''] <= o.k AND o.k > 2", expected[1]),
+        ] {
+            let part = format!("((a)-[r:R]->{{1}}(b) WHERE {condition}){outer}");
+            let query = format!("MATCH (o) MATCH {part} RETURN count(*) AS c");
+            assert_eq!(rows(&db, &query), [[expected]], "{query}");
+        }
+    }
+    // After a `CALL` without `YIELD` it is not known which names those rows have
+    let session = db.session();
+    session
+        .execute("CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }")
+        .unwrap();
+    for (condition, expected) in [("r.w > 1", 2), ("size(r) = 1 AND r.w > a.k - 1", 3)] {
+        let query = format!(
+            "CALL one() MATCH ((a)-[r:R]->{{1}}(b) WHERE {condition}) RETURN count(*) AS c"
+        );
+        let result = session.execute(&query).unwrap();
+        assert_eq!(result.rows()[0][0], Value::Int64(expected), "{query}");
+    }
+    for condition in ["r.w > p.k", "size(r) = p.k", "r[p.k] = 1"] {
+        refused(
+            &format!("MATCH ((a)-[r:R]->{{1}}(b) WHERE {condition}) RETURN 1 AS c"),
+            "'p'",
+        );
+    }
+}
+
+/// One that is null keeps no row, a name in it may be bound again, and the part may name its path.
+#[test]
+fn a_condition_on_an_edge_repeated_once_is_the_condition_of_that_edge() {
+    let db = chain();
+    for (condition, expected) in [
+        ("r.nope > 1", "0"),
+        ("NOT (r.nope > 1)", "0"),
+        ("r.nope > 1 AND a.k > 0", "0"),
+        ("r.nope > 1 OR r.w > 1", "2"),
+        ("ANY(r IN [1] WHERE r = 1)", "3"),
+        ("ANY(r IN [1] WHERE r = 1) AND r.w > 1", "2"),
+        ("length(p) = 1 AND r.w > 1", "2"),
+        ("r[COUNT { MATCH (a)-[:R]->() } - 1].w > 1", "2"),
+        ("r[COUNT { MATCH (a)-[:R]->() }] IS NULL", "3"),
+    ] {
+        for outer in ["", "{1}", "{1,1}"] {
+            let path = if condition.contains("(p)") {
+                "p = "
+            } else {
+                ""
+            };
+            let part = format!("({path}(a)-[r:R]->{{1}}(b) WHERE {condition}){outer}");
+            let query = format!("MATCH {part} RETURN count(*) AS c");
+            assert_eq!(rows(&db, &query), [[expected]], "{query}");
+            let db = chain();
+            let query =
+                format!("MATCH (s) WHERE NOT EXISTS {{ MATCH (s) {part} (t) }} DETACH DELETE s");
+            db.execute(&query).unwrap();
+            assert_eq!(
+                rows(&db, "MATCH (n) RETURN count(*) AS c"),
+                [[expected]],
+                "{query}"
+            );
+        }
+    }
+}
+
+/// Outside its part that edge is a list, as with every quantifier, and nothing else is added to
+/// the rows.
+#[test]
+fn an_edge_repeated_once_stays_a_list_outside_its_part() {
+    let db = chain();
+    for (query, expected) in [
+        (
+            "MATCH ((a)-[r:R]->{1}(b) WHERE r.w > 1) RETURN r[0].w AS w, size(r) AS s ORDER BY w",
+            vec![vec!["2", "1"], vec!["3", "1"]],
+        ),
+        (
+            "MATCH (p = (a)-[r:R]->{1}(b) WHERE r.w > 1) RETURN length(p) AS l, a.k AS k ORDER BY k",
+            vec![vec!["1", "2"], vec!["1", "3"]],
+        ),
+        (
+            "MATCH ((a)<-[r:R]-{1}(b) WHERE r.w > 1) RETURN a.k AS k ORDER BY k",
+            vec![vec!["3"], vec!["4"]],
+        ),
+        (
+            "MATCH ((a)-[r:R]-{1}(b) WHERE type(r) = 'R') RETURN count(*) AS c",
+            vec![vec!["6"]],
+        ),
+        (
+            "MATCH (x)-[r:R]->{1}(y) MATCH ((a)-[r:R]->{1}(b) WHERE r.w > 1) RETURN count(*) AS c",
+            vec![vec!["2"]],
+        ),
+        (
+            "MATCH (a)-[r:R]->{1}(b) WHERE EXISTS { MATCH ((a)-[r:R]->{1}(b) WHERE r.w > 1) } \
+             RETURN count(*) AS c",
+            vec![vec!["2"]],
+        ),
+        (
+            "MATCH (a)-[r:R]->{1}(b) \
+             RETURN sum(COUNT { MATCH ((a)-[r:R]->{1}(b) WHERE r.w > 1) }) AS c",
+            vec![vec!["2"]],
+        ),
+        (
+            "MATCH (a)-[r:R]->{1}(b) \
+             RETURN sum(COUNT { MATCH ((c)-[:R]->{1}(d) WHERE size(r) = 1 AND r[0].w > 1) }) AS c",
+            vec![vec!["6"]],
+        ),
+    ] {
+        assert_eq!(rows(&db, query), expected, "{query}");
+    }
+    let result = db
+        .execute("MATCH ((a)-[r:R]->{1}(b) WHERE r.w > 1) RETURN *")
+        .unwrap();
+    assert_eq!(result.columns, ["a", "r", "b"]);
+    #[cfg(feature = "sql-pgq")]
+    for condition in ["r.w > 1", "r.w > 1 AND a.k > 1"] {
+        for outer in ["", "{1}"] {
+            let query = format!(
+                "SELECT count(*) AS c FROM GRAPH_TABLE (MATCH ((a)-[r:R]->{{1}}(b) \
+                 WHERE {condition}){outer} COLUMNS (1 AS k)) AS t"
+            );
+            let result = db.execute_sql(&query).unwrap();
+            assert_eq!(result.rows()[0][0].to_string(), "2", "{query}");
+        }
+    }
+    // Without parentheses the condition reads the list, and so does that of a longer part
+    for query in [
+        "MATCH (a)-[r:R]->{1}(b) WHERE r.w > 1 RETURN count(*) AS c",
+        "MATCH ((a)-[r:R]->{1}(b)-[s:R]->(c) WHERE r.w > 1) RETURN count(*) AS c",
+        "MATCH ((a)-[r:R]->{1}(b)-[s:R]->(c) WHERE r.w > 1){1} RETURN count(*) AS c",
+        "MATCH ((a)-[r:R]->{1,2}(b) WHERE r.w > 1) RETURN count(*) AS c",
+    ] {
+        refused(query, "Variable 'r' is a list here");
+    }
+}
+
+/// The edge of `->?` joins with no list either, in the same pattern and in another clause.
+#[test]
+fn a_questioned_edge_and_a_repeated_edge_do_not_share_a_name() {
+    for inner in ["{1}", "{1,2}", "{0,2}"] {
+        for (path, other) in [
+            (
+                format!("(a)-[e:F]->?(m)-[e:F]->{inner}(b)"),
+                format!("(a)-[e:F]->{inner}(m)-[e:F]->?(b)"),
+            ),
+            (
+                format!("((a)-[e:F]->?(m)-[e:F]->{inner}(b))"),
+                format!("((a)-[e:F]->{inner}(m)-[e:F]->?(b))"),
+            ),
+            (
+                format!("(a)-[e:F]->?(m), (m)-[e:F]->{inner}(b)"),
+                format!("(a)-[e:F]->{inner}(m), (m)-[e:F]->?(b)"),
+            ),
+            (
+                format!("(a)-[e:F]->?(m) MATCH (m)-[e:F]->{inner}(b)"),
+                format!("(a)-[e:F]->{inner}(m) MATCH (m)-[e:F]->?(b)"),
+            ),
+            (
+                format!("(a)-[e:F]->?(m) OPTIONAL MATCH (m)-[e:F]->{inner}(b)"),
+                format!("(a)-[e:F]->{inner}(m) OPTIONAL MATCH (m)-[e:F]->?(b)"),
+            ),
+        ] {
+            for pattern in [path, other] {
+                refused(
+                    &format!("MATCH {pattern} RETURN count(*) AS c"),
+                    "Variable 'e' is",
+                );
+                refused(
+                    &format!("MATCH {pattern} DETACH DELETE a"),
+                    "Variable 'e' is",
+                );
+                if !pattern.contains("MATCH") {
+                    refused(
+                        &format!(
+                            "MATCH (a) WHERE NOT EXISTS {{ MATCH {pattern} }} DETACH DELETE a"
+                        ),
+                        "Variable 'e' is",
+                    );
+                }
+            }
+        }
+    }
+}

@@ -4818,6 +4818,25 @@ case(
 # HH17: an aggregate over a property of the nodes is an error; HH18: its way out, as in 0.6.4
 case("HH17", "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN count(DISTINCT y.name) AS n", GQL)
 case("HH18", "MATCH (s) ((x)-[:KNOWS]->(y)){1,2} (t) RETURN count(DISTINCT t.name) AS n", GQL)
+# HH19: an edge with {1} of its own is a list in the WHERE of its part; HH20 and HH21: its property
+#     there is that of the one edge, as in 0.6.4
+case("HH19", "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE size(e) = 1){1,2} RETURN count(*) AS n", GQL)
+case("HH20", "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE e.w > 1){1,2} RETURN count(*) AS n", GQL)
+case("HH21", "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE e.w > 1) RETURN x.name AS x, y.name AS y", GQL)
+# HH22: the same edge under an index that is no literal and in a function over elements; HH23: such
+#     a function over what an expression yields
+case(
+    "HH22",
+    "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE e['' || 'w'] > 1 AND SAME(e, e) AND ALL_DIFFERENT(x, y, e)) "
+    "RETURN x.name AS x, y.name AS y",
+    GQL,
+)
+case(
+    "HH23",
+    "MATCH (x)-[e:KNOWS]->(y) RETURN SAME(startNode(e), x) AS s, "
+    "ALL_DIFFERENT(startNode(e), endNode(e)) AS d, count(*) AS n",
+    GQL,
+)
 # HI: a node beside a repeated part that holds another one: without a condition it changes nothing
 #     (HI1), and its label, which was left out, is an error (HI2)
 for number, label in enumerate(["", ":City"], start=1):

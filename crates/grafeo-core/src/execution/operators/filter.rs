@@ -1516,9 +1516,9 @@ impl ExpressionPredicate {
         }
     }
 
-    /// The element the SAME or ALL_DIFFERENT argument `arg` holds in the row:
-    /// its id and whether it is an edge; `None` for anything but a variable
-    /// holding a node or an edge.
+    /// The element the SAME or ALL_DIFFERENT argument `arg` yields at `row`:
+    /// its id and whether it is an edge; `None` for anything but a node or an
+    /// edge.
     fn element_at(
         &self,
         arg: &FilterExpression,
@@ -1526,7 +1526,10 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<(u64, bool)> {
         let FilterExpression::Variable(var) = arg else {
-            return None;
+            let id_of = |kind| self.entity_id(arg, kind, chunk, row);
+            return id_of(&LogicalType::Node)
+                .map(|id| (id, false))
+                .or_else(|| id_of(&LogicalType::Edge).map(|id| (id, true)));
         };
         let column = chunk.column(*self.variable_columns.get(var)?)?;
         Some(match column.data_type() {
@@ -3561,21 +3564,18 @@ impl ExpressionPredicate {
             // property_values(n) returns all property values of a node or edge as a flat list.
             // Used by Gremlin values() with no keys.
             BuiltinFunction::PropertyValues => {
-                if args.len() != 1 {
+                let [argument] = args else {
                     return None;
-                }
+                };
                 // In key order, so they line up with keys(n) (a store keeps
                 // properties in no particular order).
-                if let FilterExpression::Variable(var) = &args[0] {
-                    let mut properties: Vec<(PropertyKey, Value)> = self
-                        .element_properties(var, chunk, row)?
-                        .into_iter()
-                        .collect();
-                    properties.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-                    let values: Vec<Value> = properties.into_iter().map(|(_, v)| v).collect();
-                    return Some(Value::List(values.into()));
-                }
-                None
+                let mut properties: Vec<(PropertyKey, Value)> = self
+                    .properties_of(argument, chunk, row)?
+                    .into_iter()
+                    .collect();
+                properties.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+                let values: Vec<Value> = properties.into_iter().map(|(_, v)| v).collect();
+                Some(Value::List(values.into()))
             }
             BuiltinFunction::Head => {
                 // head(list) - returns the first element of a list

@@ -10,14 +10,19 @@
 //! In Cypher, whose `[e*1..3]` makes the same expand, `e` is an ordinary list,
 //! so its plans are not checked.
 
+use std::collections::HashSet;
+
 use grafeo_common::collections::GrafeoMap;
+use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, Result};
 
 use super::limits::{Node, expression_children, operator_expressions};
+use super::optimizer::stays_in_place;
 use super::plan::{
-    AggregateOp, ApplyOp, BuiltinFunction, Callee, CreateElement, EntityKind, LogicalExpression,
-    LogicalOperator, ProjectOp, ReturnOp, ShortestPathOp,
+    AggregateOp, ApplyOp, BinaryOp, BuiltinFunction, Callee, CreateElement, EntityKind,
+    LogicalExpression, LogicalOperator, ProjectOp, ReturnOp, ShortestPathOp,
 };
+use super::translators::common::{GeneratedNames, collect_expression_variables};
 
 /// The error of a use of `name`, a list of a repeated pattern, that needs one
 /// of its elements. SQL/PGQ (`in_sql`) has no item of a list or property of a
@@ -109,6 +114,164 @@ pub(crate) fn check_condition<'a>(
         in_sql,
     };
     check_expression(condition, &scope)
+}
+
+/// `condition`, the `WHERE` of a part whose one edge, named `edge`, has `{1}` of its own: with
+/// `[edge]` where only a list can stand, and whether there was such a place. In every other place
+/// the name stays the edge.
+pub(crate) fn with_edge_as_list(
+    condition: LogicalExpression,
+    edge: &str,
+    names: &GeneratedNames,
+) -> (LogicalExpression, bool) {
+    let mut found = false;
+    let condition = edge_as_list(condition, edge, names, &mut found);
+    (condition, found)
+}
+
+fn edge_as_list(
+    mut expression: LogicalExpression,
+    edge: &str,
+    names: &GeneratedNames,
+    found: &mut bool,
+) -> LogicalExpression {
+    let mut list = |place: &mut LogicalExpression| {
+        if variable_of(place) == Some(edge) {
+            *place = LogicalExpression::List(vec![LogicalExpression::Variable(edge.to_string())]);
+            *found = true;
+        }
+    };
+    match &mut expression {
+        LogicalExpression::FunctionCall {
+            callee:
+                Callee::Builtin(
+                    BuiltinFunction::Size
+                    | BuiltinFunction::Head
+                    | BuiltinFunction::Last
+                    | BuiltinFunction::Tail
+                    | BuiltinFunction::Reverse,
+                ),
+            args,
+            ..
+        } => args.iter_mut().for_each(list),
+        // `e['w']` is a property, `e[0]` an item, and any other index is what its value says
+        LogicalExpression::IndexAccess { base, index } => match &**index {
+            LogicalExpression::Literal(Value::String(_)) => {}
+            LogicalExpression::Literal(_) => list(base),
+            _ if variable_of(base) == Some(edge) => {
+                let property = (**base).clone();
+                list(base);
+                let item = std::mem::replace(&mut **base, LogicalExpression::Literal(Value::Null));
+                // Bound where it must run once, or may hold another such index: the work would
+                // double with each
+                let mut read = HashSet::new();
+                collect_expression_variables(index, &mut read);
+                let bound =
+                    (stays_in_place(index) || read.contains(edge)).then(|| names.next("_index_"));
+                let written = (**index).clone();
+                if let Some(name) = &bound {
+                    **index = LogicalExpression::Variable(name.clone());
+                }
+                // Null for what is no text
+                let is_text = LogicalExpression::Binary {
+                    left: index.clone(),
+                    op: BinaryOp::StartsWith,
+                    right: Box::new(LogicalExpression::Literal(Value::from(""))),
+                };
+                **base = LogicalExpression::Case {
+                    operand: None,
+                    when_clauses: vec![(is_text, property)],
+                    else_clause: Some(Box::new(item)),
+                };
+                if let Some(variable) = bound {
+                    let first = Box::new(LogicalExpression::Literal(Value::Int64(0)));
+                    let by_value = LogicalExpression::IndexAccess {
+                        base: base.clone(),
+                        index: std::mem::replace(index, first),
+                    };
+                    **base = LogicalExpression::ListComprehension {
+                        variable,
+                        list_expr: Box::new(LogicalExpression::List(vec![written])),
+                        filter_expr: None,
+                        map_expr: Box::new(by_value),
+                    };
+                }
+            }
+            _ => {}
+        },
+        LogicalExpression::SliceAccess { base: place, .. }
+        | LogicalExpression::ListComprehension {
+            list_expr: place, ..
+        }
+        | LogicalExpression::ListPredicate {
+            list_expr: place, ..
+        }
+        | LogicalExpression::Reduce { list: place, .. }
+        | LogicalExpression::Binary {
+            op: BinaryOp::In,
+            right: place,
+            ..
+        } => list(place),
+        LogicalExpression::Binary {
+            op: BinaryOp::Concat,
+            left,
+            right,
+        } => {
+            list(left);
+            list(right);
+        }
+        _ => {}
+    }
+    in_children_that_see(expression, edge, |child| {
+        edge_as_list(child, edge, names, found)
+    })
+}
+
+/// `expression` with `inside` applied to each child in which `name` is the one around it: a name
+/// bound inside the expression hides it.
+fn in_children_that_see(
+    expression: LogicalExpression,
+    name: &str,
+    mut inside: impl FnMut(LogicalExpression) -> LogicalExpression,
+) -> LogicalExpression {
+    match expression {
+        LogicalExpression::ListComprehension {
+            variable,
+            list_expr,
+            filter_expr,
+            map_expr,
+        } if variable == name => LogicalExpression::ListComprehension {
+            variable,
+            list_expr: Box::new(inside(*list_expr)),
+            filter_expr,
+            map_expr,
+        },
+        LogicalExpression::ListPredicate {
+            kind,
+            variable,
+            list_expr,
+            predicate,
+        } if variable == name => LogicalExpression::ListPredicate {
+            kind,
+            variable,
+            list_expr: Box::new(inside(*list_expr)),
+            predicate,
+        },
+        LogicalExpression::Reduce {
+            accumulator,
+            initial,
+            variable,
+            list,
+            expression,
+        } if accumulator == name || variable == name => LogicalExpression::Reduce {
+            accumulator,
+            initial: Box::new(inside(*initial)),
+            variable,
+            list: Box::new(inside(*list)),
+            expression,
+        },
+        other => other.map_children(inside),
+    }
 }
 
 /// What `variable` is a list of in the rows of `plan`, when it is one of a
@@ -218,7 +381,7 @@ fn returns_all(ret: &ReturnOp) -> bool {
 pub(crate) enum Held {
     /// The list a repeated pattern makes of its elements.
     List(EntityKind),
-    /// One edge, which equals no list of edges.
+    /// One edge, or none (`->?`), which equals no list of edges.
     OneEdge,
     /// Anything else, or a value not known here.
     Other,
@@ -566,13 +729,10 @@ impl<'a> Uses<'a> {
                 uses.elements.push(&expand.from_variable);
                 uses.element(&expand.to_variable);
                 if let Some(edge) = &expand.edge_variable {
-                    // The edge of `->?` may be null
-                    let held = if !expand.binds_one_edge() {
-                        Held::List(EntityKind::Edge)
-                    } else if expand.min_hops == 0 {
-                        Held::Other
-                    } else {
+                    let held = if expand.binds_one_edge() {
                         Held::OneEdge
+                    } else {
+                        Held::List(EntityKind::Edge)
                     };
                     uses.edge(edge, held);
                 }

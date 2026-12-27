@@ -217,6 +217,10 @@ An aggregate over a list of nodes, such as `count(b)` or `avg(b.age)`, is an err
 aggregate the last node, as in `avg(b[-1].age)`, or the node beside the pattern, as in `avg(t.age)`. For one path,
 `size(b)` counts its nodes and `[p IN b | p.age]` lists their values.
 
+An edge with a quantifier of its own is a list inside the pattern too, except in its own `WHERE`, which holds for each of
+its edges: `((a)-[e:KNOWS WHERE e.since > 2020]->{1,2}(b)){1,3}`. With `{1}` on the only edge of a pattern in
+parentheses, `e.since` in the pattern's `WHERE` still reads that edge; leave the `{1}` out where you need its properties.
+
 ## Path Search Prefixes
 
 Search prefixes control how many matching paths are returned, for each pair of endpoints: the paths of a pattern are grouped by their first and last node (for each row the pattern starts from), and each group keeps its own selection. See [Pattern Matching](patterns.md#path-search-prefixes) for the complete list.

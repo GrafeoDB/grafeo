@@ -1830,7 +1830,7 @@ void main() {
                   tags: tc.tags,
                   params: tc.params,
                   probe: tc.probe,
-                );
+                )..setupGql = tc.setupGql;
                 _runMarked(tc, () => _runTestCase(db, variantTc, lang, meta.language, meta.valuesDialect));
               } finally {
                 db.close();

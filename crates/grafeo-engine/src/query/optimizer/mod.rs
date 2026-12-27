@@ -13,6 +13,7 @@
 
 pub mod cardinality;
 mod closing_hops;
+mod conditions;
 pub mod cost;
 mod cycles;
 mod degrees;
@@ -33,6 +34,7 @@ mod scanned_labels;
 mod top_k_projection;
 mod turn_cost;
 pub(crate) use closing_hops::without_check;
+pub(crate) use conditions::{holds_conditions, place_conditions};
 pub(crate) use cycles::{close_cycles, names_each_once, plan_names_starting_with};
 pub mod join_order;
 
@@ -441,6 +443,13 @@ impl Optimizer {
         // A last RETURN that gives its aggregates as they are adds nothing, and every pass after
         // would walk it.
         let root = identity_return::without_identity_return(plan.root);
+        // Correctness first: a condition of a pattern runs where the names it reads are bound
+        // (before the next step gives a filter's EXISTS the place of the filter).
+        let root = if holds_conditions(&root) {
+            place_conditions(root, None)
+        } else {
+            root
+        };
         // An EXISTS over the rows' variables runs once over their distinct
         // values (before the cycles: an expand into a shared variable is one).
         let root = delim::decorrelate_exists(root);
@@ -454,7 +463,7 @@ impl Optimizer {
         };
         // A plan that follows no edge has no cycle and nothing for the hop passes.
         let follows_edges = any_operator(&root, &|op| matches!(op, LogicalOperator::Expand(_)));
-        // Correctness first: a pattern through a node or edge that was bound
+        // Correctness too: a pattern through a node or edge that was bound
         // before must be checked, and so must one that both sides of a join bind
         // and a node bound before that a pattern names alone, without a label, which may be null.
         let (mut root, names) = if follows_edges
@@ -2517,9 +2526,9 @@ fn raises_nothing(expr: &LogicalExpression) -> bool {
             callee: Callee::Builtin(BuiltinFunction::HasLabel),
             args,
             ..
-        } => args
-            .iter()
-            .all(|arg| is_value(arg) || matches!(arg, LogicalExpression::Variable(_))),
+        } => args.iter().all(|arg| {
+            is_value(arg) || is_end_of_an_edge(arg) || matches!(arg, LogicalExpression::Variable(_))
+        }),
         other => is_search_call(other),
     }
 }
@@ -2606,14 +2615,27 @@ fn literals_of_one_kind(left: &LogicalExpression, right: &LogicalExpression) -> 
     )
 }
 
-/// Whether `expr` gives a value without raising: a literal, a parameter, a property,
-/// `id(variable)`, a list of those, or a vector or text function over them.
+/// Whether `expr` is `startNode(variable)` or `endNode(variable)`, null for what is no edge.
+fn is_end_of_an_edge(expr: &LogicalExpression) -> bool {
+    matches!(
+        expr,
+        LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(BuiltinFunction::StartNode | BuiltinFunction::EndNode),
+            args,
+            ..
+        } if matches!(args.as_slice(), [LogicalExpression::Variable(_)])
+    )
+}
+
+/// Whether `expr` gives a value without raising: a literal, a parameter, a property, also of an
+/// end of an edge, `id(variable)`, a list of those, or a vector or text function over them.
 fn reads_a_value(expr: &LogicalExpression) -> bool {
     match expr {
         LogicalExpression::Literal(_)
         | LogicalExpression::Parameter(_)
         | LogicalExpression::Property { .. } => true,
         LogicalExpression::List(items) => items.iter().all(reads_a_value),
+        LogicalExpression::MapAccess { base, .. } => is_end_of_an_edge(base),
         other => closing_hops::id_of(other).is_some() || is_search_call(other),
     }
 }

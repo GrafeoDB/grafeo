@@ -135,6 +135,16 @@ const LISTS: &[List] = &[
         let keys = joined(n, ", ", |i| format!("{} DESC", count(i)));
         format!("MATCH (a:N) RETURN a.v AS v ORDER BY {keys}, a.v")
     }),
+    // The keys read a column, so they are computed after the RETURN.
+    ("COUNT of a column in an ORDER BY", "gql", |n| {
+        let keys = joined(n, ", ", |i| {
+            format!(
+                "COUNT {{ MATCH (a)-[:E]->(b) WHERE b.v <> {} + z }} DESC",
+                100 + i
+            )
+        });
+        format!("MATCH (a:N) RETURN a.v AS v, 0 AS z ORDER BY {keys}, a.v")
+    }),
     ("COUNT in grouping keys", "gql", |n| {
         let keys = joined(n, ", ", |i| format!("{} AS c{i}", count(i)));
         format!("MATCH (a:N) RETURN count(a) AS n, {keys} ORDER BY n, c0")
@@ -334,6 +344,7 @@ fn the_lists_answer_right() {
         | "EXISTS in a RETURN"
         | "COUNT in a WITH"
         | "COUNT in an ORDER BY"
+        | "COUNT of a column in an ORDER BY"
         | "COUNT after a write" => ints(&[1, 2, 3, 4]),
         "NOT EXISTS in an OR" => ints(&[3, 4]),
         "COUNT in grouping keys" => ints(&[2, 2]),

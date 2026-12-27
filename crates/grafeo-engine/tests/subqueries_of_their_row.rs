@@ -333,6 +333,7 @@ fn a_pattern_of_a_node_that_is_null_finds_nothing() {
         for (rest, expected) in [
             ("MATCH (b)", &known[..]),
             ("MATCH (b:City)", &known[..]),
+            ("MATCH x = (b)", &known[..]),
             ("MATCH (b)<-[:LIVES_IN]-(:Person {name: 'Gus'})", &known[..]),
             ("MATCH (a), (b)", &known[..]),
             ("MATCH (b), (x:City)", &known[..]),
@@ -372,6 +373,15 @@ fn a_pattern_of_a_node_that_is_null_finds_nothing() {
             (
                 "WITH a, b WHERE EXISTS { MATCH (b)<-[:LIVES_IN]-() }",
                 &known[..],
+            ),
+            // A path of no edge starts at a node too
+            (
+                "WITH a, b WHERE EXISTS { MATCH (b)-[:LIVES_IN*0..1]->(x) }",
+                &known[..],
+            ),
+            (
+                "WITH a, b WHERE NOT EXISTS { MATCH (b)-[:LIVES_IN*0..1]->(x) }",
+                &others[..],
             ),
         ] {
             let query = format!("{start} {rest} RETURN a.name");

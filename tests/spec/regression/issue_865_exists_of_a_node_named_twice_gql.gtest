@@ -51,3 +51,27 @@ tests:
     expect:
       rows:
         - [3]
+
+  - name: delete_after_exists_of_a_ring_beside_the_node_q
+    setup:
+      - "INSERT (r:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Dinesh'})-[:KNOWS]->(r), (:Person {name: 'Jared'})-[:KNOWS]->(r)"
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q:Person) WHERE EXISTS { MATCH DIFFERENT EDGES (q), (p)-[:KNOWS]->(q)<-[:KNOWS]-(p) } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Jared]
+
+  - name: delete_after_exists_of_a_ring_beside_the_node_p
+    setup:
+      - "INSERT (r:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Dinesh'})-[:KNOWS]->(r), (:Person {name: 'Jared'})-[:KNOWS]->(r)"
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q:Person) WHERE EXISTS { MATCH DIFFERENT EDGES (p), (p)-[:KNOWS]->(q)<-[:KNOWS]-(p) } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Jared]

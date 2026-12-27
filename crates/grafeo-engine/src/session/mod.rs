@@ -7146,7 +7146,7 @@ impl SessionInner {
                             active.as_ref(),
                             self.plan_options.rules,
                         );
-                        explain_result(&plan, self.plan_options.rules)
+                        explain_result(&plan, self.plan_options.rules, language)
                     }),
             );
         }

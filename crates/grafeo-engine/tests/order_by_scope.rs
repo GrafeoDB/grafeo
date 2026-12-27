@@ -8,13 +8,20 @@
 //! clause drops is "Undefined variable" (an internal error in GQL). With
 //! DISTINCT, ORDER BY reads only what the clause returns (it returned
 //! duplicates). A name that is a returned column's alias reads that column,
-//! also where another item reads a variable of the same name.
+//! also where another item reads a variable of the same name. After a RETURN
+//! that neither aggregates nor is DISTINCT it reads the variables of its input
+//! too, also one the RETURN gives another name (#857: `RETURN x AS y ORDER BY
+//! -x` left the rows unsorted). A subquery in a key reads the same names, with
+//! a LIMIT too (#868: the sort had dropped the variable the subquery reads).
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main order_by_scope::
 //! ```
 
 #![cfg(all(feature = "gql", feature = "cypher"))]
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryErrorKind};
@@ -114,6 +121,819 @@ fn an_order_by_reads_the_column_of_an_alias_a_variable_has_too() {
                 }
             }
         }
+    }
+}
+
+/// `RETURN x AS y` leaves `x` readable: an ORDER BY reads it alone (it was an
+/// internal error), in an expression (the rows stayed unsorted, and a LIMIT
+/// kept the wrong ones), and beside a column or a variable the RETURN drops.
+/// Reported by Meehai in #857.
+#[test]
+fn an_order_by_reads_a_variable_the_return_renames() {
+    let db = GrafeoDB::new_in_memory();
+    let numbers = |values: [i64; 3]| values.map(|value| vec![Value::Int64(value)]);
+    let ascending = numbers([1, 2, 3]);
+    let descending = numbers([3, 2, 1]);
+    for language in LANGUAGES {
+        for (key, expected) in [
+            ("x", &ascending),
+            ("x DESC", &descending),
+            ("-x", &descending),
+            ("abs(x - 4)", &descending),
+            ("CASE WHEN x > 0 THEN -x END", &descending),
+            ("[x][0]", &ascending),
+            ("y", &ascending),
+            ("-y", &descending),
+            ("x + y", &ascending),
+            ("-(x + y)", &descending),
+            ("x + z", &descending),
+            ("y + z", &descending),
+            ("z", &descending),
+        ] {
+            for limit in ["", " LIMIT 1", " LIMIT 2"] {
+                let kept = limit
+                    .trim()
+                    .strip_prefix("LIMIT ")
+                    .map_or(3, |n| n.parse().unwrap());
+                let query = format!(
+                    "UNWIND [1, 3, 2] AS x WITH x, -10 * x AS z RETURN x AS y ORDER BY {key}{limit}"
+                );
+                assert_eq!(
+                    rows(&db, language, &query),
+                    expected[..kept],
+                    "{language} `{query}`"
+                );
+            }
+        }
+    }
+}
+
+/// The same for a node, an edge and a path, whose properties, labels, type
+/// and length a key reads through the name the RETURN replaces.
+#[test]
+fn an_order_by_reads_an_element_the_return_renames() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:P {name: 'Gus'}), (b:P:Lead {name: 'alix'}), (c:P {name: 'Vincent'}), \
+         (a)-[:KNOWS {since: 2}]->(b), (b)-[:LIKES {since: 3}]->(c), (c)-[:SEES {since: 1}]->(a)",
+    )
+    .unwrap();
+    let ordered = |language: &str, query: &str, property: &str| -> Vec<Value> {
+        let key = grafeo_common::types::PropertyKey::new(property);
+        rows(&db, language, query)
+            .into_iter()
+            .map(|row| match &row[0] {
+                Value::Map(record) => record[&key].clone(),
+                other => panic!("{language} `{query}`: {other:?} is no node or edge"),
+            })
+            .collect()
+    };
+    let by_name = ["alix", "Gus", "Vincent"].map(Value::from);
+    for language in LANGUAGES {
+        for key in [
+            "toLower(p.name)",
+            "toLower(p.name) + ''",
+            "toLower(person.name)",
+            "toLower(p.name) + toLower(person.name)",
+        ] {
+            let query = format!("MATCH (p:P) RETURN p AS person ORDER BY {key}");
+            assert_eq!(
+                ordered(language, &query, "name"),
+                by_name,
+                "{language} `{query}`"
+            );
+        }
+        let query = "MATCH (p:P) RETURN p AS person ORDER BY size(labels(p)) DESC LIMIT 1";
+        assert_eq!(
+            ordered(language, query, "name"),
+            [Value::from("alix")],
+            "{language} `{query}`"
+        );
+        for (key, expected) in [
+            ("type(r)", [2, 3, 1]),
+            ("-r.since", [3, 2, 1]),
+            ("r.since + e.since", [1, 2, 3]),
+        ] {
+            let query = format!("MATCH ()-[r]->() RETURN r AS e ORDER BY {key}");
+            assert_eq!(
+                ordered(language, &query, "since"),
+                expected.map(Value::Int64),
+                "{language} `{query}`"
+            );
+        }
+        let query = "MATCH p = (a:P {name: 'Gus'})-[*1..3]->(b) RETURN p AS way, length(p) AS hops \
+                     ORDER BY -length(p)";
+        let query = if language == "gql" {
+            "MATCH p = (a:P {name: 'Gus'})-[]->{1,3}(b) RETURN p AS way, length(p) AS hops \
+             ORDER BY -length(p)"
+        } else {
+            query
+        };
+        let hops: Vec<Value> = rows(&db, language, query)
+            .into_iter()
+            .map(|row| row[1].clone())
+            .collect();
+        assert_eq!(hops, [3, 2, 1].map(Value::Int64), "{language} `{query}`");
+    }
+}
+
+/// A name that is a column is that column in every part of a key, also where
+/// the input has a variable of that name or the key reads one the RETURN
+/// drops: `RETURN b AS a ORDER BY a.name` sorts by `b`'s name.
+#[test]
+fn an_order_by_reads_the_column_before_the_variable_of_its_name() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:P {name: 'Mia'})-[:KNOWS]->(:P {name: 'Alix'}), \
+         (:P {name: 'Beatrix'})-[:KNOWS]->(:P {name: 'Gus'}), \
+         (:P {name: 'Django'})-[:KNOWS]->(:P {name: 'Butch'})",
+    )
+    .unwrap();
+    for language in LANGUAGES {
+        for (query, expected) in [
+            (
+                "MATCH (a:P)-[:KNOWS]->(b:P) WITH a, b RETURN b AS a, b.name AS n ORDER BY a.name",
+                ["Alix", "Butch", "Gus"],
+            ),
+            (
+                "MATCH (a:P)-[:KNOWS]->(b:P) WITH a, b RETURN b AS a, b.name AS n \
+                 ORDER BY toLower(a.name)",
+                ["Alix", "Butch", "Gus"],
+            ),
+            (
+                "MATCH (a:P)-[:KNOWS]->(b:P) WITH a, b, '' AS e RETURN b AS a, b.name AS n \
+                 ORDER BY a.name + e",
+                ["Alix", "Butch", "Gus"],
+            ),
+            // A returned `a.name` is that column by its name, not by the variable's
+            (
+                "MATCH (a:P)-[:KNOWS]->(b:P) RETURN a.name AS x, b.name AS n, b AS a ORDER BY a.name",
+                ["Alix", "Butch", "Gus"],
+            ),
+            (
+                "MATCH (a:P)-[:KNOWS]->(b:P) RETURN a.name, b.name AS n, b AS a ORDER BY a.name",
+                ["Gus", "Butch", "Alix"],
+            ),
+            (
+                "MATCH (a:P)-[:KNOWS]->(b:P) WITH a, b RETURN b AS c, b.name AS n ORDER BY a.name",
+                ["Gus", "Butch", "Alix"],
+            ),
+        ] {
+            let names: Vec<Value> = rows(&db, language, query)
+                .into_iter()
+                .map(|row| row[1].clone())
+                .collect();
+            assert_eq!(names, expected.map(Value::from), "{language} `{query}`");
+        }
+        for (key, first) in [("m + z", -3), ("-m + z", -1), ("k + z", -1)] {
+            let query = format!(
+                "UNWIND [2, 1, 3] AS m WITH m, m * 0 AS z RETURN -m AS m, m AS k ORDER BY {key} LIMIT 1"
+            );
+            let first_row = rows(&db, language, &query)[0][0].clone();
+            assert_eq!(first_row, Value::Int64(first), "{language} `{query}`");
+        }
+        // Two names swapped, one variable under two names, and a clause whose
+        // columns are all an ORDER BY may read
+        for (query, first) in [
+            (
+                "WITH x, -x AS z RETURN x AS z, z AS x ORDER BY x LIMIT 1",
+                [3, -3],
+            ),
+            (
+                "WITH x, -x AS z RETURN x AS z, z AS x ORDER BY z LIMIT 1",
+                [1, -1],
+            ),
+            ("RETURN x AS y, -x AS x ORDER BY x LIMIT 1", [3, -3]),
+            ("RETURN x AS y, x AS z ORDER BY x LIMIT 1", [1, 1]),
+            ("RETURN x AS y, x AS z ORDER BY -x LIMIT 1", [3, 3]),
+            ("RETURN x AS y, count(*) AS c ORDER BY -x LIMIT 1", [3, 1]),
+            ("RETURN DISTINCT x AS y, 1 AS c ORDER BY -x LIMIT 1", [3, 1]),
+            ("WITH x AS y ORDER BY x LIMIT 1 RETURN y, y AS z", [1, 1]),
+            ("WITH x AS y ORDER BY -x LIMIT 1 RETURN y, y AS z", [3, 3]),
+        ] {
+            let query = format!("UNWIND [2, 1, 3] AS x {query}");
+            assert_eq!(
+                rows(&db, language, &query),
+                [first.map(Value::Int64)],
+                "{language} `{query}`"
+            );
+        }
+    }
+}
+
+/// `p.age` beside a column `p` is the variable's, unless the column is certain to be a node, an edge
+/// or a map with an `age`: a text, a number or a list has no properties, and a name that a WITH, an
+/// UNWIND, a LET, a subquery, a procedure or a file gives says nothing of its value.
+#[test]
+fn a_column_without_properties_leaves_them_to_the_variable() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:P {name: 'Gus', age: 30, o: 'Gus'}), (:P {name: 'Alix', age: 41, o: 'Mia'}), \
+         (:P {name: 'Mia', age: 25, o: 'Alix'})",
+    )
+    .unwrap();
+    db.execute("MATCH (p:P) INSERT (p)-[:R {s: p.age}]->(p)")
+        .unwrap();
+    db.execute("CREATE PROCEDURE one() RETURNS (x INT64) AS { RETURN 1 AS x }")
+        .unwrap();
+    let by_name = ["Alix", "Gus", "Mia"];
+    let by_age = ["Mia", "Gus", "Alix"];
+    let by_age_down = ["Alix", "Gus", "Mia"];
+    let person = |name: &str, age: i64| {
+        let fields = [("name", Value::from(name)), ("age", Value::Int64(age))];
+        Value::Map(Arc::new(
+            fields.map(|(key, value)| (key.into(), value)).into(),
+        ))
+    };
+    let people = [person("Gus", 30), person("Alix", 41), person("Mia", 25)];
+    let people = HashMap::from([("people".to_string(), Value::List(people.to_vec().into()))]);
+    let one = "MATCH (p:P) RETURN";
+    let two = "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN p.name AS n,";
+    let distinct = "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN DISTINCT p.name AS n,";
+    let edges =
+        "MATCH (p:P)-[e:R]->() MATCH (q:P)-[f:R]->() WHERE q.name = p.o RETURN p.name AS n,";
+    let edge = "MATCH (p:P)-[e:R]->() RETURN p.name AS n,";
+    let with = "MATCH (p:P) WITH p, p.name AS x RETURN";
+    let unwind = "MATCH (p:P) UNWIND [p.name] AS x RETURN";
+    let call = "MATCH (p:P) CALL (p) { RETURN p.name AS x } RETURN";
+    let labels = "MATCH (p:P) CALL grafeo.labels() YIELD label AS x RETURN p.name AS n,";
+    let stored = "MATCH (p:P) CALL one() YIELD x RETURN p.name AS n,";
+    let counted = "MATCH (p:P) WITH p, count(*) AS x RETURN p.name AS n,";
+    let file = std::env::temp_dir().join(format!("grafeo-sort-{}.csv", std::process::id()));
+    std::fs::write(&file, "c\none\n").unwrap();
+    let path = file.to_string_lossy().replace('\\', "/");
+    let loaded =
+        format!("LOAD CSV WITH HEADERS FROM '{path}' AS x MATCH (p:P) RETURN p.name AS n,");
+    // The variable may be a map too, also one of a parameter
+    let map = "UNWIND [{name: 'Gus', age: 30}, {name: 'Alix', age: 41}, {name: 'Mia', age: 25}] \
+               AS p RETURN";
+    let given = "UNWIND $people AS p RETURN";
+    let check = |language: &str, query: &str, expected: &[&str]| {
+        let parameters = query.contains('$').then(|| people.clone());
+        let result = db
+            .execute_language(query, language, parameters)
+            .unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+        let names: Vec<Value> = result.rows().iter().map(|row| row[0].clone()).collect();
+        let expected: Vec<Value> = expected.iter().copied().map(Value::from).collect();
+        assert_eq!(names, expected, "{language} `{query}`");
+    };
+    for (start, items, expected) in [
+        (map, "p.name AS p ORDER BY p.name", &by_name[..]),
+        (map, "p.name AS p ORDER BY p.age", &by_age),
+        (given, "p.name AS p ORDER BY p.name", &by_name),
+        (given, "p.name AS p ORDER BY p.age", &by_age),
+        (one, "p.name AS p ORDER BY p.name", &by_name),
+        (one, "p.name AS p ORDER BY p.age", &by_age),
+        (one, "p.name AS p, p.age AS age ORDER BY p.age", &by_age),
+        (
+            one,
+            "p.name AS p, p.age AS age ORDER BY p.age DESC LIMIT 2",
+            &["Alix", "Gus"],
+        ),
+        (one, "trim(p.name) AS p ORDER BY p.age", &by_age),
+        (one, "p.name + '' AS p ORDER BY p.age", &by_age),
+        (one, "coalesce(p.name, '?') AS p ORDER BY p.age", &by_age),
+        (
+            one,
+            "CASE WHEN p.age > 28 THEN p.name ELSE 'Mia' END AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (one, "split(p.name, ' ')[0] AS p ORDER BY p.age", &by_age),
+        (with, "x AS p ORDER BY p.age", &by_age),
+        (with, "x AS p, p.age AS age ORDER BY p.age", &by_age),
+        (with, "coalesce(x, '?') AS p ORDER BY p.age", &by_age),
+        (
+            with,
+            "CASE WHEN p.age > 0 THEN x END AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            with,
+            "CASE WHEN p.age > 0 THEN x ELSE p END AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (unwind, "x AS p ORDER BY p.age", &by_age),
+        (call, "x AS p ORDER BY p.age", &by_age),
+        (labels, "x AS p ORDER BY p.age", &by_age),
+        (stored, "x AS p ORDER BY p.age", &by_age),
+        (counted, "x AS p ORDER BY p.age", &by_age),
+        (loaded.as_str(), "x AS p ORDER BY p.age", &by_age),
+        (
+            one,
+            "[x IN [p.name] WHERE true | x][0] AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "head([x IN [p.name] | x]) AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "p.name AS n, [x IN [p.name] | x] AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "p.name AS n, COUNT { MATCH (p) } AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (one, "p.name AS n, $people AS p ORDER BY p.age", &by_age),
+        (one, "p.name AS n, $people[0] AS p ORDER BY p.age", &by_age),
+        (
+            one,
+            "p.name AS n, date('2024-03-01') AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (one, "p.name AS n, null AS p ORDER BY p.age", &by_age),
+        (
+            one,
+            "p.name AS n, properties('x') AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (one, "p.name AS n, 1 AS p ORDER BY p.age", &by_age),
+        (
+            one,
+            "p.name AS n, {name: p.name} AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "DISTINCT p.name AS n, {name: p.name} AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "p.name AS n, [{name: p}][0] AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "p.name AS n, {name: p.name} AS p ORDER BY p.age DESC",
+            &by_age_down,
+        ),
+        (
+            one,
+            "p.name AS n, {name: p.name} AS p ORDER BY p.name",
+            &by_name,
+        ),
+        (
+            one,
+            "p.name AS n, CASE WHEN p.age > 28 THEN {name: p.name} ELSE {o: p.o} END AS p \
+             ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "p.name AS n, {name: p.name} AS p ORDER BY p.age DESC LIMIT 1",
+            &["Alix"],
+        ),
+        (one, "p.name AS n, {} AS p ORDER BY p.age", &by_age),
+        (
+            one,
+            "p.name AS n, coalesce({name: p.name}, {o: p.o}) AS p ORDER BY p.age",
+            &by_age,
+        ),
+        (
+            one,
+            "p.name AS n, coalesce({age: -p.age}, {name: p.name}) AS p ORDER BY p.age",
+            &by_name,
+        ),
+        // One result with the key is enough: -41, -30 and null
+        (
+            one,
+            "p.name AS n, CASE WHEN p.age > 28 THEN {age: -p.age} ELSE {name: p.name} END AS p \
+             ORDER BY p.age",
+            &by_name,
+        ),
+        (
+            one,
+            "p.name AS n, [{a: p, age: -p.age}][0] AS p ORDER BY p.age",
+            &by_name,
+        ),
+        (one, "p.name AS n, [p.age] AS p ORDER BY p.age", &by_age),
+        (one, "DISTINCT p.name AS p ORDER BY p.age", &by_age),
+        (one, "p.name AS p, count(*) AS c ORDER BY p.name", &by_name),
+        // The other node's age: 30 beside Gus, 25 beside Alix and 41 beside Mia
+        (two, "q AS p ORDER BY p.age", &by_name),
+        (two, "p.age AS age, q AS p ORDER BY p.age", &by_name),
+        // After DISTINCT and after an aggregate the key is the item it repeats
+        (distinct, "p.age AS age, q AS p ORDER BY p.age", &by_age),
+        (
+            two,
+            "p.age AS age, q AS p, count(*) AS c ORDER BY p.age",
+            &by_age,
+        ),
+        (two, "properties(q) AS p ORDER BY p.age", &by_name),
+        (two, "{a: q}.a AS p ORDER BY p.age", &by_name),
+        (
+            two,
+            "CASE WHEN q.age > 0 THEN {age: q.age} ELSE q END AS p ORDER BY p.age",
+            &by_name,
+        ),
+        (edges, "f AS e ORDER BY e.s", &by_name),
+        // An edge without an age: null in every row, so the next key decides
+        (edge, "e AS p ORDER BY p.age, n", &by_name),
+        (two, "head([q]) AS p ORDER BY p.age", &by_name),
+        (two, "[q][0] AS p ORDER BY p.age", &by_name),
+        (two, "coalesce(q, p) AS p ORDER BY p.age", &by_name),
+        (
+            two,
+            "CASE WHEN q.age > 0 THEN q END AS p ORDER BY p.age",
+            &by_name,
+        ),
+        (
+            one,
+            "p.name AS n, {age: -p.age} AS p ORDER BY p.age",
+            &by_name,
+        ),
+    ] {
+        for language in LANGUAGES {
+            check(language, &format!("{start} {items}"), expected);
+            if !items.contains("LIMIT") {
+                let first = format!("{start} {items} LIMIT 1");
+                check(language, &first, &expected[..1]);
+            }
+        }
+    }
+    // What only one of the languages has
+    for (language, query, expected) in [
+        (
+            "gql",
+            "MATCH (p:P) LET x = p.name RETURN x AS p ORDER BY p.age",
+            by_age,
+        ),
+        (
+            "gql",
+            "MATCH (p:P) RETURN p.name AS n, VALUE { MATCH (q:P) RETURN count(*) AS c } AS p \
+             ORDER BY p.age",
+            by_age,
+        ),
+        (
+            "gql",
+            "MATCH (p:P) RETURN p.name AS p ORDER BY p.age NEXT RETURN p",
+            by_age,
+        ),
+        (
+            "cypher",
+            "MATCH (p:P) RETURN p.name AS n, p {.name} AS p ORDER BY p.age",
+            by_age,
+        ),
+        (
+            "cypher",
+            "MATCH (p:P) RETURN DISTINCT p.name AS n, p {.name} AS p ORDER BY p.age",
+            by_age,
+        ),
+        (
+            "cypher",
+            "MATCH (p:P) RETURN p.name AS n, p {.name, age: -p.age} AS p ORDER BY p.age",
+            by_name,
+        ),
+        (
+            "cypher",
+            "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN p.name AS n, q {.age} AS p \
+             ORDER BY p.age",
+            by_name,
+        ),
+        (
+            "cypher",
+            "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN p.name AS n, q {.*} AS p ORDER BY p.age",
+            by_name,
+        ),
+    ] {
+        check(language, query, &expected);
+    }
+    // The row that a LIMIT keeps is the one a write takes
+    db.execute(
+        "MATCH (p:P) RETURN {name: p.name} AS p ORDER BY p.age LIMIT 1 \
+         NEXT MATCH (x:P) WHERE x.name = p.name DETACH DELETE x",
+    )
+    .unwrap();
+    check(
+        "gql",
+        "MATCH (p:P) RETURN p.name AS n ORDER BY n",
+        &["Alix", "Gus"],
+    );
+    std::fs::remove_file(file).unwrap();
+}
+
+/// A subquery in a key reads what the rest of the key does: the variable the
+/// RETURN renames and the name it gives.
+#[test]
+fn a_subquery_in_an_order_by_reads_a_renamed_variable() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:P {name: 'Alix'}), (g:P {name: 'Gus'}), (m:P {name: 'Mia'}), \
+         (m)-[:KNOWS]->(a), (m)-[:KNOWS]->(g), (g)-[:KNOWS]->(a)",
+    )
+    .unwrap();
+    for language in LANGUAGES {
+        for (query, expected) in [
+            // The variable, its new name, and both
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name \
+                 ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name \
+                 ORDER BY COUNT { MATCH (person)-[:KNOWS]->() } DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name \
+                 ORDER BY COUNT { MATCH (person)-[:KNOWS]->(x:P) WHERE x.name < p.name } DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+            // A column the RETURN computes
+            (
+                "MATCH (p:P) RETURN 0 AS k, p.name AS name \
+                 ORDER BY COUNT { MATCH (x:P) WHERE x.name < name } + k DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name \
+                 ORDER BY EXISTS { MATCH (person)<-[:KNOWS]-(x:P {name: 'Gus'}) } DESC, name DESC",
+                ["Alix", "Mia", "Gus"],
+            ),
+            // A column that only the subquery reads
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name \
+                 ORDER BY COUNT { MATCH () WHERE name = 'Gus' } DESC, name",
+                ["Gus", "Alix", "Mia"],
+            ),
+            // And one that only a subquery in it reads
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name ORDER BY COUNT { MATCH (x:P) \
+                 WHERE EXISTS { MATCH (y:P) WHERE y.name = x.name AND y.name < name } } DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+            // Beside an aggregate, the grouping key by either name
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name, count(*) AS c \
+                 ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+            (
+                "MATCH (p:P) RETURN p AS person, p.name AS name, count(*) AS c \
+                 ORDER BY COUNT { MATCH (person)-[:KNOWS]->() } DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+            // `q` is the subquery's own node, not the column
+            (
+                "MATCH (p:P) RETURN p.name AS q, p.name AS name \
+                 ORDER BY EXISTS { MATCH (q:P {name: 'Mia'}) }, name DESC",
+                ["Mia", "Gus", "Alix"],
+            ),
+        ] {
+            let names: Vec<Value> = rows(&db, language, query)
+                .into_iter()
+                .map(|row| {
+                    // The columns the sort adds are gone
+                    let columns = if query.contains("count(*)") { 3 } else { 2 };
+                    assert_eq!(row.len(), columns, "{language} `{query}`");
+                    row[1].clone()
+                })
+                .collect();
+            assert_eq!(names, expected.map(Value::from), "{language} `{query}`");
+        }
+    }
+}
+
+/// A name that a pattern comprehension in the subquery binds is its own, not the column of that
+/// name. Of those they know, two of Mia's and one of Alix's know somebody.
+#[test]
+fn a_pattern_comprehension_in_an_order_by_keeps_its_own_names() {
+    let db = known();
+    let count = "COUNT { MATCH (p)-[:KNOWS]->(m) WHERE size([(m)-[:KNOWS]->(b) | b.name]) > 0 }";
+    for (query, expected) in [
+        (
+            format!("MATCH (p:P) RETURN p.name AS b ORDER BY {count} DESC, p.name"),
+            &["Mia", "Alix", "Gus", "Vincent"][..],
+        ),
+        (
+            format!("MATCH (p:P) RETURN p.name AS b ORDER BY {count} DESC, p.name LIMIT 1"),
+            &["Mia"],
+        ),
+        (
+            format!("MATCH (p:P) RETURN p.name AS b ORDER BY 0 - {count}, b DESC"),
+            &["Mia", "Alix", "Vincent", "Gus"],
+        ),
+    ] {
+        assert_eq!(rows(&db, "cypher", &query), names(expected), "`{query}`");
+    }
+}
+
+/// Beside an aggregate and grouped by the variable, which only GQL can write out.
+#[test]
+fn a_subquery_in_an_order_by_reads_the_variable_of_a_group_by() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:P {name: 'Gus'}), (:P {name: 'Alix'})-[:KNOWS]->(:P {name: 'Mia'})")
+        .unwrap();
+    let query = "MATCH (p:P) RETURN p.name AS name, count(*) AS c GROUP BY p \
+                 ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC, name";
+    assert_eq!(
+        rows(&db, "gql", query),
+        ["Alix", "Gus", "Mia"].map(|name| vec![Value::from(name), Value::Int64(1)])
+    );
+}
+
+/// Persons with an edge each, `r.n` 1 to 4, that know two, none, three and one of the others.
+fn known() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:P {name: 'Alix', age: 30}), (g:P {name: 'Gus', age: 25}), \
+         (m:P {name: 'Mia', age: 41}), (v:P {name: 'Vincent', age: 19}), \
+         (a)-[:KNOWS]->(g), (a)-[:KNOWS]->(v), (m)-[:KNOWS]->(a), (m)-[:KNOWS]->(g), \
+         (m)-[:KNOWS]->(v), (v)-[:KNOWS]->(g), (:T)-[:ON {n: 1, j: 10}]->(a), \
+         (:T)-[:ON {n: 2, j: 20}]->(g), (:T)-[:ON {n: 3, j: 30}]->(m), \
+         (:T)-[:ON {n: 4, j: 40}]->(v)",
+    )
+    .unwrap();
+    db
+}
+
+/// Any key with a subquery sorts as the same key does as a column of a WITH before it: after a
+/// RETURN and after a WITH, whether they give the variable the subquery reads, give it another
+/// name or leave it out, and with a LIMIT, under which the RETURN's other properties are read.
+/// Reported by weeksie in #857 and #868.
+#[test]
+fn a_subquery_in_an_order_by_sorts_as_its_column_does() {
+    let db = known();
+    let count = "COUNT { MATCH (p)-[:KNOWS]->() }";
+    let exists = "EXISTS { MATCH (p)-[:KNOWS]->(:P {name: 'Alix'}) }";
+    let edge = "EXISTS { MATCH (p)-[:KNOWS]->() }";
+    let value = "VALUE { MATCH (p)-[:KNOWS]->(q) RETURN count(q) AS c }".to_string();
+    let keys = [
+        count.to_string(),
+        exists.to_string(),
+        edge.to_string(),
+        format!("NOT {exists}"),
+        format!("NOT {edge}"),
+        format!("abs({count} - 2)"),
+        format!("CASE WHEN {exists} THEN 1 ELSE 0 END"),
+        format!("{count} > 1"),
+        format!("any(z IN [0, 2] WHERE {count} = z)"),
+        "COUNT { MATCH (x:P) WHERE x.age > p.age }".to_string(),
+        "COUNT { MATCH (p)-[:KNOWS]->(x), (x)-[:KNOWS]->(y) }".to_string(),
+        value.clone(),
+    ];
+    let start = "MATCH ()-[r:ON]->(p:P)";
+    for language in LANGUAGES {
+        for key in keys
+            .iter()
+            .filter(|key| language == "gql" || **key != value)
+        {
+            for order in ["", " DESC"] {
+                let sorted = rows(
+                    &db,
+                    language,
+                    &format!("{start} WITH r.n AS n, {key} AS k RETURN n ORDER BY k{order}, n"),
+                );
+                assert_eq!(sorted.len(), 4);
+                for (page, expected) in [
+                    ("", &sorted[..]),
+                    (" LIMIT 1", &sorted[..1]),
+                    (" SKIP 1 LIMIT 1", &sorted[1..2]),
+                ] {
+                    for person in ["", ", p", ", p AS who", ", p.name AS name"] {
+                        let clause = format!("r.n AS n, r.j AS j{person}");
+                        let sort = format!("ORDER BY {key}{order}, n{page}");
+                        for query in [
+                            format!("{start} RETURN {clause} {sort}"),
+                            format!("{start} WITH {clause} {sort} RETURN n"),
+                        ] {
+                            let given: Vec<Vec<Value>> = rows(&db, language, &query)
+                                .into_iter()
+                                .map(|row| vec![row[0].clone()])
+                                .collect();
+                            assert_eq!(given, expected, "{language} `{query}`");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A name the clause gives is the new value in a key's subquery too, also where two swap, and a
+/// WITH whose input has names not known before the plan keeps all of them for the sort.
+#[test]
+fn a_subquery_in_an_order_by_reads_the_new_value_of_a_name() {
+    let db = known();
+    for language in LANGUAGES {
+        for (clauses, expected) in [
+            // The new `a` is the one who is known: Gus knows nobody, Vincent one, Alix two
+            (
+                "MATCH (a:P)-[:KNOWS]->(b:P) WITH a AS b, b AS a \
+                 ORDER BY COUNT { MATCH (a)-[:KNOWS]->() }, b.name RETURN a.name",
+                &["Gus", "Gus", "Gus", "Vincent", "Vincent", "Alix"][..],
+            ),
+            (
+                "MATCH (p:P) CALL { MATCH (t:T) RETURN * LIMIT 1 } WITH p.name AS name \
+                 ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC RETURN name",
+                &["Mia", "Alix", "Vincent", "Gus"],
+            ),
+            // The sort's own columns do not leave the WITH
+            (
+                "MATCH (p:P) WITH p.name AS name ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC \
+                 RETURN *",
+                &["Mia", "Alix", "Vincent", "Gus"],
+            ),
+        ] {
+            assert_eq!(
+                rows(&db, language, clauses),
+                names(expected),
+                "{language} `{clauses}`"
+            );
+        }
+        // The rows a LIMIT keeps are the ones a DELETE removes
+        for (statement, left) in [
+            (
+                "MATCH (p:P) WITH p AS who ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC LIMIT 1 \
+                 DETACH DELETE who",
+                &["Alix", "Gus", "Vincent"][..],
+            ),
+            (
+                "MATCH ()-[r:ON]->(p:P) WITH r ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } LIMIT 1 \
+                 MATCH ()-[r]->(x) DETACH DELETE x",
+                &["Alix", "Mia", "Vincent"],
+            ),
+        ] {
+            let written = known();
+            written.execute_language(statement, language, None).unwrap();
+            assert_eq!(
+                rows(
+                    &written,
+                    language,
+                    "MATCH (p:P) RETURN p.name ORDER BY p.name"
+                ),
+                names(left),
+                "{language} `{statement}`"
+            );
+        }
+    }
+}
+
+/// Where the WHERE of a GQL WITH uses the name of a variable the WITH drops, an ORDER BY that reads
+/// it only in a subquery is an error: it left the rows unsorted. A key that reads it itself keeps it
+/// for a subquery in the WHERE too, as in Cypher, whose WHERE reads the input.
+#[test]
+fn an_order_by_does_not_give_the_where_before_it_a_variable() {
+    let db = known();
+    let count = "COUNT { MATCH (p)-[:KNOWS]->() }";
+    for (condition, in_subquery) in [
+        ("EXISTS { MATCH (p:P) }", true),
+        ("NOT EXISTS { MATCH (p:T) }", true),
+        ("any(z IN [''] WHERE p.name > z)", false),
+    ] {
+        for (key, first, kept) in [
+            (format!("{count} DESC"), "Mia", false),
+            (format!("0 - {count}"), "Mia", false),
+            ("p.name".to_string(), "Alix", true),
+            (format!("{count} DESC, p.name"), "Mia", true),
+        ] {
+            let sorted =
+                format!("MATCH (p:P) WITH p AS who WHERE {condition} ORDER BY {key} LIMIT 1");
+            let read = format!("{sorted} RETURN who.name");
+            let delete = format!("{sorted} DETACH DELETE who");
+            for language in LANGUAGES {
+                if language == "gql" && !(in_subquery && kept) {
+                    refused(&db, language, &read, "'p'");
+                    refused(&db, language, &delete, "'p'");
+                    continue;
+                }
+                assert_eq!(
+                    rows(&db, language, &read),
+                    names(&[first]),
+                    "{language} `{read}`"
+                );
+                let written = known();
+                written.execute_language(&delete, language, None).unwrap();
+                let gone = format!("MATCH (p:P {{name: '{first}'}}) RETURN p.name");
+                assert_eq!(
+                    rows(&written, language, &gone),
+                    names(&[]),
+                    "{language} `{delete}`"
+                );
+                let left = rows(&written, language, "MATCH (p:P) RETURN count(*) AS c");
+                assert_eq!(left, [[Value::Int64(3)]], "{language} `{delete}`");
+            }
+        }
+    }
+    let people = rows(&db, "gql", "MATCH (p:P) RETURN count(*) AS c");
+    assert_eq!(people, [[Value::Int64(4)]]);
+    // A name of the WHERE's own is in nobody's way
+    for language in LANGUAGES {
+        let query = format!(
+            "MATCH (p:P) WITH p AS who WHERE EXISTS {{ MATCH (x)-[:KNOWS]->(who) }} \
+             ORDER BY {count} DESC LIMIT 1 RETURN who.name"
+        );
+        assert_eq!(
+            rows(&db, language, &query),
+            names(&["Alix"]),
+            "{language} `{query}`"
+        );
     }
 }
 

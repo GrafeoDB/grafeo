@@ -194,3 +194,10 @@ tests:
       );;
     expect:
       error: "Expected end of query"
+
+  # A column reads the graph pattern's variables, not a column beside it (#859)
+  # Reported by Meehai in #859.
+  - name: column_reading_a_column_of_the_same_columns_clause_is_undefined
+    query: "SELECT * FROM GRAPH_TABLE (MATCH (n:Person) COLUMNS (n.age AS a, a + 1 AS b))"
+    expect:
+      error: "Undefined variable"

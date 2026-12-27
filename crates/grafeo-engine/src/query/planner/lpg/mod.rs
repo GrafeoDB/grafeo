@@ -372,9 +372,11 @@ pub struct Planner {
     /// LIMITs (e.g. subqueries) without state leaking across scopes.
     pub(super) limit_hint: std::cell::Cell<Option<usize>>,
     /// The addresses of the expands of the plan being planned that run as a
-    /// reachability search (see [`reachability`]), with their mode, found when
-    /// planning starts; `None` with the search turned off, which only tests do.
-    reachability_expands: std::cell::RefCell<Option<Vec<(usize, reachability::ReachabilityMode)>>>,
+    /// reachability search (see [`reachability`]), with their mode and the
+    /// number of edge conditions they check, found when planning starts;
+    /// `None` with the search turned off, which only tests do.
+    reachability_expands:
+        std::cell::RefCell<Option<Vec<(usize, (reachability::ReachabilityMode, usize))>>>,
     /// The bytes one path search may hold: a variable-length expand from
     /// one input row, or a shortest-path search for one (see
     /// [`Self::with_path_search_budget`]).
@@ -1229,27 +1231,34 @@ impl Planner {
     }
 
     /// Finds the variable-length expands of `root` that run as a
-    /// reachability search, for [`Self::reachability_mode`].
+    /// reachability search, for [`Self::reachability_of`].
     fn find_reachability_expands(&self, root: &LogicalOperator) {
         if let Some(found) = self.reachability_expands.borrow_mut().as_mut() {
-            *found = reachability::reachability_expands(root)
+            *found = reachability::reachability_expands(root, self.equal_across_kinds())
                 .into_iter()
-                .map(|(expand, mode)| (std::ptr::from_ref(expand).addr(), mode))
+                .map(|found| {
+                    let address = std::ptr::from_ref(found.expand).addr();
+                    (address, (found.mode, found.conditions))
+                })
                 .collect();
         }
     }
 
-    /// How `expand` runs as a reachability search, if it does. A copy of the
+    /// How `expand` runs as a reachability search, if it does, and how many
+    /// edge conditions it checks then. A copy of the
     /// plan made while planning has other addresses, so its expands enumerate
     /// their walks: slower, never wrong.
-    fn reachability_mode(&self, expand: &ExpandOp) -> Option<reachability::ReachabilityMode> {
+    fn reachability_of(
+        &self,
+        expand: &ExpandOp,
+    ) -> Option<(reachability::ReachabilityMode, usize)> {
         let address = std::ptr::from_ref(expand).addr();
         self.reachability_expands
             .borrow()
             .as_ref()?
             .iter()
             .find(|(found, _)| *found == address)
-            .map(|(_, mode)| *mode)
+            .map(|(_, search)| *search)
     }
 
     /// Runs `plan` with profiling off. A subquery inside an expression
@@ -1275,7 +1284,7 @@ impl Planner {
             let (physical, columns) = result?;
             let mut label = op.display_label();
             if let LogicalOperator::Expand(expand) = op
-                && let Some(mode) = self.reachability_mode(expand)
+                && let Some((mode, _)) = self.reachability_of(expand)
             {
                 label.push(' ');
                 label.push_str(mode.marker());
@@ -1458,7 +1467,7 @@ impl Planner {
             LogicalEntityKind::Node => EntityKind::Node,
         };
 
-        let function = convert_aggregate_function(ha.function);
+        let function = self.aggregate_function(ha.function);
         let input_column_count = child_columns.len();
 
         let operator: Box<dyn Operator> = Box::new(

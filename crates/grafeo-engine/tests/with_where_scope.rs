@@ -3,7 +3,10 @@
 //! `a`, which the WITH does not pass on (openCypher TCK 2024.3 WithWhere1,
 //! WithWhere2, WithWhere7, TriadicSelection1, Comparison2). The WHERE ran
 //! after the projection, so it failed with "Undefined variable 'a'". What the
-//! WITH does not project stays out of scope after it.
+//! WITH does not project stays out of scope after it. A WHERE after the ORDER
+//! BY, SKIP or LIMIT of the WITH does not see it: a subquery there that names
+//! it is an error (it took the name for a new variable and matched rows the
+//! statement does not mean).
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main with_where_scope::
@@ -168,4 +171,185 @@ fn a_parameter_named_by_a_number() {
         )
         .unwrap();
     assert_eq!(result.rows(), names(&["B"]).as_slice());
+}
+
+/// `(:P {k: 1})`, `(:P {k: 2})` and `(:P {k: 3})`, the first with an edge to
+/// both others and the second with one to the third.
+fn triangle() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute_cypher(
+        "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)",
+    )
+    .unwrap();
+    db
+}
+
+fn keys(db: &GrafeoDB) -> Vec<Vec<Value>> {
+    rows(db, "MATCH (n:P) RETURN n.k AS k ORDER BY k").1
+}
+
+fn numbers(values: &[i64]) -> Vec<Vec<Value>> {
+    values.iter().map(|k| vec![Value::Int64(*k)]).collect()
+}
+
+/// A subquery in a WHERE after the ORDER BY, SKIP or LIMIT of a WITH that
+/// names a variable the WITH leaves out is refused, and nothing is deleted:
+/// its `p` was a new variable, so the DELETE removed 2 and 3. Right after the
+/// WITH the same WHERE reads `p` and removes 3 alone.
+#[test]
+fn a_subquery_after_the_sort_or_limit_of_a_with_names_no_variable_it_leaves_out() {
+    for condition in [
+        "EXISTS { MATCH (p {k: 2})-[:R]->() }",
+        "(p)-[:R]->(:P {k: 3}) AND (p)<-[:R]-()",
+        "COUNT { MATCH (p {k: 2})-[:R]->() } > 0",
+        "EXISTS { MATCH (z:P)-[:R]->() WHERE z.k = p.k AND p.k = 2 }",
+        "size([(p)-[:R]->(z:P {k: 3}) WHERE p.k = 2 | z.k]) > 0",
+    ] {
+        let db = triangle();
+        let direct = format!("MATCH (p:P)-[:R]->(q:P) WITH q WHERE {condition} DETACH DELETE q");
+        rows(&db, &direct);
+        assert_eq!(keys(&db), numbers(&[1, 2]), "{direct}");
+        for before in [
+            "WITH q",
+            "WITH q AS q",
+            "WITH q WHERE p.k > 0",
+            "WITH DISTINCT q",
+            "WITH DISTINCT q WHERE p.k > 0",
+        ] {
+            for between in [
+                "ORDER BY q.k",
+                "ORDER BY p.k",
+                "SKIP 0",
+                "LIMIT 9",
+                "ORDER BY q.k SKIP 0 LIMIT 9",
+            ] {
+                // Refused for the ORDER BY itself
+                if before.contains("DISTINCT") && between == "ORDER BY p.k" {
+                    continue;
+                }
+                let db = triangle();
+                let query = format!(
+                    "MATCH (p:P)-[:R]->(q:P) {before} {between} WHERE {condition} DETACH DELETE q"
+                );
+                let error = db
+                    .execute_cypher(&query)
+                    .err()
+                    .unwrap_or_else(|| panic!("{query} ran"));
+                assert!(
+                    error.to_string().contains("Undefined variable 'p'"),
+                    "{query}: {error}"
+                );
+                assert_eq!(keys(&db), numbers(&[1, 2, 3]), "{query}");
+            }
+        }
+    }
+}
+
+/// What such a subquery may name: what the WITH passes on, a name given again,
+/// an import of a CALL body, and a new variable, also one that an aggregate or
+/// an earlier WITH dropped.
+#[test]
+fn a_subquery_after_the_sort_or_limit_of_a_with_reads_the_names_in_scope() {
+    let db = triangle();
+    let of_two = "WHERE EXISTS { MATCH (p {k: 2})-[:R]->() }";
+    let into_q = "WHERE EXISTS { MATCH (p {k: 2})-[:R]->(q) }";
+    for between in [
+        "ORDER BY q.k",
+        "ORDER BY q.k SKIP 0",
+        "ORDER BY q.k LIMIT 9",
+    ] {
+        for (query, expected) in [
+            (format!("WITH p, q {between} {of_two} RETURN q.k"), vec![3]),
+            (
+                format!(
+                    "WITH p, q {between} WHERE (p)-[:R]->(:P {{k: 3}}) AND (p)<-[:R]-() RETURN q.k"
+                ),
+                vec![3],
+            ),
+            (format!("WITH * {between} {of_two} RETURN q.k"), vec![3]),
+            (
+                format!("WITH q, q AS p {between} {of_two} RETURN q.k"),
+                vec![2],
+            ),
+            (
+                format!(
+                    "WITH q {between} WHERE EXISTS {{ MATCH (q)<-[:R]-(z {{k: 2}}) }} RETURN q.k"
+                ),
+                vec![3, 3],
+            ),
+            (
+                format!(
+                    "WITH q {between} MATCH (p {{k: 1}}) WHERE EXISTS {{ MATCH (p)-[:R]->(q) }} RETURN q.k"
+                ),
+                vec![2, 3, 3],
+            ),
+            (
+                format!("WITH q, count(*) AS c {between} {into_q} RETURN q.k"),
+                vec![3],
+            ),
+            (
+                format!("WITH DISTINCT p, q {between} {of_two} RETURN q.k"),
+                vec![3],
+            ),
+            (
+                format!("WITH q {between} WITH DISTINCT q {between} {into_q} RETURN q.k"),
+                vec![3],
+            ),
+            (
+                format!(
+                    "WITH q WHERE p.k > 0 WITH DISTINCT q WHERE q.k > 0 {between} {into_q} RETURN q.k"
+                ),
+                vec![3],
+            ),
+            (
+                format!("WITH q {between} WITH q {between} {into_q} RETURN q.k"),
+                vec![3, 3],
+            ),
+            (
+                format!(
+                    "CALL {{ WITH p MATCH (p)-[:R]->(z) WITH z AS q {between} {of_two} RETURN q AS r }} RETURN DISTINCT r.k"
+                ),
+                vec![3],
+            ),
+        ] {
+            let query = format!("MATCH (p:P)-[:R]->(q:P) {query}");
+            let mut found = rows(&db, &query).1;
+            found.sort_by_key(|row| row[0].as_int64());
+            assert_eq!(found, numbers(&expected), "{query}");
+        }
+    }
+}
+
+/// The variable of a list expression is its own, in the subquery or beside it,
+/// also when the WITH dropped a variable of that name.
+#[test]
+fn a_list_variable_beside_a_dropped_one_of_its_name_is_its_own() {
+    let db = triangle();
+    for between in ["", "ORDER BY k", "SKIP 0", "LIMIT 9"] {
+        for (condition, expected) in [
+            (
+                "EXISTS { MATCH (q:P) WHERE any(p IN [k] WHERE p = q.k) }",
+                &[1, 2, 3][..],
+            ),
+            (
+                "EXISTS { MATCH (q:P) WHERE q.k IN [p IN [k] | p + 1] }",
+                &[1, 2],
+            ),
+            (
+                "EXISTS { MATCH (q:P) WHERE reduce(s = 0, p IN [k, 1] | s + p) = q.k }",
+                &[1, 2],
+            ),
+            (
+                "any(p IN xs WHERE p = k) AND EXISTS { MATCH (q:P {k: 3}) }",
+                &[1, 2],
+            ),
+        ] {
+            let query = format!(
+                "MATCH (p:P) WITH p.k AS k, [1, 2] AS xs {between} WHERE {condition} RETURN k"
+            );
+            let mut found = rows(&db, &query).1;
+            found.sort_by_key(|row| row[0].as_int64());
+            assert_eq!(found, numbers(expected), "{query}");
+        }
+    }
 }

@@ -758,7 +758,10 @@ fn rows_of_a_file_feed_a_chain_of_writes() {
         for (language, load, make) in [
             (
                 "cypher",
-                format!("LOAD CSV WITH HEADERS FROM 'file:///{path}' AS row"),
+                format!(
+                    "LOAD CSV WITH HEADERS FROM 'file:///{}' AS row",
+                    path.trim_start_matches('/')
+                ),
                 "CREATE",
             ),
             (

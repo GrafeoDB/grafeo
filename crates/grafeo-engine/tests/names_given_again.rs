@@ -909,7 +909,10 @@ fn a_pattern_refuses_a_path_name_that_holds_something_else() {
         }
     }
     for (pattern, lengths) in [
-        ("(p = (:W {i: 1})-[:E]->(:W)){1,2}", vec![1, 2]),
+        // Each step starts at the node with `i` 1
+        ("(p = (:W {i: 1})-[:E]->(:W)){1,2}", vec![1]),
+        ("(p = (:W)-[:E]->(:W {i: 3})){1,2}", vec![1]),
+        ("(:W {i: 1})(p = (:W)-[:E]->(:W)){1,2}", vec![1, 2]),
         ("(p = (:W {i: 1})-[:E]->(:W)-[:E]->(:W))", vec![2]),
         ("(p = (:W {i: 1}))", vec![0]),
         (

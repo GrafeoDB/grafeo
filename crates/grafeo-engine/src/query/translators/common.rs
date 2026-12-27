@@ -526,36 +526,99 @@ pub(crate) fn keep_columns(plan: LogicalOperator, kept: &[String]) -> (LogicalOp
     }
 }
 
+/// What the projection of a WITH (`plan`, maybe under the filter of its WHERE)
+/// reads its rows from.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn with_input(plan: &LogicalOperator) -> Option<&LogicalOperator> {
+    match plan {
+        LogicalOperator::Project(project) => Some(&project.input),
+        LogicalOperator::Filter(filter) => with_input(&filter.input),
+        _ => None,
+    }
+}
+
+/// Lets the projection of a WITH (`plan`, as for [`with_input`]) pass on every
+/// column of its input that it gives no new value.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+fn pass_on_the_input(plan: &mut LogicalOperator) {
+    match plan {
+        LogicalOperator::Project(project) => project.pass_through_input = true,
+        LogicalOperator::Filter(filter) => pass_on_the_input(&mut filter.input),
+        _ => {}
+    }
+}
+
 /// Sorts the rows of a WITH by `keys` that read variables of its input it
 /// does not project (`WITH a.name AS name ORDER BY a.age`, as openCypher's
 /// ORDER BY reads after a WITH that neither aggregates nor is DISTINCT): the
 /// projection keeps those variables for the sort, and a projection of the
-/// WITH's own columns, `projected`, after the sort drops them again. A WITH
-/// of another shape sorts as it is, and planning reports the variables it
-/// lacks.
+/// WITH's own columns, `projected`, after the sort drops them again. A name in
+/// a subquery of a key is one of the input's or the subquery's own; where that
+/// is not known here, the whole input is kept. A WITH of another shape sorts
+/// as it is, and planning reports the variables it lacks.
+///
+/// # Errors
+///
+/// A variable that only subqueries of the keys read and the WHERE of the WITH
+/// uses too, out of its scope: keeping it would change what that WHERE reads.
 #[cfg(any(feature = "gql", feature = "cypher"))]
 pub(crate) fn sort_keeping_input(
     plan: LogicalOperator,
     keys: Vec<SortKey>,
     projected: Vec<String>,
-) -> LogicalOperator {
+) -> Result<LogicalOperator> {
     let mut read = HashSet::new();
+    let mut named = HashSet::new();
+    let mut known = true;
     for key in &keys {
         collect_expression_variables(&key.expression, &mut read);
+        if has_subquery(&key.expression) {
+            known &= expression_names(&key.expression, &mut named);
+        }
     }
+    named.retain(|name| !projected.contains(name));
+    let bound = if named.is_empty() {
+        Some(HashSet::new())
+    } else {
+        with_input(&plan).and_then(|input| input.bound_variables(None))
+    };
+    let whole_input = !known || bound.is_none();
+    named.retain(|name| bound.as_ref().is_some_and(|bound| bound.contains(name)));
+    if let LogicalOperator::Filter(filter) = &plan
+        && named.iter().any(|name| !read.contains(name))
+    {
+        let mut in_where = HashSet::new();
+        if expression_names(&filter.predicate, &mut in_where)
+            && let Some(columns) = filter.input.bound_variables(None)
+            && let Some(name) = (named.iter())
+                .filter(|&name| !read.contains(name) && in_where.contains(name))
+                .filter(|&name| !columns.contains(name))
+                .min()
+        {
+            return Err(Error::from(QueryError::invalid_reference(format!(
+                "Undefined variable '{name}': the WITH before this ORDER BY does not pass it on, \
+                 and its WHERE uses the name too. Add it to the WITH, or give a subquery's own \
+                 variable another name"
+            ))));
+        }
+    }
+    crate::query::plan::add_all(&mut read, named);
     let mut kept: Vec<String> = read
         .into_iter()
         .filter(|name| !projected.contains(name))
         .collect();
-    if kept.is_empty() {
-        return wrap_sort(plan, keys);
+    if kept.is_empty() && !whole_input {
+        return Ok(wrap_sort(plan, keys));
     }
     kept.sort();
-    let (plan, kept_them) = keep_columns(plan, &kept);
+    let (mut plan, kept_them) = keep_columns(plan, &kept);
     if !kept_them {
-        return wrap_sort(plan, keys);
+        return Ok(wrap_sort(plan, keys));
     }
-    LogicalOperator::Project(ProjectOp {
+    if whole_input {
+        pass_on_the_input(&mut plan);
+    }
+    Ok(LogicalOperator::Project(ProjectOp {
         projections: projected
             .into_iter()
             .map(|name| Projection {
@@ -565,7 +628,7 @@ pub(crate) fn sort_keeping_input(
             .collect(),
         input: Box::new(wrap_sort(plan, keys)),
         pass_through_input: false,
-    })
+    }))
 }
 
 /// Checks that the ORDER BY key `key`, after a WITH or RETURN (`clause`)
@@ -1153,10 +1216,48 @@ pub(crate) fn every_edge_matches(
 /// `((source)-[edge]->(target) WHERE ...){m,n}`, each the name the pattern
 /// gives it (`None` for an anonymous element).
 #[cfg(any(feature = "gql", test))]
+#[derive(Clone)]
 pub(crate) struct StepVariables {
     pub(crate) source: Option<String>,
     pub(crate) edge: Option<String>,
     pub(crate) target: Option<String>,
+}
+
+#[cfg(feature = "gql")]
+impl StepVariables {
+    /// Whether `read` holds the name of a node of the step.
+    pub(crate) fn a_node_in(&self, read: &HashSet<String>) -> bool {
+        [&self.source, &self.target]
+            .into_iter()
+            .flatten()
+            .any(|name| read.contains(name))
+    }
+
+    /// Whether `read` holds a name of the step but `own`.
+    pub(crate) fn another_in(&self, read: &HashSet<String>, own: Option<&String>) -> bool {
+        [&self.source, &self.edge, &self.target]
+            .into_iter()
+            .flatten()
+            .any(|name| Some(name) != own && read.contains(name))
+    }
+
+    /// Whether `name` is one of the step.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        [&self.source, &self.edge, &self.target]
+            .into_iter()
+            .flatten()
+            .any(|own| own == name)
+    }
+
+    /// The names that `read` holds.
+    pub(crate) fn only(self, read: &HashSet<String>) -> Self {
+        let of = |name: Option<String>| name.filter(|name| read.contains(name));
+        Self {
+            source: of(self.source),
+            edge: of(self.edge),
+            target: of(self.target),
+        }
+    }
 }
 
 /// `predicate` for every step of `path`, the path of a single-edge quantified
@@ -1602,6 +1703,8 @@ pub(crate) fn subquery_reads(expression: &LogicalExpression) -> Option<HashSet<S
 
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) use crate::query::plan::has_subquery;
+#[cfg(any(feature = "gql", feature = "cypher"))]
+use crate::query::planner::lpg::subquery::expression_names;
 
 /// Collects all variables produced by a logical operator's subtree.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
@@ -1773,27 +1876,40 @@ pub(crate) fn comma_part_reads_earlier_rows(
     input: &HashSet<String>,
 ) -> bool {
     let mut read = HashSet::new();
-    collect_filter_reads(part, &mut read);
-    read.iter()
-        .any(|name| !part_vars.contains(name) && (clause.contains(name) || input.contains(name)))
+    let known = collect_filter_reads(part, &mut read);
+    !known
+        || read.iter().any(|name| {
+            !part_vars.contains(name) && (clause.contains(name) || input.contains(name))
+        })
 }
 
 /// Adds the variables the filters of `op`, and of every operator below it,
-/// read: the edge conditions of shortest-path searches included.
+/// read: the edge conditions of shortest-path searches included. False when
+/// one of them reads more than is known (see [`condition_reads`]).
 #[cfg(any(feature = "gql", feature = "cypher", test))]
-fn collect_filter_reads(op: &LogicalOperator, read: &mut HashSet<String>) {
-    match op {
-        LogicalOperator::Filter(filter) => collect_expression_variables(&filter.predicate, read),
-        LogicalOperator::ShortestPath(path) => {
-            for condition in path.conditions() {
-                collect_expression_variables(&condition.predicate, read);
-            }
-        }
-        _ => {}
-    }
-    for child in op.children() {
-        collect_filter_reads(child, read);
-    }
+fn collect_filter_reads(op: &LogicalOperator, read: &mut HashSet<String>) -> bool {
+    let known = match op {
+        LogicalOperator::Filter(filter) => condition_reads(&filter.predicate, read),
+        LogicalOperator::ShortestPath(path) => path
+            .conditions()
+            .all(|condition| condition_reads(&condition.predicate, read)),
+        _ => true,
+    };
+    known
+        && op
+            .children()
+            .into_iter()
+            .all(|child| collect_filter_reads(child, read))
+}
+
+/// Adds the variables that `condition`, which stands in a pattern, reads or
+/// its subqueries name: the rows before the pattern are visible in them.
+/// False when a subquery names more than is known.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+pub(crate) fn condition_reads(condition: &LogicalExpression, read: &mut HashSet<String>) -> bool {
+    collect_expression_variables(condition, read);
+    !has_subquery(condition)
+        || crate::query::planner::lpg::subquery::expression_names(condition, read)
 }
 
 /// The variables the rows of `rows`, a side of the left join of an OPTIONAL
@@ -1853,8 +1969,8 @@ pub(crate) fn optional_join(
 }
 
 /// Removes from the filters of `plan` (down its pattern) the conjuncts that
-/// read a variable `left_vars` has and `right_vars` does not, adding them to
-/// `moved`.
+/// read, also in a subquery, a variable `left_vars` has and `right_vars` does
+/// not, adding them to `moved`.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 fn take_left_reading_filters(
     plan: LogicalOperator,
@@ -1868,10 +1984,11 @@ fn take_left_reading_filters(
             let mut kept = Vec::new();
             for conjunct in split_and(filter.predicate) {
                 let mut read = HashSet::new();
-                collect_expression_variables(&conjunct, &mut read);
-                if read
-                    .iter()
-                    .any(|name| left_vars.contains(name) && !right_vars.contains(name))
+                let known = condition_reads(&conjunct, &mut read);
+                if !known
+                    || read
+                        .iter()
+                        .any(|name| left_vars.contains(name) && !right_vars.contains(name))
                 {
                     moved.push(conjunct);
                 } else {
@@ -1935,7 +2052,7 @@ fn take_left_reading_filters(
 
 /// The conjuncts of `predicate` (`a AND b AND c` gives three).
 #[cfg(any(feature = "gql", feature = "cypher", test))]
-fn split_and(predicate: LogicalExpression) -> Vec<LogicalExpression> {
+pub(super) fn split_and(predicate: LogicalExpression) -> Vec<LogicalExpression> {
     match predicate {
         LogicalExpression::Binary {
             left,

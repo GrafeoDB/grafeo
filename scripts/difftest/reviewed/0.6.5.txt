@@ -132,3 +132,113 @@ GX17|cypher 5122d4197e A null is no node, so the COUNT over it is 0; 0.6.4 gave 
 GX17|gql 5122d4197e A null is no node, so the COUNT over it is 0; 0.6.4 gave 1.
 GX24|gql ff5e45002c What the SET and the DELETE of the cases before it left: a = 1 on both nodes with a match, and only node 2 deleted; 0.6.4 wrote a on none.
 GX34|cypher ff5e45002c What the SET and the DELETE of the cases before it left: a = 1 on both nodes with a match, and only node 2 deleted; 0.6.4 wrote a on none.
+GY1|gql 32e3c346b8 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 gave no row.
+GY2|gql 2ece2d5589 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 kept every row.
+GY3|gql 32e3c346b8 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 gave no row.
+GY4|gql 4850b2a0c6 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 gave no row.
+GY5|gql 4850b2a0c6 The map of the second MATCH and the WHERE both read the row's n; 0.6.4 gave no row.
+GY6|cypher 32e3c346b8 A subquery's later pattern reads the row's n in its map; 0.6.4 gave no row.
+GY6|gql 32e3c346b8 A subquery's later pattern reads the row's n in its map; 0.6.4 gave no row.
+GY7|cypher 2ece2d5589 A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0 for every row.
+GY7|gql 2ece2d5589 A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0 for every row.
+GY8|cypher ab9ceac9c0 The map of a subquery's first pattern reads the row's n beside a second pattern; 0.6.4 gave no row.
+GY8|gql ab9ceac9c0 The map of a subquery's first pattern reads the row's n beside a second pattern; 0.6.4 gave no row.
+GY9|cypher 1c35c1c2db A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0.
+GY9|gql 1c35c1c2db A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0.
+GY14|gql f05e9001de What GY12 and GY13 wrote: a on node 1 and b on node 3, whose conditions hold; 0.6.4 wrote neither.
+GY22|cypher f05e9001de What GY20 and GY21 wrote: a on node 1 and b on node 3, whose conditions hold; 0.6.4 wrote only a.
+GY16|gql e22ba2a91f What GY15 wrote: c on nodes 1 and 2, as the pattern exists for node 3; 0.6.4 wrote it on all three.
+GY24|cypher e22ba2a91f What GY23 wrote: c on nodes 1 and 2, as the pattern exists for node 3; 0.6.4 wrote it on all three.
+GY18|gql 1542616e54 What GY17 left: node 1, which has a later node of its k; 0.6.4 deleted all three.
+GY36|gql 1db8941709 The map of the OPTIONAL MATCH reads n, so node 2 finds node 1; 0.6.4 compared with null and found none.
+GY42|cypher 1db8941709 The map of the OPTIONAL MATCH reads n, so node 2 finds node 1; 0.6.4 compared with null and found none.
+GY38|gql 960d58919d What GY37 wrote: a on node 2, from the node its OPTIONAL MATCH finds; 0.6.4 wrote null.
+GY44|cypher 960d58919d What GY43 wrote: a on node 2, from the node its OPTIONAL MATCH finds; 0.6.4 wrote null.
+GY40|gql c5060ce7c2 What GY39 left: node 2, whose OPTIONAL MATCH finds a node; 0.6.4 deleted all three.
+GY46|cypher c5060ce7c2 What GY45 left: node 2, whose OPTIONAL MATCH finds a node; 0.6.4 deleted all three.
+GY48|gql 61c5324402 A subquery in a map names the elements of its whole MATCH, so n is the node at the other end, with one edge; 0.6.4 took any node and counted 2.
+GY52|cypher 61c5324402 A subquery in a map names the elements of its whole MATCH, so n is the node at the other end, with one edge; 0.6.4 took any node and counted 2.
+GY50|gql 6f51859a55 What GY49 left: it deleted node 2, which its subquery's count matches; 0.6.4 deleted nothing.
+GY54|cypher 6f51859a55 What GY53 left: it deleted node 2, which its subquery's count matches; 0.6.4 deleted nothing.
+GY55|gql 51d167f03b The n in the node's WHERE is the n of the MATCH, so only the edges from Alix; 0.6.4 took any node and kept every edge.
+GY56|gql c9a24fb01e The n in the node's WHERE is the n of the MATCH, so every edge but those from Alix; 0.6.4 took any node and gave none.
+GY57|gql f993f87710 DIFFERENT EDGES works with a repeated pattern of two edges, whose walks of 2 and 4 different edges are counted; 0.6.4 matched none.
+HA1|cypher aaa3abe61a A subquery that reads a variable the statement does not have is an error; 0.6.4 read it as null, so NOT EXISTS kept every row.
+HA1|gql aaa3abe61a A subquery that reads a variable the statement does not have is an undefined variable; 0.6.4 gave an internal error.
+AY2|cypher f007ec1cd0 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+EX1|cypher 6f3b307ad9 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+GL2|gql c7a079a234 A condition on the last node that reads the path chooses among the paths; 0.6.4 did not know e.
+GL6|gql 02b376a3a2 A condition of the first node that reads the last one sees it; 0.6.4 read it as null and counted 0.
+GL7|gql cbfb7e3416 A condition on an end that reads a repeated edge is refused, as it needs every path; 0.6.4 answered from one path for each pair.
+GL10|gql dccc92e762 What GL9 left: node 1 has an edge with w 4 and stays; 0.6.4 looked at its other edge and deleted it.
+GQ1|cypher afa250b8c8 A map projection of null is null, as in openCypher; 0.6.4 gave a map of nulls.
+GQ2|cypher 32054397dc A map projection of null is null, as in openCypher; 0.6.4 gave the map {x: 1}.
+GQ3|cypher 21fa534e7d A map projection of null is null, which collect leaves out; 0.6.4 collected a map of nulls.
+GQ4|cypher a0c6f88ac2 A map projection of null is null, as in openCypher; 0.6.4 gave a map of nulls.
+GR1|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR2|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 gave an internal error.
+GR3|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR5|gql 45c6478eaa The alias of an aggregate is an undefined variable for the items beside it; 0.6.4 gave an internal error.
+GR21|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR22|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 gave an internal error.
+GR23|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR24|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null, so no row passed.
+GR25|cypher 45c6478eaa The alias of an aggregate is an undefined variable for the items beside it; 0.6.4 gave an internal error.
+GR29|cypher a727d79784 An item that reads an alias of its own clause is an undefined variable; 0.6.4 read it as null.
+GS1|gql b419d485a9 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null, so the LIMIT kept the first two rows.
+GS2|gql 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS3|gql 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null and did not sort.
+GS4|gql a82457361c ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS7|gql 361b81ac8c ORDER BY reads z, which is not returned; 0.6.4 read it as null and did not sort.
+GS8|gql d13695ac91 ORDER BY reads the returned x and z, which is not returned; 0.6.4 read z as null and did not sort.
+GS21|cypher b419d485a9 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null, so the LIMIT kept the first two rows.
+GS22|cypher 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS23|cypher 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null and did not sort.
+GS24|cypher a82457361c ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS27|cypher 361b81ac8c ORDER BY reads z, which is not returned; 0.6.4 read it as null and did not sort.
+GS28|cypher d13695ac91 ORDER BY reads the returned x and z, which is not returned; 0.6.4 read z as null and did not sort.
+GS43|gql e4eaa0b8e7 ORDER BY a subquery reads n, which the WITH passes on as m, so Vincent with one edge is before Mia with none; 0.6.4 sorted by the name only.
+GS45|gql 70d6c5e150 ORDER BY an expression over a subquery reads this row's n; 0.6.4 sorted by the name only.
+GS46|gql bd1e9c8afe ORDER BY EXISTS reads this row's n, so Vincent, the oldest, is first; 0.6.4 gave an internal error.
+GS63|cypher e4eaa0b8e7 ORDER BY a subquery reads n, which the WITH passes on as m, so Vincent with one edge is before Mia with none; 0.6.4 sorted by the name only.
+GS65|cypher 70d6c5e150 ORDER BY an expression over a subquery reads this row's n; 0.6.4 sorted by the name only.
+GS66|cypher bd1e9c8afe ORDER BY EXISTS reads this row's n, so Vincent, the oldest, is first; 0.6.4 gave an internal error.
+GS71|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GS72|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GS73|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GS78|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GY58|gql d3a64ea3af The label of an inner node holds in every repetition; 0.6.4 asked it of the last node only.
+GY59|gql 8ca0e77970 The map of an inner node holds in every repetition; 0.6.4 asked it of the last node only.
+GY60|gql 9437d37475 The WHERE of an inner node reads that node in every repetition; 0.6.4 did not know the name.
+GY63|gql ab086659b5 What GY62 left: all three nodes, as the second a is no GyP; 0.6.4 deleted node 1.
+HC1|cypher 537653b462 inf is the query's variable of that name; 0.6.4 read the number.
+HC1|gql 537653b462 inf is the query's variable of that name; 0.6.4 read the number.
+HC2|cypher 2254a5d49c nan is the query's variable of that name; 0.6.4 read the number, so no row passed.
+HC2|gql 2254a5d49c nan is the query's variable of that name; 0.6.4 read the number, so no row passed.
+HC4|cypher e99d4daab9 infinity in the list comprehension is its own variable; 0.6.4 read the number there.
+HC4|gql e99d4daab9 infinity in the list comprehension is its own variable; 0.6.4 read the number there.
+HD1|cypher e66da7f131 ORDER BY a.age reads the property, not the alias a_age; 0.6.4 sorted by the alias, so the LIMIT kept the oldest.
+HD1|gql e66da7f131 ORDER BY a.age reads the property, not the alias a_age; 0.6.4 sorted by the alias, so the LIMIT kept the oldest.
+HD2|cypher f506189746 sum(a.age) adds the property, not the alias a_age; 0.6.4 gave the sum of the alias twice.
+HD2|gql f506189746 sum(a.age) adds the property, not the alias a_age; 0.6.4 gave the sum of the alias twice.
+HD3|cypher 826a5a3fed a.age as a group key is the property, not the alias a_age; 0.6.4 grouped by the alias.
+HD3|gql 826a5a3fed a.age as a group key is the property, not the alias a_age; 0.6.4 grouped by the alias.
+HD7|sql 724cb44703 ORDER BY a.name reads the column of COLUMNS (a.name AS who); 0.6.4 gave an internal error.
+HD8|sql f0c65d1c8f p.age is the property, not the column p_age; 0.6.4 gave the column.
+HD9|sql a993487bcf MIN(a.name) reads the column of COLUMNS (a.name AS who), not a_name; 0.6.4 gave an internal error.
+HE1|cypher 1542616e54 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE2|cypher 1542616e54 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE3|cypher c5060ce7c2 percentileDisc gives the first value whose share of the rows reaches the percentile, as it is; 0.6.4 gave 1.0.
+HE4|cypher 13a4386d86 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE5|cypher 580ba80651 percentileDisc gives the first value whose share of the rows reaches the percentile, as it is; 0.6.4 gave 4.0.
+HE6|cypher 580ba80651 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE7|cypher ea7e72ed72 percentileDisc gives the first value whose share of the rows reaches the percentile, so 35 for Alix, and an integer as it is; 0.6.4 gave the one below, as a float.
+HE8|cypher 49c5771142 percentileDisc gives the integer as it is, so p / 2 is an integer division; 0.6.4 gave 1.5.
+HF1|cypher b083059e1a A path length may be hexadecimal, so *0x2 is two steps; 0.6.4 read it as one.
+HF2|cypher 4ef43e7ea1 A path length may be octal or hexadecimal, so 0o1..0x2 is one to two steps; 0.6.4 followed longer paths too.
+HF3|cypher 44be1cc17b A lower bound that does not fit in 32 bits is an error; 0.6.4 read it as 1.
+HF4|cypher 44be1cc17b A lower bound that does not fit in 32 bits is an error; 0.6.4 read it as 1.
+HG1|cypher b99c1fa978 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 compared the count's own x with it and counted 0.
+HG2|cypher 5a4c8a3414 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 failed, as it was a list where the count wants a node.
+HG3|cypher ad62dbce17 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 failed, as it was a list where the EXISTS wants a node.
+L16|cypher f406ece0d5 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.

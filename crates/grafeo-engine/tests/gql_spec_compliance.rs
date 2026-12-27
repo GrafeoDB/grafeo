@@ -685,7 +685,7 @@ fn test_subpath_variable_binding() {
     let session = db.session();
     let result = session
         .execute(
-            "MATCH (p = (a:Person {name: 'Alix'})-[:KNOWS]->(b)){1,2} RETURN length(p) AS len ORDER BY len",
+            "MATCH (:Person {name: 'Alix'})(p = (a:Person)-[:KNOWS]->(b)){1,2} RETURN length(p) AS len ORDER BY len",
         )
         .unwrap();
     assert!(

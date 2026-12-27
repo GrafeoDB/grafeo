@@ -501,16 +501,27 @@ impl GqlTranslator {
         // Add filter for node pattern properties (e.g., {name: 'Alix'})
         if !node.properties.is_empty() {
             let predicate = self.build_property_predicate(&variable, &node.properties)?;
-            plan = wrap_filter(plan, predicate);
+            plan = self.with_condition(plan, predicate)?;
         }
 
         // Add element pattern WHERE clause (e.g., (n WHERE n.age > 30))
         if let Some(ref where_expr) = node.where_clause {
             let predicate = self.translate_expression(where_expr)?;
-            plan = wrap_filter(plan, predicate);
+            plan = self.with_condition(plan, predicate)?;
         }
 
         Ok(plan)
+    }
+
+    /// `plan` with a condition of the element it binds (see
+    /// [`PatternConditions::place`]).
+    pub(super) fn with_condition(
+        &self,
+        plan: LogicalOperator,
+        condition: LogicalExpression,
+    ) -> Result<LogicalOperator> {
+        self.pattern_conditions
+            .place(plan, condition, self.call_scope.borrow().as_ref())
     }
 
     /// Translates a label expression into a filter predicate using hasLabel() calls
@@ -743,7 +754,7 @@ impl GqlTranslator {
                     }
                     None => or_no_edge(self.build_property_predicate(ev, &edge.properties)?),
                 };
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             // Add element WHERE clause for edge. Inside a quantified edge
@@ -766,14 +777,14 @@ impl GqlTranslator {
                     }
                     _ => or_no_edge(predicate),
                 };
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             // Add filter for target node properties
             if !edge.target.properties.is_empty() {
                 let predicate =
                     self.build_property_predicate(&target_var, &edge.target.properties)?;
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             // Add filter for target node labels (colon syntax or IS expression)
@@ -799,7 +810,7 @@ impl GqlTranslator {
             // Add element WHERE clause for target node
             if let Some(ref where_expr) = edge.target.where_clause {
                 let predicate = self.translate_expression(where_expr)?;
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             if let Some(edge_name) = &edge_var_for_filter {
@@ -1048,14 +1059,15 @@ pub(super) fn different_edges(patterns: &[&ast::Pattern]) -> Result<Option<Logic
                     }
                 }
             }
-            // A quantified pattern of one edge is translated as that edge
-            // with the quantifier, so its variable is a group variable
-            ast::Pattern::Quantified { pattern, .. } => {
-                let single_edge = matches!(
-                    pattern.as_ref(),
-                    ast::Pattern::Path(path) if path.edges.len() == 1
-                );
-                collect(pattern, single_edge, seen, edges)?;
+            // The edges of a repeated pattern are lists, one entry per repetition
+            ast::Pattern::Quantified {
+                pattern,
+                quantifier,
+                anchors,
+                ..
+            } => {
+                let repeated = super::as_written(pattern, *quantifier, anchors).is_none();
+                collect(pattern, repeated, seen, edges)?;
             }
             ast::Pattern::Union(_) | ast::Pattern::MultisetUnion(_) => {
                 return Err(Error::from(QueryError::new(
@@ -1129,12 +1141,13 @@ pub(super) fn check_bounded_patterns(match_clause: &ast::MatchClause) -> Result<
             }
             ast::Pattern::Quantified {
                 pattern,
-                min,
-                max,
+                quantifier,
                 path_mode,
                 ..
             } => {
-                if max.is_none() && !bounded {
+                if let Some((min, None)) = quantifier
+                    && !bounded
+                {
                     return Err(unbounded(*min));
                 }
                 check(pattern, bounded || restricts(*path_mode))

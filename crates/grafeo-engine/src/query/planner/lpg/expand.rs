@@ -249,7 +249,25 @@ impl super::Planner {
             } else {
                 1
             };
-            let reachability = self.reachability_mode(expand);
+            // The conditions a filter over this expand handed over: checked
+            // on each candidate edge, with the input row's columns
+            let conditions: Vec<PendingEdgeCondition> = match &expand.path_alias {
+                Some(path) => {
+                    let mut pending = self.pending_edge_conditions.borrow_mut();
+                    let (taken, kept) = std::mem::take(&mut *pending)
+                        .into_iter()
+                        .partition(|condition| &condition.path == path);
+                    *pending = kept;
+                    taken
+                }
+                None => Vec::new(),
+            };
+            // A condition the search counts on that did not come here is still in
+            // a filter above, which reads the path: the paths are enumerated
+            let reachability = self
+                .reachability_of(expand)
+                .filter(|(_, checked)| *checked == conditions.len())
+                .map(|(mode, _)| mode);
             let exec_path_mode = match expand.path_mode {
                 // A reachability search follows walks where the paths reach
                 // what the walks reach (see `reaches_as_walks`); an undirected
@@ -288,19 +306,6 @@ impl super::Planner {
             if binds_edge_list {
                 expand_op = expand_op.with_edge_list_output();
             }
-            // The conditions a filter over this expand handed over: checked
-            // on each candidate edge, with the input row's columns
-            let conditions: Vec<PendingEdgeCondition> = match &expand.path_alias {
-                Some(path) => {
-                    let mut pending = self.pending_edge_conditions.borrow_mut();
-                    let (taken, kept) = std::mem::take(&mut *pending)
-                        .into_iter()
-                        .partition(|condition| &condition.path == path);
-                    *pending = kept;
-                    taken
-                }
-                None => Vec::new(),
-            };
             if !conditions.is_empty() {
                 let mut variable_columns: std::collections::HashMap<String, usize> = input_columns
                     .iter()

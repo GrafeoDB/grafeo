@@ -158,9 +158,10 @@ MATCH WALK (ACYCLIC (a)-[:KNOWS]->(b)){2,5}
 RETURN a.name, b.name
 ```
 
-### WHERE Inside Parenthesized Patterns (G050)
+### Conditions Inside Parenthesized Patterns (G050)
 
-A `WHERE` clause can filter within a parenthesized quantified pattern:
+The nodes and the edge of a parenthesized quantified pattern can have labels, properties and a `WHERE`, and so can
+the pattern itself:
 
 ```sql
 -- Only follow edges where the target meets a condition
@@ -172,9 +173,12 @@ MATCH (TRAIL (a)-[e:KNOWS]->(b) WHERE e.since > 2020){1,4}
 RETURN a.name, b.name
 ```
 
-The `WHERE` holds for each step of the path, in every direction and path mode, also a condition on the step's
-nodes (`a.x < b.x`). The node patterns around the quantified pattern (`(s)(...){1,3}(t)`) and its own end nodes
-both hold, and `+` and `*` are accepted after a parenthesized pattern, with a path mode or selector
+All of them hold for each step of the path, in every direction and path mode: `((a:Person)-[:KNOWS]->(b)){2}` needs
+a `Person` at the start of both steps. A condition may read the other elements of the step (`a.x < b.x`), and
+`((x)-[:R]->(x)){1,3}` repeats an edge from a node to itself. An `EXISTS` or `COUNT` on an
+element of the step may follow one edge from it, as in `EXISTS { MATCH (b)-[:LIKES]->(:Post) }`; one that asks more of the
+step fails with an error, and one that names no element of the step can be any subquery. The node patterns around the quantified pattern
+(`(s:City)(...){1,3}(t)`) hold once, for the first and the last node of the path. `+` and `*` are accepted after a parenthesized pattern, with a path mode or selector
 (see [Unbounded quantifiers](patterns.md#unbounded-quantifiers-need-a-mode-or-a-selector)).
 
 A parenthesized pattern of more than one edge repeats as a whole within its bounds:
@@ -221,7 +225,9 @@ The path mode of a search prefix restricts the paths it selects among: with a mi
 
 Shortest-path searches (these prefixes and `shortestPath`) only return paths that fit the edge's quantifier: `->+` or `-[:KNOWS*]->` is one or more hops, `->{1,3}` at most three, `->*` also pairs a node with itself (length 0), and an edge without a quantifier is a single hop. A pair of nodes without such a path has no row; use `OPTIONAL MATCH` to keep it with a null path.
 
-The path variable holds the path found, with `nodes(path)` and `edges(path)`, and the variable of a quantified edge is the list of the path's edges. A property map or `WHERE` on the edge holds for every edge of the path: the search only takes such edges, so the shortest path is picked among the paths that meet it. A `WHERE` or `FILTER` after the pattern is checked on the path found instead. A search runs over a chain of edge patterns, fixed and quantified (`(m)-[:REPLY_OF]->*(p:Post)<-[:CONTAINER_OF]-(f:Forum)`): the length counts every edge, the node patterns between them filter at their place, and each of their variables binds, the variable of a quantified edge pattern to that edge pattern's edges. GQL's `shortestPath(...)` and `allShortestPaths(...)` forms, Grafeo's extension forms of `ANY SHORTEST` and `ALL SHORTEST`, take any chain those prefixes take and answer as they do (Cypher's take one relationship pattern, as in openCypher). Not supported in a selective pattern: a parenthesized or alternated pattern, a questioned edge pattern (`->?`), a variable bound at two places of the pattern, and an element `WHERE` that reads another element of the same path.
+The path variable holds the path found, with `nodes(path)` and `edges(path)`, and the variable of a quantified edge is the list of the path's edges. A property map or `WHERE` on the edge holds for every edge of the path: the search only takes such edges, so the shortest path is picked among the paths that meet it. A `WHERE` or `FILTER` after the pattern is checked on the path found instead. A search runs over a chain of edge patterns, fixed and quantified (`(m)-[:REPLY_OF]->*(p:Post)<-[:CONTAINER_OF]-(f:Forum)`): the length counts every edge, the node patterns between them filter at their place, and each of their variables binds, the variable of a quantified edge pattern to that edge pattern's edges. GQL's `shortestPath(...)` and `allShortestPaths(...)` forms, Grafeo's extension forms of `ANY SHORTEST` and `ALL SHORTEST`, take any chain those prefixes take and answer as they do (Cypher's take one relationship pattern, as in openCypher). Not supported in a selective pattern: a parenthesized or alternated pattern, a questioned edge pattern (`->?`), a variable bound at two places of the pattern, and an element `WHERE` that reads another element of the same path, unless it is the last node's.
+
+The `WHERE` or property map of the last node may read one edge or one node of the path: `ANY (a)-[r:RATED]->(b WHERE r.stars = 4)` finds the same paths as `ANY (a)-[r:RATED WHERE r.stars = 4]->(b)`. A condition there that reads the whole path (`length(path)`), the list of a quantified edge pattern, two elements, or one in a subquery fails with `GRAFEO-Q004`. For `ANY`, the same pattern without it gives the pairs of nodes with `RETURN DISTINCT a, b`.
 
 ```sql
 -- The shortest route that takes roads only

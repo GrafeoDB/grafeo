@@ -2,7 +2,7 @@
 
 use grafeo_common::collections::GrafeoSet;
 use grafeo_common::types::Value;
-use grafeo_core::execution::operators::{EntityValue, LimitOperator};
+use grafeo_core::execution::operators::{EntityValue, LimitOperator, Steps};
 
 use super::{
     Arc, Error, FilterExpression, GraphStore, HashMap, LimitOp, LogicalExpression, LogicalOperator,
@@ -10,7 +10,7 @@ use super::{
     SortDirection, SortOp, SortOperator, SortOrder, common, output_column_name,
     resolved_column_name, value_to_logical_type,
 };
-use crate::query::plan::{BinaryOp, BuiltinFunction, Callee};
+use crate::query::plan::{BinaryOp, BuiltinFunction, Callee, ReturnItem};
 
 impl super::Planner {
     /// Plans a RETURN clause.
@@ -960,6 +960,64 @@ impl super::Planner {
         }
     }
 
+    /// Whether `items` give the name `name` to another value than the variable `name`, one that is
+    /// certain to have `property`: a key `a.p` reads the column of `b AS a`. Beside any other
+    /// column `a` it reads the variable `a`.
+    fn a_column_has(&self, items: &[ReturnItem], name: &str, property: &str) -> bool {
+        items.iter().any(|item| {
+            item.alias.as_deref() == Some(name)
+                && !matches!(&item.expression, LogicalExpression::Variable(v) if v == name)
+                && self.has_property(&item.expression, property) == Some(true)
+        })
+    }
+
+    /// Whether `value`, when it is certain to be a node, an edge or a map (or null instead of
+    /// one), can have `property`: a map the query writes out has the keys it shows, and one of
+    /// several results (`CASE`, `coalesce`) is enough. `None` for any other value.
+    fn has_property(&self, value: &LogicalExpression, property: &str) -> Option<bool> {
+        use crate::query::plan::MapProjectionEntry as Entry;
+        let any_of = |results: &mut dyn Iterator<Item = &LogicalExpression>| {
+            let mut has = None;
+            for result in results {
+                if !matches!(result, LogicalExpression::Literal(Value::Null)) {
+                    has = Some(self.has_property(result, property)? || has == Some(true));
+                }
+            }
+            has
+        };
+        match value {
+            LogicalExpression::Map(pairs) => Some(pairs.iter().any(|(key, _)| key == property)),
+            LogicalExpression::MapProjection { entries, .. } => {
+                Some(entries.iter().any(|entry| match entry {
+                    Entry::PropertySelector(key) | Entry::LiteralEntry(key, _) => key == property,
+                    Entry::AllProperties => true,
+                }))
+            }
+            LogicalExpression::Case {
+                when_clauses,
+                else_clause,
+                ..
+            } => any_of(
+                &mut when_clauses
+                    .iter()
+                    .map(|(_, result)| result)
+                    .chain(else_clause.as_deref()),
+            ),
+            LogicalExpression::FunctionCall {
+                callee: Callee::Builtin(BuiltinFunction::Coalesce | BuiltinFunction::Properties),
+                args,
+                ..
+            } => any_of(&mut args.iter()),
+            other => match self.held_entity(other)? {
+                EntityValue::Node | EntityValue::Edge => Some(true),
+                EntityValue::Nested(LogicalType::Struct(fields)) => {
+                    Some(fields.iter().any(|(key, _)| key == property))
+                }
+                _ => None,
+            },
+        }
+    }
+
     /// What every one of `results` holds, the null literal aside (`CASE`,
     /// `coalesce`), or `None` when they differ or hold no node or edge.
     fn common_entity<'e>(
@@ -1179,6 +1237,23 @@ impl super::Planner {
         // necessary when ORDER BY references a variable (e.g. p.age, labels(n))
         // that is not included in the RETURN clause.
         let needs_pre_return = sort_needs_augmenting_projection(sort);
+        // The plain keys `a.p` that read a column `a`, not the variable of that name. Asked before
+        // the Return is planned: its columns take the names of its input's.
+        let of_a_column: Vec<(&str, &str)> = match sort.input.as_ref() {
+            LogicalOperator::Return(ret) => sort
+                .keys
+                .iter()
+                .filter_map(|key| match &key.expression {
+                    LogicalExpression::Property { variable, property }
+                        if self.a_column_has(&ret.items, variable, property) =>
+                    {
+                        Some((variable.as_str(), property.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
 
         // Number of extra sort-key columns appended after Return items
         let mut sort_extra_count: usize = 0;
@@ -1189,7 +1264,7 @@ impl super::Planner {
             _ => None,
         };
 
-        let (mut input_op, input_columns) = if needs_pre_return {
+        let (input_op, mut input_columns) = if needs_pre_return {
             // The Return's input is planned; build a combined projection that
             // outputs both RETURN items and ORDER BY sort-key properties.
             let LogicalOperator::Return(ret) = sort.input.as_ref() else {
@@ -1222,18 +1297,11 @@ impl super::Planner {
                         if !inner_vars.contains_key(variable) {
                             continue;
                         }
-                        let already_in_return = return_items.iter().any(|item| {
-                            item.alias.as_deref() == Some(variable.as_str())
-                                || matches!(
-                                    &item.expression,
-                                    LogicalExpression::Variable(v) if v == variable
-                                )
-                        });
-                        if already_in_return {
+                        if gives(&return_items, variable) {
                             continue;
                         }
                         if seen.insert(variable.clone()) {
-                            augmented_items.push(crate::query::plan::ReturnItem {
+                            augmented_items.push(ReturnItem {
                                 expression: key.expression.clone(),
                                 alias: Some(variable.clone()),
                             });
@@ -1241,7 +1309,11 @@ impl super::Planner {
                         }
                     }
                     LogicalExpression::Property { variable, property } => {
-                        if !inner_vars.contains_key(variable) {
+                        // A column of that name with the property is read after the Return,
+                        // not the variable it hides (`RETURN b AS a ORDER BY a.name`).
+                        if !inner_vars.contains_key(variable)
+                            || of_a_column.contains(&(variable.as_str(), property.as_str()))
+                        {
                             continue;
                         }
                         // Skip if the Return already materializes this exact
@@ -1262,7 +1334,7 @@ impl super::Planner {
                         }
                         let col_name = resolved_column_name(&key.expression);
                         if seen.insert(col_name.clone()) {
-                            augmented_items.push(crate::query::plan::ReturnItem {
+                            augmented_items.push(ReturnItem {
                                 expression: key.expression.clone(),
                                 alias: Some(col_name.clone()),
                             });
@@ -1270,9 +1342,39 @@ impl super::Planner {
                         }
                     }
                     expr => {
+                        // A key that reads a column the Return makes is computed
+                        // after it, and the variables it reads beside that column
+                        // are carried there (`RETURN 1 AS k ORDER BY x + k`).
+                        // A subquery's pattern reads a renamed node or edge,
+                        // and its expressions any column.
+                        let mut read = Vec::new();
+                        collect_vars(expr, &mut read);
+                        let (names, outside) = super::subquery::subquery_names(expr);
+                        if read
+                            .iter()
+                            .chain(&outside)
+                            .any(|name| gives_anew(&return_items, name))
+                            || names.iter().any(|name| renames(&return_items, name))
+                        {
+                            read.extend(names);
+                            read.sort_unstable();
+                            for name in read {
+                                if inner_vars.contains_key(&name)
+                                    && !gives(&return_items, &name)
+                                    && seen.insert(name.clone())
+                                {
+                                    augmented_items.push(ReturnItem {
+                                        expression: LogicalExpression::Variable(name.clone()),
+                                        alias: Some(name.clone()),
+                                    });
+                                    extra_columns.push(name);
+                                }
+                            }
+                            continue;
+                        }
                         let col_name = resolved_column_name(expr);
                         if seen.insert(col_name.clone()) {
-                            augmented_items.push(crate::query::plan::ReturnItem {
+                            augmented_items.push(ReturnItem {
                                 expression: expr.clone(),
                                 alias: Some(col_name.clone()),
                             });
@@ -1322,6 +1424,26 @@ impl super::Planner {
             }
         };
 
+        // The subqueries of a key that is computed here run per row first (see
+        // `subquery.rs`); the key reads their columns.
+        let writes = sort.input.has_mutations();
+        let mut steps = Steps::over(input_op);
+        let mut lifted_keys = Vec::with_capacity(sort.keys.len());
+        for key in &sort.keys {
+            if input_columns.contains(&resolved_column_name(&key.expression))
+                || !self.has_subquery_to_lift(&key.expression, Some(&input_columns), writes)
+            {
+                lifted_keys.push(None);
+                continue;
+            }
+            let width = input_columns.len();
+            let lifted =
+                self.lift_subqueries(&key.expression, &mut steps, &mut input_columns, writes)?;
+            sort_extra_count += input_columns.len() - width;
+            lifted_keys.push(Some(lifted));
+        }
+        let mut input_op = steps.into_operator();
+
         // Build variable to column index mapping
         let mut variable_columns: HashMap<String, usize> = input_columns
             .iter()
@@ -1329,7 +1451,16 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
 
-        register_return_property_sort_aliases(sort.input.as_ref(), &mut variable_columns);
+        // A key `a.p` of a column `a` is that column's property and not the item `a.p AS x`,
+        // except after DISTINCT.
+        let distinct = matches!(sort.input.as_ref(), LogicalOperator::Return(ret) if ret.distinct);
+        register_return_properties(
+            sort.input.as_ref(),
+            &mut variable_columns,
+            |item, variable, property| {
+                item.alias.is_some() && !distinct && of_a_column.contains(&(variable, property))
+            },
+        );
 
         // Collect extra projections in a single ordered list so that column
         // index assignment matches the order they are added to the ProjectOperator.
@@ -1347,7 +1478,7 @@ impl super::Planner {
         let mut extra_projections: Vec<SortExtraProjection> = Vec::new();
         let mut next_col_idx = input_columns.len();
 
-        for key in &sort.keys {
+        for (key, lifted) in sort.keys.iter().zip(&lifted_keys) {
             match &key.expression {
                 LogicalExpression::Property { variable, property } => {
                     let col_name = resolved_column_name(&key.expression);
@@ -1378,8 +1509,14 @@ impl super::Planner {
                         {
                             variable_columns.insert(col_name, existing_idx);
                         }
+                    } else if let Some(LogicalExpression::Variable(column)) = lifted {
+                        // A subquery alone: its column is the key.
+                        if let Some(&index) = variable_columns.get(column) {
+                            variable_columns.insert(col_name, index);
+                        }
                     } else if !variable_columns.contains_key(&col_name) {
-                        let filter_expr = self.convert_expression(&key.expression)?;
+                        let filter_expr =
+                            self.convert_expression(lifted.as_ref().unwrap_or(&key.expression))?;
                         extra_projections.push(SortExtraProjection::Expression {
                             filter_expr,
                             col_name: col_name.clone(),
@@ -1421,8 +1558,7 @@ impl super::Planner {
                     } => {
                         let source_col = *variable_columns.get(variable).ok_or_else(|| {
                             Error::Internal(format!(
-                                "Variable '{}' not found for ORDER BY property projection",
-                                variable
+                                "Variable '{variable}' not found for ORDER BY {variable}.{property}"
                             ))
                         })?;
                         projections.push(ProjectExpr::PropertyAccess {
@@ -1824,10 +1960,7 @@ fn is_read_of_a_path(column: &str, given: &[String]) -> bool {
 /// The items of `RETURN *`: every input column a query can name (internal
 /// columns start with `_`). `None` for any other RETURN: `*` is expanded
 /// only when it is the only item.
-fn expand_return_star(
-    items: &[crate::query::plan::ReturnItem],
-    input_columns: &[String],
-) -> Option<Vec<crate::query::plan::ReturnItem>> {
+fn expand_return_star(items: &[ReturnItem], input_columns: &[String]) -> Option<Vec<ReturnItem>> {
     let [item] = items else {
         return None;
     };
@@ -1838,7 +1971,7 @@ fn expand_return_star(
         input_columns
             .iter()
             .filter(|column| !column.starts_with('_'))
-            .map(|column| crate::query::plan::ReturnItem {
+            .map(|column| ReturnItem {
                 expression: LogicalExpression::Variable(column.clone()),
                 alias: None,
             })
@@ -1846,18 +1979,22 @@ fn expand_return_star(
     )
 }
 
-/// Registers `v_p` aliases for `v.p` items of a `Return`, so ORDER BY keys
-/// (resolved as `v_p`) find the column the Return already produced (named
-/// `v.p` or its alias), for `plan_sort`.
-fn register_return_property_sort_aliases(
-    sort_input: &LogicalOperator,
+/// Registers the resolver's name of `v.p` (see `resolved_column_name`) for the `v.p`
+/// items of a `Return`, so ORDER BY keys, and the groups and aggregates over the `COLUMNS` of
+/// SQL/PGQ, find the column the Return already produced (named `v.p` or its alias). Not for an
+/// item whose `v` is `another` value above the Return (`RETURN a.p AS x, b AS a ORDER BY a.p`).
+pub(super) fn register_return_properties(
+    input: &LogicalOperator,
     variable_columns: &mut HashMap<String, usize>,
+    another: impl Fn(&ReturnItem, &str, &str) -> bool,
 ) {
-    let LogicalOperator::Return(ret) = sort_input else {
+    let LogicalOperator::Return(ret) = input else {
         return;
     };
     for item in &ret.items {
-        if matches!(&item.expression, LogicalExpression::Property { .. }) {
+        if let LogicalExpression::Property { variable, property } = &item.expression
+            && !another(item, variable, property)
+        {
             let sort_col_name = resolved_column_name(&item.expression);
             if variable_columns.contains_key(&sort_col_name) {
                 continue;
@@ -2071,6 +2208,31 @@ fn reads_a_record(sort: &SortOp, ret: &ReturnOp) -> bool {
     sort.keys.iter().any(|key| reads(&key.expression, ret))
 }
 
+/// Whether `items` give a column `name`: by an alias, or the variable itself.
+fn gives(items: &[ReturnItem], name: &str) -> bool {
+    items.iter().any(|item| match &item.alias {
+        Some(alias) => alias == name,
+        None => matches!(&item.expression, LogicalExpression::Variable(v) if v == name),
+    })
+}
+
+/// Whether `items` give a column `name` that is not the variable of that name
+/// (`b AS a` for `a`; not `a` or `a AS a`).
+fn gives_anew(items: &[ReturnItem], name: &str) -> bool {
+    items.iter().any(|item| {
+        item.alias.as_deref() == Some(name)
+            && !matches!(&item.expression, LogicalExpression::Variable(v) if v == name)
+    })
+}
+
+/// Whether `items` give a variable the new name `name` (`b AS a` for `a`).
+fn renames(items: &[ReturnItem], name: &str) -> bool {
+    items.iter().any(|item| {
+        item.alias.as_deref() == Some(name)
+            && matches!(&item.expression, LogicalExpression::Variable(v) if v != name)
+    })
+}
+
 /// True if `sort` requires injecting extra projection columns before sorting.
 ///
 /// Mirrors the logic at the top of `plan_sort`: when the sort input is a
@@ -2080,11 +2242,12 @@ fn reads_a_record(sort: &SortOp, ret: &ReturnOp) -> bool {
 ///
 /// Two cases trigger augmenting:
 /// - Sort key `Property { v, p }` where Return does not explicitly project
-///   that property (e.g. `RETURN n ORDER BY n.title`: "n" is in Return but
-///   "n_title" is not a column, returning a full node is not enough).
-/// - Sort key whose expression references a variable `v` that is absent
-///   from Return entirely (covers wrapped references like `CASE n.tier ...`,
-///   `n.s[1..]` or `[x IN n.s | x * 2]`).
+///   that property (e.g. `RETURN n ORDER BY n.title`: "n" is in Return, and
+///   returning a full node is not enough).
+/// - Sort key whose expression references a variable `v` that Return gives no
+///   column of that name: one it leaves out or renames (`RETURN v AS w`). It
+///   covers wrapped references like `CASE n.tier ...`, `n.s[1..]` or
+///   `[x IN n.s | x * 2]`.
 ///
 /// Used by `plan_sort`, which then injects the augmenting projection.
 pub(super) fn sort_needs_augmenting_projection(sort: &SortOp) -> bool {
@@ -2095,7 +2258,7 @@ pub(super) fn sort_needs_augmenting_projection(sort: &SortOp) -> bool {
         LogicalExpression::Property { variable, property } => {
             // Sort key is v.p. Return satisfies it only if it explicitly
             // projects Property{v,p}. Returning Variable(v) as a full node
-            // is not sufficient: the sort column "v_p" does not exist in
+            // is not sufficient: the sort column does not exist in
             // the output, so augmenting is needed.
             !ret.items.iter().any(|item| {
                 matches!(
@@ -2108,15 +2271,7 @@ pub(super) fn sort_needs_augmenting_projection(sort: &SortOp) -> bool {
         _ => {
             let mut vars = Vec::new();
             collect_vars(&key.expression, &mut vars);
-            vars.iter().any(|variable| {
-                !ret.items.iter().any(|item| {
-                    item.alias.as_deref() == Some(variable)
-                        || matches!(
-                            &item.expression,
-                            LogicalExpression::Variable(v) if v == variable
-                        )
-                })
-            })
+            vars.iter().any(|variable| !gives(&ret.items, variable))
         }
     })
 }

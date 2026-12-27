@@ -3,6 +3,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::ast::*;
 use super::lexer::{Lexer, Token, TokenKind};
+use crate::query::float_words::FloatWords;
 use crate::query::keywords::unescape_string;
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
@@ -75,6 +76,8 @@ pub struct Parser<'a> {
     /// the lexer reads `"..."` as a string, and only the parser knows where
     /// one stands as a name (see [`Self::note_double_quoted_name`]).
     double_quoted: std::cell::Cell<NameLimit>,
+    /// The variables read so far that are called `inf`, `infinity` or `nan`.
+    float_words: FloatWords,
 }
 
 impl<'a> Parser<'a> {
@@ -97,6 +100,7 @@ impl<'a> Parser<'a> {
             nesting: Nesting::default(),
             name_quote: '`',
             double_quoted: std::cell::Cell::new(NameLimit::new(max)),
+            float_words: FloatWords::default(),
         }
     }
 
@@ -128,6 +132,7 @@ impl<'a> Parser<'a> {
             nesting: *nesting,
             name_quote: '"',
             double_quoted: std::cell::Cell::new(names.cleared()),
+            float_words: FloatWords::default(),
         };
         let clause = parser.parse_match_clause();
         *nesting = parser.nesting;
@@ -473,8 +478,10 @@ impl<'a> Parser<'a> {
         // Check for composite query operators (UNION, EXCEPT, INTERSECT,
         // OTHERWISE). A run of one associative operator is a balanced tree:
         // a UNION of any number of queries stays shallow.
+        // The operands of a set operator see none of each other's variables.
         let mut pending = self.parse_composite_op();
         while let Some(op) = pending {
+            self.float_words.leave(0);
             if !is_associative(op) {
                 let right = self.parse_single_statement()?;
                 self.link_chain()?;
@@ -494,6 +501,7 @@ impl<'a> Parser<'a> {
                 if pending != Some(op) {
                     break;
                 }
+                self.float_words.leave(0);
             }
             left = self
                 .nesting
@@ -793,9 +801,11 @@ impl<'a> Parser<'a> {
 
         // Parse the inner query body (MATCH ... RETURN ...)
         self.enter_subquery()?;
+        let outside = self.float_words.enter();
         let subquery = self.parse_query()?;
         let mut combined = Vec::new();
         while let Some(op) = self.parse_composite_op() {
+            self.float_words.leave(outside);
             combined.push((op, self.parse_query()?));
         }
         self.exit_subquery();
@@ -877,6 +887,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.float_words
+            .bind(alias.as_deref().unwrap_or(&field_name));
         Ok(YieldItem {
             field_name,
             alias,
@@ -1286,6 +1298,13 @@ impl<'a> Parser<'a> {
             )));
         }
 
+        for name in [Some(&alias), ordinality_var.as_ref(), offset_var.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            self.float_words.bind(name);
+        }
+
         Ok(UnwindClause {
             expression,
             alias,
@@ -1451,6 +1470,7 @@ impl<'a> Parser<'a> {
         }
         let alias = self.get_identifier_name();
         self.advance();
+        self.float_words.bind(&alias);
 
         Ok(UnwindClause {
             expression,
@@ -1469,6 +1489,7 @@ impl<'a> Parser<'a> {
             let var = self.parse_binding_name("variable name in LET clause")?;
             self.expect(TokenKind::Eq)?;
             let expr = self.parse_expression()?;
+            self.float_words.bind(&var);
             bindings.push((var, expr));
             if self.current.kind != TokenKind::Comma {
                 break;
@@ -1545,6 +1566,7 @@ impl<'a> Parser<'a> {
         }
         let variable = self.get_identifier_name();
         self.advance();
+        self.float_words.bind(&variable);
 
         // Optional: FIELDTERMINATOR 'char'
         let field_terminator = self.parse_optional_field_terminator()?;
@@ -1590,6 +1612,7 @@ impl<'a> Parser<'a> {
         }
         let variable = self.get_identifier_name();
         self.advance();
+        self.float_words.bind(&variable);
 
         // Optional: FIELDTERMINATOR 'char'
         let field_terminator = self.parse_optional_field_terminator()?;
@@ -1977,7 +2000,9 @@ impl<'a> Parser<'a> {
 
         // Check for pattern alias: identifier = ...
         if self.is_identifier() && self.peek_kind() == TokenKind::Eq {
-            alias = Some(self.get_identifier_name());
+            let name = self.get_identifier_name();
+            self.float_words.bind(&name);
+            alias = Some(name);
             self.advance(); // consume identifier
             self.advance(); // consume =
 
@@ -2072,15 +2097,11 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let mut items = Vec::new();
-        if !is_wildcard {
-            items.push(self.parse_return_item()?);
-
-            while self.current.kind == TokenKind::Comma {
-                self.advance();
-                items.push(self.parse_return_item()?);
-            }
-        }
+        let items = if is_wildcard {
+            Vec::new()
+        } else {
+            self.parse_return_items()?
+        };
 
         // Optional WHERE after WITH
         let where_clause = if self.current.kind == TokenKind::Where {
@@ -2181,96 +2202,51 @@ impl<'a> Parser<'a> {
             }))
         } else if self.current.kind == TokenKind::LParen {
             // G047: Parenthesized quantified path continuation: (a)(-[]->(x)){2,5}(b)
-            // The `(` after a node starts a parenthesized subpattern with a quantifier.
-            let sub = self.parse_parenthesized_pattern()?;
-
-            if let Pattern::Quantified {
-                pattern: inner,
-                min,
-                max,
-                subpath_var,
-                path_mode,
-                where_clause,
-                ..
-            } = sub
-            {
-                // Parse optional trailing target node: ...{2,5}(b)
-                let trailing_target = if self.current.kind == TokenKind::LParen {
-                    Some(self.parse_node_pattern()?)
-                } else {
-                    None
-                };
-
-                // A path pattern repeats as a whole: its anchors are the
-                // first and the last node only, and its own end nodes stay
-                // the ends of each repetition.
-                if matches!(inner.as_ref(), Pattern::Path(_)) {
-                    return Ok(Pattern::Quantified {
-                        pattern: inner,
-                        min,
-                        max,
+            // The `(` after a node starts a parenthesized subpattern.
+            let (pattern, quantifier, subpath_var, path_mode, where_clause) =
+                match self.parse_parenthesized_pattern()? {
+                    Pattern::Quantified {
+                        pattern,
+                        quantifier,
                         subpath_var,
                         path_mode,
                         where_clause,
-                        anchors: QuantifiedAnchors {
-                            source: Some(node),
-                            target: trailing_target,
-                        },
-                    });
-                }
-                // Merge outer anchors into the inner pattern:
-                // Replace inner source with `node`, replace inner last target with trailing_target.
-                let merged = self.merge_quantified_anchors(node, *inner, trailing_target);
-
-                Ok(Pattern::Quantified {
-                    pattern: Box::new(merged),
-                    min,
-                    max,
-                    subpath_var,
-                    path_mode,
-                    where_clause,
-                    anchors: QuantifiedAnchors::default(),
-                })
-            } else {
-                // Non-quantified parenthesized pattern after a node: treat the
-                // leading node as a standalone pattern (the parenthesized pattern
-                // is a separate element in the pattern list, not a continuation).
-                Ok(Pattern::Node(node))
+                        anchors,
+                    } if anchors.source.is_none() && anchors.target.is_none() => {
+                        (pattern, quantifier, subpath_var, path_mode, where_clause)
+                    }
+                    plain => (Box::new(plain), None, None, None, None),
+                };
+            if !matches!(pattern.as_ref(), Pattern::Path(_) | Pattern::Node(_)) {
+                return Err(self.error(
+                    "A node pattern beside a parenthesized union or a parenthesized pattern of \
+                     more than one part is not supported",
+                ));
             }
+
+            // Parse optional trailing target node: ...{2,5}(b)
+            let trailing_target = if self.current.kind == TokenKind::LParen {
+                Some(self.parse_node_pattern()?)
+            } else {
+                None
+            };
+
+            // A path pattern repeats as a whole: its anchors are the first and
+            // the last node only, and its own end nodes stay the ends of each
+            // repetition.
+            Ok(Pattern::Quantified {
+                pattern,
+                quantifier,
+                subpath_var,
+                path_mode,
+                where_clause,
+                anchors: QuantifiedAnchors {
+                    source: Some(node),
+                    target: trailing_target,
+                },
+            })
         } else {
             Ok(Pattern::Node(node))
-        }
-    }
-
-    /// Merges outer anchor nodes into a quantified inner pattern.
-    ///
-    /// For `(a)(-[r:KNOWS]->(x)){2,5}(b)`, this replaces the inner pattern's
-    /// source with `(a)` and the last target with `(b)`.
-    fn merge_quantified_anchors(
-        &self,
-        source: NodePattern,
-        inner: Pattern,
-        trailing_target: Option<NodePattern>,
-    ) -> Pattern {
-        match inner {
-            Pattern::Path(mut path) => {
-                path.source = source;
-                if let (Some(target), Some(last_edge)) = (trailing_target, path.edges.last_mut()) {
-                    last_edge.target = target;
-                }
-                Pattern::Path(path)
-            }
-            Pattern::Node(_) => {
-                // Degenerate case: inner is just a node, not a path.
-                // Wrap source and inner into a path if we have a trailing target.
-                if trailing_target.is_some() {
-                    // Can't meaningfully merge, return source as-is
-                    Pattern::Node(source)
-                } else {
-                    Pattern::Node(source)
-                }
-            }
-            other => other,
         }
     }
 
@@ -2321,6 +2297,7 @@ impl<'a> Parser<'a> {
         // and the next token is `=` (assignment).
         let subpath_var = if self.is_identifier() && self.peek_kind() == TokenKind::Eq {
             let name = self.get_identifier_name();
+            self.float_words.bind(&name);
             self.advance(); // consume identifier
             self.advance(); // consume `=`
             Some(name)
@@ -2372,8 +2349,7 @@ impl<'a> Parser<'a> {
             self.advance();
             Ok(Pattern::Quantified {
                 pattern: Box::new(inner),
-                min,
-                max: None,
+                quantifier: Some((min, None)),
                 subpath_var,
                 path_mode,
                 where_clause,
@@ -2383,19 +2359,16 @@ impl<'a> Parser<'a> {
             let (min, max) = self.parse_path_quantifier()?;
             Ok(Pattern::Quantified {
                 pattern: Box::new(inner),
-                min: min.unwrap_or(1),
-                max,
+                quantifier: Some((min.unwrap_or(1), max)),
                 subpath_var,
                 path_mode,
                 where_clause,
                 anchors: QuantifiedAnchors::default(),
             })
         } else if subpath_var.is_some() || path_mode.is_some() || where_clause.is_some() {
-            // Has parenthesized-pattern features but no quantifier: treat as {1,1}
             Ok(Pattern::Quantified {
                 pattern: Box::new(inner),
-                min: 1,
-                max: Some(1),
+                quantifier: None,
                 subpath_var,
                 path_mode,
                 where_clause,
@@ -2420,6 +2393,7 @@ impl<'a> Parser<'a> {
         let variable = if self.is_identifier() && !is_starts_labels {
             let name = self.get_identifier_name();
             self.advance();
+            self.float_words.bind(&name);
             Some(name)
         } else if self.is_reserved_word_name() {
             return Err(self.not_a_name_error("node variable"));
@@ -2638,6 +2612,7 @@ impl<'a> Parser<'a> {
                             ) {
                                 let name = self.get_identifier_name();
                                 self.advance();
+                                self.float_words.bind(&name);
                                 Some(name)
                             } else {
                                 None
@@ -2713,6 +2688,7 @@ impl<'a> Parser<'a> {
                             ) {
                                 let name = self.get_identifier_name();
                                 self.advance();
+                                self.float_words.bind(&name);
                                 Some(name)
                             } else {
                                 None
@@ -2818,6 +2794,7 @@ impl<'a> Parser<'a> {
                             ) {
                                 let name = self.get_identifier_name();
                                 self.advance();
+                                self.float_words.bind(&name);
                                 Some(name)
                             } else {
                                 None
@@ -3219,15 +3196,11 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let mut items = Vec::new();
-        if !is_wildcard {
-            items.push(self.parse_return_item()?);
-
-            while self.current.kind == TokenKind::Comma {
-                self.advance();
-                items.push(self.parse_return_item()?);
-            }
-        }
+        let items = if is_wildcard {
+            Vec::new()
+        } else {
+            self.parse_return_items()?
+        };
 
         // Parse optional GROUP BY
         let group_by = if self.current.kind == TokenKind::Group {
@@ -3441,12 +3414,7 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let mut items = Vec::new();
-        items.push(self.parse_return_item()?);
-        while self.current.kind == TokenKind::Comma {
-            self.advance();
-            items.push(self.parse_return_item()?);
-        }
+        let items = self.parse_return_items()?;
 
         // Parse optional GROUP BY
         let group_by = if self.current.kind == TokenKind::Group {
@@ -3495,6 +3463,19 @@ impl<'a> Parser<'a> {
             is_finish: false,
             span: None,
         })
+    }
+
+    fn parse_return_items(&mut self) -> Result<Vec<ReturnItem>> {
+        let mut items = vec![self.parse_return_item()?];
+        while self.current.kind == TokenKind::Comma {
+            self.advance();
+            items.push(self.parse_return_item()?);
+        }
+        // An alias is no name for the items beside it.
+        for alias in items.iter().filter_map(|item| item.alias.as_deref()) {
+            self.float_words.bind(alias);
+        }
+        Ok(items)
     }
 
     fn parse_return_item(&mut self) -> Result<ReturnItem> {
@@ -3612,6 +3593,8 @@ impl<'a> Parser<'a> {
         self.advance(); // consume variable
         self.expect(TokenKind::In)?;
         let list_expr = self.parse_expression()?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&variable);
 
         // Optional WHERE filter
         let filter_expr = if self.current.kind == TokenKind::Where {
@@ -3631,6 +3614,7 @@ impl<'a> Parser<'a> {
         };
 
         self.expect(TokenKind::RBracket)?;
+        self.float_words.leave(scope);
         Ok(Expression::ListComprehension {
             variable,
             list_expr: Box::new(list_expr),
@@ -3652,7 +3636,10 @@ impl<'a> Parser<'a> {
         let list_expr = self.parse_expression()?;
         // WHERE is required for list predicates
         self.expect(TokenKind::Where)?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&variable);
         let predicate = self.parse_expression()?;
+        self.float_words.leave(scope);
         self.expect(TokenKind::RParen)?;
         Ok(Expression::ListPredicate {
             kind,
@@ -3682,7 +3669,11 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::In)?;
         let list = self.parse_expression()?;
         self.expect(TokenKind::Pipe)?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&accumulator);
+        self.float_words.bind(&variable);
         let expression = self.parse_expression()?;
+        self.float_words.leave(scope);
         self.expect(TokenKind::RParen)?;
         Ok(Expression::Reduce {
             accumulator,
@@ -4390,6 +4381,7 @@ impl<'a> Parser<'a> {
 
     /// Parses the bindings and the body of `LET ... IN ... END`, after `LET`.
     fn parse_let_in_expression(&mut self) -> Result<Expression> {
+        let scope = self.float_words.enter();
         let mut bindings = Vec::new();
         loop {
             if !self.is_identifier() {
@@ -4402,6 +4394,7 @@ impl<'a> Parser<'a> {
             // comparison-level operator) so the LET's own IN keyword
             // is not consumed by the binding expression.
             let expr = self.parse_additive_expression()?;
+            self.float_words.bind(&var);
             bindings.push((var, expr));
             if self.current.kind != TokenKind::Comma {
                 break;
@@ -4415,6 +4408,7 @@ impl<'a> Parser<'a> {
         self.advance(); // consume IN
         let body = self.parse_expression()?;
         self.expect(TokenKind::End)?;
+        self.float_words.leave(scope);
         Ok(Expression::LetIn {
             bindings,
             body: Box::new(body),
@@ -4596,16 +4590,13 @@ impl<'a> Parser<'a> {
             _ if self.is_identifier() => {
                 let name = self.get_identifier_name();
 
-                // IEEE 754 special float literals (only when not a function call)
-                if name.eq_ignore_ascii_case("NaN") && self.peek_kind() != TokenKind::LParen {
-                    self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::NAN)));
-                }
-                if (name.eq_ignore_ascii_case("Inf") || name.eq_ignore_ascii_case("Infinity"))
+                // `inf`, `infinity` and `nan`: numbers, unless a variable has
+                // the name or a call follows
+                if let Some(number) = self.float_words.read(&name)
                     && self.peek_kind() != TokenKind::LParen
                 {
                     self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::INFINITY)));
+                    return Ok(Expression::Literal(Literal::Float(number)));
                 }
 
                 // SESSION_USER: ISO GQL system value expression
@@ -5172,6 +5163,7 @@ impl<'a> Parser<'a> {
     /// Parses the inner query of an EXISTS subquery.
     /// Handles: EXISTS { MATCH (n)-[:REL]->() [WHERE ...] }
     fn parse_exists_inner_query(&mut self) -> Result<QueryStatement> {
+        let scope = self.float_words.enter();
         let mut match_clauses = Vec::new();
 
         // Parse MATCH clauses
@@ -5211,6 +5203,7 @@ impl<'a> Parser<'a> {
         };
 
         // EXISTS doesn't need RETURN - create empty return clause
+        self.float_words.leave(scope);
         Ok(QueryStatement {
             match_clauses,
             where_clause,
@@ -5241,6 +5234,7 @@ impl<'a> Parser<'a> {
     /// Parses the inner query of a VALUE subquery.
     /// Handles: VALUE { MATCH ... [WHERE ...] RETURN expr }
     fn parse_value_subquery_inner(&mut self) -> Result<QueryStatement> {
+        let scope = self.float_words.enter();
         let mut match_clauses = Vec::new();
 
         // Parse MATCH clauses
@@ -5266,6 +5260,7 @@ impl<'a> Parser<'a> {
             return Err(self.error("VALUE subquery requires a RETURN clause"));
         };
 
+        self.float_words.leave(scope);
         Ok(QueryStatement {
             match_clauses,
             where_clause,
@@ -11368,14 +11363,12 @@ mod tests {
         if let Statement::Query(q) = result.unwrap() {
             let pat = &q.match_clauses[0].patterns[0].pattern;
             if let Pattern::Quantified {
-                min,
-                max,
+                quantifier,
                 path_mode,
                 ..
             } = pat
             {
-                assert_eq!(*min, 2);
-                assert_eq!(*max, Some(5));
+                assert_eq!(*quantifier, Some((2, Some(5))));
                 assert_eq!(*path_mode, Some(PathMode::Trail));
             } else {
                 panic!("Expected Quantified pattern, got {pat:?}");
@@ -11399,14 +11392,12 @@ mod tests {
         if let Statement::Query(q) = result.unwrap() {
             let pat = &q.match_clauses[0].patterns[0].pattern;
             if let Pattern::Quantified {
-                min,
-                max,
+                quantifier,
                 where_clause,
                 ..
             } = pat
             {
-                assert_eq!(*min, 1);
-                assert_eq!(*max, Some(3));
+                assert_eq!(*quantifier, Some((1, Some(3))));
                 assert!(where_clause.is_some(), "WHERE clause should be present");
             } else {
                 panic!("Expected Quantified pattern, got {pat:?}");
@@ -11431,16 +11422,14 @@ mod tests {
         if let Statement::Query(q) = result.unwrap() {
             let pat = &q.match_clauses[0].patterns[0].pattern;
             if let Pattern::Quantified {
-                min,
-                max,
+                quantifier,
                 path_mode,
                 where_clause,
                 subpath_var,
                 ..
             } = pat
             {
-                assert_eq!(*min, 2);
-                assert_eq!(*max, Some(4));
+                assert_eq!(*quantifier, Some((2, Some(4))));
                 assert_eq!(*path_mode, Some(PathMode::Acyclic));
                 assert!(where_clause.is_some());
                 assert!(subpath_var.is_none());

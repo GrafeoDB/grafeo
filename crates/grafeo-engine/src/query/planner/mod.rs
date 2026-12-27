@@ -117,7 +117,8 @@ pub fn convert_unary_op(op: UnaryOp) -> Result<UnaryFilterOp> {
     }
 }
 
-/// Converts a logical aggregate function to a physical aggregate function.
+/// Converts a logical aggregate function to a physical aggregate function. The discrete
+/// percentile is SQL's; an LPG plan takes GQL's for GQL (`Planner::aggregate_function`).
 pub fn convert_aggregate_function(func: LogicalAggregateFunction) -> PhysicalAggregateFunction {
     match func {
         LogicalAggregateFunction::Count => PhysicalAggregateFunction::Count,

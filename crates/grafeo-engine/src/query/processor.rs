@@ -63,12 +63,9 @@ impl QueryLanguage {
     pub const fn equal_across_kinds(
         &self,
     ) -> grafeo_core::execution::operators::value_utils::EqualAcrossKinds {
-        use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
-        #[cfg(feature = "sql-pgq")]
-        if matches!(self, Self::SqlPgq) {
-            return EqualAcrossKinds::Raises;
-        }
-        EqualAcrossKinds::False
+        grafeo_core::execution::operators::value_utils::EqualAcrossKinds::of(
+            self.statement_language(),
+        )
     }
 
     /// The statement language whose value rules a statement in this language follows.
@@ -430,6 +427,7 @@ impl QueryProcessor {
             return Ok(explain_result(
                 &plan,
                 crate::query::optimizer::PlannerRules::all(),
+                language.statement_language(),
             ));
         }
 
@@ -686,7 +684,7 @@ impl QueryProcessor {
         substitute_with_defaults(&mut logical_plan, params)?;
 
         // 3. Semantic validation
-        let mut binder = Binder::new();
+        let mut binder = Binder::for_rdf_plan();
         let _binding_context = binder.bind(&logical_plan)?;
 
         // 3. Optimize the plan (use RDF statistics for cost-based optimization)
@@ -1131,12 +1129,13 @@ fn value_join_hint(
     })
 }
 
-/// Builds a `QueryResult` containing the EXPLAIN plan tree text.
+/// Builds a `QueryResult` containing the EXPLAIN plan tree text of a statement in `language`.
 pub(crate) fn explain_result(
     plan: &LogicalPlan,
     rules: crate::query::optimizer::PlannerRules,
+    language: grafeo_common::types::StatementLanguage,
 ) -> QueryResult {
-    let tree_text = plan.root.explain_tree_with(rules);
+    let tree_text = plan.root.explain_tree_with(rules, language);
     QueryResult {
         columns: vec!["plan".to_string()],
         column_types: vec![grafeo_common::types::LogicalType::String],

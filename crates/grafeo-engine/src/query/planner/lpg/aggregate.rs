@@ -1,6 +1,8 @@
 //! Aggregate and factorized aggregate planning.
 
-use grafeo_core::execution::operators::MAX_COUNTED_DIFFERENT_HOPS;
+use grafeo_core::execution::operators::{
+    AggregateFunction as PhysicalAggregateFunction, MAX_COUNTED_DIFFERENT_HOPS,
+};
 
 use super::{
     AggregateOp, Arc, Direction, EntityValue, Error, ExpandDirection, ExpandOp, ExpandStep,
@@ -179,6 +181,20 @@ impl super::Planner {
                 self.aggregate_over(agg, input_op, input_columns)
             }
         }
+    }
+
+    /// The physical form of `function`: the discrete percentile has a rule of its own in GQL,
+    /// and a float as its result.
+    pub(super) fn aggregate_function(
+        &self,
+        function: LogicalAggregateFunction,
+    ) -> PhysicalAggregateFunction {
+        if function == LogicalAggregateFunction::PercentileDisc
+            && self.session_context.language == StatementLanguage::Gql
+        {
+            return PhysicalAggregateFunction::GqlPercentileDisc;
+        }
+        convert_aggregate_function(function)
     }
 
     /// The percentile of a `PERCENTILE_DISC` or `PERCENTILE_CONT`, evaluated
@@ -646,6 +662,21 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
 
+        // `SUM(a.age)` and `GROUP BY a.age` over the `COLUMNS (a.age AS years)` of
+        // SQL/PGQ read that column, unless a column is called `a`
+        if let LogicalOperator::Return(ret) = agg.input.as_ref() {
+            super::project::register_return_properties(
+                &agg.input,
+                &mut variable_columns,
+                |_, variable, _| {
+                    ret.items.iter().any(|item| match &item.alias {
+                        Some(alias) => alias == variable,
+                        None => expression_to_string(&item.expression) == variable,
+                    })
+                },
+            );
+        }
+
         // Collect all extra projections (property access and complex expressions)
         // in a single ordered list so that column index assignment matches the
         // order they are added to the ProjectOperator.
@@ -825,7 +856,7 @@ impl super::Planner {
                     .transpose()?;
 
                 Ok(PhysicalAggregateExpr {
-                    function: convert_aggregate_function(agg_expr.function),
+                    function: self.aggregate_function(agg_expr.function),
                     column,
                     column2,
                     distinct: agg_expr.distinct,
@@ -881,6 +912,12 @@ impl super::Planner {
                 LogicalAggregateFunction::Sum => LogicalType::Any,
                 // A float, or a decimal for decimals and integers.
                 LogicalAggregateFunction::Avg => LogicalType::Any,
+                // One of the numbers read, whatever its type; in GQL a float.
+                LogicalAggregateFunction::PercentileDisc
+                    if self.session_context.language != StatementLanguage::Gql =>
+                {
+                    LogicalType::Any
+                }
                 LogicalAggregateFunction::Min | LogicalAggregateFunction::Max => {
                     // MIN/MAX preserve input type: the result can be any type
                     // (Int64, Float64, String, Date, etc.), so use Any/Generic

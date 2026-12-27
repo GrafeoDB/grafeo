@@ -12,11 +12,12 @@ use crate::query::plan::{
     BinaryOp, CreateElement, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan,
     NodeScanOp, Projection, ReturnItem, ReturnOp, TripleScanOp, UnaryOp,
 };
+use crate::query::planner::lpg::subquery::{names_from_outside, names_given, unbound_names};
 use grafeo_common::types::LogicalType;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use grafeo_common::utils::strings::{find_similar, format_suggestion};
 use indexmap::IndexMap;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Creates a semantic binding error.
 fn binding_error(message: impl Into<String>) -> Error {
@@ -236,6 +237,13 @@ pub struct VariableInfo {
     pub is_edge: bool,
 }
 
+/// A variable an item of a WITH, LET or RETURN gives (see [`Binder::given`]).
+struct GivenVariable {
+    info: VariableInfo,
+    /// Whether its type depends on a parameter's value.
+    typed_by_a_parameter: bool,
+}
+
 /// Context containing all bound variables and their information.
 ///
 /// Uses `IndexMap` to maintain insertion order without a separate `Vec`,
@@ -300,6 +308,15 @@ impl BindingContext {
     }
 }
 
+/// What a name is that a subquery reads and nothing in the statement binds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnknownNames {
+    /// An error: a misspelled name.
+    Refused,
+    /// An unbound variable, as RDF languages have them.
+    Unbound,
+}
+
 /// Semantic binder for query plans.
 ///
 /// The binder walks the logical plan and:
@@ -325,6 +342,16 @@ pub struct Binder {
     /// Whether a pattern's node or edge is one of those variables: a value
     /// that is neither is refused, so the bind depends on it.
     matches_a_parameter: bool,
+    /// What the `EXISTS`, `COUNT` and `VALUE` bodies bound so far read of the
+    /// row around them (see `check_subqueries_read_no_alias`).
+    read_by_subqueries: Vec<String>,
+    /// The names those bodies read that neither they nor the row had there, each with the error for
+    /// one that the statement has nowhere (see `check_unknown_names`).
+    unknown_in_subqueries: Vec<(String, Error)>,
+    /// What such a name is in the plan's language.
+    unknown_names: UnknownNames,
+    /// Whether a WHERE is being checked (see `validate_with_locals`).
+    in_filter: bool,
 }
 
 impl Binder {
@@ -337,6 +364,20 @@ impl Binder {
             projects_a_parameter: false,
             typed_by_a_parameter: HashSet::new(),
             matches_a_parameter: false,
+            read_by_subqueries: Vec::new(),
+            unknown_in_subqueries: Vec::new(),
+            unknown_names: UnknownNames::Refused,
+            in_filter: false,
+        }
+    }
+
+    /// Creates a binder for the plan of an RDF language, which may read a variable in a subquery
+    /// that nothing binds.
+    #[must_use]
+    pub fn for_rdf_plan() -> Self {
+        Self {
+            unknown_names: UnknownNames::Unbound,
+            ..Self::new()
         }
     }
 
@@ -357,6 +398,53 @@ impl Binder {
         if matches!(expression, LogicalExpression::Parameter(_)) {
             self.projects_a_parameter = true;
         }
+    }
+
+    /// The variable `alias` that a WITH, LET or RETURN item gives `expression`, as the clause's
+    /// input types it. The clause's other items do not see it, so [`give`](Self::give) adds it
+    /// when they are all checked (#859: `RETURN 1 AS a, a + 1 AS b` gave null for `b`).
+    fn given(&self, alias: &str, expression: &LogicalExpression) -> GivenVariable {
+        let (is_node, is_edge) = self.infer_entity_status(expression);
+        GivenVariable {
+            info: VariableInfo {
+                name: alias.to_string(),
+                data_type: self.infer_expression_type(expression),
+                is_node,
+                is_edge,
+            },
+            typed_by_a_parameter: self.is_typed_by_a_parameter(expression),
+        }
+    }
+
+    /// Refuses an alias of `given` that a subquery of the clause's items reads, whose names are the
+    /// ones after `start` in `read_by_subqueries`, unless the clause's input has that name.
+    fn check_subqueries_read_no_alias(
+        &mut self,
+        given: &[GivenVariable],
+        start: usize,
+    ) -> Result<()> {
+        let read: HashSet<String> = self.read_by_subqueries.drain(start..).collect();
+        match given
+            .iter()
+            .map(|variable| &variable.info.name)
+            .find(|name| read.contains(*name) && !self.context.contains(name))
+        {
+            Some(name) => Err(undefined_variable_error(
+                name,
+                &self.context,
+                " in subquery",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Adds a variable an item gives to the scope (see [`given`](Self::given)).
+    fn give(&mut self, given: GivenVariable) {
+        if given.typed_by_a_parameter {
+            self.typed_by_a_parameter.insert(given.info.name.clone());
+        }
+        self.context
+            .add_variable(given.info.name.clone(), given.info);
     }
 
     /// Notes that `variable` holds `expression`, or an item of it.
@@ -385,8 +473,44 @@ impl Binder {
     ///
     /// Returns an error if semantic validation fails.
     pub fn bind(&mut self, plan: &LogicalPlan) -> Result<BindingContext> {
+        self.unknown_in_subqueries.clear();
         self.bind_operator(&plan.root)?;
+        self.check_unknown_names(&plan.root)?;
         Ok(self.context.clone())
+    }
+
+    /// Refuses the first name that the body of an `EXISTS`, `COUNT` or `VALUE` reads and no part of
+    /// the statement gives a variable: a misspelled one, which would be null. One given elsewhere,
+    /// out of the body's scope, is let through.
+    fn check_unknown_names(&mut self, plan: &LogicalOperator) -> Result<()> {
+        let unknown = std::mem::take(&mut self.unknown_in_subqueries);
+        let mut given = HashSet::new();
+        if unknown.is_empty() || !names_given(plan, &mut given) {
+            return Ok(());
+        }
+        match unknown.into_iter().find(|(name, _)| !given.contains(name)) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Notes the names of `outside`, which `body` reads of the row around it, and of the subqueries
+    /// in `body` that nothing binds there. Not those the translators make: they start with `_` or
+    /// are no plain word.
+    fn note_unknown_names(&mut self, body: &LogicalOperator, outside: &HashSet<String>) {
+        if self.unknown_names == UnknownNames::Unbound {
+            return;
+        }
+        let mut names = BTreeSet::new();
+        unbound_names(body, outside, &HashSet::new(), &mut names);
+        for name in names {
+            let is_a_word = name.starts_with(char::is_alphabetic)
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+            if is_a_word && !self.context.contains(&name) {
+                let error = undefined_variable_error(&name, &self.context, " in subquery");
+                self.unknown_in_subqueries.push((name, error));
+            }
+        }
     }
 
     /// A WITH names each column once: two items with the same output name
@@ -417,51 +541,17 @@ impl Binder {
             LogicalOperator::Return(ret) => self.bind_return(ret),
             LogicalOperator::Project(project) => {
                 self.bind_operator(&project.input)?;
-                // A projection that does not pass its input through (a WITH)
-                // ends the scope of what it leaves out: its rows hold only
-                // the projected columns.
-                let mut projected = (!project.pass_through_input).then(BindingContext::new);
-                if projected.is_some() {
+                if !project.pass_through_input {
                     Self::check_unique_projection_names(&project.projections)?;
                 }
+                let subqueries = self.read_by_subqueries.len();
+                let mut given = Vec::with_capacity(project.projections.len());
                 for projection in &project.projections {
                     self.note_projected(&projection.expression);
                     self.validate_expression(&projection.expression)?;
-                    // Add the projection alias to the context (for WITH clause support)
-                    if let Some(ref alias) = projection.alias {
-                        self.note_typed(alias, &projection.expression);
-                        // Determine the type from the expression
-                        let data_type = self.infer_expression_type(&projection.expression);
-                        // A pattern's path variable (`p = (a)-->()-->(b)`),
-                        // which a projection inside the MATCH binds, with the
-                        // columns of the path. A LET gives the name alone, and
-                        // may give one the row has.
-                        if project.pass_through_input
-                            && data_type == LogicalType::Path
-                            && project.projections.iter().any(|other| {
-                                (other.alias.as_deref())
-                                    .and_then(|name| name.strip_prefix("_path_nodes_"))
-                                    == Some(alias)
-                            })
-                        {
-                            self.bind_element(alias, Element::Path)?;
-                            continue;
-                        }
-                        // Propagate node/edge status when projecting a variable
-                        // or a Case that selects between node variables (used
-                        // by optional() and union() translations).
-                        let (is_node, is_edge) = self.infer_entity_status(&projection.expression);
-                        let info = VariableInfo {
-                            name: alias.clone(),
-                            data_type,
-                            is_node,
-                            is_edge,
-                        };
-                        if let Some(projected) = &mut projected {
-                            projected.add_variable(alias.clone(), info.clone());
-                        }
-                        self.context.add_variable(alias.clone(), info);
-                    } else if let Some(projected) = &mut projected {
+                    if let Some(alias) = &projection.alias {
+                        given.push(self.given(alias, &projection.expression));
+                    } else if !project.pass_through_input {
                         // An unaliased variable passes on as itself; any
                         // other unaliased item is a column named after its
                         // expression (`a.name`), which does not keep `a`.
@@ -469,16 +559,42 @@ impl Binder {
                             &projection.expression,
                         );
                         let info = self.context.get(&name).cloned().unwrap_or(VariableInfo {
-                            name: name.clone(),
+                            name,
                             data_type: LogicalType::Any,
                             is_node: false,
                             is_edge: false,
                         });
-                        projected.add_variable(name, info);
+                        given.push(GivenVariable {
+                            info,
+                            typed_by_a_parameter: false,
+                        });
                     }
                 }
-                if let Some(projected) = projected {
-                    self.context = projected;
+                self.check_subqueries_read_no_alias(&given, subqueries)?;
+                // A projection that does not pass its input through (a WITH)
+                // ends the scope of what it leaves out: its rows hold only
+                // the projected columns.
+                if !project.pass_through_input {
+                    self.context = BindingContext::new();
+                }
+                for variable in given {
+                    // A pattern's path variable (`p = (a)-->()-->(b)`),
+                    // which a projection inside the MATCH binds, with the
+                    // columns of the path. A LET gives the name alone, and
+                    // may give one the row has.
+                    let name = &variable.info.name;
+                    if project.pass_through_input
+                        && variable.info.data_type == LogicalType::Path
+                        && project.projections.iter().any(|other| {
+                            (other.alias.as_deref())
+                                .and_then(|other| other.strip_prefix("_path_nodes_"))
+                                == Some(name)
+                        })
+                    {
+                        self.bind_element(name, Element::Path)?;
+                    } else {
+                        self.give(variable);
+                    }
                 }
                 Ok(())
             }
@@ -1462,7 +1578,9 @@ impl Binder {
         self.bind_operator(&filter.input)?;
 
         // Validate the predicate expression
+        let outer = std::mem::replace(&mut self.in_filter, true);
         self.validate_expression(&filter.predicate)?;
+        self.in_filter = outer;
 
         // A node, an edge or a path is no truth value (`WHERE (n)`, `WHERE NOT n`)
         if let Some((name, kind)) = element_as_condition(&filter.predicate, &self.context) {
@@ -1480,27 +1598,21 @@ impl Binder {
         // First bind the input
         self.bind_operator(&ret.input)?;
 
-        // Validate all return expressions and register aliases
-        // (aliases must be visible to parent Sort for ORDER BY resolution)
+        let subqueries = self.read_by_subqueries.len();
+        let mut given = Vec::with_capacity(ret.items.len());
         for item in &ret.items {
             self.note_projected(&item.expression);
             self.validate_return_item(item)?;
-            if let Some(ref alias) = item.alias {
-                self.note_typed(alias, &item.expression);
-                let data_type = self.infer_expression_type(&item.expression);
-                // A node or edge returned under an alias stays one, for a
-                // subquery's caller (see the `Apply` arm of `bind_operator`).
-                let (is_node, is_edge) = self.infer_entity_status(&item.expression);
-                self.context.add_variable(
-                    alias.clone(),
-                    VariableInfo {
-                        name: alias.clone(),
-                        data_type,
-                        is_node,
-                        is_edge,
-                    },
-                );
+            // A node or edge returned under an alias stays one, for a
+            // subquery's caller (see the `Apply` arm of `bind_operator`).
+            if let Some(alias) = &item.alias {
+                given.push(self.given(alias, &item.expression));
             }
+        }
+        self.check_subqueries_read_no_alias(&given, subqueries)?;
+        // The aliases are visible to the ORDER BY above, beside the input
+        for variable in given {
+            self.give(variable);
         }
 
         Ok(())
@@ -1608,26 +1720,36 @@ impl Binder {
                 }
                 Ok(())
             }
-            LogicalExpression::ListComprehension { list_expr, .. } => {
-                // Validate the list expression against the outer context.
-                // The filter and map expressions use the iteration variable
-                // which is locally scoped, so we skip validating them here.
+            LogicalExpression::ListComprehension {
+                variable,
+                list_expr,
+                filter_expr,
+                map_expr,
+            } => {
                 self.validate_expression(list_expr)?;
-                Ok(())
+                let body = filter_expr
+                    .as_deref()
+                    .into_iter()
+                    .chain([map_expr.as_ref()]);
+                self.validate_with_locals([variable], body)
             }
-            LogicalExpression::ListPredicate { list_expr, .. } => {
-                // Validate the list expression against the outer context.
-                // The predicate uses the iteration variable which is locally
-                // scoped, so we skip validating it against the outer context.
+            LogicalExpression::ListPredicate {
+                variable,
+                list_expr,
+                predicate,
+                ..
+            } => {
                 self.validate_expression(list_expr)?;
-                Ok(())
+                self.validate_with_locals([variable], [predicate.as_ref()])
             }
             LogicalExpression::ExistsSubquery(subquery)
             | LogicalExpression::CountSubquery(subquery)
             | LogicalExpression::ValueSubquery(subquery) => {
-                // Subqueries have their own binding context
-                // For now, just validate the structure exists
-                let _ = subquery; // Would need recursive binding
+                // The body is not bound: only a name of it that is an alias of
+                // the clause around it, or unknown to the statement, is refused
+                let outside = names_from_outside(subquery);
+                self.note_unknown_names(subquery, &outside);
+                self.read_by_subqueries.extend(outside);
                 Ok(())
             }
             LogicalExpression::PatternComprehension {
@@ -1663,42 +1785,50 @@ impl Binder {
             } => {
                 self.validate_expression(initial)?;
                 self.validate_expression(list)?;
-                // accumulator and variable are locally scoped: inject them
-                // into context, validate body, then remove
-                let had_acc = self.context.contains(accumulator);
-                let had_var = self.context.contains(variable);
-                if !had_acc {
-                    self.context.add_variable(
-                        accumulator.clone(),
-                        VariableInfo {
-                            name: accumulator.clone(),
-                            data_type: LogicalType::Any,
-                            is_node: false,
-                            is_edge: false,
-                        },
-                    );
-                }
-                if !had_var {
-                    self.context.add_variable(
-                        variable.clone(),
-                        VariableInfo {
-                            name: variable.clone(),
-                            data_type: LogicalType::Any,
-                            is_node: false,
-                            is_edge: false,
-                        },
-                    );
-                }
-                self.validate_expression(expression)?;
-                if !had_acc {
-                    self.context.remove_variable(accumulator);
-                }
-                if !had_var {
-                    self.context.remove_variable(variable);
-                }
-                Ok(())
+                self.validate_with_locals([accumulator, variable], [expression.as_ref()])
             }
         }
+    }
+
+    /// Validates `expressions`, which read the variables `locals` of their list expression
+    /// beside, and before, the ones in scope. Those of a WHERE are not checked: GQL's after a
+    /// WITH may read what the WITH leaves out, when the filter moves below it
+    /// (`WITH p.name AS n WHERE any(x IN [40] WHERE p.age > x)`).
+    fn validate_with_locals<'e, const N: usize>(
+        &mut self,
+        locals: [&String; N],
+        expressions: impl IntoIterator<Item = &'e LogicalExpression>,
+    ) -> Result<()> {
+        if self.in_filter {
+            return Ok(());
+        }
+        let hidden = locals.map(|name| self.context.get(name).cloned());
+        for name in locals {
+            self.context.add_variable(
+                name.clone(),
+                VariableInfo {
+                    name: name.clone(),
+                    data_type: LogicalType::Any,
+                    is_node: false,
+                    is_edge: false,
+                },
+            );
+        }
+        let subqueries = self.read_by_subqueries.len();
+        for expression in expressions {
+            self.validate_expression(expression)?;
+        }
+        // A subquery in the body reads a local before an alias of that name
+        let read = self.read_by_subqueries.split_off(subqueries);
+        self.read_by_subqueries
+            .extend(read.into_iter().filter(|name| !locals.contains(&name)));
+        for (name, hidden) in locals.into_iter().zip(hidden) {
+            match hidden {
+                Some(info) => self.context.add_variable(name.clone(), info),
+                None => self.context.remove_variable(name),
+            }
+        }
+        Ok(())
     }
 
     /// Infers the type of an expression for use in WITH clause aliasing.
@@ -1909,12 +2039,17 @@ impl Binder {
             self.validate_expression(expr)?;
         }
 
-        // Validate aggregate expressions
+        // Validate aggregate expressions, then add the aliases: no aggregate
+        // reads another's (`count(*) AS c, sum(c) AS s`)
         for agg_expr in &agg.aggregates {
-            if let Some(ref expr) = agg_expr.expression {
+            for expr in [&agg_expr.expression, &agg_expr.expression2]
+                .into_iter()
+                .flatten()
+            {
                 self.validate_expression(expr)?;
             }
-            // Add the alias as a new variable if present
+        }
+        for agg_expr in &agg.aggregates {
             if let Some(ref alias) = agg_expr.alias {
                 self.context.add_variable(
                     alias.clone(),

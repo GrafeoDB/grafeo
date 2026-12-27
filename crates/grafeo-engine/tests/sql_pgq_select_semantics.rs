@@ -365,3 +365,270 @@ fn limit_counts_distinct_rows_of_walks_that_reach_a_node_twice() {
         ]
     );
 }
+
+// ORDER BY of a property in a grouping query
+
+/// Above the groups there is no `a` of the pattern: an ORDER BY that repeats
+/// the property of a grouped column (`a.name` of `COLUMNS (a.name AS who)`)
+/// reads that column. It did only for a column named `a_name`.
+#[test]
+fn a_grouping_query_sorts_by_the_property_of_a_grouped_column() {
+    let db = cities();
+    let names = |names: &[&str]| -> Vec<Vec<Value>> {
+        names
+            .iter()
+            .map(|name| vec![text(name), Value::Int64(1)])
+            .collect()
+    };
+    let descending = names(&["Vincent", "Mia", "Gus", "Alix"]);
+    for column in ["a_name", "who"] {
+        for (select, group_by) in [
+            (
+                format!("{column}, COUNT(*) AS n"),
+                format!("GROUP BY {column}"),
+            ),
+            (
+                format!("t.{column}, COUNT(*) AS n"),
+                format!("GROUP BY t.{column}"),
+            ),
+            // The SELECT gives it another name, or groups by what it returns
+            (
+                format!("{column} AS x, COUNT(*) AS n"),
+                format!("GROUP BY {column}"),
+            ),
+            (format!("{column}, COUNT(*) AS n"), String::new()),
+        ] {
+            let query = format!(
+                "SELECT {select} FROM GRAPH_TABLE (MATCH (a:Person) \
+                 COLUMNS (a.name AS {column}, a.city AS city)) AS t {group_by} \
+                 ORDER BY a.name DESC"
+            );
+            assert_eq!(rows(&db, &query), descending, "{query}");
+            let first = format!("{query} LIMIT 1");
+            assert_eq!(rows(&db, &first), descending[..1], "{first}");
+        }
+        // The pattern's variable is a column too, grouped or not
+        let query = format!(
+            "SELECT {column}, COUNT(*) AS n FROM GRAPH_TABLE (MATCH (a:Person) \
+             COLUMNS (a AS a, a.name AS {column})) AS t GROUP BY {column} ORDER BY a.name DESC"
+        );
+        assert_eq!(rows(&db, &query), descending, "{query}");
+        // The column itself, which the SELECT gives another name
+        let query = format!(
+            "SELECT {column} AS x, COUNT(*) AS n FROM GRAPH_TABLE (MATCH (a:Person) \
+             COLUMNS (a.name AS {column})) AS t GROUP BY {column} ORDER BY {column} DESC"
+        );
+        assert_eq!(rows(&db, &query), descending, "{query}");
+    }
+    // The SELECT swaps the names: `a.name` is what it calls `city`, and so is `city`
+    for key in ["a.name", "city"] {
+        let query = format!(
+            "SELECT who AS city, city AS who FROM GRAPH_TABLE (MATCH (a:Person) \
+             COLUMNS (a.name AS who, a.city AS city)) AS t GROUP BY who, city ORDER BY {key} DESC"
+        );
+        let expected = [
+            ["Vincent", "Berlin"],
+            ["Mia", "Paris"],
+            ["Gus", "Berlin"],
+            ["Alix", "Amsterdam"],
+        ];
+        assert_eq!(
+            rows(&db, &query),
+            expected.map(|row| row.map(text)),
+            "{query}"
+        );
+    }
+}
+
+/// A group key and an aggregate may repeat the property of a column too, whatever the
+/// column is called: `MIN(a.name)` over `COLUMNS (a.name AS who)` reads `who`. The headings
+/// are the text of the query.
+#[test]
+fn a_grouping_query_reads_the_property_of_a_column() {
+    let db = cities();
+    let counted = |names: [&str; 4]| -> Vec<Vec<Value>> {
+        let row = |name| vec![text(name), Value::Int64(1)];
+        names.map(row).to_vec()
+    };
+    let descending = counted(["Vincent", "Mia", "Gus", "Alix"]);
+    let ascending = counted(["Alix", "Gus", "Mia", "Vincent"]);
+    let min_per_city = vec![
+        vec![text("Amsterdam"), text("Alix")],
+        vec![text("Berlin"), text("Gus")],
+        vec![text("Paris"), text("Mia")],
+    ];
+    for columns in [
+        "a.name AS a_name, a.city AS city",
+        "a.name AS who, a.city AS city",
+        "a.city AS a_name, a.name AS who, a.city AS city",
+        "a.name AS first, a.name AS second, a.city AS city",
+        "a AS a, a.name AS who, a.city AS city",
+    ] {
+        for (select, after, headings, expected) in [
+            (
+                "a.name, COUNT(*)",
+                "GROUP BY a.name ORDER BY a.name DESC",
+                &["a.name", "count(*)"][..],
+                descending.clone(),
+            ),
+            (
+                "a.name AS x, COUNT(*) AS n",
+                "GROUP BY a.name ORDER BY a.name DESC",
+                &["x", "n"],
+                descending.clone(),
+            ),
+            (
+                "a.name AS x, COUNT(*) AS n",
+                "ORDER BY x",
+                &["x", "n"],
+                ascending.clone(),
+            ),
+            (
+                "MIN(a.name), MAX(a.name)",
+                "",
+                &["min(a.name)", "max(a.name)"],
+                vec![vec![text("Alix"), text("Vincent")]],
+            ),
+            (
+                "city, MIN(a.name) AS first_name",
+                "GROUP BY city ORDER BY a.city",
+                &["city", "first_name"],
+                min_per_city.clone(),
+            ),
+            (
+                "COUNT(DISTINCT a.city) AS n",
+                "",
+                &["n"],
+                vec![vec![Value::Int64(3)]],
+            ),
+        ] {
+            let query = format!(
+                "SELECT {select} FROM GRAPH_TABLE (MATCH (a:Person) COLUMNS ({columns})) AS t {after}"
+            );
+            let result = db
+                .session()
+                .execute_sql(&query)
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert_eq!(result.columns, headings, "{query}");
+            assert_eq!(result.rows(), expected, "{query}");
+        }
+    }
+}
+
+/// A column that has the name of the pattern's variable is what the name means.
+#[test]
+fn a_grouping_query_reads_no_property_of_a_variable_a_column_hides() {
+    let db = friends();
+    let names = |start: &str| {
+        let query = format!(
+            "SELECT DISTINCT x.name AS name FROM GRAPH_TABLE (MATCH {start} COLUMNS (x AS x, x.name AS name))"
+        );
+        sorted_names(&db, &query)
+    };
+    let befriended = names("(a:Person)-[:KNOWS]->(x:Person)");
+    assert_ne!(befriended, names("(x:Person)-[:KNOWS]->(b:Person)"));
+    let query = "SELECT a.name AS x, COUNT(*) AS n FROM GRAPH_TABLE (\
+                 MATCH (a:Person)-[:KNOWS]->(b:Person) COLUMNS (b AS a, a.name AS a_name)) AS t \
+                 GROUP BY a.name";
+    assert_eq!(sorted_names(&db, query), befriended);
+}
+
+/// The one row of a query without groups needs no order.
+#[test]
+fn a_query_that_aggregates_all_rows_takes_an_order_by_of_a_property() {
+    let db = cities();
+    for name in ["a_name", "n"] {
+        for (aggregate, expected) in [
+            ("COUNT(*)", Value::Int64(4)),
+            ("MIN(who)", text("Alix")),
+            ("MIN(a.name)", text("Alix")),
+        ] {
+            for after in ["ORDER BY a.name", "ORDER BY a.city DESC, a.name LIMIT 1"] {
+                let query = format!(
+                    "SELECT {aggregate} AS {name} FROM GRAPH_TABLE (MATCH (a:Person) \
+                     COLUMNS (a.name AS who)) AS t {after}"
+                );
+                assert_eq!(rows(&db, &query), [vec![expected.clone()]], "{query}");
+            }
+        }
+    }
+    let unknown = "SELECT COUNT(*) AS n FROM GRAPH_TABLE (MATCH (a:Person) \
+                   COLUMNS (a.name AS who)) AS t ORDER BY b.name";
+    let error = db.session().execute_sql(unknown).unwrap_err().to_string();
+    assert!(error.contains("'b'"), "{error}");
+}
+
+/// Without groups the ORDER BY reads the pattern, whatever the columns are called.
+#[test]
+fn a_query_without_groups_sorts_by_a_property_beside_a_column_of_its_flat_name() {
+    let db = cities();
+    for distinct in ["", "DISTINCT "] {
+        for column in ["a_name", "who"] {
+            let query = format!(
+                "SELECT {distinct}{column} FROM GRAPH_TABLE (MATCH (a:Person) \
+                 COLUMNS (a.city AS {column}, a.name AS name)) AS t ORDER BY a.name DESC"
+            );
+            let sorted: Vec<Value> = rows(&db, &query)
+                .into_iter()
+                .map(|row| row[0].clone())
+                .collect();
+            let expected = if distinct.is_empty() {
+                vec![
+                    text("Berlin"),
+                    text("Paris"),
+                    text("Berlin"),
+                    text("Amsterdam"),
+                ]
+            } else {
+                vec![text("Berlin"), text("Paris"), text("Amsterdam")]
+            };
+            assert_eq!(sorted, expected, "{query}");
+        }
+    }
+}
+
+/// A property of no grouped column is an error that names the property. A
+/// column that only has its flat name (`a.city AS a_name`) is another value,
+/// and so is a property of a column that has the variable's name.
+#[test]
+fn a_grouping_query_refuses_to_sort_by_a_property_of_no_grouped_column() {
+    let db = friends();
+    for (columns, group_by, key) in [
+        ("a.name AS a_name, a.city AS city", "city", "a.name"),
+        ("a.city AS a_name", "a_name", "a.name"),
+        ("a.city AS a_name, a.name AS who", "a_name", "a.name"),
+        ("b AS a, a.name AS a_name", "a_name", "a.name"),
+    ] {
+        let query = format!(
+            "SELECT {group_by}, COUNT(*) AS n FROM GRAPH_TABLE (MATCH (a:Person)-[:KNOWS]->(b:Person) \
+             COLUMNS ({columns})) AS t GROUP BY {group_by} ORDER BY {key}"
+        );
+        let error = db.session().execute_sql(&query).unwrap_err().to_string();
+        assert!(
+            error.contains(key) && !error.contains('\0') && !error.contains("a_name"),
+            "{query}: {error}"
+        );
+    }
+    // An aggregate with the flat name is another value too: the rows were in its order
+    let query = "SELECT city, MIN(who) AS a_name FROM GRAPH_TABLE (MATCH (a:Person) \
+                 COLUMNS (a.name AS who, a.city AS city)) AS t GROUP BY city ORDER BY a.name";
+    let error = db.session().execute_sql(query).unwrap_err().to_string();
+    assert!(error.contains("a.name") && !error.contains('\0'), "{error}");
+}
+
+/// A property of a node or an edge that is a column, as a group key and in an
+/// aggregate, beside a column of its flat name.
+#[test]
+fn a_grouping_query_reads_the_property_beside_a_column_of_its_flat_name() {
+    let cities = cities();
+    let query = "SELECT p.city AS x FROM GRAPH_TABLE (MATCH (p:Person) \
+                 COLUMNS (p AS p, p.name AS p_city)) AS t GROUP BY p";
+    assert_eq!(
+        sorted_names(&cities, query),
+        ["Amsterdam", "Berlin", "Berlin", "Paris"]
+    );
+    let friends = friends();
+    let query = "SELECT SUM(k.since) AS total FROM GRAPH_TABLE (\
+                 MATCH (a:Person)-[k:KNOWS]->(b:Person) COLUMNS (k AS k, 1 AS k_since)) AS t";
+    assert_eq!(rows(&friends, query), [vec![Value::Int64(116)]]);
+}

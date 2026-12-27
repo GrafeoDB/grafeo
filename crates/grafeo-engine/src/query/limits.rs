@@ -17,6 +17,8 @@
 //! entries of a property map) is a balanced tree
 //! ([`LogicalExpression::balanced`]).
 
+use std::collections::HashSet;
+
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 
@@ -216,6 +218,40 @@ pub(crate) fn plan_depth(root: &LogicalOperator, cap: usize, count_filters: bool
         }
     }
     deepest
+}
+
+/// Adds the names that `expression` binds inside it: those of its subqueries, also of one inside
+/// another, and the variables of its list expressions.
+pub(crate) fn names_bound_inside(expression: &LogicalExpression, names: &mut HashSet<String>) {
+    let mut pending = vec![Node::Expression(expression)];
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Operator(op) => {
+                pending.extend(op.children().into_iter().map(Node::Operator));
+                operator_expressions(op, &mut |inner| pending.push(Node::Expression(inner)));
+            }
+            Node::Expression(inner) => {
+                match inner {
+                    LogicalExpression::ListComprehension { variable, .. }
+                    | LogicalExpression::ListPredicate { variable, .. } => {
+                        names.insert(variable.clone());
+                    }
+                    LogicalExpression::Reduce {
+                        accumulator,
+                        variable,
+                        ..
+                    } => names.extend([accumulator.clone(), variable.clone()]),
+                    _ => {}
+                }
+                expression_children(inner, &mut |child| {
+                    if let Node::Operator(body) = child {
+                        super::planner::lpg::subquery::bound_names(body, names);
+                    }
+                    pending.push(child);
+                });
+            }
+        }
+    }
 }
 
 /// Calls `visit` with each expression `op` holds itself (not those of its

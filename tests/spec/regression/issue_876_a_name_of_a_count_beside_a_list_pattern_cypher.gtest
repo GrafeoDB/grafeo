@@ -1,0 +1,31 @@
+# A name inside a COUNT is its own, also when a result beside it has the same name (#876).
+# Reported by weeksie in #876.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "A name inside a COUNT beside a list pattern"
+  dataset: empty
+
+tests:
+
+  - name: count_and_a_list_with_its_name
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person {name: 'Alix'}) RETURN COUNT { (a)-[x*1..2]->() } AS n, [(a)-->(b) | b.name] AS x"
+    expect:
+      values: |
+        | n | x |
+        | 1 | ['Gus'] |
+
+  - name: delete_where_that_count_is_zero
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) WITH a, COUNT { (a)-[x*1..2]->() } AS n, [(a)-->(b) | b.name] AS x WHERE n = 0 DETACH DELETE a"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]

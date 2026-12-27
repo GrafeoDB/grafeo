@@ -1,0 +1,67 @@
+# ORDER BY a COUNT subquery with a LIMIT (#868): with a LIMIT the wrong rows were kept, and a DELETE after it removed the wrong edge.
+# Reported by weeksie in #868.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: ORDER BY a COUNT subquery with a LIMIT
+  dataset: empty
+
+tests:
+
+  - name: order_by_a_count_that_is_no_column
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS {since: 1}]->(:Person {name: 'Gus'})-[:LIVES_IN]->(:City), (:Person {name: 'Mia'})-[:KNOWS {since: 2}]->(:Person {name: 'Vincent'})"
+    query: "MATCH ()-[r:KNOWS]->(p) RETURN r.since AS since ORDER BY COUNT { MATCH (p)-->() }"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [1]
+
+  - name: order_by_a_count_that_is_no_column_and_limit
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS {since: 1}]->(:Person {name: 'Gus'})-[:LIVES_IN]->(:City), (:Person {name: 'Mia'})-[:KNOWS {since: 2}]->(:Person {name: 'Vincent'})"
+    query: "MATCH ()-[r:KNOWS]->(p) RETURN r.since AS since ORDER BY COUNT { MATCH (p)-->() } LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+
+  - name: order_by_a_count_that_is_no_column_descending_and_limit
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS {since: 1}]->(:Person {name: 'Gus'})-[:LIVES_IN]->(:City), (:Person {name: 'Mia'})-[:KNOWS {since: 2}]->(:Person {name: 'Vincent'})"
+    query: "MATCH ()-[r:KNOWS]->(p) RETURN r.since AS since ORDER BY COUNT { MATCH (p)-->() } DESC LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+
+  - name: order_by_a_count_of_a_returned_node_and_limit
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS {since: 1}]->(:Person {name: 'Gus'})-[:LIVES_IN]->(:City), (:Person {name: 'Mia'})-[:KNOWS {since: 2}]->(:Person {name: 'Vincent'})"
+    query: "MATCH ()-[r:KNOWS]->(p) RETURN p.name AS name ORDER BY COUNT { MATCH (p)-->() } LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - [Vincent]
+
+  - name: order_by_a_count_as_a_column_and_limit
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS {since: 1}]->(:Person {name: 'Gus'})-[:LIVES_IN]->(:City), (:Person {name: 'Mia'})-[:KNOWS {since: 2}]->(:Person {name: 'Vincent'})"
+    query: "MATCH ()-[r:KNOWS]->(p) WITH r, COUNT { MATCH (p)-->() } AS c RETURN r.since AS since ORDER BY c LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+
+  - name: delete_after_a_sort_by_a_count_and_limit
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS {since: 1}]->(:Person {name: 'Gus'})-[:LIVES_IN]->(:City), (:Person {name: 'Mia'})-[:KNOWS {since: 2}]->(:Person {name: 'Vincent'})"
+      - "MATCH ()-[r:KNOWS]->(p) WITH r ORDER BY COUNT { MATCH (p)-->() } LIMIT 1 DELETE r"
+    query: "MATCH ()-[r:KNOWS]->() RETURN r.since AS since"
+    expect:
+      ordered: true
+      rows:
+        - [1]

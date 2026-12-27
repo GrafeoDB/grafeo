@@ -19,22 +19,7 @@ pub(crate) use always_bound::always_bound;
 
 pub(crate) mod subqueries;
 
-#[cfg(any(
-    feature = "gql",
-    feature = "cypher",
-    feature = "sparql",
-    feature = "sql-pgq",
-    feature = "triple-store",
-    test
-))]
 mod expression_variables;
-#[cfg(any(
-    feature = "gql",
-    feature = "cypher",
-    feature = "sparql",
-    feature = "sql-pgq",
-    feature = "triple-store"
-))]
 pub(crate) use expression_variables::collect_expression_variables;
 
 /// A count expression for SKIP/LIMIT: either a resolved literal or an unresolved parameter.
@@ -1831,10 +1816,7 @@ impl LogicalOperator {
 /// gives their rows once they are all read, which it marks.
 struct ExplainText<'a> {
     text: String,
-    reachability: Vec<(
-        &'a ExpandOp,
-        crate::query::planner::lpg::reachability::ReachabilityMode,
-    )>,
+    reachability: Vec<crate::query::planner::lpg::reachability::ReachabilityExpand<'a>>,
     after_write: Vec<&'a LogicalOperator>,
     rows_first: Vec<&'a LogicalOperator>,
 }
@@ -1849,13 +1831,24 @@ impl fmt::Write for ExplainText<'_> {
 impl LogicalOperator {
     /// Formats this operator tree as a human-readable plan for EXPLAIN output.
     pub fn explain_tree(&self) -> String {
-        self.explain_tree_with(crate::query::optimizer::PlannerRules::all())
+        self.explain_tree_with(
+            crate::query::optimizer::PlannerRules::all(),
+            grafeo_common::types::StatementLanguage::default(),
+        )
     }
 
-    /// [`Self::explain_tree`] of a plan that runs with `rules`.
-    pub(crate) fn explain_tree_with(&self, rules: crate::query::optimizer::PlannerRules) -> String {
+    /// [`Self::explain_tree`] of a statement in `language` that runs with `rules`.
+    pub(crate) fn explain_tree_with(
+        &self,
+        rules: crate::query::optimizer::PlannerRules,
+        language: grafeo_common::types::StatementLanguage,
+    ) -> String {
+        use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
         let reachability = if rules.has(crate::query::optimizer::PlannerRule::Reachability) {
-            crate::query::planner::lpg::reachability::reachability_expands(self)
+            crate::query::planner::lpg::reachability::reachability_expands(
+                self,
+                EqualAcrossKinds::of(language),
+            )
         } else {
             Vec::new()
         };
@@ -1921,8 +1914,8 @@ impl LogicalOperator {
                 let mode = out
                     .reachability
                     .iter()
-                    .find(|(expand, _)| std::ptr::eq(*expand, op))
-                    .map_or(String::new(), |(_, mode)| format!(" {}", mode.marker()));
+                    .find(|found| std::ptr::eq(found.expand, op))
+                    .map_or(String::new(), |found| format!(" {}", found.mode.marker()));
                 let _ = writeln!(
                     out,
                     "{indent}Expand ({from}){dir}[{edge}]{dir}({to}){mode}",

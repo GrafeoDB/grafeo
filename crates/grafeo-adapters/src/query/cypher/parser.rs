@@ -5,6 +5,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::ast::*;
 use super::lexer::{Lexer, Token, TokenKind};
+use crate::query::float_words::FloatWords;
 use crate::query::keywords::unescape_string;
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
@@ -27,6 +28,8 @@ pub struct Parser<'a> {
     /// [`Self::parse_relationship_types`]): where the parser tries a pattern
     /// and backtracks to an expression, it returns that error instead.
     definite_error: bool,
+    /// The variables read so far that are called `inf`, `infinity` or `nan`.
+    float_words: FloatWords,
 }
 
 impl<'a> Parser<'a> {
@@ -52,6 +55,7 @@ impl<'a> Parser<'a> {
             source: query,
             nesting: Nesting::default(),
             definite_error: false,
+            float_words: FloatWords::default(),
         }
     }
 
@@ -202,6 +206,7 @@ impl<'a> Parser<'a> {
 
         while self.current.kind == TokenKind::Union {
             self.parse_union_keyword(&mut union_all)?;
+            self.float_words.leave(0);
             let next_stmt = self.parse_statement()?;
             match next_stmt {
                 Statement::Query(q) => queries.push(q),
@@ -365,11 +370,13 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::LBrace)?;
         self.enter_subquery()?;
+        let outside = self.float_words.enter();
         let query = self.parse_subquery_body()?;
         let mut unions = Vec::new();
         let mut union_all = None;
         while self.current.kind == TokenKind::Union {
             self.parse_union_keyword(&mut union_all)?;
+            self.float_words.leave(outside);
             unions.push(self.parse_subquery_body()?);
         }
         self.exit_subquery();
@@ -472,7 +479,7 @@ impl<'a> Parser<'a> {
 
         // AS variable
         self.expect(TokenKind::As)?;
-        let variable = self.expect_identifier()?;
+        let variable = self.expect_variable()?;
 
         // Optional FIELDTERMINATOR 'char'
         let field_terminator = if self.is_contextual("FIELDTERMINATOR") {
@@ -508,6 +515,8 @@ impl<'a> Parser<'a> {
         let variable = self.expect_identifier()?;
         self.expect(TokenKind::In)?;
         let list = self.parse_expression()?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&variable);
         self.expect(TokenKind::Pipe)?;
         let mut clauses = Vec::new();
         // Parse mutation clauses until closing paren
@@ -536,6 +545,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen)?;
+        self.float_words.leave(scope);
         Ok(ForEachClause {
             variable,
             list,
@@ -629,6 +639,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.float_words
+            .bind(alias.as_deref().unwrap_or(&field_name));
         Ok(YieldItem { field_name, alias })
     }
 
@@ -648,6 +660,7 @@ impl<'a> Parser<'a> {
     /// Parses the inner query of an EXISTS or COUNT subquery: MATCH and
     /// OPTIONAL MATCH clauses and an optional WHERE.
     fn parse_exists_inner_query(&mut self) -> Result<Query> {
+        let scope = self.float_words.enter();
         let mut clauses = Vec::new();
 
         loop {
@@ -676,6 +689,7 @@ impl<'a> Parser<'a> {
             clauses.push(Clause::Where(self.parse_where_clause()?));
         }
 
+        self.float_words.leave(scope);
         Ok(Query {
             clauses,
             span: None,
@@ -768,7 +782,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Unwind)?;
         let expression = self.parse_expression()?;
         self.expect(TokenKind::As)?;
-        let variable = self.expect_identifier()?;
+        let variable = self.expect_variable()?;
 
         Ok(UnwindClause {
             expression,
@@ -986,6 +1000,10 @@ impl<'a> Parser<'a> {
             self.advance();
             items.push(self.parse_projection_item()?);
         }
+        // An alias is no name for the items beside it.
+        for alias in items.iter().filter_map(|item| item.alias.as_deref()) {
+            self.float_words.bind(alias);
+        }
         Ok(items)
     }
 
@@ -1017,7 +1035,7 @@ impl<'a> Parser<'a> {
         // Check for named path: p = (...)
         // Allow contextual keywords to be used as path variable names
         if self.can_be_schema_name() && self.peek_kind() == TokenKind::Eq {
-            let name = self.expect_identifier()?;
+            let name = self.expect_variable()?;
             self.expect(TokenKind::Eq)?;
 
             // Check for path function: shortestPath(...) or allShortestPaths(...)
@@ -1111,7 +1129,7 @@ impl<'a> Parser<'a> {
 
         // Variable can be an identifier or a contextual keyword like 'end'
         let variable = if self.can_be_schema_name() {
-            Some(self.expect_identifier()?)
+            Some(self.expect_variable()?)
         } else {
             None
         };
@@ -1224,7 +1242,7 @@ impl<'a> Parser<'a> {
                     ) || (next == TokenKind::LBrace
                         && self.current.kind != TokenKind::Where);
                     if is_variable {
-                        Some(self.expect_identifier()?)
+                        Some(self.expect_variable()?)
                     } else {
                         None
                     }
@@ -1343,9 +1361,15 @@ impl<'a> Parser<'a> {
 
     fn parse_length_range(&mut self) -> Result<LengthRange> {
         let min = if self.current.kind == TokenKind::Integer {
-            let val = self.current.text.parse().unwrap_or(1);
+            let Some(length) = self.path_length()? else {
+                return Err(self.error(&format!(
+                    "The path length {} is too large: the largest is {}",
+                    self.current.text,
+                    u32::MAX
+                )));
+            };
             self.advance();
-            Some(val)
+            Some(length)
         } else {
             None
         };
@@ -1353,9 +1377,10 @@ impl<'a> Parser<'a> {
         let max = if self.current.kind == TokenKind::DotDot {
             self.advance();
             if self.current.kind == TokenKind::Integer {
-                let val = self.current.text.parse().unwrap_or(u32::MAX);
+                // No path is as long as a bound that is too large, so it is none
+                let length = self.path_length()?;
                 self.advance();
-                Some(val)
+                length
             } else {
                 None // Unbounded
             }
@@ -1364,6 +1389,16 @@ impl<'a> Parser<'a> {
         };
 
         Ok(LengthRange { min, max })
+    }
+
+    /// The path length the current integer token writes, `None` when it is too large.
+    fn path_length(&self) -> Result<Option<u32>> {
+        let (digits, radix) = integer_digits(&self.current.text);
+        match u32::from_str_radix(digits, radix) {
+            Ok(length) => Ok(Some(length)),
+            Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => Ok(None),
+            Err(_) => Err(self.error(&format!("Invalid integer literal: '{}'", self.current.text))),
+        }
     }
 
     fn parse_property_map(&mut self) -> Result<Vec<(String, Expression)>> {
@@ -1831,6 +1866,7 @@ impl<'a> Parser<'a> {
             self.nesting,
         );
         self.definite_error = false;
+        let scope = self.float_words.enter();
         match self.parse_pattern() {
             Ok(pattern @ Pattern::Path(_)) => {
                 return Ok(Expression::PatternPredicate(Box::new(pattern)));
@@ -1839,6 +1875,7 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         (self.lexer, self.current, self.previous, self.nesting) = saved;
+        self.float_words.leave(scope);
 
         self.expect(TokenKind::LParen)?;
         let expr = self.parse_expression()?;
@@ -1862,6 +1899,7 @@ impl<'a> Parser<'a> {
                 self.nesting,
             );
             self.definite_error = false;
+            let scope = self.float_words.enter();
             match self.parse_pattern() {
                 Ok(pattern) => {
                     let where_clause = if self.current.kind == TokenKind::Where {
@@ -1874,6 +1912,7 @@ impl<'a> Parser<'a> {
                         self.advance();
                         let projection = self.parse_expression()?;
                         self.expect(TokenKind::RBracket)?;
+                        self.float_words.leave(scope);
                         return Ok(Expression::PatternComprehension {
                             pattern: Box::new(pattern),
                             where_clause,
@@ -1886,6 +1925,7 @@ impl<'a> Parser<'a> {
             }
             // Not a pattern comprehension, restore and continue
             (self.lexer, self.current, self.previous, self.nesting) = saved;
+            self.float_words.leave(scope);
         }
 
         // Detect list comprehension: [var IN list WHERE pred | expr]
@@ -1894,6 +1934,8 @@ impl<'a> Parser<'a> {
             self.advance(); // consume variable
             self.advance(); // consume IN
             let list = self.parse_expression()?;
+            let scope = self.float_words.enter();
+            self.float_words.bind(&variable);
 
             let filter = if self.current.kind == TokenKind::Where {
                 self.advance();
@@ -1910,6 +1952,7 @@ impl<'a> Parser<'a> {
             };
 
             self.expect(TokenKind::RBracket)?;
+            self.float_words.leave(scope);
             return Ok(Expression::ListComprehension {
                 variable,
                 list: Box::new(list),
@@ -1993,14 +2036,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Integer => {
                 let text = &self.current.text;
-                let value = if text.starts_with("0x") || text.starts_with("0X") {
-                    i64::from_str_radix(&text[2..], 16)
-                } else if text.starts_with("0o") || text.starts_with("0O") {
-                    i64::from_str_radix(&text[2..], 8)
-                } else {
-                    text.parse()
-                }
-                .map_err(|e: std::num::ParseIntError| {
+                let (digits, radix) = integer_digits(text);
+                let value = i64::from_str_radix(digits, radix).map_err(|e| {
                     if *e.kind() == std::num::IntErrorKind::PosOverflow
                         || *e.kind() == std::num::IntErrorKind::NegOverflow
                     {
@@ -2046,15 +2083,13 @@ impl<'a> Parser<'a> {
                 let name = self.get_identifier_text();
                 let lower = name.to_lowercase();
 
-                // IEEE 754 special float literals (only when not a function call)
-                if lower == "nan" && self.peek_kind() != TokenKind::LParen {
-                    self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::NAN)));
-                }
-                if (lower == "inf" || lower == "infinity") && self.peek_kind() != TokenKind::LParen
+                // `inf`, `infinity` and `nan`: numbers, unless a variable has
+                // the name or a call follows
+                if let Some(number) = self.float_words.read(&name)
+                    && self.peek_kind() != TokenKind::LParen
                 {
                     self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::INFINITY)));
+                    return Ok(Expression::Literal(Literal::Float(number)));
                 }
 
                 // Check for list predicate functions: all, any, none, single
@@ -2081,7 +2116,10 @@ impl<'a> Parser<'a> {
                             self.advance(); // consume IN
                             let list = self.parse_expression()?;
                             self.expect(TokenKind::Where)?;
+                            let scope = self.float_words.enter();
+                            self.float_words.bind(&variable);
                             let predicate = self.parse_expression()?;
+                            self.float_words.leave(scope);
                             self.expect(TokenKind::RParen)?;
 
                             let kind = match lower.as_str() {
@@ -2149,7 +2187,11 @@ impl<'a> Parser<'a> {
                             self.expect(TokenKind::In)?;
                             let list = self.parse_expression()?;
                             self.expect(TokenKind::Pipe)?;
+                            let scope = self.float_words.enter();
+                            self.float_words.bind(&accumulator);
+                            self.float_words.bind(&variable);
                             let expression = self.parse_expression()?;
+                            self.float_words.leave(scope);
                             self.expect(TokenKind::RParen)?;
                             return Ok(Expression::Reduce {
                                 accumulator,
@@ -2349,6 +2391,13 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RParen)?;
         Ok(names)
+    }
+
+    /// Parses the name of a variable that the clause binds.
+    fn expect_variable(&mut self) -> Result<String> {
+        let name = self.expect_identifier()?;
+        self.float_words.bind(&name);
+        Ok(name)
     }
 
     fn expect_identifier(&mut self) -> Result<String> {
@@ -3202,6 +3251,15 @@ fn index_option_value(expression: Expression) -> IndexOptionValue {
     }
 }
 
+/// The digits of the integer literal `text` and their radix.
+fn integer_digits(text: &str) -> (&str, u32) {
+    match text.get(..2) {
+        Some("0x" | "0X") => (&text[2..], 16),
+        Some("0o" | "0O") => (&text[2..], 8),
+        _ => (text, 10),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3640,6 +3698,23 @@ mod tests {
         for (query, min, max) in [
             ("MATCH (a)-[:KNOWS*3..1]->(b) RETURN b", Some(3), Some(1)),
             ("MATCH (a)-[*..0]->(b) RETURN b", None, Some(0)),
+            // A length is an integer literal like any other
+            ("MATCH (a)-[*0x2]->(b) RETURN b", Some(2), Some(2)),
+            ("MATCH (a)-[*0X1..0xA]->(b) RETURN b", Some(1), Some(10)),
+            ("MATCH (a)-[*0o10..]->(b) RETURN b", Some(8), None),
+            (
+                "MATCH (a)-[*4294967295]->(b) RETURN b",
+                Some(u32::MAX),
+                Some(u32::MAX),
+            ),
+            // No path is that long, so the upper bound is none
+            ("MATCH (a)-[*2..4294967296]->(b) RETURN b", Some(2), None),
+            ("MATCH (a)-[*..0x100000000]->(b) RETURN b", None, None),
+            (
+                "MATCH (a)-[*..99999999999999999999999]->(b) RETURN b",
+                None,
+                None,
+            ),
         ] {
             let Statement::Query(Query { clauses, .. }) = parse_ok(query) else {
                 panic!("{query}: expected a query");
@@ -3652,6 +3727,27 @@ mod tests {
             };
             let length = path.chain[0].length.as_ref().unwrap();
             assert_eq!((length.min, length.max), (min, max), "{query}");
+        }
+    }
+
+    /// A lower bound that is too large was read as 1, and one that is no number too.
+    #[test]
+    fn a_length_that_is_too_large_or_no_number_is_an_error() {
+        for (length, says) in [
+            ("4294967296", "The path length 4294967296 is too large"),
+            ("4294967296..", "The path length 4294967296 is too large"),
+            (
+                "4294967296..4294967297",
+                "The path length 4294967296 is too large",
+            ),
+            ("0x100000000", "The path length 0x100000000 is too large"),
+            ("99999999999999999999999", "is too large"),
+            ("0x", "Invalid integer literal: '0x'"),
+            ("1..0o", "Invalid integer literal: '0o'"),
+        ] {
+            let query = format!("MATCH (a)-[*{length}]->(b) RETURN b");
+            let error = Parser::new(&query).parse().expect_err(&query).to_string();
+            assert!(error.contains(says), "{query}: {error}");
         }
     }
 

@@ -12,7 +12,9 @@ use super::{
 };
 use super::{CallProcedureOp, StaticResultOperator};
 use crate::query::plan::PatternClaim;
-use crate::query::plan::{Callee, PathMode, PathSelection, ShortestPathCondition};
+use crate::query::plan::{
+    Callee, PathMode, PathSelection, ShortestPathCondition, collect_expression_variables,
+};
 use grafeo_common::utils::error::{QueryError, QueryErrorKind};
 use grafeo_core::execution::DataChunk;
 use grafeo_core::execution::operators::merge_claim::{ClaimDirection, ClaimSource};
@@ -905,14 +907,32 @@ impl super::Planner {
             .with_path_output();
 
         // A condition reads a row of the input columns, the candidate edge
-        // after them, then the candidate node of a node check
+        // after them, then the candidate node of a node check. The target of a
+        // search to every node is in that column for the condition of the last
+        // edge: no other reads it there
         let input_columns = columns.len();
+        let last_condition = sp
+            .steps
+            .last()
+            .map_or(&sp.edge_condition, |step| &step.edge_condition);
+        let reads_target = sp.binds_target
+            && last_condition.as_ref().is_some_and(|condition| {
+                let mut read = std::collections::HashSet::new();
+                collect_expression_variables(&condition.predicate, &mut read);
+                read.contains(&sp.target_var)
+            });
+        if reads_target {
+            operator = operator.with_target_in_last_condition();
+        }
         let predicate = |condition: &ShortestPathCondition, column: usize| -> Result<_> {
             let mut variable_columns: HashMap<String, usize> = columns
                 .iter()
                 .enumerate()
                 .map(|(i, name)| (name.clone(), i))
                 .collect();
+            if reads_target {
+                variable_columns.insert(sp.target_var.clone(), input_columns + 1);
+            }
             variable_columns.insert(condition.variable.clone(), column);
             let predicate = ExpressionPredicate::new(
                 self.convert_predicate(&condition.predicate)?,

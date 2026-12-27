@@ -6,11 +6,12 @@
 use super::common::{
     CallImports, EdgeOccurrence, GeneratedNames, add_write_clause, build_left_join_with_predicates,
     call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
-    comma_part_join_variables, comma_part_reads_earlier_rows, different_edges, edges_to_compare,
-    expand_subquery_return_star, has_all_labels, is_aggregate_function, is_binary_set_function,
-    no_result, optional_join, push_set_property, with_imports, wrap_distinct, wrap_filter,
-    wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    comma_part_join_variables, comma_part_reads_earlier_rows, condition_reads, different_edges,
+    edges_to_compare, expand_subquery_return_star, has_all_labels, is_aggregate_function,
+    is_binary_set_function, no_result, optional_join, push_set_property, with_imports,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use super::pattern_conditions::PatternConditions;
 use crate::query::functions::resolve_call;
 use crate::query::limits::DepthBound;
 use crate::query::plan::BuiltinFunction;
@@ -110,6 +111,10 @@ struct CypherTranslator {
     /// they stay in its rows for an ORDER BY, SKIP or LIMIT after it, and
     /// the next other clause projects the rows to these columns.
     with_columns: RefCell<Option<Vec<String>>>,
+    /// The variables a WITH does not pass on, while the ORDER BY, SKIP, LIMIT
+    /// and WHERE after it are translated: a subquery in that WHERE may not
+    /// name one (see [`CypherTranslator::translate_where`]).
+    left_out: RefCell<HashSet<String>>,
     /// Whether the clause just translated is a CREATE that reads nothing of
     /// the graph: a CREATE right after it, reading nothing either, joins its
     /// operator (see [`CypherTranslator::translate_create_clause`]).
@@ -122,6 +127,8 @@ struct CypherTranslator {
     /// The variables the `CALL` body being translated imports, which a
     /// `WITH` in it passes on whether it names them or not.
     call_imports: CallImports,
+    /// The conditions in the patterns of the MATCH being translated.
+    pattern_conditions: PatternConditions,
 }
 
 /// What a WITH or RETURN projects, for the ORDER BY that follows it
@@ -143,6 +150,9 @@ struct SortScope {
     /// aggregating nor DISTINCT: the input variables a sort key reads are
     /// kept for the sort (see [`CypherTranslator::sort_keeping_input`]).
     keeps_input: bool,
+    /// For a WITH that is DISTINCT, the variables of its input it does not
+    /// pass on (see [`CypherTranslator::left_out_by`]).
+    left_out: HashSet<String>,
 }
 
 /// The column of a projection item and the text an ORDER BY key that repeats
@@ -162,10 +172,12 @@ impl CypherTranslator {
             call_scope: RefCell::new(None),
             sort_scope: RefCell::new(None),
             with_columns: RefCell::new(None),
+            left_out: RefCell::new(HashSet::new()),
             after_create: Cell::new(false),
             plan_depth: Cell::new(DepthBound::UNKNOWN),
             in_foreach: Cell::new(false),
             call_imports: CallImports::default(),
+            pattern_conditions: PatternConditions::default(),
         }
     }
 
@@ -286,7 +298,8 @@ impl CypherTranslator {
         // What the clause before projected, if it was a WITH or a RETURN: an
         // ORDER BY sorts it. A WITH or RETURN sets it again; any other clause
         // (a CALL subquery whose body ends with a RETURN among them) clears it.
-        let sort_scope = self.sort_scope.take();
+        let mut sort_scope = self.sort_scope.take();
+        let mut left_out = self.left_out.take();
         let after_create = self.after_create.take();
         // Not known while a subquery or a body in this clause is translated.
         let depth = self.plan_depth.replace(DepthBound::UNKNOWN);
@@ -301,6 +314,23 @@ impl CypherTranslator {
             Some(_) => depth,
             None => DepthBound::default(),
         };
+        let ends_a_with = matches!(
+            clause,
+            ast::Clause::OrderBy(_)
+                | ast::Clause::Skip(_)
+                | ast::Clause::Limit(_)
+                | ast::Clause::Where(_)
+        );
+        if ends_a_with
+            && let Some(scope) = &mut sort_scope
+            && let Some(with) = &input
+        {
+            left_out = if scope.keeps_input {
+                self.left_out_by(with)
+            } else {
+                std::mem::take(&mut scope.left_out)
+            };
+        }
         // After a WITH whose WHERE read variables it leaves out, a clause
         // other than ORDER BY, SKIP and LIMIT sees only the WITH's columns.
         let input = match (clause, input) {
@@ -325,7 +355,9 @@ impl CypherTranslator {
             ast::Clause::OptionalMatch(match_clause) => {
                 self.translate_optional_match(match_clause, input)
             }
-            ast::Clause::Where(where_clause) => self.translate_where(where_clause, input),
+            ast::Clause::Where(where_clause) => {
+                self.translate_where(where_clause, input, &left_out)
+            }
             ast::Clause::With(with_clause) => self.translate_with(with_clause, input),
             ast::Clause::Return(return_clause) => self.translate_return(return_clause, input),
             ast::Clause::Unwind(unwind_clause) => self.translate_unwind(unwind_clause, input),
@@ -360,6 +392,10 @@ impl CypherTranslator {
         if !matches!(clause, ast::Clause::With(_) | ast::Clause::Return(_)) {
             self.sort_scope.replace(None);
         }
+        if !ends_a_with {
+            left_out.clear();
+        }
+        self.left_out.replace(left_out);
         self.after_create.set(matches!(
             clause,
             ast::Clause::Create(create_clause) if !create_reads_graph(create_clause)
@@ -780,13 +816,15 @@ impl CypherTranslator {
                 "Empty MATCH pattern",
             )));
         }
-        match self.unique_relationships(patterns) {
-            Some((named, unique)) => Ok(wrap_filter(
-                self.translate_pattern_parts(&named, input)?,
-                unique,
-            )),
-            None => self.translate_pattern_parts(patterns, input),
-        }
+        let parts = patterns.iter().map(Self::pattern_variables);
+        self.pattern_conditions
+            .within(parts, || match self.unique_relationships(patterns) {
+                Some((named, unique)) => Ok(wrap_filter(
+                    self.translate_pattern_parts(&named, input)?,
+                    unique,
+                )),
+                None => self.translate_pattern_parts(patterns, input),
+            })
     }
 
     /// openCypher matches relationships isomorphically: a MATCH binds one
@@ -859,7 +897,9 @@ impl CypherTranslator {
         let pattern_vars: Vec<HashSet<String>> =
             patterns.iter().map(Self::pattern_variables).collect();
 
-        let mut plan = self.translate_pattern(&patterns[0], input)?;
+        let mut plan = self.pattern_conditions.part(&pattern_vars[0], || {
+            self.translate_pattern(&patterns[0], input)
+        })?;
         let mut bound_vars = pattern_vars[0].clone();
 
         for (index, pattern) in patterns.iter().enumerate().skip(1) {
@@ -873,10 +913,15 @@ impl CypherTranslator {
 
             // Shared variables: translate independently and inner join,
             // unless the part reads a value of the rows before it
+            let waiting = self.pattern_conditions.waiting();
+            let translate_part = |input: Option<LogicalOperator>| {
+                self.pattern_conditions
+                    .part(current_vars, || self.translate_pattern(pattern, input))
+            };
             let right = if shared.is_empty() {
                 None
             } else {
-                Some(self.translate_pattern(pattern, None)?).filter(|right| {
+                Some(translate_part(None)?).filter(|right| {
                     !comma_part_reads_earlier_rows(right, current_vars, &bound_vars, &input_vars)
                 })
             };
@@ -898,7 +943,8 @@ impl CypherTranslator {
             } else {
                 // Go on from the rows before: a cross product, or an expand
                 // from the bound start
-                plan = self.translate_pattern(pattern, Some(plan))?;
+                self.pattern_conditions.forget_after(waiting);
+                plan = translate_part(Some(plan))?;
             }
 
             bound_vars.extend(current_vars.iter().cloned());
@@ -981,10 +1027,21 @@ impl CypherTranslator {
         // Add filter for inline properties (e.g., {city: 'NYC'})
         if !node.properties.is_empty() {
             let predicate = self.build_property_predicate(&variable, &node.properties)?;
-            plan = wrap_filter(plan, predicate);
+            plan = self.with_condition(plan, predicate)?;
         }
 
         Ok(plan)
+    }
+
+    /// `plan` with a condition of the element it binds (see
+    /// [`PatternConditions::place`]).
+    fn with_condition(
+        &self,
+        plan: LogicalOperator,
+        condition: LogicalExpression,
+    ) -> Result<LogicalOperator> {
+        self.pattern_conditions
+            .place(plan, condition, self.call_scope.borrow().as_ref())
     }
 
     /// Builds a predicate expression for property filters like {name: 'Alix', city: 'NYC'}.
@@ -1146,66 +1203,60 @@ impl CypherTranslator {
             .and_then(|input| input.bound_variables(self.call_scope.borrow().as_ref()))
             .unwrap_or_default();
 
-        // Scan for the source node first
         let source_var = path
             .start
             .variable
             .clone()
             .unwrap_or_else(|| self.next_anon_var());
-        let source_label = path.start.labels.first().cloned();
-
-        let mut plan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: source_var.clone(),
-            label: source_label,
-            input: input.map(Box::new),
-        });
-        if let Some(predicate) = has_all_labels(&source_var, extra_labels(&path.start)) {
-            plan = wrap_filter(plan, predicate);
-        }
-
-        // Apply property filters on the source node if any
-        for (key, value) in &path.start.properties {
-            let filter_expr = LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Property {
-                    variable: source_var.clone(),
-                    property: key.clone(),
-                }),
-                op: BinaryOp::Eq,
-                right: Box::new(self.translate_expression(value)?),
-            };
-            plan = wrap_filter(plan, filter_expr);
-        }
-
-        // The target node of the relationship
         let target_var = rel
             .target
             .variable
             .clone()
             .unwrap_or_else(|| self.next_anon_var());
-        let target_label = rel.target.labels.first().cloned();
 
-        // Scan for target node
-        plan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: target_var.clone(),
-            label: target_label,
-            input: Some(Box::new(plan)),
-        });
-        if let Some(predicate) = has_all_labels(&target_var, extra_labels(&rel.target)) {
-            plan = wrap_filter(plan, predicate);
-        }
+        // A property map of an end holds for all paths between two ends, or
+        // for none, so it cannot read what differs between them
+        let own: HashMap<_, _> = rel
+            .variable
+            .iter()
+            .filter(|name| !bound.contains(*name))
+            .map(String::as_str)
+            .chain([path_alias])
+            .map(|name| {
+                let message = format!(
+                    "a shortestPath with a property map on an end that reads '{name}', which \
+                     differs between its paths, is not supported"
+                );
+                (name.to_string(), message)
+            })
+            .collect();
 
-        // Apply property filters on the target node if any
-        for (key, value) in &rel.target.properties {
-            let filter_expr = LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Property {
-                    variable: target_var.clone(),
-                    property: key.clone(),
-                }),
-                op: BinaryOp::Eq,
-                right: Box::new(self.translate_expression(value)?),
-            };
-            plan = wrap_filter(plan, filter_expr);
-        }
+        let scan_end = |node: &ast::NodePattern, variable: &String, input: Option<_>| {
+            let mut plan = LogicalOperator::NodeScan(NodeScanOp {
+                variable: variable.clone(),
+                label: node.labels.first().cloned(),
+                input: input.map(Box::new),
+            });
+            if let Some(predicate) = has_all_labels(variable, extra_labels(node)) {
+                plan = wrap_filter(plan, predicate);
+            }
+            for (key, value) in &node.properties {
+                let filter_expr = LogicalExpression::Binary {
+                    left: Box::new(LogicalExpression::Property {
+                        variable: variable.clone(),
+                        property: key.clone(),
+                    }),
+                    op: BinaryOp::Eq,
+                    right: Box::new(self.translate_expression(value)?),
+                };
+                plan = self.with_condition(plan, filter_expr)?;
+            }
+            Ok(plan)
+        };
+        let mut plan = self.pattern_conditions.refusing(&own, || {
+            let source = scan_end(&path.start, &source_var, input)?;
+            scan_end(&rel.target, &target_var, Some(source))
+        })?;
 
         let direction = match rel.direction {
             ast::Direction::Outgoing => ExpandDirection::Outgoing,
@@ -1257,6 +1308,25 @@ impl CypherTranslator {
                 variable: candidate,
                 predicate,
             });
+        // The search checks it before anything the MATCH binds after the search
+        if let Some(condition) = &edge_condition {
+            let mut read = HashSet::new();
+            condition_reads(&condition.predicate, &mut read);
+            if let Some(name) = self.pattern_conditions.not_bound(&read, |name| {
+                bound.contains(name)
+                    || [&condition.variable, &source_var, &target_var]
+                        .iter()
+                        .any(|known| *known == name)
+            }) {
+                return Err(Error::from(QueryError::new(
+                    QueryErrorKind::Unsupported,
+                    format!(
+                        "a shortestPath with a relationship pattern that reads '{name}', which \
+                         the MATCH binds after the search, is not supported"
+                    ),
+                )));
+            }
+        }
         let edge_variable = rel.variable.clone().filter(|_| bound_edge.is_none());
         // A shortest path of at least one relationship from a node to itself
         // is no path: a pattern uses a relationship once, so the walk back
@@ -1416,7 +1486,7 @@ impl CypherTranslator {
                 }
                 None => self.build_property_predicate(ev, &rel.properties)?,
             };
-            result = wrap_filter(result, predicate);
+            result = self.with_condition(result, predicate)?;
         }
 
         // Apply inline WHERE clause from relationship pattern: -[r WHERE expr]->.
@@ -1436,13 +1506,13 @@ impl CypherTranslator {
                 ),
                 _ => predicate,
             };
-            result = wrap_filter(result, predicate);
+            result = self.with_condition(result, predicate)?;
         }
 
         // Apply property filters on the target node: ()-[r]->(o {id: "X"})
         if !rel.target.properties.is_empty() {
             let predicate = self.build_property_predicate(&to_variable, &rel.target.properties)?;
-            result = wrap_filter(result, predicate);
+            result = self.with_condition(result, predicate)?;
         }
 
         let hop = crate::query::translators::common::PathHop {
@@ -1453,10 +1523,35 @@ impl CypherTranslator {
         Ok((result, hop))
     }
 
+    /// The variables `with`, the plan of a WITH that does not aggregate (a
+    /// DISTINCT not yet put on it), reads its rows with and does not pass on.
+    /// None where its input's variables are not known here.
+    fn left_out_by(&self, with: &LogicalOperator) -> HashSet<String> {
+        let imports = self.call_scope.borrow();
+        let bound = super::common::with_input(with)
+            .and_then(|input| input.bound_variables(imports.as_ref()));
+        let columns = match self.with_columns.borrow().as_ref() {
+            Some(columns) => Some(columns.iter().cloned().collect()),
+            None => with.bound_variables(imports.as_ref()),
+        };
+        match (bound, columns) {
+            (Some(bound), Some(columns)) => &bound - &columns,
+            _ => HashSet::new(),
+        }
+    }
+
+    /// Filters the rows by a WHERE. `left_out` holds the variables of a WITH
+    /// before it that only an ORDER BY, SKIP or LIMIT still reads.
+    ///
+    /// # Errors
+    ///
+    /// A subquery or pattern that names a variable in `left_out`: it would be
+    /// a new variable there, which matches rows the statement does not mean.
     fn translate_where(
         &self,
         where_clause: &ast::WhereClause,
         input: Option<LogicalOperator>,
+        left_out: &HashSet<String>,
     ) -> Result<LogicalOperator> {
         let input = input.ok_or_else(|| {
             Error::from(QueryError::new(
@@ -1465,6 +1560,23 @@ impl CypherTranslator {
             ))
         })?;
         let predicate = self.translate_predicate(&where_clause.predicate)?;
+        if !left_out.is_empty() && super::common::has_subquery(&predicate) {
+            let named = super::common::subquery_reads(&predicate).unwrap_or_else(|| {
+                let mut names = HashSet::new();
+                crate::query::planner::lpg::subquery::expression_names(&predicate, &mut names);
+                names
+            });
+            if let Some(name) = named.intersection(left_out).min() {
+                return Err(Error::from(QueryError::new(
+                    QueryErrorKind::Semantic,
+                    format!(
+                        "Undefined variable '{name}': the WITH before this WHERE does not pass \
+                         it on. Add it to the WITH, or put the WHERE before the ORDER BY, SKIP \
+                         or LIMIT"
+                    ),
+                )));
+            }
+        }
 
         // When the input is a LeftJoin (from OPTIONAL MATCH), classify the
         // predicate so right-side references become join conditions rather
@@ -1546,6 +1658,7 @@ impl CypherTranslator {
                 distinct: with_clause.distinct,
                 items: None,
                 keeps_input: false,
+                left_out: HashSet::new(),
             }));
             return Ok(plan);
         };
@@ -1587,7 +1700,7 @@ impl CypherTranslator {
                 pass_through_input: false,
             })
         } else {
-            let projections: Vec<Projection> = items
+            let mut projections: Vec<Projection> = items
                 .iter()
                 .map(|item| {
                     Ok(Projection {
@@ -1596,41 +1709,10 @@ impl CypherTranslator {
                     })
                 })
                 .collect::<Result<_>>()?;
-
-            // Rewrite pattern comprehensions into Apply + Aggregate(Collect):
-            // the ones inside an expression here, the item ones below.
-            let mut projections = projections;
-            let input = self.lift_nested_pattern_comprehensions(
+            let input = self.lift_pattern_comprehensions(
                 input,
                 projections.iter_mut().map(|p| &mut p.expression),
             )?;
-            let has_pattern_comp = projections.iter().any(|p| {
-                matches!(
-                    &p.expression,
-                    LogicalExpression::PatternComprehension { .. }
-                )
-            });
-            let (input, projections) = if has_pattern_comp {
-                let items: Vec<ReturnItem> = projections
-                    .into_iter()
-                    .map(|p| ReturnItem {
-                        expression: p.expression,
-                        alias: p.alias,
-                    })
-                    .collect();
-                let (rewritten_input, rewritten_items) =
-                    self.rewrite_pattern_comprehensions(input, items)?;
-                let projections = rewritten_items
-                    .into_iter()
-                    .map(|item| Projection {
-                        expression: item.expression,
-                        alias: item.alias,
-                    })
-                    .collect();
-                (rewritten_input, projections)
-            } else {
-                (input, projections)
-            };
 
             LogicalOperator::Project(ProjectOp {
                 projections,
@@ -1639,6 +1721,12 @@ impl CypherTranslator {
             })
         };
         plan = with_imports(plan, missing, has_aggregates);
+        // Before its WHERE, which keeps some of them for itself.
+        let left_out = if with_clause.distinct && !has_aggregates {
+            self.left_out_by(&plan)
+        } else {
+            HashSet::new()
+        };
 
         if let Some(where_clause) = &with_clause.where_clause {
             let predicate = self.translate_predicate(&where_clause.predicate)?;
@@ -1659,6 +1747,7 @@ impl CypherTranslator {
             distinct: with_clause.distinct,
             items: Some(items.clone()),
             keeps_input: !has_aggregates && !with_clause.distinct,
+            left_out,
         }));
         Ok(plan)
     }
@@ -1733,15 +1822,12 @@ impl CypherTranslator {
         }
         // Pattern comprehensions collect into columns of their own, which
         // the projection passes on with the others
-        let mut lifted = Vec::new();
-        for projection in &mut projections {
-            self.take_pattern_comprehensions(&mut projection.expression, &mut lifted);
-        }
-        let input = if lifted.is_empty() {
-            input
-        } else {
-            self.rewrite_pattern_comprehensions(input, lifted)?.0
-        };
+        let input = self.lift_pattern_comprehensions(
+            input,
+            projections
+                .iter_mut()
+                .map(|projection| &mut projection.expression),
+        )?;
         Ok(LogicalOperator::Project(ProjectOp {
             projections,
             input: Box::new(input),
@@ -2229,6 +2315,7 @@ impl CypherTranslator {
             distinct: return_clause.distinct,
             items: items.map(<[ast::ProjectionItem]>::to_vec),
             keeps_input: false,
+            left_out: HashSet::new(),
         }));
         Ok(plan)
     }
@@ -2333,26 +2420,12 @@ impl CypherTranslator {
                     .collect::<Result<_>>()?,
             };
 
-            // Rewrite pattern comprehensions into Apply + Aggregate(Collect):
-            // the ones inside an expression here, the item ones below.
             let mut items = items;
-            let input = self.lift_nested_pattern_comprehensions(
+            let input = self.lift_pattern_comprehensions(
                 input,
                 items.iter_mut().map(|item| &mut item.expression),
             )?;
-            let has_pattern_comp = items.iter().any(|item| {
-                matches!(
-                    &item.expression,
-                    LogicalExpression::PatternComprehension { .. }
-                )
-            });
-            if has_pattern_comp {
-                let (rewritten_input, rewritten_items) =
-                    self.rewrite_pattern_comprehensions(input, items)?;
-                Ok(wrap_return(rewritten_input, rewritten_items, distinct))
-            } else {
-                Ok(wrap_return(input, items, distinct))
-            }
+            Ok(wrap_return(input, items, distinct))
         }
     }
 
@@ -2840,7 +2913,7 @@ impl CypherTranslator {
             && scope.keeps_input
             && let Some(items) = &scope.items
         {
-            return Ok(Self::sort_keeping_input(input, keys, items));
+            return Self::sort_keeping_input(input, keys, items);
         }
         Ok(wrap_sort(input, keys))
     }
@@ -3087,7 +3160,7 @@ impl CypherTranslator {
         plan: LogicalOperator,
         keys: Vec<SortKey>,
         items: &[ast::ProjectionItem],
-    ) -> LogicalOperator {
+    ) -> Result<LogicalOperator> {
         super::common::sort_keeping_input(plan, keys, Self::projected_names(items))
     }
 
@@ -3714,7 +3787,7 @@ impl CypherTranslator {
                     plan = Some(self.translate_optional_match(m, plan)?);
                 }
                 ast::Clause::Where(w) => {
-                    plan = Some(self.translate_where(w, plan)?);
+                    plan = Some(self.translate_where(w, plan, &HashSet::new())?);
                 }
                 _ => {
                     return Err(Error::from(QueryError::new(
@@ -3910,7 +3983,7 @@ impl CypherTranslator {
 
     /// Rewrites the pattern comprehensions in the arguments and group keys of
     /// an aggregation into `Apply`s over its input (see
-    /// [`rewrite_pattern_comprehensions`](Self::rewrite_pattern_comprehensions)),
+    /// [`lift_pattern_comprehensions`](Self::lift_pattern_comprehensions)),
     /// so `sum(size([(b)-->(c) | c]))` aggregates their lists.
     fn lift_aggregate_pattern_comprehensions(
         &self,
@@ -3926,6 +3999,20 @@ impl CypherTranslator {
                     .flatten()
             })
             .chain(group_by.iter_mut());
+        self.lift_pattern_comprehensions(input, expressions)
+    }
+
+    /// Rewrites the pattern comprehensions in `expressions` into `Apply`s over
+    /// `input`, and each expression to read the column its list is in.
+    ///
+    /// That column has a name of its own, not the alias of its item: the other
+    /// items run over it too, and there the alias is no name yet, or one of a
+    /// subquery's own (`COUNT { (a)-[x]->() } AS n, [(a)-->(b) | b.name] AS x`).
+    fn lift_pattern_comprehensions<'e>(
+        &self,
+        input: LogicalOperator,
+        expressions: impl Iterator<Item = &'e mut LogicalExpression>,
+    ) -> Result<LogicalOperator> {
         let mut lifted = Vec::new();
         for expression in expressions {
             self.take_pattern_comprehensions(expression, &mut lifted);
@@ -3933,27 +4020,7 @@ impl CypherTranslator {
         if lifted.is_empty() {
             return Ok(input);
         }
-        Ok(self.rewrite_pattern_comprehensions(input, lifted)?.0)
-    }
-
-    /// Rewrites the pattern comprehensions nested inside `expressions` (not
-    /// one that is a whole expression, which the item rewrite handles) into
-    /// `Apply`s over `input`.
-    fn lift_nested_pattern_comprehensions<'e>(
-        &self,
-        input: LogicalOperator,
-        expressions: impl Iterator<Item = &'e mut LogicalExpression>,
-    ) -> Result<LogicalOperator> {
-        let mut lifted = Vec::new();
-        for expression in expressions {
-            if !matches!(expression, LogicalExpression::PatternComprehension { .. }) {
-                self.take_pattern_comprehensions(expression, &mut lifted);
-            }
-        }
-        if lifted.is_empty() {
-            return Ok(input);
-        }
-        Ok(self.rewrite_pattern_comprehensions(input, lifted)?.0)
+        self.collect_pattern_comprehensions(input, lifted)
     }
 
     /// Translates a `WHERE` predicate, its pattern comprehensions as `VALUE`
@@ -4038,23 +4105,29 @@ impl CypherTranslator {
     }
 
     /// Replaces each pattern comprehension in `expression` with a variable of
-    /// its own and adds it to `lifted` as an item that collects into that
-    /// variable. Comprehension and predicate bodies are left alone: they can
-    /// read their own iteration variable.
+    /// its own and adds it to `lifted` to be collected into that variable.
+    /// Comprehension and predicate bodies are left alone: they can read their
+    /// own iteration variable.
     fn take_pattern_comprehensions(
         &self,
         expression: &mut LogicalExpression,
-        lifted: &mut Vec<ReturnItem>,
+        lifted: &mut Vec<LiftedComprehension>,
     ) {
         match expression {
-            LogicalExpression::PatternComprehension { .. } => {
-                let alias = self.next_anon_var();
-                let comprehension =
-                    std::mem::replace(expression, LogicalExpression::Variable(alias.clone()));
-                lifted.push(ReturnItem {
-                    expression: comprehension,
-                    alias: Some(alias),
+            LogicalExpression::PatternComprehension {
+                subplan,
+                projection,
+            } => {
+                let list = self.next_anon_var();
+                lifted.push(LiftedComprehension {
+                    list: list.clone(),
+                    subplan: std::mem::replace(subplan.as_mut(), LogicalOperator::Empty),
+                    projection: std::mem::replace(
+                        projection.as_mut(),
+                        LogicalExpression::Literal(Value::Null),
+                    ),
                 });
+                *expression = LogicalExpression::Variable(list);
             }
             LogicalExpression::Binary { left, right, .. } => {
                 self.take_pattern_comprehensions(left, lifted);
@@ -4121,97 +4194,77 @@ impl CypherTranslator {
         }
     }
 
-    /// Rewrites pattern comprehensions in return items into Apply + Aggregate.
-    ///
-    /// For each `PatternComprehension` found in the items:
+    /// Collects each pattern comprehension of `lifted` into its column, by an
+    /// `Apply` over `input`:
     /// 1. Extracts the anchor variable from the subplan
     /// 2. Starts the subplan from the variables of the row it names (see
     ///    [`Self::comprehension_imports`] and [`Self::import_row`]), or from
     ///    its own scan when it names none
-    /// 3. Wraps the subplan in `Aggregate(collect(projection) AS alias)`
+    /// 3. Wraps the subplan in `Aggregate(collect(projection) AS list)`
     /// 4. Wraps the current input in `Apply` that imports those variables
-    /// 5. Replaces the expression with `Variable(alias)`
-    fn rewrite_pattern_comprehensions(
+    fn collect_pattern_comprehensions(
         &self,
         input: LogicalOperator,
-        items: Vec<ReturnItem>,
-    ) -> Result<(LogicalOperator, Vec<ReturnItem>)> {
+        lifted: Vec<LiftedComprehension>,
+    ) -> Result<LogicalOperator> {
         // The variables of the row each comprehension runs for: those of the
         // input, not the lists collected before it
         let outer = input.bound_variables(self.call_scope.borrow().as_ref());
         let mut current_input = input;
-        let mut rewritten_items = Vec::with_capacity(items.len());
 
-        for item in items {
-            if let LogicalExpression::PatternComprehension {
-                ref subplan,
-                ref projection,
-            } = item.expression
-            {
-                // 1. Extract anchor variable
-                let anchor = Self::extract_anchor_variable(subplan).ok_or_else(|| {
-                    Error::from(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "Pattern comprehension must start with a node pattern",
-                    ))
-                })?;
-
-                // 2. Generate alias for the collected list
-                let alias = item.alias.clone().unwrap_or_else(|| self.next_anon_var());
-                // The next one imports this column too when it imports all of
-                // them, so it must not have the name of a variable then
-                let list = if outer.is_some() {
-                    alias.clone()
-                } else {
-                    self.next_anon_var()
-                };
-
-                // 3. Start from the row's variables the comprehension names
-                let imports = Self::comprehension_imports(subplan, projection, outer.as_ref());
-                let rewritten_subplan = if imports.is_empty() {
-                    *subplan.clone()
-                } else {
-                    Self::import_row(*subplan.clone(), &anchor, &imports)
-                };
-
-                // 4. Wrap in Aggregate(collect(projection) AS alias)
-                let inner_plan = LogicalOperator::Aggregate(AggregateOp {
-                    group_by: vec![],
-                    aggregates: vec![AggregateExpr {
-                        function: AggregateFunction::Collect,
-                        expression: Some(*projection.clone()),
-                        expression2: None,
-                        distinct: false,
-                        alias: Some(list.clone()),
-                        percentile: None,
-                        separator: None,
-                        keep_nulls: true,
-                    }],
-                    input: Box::new(rewritten_subplan),
-                    having: None,
-                });
-
-                // 5. Wrap outer input in Apply
-                current_input = LogicalOperator::Apply(ApplyOp {
-                    input: Box::new(current_input),
-                    subplan: Box::new(inner_plan),
-                    shared_variables: imports,
-                    optional: false,
-                    unit: false,
-                });
-
-                // 6. Replace expression with Variable reference
-                rewritten_items.push(ReturnItem {
-                    expression: LogicalExpression::Variable(list),
-                    alias: Some(alias),
-                });
+        for LiftedComprehension {
+            list,
+            subplan,
+            projection,
+        } in lifted
+        {
+            let anchor = Self::extract_anchor_variable(&subplan).ok_or_else(|| {
+                Error::from(QueryError::new(
+                    QueryErrorKind::Semantic,
+                    "Pattern comprehension must start with a node pattern",
+                ))
+            })?;
+            let imports = Self::comprehension_imports(&subplan, &projection, outer.as_ref());
+            let subplan = if imports.is_empty() {
+                subplan
             } else {
-                rewritten_items.push(item);
-            }
+                Self::import_row(subplan, &anchor, &imports)
+            };
+            let collected = LogicalOperator::Aggregate(AggregateOp {
+                group_by: vec![],
+                aggregates: vec![AggregateExpr {
+                    function: AggregateFunction::Collect,
+                    expression: Some(projection),
+                    expression2: None,
+                    distinct: false,
+                    alias: Some(list),
+                    percentile: None,
+                    separator: None,
+                    keep_nulls: true,
+                }],
+                input: Box::new(subplan),
+                having: None,
+            });
+            current_input = LogicalOperator::Apply(ApplyOp {
+                input: Box::new(current_input),
+                subplan: Box::new(collected),
+                shared_variables: imports,
+                optional: false,
+                unit: false,
+            });
         }
 
-        Ok((current_input, rewritten_items))
+        Ok(current_input)
     }
+}
+
+/// A pattern comprehension taken out of its expression (see
+/// `CypherTranslator::take_pattern_comprehensions`).
+struct LiftedComprehension {
+    /// The column its list goes in, which the expression reads.
+    list: String,
+    subplan: LogicalOperator,
+    projection: LogicalExpression,
 }
 
 /// Whether a query that ends with `clause` has no result (openCypher): an

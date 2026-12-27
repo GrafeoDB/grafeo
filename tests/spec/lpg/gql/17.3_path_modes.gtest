@@ -249,6 +249,16 @@ tests:
         - ["[38, 88]", 3]
         - ["[38]", 3]
 
+  - name: different_edges_with_a_repeated_pattern_of_two_edges
+    setup:
+      - "INSERT (alix:Person {name: 'Alix'}), (gus:Person {name: 'Gus'}), (vincent:Person {name: 'Vincent'}), (mia:Person {name: 'Mia'}), (alix)-[:KNOWS {w: 3}]->(gus), (gus)-[:KNOWS {w: 19}]->(vincent), (vincent)-[:KNOWS {w: 88}]->(mia), (alix)-[:KNOWS {w: 38}]->(vincent)"
+    query: "MATCH DIFFERENT EDGES ((a)-[e:KNOWS]->(b)-[f:KNOWS]->(c)){1,2} RETURN a.name, c.name"
+    expect:
+      rows:
+        - [Alix, Vincent]
+        - [Gus, Mia]
+        - [Alix, Mia]
+
   - name: repeatable_elements_lets_an_edge_repeat
     setup:
       - "INSERT (alix:Person {name: 'Alix'}), (gus:Person {name: 'Gus'}), (vincent:Person {name: 'Vincent'}), (mia:Person {name: 'Mia'}), (alix)-[:KNOWS]->(gus), (gus)-[:KNOWS]->(vincent), (vincent)-[:KNOWS]->(mia), (alix)-[:KNOWS]->(vincent)"

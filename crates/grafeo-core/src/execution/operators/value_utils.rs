@@ -260,6 +260,17 @@ pub enum EqualAcrossKinds {
     Raises,
 }
 
+impl EqualAcrossKinds {
+    /// The rule of a statement in `language`.
+    #[must_use]
+    pub const fn of(language: grafeo_common::types::StatementLanguage) -> Self {
+        match language {
+            grafeo_common::types::StatementLanguage::SqlPgq => Self::Raises,
+            _ => Self::False,
+        }
+    }
+}
+
 /// How `<` orders two values of two kinds (see [`of_two_kinds`]): a comparison rule, which each
 /// statement's language picks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

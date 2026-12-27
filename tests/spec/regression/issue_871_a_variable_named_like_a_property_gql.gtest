@@ -1,0 +1,106 @@
+# A variable or an alias `a_age` was read in the place of the property `a.age`
+# in a query that groups, aggregates or sorts (#871, #882), so groups, sums and
+# the rows of a LIMIT were wrong, and a DELETE after it took the wrong node.
+# Reported by weeksie in #871 and by Threadwise in #882.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A variable with the name of a variable and its property
+  dataset: empty
+
+tests:
+
+  - name: a_group_key_beside_a_variable_of_its_flat_name
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person) WITH a, -a.age AS a_age RETURN a.age, a_age, count(*)"
+    expect:
+      rows:
+        - [30, -30, 1]
+        - [40, -40, 1]
+
+  - name: a_sum_beside_a_variable_of_its_flat_name
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person) FOR a_age IN [1, 2] RETURN sum(a.age), sum(a_age)"
+    expect:
+      rows:
+        - [140, 6]
+
+  - name: a_sorted_with_beside_an_alias_of_the_flat_name
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person) WITH a, -a.age AS a_age ORDER BY a.age LIMIT 1 RETURN a.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: two_properties_with_one_flat_name
+    setup:
+      - "INSERT (:Person {b_c: 1}), (:City {c: 2})"
+    query: "MATCH (a:Person), (a_b:City) RETURN a.b_c, a_b.c, count(*)"
+    expect:
+      rows:
+        - [1, 2, 1]
+
+  - name: a_delete_after_a_sorted_with_takes_the_first_node
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) WITH a, -a.age AS a_age ORDER BY a.age LIMIT 1 DETACH DELETE a"
+      - "MATCH (a:Person) RETURN a.name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: a_set_after_a_sorted_with_writes_the_first_node
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) WITH a, -a.age AS a_age ORDER BY a.age LIMIT 1 SET a.first = true"
+      - "MATCH (a:Person) WHERE a.first = true RETURN a.name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_set_of_a_sum_beside_a_variable_of_its_flat_name
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) FOR a_age IN [1, 2] WITH sum(a.age) AS total, sum(a_age) AS other MATCH (p:Person {name: 'Alix'}) SET p.total = total"
+      - "MATCH (p:Person {name: 'Alix'}) RETURN p.total"
+    expect:
+      rows:
+        - [140]
+
+  - name: a_set_to_the_grouped_property
+    setup:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) WITH a, -a.age AS a_age WITH a.name AS name, a.age AS x, a_age, count(*) AS c MATCH (p:Person {name: name}) SET p.seen = x"
+      - "MATCH (p:Person) RETURN p.name, p.seen"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Gus, 40]
+
+  - name: a_limit_beside_a_column_with_the_flat_name_of_the_key
+    setup:
+      - "INSERT (:Note {id: 1, text: 'b'}), (:Note {id: 2, text: 'a'})"
+    query: "MATCH (n:Note) RETURN n, upper(n.text) AS n_id, n.text AS text ORDER BY n.id LIMIT 1"
+    expect:
+      values: |
+        | n                          | n_id | text |
+        | (:Note {id: 1, text: 'b'}) | 'B'  | 'b'  |
+
+  - name: a_sort_without_a_limit_beside_a_column_with_the_flat_name_of_the_key
+    setup:
+      - "INSERT (:Note {id: 1, text: 'b'}), (:Note {id: 2, text: 'a'})"
+    query: "MATCH (n:Note) RETURN upper(n.text) AS n_id, n.text AS text ORDER BY n.id"
+    expect:
+      ordered: true
+      rows:
+        - [B, b]
+        - [A, a]

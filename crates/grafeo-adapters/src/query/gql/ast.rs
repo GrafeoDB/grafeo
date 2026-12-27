@@ -535,14 +535,15 @@ pub enum Pattern {
     Node(NodePattern),
     /// An edge pattern connecting nodes.
     Path(PathPattern),
-    /// A quantified (parenthesized) path pattern: `((a)-[e]->(b)){2,5}`.
+    /// A parenthesized path pattern, repeated by its quantifier if it has one:
+    /// `((a)-[e]->(b)){2,5}`, `((a)-[e]->(b) WHERE e.w > a.w)`.
     Quantified {
         /// The inner subpattern to repeat.
         pattern: Box<Pattern>,
-        /// Minimum repetitions.
-        min: u32,
-        /// Maximum repetitions (None = unbounded).
-        max: Option<u32>,
+        /// The minimum and maximum repetitions (`None` = unbounded). `None`
+        /// where no quantifier is written, which is not `{1,1}`: a quantifier
+        /// makes lists of the inner variables (ISO/IEC 39075:2024 16.7).
+        quantifier: Option<(u32, Option<u32>)>,
         /// G048: Subpath variable declaration, e.g. `(p = (a)-[e]->(b)){2,5}`.
         subpath_var: Option<String>,
         /// G049: Path mode prefix inside parenthesized pattern, e.g. `(TRAIL (a)-[]->(b)){2,5}`.
@@ -584,7 +585,7 @@ impl QuantifiedAnchors {
 }
 
 /// A label expression for GQL IS syntax (e.g., `IS Person | Employee`, `IS Person & !Employee`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelExpression {
     /// A single label name.
     Label(String),

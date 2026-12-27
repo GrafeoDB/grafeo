@@ -41,8 +41,12 @@ pub enum AggregateFunction {
     Variance,
     /// Population variance (VAR_POP).
     VariancePop,
-    /// Discrete percentile (PERCENTILE_DISC).
+    /// Discrete percentile of SQL/PGQ and Cypher (PERCENTILE_DISC): the first value that at
+    /// least that share of the values reaches (ISO/IEC 9075-2), as it was read.
     PercentileDisc,
+    /// Discrete percentile of GQL: the value at position `1 + p * (n - 1)`, cut off, as a
+    /// float (ISO/IEC 39075, 20.9).
+    GqlPercentileDisc,
     /// Continuous percentile (PERCENTILE_CONT).
     PercentileCont,
     /// Concatenate values with separator (GROUP_CONCAT).

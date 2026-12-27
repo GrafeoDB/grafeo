@@ -2538,11 +2538,6 @@ mod tests {
         );
     }
 
-    /// A decimal key is its value, apart from integers and floats: `1.50`
-    /// meets `1.5`, not `2.5`, and no decimal is a NULL key (which an inner
-    /// join skips and an outer join matches with every NULL).
-    /// A node or edge reference is keyed by kind and id, as a node or edge
-    /// column is: it meets only the same node or edge, and is no NULL key.
     /// Each of these values gives some expression another answer than every
     /// other, so none may share a key that stands for its row.
     #[test]
@@ -2640,6 +2635,11 @@ mod tests {
         }
     }
 
+    /// A decimal key is its value, apart from integers and floats: `1.50`
+    /// meets `1.5`, not `2.5`, and no decimal is a NULL key (which an inner
+    /// join skips and an outer join matches with every NULL).
+    /// A node or edge reference is keyed by kind and id, as a node or edge
+    /// column is: it meets only the same node or edge, and is no NULL key.
     #[test]
     fn a_node_or_edge_reference_keys_as_its_column_does() {
         let node = |id| HashKey::from_value(&Value::NodeRef(NodeId::new(id)));

@@ -214,6 +214,7 @@ impl SessionInner {
             return Ok(explain_result(
                 optimized_plan,
                 crate::query::optimizer::PlannerRules::all(),
+                grafeo_common::types::StatementLanguage::Sparql,
             ));
         }
 

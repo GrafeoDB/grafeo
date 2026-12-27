@@ -65,9 +65,10 @@ pub(crate) fn bind_body(
         substitute_params(&mut plan, &merged).map_err(in_procedure)?;
     }
     Binder::new().bind(&plan).map_err(in_procedure)?;
-    // A pattern through a node or edge bound before is checked, as in a
-    // session's plan (the optimizer's first pass; the body skips the
-    // optimizer).
+    // A condition runs where the names it reads are bound, and a pattern
+    // through a node or edge bound before is checked, as in a session's plan
+    // (the optimizer's first passes; the body skips the optimizer).
+    plan.root = crate::query::optimizer::place_conditions(plan.root, None);
     (plan.root, _) = crate::query::optimizer::close_cycles(plan.root, &[]);
     let known = known
         .cloned()

@@ -524,8 +524,12 @@ pub(super) fn find_shared_join_keys(left: &[String], right: &[String]) -> (Vec<u
 /// Column name that `resolve_expression_to_column` looks up for `expr`.
 ///
 /// - `Variable(name)`: `"name"`
-/// - `Property { variable, property }`: `"{variable}_{property}"` (LPG projections)
-/// - anything else: `"__expr_{expr:?}"`
+/// - `Property { variable, property }`: `"__expr_\0{variable}\0{property}"`
+/// - anything else: `"__expr_\0{expr:?}"`
+///
+/// The NUL keeps a synthetic column apart from a variable or an alias (`a.age`
+/// and a variable `a_age`), and `a.b_c` apart from `a_b.c`. It never reaches
+/// a result or a message.
 ///
 /// Planners that inject synthetic columns (aggregate and sort augmenting
 /// projections, LPG and RDF) must name them through this function so the
@@ -534,9 +538,9 @@ pub(crate) fn resolved_column_name(expr: &LogicalExpression) -> String {
     match expr {
         LogicalExpression::Variable(name) => name.clone(),
         LogicalExpression::Property { variable, property } => {
-            format!("{variable}_{property}")
+            format!("__expr_\0{variable}\0{property}")
         }
-        _ => format!("__expr_{expr:?}"),
+        _ => format!("__expr_\0{expr:?}"),
     }
 }
 
@@ -570,7 +574,7 @@ pub(crate) fn resolve_expression_to_column(
                 Error::Internal(format!("Variable '{name}' not found{context}"))
             }
             LogicalExpression::Property { variable, property } => Error::Internal(format!(
-                "Property column '{col_name}' not found{context} (from {variable}.{property})"
+                "Property '{variable}.{property}' not found{context}"
             )),
             _ => Error::Internal(format!(
                 "Cannot resolve expression to column{context}: {expr:?}"

@@ -491,6 +491,67 @@ impl SqlPgqTranslator {
         // 7b. Deferred ORDER BY for aggregate queries.
         // Applied after Aggregate so that output aliases (e.g., `cnt`) are resolvable.
         if is_aggregate_query && let Some(order_by) = &select.order_by {
+            let (returned, group_by, pattern) = match &plan {
+                LogicalOperator::Return(ret) => match ret.input.as_ref() {
+                    LogicalOperator::Aggregate(aggregate) => (
+                        ret.items.as_slice(),
+                        aggregate.group_by.as_slice(),
+                        match aggregate.input.as_ref() {
+                            LogicalOperator::Return(columns) if aggregate.group_by.is_empty() => {
+                                columns.input.bound_variables(None)
+                            }
+                            _ => None,
+                        },
+                    ),
+                    _ => (&[][..], &[][..], None),
+                },
+                _ => (&[][..], &[][..], None),
+            };
+            let is_returned = |name: &str| {
+                returned
+                    .iter()
+                    .any(|item| item.alias.as_deref() == Some(name))
+            };
+            // The SELECT's name for the group column `name`: the sort reads what is returned
+            let returned_as = |name: String| {
+                returned
+                    .iter()
+                    .find(|item| {
+                        matches!(&item.expression, LogicalExpression::Variable(v) if *v == name)
+                    })
+                    .and_then(|item| item.alias.clone())
+                    .or_else(|| (!is_returned(&name)).then_some(name))
+            };
+            // The grouping key that is `variable.property`, or the COLUMNS column of it,
+            // unless another column has the variable's name, which the key means then.
+            let grouped_column = |variable: &str, property: &str| {
+                let another = column_map.get(variable).is_some_and(
+                    |column| !matches!(column, ast::Expression::Variable(name) if name == variable),
+                );
+                group_by.iter().find_map(|key| match key {
+                    LogicalExpression::Property {
+                        variable: v,
+                        property: p,
+                    } if v == variable && p == property => {
+                        Some(crate::query::planner::common::expression_to_string(key))
+                    }
+                    LogicalExpression::Variable(column)
+                        if !another
+                            && matches!(column_map.get(column.as_str()),
+                                Some(ast::Expression::PropertyAccess { variable: v, property: p })
+                                    if v == variable && p == property) =>
+                    {
+                        Some(column.clone())
+                    }
+                    _ => None,
+                })
+            };
+            // Without groups there is one row, in order by any property of the pattern
+            let orders_one_row = |key: &LogicalExpression| {
+                group_by.is_empty()
+                    && matches!(key, LogicalExpression::Property { variable, .. }
+                        if pattern.as_ref().is_some_and(|names| names.contains(variable)))
+            };
             let keys: Vec<SortKey> = order_by
                 .iter()
                 .map(|item| {
@@ -498,8 +559,23 @@ impl SqlPgqTranslator {
                     // (e.g., `cnt`, `source`, `g.source`). We must NOT resolve
                     // through column_map because that maps back to graph-level
                     // expressions (e.g., `a.name`) which no longer exist after
-                    // the Aggregate operator.
-                    let expression = self.translate_expression(&item.expression, table_alias)?;
+                    // the Aggregate operator. A key that repeats a grouped
+                    // column's property (`a.name` of `COLUMNS (a.name AS who)`)
+                    // reads that column.
+                    let mut expression =
+                        self.translate_expression(&item.expression, table_alias)?;
+                    let column = match &expression {
+                        LogicalExpression::Property { variable, property } => {
+                            grouped_column(variable, property)
+                        }
+                        LogicalExpression::Variable(name) if !is_returned(name) => {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(name) = column.and_then(returned_as) {
+                        expression = LogicalExpression::Variable(name);
+                    }
                     Ok(SortKey {
                         expression,
                         order: match item.direction {
@@ -509,9 +585,15 @@ impl SqlPgqTranslator {
                         nulls: None,
                     })
                 })
+                .filter(|key: &Result<SortKey>| {
+                    !key.as_ref()
+                        .is_ok_and(|key| orders_one_row(&key.expression))
+                })
                 .collect::<Result<_>>()?;
 
-            plan = wrap_sort(plan, keys);
+            if !keys.is_empty() {
+                plan = wrap_sort(plan, keys);
+            }
         }
 
         // 8. SELECT DISTINCT → wrap with Distinct operator (it keeps the

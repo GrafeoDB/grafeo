@@ -1154,6 +1154,23 @@ mod filter_route_tests {
             ],
         },
         Case {
+            name: "edge condition into a path with a label on its end",
+            setup: Setup::Usual,
+            language: "gql",
+            query: "MATCH (a:P {k: 1})-[e:R WHERE e.w > 0]->{1,3}(b:P) RETURN b.name AS name",
+            routes: &[
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
+                "EdgeConditionIntoPath",
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
+                "Generic",
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
+                "PropertyIndex",
+            ],
+        },
+        Case {
             name: "seek by an indexed key",
             setup: Setup::Usual,
             language: "gql",

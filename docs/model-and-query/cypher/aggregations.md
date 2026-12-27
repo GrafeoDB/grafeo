@@ -20,7 +20,7 @@ Cypher provides aggregation functions for computing summaries over query results
 | `min()` | Minimum value |
 | `max()` | Maximum value |
 | `collect()` | Collect into list |
-| `percentile_disc()` | Discrete percentile |
+| `percentile_disc()` | Discrete percentile: the first value that this share of the values reaches, an integer if that value is one |
 | `percentile_cont()` | Continuous percentile |
 | `stdev()` | Sample standard deviation |
 | `stdevp()` | Population standard deviation |

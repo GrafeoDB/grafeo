@@ -425,3 +425,75 @@ tests:
     query: "MATCH (n:Person) WITH n.name AS name ORDER BY n.name, max(n.age) RETURN name"
     expect:
       error: "aggregating function in ORDER BY"
+
+  # ORDER BY reads the variables of the clause's input, also one the RETURN
+  # gives another name (#857)
+  # Reported by Meehai in #857.
+  - name: order_by_expression_over_a_variable_renamed_by_return
+    query: UNWIND [1, 3, 2] AS x RETURN x AS y ORDER BY -x
+    expect:
+      ordered: true
+      rows:
+        - [3]
+        - [2]
+        - [1]
+
+  - name: order_by_a_variable_renamed_by_return
+    query: UNWIND [1, 3, 2] AS x RETURN x AS y ORDER BY x
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [2]
+        - [3]
+
+  - name: order_by_expression_over_a_property_of_a_renamed_node
+    setup:
+      - "CREATE (:Person {name: 'Gus'})"
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) RETURN p AS person ORDER BY toLower(p.name)"
+    expect:
+      ordered: true
+      values: |
+        | person                      |
+        | (:Person {name: 'Alix'})    |
+        | (:Person {name: 'Gus'})     |
+        | (:Person {name: 'Vincent'}) |
+
+  - name: order_by_expression_over_a_renamed_column_of_with
+    setup:
+      - "CREATE (:Person {name: 'Gus'})"
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) WITH p.name AS name RETURN name AS who ORDER BY toLower(name)"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]
+
+  - name: order_by_expression_over_a_renamed_column_of_with_and_limit
+    setup:
+      - "CREATE (:Person {name: 'Gus'})"
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) WITH p.name AS name RETURN name AS who ORDER BY toLower(name) LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+
+  - name: order_by_a_renamed_column_of_with
+    setup:
+      - "CREATE (:Person {name: 'Gus'})"
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) WITH p.name AS name RETURN name AS who ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]

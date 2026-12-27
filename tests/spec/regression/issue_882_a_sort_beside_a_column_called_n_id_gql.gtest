@@ -1,0 +1,42 @@
+# A sort by `n.id` in a subquery read a column called `n_id` beside it, so the
+# rows came in the order of that column, and a LIMIT kept the wrong ones.
+# Reported by Threadwise in #882.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A sort by a property beside a column of its flat name
+  dataset: empty
+
+tests:
+
+  - name: the_rows_of_a_subquery_sorted_by_id
+    setup:
+      - "INSERT (:N {id: 1, text: 'c'}), (:N {id: 2, text: 'a'}), (:N {id: 3, text: 'b'})"
+    query: "CALL { MATCH (n:N) RETURN n, upper(n.text) AS n_id, n.text AS text ORDER BY n.id } RETURN text"
+    expect:
+      ordered: true
+      rows:
+        - [c]
+        - [a]
+        - [b]
+
+  - name: the_first_row_of_a_subquery_sorted_by_id
+    setup:
+      - "INSERT (:N {id: 1, text: 'c'}), (:N {id: 2, text: 'a'}), (:N {id: 3, text: 'b'})"
+    query: "CALL { MATCH (n:N) RETURN n, upper(n.text) AS n_id, n.text AS text ORDER BY n.id LIMIT 1 } RETURN text"
+    expect:
+      rows:
+        - [c]
+
+  - name: a_delete_after_a_subquery_sorted_by_id
+    setup:
+      - "INSERT (:N {id: 1, text: 'c'}), (:N {id: 2, text: 'a'}), (:N {id: 3, text: 'b'})"
+    statements:
+      - "CALL { MATCH (n:N) RETURN n, upper(n.text) AS n_id ORDER BY n.id LIMIT 1 } DETACH DELETE n"
+      - "MATCH (n:N) RETURN n.text"
+    expect:
+      rows:
+        - [a]
+        - [b]

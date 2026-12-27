@@ -190,3 +190,24 @@ tests:
         - [Gus, 25]
         - [Alix, 30]
         - [Vincent, 35]
+
+  # ORDER BY reads the variables of the clause's input, also one the RETURN
+  # gives another name (#857)
+  # Reported by Meehai in #857.
+  - name: order_by_expression_over_a_variable_renamed_by_return
+    query: FOR x IN [1, 3, 2] RETURN x AS y ORDER BY -x
+    expect:
+      ordered: true
+      rows:
+        - [3]
+        - [2]
+        - [1]
+
+  - name: order_by_a_variable_renamed_by_return
+    query: FOR x IN [1, 3, 2] RETURN x AS y ORDER BY x
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [2]
+        - [3]

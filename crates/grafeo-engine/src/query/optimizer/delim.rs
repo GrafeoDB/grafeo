@@ -244,6 +244,8 @@ fn delim_join_of(conjunct: &LogicalExpression, bound: &HashSet<String>) -> Optio
     }
     shared.sort();
     let rewritten = start_from_values(subplan.clone(), &shared)?;
+    let row = shared.iter().cloned().collect();
+    let rewritten = super::place_conditions(rewritten, Some(&row));
     // The join matches on the shared variables: the subquery must give them.
     let given = rewritten.bound_variables(None)?;
     shared
@@ -505,7 +507,7 @@ fn and_chain(expression: LogicalExpression, out: &mut Vec<LogicalExpression>) {
 }
 
 /// Whether `plan` scans RDF triples.
-fn holds_triples(plan: &LogicalOperator) -> bool {
+pub(super) fn holds_triples(plan: &LogicalOperator) -> bool {
     matches!(plan, LogicalOperator::TripleScan(_)) || plan.children().into_iter().any(holds_triples)
 }
 

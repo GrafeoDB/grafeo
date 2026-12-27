@@ -12,6 +12,8 @@
     feature = "sql-pgq"
 ))]
 pub(crate) mod common;
+#[cfg(any(feature = "gql", feature = "cypher"))]
+mod pattern_conditions;
 
 #[cfg(feature = "gql")]
 pub mod gql;

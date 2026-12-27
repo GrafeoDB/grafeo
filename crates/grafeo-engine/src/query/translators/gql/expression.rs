@@ -49,7 +49,12 @@ impl GqlTranslator {
         match expr {
             ast::Expression::Literal(lit) => self.translate_literal(lit),
             ast::Expression::Variable(name) => Ok(LogicalExpression::Variable(name.clone())),
-            ast::Expression::Parameter(name) => Ok(LogicalExpression::Parameter(name.clone())),
+            ast::Expression::Parameter(name) => Ok(self
+                .translated
+                .borrow()
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| LogicalExpression::Parameter(name.clone()))),
             ast::Expression::PropertyAccess { variable, property } => {
                 Ok(LogicalExpression::Property {
                     variable: variable.clone(),

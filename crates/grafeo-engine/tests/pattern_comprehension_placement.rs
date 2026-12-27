@@ -226,3 +226,83 @@ fn a_comprehension_from_a_value_is_refused_as_a_match_is() {
         "the same refusal"
     );
 }
+
+/// The alias of a pattern comprehension names nothing for the other items of its `RETURN`
+/// or `WITH`: a subquery beside it has the name for an element of its own, and the
+/// comprehension may take the name of a variable. The list was in a column of the alias
+/// while the items ran.
+///
+/// Reported by weeksie in #876.
+#[test]
+fn the_alias_of_a_comprehension_is_no_name_for_the_items_beside_it() {
+    let list = "[(a)-->(b) | b.name]";
+    // The count of each form for Alix, who knows Gus
+    for (item, count) in [
+        ("COUNT { (a)-[x*1..2]->() }", 1),
+        ("COUNT { (a)-[x]->() }", 1),
+        ("COUNT { MATCH (a)-->(x) }", 1),
+        ("COUNT { MATCH (a)-->(x) WHERE x.name = 'Gus' }", 1),
+        ("COUNT { MATCH (x:Person) }", 2),
+        ("CASE WHEN EXISTS { MATCH (a)-->(x) } THEN 1 ELSE 0 END", 1),
+        ("size([(a)-->(x) | x.name])", 1),
+        ("size([x IN [1, 2, 3] WHERE x > 1])", 2),
+    ] {
+        for clause in [
+            "RETURN @",
+            "WITH @ RETURN n, x",
+            "WITH a, @ RETURN n, x",
+            "WITH *, @ RETURN n, x",
+        ] {
+            for items in [
+                format!("{item} AS n, {list} AS x"),
+                format!("{list} AS x, {item} AS n"),
+            ] {
+                let db = friends();
+                let clause = clause.replace('@', &items);
+                let query = format!("MATCH (a:Person {{name: 'Alix'}}) {clause}");
+                let result = db
+                    .execute_cypher(&query)
+                    .unwrap_or_else(|error| panic!("{query}: {error}"));
+                let column = |name: &str| result.columns.iter().position(|c| c == name).unwrap();
+                let row = &result.rows()[0];
+                assert_eq!(row[column("n")], Value::Int64(count), "{query}");
+                assert_eq!(
+                    row[column("x")],
+                    Value::List(vec![Value::String("Gus".into())].into()),
+                    "{query}"
+                );
+                assert_eq!(result.rows().len(), 1, "{query}");
+            }
+        }
+    }
+
+    // The name of a variable of the row
+    let gus = vec![Value::List(vec![Value::String("Gus".into())].into())];
+    for query in [
+        "MATCH (a:Person {name: 'Alix'}) RETURN [(a)-->(b) | b.name] AS a",
+        "MATCH (a:Person {name: 'Alix'}) WITH [(a)-->(b) | b.name] AS a RETURN a",
+    ] {
+        check(&friends(), query, std::slice::from_ref(&gus));
+    }
+
+    // Only Gus knows nobody
+    let db = friends();
+    db.execute_cypher(
+        "MATCH (a:Person) WITH a, COUNT { (a)-[x]->() } AS n, [(a)-->(b) | b.name] AS x \
+         WHERE n = 0 DETACH DELETE a",
+    )
+    .unwrap();
+    check(
+        &db,
+        "MATCH (a:Person) RETURN a.name",
+        &[vec![Value::String("Alix".into())]],
+    );
+}
+
+/// `(:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})`.
+fn friends() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute_cypher("CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})")
+        .unwrap();
+    db
+}

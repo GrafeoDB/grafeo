@@ -47,11 +47,11 @@ use super::expand::PendingEdgeCondition;
 use super::seek::{CheckedScan, LookupLabels, SeekChoice};
 use super::value_join::ValueJoin;
 use super::{
-    Arc, BinaryOp, EmptyOperator, Error, ExpressionPredicate, FilterOp, FilterOperator, GraphStore,
-    HashJoinOperator, HashMap, LogicalExpression, LogicalOperator, NodeListOperator, NodeScanOp,
-    Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value, common,
+    Arc, BinaryOp, EmptyOperator, Error, ExpandOp, ExpressionPredicate, FilterOp, FilterOperator,
+    GraphStore, HashJoinOperator, HashMap, LogicalExpression, LogicalOperator, NodeListOperator,
+    NodeScanOp, Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value, common,
 };
-use crate::query::optimizer::{close_cycles, names_each_once};
+use crate::query::optimizer::{close_cycles, holds_conditions, names_each_once, place_conditions};
 use crate::query::plan::PushdownHint;
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{BuiltinFunction, Callee};
@@ -72,11 +72,7 @@ pub(super) enum FilterRoute<'a> {
     /// alone.
     IntersectionClosing,
     /// Conditions on every edge of a variable-length path, checked during the expand's search.
-    EdgeConditionIntoPath {
-        path: &'a str,
-        taken: Vec<PendingEdgeCondition>,
-        kept: Vec<LogicalExpression>,
-    },
+    EdgeConditionIntoPath(EdgeConditions<'a>),
     /// A lookup of the node per input row, by a key or an ID.
     NodeSeek {
         below: CheckedScan<'a>,
@@ -156,7 +152,7 @@ impl FilterRoute<'_> {
             Self::ExistsJoin { .. } => "ExistsJoin",
             Self::LiftedSubqueries => "LiftedSubqueries",
             Self::IntersectionClosing => "IntersectionClosing",
-            Self::EdgeConditionIntoPath { .. } => "EdgeConditionIntoPath",
+            Self::EdgeConditionIntoPath(_) => "EdgeConditionIntoPath",
             Self::NodeSeek { .. } => "NodeSeek",
             Self::ValueJoin(_) => "ValueJoin",
             Self::PropertyIndex { .. } => "PropertyIndex",
@@ -444,8 +440,8 @@ impl super::Planner {
                 }
                 FilterRoute::LiftedSubqueries => return self.plan_filter_with_subqueries(filter),
                 FilterRoute::IntersectionClosing => return self.plan_input(&filter.input),
-                FilterRoute::EdgeConditionIntoPath { path, taken, kept } => {
-                    return self.plan_filter_into_variable_length_expand(filter, path, taken, kept);
+                FilterRoute::EdgeConditionIntoPath(conditions) => {
+                    return self.plan_filter_into_variable_length_expand(filter, conditions);
                 }
                 FilterRoute::NodeSeek {
                     below,
@@ -626,59 +622,52 @@ impl super::Planner {
         Ok((operator, columns))
     }
 
-    /// [`FilterRoute::EdgeConditionIntoPath`] for the `all(hop IN edges(path) WHERE condition)`
-    /// conjuncts of a filter right over the variable-length expand that binds `path`, whose
-    /// condition reads the one edge and the input row only (a conjunct that reads anything else
-    /// stays in the filter). `None` when no conjunct qualifies.
+    /// [`FilterRoute::EdgeConditionIntoPath`] for the conjuncts of `filter` that are conditions
+    /// on every edge of the path below it (see [`edge_conditions`]).
     fn edge_condition_route<'a, R: FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
     ) -> Guarded<'a, R> {
-        let LogicalOperator::Expand(expand) = filter.input.as_ref() else {
-            return None;
-        };
-        let path = expand.path_alias.as_deref()?;
-        if !expand.is_variable_length() {
-            return None;
-        }
-        if planner_of!(reads).reachability_mode(expand).is_some() {
-            return None;
-        }
-        let row = expand.input.bound_variables(None)?;
-        let mut conjuncts = Vec::new();
-        split_conjuncts(&filter.predicate, &mut conjuncts);
-        let mut taken = Vec::new();
-        let mut kept = Vec::new();
-        for conjunct in conjuncts {
-            match edge_condition_of(&conjunct, path, &row) {
-                Some((hop, predicate)) => taken.push(PendingEdgeCondition {
-                    path: path.to_string(),
-                    hops: vec![hop],
-                    predicate,
-                }),
-                None => kept.push(conjunct),
-            }
-        }
-        if taken.is_empty() {
-            return None;
-        }
-        Some(Ok(FilterRoute::EdgeConditionIntoPath { path, taken, kept }))
+        // A plan without such a path asks for no planner, which a recipe does not have
+        path_below(filter)?;
+        let kinds = planner_of!(reads).equal_across_kinds();
+        edge_conditions(filter, kinds)
+            .map(|conditions| Ok(FilterRoute::EdgeConditionIntoPath(conditions)))
     }
 
-    /// Plans the conditions `taken` of a filter right over the variable-length expand that binds
-    /// `path` as a check of each edge during its search, and the `kept` conjuncts above it: a
+    /// Plans the conditions `taken` of a filter over the variable-length expand that binds `path`
+    /// as a check of each edge during its search, and the `kept` conjuncts above it: a
     /// path stops at its first edge that fails, instead of being enumerated whole and dropped
     /// after. That holds the same paths, as each condition reads the one edge and the input row
     /// only.
     fn plan_filter_into_variable_length_expand(
         &self,
         filter: &FilterOp,
-        path: &str,
-        taken: Vec<PendingEdgeCondition>,
-        kept: Vec<LogicalExpression>,
+        conditions: EdgeConditions<'_>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        self.pending_edge_conditions.borrow_mut().extend(taken);
+        let EdgeConditions {
+            expand,
+            path,
+            taken,
+            kept,
+        } = conditions;
+        self.pending_edge_conditions
+            .borrow_mut()
+            .extend(
+                taken
+                    .into_iter()
+                    .map(|(hop, predicate)| PendingEdgeCondition {
+                        path: path.to_string(),
+                        hops: vec![hop],
+                        predicate,
+                    }),
+            );
         let planned = match join_conjuncts(kept) {
+            // Over the input itself: a copy of it has no reachability search (see
+            // `reachability_of`), and what is kept above one holds no subquery to plan.
+            Some(predicate) if self.reachability_of(expand).is_some() => self
+                .plan_input(&filter.input)
+                .and_then(|(input, columns)| self.filter_over(filter, &predicate, input, columns)),
             Some(predicate) => self.plan_filter(&FilterOp {
                 predicate,
                 input: filter.input.clone(),
@@ -686,10 +675,14 @@ impl super::Planner {
             }),
             None => self.plan_input(&filter.input),
         };
-        // The expand took its conditions; drop any it did not reach.
-        self.pending_edge_conditions
-            .borrow_mut()
-            .retain(|condition| condition.path != path);
+        let mut pending = self.pending_edge_conditions.borrow_mut();
+        let waiting = pending.len();
+        pending.retain(|condition| condition.path != path);
+        if planned.is_ok() && pending.len() < waiting {
+            return Err(Error::Internal(format!(
+                "a condition on the edges of '{path}' was not planned"
+            )));
+        }
         planned
     }
 
@@ -893,8 +886,14 @@ impl super::Planner {
             Some(filter) => self.plan_filter(filter)?,
             None => self.plan_operator(input)?,
         };
+        let mut row: Option<HashSet<String>> = None;
         let mut steps = Steps::over(rows);
         for (subquery, negated) in joins {
+            let placed = holds_conditions(subquery).then(|| {
+                let row = row.get_or_insert_with(|| columns.iter().cloned().collect());
+                place_conditions(subquery.clone(), Some(row))
+            });
+            let subquery = placed.as_ref().unwrap_or(subquery);
             // A body that comes back to a node of its own (`(n)<--()-->(n)`).
             let closed =
                 (!names_each_once(subquery)).then(|| close_cycles(subquery.clone(), &columns).0);
@@ -1777,12 +1776,9 @@ impl super::Planner {
     pub(super) fn equal_across_kinds(
         &self,
     ) -> grafeo_core::execution::operators::value_utils::EqualAcrossKinds {
-        use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
-        if self.session_context.language == grafeo_common::types::StatementLanguage::SqlPgq {
-            EqualAcrossKinds::Raises
-        } else {
-            EqualAcrossKinds::False
-        }
+        grafeo_core::execution::operators::value_utils::EqualAcrossKinds::of(
+            self.session_context.language,
+        )
     }
 
     /// What a lookup of a key gives a value of another kind: the statement's rule (see
@@ -2779,6 +2775,76 @@ fn split_conjuncts(predicate: &LogicalExpression, out: &mut Vec<LogicalExpressio
 /// The `AND` of `conjuncts`, or `None` when there are none.
 fn join_conjuncts(conjuncts: Vec<LogicalExpression>) -> Option<LogicalExpression> {
     LogicalExpression::conjunction(conjuncts)
+}
+
+/// The conjuncts of a filter over the variable-length `expand` that binds `path`: what the
+/// expand checks of each edge during its search, and the rest.
+pub(super) struct EdgeConditions<'a> {
+    pub(super) expand: &'a ExpandOp,
+    path: &'a str,
+    /// The name each condition reads the edge as, and the condition.
+    pub(super) taken: Vec<(String, LogicalExpression)>,
+    /// The conjuncts that stay in the filter.
+    pub(super) kept: Vec<LogicalExpression>,
+}
+
+/// The variable-length expand below `filter` that binds a path, and the path's name. Other
+/// filters may stand between the two.
+fn path_below(filter: &FilterOp) -> Option<(&ExpandOp, &str)> {
+    let mut below = filter.input.as_ref();
+    while let LogicalOperator::Filter(check) = below {
+        below = check.input.as_ref();
+    }
+    match below {
+        LogicalOperator::Expand(expand) if expand.is_variable_length() => {
+            Some((expand, expand.path_alias.as_deref()?))
+        }
+        _ => None,
+    }
+}
+
+/// The `all(hop IN edges(path) WHERE condition)` conjuncts of a filter over the variable-length
+/// expand that binds `path`, whose condition reads the one edge and the input row only (a
+/// conjunct that reads anything else is kept). Other filters may stand between the two, as the
+/// optimizer puts what cannot raise lowest: a condition that may raise passes no written check
+/// among them. `None` when no conjunct qualifies. The search for reachability expands asks this
+/// too, so that both know the same conjuncts to leave the filter.
+pub(super) fn edge_conditions(
+    filter: &FilterOp,
+    kinds: grafeo_core::execution::operators::value_utils::EqualAcrossKinds,
+) -> Option<EdgeConditions<'_>> {
+    let (expand, path) = path_below(filter)?;
+    let mut below = filter.input.as_ref();
+    let mut between = Vec::new();
+    while let LogicalOperator::Filter(check) = below {
+        split_conjuncts(&check.predicate, &mut between);
+        below = check.input.as_ref();
+    }
+    let row = expand.input.bound_variables(None)?;
+    let checked_before = between.iter().any(|check| {
+        label_union_variable(check).is_none() && crate::query::optimizer::is_written_check(check)
+    });
+    let mut conjuncts = Vec::new();
+    split_conjuncts(&filter.predicate, &mut conjuncts);
+    let mut taken = Vec::new();
+    let mut kept = Vec::new();
+    for conjunct in conjuncts {
+        match edge_condition_of(&conjunct, path, &row) {
+            Some(condition)
+                if !checked_before
+                    || crate::query::optimizer::cannot_raise(&condition.1, kinds) =>
+            {
+                taken.push(condition);
+            }
+            _ => kept.push(conjunct),
+        }
+    }
+    (!taken.is_empty()).then_some(EdgeConditions {
+        expand,
+        path,
+        taken,
+        kept,
+    })
 }
 
 /// The hop and the condition of `all(hop IN edges(path) WHERE condition)`

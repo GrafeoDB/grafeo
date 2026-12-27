@@ -2313,8 +2313,8 @@ impl ExpressionPredicate {
     /// column gives its type (the planner types a column by what it holds);
     /// `nodes(p)`, `relationships(p)`, `startNode(r)` and `endNode(r)` give
     /// theirs; list and map literals, keys, items, slices, `head`, `last`,
-    /// `tail` and `reverse` follow what they are made of or read from. A
-    /// plain value, and anything else, is `Any`.
+    /// `tail` and `reverse` follow what they are made of or read from, and a
+    /// `CASE` the part it takes. A plain value, and anything else, is `Any`.
     fn shape(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> LogicalType {
         let column = |name: &str| {
             self.variable_columns
@@ -2380,6 +2380,15 @@ impl ExpressionPredicate {
                     .map(|(key, value)| (key.clone(), self.shape(value, chunk, row)))
                     .collect(),
             ),
+            FilterExpression::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => self
+                .case_part(operand.as_deref(), when_clauses, chunk, row)
+                .map(|index| &when_clauses[index].1)
+                .or(else_clause.as_deref())
+                .map_or(LogicalType::Any, |part| self.shape(part, chunk, row)),
             _ => LogicalType::Any,
         }
     }

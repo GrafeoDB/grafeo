@@ -3,8 +3,8 @@
   "toolchain": "1.100.0",
   "work": {
     "changed agg_out_degree_top10": {
-      "allocated_bytes": 12023861,
-      "allocations": 30124,
+      "allocated_bytes": 11865621,
+      "allocations": 30109,
       "budget_checks": 6,
       "chunks_built": 6,
       "column_reads": 9900,
@@ -329,8 +329,8 @@
     },
     "changed pm_two_hop_top10": {
       "adjacency_reads": 10729,
-      "allocated_bytes": 25104293,
-      "allocations": 71958,
+      "allocated_bytes": 25088437,
+      "allocations": 71955,
       "budget_checks": 3,
       "chunks_built": 2,
       "column_reads": 10993,
@@ -347,8 +347,8 @@
       "visibility_tests": 364329
     },
     "changed scan_aggregate": {
-      "allocated_bytes": 2028391,
-      "allocations": 335,
+      "allocated_bytes": 2012431,
+      "allocations": 334,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -463,8 +463,8 @@
       "visibility_tests": 398927
     },
     "changed scan_order_limit": {
-      "allocated_bytes": 16478858,
-      "allocations": 51252,
+      "allocated_bytes": 16480090,
+      "allocations": 51251,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 298862,
@@ -476,13 +476,13 @@
       "rowgroup_lookups": 99862,
       "rows_built": 20,
       "stamped_reads": 102950,
-      "string_clones": 50169,
+      "string_clones": 50149,
       "value_compares": 51270,
       "visibility_tests": 299789
     },
     "changed scan_order_limit_sql": {
-      "allocated_bytes": 18313529,
-      "allocations": 51284,
+      "allocated_bytes": 17915361,
+      "allocations": 51259,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 298902,
@@ -511,8 +511,8 @@
       "visibility_tests": 80
     },
     "loaded agg_out_degree_top10": {
-      "allocated_bytes": 12029176,
-      "allocations": 30750,
+      "allocated_bytes": 11869336,
+      "allocations": 30735,
       "budget_checks": 6,
       "chunks_built": 6,
       "column_reads": 10000,
@@ -836,8 +836,8 @@
     },
     "loaded pm_two_hop_top10": {
       "adjacency_reads": 10732,
-      "allocated_bytes": 25266422,
-      "allocations": 73230,
+      "allocated_bytes": 25250454,
+      "allocations": 73227,
       "budget_checks": 3,
       "chunks_built": 2,
       "column_reads": 11000,
@@ -854,8 +854,8 @@
       "visibility_tests": 365575
     },
     "loaded scan_aggregate": {
-      "allocated_bytes": 2059367,
-      "allocations": 804,
+      "allocated_bytes": 2043407,
+      "allocations": 803,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -972,8 +972,8 @@
       "visibility_tests": 203126
     },
     "loaded scan_order_limit": {
-      "allocated_bytes": 16570809,
-      "allocations": 51846,
+      "allocated_bytes": 16572041,
+      "allocations": 51845,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300334,
@@ -985,13 +985,13 @@
       "plans_built": 1,
       "rowgroup_lookups": 100334,
       "rows_built": 20,
-      "string_clones": 50406,
+      "string_clones": 50386,
       "value_compares": 51508,
       "visibility_tests": 103460
     },
     "loaded scan_order_limit_sql": {
-      "allocated_bytes": 18410644,
-      "allocations": 51879,
+      "allocated_bytes": 18010588,
+      "allocations": 51854,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300374,
@@ -1034,8 +1034,8 @@
       "visibility_tests": 10157
     },
     "reopened city_counts": {
-      "allocated_bytes": 2268353,
-      "allocations": 11541,
+      "allocated_bytes": 2188593,
+      "allocations": 11536,
       "budget_checks": 3,
       "chunks_built": 1,
       "column_reads": 10000,

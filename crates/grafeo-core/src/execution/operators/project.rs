@@ -513,9 +513,12 @@ impl ProjectOperator {
 
     /// The projections of `input`: the first chunk of its output. The others
     /// go to `pending`.
-    fn project(&mut self, input: &DataChunk) -> OperatorResult {
+    fn project(&mut self, mut input: DataChunk) -> OperatorResult {
         // Create output chunk
         let mut output = DataChunk::with_capacity(&self.output_types, input.row_count());
+        // The columns to pass on as they are, by output and input index: taken
+        // out of the input once every other projection has read it.
+        let mut passed_on: Vec<(usize, usize)> = Vec::new();
 
         // Evaluate each projection
         for (i, proj) in self.projections.iter().enumerate() {
@@ -525,6 +528,18 @@ impl ProjectOperator {
                     let input_col = input.column(*col_idx).ok_or_else(|| {
                         OperatorError::ColumnNotFound(format!("Column {col_idx}"))
                     })?;
+
+                    // The last copy of a column that keeps its rows and type
+                    let later = &self.projections[i + 1..];
+                    if !(later.iter()).any(|p| matches!(p, ProjectExpr::Column(c) if c == col_idx))
+                        && input.selection().is_none()
+                        && input_col.len() == input.row_count()
+                        && (self.output_types[i] == LogicalType::Any
+                            || self.output_types[i] == *input_col.data_type())
+                    {
+                        passed_on.push((i, *col_idx));
+                        continue;
+                    }
 
                     let output_col = output
                         .column_mut(i)
@@ -701,7 +716,7 @@ impl ProjectOperator {
                         LogicalType::Node | LogicalType::Edge
                     );
                     for row in input.selected_indices() {
-                        let value = evaluator.eval_at(input, row)?.unwrap_or(Value::Null);
+                        let value = evaluator.eval_at(&input, row)?.unwrap_or(Value::Null);
                         let value = if entities { entity_id(value) } else { value };
                         output_col.push_value(value);
                     }
@@ -776,7 +791,7 @@ impl ProjectOperator {
 
                     let shape = kind.logical_type();
                     for row in input.selected_indices() {
-                        let value = evaluator.eval_at(input, row)?.unwrap_or(Value::Null);
+                        let value = evaluator.eval_at(&input, row)?.unwrap_or(Value::Null);
                         output_col.push_value(resolve_entities(
                             store.as_ref(),
                             view,
@@ -810,7 +825,20 @@ impl ProjectOperator {
             }
         }
 
+        for (i, col_idx) in passed_on {
+            let output_col = output
+                .column_mut(i)
+                .expect("column exists: index matches projection schema");
+            let input_col = input
+                .column_mut(col_idx)
+                .expect("column exists: it was found above");
+            std::mem::swap(output_col, input_col);
+        }
+
         output.set_count(input.row_count());
+        // A column passed on has the room its producer gave it, which may be
+        // for many more rows, and what keeps the chunk counts its rows only.
+        let output = output.fitted();
         let per_row = if self.resolves_references {
             self.resolve_references(&output)?
         } else {
@@ -836,7 +864,7 @@ impl Operator for ProjectOperator {
         let Some(input) = self.child.next()? else {
             return Ok(None);
         };
-        self.project(&input)
+        self.project(input)
     }
 
     fn reset(&mut self) {
@@ -913,7 +941,7 @@ struct ProjectingSink<'a> {
 
 impl Sink for ProjectingSink<'_> {
     fn consume(&mut self, chunk: DataChunk) -> Result<bool, OperatorError> {
-        let mut next = self.project.project(&chunk)?;
+        let mut next = self.project.project(chunk)?;
         while let Some(chunk) = next {
             if !self.sink.consume(chunk)? {
                 self.project.pending.clear();
@@ -1264,6 +1292,207 @@ mod tests {
         fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
             self
         }
+    }
+
+    /// What `projections` with the column types `types` make of the chunk `chunk` gives, from
+    /// `next` and from a sink: a chunk each.
+    fn projected_chunks(
+        chunk: impl Fn() -> DataChunk,
+        projections: fn() -> Vec<ProjectExpr>,
+        types: &[LogicalType],
+    ) -> [DataChunk; 2] {
+        #[derive(Default)]
+        struct Collect(Vec<DataChunk>);
+        impl Sink for Collect {
+            fn consume(&mut self, chunk: DataChunk) -> Result<bool, OperatorError> {
+                self.0.push(chunk);
+                Ok(true)
+            }
+            fn finalize(&mut self) -> Result<(), OperatorError> {
+                Ok(())
+            }
+            fn name(&self) -> &'static str {
+                "Collect"
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+                self
+            }
+        }
+
+        let project = |chunks| {
+            let scan = MockScanOperator {
+                chunks,
+                position: 0,
+            };
+            ProjectOperator::new(Box::new(scan), projections(), types.to_vec())
+        };
+        let mut operator = project(vec![chunk()]);
+        let pulled = operator.next().unwrap().unwrap();
+        assert!(operator.next().unwrap().is_none());
+        let mut pushed = Collect::default();
+        ProjectingSink {
+            project: &mut project(Vec::new()),
+            sink: &mut pushed,
+        }
+        .consume(chunk())
+        .unwrap();
+        assert_eq!(pushed.0.len(), 1);
+        [pulled, pushed.0.remove(0)]
+    }
+
+    /// The rows and the column types of [`projected_chunks`], the same from both.
+    fn projected(
+        chunk: &DataChunk,
+        projections: fn() -> Vec<ProjectExpr>,
+        types: &[LogicalType],
+    ) -> (Vec<Vec<Value>>, Vec<LogicalType>) {
+        let rows = |chunk: &DataChunk| -> Vec<Vec<Value>> {
+            assert!(chunk.selection().is_none());
+            for column in chunk.columns() {
+                assert_eq!(column.len(), chunk.row_count());
+            }
+            let row = |row| {
+                let values = chunk.columns().iter();
+                values
+                    .map(|column| column.kept_value(row).unwrap_or(Value::Null))
+                    .collect()
+            };
+            (0..chunk.row_count()).map(row).collect()
+        };
+        let [pulled, pushed] = projected_chunks(|| chunk.clone(), projections, types);
+        assert_eq!(rows(&pulled), rows(&pushed));
+        assert_eq!(pulled.column_types(), pushed.column_types());
+        (rows(&pulled), pulled.column_types())
+    }
+
+    /// A column passed on gives the values of its selected rows, the nulls too, whether it goes on
+    /// whole or is copied, and beside projections that read it.
+    #[test]
+    fn a_column_passed_on_keeps_its_values() {
+        let name = |name: &str| Value::from(name);
+        let mut names = ValueVector::with_type(LogicalType::String);
+        let mut ages = ValueVector::with_type(LogicalType::Int64);
+        let mut nodes = ValueVector::with_type(LogicalType::Node);
+        let mut edges = ValueVector::with_type(LogicalType::Edge);
+        let mut mixed = ValueVector::new();
+        for (row, value) in [name("Mia"), Value::Null, name("Butch")]
+            .into_iter()
+            .enumerate()
+        {
+            names.push_value(value);
+            ages.push_int64(20 + i64::try_from(row).unwrap());
+            nodes.push_node_id(NodeId::new(row as u64));
+            edges.push_edge_id(EdgeId::new(7 + row as u64));
+        }
+        for value in [Value::Int64(1), name("a"), Value::Null] {
+            mixed.push_value(value);
+        }
+        let whole = DataChunk::new(vec![names, ages, nodes, edges, mixed]);
+        let mut selected = whole.clone();
+        selected.set_selection(crate::execution::SelectionVector::from_predicate(
+            3,
+            |row| row != 1,
+        ));
+        let mut empty = whole.clone();
+        empty.reset();
+
+        // Node and edge ids, a column twice around one that reads it, and a constant
+        let projections = || {
+            vec![
+                ProjectExpr::Column(0),
+                ProjectExpr::Column(2),
+                ProjectExpr::Coalesce {
+                    first: 0,
+                    second: 1,
+                },
+                ProjectExpr::Column(3),
+                ProjectExpr::Column(0),
+                ProjectExpr::Constant(Value::Int64(5)),
+                ProjectExpr::Column(4),
+                ProjectExpr::Column(0),
+            ]
+        };
+        let row = |row: u64, value: Value, age: i64, mixed: Value| {
+            let first = if value.is_null() {
+                Value::Int64(age)
+            } else {
+                value.clone()
+            };
+            vec![
+                value.clone(),
+                Value::NodeRef(NodeId::new(row)),
+                first,
+                Value::EdgeRef(EdgeId::new(7 + row)),
+                value.clone(),
+                Value::Int64(5),
+                mixed,
+                value,
+            ]
+        };
+        let expected = [
+            row(0, name("Mia"), 20, Value::Int64(1)),
+            row(1, Value::Null, 21, name("a")),
+            row(2, name("Butch"), 22, Value::Null),
+        ];
+        let any = [const { LogicalType::Any }; 8];
+        let mut own = any.clone();
+        own[0] = LogicalType::String;
+        own[1] = LogicalType::Node;
+        own[3] = LogicalType::Edge;
+        for types in [any, own] {
+            let (rows, columns) = projected(&whole, projections, &types);
+            assert_eq!(rows, expected);
+            assert_eq!(columns[1], LogicalType::Node);
+            assert_eq!(columns[3], LogicalType::Edge);
+            let (rows, _) = projected(&selected, projections, &types);
+            assert_eq!(rows, [expected[0].clone(), expected[2].clone()]);
+            let (rows, columns) = projected(&empty, projections, &types);
+            assert_eq!(rows, Vec::<Vec<Value>>::new());
+            assert_eq!(columns.len(), 8);
+        }
+    }
+
+    /// A chunk of one row with room for many gives a chunk with room for its row: a sort or a join
+    /// that keeps the chunk counts the rows.
+    #[test]
+    fn a_column_passed_on_keeps_no_room_beyond_its_rows() {
+        let own = [LogicalType::String, LogicalType::Node, LogicalType::Any];
+        let any = [const { LogicalType::Any }; 3];
+        let with_room = || {
+            let mut chunk = DataChunk::with_capacity(&own, 2048);
+            let mia = [Value::from("Mia"), Value::Int64(1), Value::Int64(1)];
+            for (column, value) in mia.into_iter().enumerate() {
+                chunk.column_mut(column).unwrap().push_value(value);
+            }
+            chunk.set_count(1);
+            chunk
+        };
+        let projections = || (0..3).map(ProjectExpr::Column).collect();
+        for types in [&own, &any] {
+            for chunk in projected_chunks(with_room, projections, types) {
+                assert_eq!(chunk.row_count(), 1);
+                for column in chunk.columns() {
+                    let room = column.slot_bytes();
+                    let kind = column.data_type();
+                    assert!(room <= size_of::<Value>(), "{kind:?}: {room}");
+                }
+            }
+        }
+    }
+
+    /// A column whose declared type is another one than its own is copied into that type.
+    #[test]
+    fn a_column_of_another_type_is_copied_into_the_declared_one() {
+        let mut ids = ValueVector::with_type(LogicalType::Int64);
+        ids.push_int64(3);
+        ids.push_value(Value::Null);
+        let chunk = DataChunk::new(vec![ids]);
+        let projections = || vec![ProjectExpr::Column(0), ProjectExpr::Column(0)];
+        let types = [LogicalType::Node, LogicalType::Int64];
+        let (rows, columns) = projected(&chunk, projections, &types);
+        assert_eq!(columns, types);
+        assert_eq!(rows[0], [Value::NodeRef(NodeId::new(3)), Value::Int64(3)]);
+        assert_eq!(rows[1], [Value::Null, Value::Null]);
     }
 
     #[test]

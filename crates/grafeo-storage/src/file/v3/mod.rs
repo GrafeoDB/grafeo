@@ -11,7 +11,7 @@ pub mod writer;
 
 pub use cipher::ChunkCipher;
 pub use reader::{ImageReader, SectionChunks};
-pub use writer::{CheckpointStats, CheckpointWriter};
+pub use writer::{CheckpointStats, CheckpointWriter, ReusedChunks};
 
 #[cfg(test)]
 mod tests {

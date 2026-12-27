@@ -16,7 +16,7 @@ use std::fs::File;
 use grafeo_common::storage::{
     ChunkIdentities, ChunkMeta, ImageId, SectionSink, SectionSource, SectionType,
 };
-use grafeo_common::testing::crash::maybe_fail;
+use grafeo_common::testing::crash::{maybe_crash, maybe_fail};
 use grafeo_common::utils::error::{Error, Result};
 
 use super::alloc::{PageAllocator, PageRun};
@@ -43,11 +43,30 @@ pub struct CheckpointStats {
     pub bytes_reused: u64,
     /// Of the reused chunks, those copied as they are stored into free pages:
     /// nearer the start of the file, so the file can shrink (see
-    /// [`CheckpointWriter::following`]), or off a page with something behind
-    /// them (see [`CheckpointWriter::leaving_tails`]).
+    /// [`CheckpointWriter::moving_down`]), off a page with something behind
+    /// them (see [`CheckpointWriter::leaving_tails`]), or into one block (see
+    /// [`CheckpointWriter::packing`]).
     pub chunks_moved: usize,
     /// The bytes those chunks are stored in.
     pub bytes_moved: u64,
+}
+
+/// Where a checkpoint puts the chunks it takes over from the image it follows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReusedChunks {
+    /// They stay, but for those that move down once half of the pages the
+    /// image spans are free (see [`CheckpointWriter::following`]).
+    #[default]
+    InPlace,
+    /// Those past the live size move down, whatever is free (see
+    /// [`CheckpointWriter::moving_down`]).
+    MovedDown,
+    /// As [`InPlace`](Self::InPlace), and off a page with something behind
+    /// them (see [`CheckpointWriter::leaving_tails`]).
+    LeavingTails,
+    /// Behind a dense start of the file, in one block (see
+    /// [`CheckpointWriter::packing`]).
+    Packed,
 }
 
 /// Where a stored chunk lies: offset, stored length and CRC of the stored
@@ -130,8 +149,14 @@ pub struct CheckpointWriter<'a> {
     following: Option<(ImageId, &'a ImageReader<'a>)>,
     /// That image's chunks of the current section.
     previous: Option<SectionChunks<'a>>,
-    /// Whether a reused chunk moves into a free run before it.
-    relocate: bool,
+    /// The page that image would end at without free pages.
+    live_end: u64,
+    /// The page past which a reused chunk moves into a free run before it,
+    /// `None` when none moves.
+    moves_past: Option<u64>,
+    /// Whether it moves past the end of the file instead (see
+    /// [`packing`](Self::packing)).
+    appends: bool,
     /// Whether a reused chunk moves off a page that holds something else
     /// behind it.
     leaves_tails: bool,
@@ -163,7 +188,9 @@ impl<'a> CheckpointWriter<'a> {
             current: None,
             following: None,
             previous: None,
-            relocate: false,
+            live_end: super::header::DATA_START_PAGE,
+            moves_past: None,
+            appends: false,
             leaves_tails: false,
             // Unknown: every page may hold something.
             length_before: file.metadata().map_or(u64::MAX, |metadata| metadata.len()),
@@ -182,12 +209,9 @@ impl<'a> CheckpointWriter<'a> {
     /// image's are), so no chunk is written over a reused one.
     ///
     /// A reused chunk stays where it is, unless at least half of the pages
-    /// the image spans are free: then a reused chunk that fits a free run
-    /// before it is copied there as it is stored (its bytes, CRC and, for an
-    /// encrypted file, nonce stay valid: a chunk's associated data does not
-    /// name its offset), so the new image packs towards the start of the file
-    /// and the file is cut after it. A file whose data shrank then shrinks
-    /// too, instead of keeping its reused chunks where its end was.
+    /// the image spans are free: then they move as with
+    /// [`moving_down`](Self::moving_down). With less free the next checkpoint
+    /// fills those pages, and moving would only write more.
     #[must_use]
     pub fn following(mut self, image: ImageId, reader: &'a ImageReader<'a>) -> Self {
         let runs = reader.used_runs();
@@ -197,9 +221,23 @@ impl<'a> CheckpointWriter<'a> {
             .map(|run| run.first + run.count)
             .max()
             .unwrap_or(super::header::DATA_START_PAGE);
-        let span = end.saturating_sub(super::header::DATA_START_PAGE);
-        self.relocate = span.saturating_sub(used) >= used;
+        self.live_end = super::header::DATA_START_PAGE.saturating_add(used);
+        let free = end.saturating_sub(self.live_end);
+        self.moves_past = (free >= used).then_some(self.live_end);
         self.following = Some((image, reader));
+        self
+    }
+
+    /// The same writer, for an image whose reused chunks give free pages
+    /// back: one that ends past the pages the image would span without free
+    /// ones, and fits a free run before it, is copied there as it is stored
+    /// (its bytes, CRC and, for an encrypted file, nonce stay valid: a chunk's
+    /// associated data does not name its offset), so the file can be cut after
+    /// the new image. A chunk before that page stays: moving it would not
+    /// shorten the file.
+    #[must_use]
+    pub fn moving_down(mut self) -> Self {
+        self.moves_past = Some(self.live_end);
         self
     }
 
@@ -211,6 +249,58 @@ impl<'a> CheckpointWriter<'a> {
     #[must_use]
     pub fn leaving_tails(mut self) -> Self {
         self.leaves_tails = true;
+        self
+    }
+
+    /// The same writer, for an image that reuses its chunks and packs them:
+    /// the chunks at the start of the file stay while the gaps between them
+    /// are worth at most 1/32 of the chunks' pages, and the others move behind
+    /// them. When the free pages there do not hold them all, every block goes
+    /// past the end of the file, far enough that the next packing checkpoint
+    /// finds the room, so two of them leave the file dense.
+    #[must_use]
+    pub fn packing(mut self) -> Self {
+        let Some((_, reader)) = self.following else {
+            return self;
+        };
+        let mut chunks: Vec<PageRun> = reader
+            .entries()
+            .iter()
+            .map(DirectoryEntry::run)
+            .filter(|run| run.count > 0)
+            .collect();
+        chunks.sort_unstable();
+        let allowed = chunks.iter().map(|run| run.count).sum::<u64>() / 32;
+        let mut kept_end = super::header::DATA_START_PAGE;
+        let mut gaps = 0;
+        let mut kept = 0;
+        for run in &chunks {
+            gaps += run.first - kept_end;
+            if gaps > allowed {
+                break;
+            }
+            kept_end = run.first + run.count;
+            kept += 1;
+        }
+        if kept == chunks.len() {
+            return self;
+        }
+        // The directory is written with them.
+        let needed: u64 = chunks[kept..]
+            .iter()
+            .chain(reader.directory_runs())
+            .map(|run| run.count)
+            .sum();
+        let fits = self
+            .pages
+            .free_runs()
+            .iter()
+            .any(|gap| gap.first <= kept_end + allowed && gap.count >= needed);
+        if !fits {
+            self.pages.append_from(kept_end + needed);
+            self.appends = true;
+        }
+        self.moves_past = Some(kept_end);
         self
     }
 
@@ -327,10 +417,16 @@ impl<'a> CheckpointWriter<'a> {
     /// Where a reused chunk stored as `entry` moves to, `None` when it stays.
     fn target_of(&mut self, entry: &DirectoryEntry) -> Result<Option<PageRun>> {
         let run = entry.run();
-        if self.relocate
-            && let Some(target) = self.pages.allocate_before(run.count, run.first)
+        if self
+            .moves_past
+            .is_some_and(|line| run.first + run.count > line)
         {
-            return Ok(Some(target));
+            if self.appends {
+                return self.pages.allocate(run.count).map(Some);
+            }
+            if let Some(target) = self.pages.allocate_before(run.count, run.first) {
+                return Ok(Some(target));
+            }
         }
         if self.leaves_tails {
             let (end, length) = self.tail(entry.offset, entry.length);
@@ -529,6 +625,7 @@ impl SectionSink for CheckpointWriter<'_> {
             let moved = match self.target_of(&entry)? {
                 Some(target) => {
                     let previous = self.previous.as_ref().expect("the entry came from it");
+                    maybe_crash("checkpoint:move_chunk");
                     match maybe_fail("checkpoint:move_chunk")
                         .and_then(|()| previous.stored_bytes(index))
                     {

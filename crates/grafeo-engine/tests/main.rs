@@ -190,6 +190,7 @@ mod factorized_large_products;
 mod failed_commit_aborts;
 mod failed_open_writes_nothing;
 mod far_end_turn;
+mod file_packing;
 mod filter_planner_branches;
 mod filter_pushdown;
 mod filter_pushdown_sides;

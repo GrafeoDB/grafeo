@@ -765,7 +765,9 @@ impl super::Open {
         #[cfg(feature = "grafeo-file")]
         if let Some(ref fm) = self.file_manager {
             let mut sources = self.checkpoint_sources()?;
-            sources.compacts = compacts;
+            if compacts {
+                sources.reused = grafeo_storage::file::ReusedChunks::LeavingTails;
+            }
             super::flush::flush(fm, &sources)?;
             return Ok(true);
         }

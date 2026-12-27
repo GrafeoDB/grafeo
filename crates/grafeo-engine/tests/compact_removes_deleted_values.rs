@@ -69,7 +69,7 @@ fn reads(db: &GrafeoDB) -> Vec<String> {
     read
 }
 
-fn holds(bytes: &[u8], value: &[u8]) -> bool {
+pub(crate) fn holds(bytes: &[u8], value: &[u8]) -> bool {
     bytes.windows(value.len()).any(|window| window == value)
 }
 
@@ -114,7 +114,7 @@ fn page_ends(path: &Path, cipher: Option<&ChunkCipher>) -> Vec<(String, std::ops
 }
 
 /// The blocks with something else than zeros behind them: how many, and the first.
-fn unclean_pages(path: &Path, cipher: Option<&ChunkCipher>) -> Option<String> {
+pub(crate) fn unclean_pages(path: &Path, cipher: Option<&ChunkCipher>) -> Option<String> {
     let bytes = std::fs::read(path).unwrap();
     let unclean: Vec<_> = page_ends(path, cipher)
         .into_iter()

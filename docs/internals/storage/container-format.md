@@ -1097,11 +1097,31 @@ file when no gap is large enough, so a checkpoint reuses the pages of the image
 before the active one. While a checkpoint runs, the file can hold the active
 image and the new one; the chunks they share take their pages once, and become
 free only when no image uses them any more. A reused chunk stays where it is,
-unless at least half of the pages the active image spans are free: then each
-chunk the checkpoint reuses that fits a free run before it is copied there as
-stored (its CRC, and for an encrypted file its nonce and tag, stay valid), so
-the image packs toward the start of the file and the file shrinks after its
-data did.
+unless at least half of the pages the active image spans are free: then the
+checkpoint moves chunks down, that is, each reused chunk that ends past the
+pages the image would span without free ones, and fits a free run before it, is
+copied there as stored (its CRC, and for an encrypted file its nonce and tag,
+stay valid), and the file is cut after the new image. With less free, the next
+checkpoint fills those pages.
+
+**Giving free space back:** a chunk cannot move to a page the active image
+uses, so after a checkpoint that wrote most of the data anew the file holds
+about twice its live size. A `close()` of a database that wrote a checkpoint
+then writes up to two more that move chunks down, while the free pages are worth
+more than a quarter of the used ones. `compact()` writes up to three more while
+they are worth more than a tenth: one that moves chunks down, and then two that
+keep the chunks at the start of the file as long as the gaps between them are
+small (1/32 of the chunks' pages) and move all others behind them in one block,
+or past the end of the file first when the block does not fit there. So after
+`compact()` the file is at most 1.10 times its live data, or at most 256 KiB
+above it: neither call packs for less. A copy past the end needs disk space for
+itself and for the longer file the next checkpoint reckons with, so without room
+for two more copies the last two move chunks down too, which never makes the
+file longer. Each of
+these is an ordinary checkpoint, so a crash during one opens the image before
+it. One that the disk has no room for, or that fails before its header is
+written, is only logged: the checkpoint before it is complete. A `close()` of a
+database that met damage in the file writes none.
 
 **Crash safety:** steps 3 to 5 write only pages the active image does not use,
 so a crash before the new header is on disk opens the previous image, intact. A

@@ -136,11 +136,11 @@ use grafeo_core::graph::GraphStore;
 use grafeo_core::graph::rdf::RdfStore;
 use grafeo_core::graph::rowgroup::RowGroupStore;
 #[cfg(feature = "grafeo-file")]
-use grafeo_storage::file::GrafeoFileManager;
-#[cfg(feature = "grafeo-file")]
 use grafeo_storage::file::detect::{OnDisk, detect};
 #[cfg(feature = "grafeo-file")]
 use grafeo_storage::file::v3::header::new_database_id;
+#[cfg(feature = "grafeo-file")]
+use grafeo_storage::file::{GrafeoFileManager, ReusedChunks};
 #[cfg(feature = "wal")]
 use grafeo_storage::wal::DurabilityMode as WalDurabilityMode;
 #[cfg(feature = "wal")]
@@ -151,6 +151,20 @@ use crate::config::Config;
 use crate::query::cache::{CacheStats, QueryCache};
 use crate::session::Session;
 use crate::transaction::TransactionManager;
+
+/// `compact()` packs the file until its free pages are worth at most one in
+/// ten of the used ones.
+#[cfg(feature = "grafeo-file")]
+const COMPACT_FREE_PART: u64 = 10;
+
+/// As [`COMPACT_FREE_PART`], for a `close()` after a checkpoint: one in four.
+#[cfg(feature = "grafeo-file")]
+const CLOSE_FREE_PART: u64 = 4;
+
+/// Free pages (256 KiB) that are not worth a checkpoint to give back, so a
+/// small database closes with one.
+#[cfg(feature = "grafeo-file")]
+const FREE_PAGES_LEFT: u64 = 64;
 
 /// The open state of a database: every store, index, cache, log and file it holds, owned
 /// by its [`GrafeoDB`] alone and taken by `close()`, so it goes with the close whatever a
@@ -1640,6 +1654,12 @@ impl Open {
         #[cfg(feature = "grafeo-file")]
         if checkpointed && let Some(fm) = &self.file_manager {
             let _open = self.hold_open()?;
+            let passes = [
+                ReusedChunks::MovedDown,
+                ReusedChunks::Packed,
+                ReusedChunks::Packed,
+            ];
+            self.pack_file(fm, &passes, COMPACT_FREE_PART)?;
             let _checkpoint = fm.checkpoint_guard();
             fm.zero_unused_pages()?;
         }
@@ -3032,12 +3052,22 @@ impl Open {
                 && !Self::has_unsaved_changes(&self.transaction_manager, fm)
                 && self.transaction_manager.active_count() == 0
                 && !self.cursor_needs_wal(fm);
-            let (flush_result, _held) = if nothing_new {
+            let (flush_result, mut held) = if nothing_new {
                 (flush::FlushResult::default(), Some(held))
             } else {
                 drop(held);
                 (self.checkpoint_to_file(fm)?, None)
             };
+            // A handle that wrote the file leaves it near its live size, but
+            // for one a read met damage in, whose pages stay as they are. No
+            // commit can come once the hold is dropped: none was running.
+            if fm.last_checkpoint_stats().is_some()
+                && !fm.corruption_met()
+                && Self::is_sparse(fm, CLOSE_FREE_PART)
+            {
+                drop(held.take());
+                self.pack_file(fm, &[ReusedChunks::MovedDown; 2], CLOSE_FREE_PART)?;
+            }
 
             // Release WAL file handles before removing sidecar directory.
             // On Windows, open handles prevent directory deletion.
@@ -3448,7 +3478,7 @@ impl Open {
             #[cfg(all(feature = "wal", feature = "grafeo-file"))]
             wal_retention: Arc::clone(&self.wal_retention),
             #[cfg(feature = "grafeo-file")]
-            compacts: false,
+            reused: ReusedChunks::InPlace,
             fallback_stored_config: None,
         })
     }
@@ -3782,6 +3812,78 @@ impl Open {
     #[cfg(feature = "grafeo-file")]
     fn checkpoint_to_file(&self, fm: &GrafeoFileManager) -> Result<flush::FlushResult> {
         flush::flush(fm, &self.checkpoint_sources()?)
+    }
+
+    /// Whether the disk has room for two more copies of the file's image,
+    /// which is logged when it does not.
+    #[cfg(feature = "grafeo-file")]
+    fn has_room_to_pack(fm: &GrafeoFileManager) -> bool {
+        let two_copies = fm.image_pages().0 * 2 * grafeo_storage::file::v3::header::PAGE_SIZE;
+        let has_room = fm.check_checkpoint_space_with(two_copies).is_ok();
+        if !has_room {
+            grafeo_common::grafeo_warn!(
+                "{} may keep some of its free space: to give it all back, compact() needs {two_copies} \
+                 bytes of free disk space beyond those of a checkpoint (the size of the file and \
+                 one log segment)",
+                fm.path().display()
+            );
+        }
+        has_room
+    }
+
+    /// Whether the free pages between those the file's image uses are worth
+    /// more than one in `part` of them, and more than [`FREE_PAGES_LEFT`].
+    #[cfg(feature = "grafeo-file")]
+    fn is_sparse(fm: &GrafeoFileManager, part: u64) -> bool {
+        let (used, free) = fm.image_pages();
+        free > FREE_PAGES_LEFT && free.saturating_mul(part) > used
+    }
+
+    /// Writes a checkpoint for each of `passes`, with the reused chunks where
+    /// it says, while the file [is sparse](Self::is_sparse) by `part`: a chunk
+    /// cannot move to a page the image before it uses, so one is not always
+    /// enough. The caller has just written a checkpoint, which stands whole
+    /// when one of these cannot be written: that is only logged.
+    ///
+    /// [`ReusedChunks::Packed`] may first write a copy past the end of the
+    /// file, and every checkpoint asks for as much free space as the file is
+    /// long. So without room for two more copies before the first of them,
+    /// which is logged, the chunks only move down, and the file never gets
+    /// longer than it was.
+    ///
+    /// # Errors
+    ///
+    /// The outcome of one is unknown (see [`flush::is_outcome_unknown`]).
+    #[cfg(feature = "grafeo-file")]
+    fn pack_file(&self, fm: &GrafeoFileManager, passes: &[ReusedChunks], part: u64) -> Result<()> {
+        let mut has_room = None;
+        for &pass in passes {
+            if !Self::is_sparse(fm, part) {
+                break;
+            }
+            let packs = pass == ReusedChunks::Packed
+                && *has_room.get_or_insert_with(|| Self::has_room_to_pack(fm));
+            let reused = if packs { pass } else { ReusedChunks::MovedDown };
+            // Asked first: a checkpoint refused once it took what changed
+            // makes the next one write every chunk.
+            let packed = fm.check_checkpoint_space().and_then(|()| {
+                let mut sources = self.checkpoint_sources()?;
+                sources.reused = reused;
+                flush::flush(fm, &sources)
+            });
+            if let Err(error) = packed {
+                if flush::is_outcome_unknown(&error) {
+                    return Err(error);
+                }
+                grafeo_common::grafeo_warn!(
+                    "{} is saved, but its free space could not be given back ({error})",
+                    fm.path().display()
+                );
+                break;
+            }
+            grafeo_common::testing::crash::maybe_crash("pack:after_pass");
+        }
+        Ok(())
     }
 
     #[cfg(feature = "grafeo-file")]
@@ -4893,6 +4995,14 @@ impl GrafeoDB {
     /// acknowledged or turned off), up to
     /// [`Config::with_wal_retention_limit`](crate::Config::with_wal_retention_limit):
     /// a deleted value in those segments stays on disk until then.
+    ///
+    /// While more than about a tenth of the file is free space (and more than
+    /// 256 KiB), up to three more checkpoints cut the file: one moves the end
+    /// of it into the free space, and if that is not enough, two move the data
+    /// together. Those two need free disk space for two more copies of the
+    /// data; with less, they give back what they can without making the file
+    /// longer, and the room they need is logged. One that cannot be written is
+    /// only logged: the checkpoint before it holds everything.
     ///
     /// Compression encodes each row group's property columns the way a
     /// database file holds them, kept in memory and read without decoding;

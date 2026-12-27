@@ -44,10 +44,11 @@ pub(super) struct CheckpointSources {
     /// How much WAL a checkpoint keeps for the backup cursor at most.
     #[cfg(all(feature = "wal", feature = "grafeo-file"))]
     pub wal_retention: Arc<super::wal_retention::WalRetention>,
-    /// Whether the checkpoint is `compact()`'s, whose image holds nothing
-    /// that is deleted and past the history.
+    /// Where the image's reused chunks go. Leaving tails is `compact()`'s
+    /// checkpoint, whose image holds nothing that is deleted and past the
+    /// history.
     #[cfg(feature = "grafeo-file")]
-    pub compacts: bool,
+    pub reused: grafeo_storage::file::ReusedChunks,
     /// Optional stored-config fallback for writing an image of an in-memory
     /// database whose catalog does not yet carry a persisted config record.
     pub fallback_stored_config: Option<grafeo_common::storage::catalog_record::StoredConfigRecord>,
@@ -280,7 +281,7 @@ impl CheckpointSources {
             CheckpointSnapshot::take_copy(&self.store, epoch, history_from)
         } else {
             let snapshot = CheckpointSnapshot::take(&self.store, epoch, history_from);
-            if self.compacts {
+            if self.reused == grafeo_storage::file::ReusedChunks::LeavingTails {
                 snapshot.with_history_anew()
             } else {
                 snapshot
@@ -329,7 +330,7 @@ impl CheckpointSources {
             held: held_count,
             context: self.context(epoch),
             lpg,
-            compacts: self.compacts,
+            reused: self.reused,
             _pin: pin,
         })
     }
@@ -349,8 +350,8 @@ pub(super) struct CheckpointImage {
     pub context: super::flush::FlushContext,
     /// The LPG section's snapshot.
     pub lpg: Arc<CheckpointSnapshot>,
-    /// See [`CheckpointSources::compacts`].
-    pub compacts: bool,
+    /// See [`CheckpointSources::reused`].
+    pub reused: grafeo_storage::file::ReusedChunks,
     _pin: crate::transaction::ReadPin,
 }
 

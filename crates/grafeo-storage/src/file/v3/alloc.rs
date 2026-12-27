@@ -173,6 +173,12 @@ impl PageAllocator {
         Some(PageRun { first, count })
     }
 
+    /// Makes every later allocation go to the end, at page `page` or after.
+    pub fn append_from(&mut self, page: u64) {
+        self.free.clear();
+        self.end = self.end.max(page);
+    }
+
     /// Page number one past the last page in use or allocated.
     #[must_use]
     pub fn end_page(&self) -> u64 {

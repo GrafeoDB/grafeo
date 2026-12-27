@@ -182,7 +182,7 @@ Per the standard, minimum conformance requires:
 | `*` (0 or more) | Supported | Normalized to `{0,}` |
 | `+` (1 or more) | Supported | Normalized to `{1,}` |
 | `?` questioned | Supported | Zero or one edge, both |
-| Parenthesized quantified `((a)-[e]->(b)){2,5}` | Supported | A pattern of more than one edge needs an upper bound of at most 16 repetitions |
+| Parenthesized quantified `((a)-[e]->(b)){2,5}` | Supported | Its names are lists outside it (group variables, section 16.7). A pattern of more than one edge needs an upper bound of at most 16 repetitions |
 | An unbounded quantifier without a mode or selector | Refused (`42001`), as section 16.4, syntax rule 14 requires | Needs `TRAIL`, `ACYCLIC`, `SIMPLE`, a selector or `DIFFERENT EDGES` (see [patterns](patterns.md#unbounded-quantifiers-need-a-mode-or-a-selector)) |
 
 ### Pattern Composition
@@ -459,7 +459,7 @@ refuses `=~` and LIKE with an error that says so.
 | GQ14 | Complex expressions in sort keys | Supported |
 | GQ15 | GROUP BY clause | Supported |
 | GQ16 | Pre-projection aliases in sort keys | Supported |
-| GQ17 | Element-wise group variable operations | **Not yet** |
+| GQ17 | Element-wise group variable operations | Partial (an aggregate over one property of the edges, as in `sum(e.weight)`) |
 | GQ18 | Scalar subqueries | Supported |
 | GQ19 | Graph pattern YIELD clause | **Not yet** |
 | GQ20 | Advanced linear composition (NEXT) | Supported |

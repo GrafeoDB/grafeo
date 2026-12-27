@@ -150,12 +150,12 @@ Path modes can also be placed inside a parenthesized quantified pattern, overrid
 
 ```sql
 -- TRAIL mode inside quantified pattern
-MATCH (TRAIL (a)-[:KNOWS]->(b)){1,3}
-RETURN DISTINCT b.name
+MATCH (s) (TRAIL (a)-[:KNOWS]->(b)){1,3} (t)
+RETURN DISTINCT t.name
 
 -- ACYCLIC inside, with outer WALK
-MATCH WALK (ACYCLIC (a)-[:KNOWS]->(b)){2,5}
-RETURN a.name, b.name
+MATCH WALK (s) (ACYCLIC (a)-[:KNOWS]->(b)){2,5} (t)
+RETURN s.name, t.name
 ```
 
 ### Conditions Inside Parenthesized Patterns (G050)
@@ -165,12 +165,12 @@ the pattern itself:
 
 ```sql
 -- Only follow edges where the target meets a condition
-MATCH ((a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 30){1,3}
-RETURN DISTINCT b.name
+MATCH (s) ((a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 30){1,3} (t)
+RETURN DISTINCT t.name
 
 -- Combined with path mode
-MATCH (TRAIL (a)-[e:KNOWS]->(b) WHERE e.since > 2020){1,4}
-RETURN a.name, b.name
+MATCH (s) (TRAIL (a)-[e:KNOWS]->(b) WHERE e.since > 2020){1,4} (t)
+RETURN s.name, t.name
 ```
 
 All of them hold for each step of the path, in every direction and path mode: `((a:Person)-[:KNOWS]->(b)){2}` needs
@@ -182,9 +182,40 @@ step fails with an error, and one that names no element of the step can be any s
 (see [Unbounded quantifiers](patterns.md#unbounded-quantifiers-need-a-mode-or-a-selector)).
 
 A parenthesized pattern of more than one edge repeats as a whole within its bounds:
-`((a)-[e1]->(m)-[e2]->(b)){1,3}` matches 1 to 3 repetitions of the segment, its `WHERE` holds for each repetition,
-and outside the pattern `e1` and `e2` are the lists of their edges. Such a pattern needs an upper bound of at most
-16 repetitions; without one, or with a larger one, it fails with an error.
+`((a)-[e1]->(m)-[e2]->(b)){1,3}` matches 1 to 3 repetitions of the segment, and its `WHERE` holds for each repetition.
+Such a pattern needs an upper bound of at most 16 repetitions; without one, or with a larger one, it fails with an error.
+
+### Names Inside a Repeated Pattern
+
+Inside a repeated pattern a name is the node or edge of one repetition. Outside it, the name is a list with one item
+for each repetition, in path order (a group variable, ISO/IEC 39075:2024 16.7): `{1}` gives a list of one, and a path of
+no repetitions an empty list. A pattern in parentheses without a quantifier, and `->?`, make no lists.
+
+```sql
+-- The last person of each path, and everyone before
+MATCH (s:Person {name: 'Alix'}) ((a)-[e:KNOWS]->(b)){1,3} (t)
+RETURN t.name, [p IN a | p.name] AS before, size(e) AS hops
+
+-- One item: from the start, or with a negative index from the end
+MATCH ((a:Person)-[:KNOWS]->(b)){2}
+RETURN a[0].name, b[-1].name
+
+-- An aggregate over a property of the edges is computed for each path
+MATCH (s) ((a)-[e:KNOWS]->(b)){1,3} (t)
+RETURN s.name, t.name, sum(e.weight) AS weight
+```
+
+A list has no property or label of its own, so `b.name`, `labels(b)`, `SET b.seen = true`, `DELETE b` and a later
+`MATCH (b)` fail with an error before the statement runs. Name the first or the last node beside the pattern instead,
+as `s` and `t` above. That is also faster: `RETURN DISTINCT t.name` visits each node once, where `b` needs every path.
+
+A name in a repeated pattern joins with nothing, so one that is bound before it is an error as well. To start from a
+known node, write it beside the pattern: `MATCH (p:Person {name: 'Alix'}) MATCH (p) (()-[:KNOWS]->(q)){1,3} ()`.
+For an edge, give the repeated one its own name and look the known one up in its list:
+`MATCH (a)-[e:KNOWS]->(b) MATCH (c)-[es:KNOWS]->{1,3}(d) WHERE e IN es`.
+An aggregate over a list of nodes, such as `count(b)` or `avg(b.age)`, is an error too. For one value over all paths,
+aggregate the last node, as in `avg(b[-1].age)`, or the node beside the pattern, as in `avg(t.age)`. For one path,
+`size(b)` counts its nodes and `[p IN b | p.age]` lists their values.
 
 ## Path Search Prefixes
 

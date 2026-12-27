@@ -76,6 +76,19 @@ MATCH p = ANY SHORTEST (a:Person)-[:KNOWS]->+(b:Person)
 MATCH TRAIL (a:Person)-[:KNOWS]->{1,3}(b:Person)
 ```
 
+A name inside a repeated pattern is a list in `COLUMNS`, with one item for each repetition, as in GQL (see
+[Names inside a repeated pattern](../gql/paths.md#names-inside-a-repeated-pattern)): `b.name` over
+`((a)-[:KNOWS]->(b)){1,3}` is an error. Return the list (`b`), its length
+(`size(b)`) or the properties of its first or last item (`properties(head(b))`, `properties(last(b))`), or name the
+node beside the pattern:
+
+```sql
+SELECT * FROM GRAPH_TABLE (
+    MATCH (s:Person) ((a)-[e:KNOWS]->(b)){1,3} (t)
+    COLUMNS (s.name AS first, t.name AS last, size(e) AS hops)
+)
+```
+
 A path variable gives `PATH_LENGTH(p)` (or `LENGTH(p)`), `NODES(p)` and `EDGES(p)` in `COLUMNS`. Some patterns are
 refused with an error for now: a quantified pattern of more than one edge (`((a)-[:KNOWS]->(m)-[:KNOWS]->(b)){1,3}`)
 without an upper bound or with more than 16 repetitions, such a pattern with a path variable and no required

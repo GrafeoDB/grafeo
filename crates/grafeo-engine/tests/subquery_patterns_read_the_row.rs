@@ -2256,3 +2256,170 @@ fn a_list_variable_with_the_name_of_an_element_is_not_that_element() {
         }
     }
 }
+
+/// Bodies of patterns with commas between them: each `@` is a condition on the row's `d`.
+const BEHIND_A_COMMA: [&str; 21] = [
+    "MATCH (c), () (()-[g WHERE @]->()-[]->()){1,2} (c)",
+    "MATCH (c), () (()-[g WHERE @]->()-[]->()){2} (c)",
+    "MATCH (c), () (()-[]->()-[g WHERE @]->()){1,2} (c)",
+    "MATCH (c), () (()-[g]->(x)-[]->() WHERE @){1,2} (c)",
+    "MATCH (c), () (()-[g WHERE @]->{1,2}()){1,2} (c)",
+    "MATCH (c), TRAIL () (()-[g WHERE @]->()-[]->()){1,2} (c)",
+    "MATCH (c), (c) (()-[g WHERE @]->()-[]->()){1,2} ()",
+    "MATCH () (()-[g WHERE @]->()-[]->()){1,2} (c), (c)",
+    "MATCH (c), ((x WHERE @)-[]->(c) | (x WHERE @)<-[]-(c))",
+    "MATCH (c), (x WHERE @)-[]->(c)",
+    // Read before the comma only, and on both sides
+    "MATCH (c WHERE @), () (()-[g]->()-[]->()){1,2} (c)",
+    "MATCH (c WHERE @), () (()-[g WHERE @]->()-[]->()){1,2} (c)",
+    // Two commas: the condition in the second, the third or both
+    "MATCH (c), () (()-[g WHERE @]->()-[]->()){1,2} (c), (c)-[]->(z)",
+    "MATCH (c), (c)-[]->(z), () (()-[g WHERE @]->()-[]->()){1,2} (z)",
+    "MATCH (c), () (()-[g WHERE @]->()-[]->()){1,2} (c), ((x WHERE @)-[]->(c) | (x)<-[]-(c))",
+    // No name in common
+    "MATCH (c), () (()-[g WHERE @]->()-[]->()){1,2} ()",
+    "MATCH (c), ((x WHERE @)-[]->(y) | (x WHERE @)<-[]-(y))",
+    // Nothing of the row
+    "MATCH (c), () (()-[g]->()-[]->()){1,2} (c)",
+    // One and two levels deeper
+    "MATCH (c) OPTIONAL MATCH (e), () (()-[g WHERE @]->()-[]->()){1,2} (e)",
+    "MATCH (c) WHERE NOT EXISTS { MATCH (e), () (()-[g WHERE @]->()-[]->()){1,2} (e) }",
+    "MATCH (c) WHERE EXISTS { MATCH (e) WHERE COUNT { \
+     MATCH (f), ((x WHERE @)-[]->(f) | (x WHERE c.k = 1 AND @)<-[]-(f)) } > 1 }",
+];
+
+/// The same with the row's node in the body, bound on either side of the comma.
+const WITH_THE_NODE: [&str; 3] = [
+    "MATCH (d)-[]->(c), () (()-[g WHERE @]->()-[]->()){1,2} (c)",
+    "MATCH (c), (d) (()-[g WHERE @]->()-[]->()){1,2} (c)",
+    "MATCH (c), ((d)-[]->(c) | (d WHERE @)<-[]-(c))",
+];
+
+/// A pattern behind a comma reads the row that the subquery or the OPTIONAL MATCH runs for:
+/// with a repeated part or a union there, the row's names were null. The rows wanted are those
+/// of the body as a statement, with the condition written as what it is for the row.
+#[test]
+fn a_condition_behind_a_comma_reads_the_row() {
+    let db = ring();
+    let nodes = ["d.k = 2", "d.k <> 9", "d.k IS NULL"];
+    let values = ["d = 2", "d <> 9", "d IS NULL"];
+    let ring_nodes = [Some(1), Some(2), Some(3), Some(4)];
+    for (row, key, d, conditions, bodies) in [
+        (
+            "MATCH (d:N)",
+            "d.k",
+            ring_nodes,
+            nodes,
+            [&BEHIND_A_COMMA[..], &WITH_THE_NODE].concat(),
+        ),
+        (
+            "MATCH (a:N) OPTIONAL MATCH (a)-[:R {w: 1}]->(d)",
+            "a.k",
+            [Some(2), None, None, None],
+            nodes,
+            [&BEHIND_A_COMMA[..], &WITH_THE_NODE].concat(),
+        ),
+        (
+            // Equal rows each have their own matches, and no more
+            "FOR d IN [2, 2, null, 1] WITH ORDINALITY i",
+            "i",
+            [Some(2), Some(2), None, Some(1)],
+            values,
+            BEHIND_A_COMMA.to_vec(),
+        ),
+    ] {
+        for body in bodies {
+            for (which, condition) in conditions.into_iter().enumerate() {
+                let count = |d: Option<i64>| {
+                    let holds = [d == Some(2), d.is_some(), d.is_none()][which];
+                    let body = body.replace('@', if holds { "1 = 1" } else { "1 = 2" });
+                    let node = match d {
+                        _ if !body.contains("(d") => String::new(),
+                        Some(k) => format!("MATCH (d:N {{k: {k}}})"),
+                        None => return Value::Int64(0),
+                    };
+                    let query = format!("{node} {body} RETURN count(*) AS n");
+                    rows(&db, "gql", &query)[0][0].clone()
+                };
+                let expected: Vec<Vec<Value>> = (1..)
+                    .zip(d)
+                    .map(|(key, d)| vec![Value::Int64(key), count(d)])
+                    .collect();
+                let keys = |matched: bool| -> Vec<Vec<Value>> {
+                    (expected.iter())
+                        .filter(|row| (row[1] != Value::Int64(0)) == matched)
+                        .map(|row| row[..1].to_vec())
+                        .collect()
+                };
+                let body = body.replace('@', condition);
+                let counted = format!("{body} RETURN count(*) AS n");
+                let mut forms = vec![
+                    (
+                        format!("{row} CALL (d) {{ {counted} }} RETURN {key} AS key, n"),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("{row} LET n = VALUE {{ {counted} }} RETURN {key} AS key, n"),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("{row} RETURN {key} AS key, COUNT {{ {body} }} AS n"),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("{row} FILTER EXISTS {{ {body} }} RETURN {key} AS key"),
+                        keys(true),
+                    ),
+                    (
+                        format!("{row} FILTER NOT EXISTS {{ {body} }} RETURN {key} AS key"),
+                        keys(false),
+                    ),
+                ];
+                if body.matches("MATCH").count() == 1 {
+                    forms.push((
+                        format!("{row} OPTIONAL {body} RETURN {key} AS key, count(c) AS n"),
+                        expected.clone(),
+                    ));
+                }
+                for (query, expected) in forms {
+                    assert_eq!(rows(&db, "gql", &query), expected, "`{query}`");
+                }
+            }
+        }
+    }
+}
+
+/// The writes that went wrong: every node left, also the second, for which the pattern
+/// behind the comma has a match.
+#[test]
+fn a_delete_after_a_condition_behind_a_comma_keeps_the_matched_node() {
+    for (part, repeated) in [
+        ("(()-[g WHERE d.k = 2]->()-[]->())", "{1,2}"),
+        ("(()-[g WHERE d.k = 2]->()-[]->())", "{2}"),
+        ("(()-[g WHERE d.k = 2]->{1,2}())", "{1}"),
+        ("(()-[g WHERE d.k = 2]->{1,2}())", "{1,2}"),
+        ("(()-[g WHERE d.k = 2]->{1,2}())", "{2}"),
+    ] {
+        let pattern = format!("MATCH (c), () {part}{repeated} (c)");
+        for query in [
+            format!("MATCH (d) WHERE NOT EXISTS {{ {pattern} }} DETACH DELETE d"),
+            format!("MATCH (d) WHERE COUNT {{ {pattern} }} = 0 DETACH DELETE d"),
+            format!(
+                "MATCH (d) OPTIONAL {pattern} WITH d, count(c) AS n FILTER n = 0 DETACH DELETE d"
+            ),
+        ] {
+            let db = GrafeoDB::new_in_memory();
+            db.execute(
+                "INSERT (:P {k: 1})-[:R]->(:P {k: 2})-[:R]->(:P {k: 3})-[:R]->(:P {k: 4})\
+                 -[:R]->(:P {k: 5})",
+            )
+            .unwrap();
+            db.execute(&query).unwrap();
+            assert_eq!(
+                rows(&db, "gql", "MATCH (n) RETURN n.k"),
+                [[Value::Int64(2)]],
+                "`{query}`"
+            );
+        }
+    }
+}

@@ -37,7 +37,9 @@ mod turn_cost;
 mod unread_lists;
 pub(crate) use closing_hops::without_check;
 pub(crate) use conditions::{holds_conditions, place_conditions};
-pub(crate) use cycles::{close_cycles, names_each_once, plan_names_starting_with};
+pub(crate) use cycles::{
+    close_cycles, given_by_the_row, names_each_once, plan_names_starting_with,
+};
 pub mod join_order;
 
 pub use cardinality::{

@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet};
 use super::join::subquery_output;
 use super::{Arc, Error, LogicalExpression, LogicalOperator, Operator, Result, Value};
 use crate::query::plan::{
-    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, FilterOp, LimitOp, MapProjectionEntry,
-    ParameterScanOp, ProjectOp, Projection, ReturnItem, add_all, collect_expression_variables,
+    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, FilterOp, JoinOp, LimitOp,
+    MapProjectionEntry, ParameterScanOp, ProjectOp, Projection, ReturnItem, add_all, always_bound,
+    collect_expression_variables,
 };
 use crate::query::planner::common::output_column_name;
 use grafeo_common::types::LogicalType;
@@ -708,7 +709,14 @@ fn seed_with_parameters(plan: &mut LogicalOperator, parameters: &ParameterScanOp
             seed_with_parameters(&mut distinct.input, parameters)
         }
         LogicalOperator::Bind(bind) => seed_with_parameters(&mut bind.input, parameters),
-        LogicalOperator::Join(join) => seed_with_parameters(&mut join.left, parameters),
+        LogicalOperator::Join(join) => {
+            start_right_side(join, parameters) && seed_with_parameters(&mut join.left, parameters)
+        }
+        // A part of a pattern that goes on from the rows before it, and so from the outer row
+        // they start from.
+        LogicalOperator::Apply(apply) if apply.shared_variables == ["*"] => {
+            seed_with_parameters(&mut apply.input, parameters)
+        }
         LogicalOperator::LeftJoin(join) => seed_with_parameters(&mut join.left, parameters),
         LogicalOperator::AntiJoin(join) => seed_with_parameters(&mut join.left, parameters),
         LogicalOperator::SubqueryJoin(join) => seed_with_parameters(&mut join.left, parameters),
@@ -726,6 +734,27 @@ fn seed_with_parameters(plan: &mut LogicalOperator, parameters: &ParameterScanOp
             .all(|side| seed_with_parameters(side, parameters)),
         _ => false,
     }
+}
+
+/// Starts the right side of `join` from the outer row too, where it names a column of that row
+/// which not each of its own rows binds: a condition in a union or a repeated part behind a
+/// comma stays below the join, where the name was null. Any other right side is left as it is.
+/// What the left side binds is not taken from the row. Returns false when the right side has no
+/// scan to start from.
+///
+/// Not inlined: [`seed_with_parameters`] calls itself once per level of the plan.
+#[inline(never)]
+fn start_right_side(join: &mut JoinOp, parameters: &ParameterScanOp) -> bool {
+    let named = subplan_variables(&join.right);
+    let left = join.left.bound_variables(None).unwrap_or_default();
+    let columns: Vec<String> = (parameters.columns.iter())
+        .filter(|name| named.as_ref().is_none_or(|named| named.contains(*name)))
+        .filter(|name| !left.contains(*name))
+        .cloned()
+        .collect();
+    let bound = always_bound(&join.right).unwrap_or_default();
+    columns.iter().all(|name| bound.contains(name))
+        || seed_with_parameters(&mut join.right, &ParameterScanOp { columns })
 }
 
 /// Lets the `parameters`, columns of the outer row, through `project`, which gives
@@ -1614,6 +1643,77 @@ mod tests {
         assert!(!reads_outer_values(&optional, Some(&row("b"))));
         let every_side = union(vec![bound.clone(), bound]);
         assert!(!reads_outer_values(&every_side, Some(&row("a"))));
+    }
+
+    /// The right side of a join starts from the outer row where it reads a name of that row
+    /// and does not bind it. Any other keeps its plan, and gets only the names it uses.
+    #[test]
+    fn the_right_side_of_a_join_starts_from_the_row_only_where_it_reads_it() {
+        use crate::query::plan::{JoinCondition, JoinType};
+
+        let variable = |name: &str| LogicalExpression::Variable(name.into());
+        let node = |name: &str| {
+            Box::new(LogicalOperator::NodeScan(NodeScanOp {
+                variable: name.into(),
+                label: None,
+                input: None,
+            }))
+        };
+        let reading = |name: &str, input| {
+            LogicalOperator::Filter(FilterOp {
+                predicate: LogicalExpression::Unary {
+                    op: crate::query::plan::UnaryOp::IsNotNull,
+                    operand: Box::new(variable(name)),
+                },
+                input,
+                pushdown_hint: None,
+            })
+        };
+        let row = ParameterScanOp {
+            columns: vec!["d".into(), "e".into()],
+        };
+        let started = |left: LogicalOperator, right: LogicalOperator| {
+            let mut body = LogicalOperator::Join(JoinOp {
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: JoinType::Inner,
+                conditions: vec![JoinCondition {
+                    left: variable("c"),
+                    right: variable("c"),
+                }],
+            });
+            assert!(seed_with_parameters(&mut body, &row));
+            let LogicalOperator::Join(join) = body else {
+                panic!("not a join: {body:?}");
+            };
+            let columns = |mut side: &LogicalOperator| loop {
+                side = match side {
+                    LogicalOperator::Filter(filter) => &filter.input,
+                    LogicalOperator::NodeScan(NodeScanOp {
+                        input: Some(input), ..
+                    }) => input,
+                    LogicalOperator::ParameterScan(scan) => return Some(scan.columns.clone()),
+                    _ => return None,
+                }
+            };
+            (columns(&join.left), columns(&join.right))
+        };
+        let both = Some(row.columns.clone());
+        assert_eq!(started(*node("c"), *node("c")), (both.clone(), None));
+        assert_eq!(
+            started(reading("d", node("c")), *node("c")),
+            (both.clone(), None)
+        );
+        assert_eq!(
+            started(*node("c"), reading("d", node("c"))),
+            (both.clone(), Some(vec!["d".into()]))
+        );
+        // Bound on the right: the join compares it. On the left: not the row's to give
+        assert_eq!(
+            started(*node("c"), reading("d", node("d"))),
+            (both.clone(), None)
+        );
+        assert_eq!(started(*node("d"), reading("d", node("c"))), (both, None));
     }
 
     /// A subquery that starts with OPTIONAL MATCH runs per row (its row of

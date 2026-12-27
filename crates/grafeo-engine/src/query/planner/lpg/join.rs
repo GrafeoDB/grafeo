@@ -43,6 +43,7 @@ impl super::Planner {
                     join.conditions
                         .iter()
                         .any(|condition| is_it(&condition.left) && is_it(&condition.right))
+                        || crate::query::optimizer::given_by_the_row(join).contains(shared)
                 }),
             "a join of {left_columns:?} with {right_columns:?} does not compare each name both have"
         );
@@ -99,12 +100,9 @@ impl super::Planner {
         let join_op: Box<dyn Operator> = Box::new(hash_join);
 
         // Deduplicate shared variable columns: right-side columns that also
-        // appear on the left are redundant (the join guarantees equality).
-        // Skip deduplication for CROSS joins (no equality guarantee).
+        // appear on the left are redundant (the join guarantees equality, or
+        // both are the row's).
         // For RIGHT/FULL joins, use COALESCE to prefer the non-NULL side.
-        if matches!(join.join_type, JoinType::Cross) || join.conditions.is_empty() {
-            return Ok((join_op, all_columns));
-        }
         let needs_coalesce = matches!(join.join_type, JoinType::Right | JoinType::Full);
 
         let left_count = left_columns.len();

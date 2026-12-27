@@ -255,7 +255,8 @@ pub(super) fn not_null(element: LogicalExpression, input: LogicalOperator) -> Lo
 /// Gives an inner or cross join a condition for each name both sides bind that has none.
 /// The translator writes one for the names two patterns share, but does not know the row a
 /// subquery starts from: in `COUNT { MATCH (u)-->(t), (t)-->(i) }` the row's `i` comes in
-/// with the first pattern, and the second one binds it again.
+/// with the first pattern, and the second one binds it again. A name that both sides have
+/// from that row is the same on both (see [`given_by_the_row`]).
 ///
 /// Not inlined: [`close`] calls itself once per level of the plan.
 #[inline(never)]
@@ -279,6 +280,10 @@ fn compare_shared_names(join: &mut JoinOp, imports: Option<&HashSet<String>>) {
         .filter(|name| !compared(name))
         .cloned()
         .collect();
+    if !shared.is_empty() {
+        let from_the_row = given_by_the_row(join);
+        shared.retain(|name| !from_the_row.contains(name));
+    }
     if shared.is_empty() {
         return;
     }
@@ -289,6 +294,29 @@ fn compare_shared_names(join: &mut JoinOp, imports: Option<&HashSet<String>>) {
             left: LogicalExpression::Variable(name.clone()),
             right: LogicalExpression::Variable(name),
         }));
+}
+
+/// The names that both sides of `join` have from the row a subquery runs for: one value, also
+/// where it is null, which a join on it would match with nothing.
+pub(crate) fn given_by_the_row(join: &JoinOp) -> HashSet<String> {
+    fn add(op: &LogicalOperator, names: &mut HashSet<String>) {
+        match op {
+            LogicalOperator::ParameterScan(scan) => names.extend(scan.columns.iter().cloned()),
+            // The row of its subplan is another one.
+            LogicalOperator::Apply(apply) => add(&apply.input, names),
+            op => op
+                .children()
+                .into_iter()
+                .for_each(|child| add(child, names)),
+        }
+    }
+    let (mut left, mut right) = (HashSet::new(), HashSet::new());
+    add(&join.right, &mut right);
+    if !right.is_empty() {
+        add(&join.left, &mut left);
+    }
+    right.retain(|name| left.contains(name));
+    right
 }
 
 /// The node scan that `op` runs, below expands and filters only; it runs once per row of

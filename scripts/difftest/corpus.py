@@ -5134,6 +5134,10 @@ case("HJ95", "MATCH (p:Person) WITH p.age AS age, count(*) AS c WHERE p.age > c 
 case("HJ96", "MATCH (p:Person) WITH p.age AS age, count(*) AS c WHERE age = 25 OR c > age RETURN age, c")
 case("HJ97", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p AS q, count(*) AS c WHERE p.age > c + 27 RETURN q.name AS q, c")
 case("HJ98", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p, count(*) AS c WHERE c > 1 AND p.age > c RETURN p.name AS p, c")
+# A condition behind a comma that reads the row around it, where the name was null (0.6.5)
+case("HJ99", "MATCH (d:Person) RETURN d.name AS n, COUNT { MATCH (c), () (()-[k WHERE d.name = 'Alix']->()-[]->()){2} (c) } AS m ORDER BY n", GQL)
+case("HJ100", "MATCH (d:Person) OPTIONAL MATCH (c), () (()-[k WHERE d.name = 'Alix']->()-[]->()){1,2} (c) RETURN d.name AS n, count(c) AS m ORDER BY n", GQL)
+case("HJ101", "MATCH (d:Person) RETURN d.name AS n, COUNT { MATCH (c), ((x WHERE d.name = 'Alix')-[]->(c) | (x WHERE d.name = 'Alix')<-[]-(c)) } AS m ORDER BY n", GQL)
 
 # HS: an aggregate with the name of a grouped variable, and a quoted alias that reads like the key
 #     (0.6.5, #877; both columns had the aggregate's value). HS5 is right

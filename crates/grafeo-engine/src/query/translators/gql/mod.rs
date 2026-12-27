@@ -14,10 +14,10 @@ use super::common::{
     CallImports, GeneratedNames, SubqueryKeys, add_write_clause, build_left_join_with_predicates,
     call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, concatenation, condition_reads,
-    expand_subquery_return_star, flatten_and_conjuncts, grouped_subquery_reads, has_all_labels,
-    is_aggregate_function, is_binary_set_function, join_and_conjuncts, no_result, optional_join,
-    push_set_property, references_any, split_conjuncts, subquery_reads, with_imports,
-    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    expand_subquery_return_star, grouped_subquery_reads, has_all_labels, is_aggregate_function,
+    is_binary_set_function, join_and_conjuncts, no_result, optional_join, push_set_property,
+    split_conjuncts, subquery_reads, with_imports, wrap_distinct, wrap_filter, wrap_limit,
+    wrap_return, wrap_skip, wrap_sort,
 };
 use super::pattern_conditions::PatternConditions;
 use crate::query::group_variables;
@@ -2237,27 +2237,49 @@ impl GqlTranslator {
                 let missing = self.call_imports.left_out(&projected);
                 plan = subqueries.below(plan);
 
-                // Split the WHERE into HAVING (aggregate-referencing
-                // conjuncts) and a post-aggregate filter (the rest).
-                // This handles mixed predicates like
-                // `WHERE a.name = 'Alix' AND cnt > 2` correctly. A conjunct
-                // that reads an import the aggregation leaves out, as one
-                // with a subquery may, filters after the import is back.
-                let aggregate_aliases: Vec<String> =
-                    aggregates.iter().filter_map(|a| a.alias.clone()).collect();
+                // The WHERE reads the WITH's columns, so it filters above the
+                // Project that names them. A conjunct over an aggregate stays
+                // with the aggregation if all it reads means the same there: an
+                // aggregate or grouping variable the WITH passes on as it is, or
+                // a grouping variable whose name no column takes (`WITH h AS g,
+                // count(*) AS c WHERE h.k < c`, kept until 0.7.0).
+                let output: Vec<&String> = aggregates
+                    .iter()
+                    .filter_map(|aggregate| aggregate.alias.as_ref())
+                    .collect();
+                let passed_on = |name: &str| {
+                    post_return.iter().any(|item| {
+                        matches!(&item.expression, LogicalExpression::Variable(v) if v == name)
+                            && item.alias.as_deref().is_none_or(|alias| alias == name)
+                    })
+                };
+                let left_out = |name: &String| {
+                    projected.iter().all(|(column, _)| column != name) && !missing.contains(name)
+                };
+                let same_below: HashSet<String> = auto_group_by
+                    .iter()
+                    .filter_map(|key| match key {
+                        LogicalExpression::Variable(name) => Some(name),
+                        _ => None,
+                    })
+                    .chain(output.iter().copied())
+                    .filter(|name| passed_on(name) || left_out(name))
+                    .cloned()
+                    .collect();
                 let (having, post_agg_filter) =
                     if let Some(where_clause) = &with_clause.where_clause {
                         let pred = self.translate_expression(&where_clause.expression)?;
-                        let conjuncts = flatten_and_conjuncts(&pred);
                         let (having_parts, filter_parts): (Vec<_>, Vec<_>) =
-                            conjuncts.into_iter().partition(|c| {
-                                references_any(c, &aggregate_aliases)
-                                    && !references_any(c, &missing)
-                                    && !crate::query::plan::has_subquery(c)
+                            split_conjuncts(pred).into_iter().partition(|part| {
+                                let mut read = HashSet::new();
+                                collect_expression_variables(part, &mut read);
+                                output.iter().any(|name| read.contains(*name))
+                                    && read.is_subset(&same_below)
+                                    && !crate::query::plan::has_subquery(part)
                             });
                         (
-                            join_and_conjuncts(having_parts.into_iter().cloned().collect()),
-                            join_and_conjuncts(filter_parts.into_iter().cloned().collect()),
+                            join_and_conjuncts(having_parts),
+                            join_and_conjuncts(filter_parts),
                         )
                     } else {
                         (None, None)
@@ -2291,7 +2313,7 @@ impl GqlTranslator {
                 });
                 plan = with_imports(plan, missing, true);
 
-                // Apply non-aggregate WHERE conjuncts as a post-aggregate filter.
+                // The rest of the WHERE
                 if let Some(filter_pred) = post_agg_filter {
                     super::common::check_condition_reads_projection(
                         &filter_pred,

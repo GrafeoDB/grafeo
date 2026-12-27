@@ -397,6 +397,10 @@ HJ89|gql 38a89b4633 A key before NEXT reads the returned column when that is a n
 HJ90|gql d2063c87bc A computed key before NEXT over a column that holds a text and hides the variable is an error, as at the end of a statement: the text has no age; 0.6.4 read the variable and gave the right person.
 HJ92|cypher 75e5187dc8 A column beside an aggregate hides the variable in a CALL body with an import too, and a text has no age, so the key is an error; 0.6.4 gave Alix, who is not the youngest.
 HJ92|gql 75e5187dc8 A column beside an aggregate hides the variable in a CALL body with an import too, and a text has no age, so the key is an error; 0.6.4 gave Alix, who is not the youngest.
+HJ93|gql b576b473f1 A WHERE that compares a column with the count reads the column by its new name, so Gus is found (-3 and 1); 0.6.4 gave no rows.
+HJ94|gql 5dd16de832 After two names are swapped the WHERE reads the new p, so everyone in p is over 28; 0.6.4 tested the old p and gave Gus, who is 25.
+HJ95|gql cdf3287a30 The WITH leaves p out, so its WHERE cannot read it, an error as in Cypher; 0.6.4 gave no rows.
+HJ96|gql 0f79c02e65 As HJ93, with a column alone in one branch of an OR: the group of 25 is found; 0.6.4 gave no rows.
 HS1|cypher 6b2ed28539 An aggregate may have the text of a grouping key as its name, so a is the age (#877); 0.6.4 gave it the count.
 HS1|gql 6b2ed28539 As HS1 in Cypher (#877).
 HS2|cypher c0bc7d4e7b An aggregate may have the name of the variable the RETURN groups by, so y is the value of x; 0.6.4 gave it the count.

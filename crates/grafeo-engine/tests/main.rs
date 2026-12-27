@@ -658,6 +658,7 @@ mod wal_directory_checkpoint;
 mod wal_recovery;
 mod wal_rotation_panics;
 mod wal_transaction_groups;
+mod where_after_an_aggregating_with;
 mod with_where_scope;
 mod work_counters;
 mod write_checks;

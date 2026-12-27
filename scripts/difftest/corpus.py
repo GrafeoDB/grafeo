@@ -5108,6 +5108,13 @@ case("HJ89", "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN coalesce(q, null) AS 
 case("HJ90", "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age + 0 LIMIT 1 NEXT RETURN p", GQL)
 case("HJ91", "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age LIMIT 1 NEXT RETURN p", GQL)
 case("HJ92", "UNWIND [1] AS z CALL (z) { MATCH (p:Person) WITH p.name AS p, count(*) AS c ORDER BY p.age LIMIT 1 RETURN p } RETURN p")
+# The WHERE of an aggregating WITH reads the WITH's columns; HJ97 and HJ98 are right in 0.6.4
+case("HJ93", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p.name AS name, p.age - 28 AS k, count(*) AS c WHERE k < c RETURN name, k, c")
+case("HJ94", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p AS q, q AS p, count(*) AS c WHERE p.age > c + 27 RETURN p.name AS p, q.name AS q")
+case("HJ95", "MATCH (p:Person) WITH p.age AS age, count(*) AS c WHERE p.age > c RETURN age, c")
+case("HJ96", "MATCH (p:Person) WITH p.age AS age, count(*) AS c WHERE age = 25 OR c > age RETURN age, c")
+case("HJ97", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p AS q, count(*) AS c WHERE p.age > c + 27 RETURN q.name AS q, c")
+case("HJ98", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p, count(*) AS c WHERE c > 1 AND p.age > c RETURN p.name AS p, c")
 
 # HS: an aggregate with the name of a grouped variable, and a quoted alias that reads like the key
 #     (0.6.5, #877; both columns had the aggregate's value). HS5 is right

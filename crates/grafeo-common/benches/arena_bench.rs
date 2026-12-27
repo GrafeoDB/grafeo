@@ -25,8 +25,13 @@ fn bench_epoch_arena_allocate(c: &mut Criterion) {
 
 fn bench_bump_allocator(c: &mut Criterion) {
     c.bench_function("bump_allocate_1000", |b| {
+        // Build the allocator once and reset it per iteration, so the loop measures the allocator's
+        // alloc path, not malloc/free of the 64 KiB backing chunk: bumpalo rounds with_capacity up
+        // to ~68 KiB, and glibc's heap trim on the per-iteration free otherwise lands in the timed
+        // loop and makes the row swing with the runner rather than the code.
+        let mut bump = BumpAllocator::with_capacity(64 * 1024);
         b.iter(|| {
-            let bump = BumpAllocator::with_capacity(64 * 1024);
+            bump.reset();
             for _ in 0..1000 {
                 black_box(bump.alloc(42u64));
             }

@@ -23,7 +23,8 @@ benchmarks = [
     "adjacency_*",
     "hash_index_*",
     "distance/*",
-    "scalar_quantization/*",
+    "scalar_quantization/quantize_*",
+    "scalar_quantization/train_*",
     "product_quantization/train_*",
     "product_quantization/asymmetric_distance_*",
     "product_quantization/build_distance_table_*",
@@ -33,11 +34,13 @@ benchmarks = [
 ]
 
 # Identical instruction counts on main and 0.6.4 under Callgrind: the walltime gap is binary layout plus the runner; CodSpeed still watches it.
+# scalar_quantization/distance_* (unchanged code since 0.6.4) is slower only on the fastest runner type.
 [categories.layout_sensitive]
 threshold_pct = 12
 fail_ci = false
 benchmarks = [
     "product_quantization/quantize_128d_pq8",
+    "scalar_quantization/distance_*",
 ]
 
 [categories.query]

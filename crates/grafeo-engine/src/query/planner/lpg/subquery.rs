@@ -807,7 +807,8 @@ fn keep_parameters(project: &mut ProjectOp, parameters: &ParameterScanOp) {
 /// runs per row; one tied to the row by shared pattern variables alone can be
 /// a semi-join on them. One that starts with OPTIONAL MATCH is not tied by
 /// its patterns (its row of nulls binds none of them), so it runs per row too,
-/// and so does one that binds a name of the row in some of its rows only.
+/// and so does one that binds a name of the row in some of its rows only, or that reads one
+/// where it does not have it yet (see [`reads_before_it_binds`]).
 ///
 /// `outer` holds the names of the row (`None`: not known, any name may be one).
 pub(super) fn reads_outer_values(
@@ -825,11 +826,35 @@ pub(super) fn reads_outer_values(
     if used.iter().any(|name| !bound.contains(name)) {
         return true;
     }
+    if reads_before_it_binds(subplan, outer) {
+        return true;
+    }
     let mut partly = HashSet::new();
     partly_bound_names(subplan, &mut partly);
     partly
         .iter()
         .any(|name| used.contains(name) && outer.is_none_or(|outer| outer.contains(name)))
+}
+
+/// Whether a union of patterns or a repeated part in `plan` reads a name of the row (`outer`)
+/// that the pattern binds only after it, as `(d)` in `(c) (()-->() WHERE d.k = 2){1,2} (e), (d)`:
+/// a condition does not leave such a part, so it needs the row's value there. Any other is
+/// moved to where the name is bound (see `optimizer::place_conditions`).
+pub(super) fn reads_before_it_binds(
+    plan: &LogicalOperator,
+    outer: Option<&HashSet<String>>,
+) -> bool {
+    let keeps_conditions = match plan {
+        LogicalOperator::Union(_) => true,
+        LogicalOperator::Project(project) => !project.pass_through_input,
+        _ => false,
+    };
+    if keeps_conditions {
+        return unbound_reads(plan).is_none_or(|names| {
+            (names.iter()).any(|name| outer.is_none_or(|outer| outer.contains(name)))
+        });
+    }
+    (plan.each_child()).any(|child| reads_before_it_binds(child, outer))
 }
 
 /// The names the patterns of `plan` bind in some of its rows and leave null in

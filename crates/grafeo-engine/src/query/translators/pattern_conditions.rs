@@ -35,6 +35,8 @@ pub(crate) struct PatternConditions {
     /// Whether a condition without a subquery waits for a later element too
     /// (see [`Self::reading_ahead`]).
     all_wait: Cell<bool>,
+    /// Whether a condition was refused for a name it reads.
+    refused_a_name: Cell<bool>,
 }
 
 impl PatternConditions {
@@ -244,7 +246,10 @@ impl PatternConditions {
             let mut names = HashSet::new();
             let known = condition_reads(condition, &mut names);
             let message = match first_named(&names, |name| refused.contains_key(name)) {
-                Some(name) => refused[name].clone(),
+                Some(name) => {
+                    self.refused_a_name.set(true);
+                    refused[name].clone()
+                }
                 None if known => return Ok(()),
                 None => "a condition in a path search, a repeated pattern or one side of a union \
                          of path patterns with a subquery that calls a procedure or combines \
@@ -296,6 +301,12 @@ impl PatternConditions {
         } else {
             wrap_filter(plan, condition)
         })
+    }
+
+    /// Whether a condition was refused for a name it reads (see [`Self::check`]).
+    #[cfg(feature = "gql")]
+    pub(crate) fn refused_a_name(&self) -> bool {
+        self.refused_a_name.get()
     }
 
     /// An element of the MATCH among `names` that is not in `bound`.

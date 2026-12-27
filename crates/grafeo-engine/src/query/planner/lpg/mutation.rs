@@ -261,6 +261,7 @@ impl super::Planner {
                 &std::collections::HashSet::new(),
             );
             if reads_earlier
+                || super::subquery::reads_before_it_binds(&left_join.right, Some(&left_vars))
                 || left_join
                     .condition
                     .as_ref()

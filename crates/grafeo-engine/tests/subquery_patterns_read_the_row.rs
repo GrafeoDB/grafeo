@@ -2423,3 +2423,141 @@ fn a_delete_after_a_condition_behind_a_comma_keeps_the_matched_node() {
         }
     }
 }
+
+/// A pattern with a condition on `d` in a part, and `d` itself after that part, with the ways
+/// to write the condition: each `@` is one.
+const NAMED_AFTER_THE_PART: [&str; 9] = [
+    "(c) (()-[]->() WHERE @){1} (), (d)",
+    "(c) (()-[]->() WHERE @){2} (e), (d)",
+    "(c) (()-[]->()-[]->() WHERE @){1,2} (e), (d)",
+    "(c) (()-[g WHERE @]->()){2} (e), (d)-[]-()",
+    "(c) (()-[]->(x WHERE @)){1,2} (e), (d)-[]->(z)",
+    "(c), (()-[]->() WHERE @){2}, (d)",
+    "(c), (()-[]->() WHERE @){2}, (d), (d)-[]->(c)",
+    "(c), ((x WHERE @)-[]->(c) | (x WHERE @)<-[]-(c)), (d)",
+    "(c), (c) (()-[g WHERE @]->()-[]->()){1,2} (e), (e)-[]->(d)",
+];
+
+/// A condition in a part may read a name of the row around a subquery or an OPTIONAL MATCH, also
+/// where the pattern has that node only after the part: it was refused as a name the pattern
+/// binds later. The rows wanted are those of the pattern as a statement, with `d` first in it.
+#[test]
+fn a_condition_reads_the_node_of_the_row_that_its_pattern_names_later() {
+    let db = ring();
+    for (row, d) in [
+        ("MATCH (d:N)", [Some(1), Some(2), Some(3), Some(4)]),
+        (
+            "MATCH (a:N) OPTIONAL MATCH (a)-[:R {w: 1}]->(d)",
+            [Some(2), None, None, None],
+        ),
+    ] {
+        let key = if row.contains("(a:N)") { "a.k" } else { "d.k" };
+        for pattern in NAMED_AFTER_THE_PART {
+            for (condition, holds) in [("d.k = 2", [2].as_slice()), ("d.k <> 3", &[1, 2, 4])] {
+                let count = |d: Option<i64>| {
+                    let Some(k) = d else {
+                        return Value::Int64(0);
+                    };
+                    let holds = if holds.contains(&k) { "1 = 1" } else { "1 = 2" };
+                    let pattern = pattern.replace('@', holds);
+                    let query =
+                        format!("MATCH (d:N {{k: {k}}}) MATCH {pattern} RETURN count(*) AS n");
+                    rows(&db, "gql", &query)[0][0].clone()
+                };
+                let expected: Vec<Vec<Value>> = (1..)
+                    .zip(d)
+                    .map(|(key, d)| vec![Value::Int64(key), count(d)])
+                    .collect();
+                let found: Vec<Vec<Value>> = (expected.iter())
+                    .filter(|row| row[1] != Value::Int64(0))
+                    .map(|row| row[..1].to_vec())
+                    .collect();
+                let pattern = pattern.replace('@', condition);
+                let body = format!("MATCH {pattern}");
+                for (query, expected) in [
+                    (
+                        format!("{row} FILTER EXISTS {{ {body} }} RETURN {key}"),
+                        &found,
+                    ),
+                    (
+                        // The row's `d` two levels up
+                        format!(
+                            "{row} FILTER EXISTS {{ MATCH (q {{k: 1}}) WHERE EXISTS {{ {body} }} }} \
+                             RETURN {key}"
+                        ),
+                        &found,
+                    ),
+                    (format!("{row} RETURN {key}, COUNT {{ {body} }}"), &expected),
+                    (
+                        format!("{row} LET n = VALUE {{ {body} RETURN count(*) }} RETURN {key}, n"),
+                        &expected,
+                    ),
+                    (
+                        format!(
+                            "{row} LET n = VALUE {{ {body} RETURN count(*) + 0 AS n }} \
+                             RETURN {key}, n"
+                        ),
+                        &expected,
+                    ),
+                    (
+                        format!("{row} CALL (d) {{ {body} RETURN count(*) AS n }} RETURN {key}, n"),
+                        &expected,
+                    ),
+                    (
+                        format!("{row} OPTIONAL {body} RETURN {key}, count(c)"),
+                        &expected,
+                    ),
+                ] {
+                    assert_eq!(&rows(&db, "gql", &query), expected, "`{query}`");
+                }
+            }
+        }
+    }
+}
+
+/// The writes: the second node alone has a match, so it alone stays.
+#[test]
+fn a_delete_keeps_the_node_that_such_a_condition_holds_for() {
+    let pattern = "MATCH (c) (()-[]->() WHERE d.k = 2){1} (), (d)";
+    for query in [
+        format!("MATCH (d) WHERE NOT EXISTS {{ {pattern} }} DETACH DELETE d"),
+        format!("MATCH (d) OPTIONAL {pattern} WITH d, count(c) AS n FILTER n = 0 DETACH DELETE d"),
+    ] {
+        let db = ring();
+        db.execute(&query).unwrap();
+        assert_eq!(
+            rows(&db, "gql", "MATCH (n) RETURN n.k"),
+            [[Value::Int64(2)]],
+            "`{query}`"
+        );
+    }
+}
+
+/// A name that only the same MATCH binds, after the part, is refused as before, also where a row
+/// around it binds other names, and before anything is written.
+#[test]
+fn a_condition_does_not_read_a_node_only_its_own_match_binds_later() {
+    let db = ring();
+    for pattern in NAMED_AFTER_THE_PART {
+        let body = format!("MATCH {}", pattern.replace('@', "d.k = 2"));
+        for query in [
+            format!("{body} RETURN d.k"),
+            format!("MATCH (q) {body} RETURN d.k"),
+            format!("MATCH (q) OPTIONAL {body} RETURN d.k"),
+            format!("MATCH (q) WHERE EXISTS {{ {body} }} RETURN q.k"),
+            format!("MATCH (q) RETURN COUNT {{ {body} }}"),
+            format!("MATCH (q) CALL (q) {{ {body} RETURN count(*) AS n }} RETURN n"),
+            // The row has a `d`, but the body does not import it
+            format!("MATCH (d) CALL () {{ {body} RETURN count(*) AS n }} RETURN n"),
+            format!("MATCH (d) WITH d.k AS k MATCH (q) WHERE EXISTS {{ {body} }} RETURN k"),
+            format!("MATCH (q) WHERE NOT EXISTS {{ {body} }} DETACH DELETE q"),
+        ] {
+            let error = db.execute(&query).expect_err(&query).to_string();
+            assert!(
+                error.contains("reads 'd', which the MATCH binds outside it"),
+                "`{query}`: {error}"
+            );
+        }
+    }
+    assert_eq!(rows(&db, "gql", "MATCH (n) RETURN n.k").len(), 4);
+}

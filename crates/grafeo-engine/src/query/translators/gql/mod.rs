@@ -6,10 +6,12 @@ mod aggregate;
 mod expression;
 mod focus;
 mod pattern;
+mod row_names;
 mod sort;
 
 use std::collections::{HashMap, HashSet};
 
+use self::row_names::RowNames;
 use super::common::{
     CallImports, GeneratedNames, SubqueryKeys, add_write_clause, build_left_join_with_predicates,
     call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
@@ -90,8 +92,15 @@ pub fn translate_full(
     // The graph a `USE g` focuses the statement on, which it reads and
     // writes in place of the session's current graph.
     let graph = focus::statement_graph(&statement)?;
-    let translator = GqlTranslator::new(query);
-    match translator.translate_statement_full(&statement)? {
+    let mut translator = GqlTranslator::new(query);
+    let mut translated = translator.translate_statement_full(&statement);
+    // The name a condition was refused for may be one of the rows around it
+    if translated.is_err() && translator.pattern_conditions.refused_a_name() {
+        translator = GqlTranslator::new(query);
+        translator.row_names = RowNames::kept();
+        translated = translator.translate_statement_full(&statement);
+    }
+    match translated? {
         GqlTranslationResult::Plan(mut plan) => {
             plan.graph = graph;
             plan.warnings = translator.warnings.get();
@@ -145,6 +154,8 @@ struct GqlTranslator {
     /// The variables of the rows that the OPTIONAL MATCH being translated joins,
     /// which its own plan does not have (see [`Self::translate_repeated`]).
     optional_rows: std::cell::RefCell<HashSet<String>>,
+    /// What the rows around the clause being translated bind.
+    row_names: RowNames,
     /// The warnings the translation found, which the plan carries.
     warnings: std::cell::Cell<grafeo_common::utils::warning::WarningSet>,
 }
@@ -739,6 +750,7 @@ impl GqlTranslator {
             group_variables_as_paths: false,
             makes_lists: std::cell::Cell::default(),
             optional_rows: std::cell::RefCell::default(),
+            row_names: RowNames::default(),
             warnings: std::cell::Cell::default(),
         }
     }
@@ -893,8 +905,22 @@ impl GqlTranslator {
 
     fn translate_query(&self, query: &ast::QueryStatement) -> Result<LogicalPlan> {
         self.within_bare_call(false, || {
-            self.translate_query_from(query, LogicalOperator::Empty)
+            self.row_names
+                .in_subquery(|| self.translate_query_from(query, LogicalOperator::Empty))
         })
+    }
+
+    /// Notes what the next clause reads, the rows of `plan`, and what it binds, if it is a
+    /// MATCH (see [`RowNames`]).
+    fn next_clause_reads(&self, plan: &LogicalOperator, clause: Option<&ast::MatchClause>) {
+        let scope = self.call_scope.borrow();
+        self.row_names.go_on(plan, scope.as_ref(), || {
+            let mut elements = HashSet::new();
+            if let Some(clause) = clause {
+                Self::collect_pattern_variables(&clause.patterns, &mut elements);
+            }
+            elements
+        });
     }
 
     /// Runs `translate` for a body that is that of a `CALL` without a scope
@@ -977,6 +1003,13 @@ impl GqlTranslator {
                 // A clause may walk the plan below it recursively (the
                 // variables it binds): stop before that is too deep.
                 crate::query::limits::check_partial_plan_depth(&mut plan)?;
+                self.next_clause_reads(
+                    &plan,
+                    match clause {
+                        ast::QueryClause::Match(found) => Some(found),
+                        _ => None,
+                    },
+                );
                 // What the clause before projected, if it was a WITH: an
                 // ORDER BY right after it sorts that. Only a WITH sets it, and
                 // a LET right after one hands it on.
@@ -1088,6 +1121,7 @@ impl GqlTranslator {
             for match_clause in &query.match_clauses {
                 // As above: stop before the plan is too deep to walk.
                 crate::query::limits::check_partial_plan_depth(&mut plan)?;
+                self.next_clause_reads(&plan, Some(match_clause));
                 plan = self.translate_match_clause(match_clause, plan)?;
             }
 
@@ -1100,6 +1134,7 @@ impl GqlTranslator {
             }
 
             if let Some(where_clause) = &query.where_clause {
+                self.next_clause_reads(&plan, None);
                 let after_optional_match = query.unwind_clauses.is_empty()
                     && query.merge_clauses.is_empty()
                     && query.match_clauses.last().is_some_and(|last| last.optional);
@@ -1159,6 +1194,7 @@ impl GqlTranslator {
             return Ok(LogicalPlan::new(no_result(wrap_limit(plan, 0))));
         }
 
+        self.next_clause_reads(&plan, None);
         // Aggregates over a group variable are computed per row first: the
         // items read their columns (see `take_horizontal_aggregates`)
         let aggregate::WithoutHorizontalAggregates {
@@ -2481,7 +2517,8 @@ impl GqlTranslator {
             let plan = self
                 .within_bare_call(scope.is_none(), || {
                     self.call_imports.within(imports.clone(), || {
-                        self.translate_query_from(part, input.clone())
+                        self.row_names
+                            .in_call(|| self.translate_query_from(part, input.clone()))
                     })
                 })?
                 .root;
@@ -3640,7 +3677,10 @@ impl GqlTranslator {
                 let elements = Self::pattern_variables(side);
                 let own = elements.clone();
                 let known = |name: &str| {
-                    own.contains(name) || bound.contains(name) || path_alias == Some(name)
+                    own.contains(name)
+                        || bound.contains(name)
+                        || path_alias == Some(name)
+                        || self.row_names.hold(name)
                 };
                 let mut plan = self.pattern_conditions.side(
                     "one side of a union of path patterns",
@@ -4435,7 +4475,9 @@ impl GqlTranslator {
             None => Some(HashSet::new()),
         };
         let known = |name: &str| {
-            own.contains(name) || bound.as_ref().is_none_or(|bound| bound.contains(name))
+            own.contains(name)
+                || bound.as_ref().is_none_or(|bound| bound.contains(name))
+                || self.row_names.hold(name)
         };
         let groups = Self::element_variables(pattern);
         self.makes_lists
@@ -4897,12 +4939,18 @@ impl GqlTranslator {
         &self,
         query: &ast::QueryStatement,
     ) -> Result<LogicalOperator> {
+        self.row_names
+            .in_subquery(|| self.translate_subquery_body(query))
+    }
+
+    fn translate_subquery_body(&self, query: &ast::QueryStatement) -> Result<LogicalOperator> {
         // Collect variables defined by inner MATCH patterns
         let mut inner_defined = std::collections::HashSet::new();
         let mut plan = self.within_bare_call(false, || {
             let mut plan = LogicalOperator::Empty;
             for match_clause in &query.match_clauses {
                 Self::collect_pattern_variables(&match_clause.patterns, &mut inner_defined);
+                self.next_clause_reads(&plan, Some(match_clause));
                 plan = self.translate_match_clause(match_clause, plan)?;
                 // The next clause, and the statement around the subquery, may walk
                 // the plan.
@@ -4912,6 +4960,7 @@ impl GqlTranslator {
         })?;
 
         if let Some(where_clause) = &query.where_clause {
+            self.next_clause_reads(&plan, None);
             if query.match_clauses.last().is_some_and(|last| last.optional) {
                 return self.apply_statement_where(plan, where_clause, true);
             }

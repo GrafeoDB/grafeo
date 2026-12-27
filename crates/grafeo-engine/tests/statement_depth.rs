@@ -643,6 +643,37 @@ fn plan_walking_shapes() -> Vec<Shape> {
             MAX_PLAN_DEPTH - 8,
         ),
         (
+            "hops of a second pattern that shares a name",
+            |size| {
+                let path = hops_from_a(size, " {k: 1}", " {k: 1}");
+                format!("MATCH (a), {path} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 4,
+        ),
+        (
+            "hops before a condition with a subquery",
+            |size| {
+                let path = hops_from_a(size, "", "");
+                format!(
+                    "MATCH {path}-[:E]->(z {{k: COUNT {{ MATCH (z)-[:E]->(a) }}}}) RETURN count(*) AS c"
+                )
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "patterns whose conditions have a subquery",
+            |size| {
+                let patterns = joined(size, ", ", |i| {
+                    format!("(b{i} {{k: COUNT {{ MATCH (b{i})-[:E]->(b0) }}}})")
+                });
+                format!("MATCH {patterns} RETURN count(*) AS c")
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 4,
+        ),
+        (
             "hops of an EXISTS in the WHERE of an OPTIONAL MATCH",
             |size| optional_where(size, "EXISTS", "}"),
             MAX_PLAN_DEPTH,
@@ -1135,6 +1166,70 @@ fn cypher_clauses_that_read_the_variables_before_them_stop_at_the_plan_depth_lim
     let statement = format!("FOREACH (x IN [1] | {creates})");
     let refused = run(Language::Cypher, statement).unwrap_err();
     assert!(names_limit(&refused, MAX_PLAN_DEPTH), "{refused}");
+}
+
+/// A pattern far beyond the limit is refused before the error in its last element is found, so no
+/// plan of its size is built.
+#[test]
+fn a_very_long_pattern_is_refused_before_what_follows_it() {
+    const SIZE: usize = 3 * HUGE;
+    let last = "(z {k: no_function(1)})";
+    let hops = hops_from_a(SIZE, "", "");
+    let patterns = joined(SIZE, ", ", |i| format!("(b{i} {{k: 1}})"));
+    let mut statements = vec![];
+    for pattern in [
+        format!("{hops}-[:E]->{last}"),
+        format!("(a), {hops}-[:E]->{last}"),
+        format!("{patterns}, {last}"),
+    ] {
+        for statement in [
+            format!("MATCH {pattern} RETURN 1 AS c"),
+            format!("MATCH (o) OPTIONAL MATCH {pattern} RETURN 1 AS c"),
+            format!("MATCH (o) WHERE EXISTS {{ MATCH {pattern} }} RETURN 1 AS c"),
+        ] {
+            #[cfg(feature = "cypher")]
+            statements.push((Language::Cypher, statement.clone()));
+            statements.push((Language::Gql, statement));
+        }
+        #[cfg(feature = "sql-pgq")]
+        statements.push((
+            Language::SqlPgq,
+            format!("SELECT * FROM GRAPH_TABLE (MATCH {pattern} COLUMNS (1 AS c))"),
+        ));
+    }
+    for (language, statement) in statements {
+        let start: String = statement.chars().take(60).collect();
+        let refused = run(language, statement).unwrap_err();
+        assert!(
+            names_limit(&refused, MAX_PLAN_DEPTH),
+            "{language:?}: {start}: {refused}"
+        );
+    }
+}
+
+/// The limit is on the operators of a plan, and a path search is one of them however long the path
+/// it looks for.
+#[test]
+fn a_path_search_for_a_very_long_path_runs() {
+    const SIZE: usize = 2 * MAX_PLAN_DEPTH;
+    let ends = on_small_stack(|| {
+        let db = GrafeoDB::new_in_memory();
+        let hops = joined(SIZE, "", |i| format!("-[:E]->(:P {{k: {}}})", i + 1));
+        db.execute(&format!("INSERT (:P {{k: 0}}){hops}")).unwrap();
+        let path = hops_from_a(SIZE, "", "");
+        ["ANY SHORTEST", "ANY", "ALL SHORTEST"].map(|search| {
+            let statement = format!(
+                "MATCH (a {{k: 0}}) MATCH {search} {path} RETURN a.k, b{}.k",
+                SIZE - 1
+            );
+            execute(&db, Language::Gql, &statement).unwrap()
+        })
+    });
+    let whole = vec![vec![
+        Value::Int64(0),
+        Value::Int64(i64::try_from(SIZE).unwrap()),
+    ]];
+    assert_eq!(ends, [whole.clone(), whole.clone(), whole]);
 }
 
 /// A `CREATE` right after one joins its operator, so a script of them may be any length.
@@ -2000,6 +2095,15 @@ fn an_insert_of_any_number_of_patterns_runs_on_a_small_stack() {
     assert_eq!(
         persons_after(Language::Cypher, None, cypher_create(HUGE)),
         Ok(inserted(HUGE))
+    );
+    #[cfg(feature = "cypher")]
+    assert_eq!(
+        persons_after(
+            Language::Cypher,
+            None,
+            gql_insert_path(HUGE).replacen("INSERT", "CREATE", 1)
+        ),
+        Ok((inserted(HUGE).0 + 1, inserted(HUGE).1 - 1))
     );
 }
 

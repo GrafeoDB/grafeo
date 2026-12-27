@@ -86,6 +86,18 @@ pub(crate) fn check_optional_patterns_depth(patterns: &mut LogicalOperator) -> R
     Err(plan_depth_error())
 }
 
+/// Fails for a path of `edges` edges to match when its plan would nest deeper
+/// than [`MAX_PLAN_DEPTH`]: each edge is a level at least. A translator checks
+/// it before it builds the path, which it would have to walk, or to drop on an
+/// error, by recursion.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn check_path_length(edges: usize) -> Result<()> {
+    if edges > MAX_PLAN_DEPTH {
+        return Err(plan_depth_error());
+    }
+    Ok(())
+}
+
 /// At most how many levels a partial plan nests, kept by a translator that adds
 /// up what its clauses add, so that it measures the plan only when the sum
 /// passes [`MAX_PLAN_DEPTH`]: a measure per clause would take time that grows

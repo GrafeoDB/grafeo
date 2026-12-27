@@ -843,7 +843,7 @@ impl CypherTranslator {
     /// Translates the comma-separated patterns of a MATCH (or of an OPTIONAL
     /// MATCH, a subquery's MATCH or a pattern comprehension), creating proper
     /// joins for shared variables instead of cross products, and binding each
-    /// relationship once (see [`Self::unique_relationships`]).
+    /// relationship once (see [`Self::relationships_to_compare`]).
     ///
     /// The first pattern receives `input` (to chain with prior clauses like
     /// UNWIND or an earlier MATCH). A later pattern goes on from the rows
@@ -862,14 +862,18 @@ impl CypherTranslator {
             )));
         }
         let parts = patterns.iter().map(Self::pattern_variables);
-        self.pattern_conditions
-            .within(parts, || match self.unique_relationships(patterns) {
-                Some((named, unique)) => Ok(wrap_filter(
-                    self.translate_pattern_parts(&named, input)?,
-                    unique,
-                )),
-                None => self.translate_pattern_parts(patterns, input),
+        self.pattern_conditions.within(parts, || {
+            let Some((named, edges, groups)) = self.relationships_to_compare(patterns) else {
+                return self.translate_pattern_parts(patterns, input);
+            };
+            // The condition nests as deep as there are relationships: it is
+            // built once the patterns are known not to be too long
+            let plan = self.translate_pattern_parts(&named, input)?;
+            Ok(match different_edges(&edges, &groups) {
+                Some(unique) => wrap_filter(plan, unique),
+                None => plan,
             })
+        })
     }
 
     /// openCypher matches relationships isomorphically: a MATCH binds one
@@ -882,12 +886,13 @@ impl CypherTranslator {
     /// trails (see [`Self::translate_relationship`]).
     ///
     /// Returns the patterns with a name for each anonymous relationship that
-    /// is compared and the condition, or `None` when no two relationship
-    /// patterns can bind one relationship (two of different types never do).
-    fn unique_relationships(
+    /// is compared, and what [`different_edges`] takes, or `None` when no two
+    /// relationship patterns can bind one relationship (two of different types
+    /// never do).
+    fn relationships_to_compare(
         &self,
         patterns: &[ast::Pattern],
-    ) -> Option<(Vec<ast::Pattern>, LogicalExpression)> {
+    ) -> Option<(Vec<ast::Pattern>, Vec<EdgeOccurrence>, Vec<Vec<usize>>)> {
         let mut edges: Vec<EdgeOccurrence> = patterns
             .iter()
             .flat_map(chain_of)
@@ -914,8 +919,7 @@ impl CypherTranslator {
                 edges[index].variable = name;
             }
         }
-        let unique = different_edges(&edges, &groups)?;
-        Some((named, unique))
+        Some((named, edges, groups))
     }
 
     /// Translates comma-separated patterns, creating proper joins for shared
@@ -948,6 +952,10 @@ impl CypherTranslator {
         let mut bound_vars = pattern_vars[0].clone();
 
         for (index, pattern) in patterns.iter().enumerate().skip(1) {
+            // A part may walk the parts before it recursively (the variables
+            // they bind): stop before they are too deep. The filters of an
+            // OPTIONAL MATCH still move to its join, so they do not count.
+            crate::query::limits::check_optional_patterns_depth(&mut plan)?;
             let current_vars = &pattern_vars[index];
             let shared = comma_part_join_variables(
                 current_vars,
@@ -1136,6 +1144,7 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
         path_alias: Option<String>,
     ) -> Result<LogicalOperator> {
+        crate::query::limits::check_path_length(path.chain.len())?;
         let mut plan = self.translate_node_pattern(&path.start, input)?;
 
         // A path variable on more than one relationship pattern binds the

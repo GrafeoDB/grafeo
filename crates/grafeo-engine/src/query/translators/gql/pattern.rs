@@ -579,6 +579,7 @@ impl GqlTranslator {
         path_alias: Option<&str>,
         path_mode: PathMode,
     ) -> Result<LogicalOperator> {
+        crate::query::limits::check_path_length(path.edges.len())?;
         // Start with the source node
         let source_var = path
             .source

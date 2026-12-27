@@ -687,8 +687,8 @@
     },
     "loaded pattern_join": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 1263898,
-      "allocations": 5455,
+      "allocated_bytes": 1264178,
+      "allocations": 5463,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 618,

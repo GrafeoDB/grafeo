@@ -2289,10 +2289,12 @@ const BEHIND_A_COMMA: [&str; 21] = [
 ];
 
 /// The same with the row's node in the body, bound on either side of the comma.
-const WITH_THE_NODE: [&str; 3] = [
+const WITH_THE_NODE: [&str; 5] = [
     "MATCH (d)-[]->(c), () (()-[g WHERE @]->()-[]->()){1,2} (c)",
     "MATCH (c), (d) (()-[g WHERE @]->()-[]->()){1,2} (c)",
     "MATCH (c), ((d)-[]->(c) | (d WHERE @)<-[]-(c))",
+    "MATCH (c) ((x WHERE @)-[]->()){1,2} (d)",
+    "MATCH (c), (c) (()-[]->() WHERE @){1,2} (d)",
 ];
 
 /// A pattern behind a comma reads the row that the subquery or the OPTIONAL MATCH runs for:
@@ -2522,6 +2524,10 @@ fn a_delete_keeps_the_node_that_such_a_condition_holds_for() {
     for query in [
         format!("MATCH (d) WHERE NOT EXISTS {{ {pattern} }} DETACH DELETE d"),
         format!("MATCH (d) OPTIONAL {pattern} WITH d, count(c) AS n FILTER n = 0 DETACH DELETE d"),
+        format!(
+            "MATCH (d) OPTIONAL MATCH (q {{k: 1}} WHERE EXISTS {{ {pattern} }}) \
+             WITH d, count(q) AS n FILTER n = 0 DETACH DELETE d"
+        ),
     ] {
         let db = ring();
         db.execute(&query).unwrap();
@@ -2588,6 +2594,15 @@ fn a_clause_reads_the_node_of_its_rows_that_its_pattern_names_later() {
                 .cloned()
                 .collect();
             let found: Vec<Vec<Value>> = matched.iter().map(|row| row[..1].to_vec()).collect();
+            // One optional row for each node with a match, or for each without
+            let [with, without] = [true, false].map(|wanted| -> Vec<Vec<Value>> {
+                (expected.iter())
+                    .map(|row| {
+                        let matches = row[1] != Value::Int64(0);
+                        vec![row[0].clone(), Value::Int64((matches == wanted).into())]
+                    })
+                    .collect()
+            });
             let body = format!("MATCH {}", pattern.replace('@', condition));
             for (query, expected) in [
                 (format!("MATCH (d:N) {body} RETURN d.k, count(*)"), &matched),
@@ -2610,6 +2625,20 @@ fn a_clause_reads_the_node_of_its_rows_that_its_pattern_names_later() {
                 (
                     format!("MATCH (d:N), (q {{k: 1}} WHERE EXISTS {{ {body} }}) RETURN d.k"),
                     &found,
+                ),
+                (
+                    format!(
+                        "MATCH (d:N) OPTIONAL MATCH (q {{k: 1}} WHERE EXISTS {{ {body} }}) \
+                         RETURN d.k, count(q)"
+                    ),
+                    &with,
+                ),
+                (
+                    format!(
+                        "MATCH (d:N) OPTIONAL MATCH (q {{k: 1}} WHERE NOT EXISTS {{ {body} }}) \
+                         RETURN d.k, count(q)"
+                    ),
+                    &without,
                 ),
             ] {
                 assert_eq!(&rows(&db, "gql", &query), expected, "`{query}`");

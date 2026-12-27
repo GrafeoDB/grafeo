@@ -1,0 +1,158 @@
+# A write runs row by row and clause by clause: what one row or clause wrote is read
+# by the next, under every name of the node; a value a WITH holds does not change.
+
+meta:
+  language: gql
+  model: lpg
+  title: Writes that read the rows before
+  dataset: pied_piper
+
+tests:
+
+  - name: a_count_of_the_rows_of_a_node
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) SET q.seen = coalesce(q.seen, 0) + 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 3]
+        - [Erlich, null]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 1]
+
+  - name: a_node_under_two_names
+    statements:
+      - "MATCH (p:Person {name: 'Jared'}) WITH p, p AS q SET p.seen = 1, q.seen = p.seen + 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, 2]
+        - [Richard, null]
+
+  - name: a_node_that_is_both_ends_of_an_edge
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) WHERE p.name = 'Jared' SET p.seen = coalesce(p.seen, 0) + 1 SET q.seen = coalesce(q.seen, 0) + 10"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 10]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, 12]
+        - [Richard, null]
+
+  - name: a_value_a_with_holds
+    statements:
+      - "MATCH (p:Person)-[k:KNOWS]->(q {name: 'Dinesh'}) WITH q, q.age AS years, k SET q.age = q.age + 1 SET q.seen = years"
+      - "MATCH (n:Person {name: 'Dinesh'}) RETURN n.age AS age, n.seen AS seen"
+    expect:
+      rows:
+        - [31, 28]
+
+  - name: two_sets_of_one_property
+    statements:
+      - "MATCH (p:Person) SET p.seen = 1 SET p.seen = p.seen + 1, p.seen = p.seen * 10"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 20]
+        - [Erlich, 20]
+        - [Gilfoyle, 20]
+        - [Jared, 20]
+        - [Richard, 20]
+
+  - name: a_property_set_after_a_not_exists_of_it
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) WHERE NOT EXISTS { MATCH (x:Person {name: q.name}) WHERE x.seen = 1 } SET q.seen = 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, null]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 1]
+
+  - name: a_count_of_what_the_statement_writes
+    statements:
+      - "MATCH (p:Person) WITH p, COUNT { MATCH (n:Person) WHERE n.seen = 1 } AS before SET p.seen = 1 SET p.before = before"
+      - "MATCH (n:Person) RETURN DISTINCT n.before AS before"
+    expect:
+      rows:
+        - [0]
+
+  - name: a_merge_that_finds_the_node_of_an_earlier_row
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) MERGE (n:Note {of: q.name}) ON CREATE SET n.n = 1 ON MATCH SET n.n = n.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, 3]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 1]
+
+  - name: a_merge_of_an_edge_that_exists_for_an_earlier_row
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) MERGE (p)-[m:MET]->(q)"
+      - "MATCH (a)-[:MET]->(b) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle]
+        - [Gilfoyle, Richard]
+        - [Jared, Dinesh]
+        - [Jared, Jared]
+        - [Richard, Dinesh]
+
+  - name: a_delete_of_a_node_a_later_row_names_again
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) DETACH DELETE q"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+
+  - name: a_delete_of_both_ends
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) DETACH DELETE p, q"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+
+  - name: a_delete_after_a_set_of_the_same_node
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->() } SET p.seen = 1 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: a_delete_after_a_set_that_changes_the_condition
+    statements:
+      - "MATCH (p:Person) WHERE p.age > 40 SET p.age = 0 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Richard]
+
+  - name: a_limit_before_a_write
+    statements:
+      - "MATCH (p:Person) WITH p ORDER BY p.name LIMIT 2 SET p.seen = 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 1]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, null]

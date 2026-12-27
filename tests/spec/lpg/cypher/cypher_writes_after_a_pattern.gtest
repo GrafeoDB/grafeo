@@ -1,0 +1,157 @@
+# DELETE and SET on the rows a pattern condition or a pattern comprehension keeps.
+
+meta:
+  language: cypher
+  model: lpg
+  title: Writes after a pattern in an expression
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: delete_after_a_pattern
+    statements:
+      - "MATCH (p:Person) WHERE (p)-[:WORKS_AT]->() DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: set_after_a_pattern
+    statements:
+      - "MATCH (p:Person) WHERE (p)-[:WORKS_AT]->() SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, true]
+
+  - name: delete_after_a_not_of_a_pattern
+    statements:
+      - "MATCH (p:Person) WHERE NOT (p)-[:WORKS_AT]->() DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: set_after_a_not_of_a_pattern
+    statements:
+      - "MATCH (p:Person) WHERE NOT (p)-[:WORKS_AT]->() SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, true]
+        - [Richard, null]
+
+  - name: delete_after_a_pattern_comprehension
+    statements:
+      - "MATCH (p:Person) WHERE size([(p)-[:KNOWS]->(q) | q.name]) = 0 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: set_after_a_pattern_comprehension
+    statements:
+      - "MATCH (p:Person) WHERE size([(p)-[:KNOWS]->(q) | q.name]) = 0 SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, true]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: delete_after_a_pattern_comprehension_with_a_condition
+    statements:
+      - "MATCH (p:Person) WHERE size([(p)-[:KNOWS]->(q) WHERE q.age < p.age | q]) = 0 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: set_after_a_pattern_comprehension_with_a_condition
+    statements:
+      - "MATCH (p:Person) WHERE size([(p)-[:KNOWS]->(q) WHERE q.age < p.age | q]) = 0 SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: delete_after_a_not_of_a_pattern_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT (c)<-[:WORKS_AT]-() DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: delete_after_a_not_of_a_pattern_of_a_renamed_node
+    statements:
+      - "MATCH (x:Person) WITH x AS p WHERE NOT (p)-[:WORKS_AT]->() DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: set_of_a_map_projection_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) SET p += c {.name}"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+        - [Pied Piper]
+        - [Pied Piper]
+
+  - name: delete_of_the_nodes_not_in_a_pattern_comprehension
+    statements:
+      - "MATCH (p:Person {name: 'Jared'}) MATCH (z:Person) WHERE NOT z IN [(p)-[:KNOWS]->(q) | q] DETACH DELETE z"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Jared]
+
+  - name: set_on_the_nodes_in_a_pattern_comprehension
+    statements:
+      - "MATCH (p:Person {name: 'Jared'}) MATCH (z:Person) WHERE z IN [(p)-[:KNOWS]->(q) | q] SET z.seen = 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, 1]
+        - [Richard, null]
+
+  - name: delete_of_the_edges_not_in_a_pattern_comprehension
+    statements:
+      - "MATCH (p:Person {name: 'Jared'}) MATCH (:Person)-[k:KNOWS]->() WHERE NOT k IN [(p)-[r:KNOWS]->() | r] DELETE k"
+      - "MATCH (a:Person)-[k:KNOWS]->(b) RETURN a.name AS a, b.name AS b, k.since AS since"
+    expect:
+      rows:
+        - [Jared, Jared, 2014]
+        - [Jared, Dinesh, 2016]

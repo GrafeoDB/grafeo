@@ -1,0 +1,51 @@
+# A name in backticks is only a name, also when it reads like an expression or a star (#877).
+# Reported by weeksie in #877.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "A name that looks like an expression"
+  dataset: empty
+
+tests:
+
+  - name: name_like_a_property_beside_that_property
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person) RETURN a.name AS x, count(*) AS `a.name`"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 1]
+
+  - name: count_of_a_name_like_a_star
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person) WITH a, null AS `*` RETURN count(`*`) AS c"
+    expect:
+      rows:
+        - [0]
+
+  - name: set_beside_a_name_like_a_property
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) WITH a, a.name AS x, count(*) AS `a.name` SET a.seen = x"
+      - "MATCH (z:Person) RETURN z.name AS name, z.seen AS seen"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Gus, Gus]
+
+  - name: delete_where_the_count_of_a_name_like_a_star_is_not_zero
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) WITH a, null AS `*` WITH a, count(`*`) AS c WHERE c > 0 DETACH DELETE a"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]

@@ -1,0 +1,136 @@
+# EXISTS and COUNT in an ORDER BY: of a node the projection drops or renames, of
+# one of its columns, and beside a WHERE on the same node.
+
+meta:
+  language: gql
+  model: lpg
+  title: Subqueries as sort keys
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: a_subquery_as_a_sort_key_of_a_node_the_with_drops_under_a_limit
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC, name LIMIT 2 RETURN name"
+      cypher: "MATCH (p:Person) WITH p.name AS name ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC, name LIMIT 2 RETURN name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: a_subquery_as_a_sort_key_of_a_node_the_return_drops
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC, name"
+      cypher: "MATCH (p:Person) RETURN p.name AS name ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } DESC, name"
+    expect:
+      ordered: true
+      rows:
+        - [Jared]
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Erlich]
+
+  - name: a_subquery_as_a_sort_key_of_a_node_the_with_renames
+    variants:
+      gql: "MATCH (p:Person) WITH p AS q ORDER BY COUNT { MATCH (q)-[:KNOWS]->() }, q.name LIMIT 2 RETURN q.name AS name"
+      cypher: "MATCH (p:Person) WITH p AS q ORDER BY COUNT { MATCH (q)-[:KNOWS]->() }, q.name LIMIT 2 RETURN q.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Dinesh]
+
+  - name: a_subquery_as_a_sort_key_of_the_old_name_of_a_renamed_node
+    variants:
+      gql: "MATCH (p:Person) WITH p AS q ORDER BY COUNT { MATCH (p)-[:KNOWS]->() }, q.name LIMIT 2 RETURN q.name AS name"
+      cypher: "MATCH (p:Person) WITH p AS q ORDER BY COUNT { MATCH (p)-[:KNOWS]->() }, q.name LIMIT 2 RETURN q.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Dinesh]
+
+  - name: a_subquery_as_a_sort_key_that_reads_a_column_of_the_return
+    variants:
+      gql: "MATCH (p:Person) WHERE p.age IS NOT NULL RETURN p.age AS years ORDER BY COUNT { MATCH (x:Person) WHERE x.age < years } DESC"
+      cypher: "MATCH (p:Person) WHERE p.age IS NOT NULL RETURN p.age AS years ORDER BY COUNT { MATCH (x:Person) WHERE x.age < years } DESC"
+    expect:
+      ordered: true
+      rows:
+        - [45]
+        - [41]
+        - [30]
+        - [28]
+
+  - name: a_subquery_as_a_sort_key_beside_a_where_of_the_same_dropped_node
+    variants:
+      cypher: "MATCH (p:Person) WITH p.name AS name WHERE EXISTS { MATCH (p)-[:KNOWS]->() } ORDER BY COUNT { MATCH (p)-[:KNOWS]->() }, name LIMIT 2 RETURN name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: a_subquery_as_a_sort_key_after_a_where_that_reads_the_dropped_node
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, p AS q WHERE EXISTS { MATCH (q)-[:KNOWS]->() } RETURN name ORDER BY COUNT { MATCH (q)-[:KNOWS]->() }, name LIMIT 2"
+      cypher: "MATCH (p:Person) WITH p.name AS name, p AS q WHERE EXISTS { MATCH (q)-[:KNOWS]->() } RETURN name ORDER BY COUNT { MATCH (q)-[:KNOWS]->() }, name LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: a_subquery_as_a_sort_key_of_a_property_of_a_name_given_again
+    variants:
+      gql: "MATCH (a:Person)-[:KNOWS {since: 2014}]->(b:Person) WHERE b.age IS NOT NULL WITH a.name AS x, b AS a ORDER BY a.age DESC, x LIMIT 1 RETURN x, a.name AS a"
+      cypher: "MATCH (a:Person)-[:KNOWS {since: 2014}]->(b:Person) WHERE b.age IS NOT NULL WITH a.name AS x, b AS a ORDER BY a.age DESC, x LIMIT 1 RETURN x, a.name AS a"
+    expect:
+      rows:
+        - [Jared, Jared]
+
+  - name: a_subquery_as_a_sort_key_of_a_dropped_node_after_distinct_is_an_error
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH DISTINCT q ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } LIMIT 1 RETURN q.name AS name"
+      cypher: "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH DISTINCT q ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } LIMIT 1 RETURN q.name AS name"
+    expect:
+      error: "which the WITH does not return"
+
+  - name: a_subquery_as_a_sort_key_beside_a_where_of_the_same_dropped_node_is_an_error_in_gql
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name WHERE EXISTS { MATCH (p)-[:KNOWS]->() } ORDER BY COUNT { MATCH (p)-[:KNOWS]->() }, name LIMIT 2 RETURN name"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: a_subquery_as_a_sort_key_of_a_dropped_node_after_a_distinct_result
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN DISTINCT q.name AS name ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age }, name DESC"
+      cypher: "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN DISTINCT q.name AS name ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age }, name DESC"
+    expect:
+      ordered: true
+      rows:
+        - [Richard]
+        - [Gilfoyle]
+        - [Dinesh]
+        - [Jared]
+
+  - name: a_subquery_as_a_sort_key_downwards_of_a_dropped_node_after_a_distinct_result
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN DISTINCT q.name AS name ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age } DESC, name"
+      cypher: "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN DISTINCT q.name AS name ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age } DESC, name"
+    expect:
+      ordered: true
+      rows:
+        - [Dinesh]
+        - [Jared]
+        - [Gilfoyle]
+        - [Richard]
+
+  - name: a_subquery_as_a_sort_key_of_a_dropped_node_under_a_limit_after_a_distinct_result
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS]->(q:Person) WHERE p.age > 29 RETURN DISTINCT q.name AS name ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age }, name LIMIT 2"
+      cypher: "MATCH (p:Person)-[:KNOWS]->(q:Person) WHERE p.age > 29 RETURN DISTINCT q.name AS name ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age }, name LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - [Dinesh]
+        - [Jared]

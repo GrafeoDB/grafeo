@@ -1,0 +1,733 @@
+# EXISTS, NOT EXISTS and COUNT with one body in every place an expression may
+# stand: a result, a sort key, a grouping key, an aggregate, a CASE, a list, a
+# CALL body and another subquery.
+
+meta:
+  language: gql
+  model: lpg
+  title: Subqueries in every place
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: exists_in_a_result
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_in_a_with_item
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN name, v"
+      cypher: "MATCH (p:Person) WITH p.name AS name, EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN name, v"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_in_a_distinct_item
+    variants:
+      gql: "MATCH (p:Person) RETURN DISTINCT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+      cypher: "MATCH (p:Person) RETURN DISTINCT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+    expect:
+      rows:
+        - [false]
+        - [true]
+
+  - name: exists_as_a_sort_key
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name ORDER BY EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name"
+      cypher: "MATCH (p:Person) RETURN p.name AS name ORDER BY EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name"
+    expect:
+      ordered: true
+      rows:
+        - [Jared]
+        - [Richard]
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: exists_as_a_sort_key_under_a_limit
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name LIMIT 2"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - [Jared, 41]
+        - [Richard, 30]
+
+  - name: exists_as_a_sort_key_of_a_with_under_a_limit
+    variants:
+      gql: "MATCH (p:Person) WITH p ORDER BY EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, p.name LIMIT 3 RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WITH p ORDER BY EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, p.name LIMIT 3 RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: exists_as_a_grouping_key
+    variants:
+      gql: "MATCH (p:Person) RETURN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(*) AS people"
+      cypher: "MATCH (p:Person) RETURN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(*) AS people"
+    expect:
+      rows:
+        - [false, 3]
+        - [true, 2]
+
+  - name: exists_as_a_grouping_key_of_a_with
+    variants:
+      gql: "MATCH (p:Person) WITH EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, max(p.name) AS last RETURN v, last"
+      cypher: "MATCH (p:Person) WITH EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, max(p.name) AS last RETURN v, last"
+    expect:
+      rows:
+        - [false, Gilfoyle]
+        - [true, Richard]
+
+  - name: exists_inside_an_aggregate
+    variants:
+      gql: "MATCH (p:Person) RETURN sum(CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END) AS total"
+      cypher: "MATCH (p:Person) RETURN sum(CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END) AS total"
+    expect:
+      rows:
+        - [2]
+
+  - name: exists_beside_an_aggregate
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name AS name, EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(k) AS known"
+      cypher: "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name AS name, EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(k) AS known"
+    expect:
+      rows:
+        - [Dinesh, false, 1]
+        - [Gilfoyle, false, 1]
+        - [Jared, true, 2]
+        - [Richard, true, 2]
+
+  - name: exists_in_one_item_with_an_aggregate
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->() WITH p, count(k) + CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person)-[k:KNOWS]->() WITH p, count(k) + CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Gilfoyle, 1]
+        - [Jared, 3]
+        - [Richard, 3]
+
+  - name: exists_in_one_item_with_an_aggregate_of_a_node_that_is_no_key
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, count(*) + CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, count(*) + CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v"
+    expect:
+      error: "beside an aggregate"
+
+  - name: exists_in_a_case
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 'some' ELSE 'none' END AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 'some' ELSE 'none' END AS v"
+    expect:
+      rows:
+        - [Dinesh, none]
+        - [Erlich, none]
+        - [Gilfoyle, none]
+        - [Jared, some]
+        - [Richard, some]
+
+  - name: exists_in_a_list
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, [EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, 7][0] AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, [EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, 7][0] AS v"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_in_an_unwound_list
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    variants:
+      gql: "MATCH (p:Person) FOR v IN [EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person) UNWIND [EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] AS v RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_in_a_map_projection
+    variants:
+      cypher: "MATCH (p:Person) WITH p {.name, v: EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }} AS m RETURN m.name AS name, m.v AS v"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_in_a_where_of_a_with
+    variants:
+      gql: "MATCH (p:Person) WITH p WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WITH p WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: exists_under_an_or
+    variants:
+      gql: "MATCH (p:Person) WHERE p.name = 'Erlich' OR EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE p.name = 'Erlich' OR EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: exists_in_the_where_of_an_optional_match
+    variants:
+      gql: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN a.name AS a, p.name AS p"
+      cypher: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN a.name AS a, p.name AS p"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: exists_in_a_call_body
+    variants:
+      gql: "MATCH (p:Person) CALL { WITH p RETURN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v } RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person) CALL { WITH p RETURN EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v } RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_inside_an_exists
+    variants:
+      gql: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } RETURN a.name AS name"
+      cypher: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } RETURN a.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: exists_inside_a_count
+    variants:
+      gql: "MATCH (a:Person) RETURN a.name AS name, COUNT { MATCH (a)-[:KNOWS]->(p) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } AS c"
+      cypher: "MATCH (a:Person) RETURN a.name AS name, COUNT { MATCH (a)-[:KNOWS]->(p) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 0]
+
+  - name: not_exists_in_a_result
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_in_a_with_item
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN name, v"
+      cypher: "MATCH (p:Person) WITH p.name AS name, NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN name, v"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_in_a_distinct_item
+    variants:
+      gql: "MATCH (p:Person) RETURN DISTINCT NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+      cypher: "MATCH (p:Person) RETURN DISTINCT NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+    expect:
+      rows:
+        - [false]
+        - [true]
+
+  - name: not_exists_as_a_sort_key
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name ORDER BY NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name"
+      cypher: "MATCH (p:Person) RETURN p.name AS name ORDER BY NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name"
+    expect:
+      ordered: true
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_as_a_sort_key_under_a_limit
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name LIMIT 2"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - [Dinesh, 28]
+        - [Erlich, 45]
+
+  - name: not_exists_as_a_sort_key_of_a_with_under_a_limit
+    variants:
+      gql: "MATCH (p:Person) WITH p ORDER BY NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, p.name LIMIT 3 RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WITH p ORDER BY NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, p.name LIMIT 3 RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+        - [Dinesh]
+
+  - name: not_exists_as_a_grouping_key
+    variants:
+      gql: "MATCH (p:Person) RETURN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(*) AS people"
+      cypher: "MATCH (p:Person) RETURN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(*) AS people"
+    expect:
+      rows:
+        - [false, 2]
+        - [true, 3]
+
+  - name: not_exists_as_a_grouping_key_of_a_with
+    variants:
+      gql: "MATCH (p:Person) WITH NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, max(p.name) AS last RETURN v, last"
+      cypher: "MATCH (p:Person) WITH NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, max(p.name) AS last RETURN v, last"
+    expect:
+      rows:
+        - [true, Gilfoyle]
+        - [false, Richard]
+
+  - name: not_exists_inside_an_aggregate
+    variants:
+      gql: "MATCH (p:Person) RETURN sum(CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END) AS total"
+      cypher: "MATCH (p:Person) RETURN sum(CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END) AS total"
+    expect:
+      rows:
+        - [3]
+
+  - name: not_exists_beside_an_aggregate
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name AS name, NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(k) AS known"
+      cypher: "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name AS name, NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(k) AS known"
+    expect:
+      rows:
+        - [Dinesh, true, 1]
+        - [Gilfoyle, true, 1]
+        - [Jared, false, 2]
+        - [Richard, false, 2]
+
+  - name: not_exists_in_one_item_with_an_aggregate
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->() WITH p, count(k) + CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person)-[k:KNOWS]->() WITH p, count(k) + CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Gilfoyle, 2]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: not_exists_in_one_item_with_an_aggregate_of_a_node_that_is_no_key
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, count(*) + CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, count(*) + CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 1 ELSE 0 END AS v"
+    expect:
+      error: "beside an aggregate"
+
+  - name: not_exists_in_a_case
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 'some' ELSE 'none' END AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } THEN 'some' ELSE 'none' END AS v"
+    expect:
+      rows:
+        - [Dinesh, some]
+        - [Erlich, some]
+        - [Gilfoyle, some]
+        - [Jared, none]
+        - [Richard, none]
+
+  - name: not_exists_in_a_list
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, [NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, 7][0] AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, [NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, 7][0] AS v"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_in_an_unwound_list
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    variants:
+      gql: "MATCH (p:Person) FOR v IN [NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person) UNWIND [NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] AS v RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_in_a_map_projection
+    variants:
+      cypher: "MATCH (p:Person) WITH p {.name, v: NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }} AS m RETURN m.name AS name, m.v AS v"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_in_a_where_of_a_with
+    variants:
+      gql: "MATCH (p:Person) WITH p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WITH p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: not_exists_under_an_or
+    variants:
+      gql: "MATCH (p:Person) WHERE p.name = 'Erlich' OR NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE p.name = 'Erlich' OR NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: not_exists_in_the_where_of_an_optional_match
+    variants:
+      gql: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN a.name AS a, p.name AS p"
+      cypher: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN a.name AS a, p.name AS p"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: not_exists_in_a_call_body
+    variants:
+      gql: "MATCH (p:Person) CALL { WITH p RETURN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v } RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person) CALL { WITH p RETURN NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v } RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_inside_an_exists
+    variants:
+      gql: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } RETURN a.name AS name"
+      cypher: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } RETURN a.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_inside_a_count
+    variants:
+      gql: "MATCH (a:Person) RETURN a.name AS name, COUNT { MATCH (a)-[:KNOWS]->(p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } AS c"
+      cypher: "MATCH (a:Person) RETURN a.name AS name, COUNT { MATCH (a)-[:KNOWS]->(p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } } AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_a_result
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_a_with_item
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN name, v"
+      cypher: "MATCH (p:Person) WITH p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN name, v"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_a_distinct_item
+    variants:
+      gql: "MATCH (p:Person) RETURN DISTINCT COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+      cypher: "MATCH (p:Person) RETURN DISTINCT COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+    expect:
+      rows:
+        - [0]
+        - [1]
+        - [2]
+
+  - name: count_as_a_sort_key
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name"
+      cypher: "MATCH (p:Person) RETURN p.name AS name ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name"
+    expect:
+      ordered: true
+      rows:
+        - [Richard]
+        - [Jared]
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: count_as_a_sort_key_under_a_limit
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name LIMIT 2"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - [Richard, 30]
+        - [Jared, 41]
+
+  - name: count_as_a_sort_key_of_a_with_under_a_limit
+    variants:
+      gql: "MATCH (p:Person) WITH p ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, p.name LIMIT 3 RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WITH p ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, p.name LIMIT 3 RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: count_as_a_grouping_key
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(*) AS people"
+      cypher: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(*) AS people"
+    expect:
+      rows:
+        - [0, 3]
+        - [1, 1]
+        - [2, 1]
+
+  - name: count_as_a_grouping_key_of_a_with
+    variants:
+      gql: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, max(p.name) AS last RETURN v, last"
+      cypher: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, max(p.name) AS last RETURN v, last"
+    expect:
+      rows:
+        - [0, Gilfoyle]
+        - [1, Jared]
+        - [2, Richard]
+
+  - name: count_inside_an_aggregate
+    variants:
+      gql: "MATCH (p:Person) RETURN sum(COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }) AS total"
+      cypher: "MATCH (p:Person) RETURN sum(COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }) AS total"
+    expect:
+      rows:
+        - [3]
+
+  - name: count_beside_an_aggregate
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(k) AS known"
+      cypher: "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v, count(k) AS known"
+    expect:
+      rows:
+        - [Dinesh, 0, 1]
+        - [Gilfoyle, 0, 1]
+        - [Jared, 1, 2]
+        - [Richard, 2, 2]
+
+  - name: count_in_one_item_with_an_aggregate
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->() WITH p, count(k) + COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person)-[k:KNOWS]->() WITH p, count(k) + COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Gilfoyle, 1]
+        - [Jared, 3]
+        - [Richard, 4]
+
+  - name: count_in_one_item_with_an_aggregate_of_a_node_that_is_no_key
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, count(*) + COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, count(*) + COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v"
+    expect:
+      error: "beside an aggregate"
+
+  - name: count_in_a_case
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 THEN 'some' ELSE 'none' END AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 THEN 'some' ELSE 'none' END AS v"
+    expect:
+      rows:
+        - [Dinesh, none]
+        - [Erlich, none]
+        - [Gilfoyle, none]
+        - [Jared, some]
+        - [Richard, some]
+
+  - name: count_in_a_list
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, [COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, 7][0] AS v"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, [COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }, 7][0] AS v"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_an_unwound_list
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    variants:
+      gql: "MATCH (p:Person) FOR v IN [COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person) UNWIND [COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] AS v RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_a_map_projection
+    variants:
+      cypher: "MATCH (p:Person) WITH p {.name, v: COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }} AS m RETURN m.name AS name, m.v AS v"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_a_where_of_a_with
+    variants:
+      gql: "MATCH (p:Person) WITH p WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WITH p WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: count_under_an_or
+    variants:
+      gql: "MATCH (p:Person) WHERE p.name = 'Erlich' OR COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE p.name = 'Erlich' OR COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: count_in_the_where_of_an_optional_match
+    variants:
+      gql: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 RETURN a.name AS a, p.name AS p"
+      cypher: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 RETURN a.name AS a, p.name AS p"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: count_in_a_call_body
+    variants:
+      gql: "MATCH (p:Person) CALL { WITH p RETURN COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v } RETURN p.name AS name, v"
+      cypher: "MATCH (p:Person) CALL { WITH p RETURN COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS v } RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_the_property_map_of_a_match
+    variants:
+      gql: "MATCH (p:Person) MATCH (o:Person {age: 28 + 2 * COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }}) RETURN p.name AS p, o.name AS o"
+      cypher: "MATCH (p:Person) MATCH (o:Person {age: 28 + 2 * COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }}) RETURN p.name AS p, o.name AS o"
+    expect:
+      rows:
+        - [Dinesh, Dinesh]
+        - [Erlich, Dinesh]
+        - [Gilfoyle, Dinesh]
+        - [Jared, Richard]
+
+  - name: count_inside_an_exists
+    variants:
+      gql: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 } RETURN a.name AS name"
+      cypher: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 } RETURN a.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: count_inside_a_count
+    variants:
+      gql: "MATCH (a:Person) RETURN a.name AS name, COUNT { MATCH (a)-[:KNOWS]->(p) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 } AS c"
+      cypher: "MATCH (a:Person) RETURN a.name AS name, COUNT { MATCH (a)-[:KNOWS]->(p) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } > 0 } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 0]

@@ -1,0 +1,30 @@
+# A MATCH of a node that an OPTIONAL MATCH did not find gives no row (#872).
+# Reported by weeksie in #872.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "MATCH of a node that is missing"
+  dataset: empty
+
+tests:
+
+  - name: match_of_a_missing_node
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person) OPTIONAL MATCH (a)-->(b) MATCH (b) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: delete_after_a_match_of_a_missing_node
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person) OPTIONAL MATCH (a)-->(b) MATCH (b) DETACH DELETE a"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]

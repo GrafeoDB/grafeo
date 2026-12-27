@@ -1,0 +1,245 @@
+# A condition on the outer row holds in a subquery whose pattern repeats several edges, or repeats
+# one edge more than once.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: "A repeated pattern in a subquery beside a condition on the outer row"
+  dataset: empty
+
+tests:
+
+  - name: exists_of_two_edges
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1} () WHERE p.age < 35 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: not_exists_of_two_edges
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE NOT EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1} () WHERE p.age < 35 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: count_of_two_edges
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1} () WHERE p.age < 35 } AS c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 0]
+        - [Mia, 0]
+
+  - name: label_test_beside_two_edges
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1} () WHERE p IS LABELED Person } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: call_of_two_edges
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) CALL (p) { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1} () WHERE p.age < 35 RETURN count(*) AS c } RETURN p.name AS name, c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 0]
+        - [Mia, 0]
+
+  - name: delete_after_an_exists_of_two_edges
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1} () WHERE p.age < 35 } DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: delete_after_a_not_exists_of_two_edges
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1} () WHERE p.age < 35 } DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: exists_of_a_range
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1,2} () WHERE p.age < 35 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: not_exists_of_a_range
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE NOT EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1,2} () WHERE p.age < 35 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: count_of_a_range
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1,2} () WHERE p.age < 35 } AS c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 0]
+        - [Mia, 0]
+
+  - name: label_test_beside_a_range
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1,2} () WHERE p IS LABELED Person } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: call_of_a_range
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) CALL (p) { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1,2} () WHERE p.age < 35 RETURN count(*) AS c } RETURN p.name AS name, c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 0]
+        - [Mia, 0]
+
+  - name: delete_after_an_exists_of_a_range
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1,2} () WHERE p.age < 35 } DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: delete_after_a_not_exists_of_a_range
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){1,2} () WHERE p.age < 35 } DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: exists_of_one_edge_twice
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()){2} () WHERE p.age < 35 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: not_exists_of_one_edge_twice
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE NOT EXISTS { MATCH () (()-[:KNOWS]->()){2} () WHERE p.age < 35 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: count_of_one_edge_twice
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH () (()-[:KNOWS]->()){2} () WHERE p.age < 35 } AS c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 0]
+        - [Mia, 0]
+
+  - name: label_test_beside_one_edge_twice
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()){2} () WHERE p IS LABELED Person } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: call_of_one_edge_twice
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) CALL (p) { MATCH () (()-[:KNOWS]->()){2} () WHERE p.age < 35 RETURN count(*) AS c } RETURN p.name AS name, c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 0]
+        - [Mia, 0]
+
+  - name: delete_after_an_exists_of_one_edge_twice
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH () (()-[:KNOWS]->()){2} () WHERE p.age < 35 } DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: delete_after_a_not_exists_of_one_edge_twice
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH () (()-[:KNOWS]->()){2} () WHERE p.age < 35 } DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: count_from_the_row_with_none_or_one
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p) (()-[:KNOWS]->()-[:KNOWS]->()){0,1} () } AS c"
+    expect:
+      rows:
+        - [Alix, 2]
+        - [Gus, 1]
+        - [Mia, 1]
+
+  - name: count_to_the_row_with_none_or_one
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH () (()-[:KNOWS]->()-[:KNOWS]->()){0,1} (p) } AS c"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 1]
+        - [Mia, 2]
+
+  - name: delete_by_a_count_from_the_row_with_none_or_one
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) WHERE COUNT { MATCH (p) (()-[:KNOWS]->()-[:KNOWS]->()){0,1} () } = 1 DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]

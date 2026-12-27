@@ -1,0 +1,8 @@
+# Pied Piper Dataset
+# Five people and one company. Richard knows Dinesh twice, Jared himself, Erlich nobody;
+# Richard, Dinesh and Gilfoyle form a circle. Gilfoyle has no age. Richard and Dinesh have
+# a company.
+#
+# Use case: subqueries, optional matches and the writes behind them
+
+INSERT (r:Person {name: 'Richard', age: 30}), (d:Person {name: 'Dinesh', age: 28}), (g:Person {name: 'Gilfoyle'}), (j:Person {name: 'Jared', age: 41}), (:Person {name: 'Erlich', age: 45}), (c:Company {name: 'Pied Piper'}), (r)-[:KNOWS {since: 2014}]->(d), (r)-[:KNOWS {since: 2016}]->(d), (d)-[:KNOWS {since: 2014}]->(g), (g)-[:KNOWS {since: 2015}]->(r), (j)-[:KNOWS {since: 2014}]->(j), (j)-[:KNOWS {since: 2016}]->(d), (r)-[:WORKS_AT]->(c), (d)-[:WORKS_AT]->(c)

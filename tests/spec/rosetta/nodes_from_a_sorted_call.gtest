@@ -1,0 +1,156 @@
+# A node, edge or path that a CALL returns stays one when its RETURN sorts by a name it
+# leaves out: compared, matched from, in a list, a map or a CASE, through a second CALL
+# and out of one side of a UNION.
+
+meta:
+  language: gql
+  model: lpg
+  title: Nodes from a sorted CALL
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: labels_of_the_node
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } RETURN q.name AS name, 'Person' IN labels(q) AS v"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } RETURN q.name AS name, 'Person' IN labels(q) AS v"
+    expect:
+      rows:
+        - [Gilfoyle, true]
+
+  - name: the_node_compared
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_other_nodes
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z <> q RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z <> q RETURN z.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: a_match_from_the_node
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (q)-[:KNOWS]->(x) RETURN x.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (q)-[:KNOWS]->(x) RETURN x.name AS name"
+    expect:
+      rows:
+        - [Richard]
+
+  - name: an_exists_that_ends_at_the_node
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE EXISTS { MATCH (z)-[:KNOWS]->(q) } RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE EXISTS { MATCH (z)-[:KNOWS]->(q) } RETURN z.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_under_a_new_name
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q AS x ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = x RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q AS x ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = x RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_in_a_list
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN [q] AS xs ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z IN xs RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN [q] AS xs ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z IN xs RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_in_a_map
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN {node: q} AS m ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = m.node RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN {node: q} AS m ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = m.node RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_out_of_a_case
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN CASE WHEN k.since > 2000 THEN q END AS x ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = x RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN CASE WHEN k.since > 2000 THEN q END AS x ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z = x RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_edge
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN k ORDER BY p.name, k.since LIMIT 1 } RETURN type(k) AS t, k.since AS since"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN k ORDER BY p.name, k.since LIMIT 1 } RETURN type(k) AS t, k.since AS since"
+    expect:
+      rows:
+        - [KNOWS, 2014]
+
+  - name: the_edge_compared
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN k ORDER BY p.name, k.since LIMIT 1 } MATCH (a)-[e]->(b) WHERE e = k RETURN a.name AS a, b.name AS b"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN k ORDER BY p.name, k.since LIMIT 1 } MATCH (a)-[e]->(b) WHERE e = k RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle]
+
+  - name: the_nodes_of_the_path
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN w ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z IN nodes(w) RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN w ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z IN nodes(w) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: the_nodes_of_a_collected_list
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) WITH p, collect(q) AS xs RETURN xs ORDER BY p.name LIMIT 1 } MATCH (z:Person) WHERE z IN xs RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) WITH p, collect(q) AS xs RETURN xs ORDER BY p.name LIMIT 1 } MATCH (z:Person) WHERE z IN xs RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: a_node_out_of_two_calls
+    variants:
+      gql: "CALL { CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } RETURN q } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+      cypher: "CALL { CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } RETURN q } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: a_node_out_of_one_side_of_a_union
+    variants:
+      gql: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 UNION ALL MATCH (q:Person {name: 'Erlich'}) RETURN q } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+      cypher: "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 UNION ALL MATCH (q:Person {name: 'Erlich'}) RETURN q } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: a_node_out_of_a_return_of_every_name
+    variants:
+      gql: "CALL { MATCH (q:Person) RETURN * ORDER BY q.name LIMIT 1 } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+      cypher: "CALL { MATCH (q:Person) RETURN * ORDER BY q.name LIMIT 1 } MATCH (z:Person) WHERE z = q RETURN z.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: a_node_for_each_row
+    variants:
+      gql: "MATCH (a:Person) CALL (a) { MATCH (a)-[k:KNOWS]->(q) RETURN q ORDER BY k.since DESC LIMIT 1 } RETURN a.name AS a, q.name AS q, EXISTS { MATCH (a)-[:KNOWS]->(q) } AS v"
+      cypher: "MATCH (a:Person) CALL { WITH a MATCH (a)-[k:KNOWS]->(q) RETURN q ORDER BY k.since DESC LIMIT 1 } RETURN a.name AS a, q.name AS q, EXISTS { MATCH (a)-[:KNOWS]->(q) } AS v"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, true]
+        - [Gilfoyle, Richard, true]
+        - [Jared, Dinesh, true]
+        - [Richard, Dinesh, true]

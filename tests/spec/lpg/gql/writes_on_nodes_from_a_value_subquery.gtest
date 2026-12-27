@@ -1,0 +1,52 @@
+# DELETE and SET on and beside the node a VALUE subquery returns.
+
+meta:
+  language: gql
+  model: lpg
+  title: Writes on nodes from a VALUE subquery
+  dataset: pied_piper
+
+tests:
+
+  - name: delete_of_the_other_nodes
+    statements:
+      - "MATCH (z:Person) WHERE z <> VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } DETACH DELETE z"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+
+  - name: delete_of_the_node
+    statements:
+      - "MATCH (c:Company) LET n = VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } DETACH DELETE n"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Richard]
+
+  - name: set_on_the_node
+    statements:
+      - "MATCH (c:Company) LET n = VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } SET n.seen = 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, 1]
+        - [Richard, null]
+
+  - name: set_on_the_node_that_is_the_same
+    statements:
+      - "MATCH (z:Person) WHERE z = VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } SET z.seen = 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, 1]
+        - [Richard, null]

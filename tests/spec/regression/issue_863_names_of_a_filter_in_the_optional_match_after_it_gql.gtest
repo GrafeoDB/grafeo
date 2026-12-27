@@ -1,0 +1,53 @@
+# A name that a filter has for itself, the b of an EXISTS or the a of a list predicate, is not
+# the name of the OPTIONAL MATCH after the filter (#863).
+# Reported by weeksie in #863.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: "Names of a filter in the OPTIONAL MATCH after it"
+  dataset: empty
+
+tests:
+
+  - name: name_of_an_exists
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:LIKES]->(:Person {name: 'Gus'}), (a)-[:LIKES]->(:Film {name: 'Heat'})"
+    query: "MATCH (a:Person) WHERE a.name = 'Gus' OR EXISTS { (a)-->(b:Film) } OPTIONAL MATCH (a)-->(b) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Alix, Heat]
+        - [Alix, Gus]
+        - [Gus, null]
+
+  - name: set_on_the_nodes_of_that_optional_match
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:LIKES]->(:Person {name: 'Gus'}), (a)-[:LIKES]->(:Film {name: 'Heat'})"
+    statements:
+      - "MATCH (a:Person) WHERE a.name = 'Gus' OR EXISTS { (a)-->(b:Film) } OPTIONAL MATCH (a)-->(b) SET b.seen = 1"
+      - "MATCH (z) RETURN z.name AS name, z.seen AS seen"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, 1]
+        - [Heat, 1]
+
+  - name: name_of_a_list_predicate
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (a:Person)-->(b) WHERE any(a IN [1] WHERE a = 1) AND NOT EXISTS { (b)-->() } OPTIONAL MATCH (a)-->(c) RETURN b.name AS b, c.name AS c"
+    expect:
+      rows:
+        - [Gus, Gus]
+
+  - name: delete_where_that_optional_match_finds_nothing
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (a:Person)-->(b) WHERE any(a IN [1] WHERE a = 1) AND NOT EXISTS { (b)-->() } OPTIONAL MATCH (a)-->(c) WITH a, c WHERE c IS NULL DETACH DELETE a"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]

@@ -1,0 +1,31 @@
+# ORDER BY a.title reads the a of the RETURN, also where the MATCH has an a too (#874).
+# Reported by weeksie in #874.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "Sorting by a result with the name of a node"
+  dataset: empty
+
+tests:
+
+  - name: sort_by_a_map_with_the_name_of_the_node
+    setup_gql:
+      - "INSERT (:Film {title: 'Alien'}), (:Film {title: 'Heat'})"
+    query: "MATCH (a:Film) RETURN {title: size(a.title)} AS a ORDER BY a.title LIMIT 1"
+    expect:
+      values: |
+        | a |
+        | {title: 4} |
+
+  - name: delete_of_the_first_of_a_call_sorted_by_that_map
+    setup_gql:
+      - "INSERT (:Film {title: 'Alien'}), (:Film {title: 'Heat'})"
+    statements:
+      - "CALL { MATCH (a:Film) RETURN {title: size(a.title), name: a.title} AS a ORDER BY a.title LIMIT 1 } MATCH (f:Film {title: a.name}) DETACH DELETE f"
+      - "MATCH (z:Film) RETURN z.title AS title"
+    expect:
+      rows:
+        - [Alien]

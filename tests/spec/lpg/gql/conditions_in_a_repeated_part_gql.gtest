@@ -1,0 +1,696 @@
+# A condition of an edge inside a repeated pattern is asked of each edge, also where the edge
+# has a quantifier of its own.
+
+meta:
+  language: gql
+  model: lpg
+  title: Conditions in a repeated pattern
+  dataset: pied_piper
+
+tests:
+
+  - name: own_where_once_in_a_part
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1}(b)){1} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, 1]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Jared, 1]
+        - [Richard, Dinesh, 1]
+
+  - name: own_where_once_in_a_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1}(b)){1} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: own_where_once_in_a_part_once_or_twice
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, 1]
+        - [Dinesh, Richard, 1]
+        - [Gilfoyle, Dinesh, 1]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Jared, 2]
+        - [Richard, Dinesh, 1]
+        - [Richard, Gilfoyle, 1]
+
+  - name: own_where_once_in_a_part_once_or_twice_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: own_where_once_or_twice_in_a_part
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, 1]
+        - [Dinesh, Richard, 1]
+        - [Gilfoyle, Dinesh, 1]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Jared, 2]
+        - [Richard, Dinesh, 1]
+        - [Richard, Gilfoyle, 1]
+
+  - name: own_where_once_or_twice_in_a_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: own_where_once_or_twice_in_a_part_once_or_twice
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 2]
+        - [Dinesh, Gilfoyle, 2]
+        - [Dinesh, Richard, 2]
+        - [Gilfoyle, Dinesh, 2]
+        - [Gilfoyle, Gilfoyle, 2]
+        - [Gilfoyle, Richard, 2]
+        - [Jared, Jared, 6]
+        - [Richard, Dinesh, 2]
+        - [Richard, Gilfoyle, 2]
+        - [Richard, Richard, 2]
+
+  - name: own_where_once_or_twice_in_a_part_once_or_twice_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: own_where_twice_in_a_part
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{2}(b)){1} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Richard, 1]
+        - [Gilfoyle, Dinesh, 1]
+        - [Jared, Jared, 1]
+        - [Richard, Gilfoyle, 1]
+
+  - name: own_where_twice_in_a_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{2}(b)){1} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: own_where_twice_in_a_part_once_or_twice
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, 1]
+        - [Dinesh, Richard, 1]
+        - [Gilfoyle, Dinesh, 1]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Jared, 2]
+        - [Richard, Dinesh, 1]
+        - [Richard, Gilfoyle, 1]
+
+  - name: own_where_twice_in_a_part_once_or_twice_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: own_where_at_most_once_in_a_part
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{0,1}(b)){1} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 1]
+        - [Dinesh, Gilfoyle, 1]
+        - [Erlich, Erlich, 1]
+        - [Gilfoyle, Gilfoyle, 1]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Jared, 2]
+        - [Pied Piper, Pied Piper, 1]
+        - [Richard, Dinesh, 1]
+        - [Richard, Richard, 1]
+
+  - name: own_where_at_most_once_in_a_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{0,1}(b)){1} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Erlich]
+
+  - name: own_where_at_most_once_in_a_part_once_or_twice
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{0,1}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 2]
+        - [Dinesh, Gilfoyle, 3]
+        - [Dinesh, Richard, 1]
+        - [Erlich, Erlich, 2]
+        - [Gilfoyle, Dinesh, 1]
+        - [Gilfoyle, Gilfoyle, 2]
+        - [Gilfoyle, Richard, 3]
+        - [Jared, Jared, 6]
+        - [Pied Piper, Pied Piper, 2]
+        - [Richard, Dinesh, 3]
+        - [Richard, Gilfoyle, 1]
+        - [Richard, Richard, 2]
+
+  - name: own_where_at_most_once_in_a_part_once_or_twice_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{0,1}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Erlich]
+
+  - name: own_where_optional_in_a_part
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->?(b)){1} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 1]
+        - [Dinesh, Gilfoyle, 1]
+        - [Erlich, Erlich, 1]
+        - [Gilfoyle, Gilfoyle, 1]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Jared, 2]
+        - [Pied Piper, Pied Piper, 1]
+        - [Richard, Dinesh, 1]
+        - [Richard, Richard, 1]
+
+  - name: own_where_optional_in_a_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->?(b)){1} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Erlich]
+
+  - name: own_where_optional_in_a_part_once_or_twice
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->?(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 2]
+        - [Dinesh, Gilfoyle, 3]
+        - [Dinesh, Richard, 1]
+        - [Erlich, Erlich, 2]
+        - [Gilfoyle, Dinesh, 1]
+        - [Gilfoyle, Gilfoyle, 2]
+        - [Gilfoyle, Richard, 3]
+        - [Jared, Jared, 6]
+        - [Pied Piper, Pied Piper, 2]
+        - [Richard, Dinesh, 3]
+        - [Richard, Gilfoyle, 1]
+        - [Richard, Richard, 2]
+
+  - name: own_where_optional_in_a_part_once_or_twice_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->?(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Erlich]
+
+  - name: reads_the_row_outside
+    query: "MATCH (o:Person) RETURN o.name AS name, COUNT { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016 AND o.age > 29]->{1,2}(b)){1,2} (t) } AS n"
+    expect:
+      rows:
+        - [Richard, 24]
+        - [Dinesh, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 24]
+        - [Erlich, 24]
+
+  - name: reads_the_row_outside_before_a_delete
+    statements:
+      - "MATCH (o:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016 AND o.age > 29]->{1,2}(b)){1,2} (t) } DETACH DELETE o"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Jared]
+        - [Erlich]
+
+  - name: reads_a_parameter
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < $year]->{1,2}(b)){1,2} (t) RETURN s.name AS s, count(*) AS n"
+    params:
+      year: 2016
+    expect:
+      rows:
+        - [Dinesh, 6]
+        - [Gilfoyle, 6]
+        - [Jared, 6]
+        - [Richard, 6]
+
+  - name: reads_a_parameter_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < $year]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    params:
+      year: 2016
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: reads_the_middle_node
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016 AND m.age < 29]->{1,2}(m)-[:KNOWS]->(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Gilfoyle, Gilfoyle, 2]
+        - [Richard, Gilfoyle, 2]
+
+  - name: reads_the_middle_node_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016 AND m.age < 29]->{1,2}(m)-[:KNOWS]->(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Gilfoyle]
+
+  - name: reads_the_node_beside_the_part
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016 AND s.age > 29]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Jared, Jared, 6]
+        - [Richard, Dinesh, 2]
+        - [Richard, Gilfoyle, 2]
+        - [Richard, Richard, 2]
+
+  - name: reads_the_node_beside_the_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016 AND s.age > 29]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Jared]
+
+  - name: holds_a_subquery
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE EXISTS { MATCH (a)-[:WORKS_AT]->() }]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 2]
+        - [Dinesh, Gilfoyle, 3]
+        - [Dinesh, Richard, 1]
+        - [Richard, Dinesh, 2]
+        - [Richard, Gilfoyle, 4]
+        - [Richard, Richard, 2]
+
+  - name: holds_a_subquery_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE EXISTS { MATCH (a)-[:WORKS_AT]->() }]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: a_missing_property_is_null
+    query: "MATCH (s) ((a)-[k WHERE k.since IS NULL]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Pied Piper, 1]
+        - [Richard, Pied Piper, 1]
+
+  - name: a_missing_property_is_null_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k WHERE k.since IS NULL]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: a_missing_property_not
+    query: "MATCH (s) ((a)-[k WHERE NOT (k.since > 2014)]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, 1]
+        - [Jared, Jared, 6]
+        - [Richard, Dinesh, 1]
+        - [Richard, Gilfoyle, 2]
+
+  - name: a_missing_property_not_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k WHERE NOT (k.since > 2014)]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Jared]
+
+  - name: a_missing_property_or_is_null
+    query: "MATCH (s) ((a)-[k WHERE k.since = 2016 OR k.since IS NULL]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Pied Piper, 1]
+        - [Jared, Dinesh, 1]
+        - [Jared, Pied Piper, 2]
+        - [Richard, Dinesh, 1]
+        - [Richard, Pied Piper, 3]
+
+  - name: a_missing_property_or_is_null_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k WHERE k.since = 2016 OR k.since IS NULL]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Jared]
+
+  - name: a_map_with_null_matches_no_edge
+    query: "MATCH (s) ((a)-[k {since: null}]->{1,2}(b)){1,2} (t) RETURN count(*) AS n"
+    expect:
+      rows:
+        - [0]
+
+  - name: two_repeated_edges
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(m)-[l:KNOWS WHERE l.since > 2014]->{0,1}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 6]
+        - [Dinesh, Gilfoyle, 4]
+        - [Dinesh, Richard, 7]
+        - [Gilfoyle, Dinesh, 5]
+        - [Gilfoyle, Gilfoyle, 3]
+        - [Gilfoyle, Richard, 6]
+        - [Jared, Dinesh, 8]
+        - [Jared, Gilfoyle, 2]
+        - [Jared, Jared, 6]
+        - [Jared, Richard, 4]
+        - [Richard, Dinesh, 5]
+        - [Richard, Gilfoyle, 3]
+        - [Richard, Richard, 5]
+
+  - name: two_repeated_edges_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(m)-[l:KNOWS WHERE l.since > 2014]->{0,1}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: the_second_edge_repeats
+    query: "MATCH (s) ((a)-[:KNOWS]->(m)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 2]
+        - [Dinesh, Gilfoyle, 2]
+        - [Dinesh, Richard, 4]
+        - [Gilfoyle, Dinesh, 3]
+        - [Gilfoyle, Gilfoyle, 2]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Dinesh, 1]
+        - [Jared, Gilfoyle, 6]
+        - [Jared, Jared, 6]
+        - [Jared, Richard, 5]
+        - [Richard, Dinesh, 2]
+        - [Richard, Gilfoyle, 8]
+        - [Richard, Richard, 6]
+
+  - name: the_second_edge_repeats_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[:KNOWS]->(m)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: one_name_on_two_repeated_edges
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(m)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Jared, Jared, 6]
+
+  - name: one_name_on_two_repeated_edges_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(m)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+
+  - name: one_name_for_an_edge_and_a_repeated_edge
+    query: "MATCH (s) ((a)-[k:KNOWS]->(m)-[k:KNOWS]->{1,2}(b)){1,2} (t) RETURN count(*) AS n"
+    expect:
+      error: "GRAFEO-Q002: semantic error: Variable 'k' is in a repeated pattern"
+
+  - name: one_name_for_an_edge_and_a_repeated_edge_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS]->(m)-[k:KNOWS]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+    expect:
+      error: "GRAFEO-Q002: semantic error: Variable 'k' is in a repeated pattern"
+
+  - name: one_name_for_a_repeated_edge_and_an_edge
+    query: "MATCH (s) ((a)-[k:KNOWS]->{1,2}(m)-[k:KNOWS]->(b)){1,2} (t) RETURN count(*) AS n"
+    expect:
+      error: "GRAFEO-Q002: semantic error: Variable 'k' is in a repeated pattern"
+
+  - name: one_name_for_a_repeated_edge_and_an_edge_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS]->{1,2}(m)-[k:KNOWS]->(b)){1,2} (t) } DETACH DELETE s"
+    expect:
+      error: "GRAFEO-Q002: semantic error: Variable 'k' is in a repeated pattern"
+
+  - name: one_name_for_a_node_and_a_repeated_edge
+    query: "MATCH (s) ((k)-[k:KNOWS]->{1,2}(b)){1,2} (t) RETURN count(*) AS n"
+    expect:
+      error: "GRAFEO-Q002: semantic error: Variable 'k' is a node"
+
+  - name: one_name_for_a_node_and_a_repeated_edge_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH (s) ((k)-[k:KNOWS]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+    expect:
+      error: "GRAFEO-Q002: semantic error: Variable 'k' is a node"
+
+  - name: the_lists_of_a_part
+    query: "MATCH (s {name: 'Gilfoyle'}) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN t.name AS t, [x IN k | x.since] AS k, [x IN a | x.name] AS a, [x IN b | x.name] AS b"
+    expect:
+      rows:
+        - [Richard, [2015], [Gilfoyle], [Richard]]
+        - [Dinesh, [2015, 2014], [Gilfoyle, Richard], [Richard, Dinesh]]
+        - [Gilfoyle, [2015, 2014, 2014], [Gilfoyle, Richard], [Richard, Gilfoyle]]
+        - [Dinesh, [2015, 2014], [Gilfoyle], [Dinesh]]
+        - [Gilfoyle, [2015, 2014, 2014], [Gilfoyle, Dinesh], [Dinesh, Gilfoyle]]
+        - [Richard, [2015, 2014, 2014, 2015], [Gilfoyle, Dinesh], [Dinesh, Richard]]
+
+  - name: a_set_over_the_edges_of_a_part
+    statements:
+      - "MATCH (s {name: 'Gilfoyle'}) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) FOR x IN k SET x.seen = true"
+      - "MATCH (p)-[k:KNOWS]->(q) WHERE k.seen RETURN p.name AS p, q.name AS q, k.since AS since"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, 2014]
+        - [Gilfoyle, Richard, 2015]
+        - [Richard, Dinesh, 2014]
+
+  - name: a_delete_over_the_edges_of_a_part
+    statements:
+      - "MATCH (s {name: 'Gilfoyle'}) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) FOR x IN k DELETE x"
+      - "MATCH (p)-[k:KNOWS]->(q) RETURN p.name AS p, q.name AS q, k.since AS since"
+    expect:
+      rows:
+        - [Richard, Dinesh, 2016]
+        - [Jared, Jared, 2014]
+        - [Jared, Dinesh, 2016]
+
+  - name: the_start_is_given
+    query: "MATCH (s:Person) MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, 6]
+        - [Gilfoyle, 6]
+        - [Jared, 6]
+        - [Richard, 6]
+
+  - name: the_end_is_given
+    query: "MATCH (t:Person) MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, 6]
+        - [Gilfoyle, 6]
+        - [Jared, 6]
+        - [Richard, 6]
+
+  - name: both_ends_are_given
+    query: "MATCH (s:Person), (t:Person) WHERE EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Dinesh, Dinesh]
+        - [Dinesh, Gilfoyle]
+        - [Dinesh, Richard]
+        - [Gilfoyle, Dinesh]
+        - [Gilfoyle, Gilfoyle]
+        - [Gilfoyle, Richard]
+        - [Jared, Jared]
+        - [Richard, Dinesh]
+        - [Richard, Gilfoyle]
+        - [Richard, Richard]
+
+  - name: the_end_is_given_before_a_delete
+    statements:
+      - "MATCH (t:Person) WHERE NOT EXISTS { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } DETACH DELETE t"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: in_an_optional_match
+    query: "MATCH (s:Person) OPTIONAL MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, count(t) AS n"
+    expect:
+      rows:
+        - [Richard, 6]
+        - [Dinesh, 6]
+        - [Gilfoyle, 6]
+        - [Jared, 6]
+        - [Erlich, 0]
+
+  - name: in_a_call
+    query: "MATCH (s:Person) CALL (s) { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN count(*) AS n } RETURN s.name AS s, n"
+    expect:
+      rows:
+        - [Richard, 6]
+        - [Dinesh, 6]
+        - [Gilfoyle, 6]
+        - [Jared, 6]
+        - [Erlich, 0]
+
+  - name: in_a_value
+    query: "MATCH (s:Person) RETURN s.name AS s, VALUE { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN count(*) AS n } AS n"
+    expect:
+      rows:
+        - [Richard, 6]
+        - [Dinesh, 6]
+        - [Gilfoyle, 6]
+        - [Jared, 6]
+        - [Erlich, 0]
+
+  - name: in_a_count_that_is_compared
+    query: "MATCH (s:Person) WHERE COUNT { MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } > 3 RETURN s.name AS s"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: before_a_next
+    query: "MATCH (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN DISTINCT t NEXT RETURN t.name AS t"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: behind_a_comma
+    query: "MATCH (c {name: 'Pied Piper'})<-[:WORKS_AT]-(s), (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, count(*) AS n"
+    expect:
+      rows:
+        - [Richard, 6]
+        - [Dinesh, 6]
+
+  - name: trail_over_a_part
+    query: "MATCH TRAIL (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Dinesh, 2]
+        - [Dinesh, Gilfoyle, 1]
+        - [Dinesh, Richard, 2]
+        - [Gilfoyle, Dinesh, 2]
+        - [Gilfoyle, Gilfoyle, 2]
+        - [Gilfoyle, Richard, 1]
+        - [Jared, Jared, 1]
+        - [Richard, Dinesh, 1]
+        - [Richard, Gilfoyle, 2]
+        - [Richard, Richard, 2]
+
+  - name: trail_over_a_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH TRAIL (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: acyclic_over_a_part
+    query: "MATCH ACYCLIC (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) RETURN s.name AS s, t.name AS t, count(*) AS n"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, 1]
+        - [Dinesh, Richard, 2]
+        - [Gilfoyle, Dinesh, 2]
+        - [Gilfoyle, Richard, 1]
+        - [Richard, Dinesh, 1]
+        - [Richard, Gilfoyle, 2]
+
+  - name: acyclic_over_a_part_before_a_delete
+    statements:
+      - "MATCH (s:Person) WHERE NOT EXISTS { MATCH ACYCLIC (s) ((a)-[k:KNOWS WHERE k.since < 2016]->{1,2}(b)){1,2} (t) } DETACH DELETE s"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Gilfoyle]

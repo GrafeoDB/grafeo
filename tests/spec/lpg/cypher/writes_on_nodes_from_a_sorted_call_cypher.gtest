@@ -1,0 +1,104 @@
+# DELETE, SET and new edges on and beside the nodes, edges and paths that a CALL sorted by
+# a name it leaves out returns.
+
+meta:
+  language: cypher
+  model: lpg
+  title: Writes on nodes from a sorted CALL
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: delete_of_the_node
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } DETACH DELETE q"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: delete_of_the_other_nodes
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE z <> q DETACH DELETE z"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: delete_of_the_nodes_not_in_a_list
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } WITH collect(q) AS kept MATCH (z:Person) WHERE NOT z IN kept DETACH DELETE z"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: delete_of_the_nodes_not_on_the_path
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN w ORDER BY p.name, k.since LIMIT 1 } MATCH (z:Person) WHERE NOT z IN nodes(w) DETACH DELETE z"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: set_on_the_node
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } SET q.seen = 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, 1]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: delete_of_the_edge
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN k ORDER BY p.name, k.since LIMIT 1 } DELETE k"
+      - "MATCH (a:Person)-[k:KNOWS]->(b) RETURN a.name AS a, b.name AS b, k.since AS since"
+    expect:
+      rows:
+        - [Richard, Dinesh, 2014]
+        - [Richard, Dinesh, 2016]
+        - [Gilfoyle, Richard, 2015]
+        - [Jared, Jared, 2014]
+        - [Jared, Dinesh, 2016]
+
+  - name: set_on_the_other_edges
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN k ORDER BY p.name, k.since LIMIT 1 } MATCH (:Person)-[e:KNOWS]->() WHERE e <> k SET e.since = 0"
+      - "MATCH (a:Person)-[k:KNOWS]->(b) RETURN a.name AS a, b.name AS b, k.since AS since"
+    expect:
+      rows:
+        - [Richard, Dinesh, 0]
+        - [Richard, Dinesh, 0]
+        - [Dinesh, Gilfoyle, 2014]
+        - [Gilfoyle, Richard, 0]
+        - [Jared, Jared, 0]
+        - [Jared, Dinesh, 0]
+
+  - name: create_of_an_edge_from_the_node
+    statements:
+      - "CALL { MATCH w = (p:Person)-[k:KNOWS]->(q) RETURN q ORDER BY p.name, k.since LIMIT 1 } CREATE (q)-[:WROTE]->(:Note {n: 1})"
+      - "MATCH (a)-[:WROTE]->(n:Note) RETURN a.name AS a, n.n AS n"
+    expect:
+      rows:
+        - [Gilfoyle, 1]
+
+  - name: delete_where_the_node_of_each_row_is_not_linked
+    statements:
+      - "MATCH (a:Person) CALL { WITH a MATCH (a)-[k:KNOWS]->(q) RETURN q ORDER BY k.since DESC LIMIT 1 } WITH a, q WHERE NOT EXISTS { MATCH (a)-[:KNOWS]->(q) } DETACH DELETE a"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]

@@ -1,0 +1,641 @@
+# DELETE, SET, INSERT or CREATE, and MERGE on the rows a subquery keeps, and the
+# graph each leaves; and a subquery as the value a write stores.
+
+meta:
+  language: cypher
+  model: lpg
+  title: Writes after a subquery
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: delete_after_an_exists
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: set_after_an_exists
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: create_after_an_exists
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: merge_after_an_exists
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 2]
+
+  - name: delete_after_a_not_exists
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: set_after_a_not_exists
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: create_after_a_not_exists
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+
+  - name: merge_after_a_not_exists
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 3]
+
+  - name: delete_after_a_count
+    statements:
+      - "MATCH (p:Person) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } = 0 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: set_after_a_count
+    statements:
+      - "MATCH (p:Person) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } = 0 SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: create_after_a_count
+    statements:
+      - "MATCH (p:Person) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } = 0 CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+
+  - name: merge_after_a_count
+    statements:
+      - "MATCH (p:Person) WHERE COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } = 0 MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 3]
+
+  - name: delete_after_a_not_exists_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: set_after_a_not_exists_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, true]
+        - [Richard, null]
+
+  - name: create_after_a_not_exists_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+
+  - name: merge_after_a_not_exists_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 3]
+
+  - name: delete_after_a_count_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE COUNT { MATCH (c)<-[:WORKS_AT]-(q) } = 0 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: set_after_a_count_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE COUNT { MATCH (c)<-[:WORKS_AT]-(q) } = 0 SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, true]
+        - [Richard, null]
+
+  - name: create_after_a_count_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE COUNT { MATCH (c)<-[:WORKS_AT]-(q) } = 0 CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+
+  - name: merge_after_a_count_of_a_missing_node
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE COUNT { MATCH (c)<-[:WORKS_AT]-(q) } = 0 MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 3]
+
+  - name: delete_after_a_not_exists_of_a_renamed_node
+    statements:
+      - "MATCH (x:Person) WITH x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: set_after_a_not_exists_of_a_renamed_node
+    statements:
+      - "MATCH (x:Person) WITH x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: create_after_a_not_exists_of_a_renamed_node
+    statements:
+      - "MATCH (x:Person) WITH x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+
+  - name: merge_after_a_not_exists_of_a_renamed_node
+    statements:
+      - "MATCH (x:Person) WITH x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 3]
+
+  - name: delete_after_a_not_exists_of_two_patterns
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: set_after_a_not_exists_of_two_patterns
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, true]
+        - [Gilfoyle, null]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: create_after_a_not_exists_of_two_patterns
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Erlich, null]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: merge_after_a_not_exists_of_two_patterns
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 3]
+
+  - name: delete_after_a_not_exists_of_a_loop
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(p) } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+
+  - name: set_after_a_not_exists_of_a_loop
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(p) } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, null]
+        - [Richard, true]
+
+  - name: create_after_a_not_exists_of_a_loop
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(p) } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Richard, null]
+
+  - name: merge_after_a_not_exists_of_a_loop
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(p) } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 4]
+
+  - name: delete_after_a_not_exists_about_a_missing_value
+    statements:
+      - "MATCH (p:Person) WITH p, p.age AS years WHERE NOT EXISTS { MATCH (c:Company) WHERE years IS NULL } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: set_after_a_not_exists_about_a_missing_value
+    statements:
+      - "MATCH (p:Person) WITH p, p.age AS years WHERE NOT EXISTS { MATCH (c:Company) WHERE years IS NULL } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, null]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: create_after_a_not_exists_about_a_missing_value
+    statements:
+      - "MATCH (p:Person) WITH p, p.age AS years WHERE NOT EXISTS { MATCH (c:Company) WHERE years IS NULL } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: merge_after_a_not_exists_about_a_missing_value
+    statements:
+      - "MATCH (p:Person) WITH p, p.age AS years WHERE NOT EXISTS { MATCH (c:Company) WHERE years IS NULL } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 4]
+
+  - name: delete_after_two_subqueries
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AND EXISTS { MATCH (p)-[:KNOWS]->() } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: set_after_two_subqueries
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AND EXISTS { MATCH (p)-[:KNOWS]->() } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, null]
+        - [Gilfoyle, true]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: create_after_two_subqueries
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AND EXISTS { MATCH (p)-[:KNOWS]->() } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Gilfoyle, null]
+
+  - name: merge_after_two_subqueries
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AND EXISTS { MATCH (p)-[:KNOWS]->() } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 2]
+
+  - name: delete_after_an_exists_under_an_or
+    statements:
+      - "MATCH (p:Person) WHERE p.name = 'Erlich' OR EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: set_after_an_exists_under_an_or
+    statements:
+      - "MATCH (p:Person) WHERE p.name = 'Erlich' OR EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } SET p.seen = true"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, true]
+        - [Gilfoyle, null]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: create_after_an_exists_under_an_or
+    statements:
+      - "MATCH (p:Person) WHERE p.name = 'Erlich' OR EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } CREATE (:Note {of: p.name})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Erlich, null]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: merge_after_an_exists_under_an_or
+    statements:
+      - "MATCH (p:Person) WHERE p.name = 'Erlich' OR EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } MERGE (m:Note {of: 'all'}) ON CREATE SET m.n = 1 ON MATCH SET m.n = m.n + 1"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [all, 3]
+
+  - name: exists_as_the_value_of_a_set
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) SET p.seen = EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_in_the_property_map_of_a_new_node
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) CREATE (:Note {of: p.name, n: EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: exists_in_the_property_map_of_a_merge
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) MERGE (:Note {n: EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [null, false]
+        - [null, true]
+
+  - name: not_exists_as_the_value_of_a_set
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) SET p.seen = NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_in_the_property_map_of_a_new_node
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) CREATE (:Note {of: p.name, n: NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, false]
+        - [Richard, false]
+
+  - name: not_exists_in_the_property_map_of_a_merge
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) MERGE (:Note {n: NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [null, false]
+        - [null, true]
+
+  - name: count_as_the_value_of_a_set
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) SET p.seen = COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_the_property_map_of_a_new_node
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) CREATE (:Note {of: p.name, n: COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: count_in_the_property_map_of_a_merge
+    xfail:
+      spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
+      issue: "fix in 0.6.6"
+    statements:
+      - "MATCH (p:Person) MERGE (:Note {n: COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
+      - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
+    expect:
+      rows:
+        - [null, 0]
+        - [null, 1]
+        - [null, 2]
+
+  - name: delete_after_an_optional_match_without_a_match
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, count(c) AS firms WHERE firms = 0 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: delete_after_an_optional_match_with_a_condition
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age WITH p, count(q) AS c WHERE c = 0 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: delete_of_the_first_by_a_subquery
+    statements:
+      - "MATCH (p:Person) WITH p ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } DESC, p.name LIMIT 1 DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: set_after_a_distinct_result_sorted_by_a_dropped_node
+    statements:
+      - "CALL { MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN DISTINCT q ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age } } SET q.n = coalesce(q.n, 0) + 1"
+      - "MATCH (q:Person) RETURN q.name AS name, q.n AS n"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, null]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 1]
+
+  - name: delete_of_the_first_distinct_result_sorted_by_a_dropped_node
+    statements:
+      - "CALL { MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN DISTINCT q ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age }, q.name LIMIT 1 } DETACH DELETE q"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: delete_of_the_last_distinct_result_sorted_by_a_dropped_node
+    statements:
+      - "CALL { MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN DISTINCT q ORDER BY COUNT { MATCH (x:Person) WHERE x.age < p.age } DESC, q.name LIMIT 1 } DETACH DELETE q"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: delete_of_an_edge_after_a_not_exists_of_its_end
+    statements:
+      - "MATCH (p:Person)-[k:KNOWS]->(q) WHERE NOT EXISTS { MATCH (q)-[:WORKS_AT]->() } DELETE k"
+      - "MATCH (a:Person)-[k:KNOWS]->(b) RETURN a.name AS a, b.name AS b, k.since AS since"
+    expect:
+      rows:
+        - [Richard, Dinesh, 2014]
+        - [Richard, Dinesh, 2016]
+        - [Gilfoyle, Richard, 2015]
+        - [Jared, Dinesh, 2016]

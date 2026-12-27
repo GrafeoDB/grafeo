@@ -151,6 +151,9 @@ jobs:
           uv pip install --system pytest pyyaml
       - name: Run spec tests
         run: pytest tests/spec/ -v
+      # Fixed seeds, so a red step is about the change; other seeds run before a release
+      - name: Run random queries against their right answers
+        run: python scripts/difftest/difftest.py random
 
   node-spec:
     name: Node.js Spec Tests

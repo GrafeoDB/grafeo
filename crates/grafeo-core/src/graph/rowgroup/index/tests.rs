@@ -147,6 +147,220 @@ fn an_index_made_during_a_transaction_holds_both_versions() {
     );
 }
 
+/// Lists, vectors and what holds them, in forms that share a key of the index or nearly do.
+mod shared_keys {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use grafeo_common::change::DataOp;
+    use grafeo_common::types::{
+        ArcStr, HashableValue, NodeId, PropertyKey, ReadView, TemporalComparison, Value,
+    };
+
+    use crate::execution::operators::value_utils::{equals, holds_vector, values_equal};
+    use crate::graph::apply::{Applied, GraphBackend, Writer};
+    use crate::graph::conformance::Tx;
+    use crate::graph::rowgroup::index::property::PropertyIndex;
+    use crate::graph::rowgroup::index::value_key::IndexKey;
+    use crate::graph::rowgroup::{Inner, ROWS_PER_GROUP, RowGroupStore};
+    use crate::graph::traits::GraphStore;
+
+    fn values() -> Vec<Value> {
+        let numbers =
+            |items: &[f64]| Value::List(items.iter().copied().map(Value::Float64).collect());
+        let vector = |items: &[f32]| Value::Vector(items.into());
+        let at = |n: i64| Value::List(vec![Value::Int64(1_766_500_000_000 + n)].into());
+        let map = |value| Value::Map(Arc::new(BTreeMap::from([("a".into(), value)])));
+        vec![
+            numbers(&[0.1, 2.0]),
+            vector(&[0.1, 2.0]),
+            numbers(&[f64::from(0.1_f32), 2.0]),
+            numbers(&[0.0]),
+            numbers(&[-0.0]),
+            vector(&[-0.0]),
+            at(0),
+            at(1),
+            Value::List(vec![vector(&[0.1]), Value::Int64(7)].into()),
+            Value::List(vec![numbers(&[0.1]), Value::Float64(7.0)].into()),
+            Value::List(vec![Value::from("Alix"), Value::Float64(0.1)].into()),
+            map(vector(&[0.1])),
+            map(numbers(&[0.1])),
+            Value::Int64(5),
+            Value::Float64(5.0),
+            Value::from("Amsterdam"),
+        ]
+    }
+
+    /// Both indexes hold what one filled now from every version would, and count their bytes.
+    fn assert_as_built_now(store: &RowGroupStore, what: &str) {
+        let inner = store.inner.read();
+        let Some(key) = inner.keys.get_id("v") else {
+            return;
+        };
+        let every = &inner.indexes.property[&PropertyKey::new("v")];
+        let of_person = &inner.indexes.on_label[&PropertyKey::new("v")][0];
+        let (all, people) = (PropertyIndex::default(), PropertyIndex::default());
+        for (&number, group) in &inner.nodes {
+            for (row, _) in group.versions().unwrap().rows() {
+                let id = NodeId::new(number * ROWS_PER_GROUP + row as u64);
+                let person = inner.has_newest_label(group, row, of_person).unwrap()
+                    || inner.had_label(group, row, of_person, |_| true);
+                for value in Inner::every_value(group, row, key).unwrap() {
+                    all.insert(IndexKey::new(value.clone()), id);
+                    if person {
+                        people.insert(IndexKey::new(value), id);
+                    }
+                }
+            }
+        }
+        for (name, index, built) in [("every", every, all), ("Person", &of_person.index, people)] {
+            assert_eq!(
+                index.entries(),
+                built.entries(),
+                "{what}: the index on {name}"
+            );
+            assert_eq!(index.counted_bytes(), index.walk_bytes(), "{what}: {name}");
+        }
+    }
+
+    /// Each lookup finds the nodes a read of every node's value at `view` does. How many it found.
+    fn assert_found_as_read(store: &RowGroupStore, view: ReadView, what: &str) -> usize {
+        let nodes = store.node_ids(view).unwrap();
+        let read = |finds: &dyn Fn(&Value) -> bool| -> Vec<NodeId> {
+            let holds = |id: &NodeId| store.node_property(*id, "v", view).unwrap();
+            let mut found = nodes.clone();
+            found.retain(|id| holds(id).is_some_and(|seen| finds(&seen)));
+            found.sort_unstable();
+            found
+        };
+        let mut count = 0;
+        for value in values() {
+            let either = TemporalComparison::default();
+            let is_value = |seen: &Value| {
+                HashableValue::same(seen, &value)
+                    || (holds_vector(seen) || holds_vector(&value))
+                        && values_equal(seen, &value, either)
+            };
+            let direct = store.find_nodes_by_property("v", &value, view).unwrap();
+            assert_eq!(direct, read(&is_value), "{what}: the nodes of {value:?}");
+            let is_equal = |seen: &Value| equals(seen, &value, either) == Some(true);
+            let maybe = store.find_nodes_maybe_equal("v", &value, view).unwrap();
+            let mut maybe = maybe.expect("an index on v");
+            maybe.retain(|id| {
+                is_equal(
+                    &store
+                        .node_property(*id, "v", view)
+                        .unwrap()
+                        .expect("a value"),
+                )
+            });
+            assert_eq!(maybe, read(&is_equal), "{what}: `=` {value:?}");
+            count += maybe.len();
+        }
+        count
+    }
+
+    /// The writes of one run: each sets, takes out, labels, unlabels, creates or deletes, inside
+    /// transactions that commit, roll back whole or to a savepoint, beside a reader of an older
+    /// epoch, with a collect at the oldest reader now and then and a write replayed at times.
+    fn run(seed: u64) -> (usize, usize) {
+        let mut state = seed;
+        let mut below = move |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 16).unwrap() % limit
+        };
+        let values = values();
+        let store = RowGroupStore::new();
+        store.create_property_index("v").unwrap();
+        store.create_label_index("Person", "v").unwrap();
+        let (mut changed, mut found) = (0, 0);
+        let mut older = store.current_epoch();
+        for transaction in 0..60 {
+            let mut tx = Tx::begin(&store, 10 + transaction);
+            let mut mark = tx.mark();
+            for step in 0..6 {
+                let what = format!("seed {seed}, transaction {transaction}, step {step}");
+                let value = values[below(values.len())].clone();
+                let key = PropertyKey::new("v");
+                let kind = below(12);
+                let own = ReadView::transaction(tx.id, tx.snapshot);
+                let nodes = store.node_ids(own).unwrap();
+                if nodes.len() < 4 || kind == 0 {
+                    let labels: &[&str] = if below(2) == 0 { &["Person"] } else { &[] };
+                    tx.create_node(labels, &[("v", value)]).unwrap();
+                    changed += 1;
+                } else {
+                    let id = nodes[below(nodes.len())];
+                    let label = ArcStr::from("Person");
+                    let op = match kind {
+                        1 => DataOp::DeleteNode { id },
+                        2 => DataOp::RemoveNodeProperty { id, key },
+                        3 => DataOp::AddNodeLabel { id, label },
+                        4 => DataOp::RemoveNodeLabel { id, label },
+                        5 => {
+                            tx.roll_back_to(mark).unwrap();
+                            mark = tx.mark();
+                            assert_as_built_now(&store, &format!("{what}, back to a savepoint"));
+                            continue;
+                        }
+                        _ => DataOp::SetNodeProperty { id, key, value },
+                    };
+                    // One that finds nothing to change is no write.
+                    changed += usize::from(matches!(tx.apply(op), Ok(Applied::Changed { .. })));
+                }
+                if below(4) == 0 {
+                    mark = tx.mark();
+                }
+                assert_as_built_now(&store, &what);
+                found +=
+                    assert_found_as_read(&store, ReadView::transaction(tx.id, tx.snapshot), &what);
+                found += assert_found_as_read(&store, ReadView::committed(older), &what);
+            }
+            let what = format!("seed {seed}, transaction {transaction}");
+            if below(3) == 0 {
+                tx.roll_back().unwrap();
+            } else {
+                tx.commit().unwrap();
+            }
+            assert_as_built_now(&store, &format!("{what}, ended"));
+            let now = store.current_epoch();
+            let nodes = store.node_ids(ReadView::committed(now)).unwrap();
+            if below(4) == 0 && !nodes.is_empty() {
+                // As the log is replayed: a write that keeps no older version.
+                let op = DataOp::SetNodeProperty {
+                    id: nodes[below(nodes.len())],
+                    key: PropertyKey::new("v"),
+                    value: values[below(values.len())].clone(),
+                };
+                store.collect(now);
+                older = now;
+                store.apply(&op, Writer::Replay { epoch: now }).unwrap();
+                assert_as_built_now(&store, &format!("{what}, replayed"));
+            }
+            store.collect(older);
+            assert_as_built_now(&store, &format!("{what}, collected"));
+            found += assert_found_as_read(&store, ReadView::committed(now), &what);
+            if below(3) == 0 {
+                older = now;
+            }
+        }
+        (changed, found)
+    }
+
+    /// After every step the indexes hold what a fresh one would, however a value came and went: a
+    /// list replaced by its vector, a zero by the other, one of two lists that share a key.
+    #[test]
+    fn an_index_holds_what_one_built_now_would_after_every_step() {
+        for seed in 1..=8 {
+            let (changed, found) = run(seed);
+            assert!(changed > 100, "seed {seed}: {changed} writes");
+            assert!(found > 1_000, "seed {seed}: {found} nodes found");
+        }
+    }
+}
+
 #[cfg(feature = "text-index")]
 mod text {
     use std::sync::Arc;

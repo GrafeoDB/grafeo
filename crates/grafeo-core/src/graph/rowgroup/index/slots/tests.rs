@@ -8,13 +8,14 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use grafeo_common::memory::buffer::{BufferManager, MemoryRegion};
-use grafeo_common::types::{HashableValue, NodeId, ReadView, Value};
+use grafeo_common::types::{NodeId, ReadView, Value};
 use grafeo_common::utils::error::{Error, Result};
 use grafeo_common::utils::warning::WarningSink;
 
 use crate::execution::warnings;
 use crate::graph::apply::GraphBackend;
 use crate::graph::conformance::Tx;
+use crate::graph::rowgroup::index::value_key::IndexKey;
 use crate::graph::rowgroup::{ROWS_PER_GROUP, RowGroupStore};
 use crate::graph::traits::GraphStore;
 
@@ -170,7 +171,7 @@ fn held(store: &RowGroupStore, label: Option<&str>) -> (usize, Vec<Vec<NodeId>>)
     let index = inner.indexes.serving(&labels, "code").expect("ready");
     let nodes = (0..CODES)
         .map(|code| {
-            let mut nodes = index.nodes(&HashableValue::new(Value::Int64(code)));
+            let mut nodes = index.nodes(&IndexKey::new(Value::Int64(code)));
             nodes.sort_unstable();
             nodes
         })
@@ -193,7 +194,7 @@ fn entered(store: &RowGroupStore, label: Option<&str>, code: i64, node: NodeId) 
         }
     };
     index
-        .nodes(&HashableValue::new(Value::Int64(code)))
+        .nodes(&IndexKey::new(Value::Int64(code)))
         .contains(&node)
 }
 
@@ -491,6 +492,74 @@ fn writes_between_the_row_groups_of_a_build_reach_the_index() {
         assert_as_built_at_once(store, label);
         store.collect(store.current_epoch());
         assert_as_built_at_once(store, label);
+    }
+}
+
+/// A list, the vector it equals and another list of that vector share a key of the index: one
+/// replaced by the other between the holds of a build, kept, undone or written twice, stays in it.
+#[test]
+fn lists_and_vectors_written_beside_a_build_stay_in_the_index() {
+    let entries = |store: &RowGroupStore, label: Option<&str>| {
+        let labels: Vec<&str> = label.into_iter().collect();
+        let inner = store.inner.read();
+        let index = inner.indexes.serving(&labels, "code").expect("ready");
+        index.entries()
+    };
+    let form = |n: usize| {
+        let list = |n: i64| Value::List(vec![Value::Int64(1_766_500_000_000 + n)].into());
+        match n % 3 {
+            0 => list(0),
+            1 => list(0).list_as_vector().expect("numbers"),
+            _ => list(1),
+        }
+    };
+    for label in KINDS {
+        let (store, nodes) = repositories(4);
+        let mut tx = Tx::begin(&store, 60);
+        for (n, node) in nodes.iter().enumerate() {
+            tx.set_node(*node, "code", form(n)).unwrap();
+        }
+        tx.commit().unwrap();
+        store.collect(store.current_epoch());
+        let store = kept(store);
+        store.declare_index(label, "code");
+        let answered = hooked(
+            move |step| {
+                if step != Step::Unlocked(2) {
+                    return Ok(());
+                }
+                // The first row group is filled, the last is not.
+                for (turn, first) in [0, 150].into_iter().enumerate() {
+                    let mut tx = Tx::begin(store, 80 + turn as u64);
+                    let mut undone = Tx::begin(store, 90 + turn as u64);
+                    for n in first..first + 12 {
+                        tx.set_node(nodes[n], "code", form(n + 1)).unwrap();
+                        if n % 2 == 0 {
+                            tx.set_node(nodes[n], "code", form(n + 2)).unwrap();
+                        }
+                        undone
+                            .set_node(nodes[n + 20], "code", form(n + 21))
+                            .unwrap();
+                    }
+                    tx.commit().unwrap();
+                    undone.roll_back().unwrap();
+                }
+                Ok(())
+            },
+            || found(store, label, 5).is_some(),
+        );
+        assert!(answered);
+        for collected in [false, true] {
+            if collected {
+                store.collect(store.current_epoch());
+            }
+            let first_use = entries(store, label);
+            assert_eq!(first_use.len(), 1, "one key for the three");
+            assert_eq!(store.account_mismatches(), Vec::new(), "{label:?}");
+            assert!(store.drop_index(label, "code"));
+            store.create_index(label, "code").unwrap();
+            assert_eq!(first_use, entries(store, label), "{label:?}, {collected}");
+        }
     }
 }
 

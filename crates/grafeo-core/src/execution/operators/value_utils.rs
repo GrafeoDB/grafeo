@@ -575,8 +575,9 @@ pub fn holds_vector(value: &Value) -> bool {
 /// written from.
 ///
 /// `MaybeEqual`'s probes (`graph/rowgroup/index/property.rs`), the values an
-/// index or a column read may find equal, restate these rules without building
-/// a comparison per value, and must change with them.
+/// index or a column read may find equal, and the index's key of a list, a map
+/// or a vector (`graph/rowgroup/index/value_key.rs`) restate these rules without
+/// building a comparison per value, and must change with them.
 #[must_use]
 pub fn values_equal(left: &Value, right: &Value, temporal: TemporalComparison) -> bool {
     let equal = |left: &Value, right: &Value| values_equal(left, right, temporal);

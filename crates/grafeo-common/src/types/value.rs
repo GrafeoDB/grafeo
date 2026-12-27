@@ -399,33 +399,12 @@ impl Value {
     /// no such list.
     #[must_use]
     pub fn lists_as_vectors(&self) -> Option<Self> {
-        self.with_vectors(&|_| true)
-    }
-
-    /// The other form this value may be stored in: a list of numbers as a vector, as a vector index
-    /// on its property stores it, and otherwise each list of only floats in it as one, as the Python
-    /// package stored them before 0.6.5. `None` when there is no other form.
-    #[must_use]
-    pub fn stored_with_vectors(&self) -> Option<Self> {
-        self.list_as_vector().or_else(|| {
-            self.with_vectors(&|items| {
-                !items.is_empty() && items.iter().all(|item| matches!(item, Value::Float64(_)))
-            })
-        })
-    }
-
-    /// This value with the lists of numbers that `takes` accepts, at any depth, as vectors; `None`
-    /// when that changes nothing.
-    fn with_vectors(&self, takes: &impl Fn(&[Value]) -> bool) -> Option<Self> {
         match self {
             Value::List(items) => {
-                if takes(items)
-                    && let Some(vector) = self.list_as_vector()
-                {
+                if let Some(vector) = self.list_as_vector() {
                     return Some(vector);
                 }
-                let changed: Vec<Option<Self>> =
-                    items.iter().map(|item| item.with_vectors(takes)).collect();
+                let changed: Vec<Option<Self>> = items.iter().map(Self::lists_as_vectors).collect();
                 changed.iter().any(Option::is_some).then(|| {
                     let items = changed.into_iter().zip(items.iter());
                     Value::List(
@@ -436,10 +415,7 @@ impl Value {
                 })
             }
             Value::Map(map) => {
-                let changed: Vec<Option<Self>> = map
-                    .values()
-                    .map(|value| value.with_vectors(takes))
-                    .collect();
+                let changed: Vec<Option<Self>> = map.values().map(Self::lists_as_vectors).collect();
                 changed.iter().any(Option::is_some).then(|| {
                     let entries = changed.into_iter().zip(map.iter());
                     Value::Map(Arc::new(
@@ -1387,6 +1363,17 @@ impl HashableValue {
     #[must_use]
     pub fn into_inner(self) -> Value {
         self.0
+    }
+
+    /// Whether `a` and `b` are equal as hashable values, without wrapping either.
+    #[must_use]
+    pub fn same(a: &Value, b: &Value) -> bool {
+        values_hash_eq(a, b)
+    }
+
+    /// Hashes `value` as a hashable value hashes, without wrapping it.
+    pub fn hash_of<H: Hasher>(value: &Value, state: &mut H) {
+        hash_value(value, state);
     }
 }
 

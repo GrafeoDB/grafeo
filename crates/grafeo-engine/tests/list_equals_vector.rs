@@ -957,6 +957,260 @@ fn a_search_filter_finds_the_values_of_a_released_file() {
     });
 }
 
+/// Lists that are one vector in 32 bits, as large ids in a row are, share an entry of a property
+/// index and are still values of their own: a pattern, MERGE, a UNIQUE rule, an upsert and a DELETE
+/// take only the equal one, and a vector takes each.
+#[test]
+fn lists_that_equal_one_vector_stay_apart_in_an_index() {
+    let at = |n: i64| Value::List(vec![Value::Int64(1_766_500_000_000 + n)].into());
+    let as_vector = at(0).list_as_vector().unwrap();
+    assert_eq!(at(3).list_as_vector().unwrap(), as_vector);
+    let count = |db: &GrafeoDB, value: &Value| -> i64 {
+        db.execute_with_params(
+            "MATCH (d:Doc {emb: $v}) RETURN count(*) AS found",
+            with("v", value),
+        )
+        .unwrap()
+        .scalar()
+        .unwrap()
+    };
+    for index in [
+        None,
+        Some("CREATE INDEX doc_emb FOR (d:Doc) ON (d.emb)"),
+        Some("CREATE CONSTRAINT one_emb FOR (d:Doc) ON (d.emb) UNIQUE"),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        if let Some(index) = index {
+            db.execute(index).unwrap();
+        }
+        let what = index.unwrap_or("no index");
+        let rows = Value::List((0..4).chain(0..4).map(at).collect());
+        db.execute_with_params("UNWIND $v AS v MERGE (:Doc {emb: v})", with("v", &rows))
+            .unwrap();
+        assert_eq!(db.node_count().unwrap(), 4, "{what}: MERGE");
+        for n in 0..4 {
+            assert_eq!(count(&db, &at(n)), 1, "{what}: list {n}");
+        }
+        assert_eq!(count(&db, &at(4)), 0, "{what}: a list no node has");
+        assert_eq!(count(&db, &as_vector), 4, "{what}: the vector");
+
+        let insert = |value: &Value| {
+            db.execute_with_params("INSERT (:Doc {emb: $v})", with("v", value))
+                .is_ok()
+        };
+        if what.contains("UNIQUE") {
+            assert!(!insert(&at(1)), "{what}: a value again");
+            assert!(!insert(&as_vector), "{what}: a value again, as the vector");
+        }
+        assert!(insert(&at(4)), "{what}: a new list");
+
+        let upsert = |n: i64| {
+            let row = [
+                (PropertyKey::from("emb"), at(n)),
+                (PropertyKey::from("n"), n.into()),
+            ];
+            let done = db
+                .upsert_nodes(&["Doc"], "emb", vec![HashMap::from(row)], false)
+                .unwrap();
+            (done.created, done.updated)
+        };
+        assert_eq!(upsert(2), (0, 1), "{what}: an upsert of a value there is");
+        assert_eq!(upsert(5), (1, 0), "{what}: an upsert of a new one");
+
+        db.execute_with_params("MATCH (d:Doc {emb: $v}) DELETE d", with("v", &at(1)))
+            .unwrap();
+        let left: Vec<i64> = (0..6).map(|n| count(&db, &at(n))).collect();
+        assert_eq!(left, [1, 0, 1, 1, 1, 1], "{what}: after a DELETE of one");
+        db.execute_with_params(
+            "MATCH (d:Doc {emb: $v}) SET d.emb = $v",
+            with("v", &as_vector),
+        )
+        .map_or_else(
+            |_| assert!(what.contains("UNIQUE"), "{what}: only the rule refuses"),
+            |_| {
+                assert_eq!(count(&db, &at(1)), 5, "{what}: each list equals the vector");
+                assert_eq!(count(&db, &as_vector), 5, "{what}: all vectors now");
+            },
+        );
+    }
+}
+
+/// The same lists through every way a query looks a value up, in GQL and Cypher, with the vector
+/// that equals them all beside it.
+#[test]
+fn each_form_of_lookup_keeps_lists_of_one_vector_apart() {
+    let at = |n: i64| Value::List(vec![Value::Int64(1_766_500_000_000 + n)].into());
+    let vector = at(0).list_as_vector().unwrap();
+    for language in ["gql", "cypher"] {
+        for index in ["none", "on every node", "on a label", "of a rule"] {
+            let what = format!("{language}, index {index}");
+            let db = GrafeoDB::new_in_memory();
+            match index {
+                "on every node" => db.create_property_index("emb").unwrap(),
+                "on a label" => {
+                    db.execute("CREATE INDEX doc_emb FOR (d:Doc) ON (d.emb)")
+                        .unwrap();
+                }
+                "of a rule" => {
+                    db.execute("CREATE CONSTRAINT one_emb FOR (d:Doc) ON (d.emb) UNIQUE")
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let rows = Value::List((0..6).map(at).collect());
+            db.execute_with_params(
+                "FOR v IN $v WITH OFFSET n INSERT (:Doc {emb: v, n: n}), (:Ref {emb: v, n: n})",
+                with("v", &rows),
+            )
+            .unwrap();
+            db.execute("MATCH (r:Ref {n: 0}), (d:Doc) INSERT (r)-[:R]->(d)")
+                .unwrap();
+
+            let run = |query: &str, value: &Value| -> Vec<i64> {
+                let mut values = with("v", value);
+                values.insert("w".to_string(), at(4));
+                let result = db
+                    .execute_language(query, language, Some(values))
+                    .unwrap_or_else(|error| panic!("{what}: `{query}`: {error}"));
+                let mut found: Vec<i64> = result
+                    .rows()
+                    .iter()
+                    .map(|row| row[0].as_int64().unwrap())
+                    .collect();
+                found.sort_unstable();
+                found
+            };
+            for (query, one, by_vector) in [
+                ("MATCH (d:Doc) WHERE d.emb = $v RETURN d.n", 2..3, 0..6),
+                (
+                    "MATCH (:Ref {n: 0})-[:R]->(d:Doc {emb: $v}) RETURN d.n",
+                    2..3,
+                    0..6,
+                ),
+                (
+                    "MATCH (:Ref {n: 0})-[:R]->(d:Doc) WHERE d.emb = $v RETURN d.n",
+                    2..3,
+                    0..6,
+                ),
+            ] {
+                let (one, by_vector) = (Vec::from_iter(one), Vec::from_iter(by_vector));
+                assert_eq!(run(query, &at(2)), one, "{what}: `{query}`");
+                assert_eq!(run(query, &vector), by_vector, "{what}: `{query}`, vector");
+            }
+            let either = "MATCH (d:Doc) WHERE d.emb IN [$v, $w] RETURN d.n";
+            assert_eq!(run(either, &at(2)), [2, 4], "{what}: IN");
+            for join in [
+                "MATCH (r:Ref), (d:Doc) WHERE d.emb = r.emb RETURN r.n * 10 + d.n",
+                "MATCH (r:Ref) MATCH (d:Doc {emb: r.emb}) RETURN r.n * 10 + d.n",
+            ] {
+                let pairs = [0, 11, 22, 33, 44, 55];
+                assert_eq!(run(join, &at(2)), pairs, "{what}: `{join}`");
+            }
+
+            run(
+                "MATCH (r:Ref) WHERE NOT EXISTS { MATCH (d:Doc {emb: r.emb}) WHERE d.n = 3 } \
+                 DETACH DELETE r",
+                &at(2),
+            );
+            let left = |label: &str| run(&format!("MATCH (x:{label}) RETURN x.n"), &at(2));
+            assert_eq!(left("Ref"), [3], "{what}: the one with a Doc 3");
+            run(
+                "MATCH (d:Doc) WHERE NOT EXISTS { MATCH (:Ref {emb: d.emb}) } DELETE d",
+                &at(2),
+            );
+            assert_eq!(left("Doc"), [3], "{what}: the one with a Ref left");
+        }
+    }
+}
+
+/// A list and the vector it equals share an entry, which holds the vector. When the vector's node is
+/// deleted or changed, the list's node is found as before, in the transaction, beside it, after a
+/// rollback and after the commit.
+#[test]
+fn an_entry_outlives_the_node_whose_value_it_holds() {
+    let [(_, numbers), (_, vector)] = forms();
+    for write in [
+        "MATCH (d:Doc {name: 'Gus'}) DELETE d",
+        "MATCH (d:Doc {name: 'Gus'}) SET d.emb = vector([1.0, 2.0, 3.0])",
+        "MATCH (d:Doc {name: 'Gus'}) SET d.emb = 'none'",
+        "MATCH (d:Doc {name: 'Gus'}) REMOVE d.emb",
+    ] {
+        for index in [
+            "CREATE INDEX every_emb FOR (d:Doc) ON (d.emb)",
+            "CREATE INDEX no_emb FOR (d:Other) ON (d.emb)",
+        ] {
+            let what = format!("`{write}`, `{index}`");
+            let db = GrafeoDB::new_in_memory();
+            db.execute(index).unwrap();
+            for (name, value) in [("Alix", &numbers), ("Gus", &vector)] {
+                let mut values = with("v", value);
+                values.insert("name".to_string(), name.into());
+                db.execute_with_params("INSERT (:Doc {name: $name, emb: $v})", values)
+                    .unwrap();
+            }
+            let find = "MATCH (d:Doc {emb: $v}) RETURN count(*)";
+            let found = |session: &grafeo_engine::Session| {
+                [&numbers, &vector].map(|form| {
+                    let result = session.execute_with_params(find, with("v", form));
+                    result.unwrap().scalar::<i64>().unwrap()
+                })
+            };
+            let beside = db.session();
+            let mut session = db.session();
+            for commit in [false, true] {
+                session.begin_transaction().unwrap();
+                session.execute(write).unwrap();
+                assert_eq!(found(&session), [1, 1], "{what}: in the transaction");
+                assert_eq!(found(&beside), [2, 2], "{what}: beside it");
+                if commit {
+                    session.commit().unwrap();
+                } else {
+                    session.rollback().unwrap();
+                    assert_eq!(found(&beside), [2, 2], "{what}: rolled back");
+                }
+            }
+            assert_eq!(found(&beside), [1, 1], "{what}: committed");
+            db.gc();
+            assert_eq!(found(&beside), [1, 1], "{what}: after the cleanup");
+            db.execute("MATCH (d:Doc {name: 'Alix'}) DELETE d").unwrap();
+            assert_eq!(found(&beside), [0, 0], "{what}: neither is left");
+        }
+    }
+}
+
+/// A new vector index turns the lists on its property into vectors, a tenth of their size. The
+/// property indexes on it hold what they would had the vectors been written at once.
+#[cfg(feature = "vector-index")]
+#[test]
+fn a_property_index_holds_no_lists_that_a_vector_index_turned_into_vectors() {
+    let numbers = |n: i64| Value::List((0..768).map(|at| Value::Int64(n * 7 + at)).collect());
+    let held = |convert: bool| {
+        let db = GrafeoDB::new_in_memory();
+        db.create_property_index("emb").unwrap();
+        db.execute("CREATE INDEX doc_emb FOR (d:Doc) ON (d.emb)")
+            .unwrap();
+        for n in 0..50 {
+            let value = if convert {
+                numbers(n)
+            } else {
+                numbers(n).list_as_vector().unwrap()
+            };
+            db.execute_with_params("INSERT (:Doc {emb: $v})", with("v", &value))
+                .unwrap();
+        }
+        let before = db.memory_usage().indexes.property_index_bytes;
+        db.create_vector_index("Doc", "emb", None, None, None, None, None)
+            .unwrap();
+        let stored = db.execute("MATCH (d:Doc) RETURN d.emb LIMIT 1").unwrap();
+        assert!(matches!(stored.rows()[0][0], Value::Vector(_)));
+        (before, db.memory_usage().indexes.property_index_bytes)
+    };
+    let (lists, converted) = held(true);
+    let (vectors, _) = held(false);
+    assert!(lists > 9 * vectors, "{lists} bytes of lists, {vectors}");
+    assert_eq!(converted, vectors, "bytes after the lists became vectors");
+}
+
 #[test]
 fn a_join_pairs_new_lists_with_the_vectors_of_a_released_file() {
     each_copy_of_the_released_file(|db, what| {

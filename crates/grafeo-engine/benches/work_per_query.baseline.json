@@ -50,7 +50,7 @@
       "rows_built": 1,
       "stamped_reads": 670,
       "string_clones": 663,
-      "value_hashes": 666,
+      "value_hashes": 665,
       "visibility_tests": 2000
     },
     "changed hop_1_sql": {
@@ -68,7 +68,7 @@
       "rows_built": 1,
       "stamped_reads": 670,
       "string_clones": 663,
-      "value_hashes": 666,
+      "value_hashes": 665,
       "visibility_tests": 2000
     },
     "changed hop_2": {
@@ -85,7 +85,7 @@
       "rows_built": 1,
       "stamped_reads": 28433,
       "string_clones": 26597,
-      "value_hashes": 26600,
+      "value_hashes": 26599,
       "visibility_tests": 110217
     },
     "changed hop_2_sql": {
@@ -103,7 +103,7 @@
       "rows_built": 1,
       "stamped_reads": 28433,
       "string_clones": 26597,
-      "value_hashes": 26600,
+      "value_hashes": 26599,
       "visibility_tests": 110880
     },
     "changed hop_var": {
@@ -121,7 +121,7 @@
       "rows_built": 1,
       "stamped_reads": 72000,
       "string_clones": 1999,
-      "value_hashes": 2002,
+      "value_hashes": 2001,
       "visibility_tests": 80001
     },
     "changed hop_var_sql": {
@@ -139,7 +139,7 @@
       "rows_built": 1,
       "stamped_reads": 72670,
       "string_clones": 1999,
-      "value_hashes": 2002,
+      "value_hashes": 2001,
       "visibility_tests": 80673
     },
     "changed pattern_common": {
@@ -156,7 +156,7 @@
       "rows_built": 1,
       "stamped_reads": 859,
       "string_clones": 107,
-      "value_hashes": 114,
+      "value_hashes": 112,
       "visibility_tests": 2468
     },
     "changed pattern_common_sql": {
@@ -174,7 +174,7 @@
       "rows_built": 1,
       "stamped_reads": 859,
       "string_clones": 107,
-      "value_hashes": 114,
+      "value_hashes": 112,
       "visibility_tests": 2468
     },
     "changed pattern_join": {
@@ -230,7 +230,7 @@
       "rowgroup_lookups": 11041,
       "rows_built": 1,
       "stamped_reads": 6849,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 14601
     },
     "changed pattern_square_sql": {
@@ -247,7 +247,7 @@
       "rowgroup_lookups": 20863,
       "rows_built": 1,
       "stamped_reads": 6849,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 24423
     },
     "changed pattern_triangle": {
@@ -263,7 +263,7 @@
       "rowgroup_lookups": 257,
       "rows_built": 1,
       "stamped_reads": 118,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 301
     },
     "changed pattern_triangle_all": {
@@ -295,7 +295,7 @@
       "rowgroup_lookups": 42678,
       "rows_built": 1,
       "stamped_reads": 21125,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 48398
     },
     "changed pattern_triangle_sql": {
@@ -312,7 +312,7 @@
       "rowgroup_lookups": 282,
       "rows_built": 1,
       "stamped_reads": 118,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 351
     },
     "changed pm_two_hop_count": {
@@ -558,7 +558,7 @@
       "rowgroup_lookups": 1343,
       "rows_built": 1,
       "string_clones": 670,
-      "value_hashes": 673,
+      "value_hashes": 672,
       "visibility_tests": 2014
     },
     "loaded hop_1_sql": {
@@ -576,7 +576,7 @@
       "rowgroup_lookups": 1343,
       "rows_built": 1,
       "string_clones": 670,
-      "value_hashes": 673,
+      "value_hashes": 672,
       "visibility_tests": 2014
     },
     "loaded hop_2": {
@@ -593,7 +593,7 @@
       "rowgroup_lookups": 84682,
       "rows_built": 1,
       "string_clones": 27333,
-      "value_hashes": 27336,
+      "value_hashes": 27335,
       "visibility_tests": 112686
     },
     "loaded hop_2_sql": {
@@ -611,7 +611,7 @@
       "rowgroup_lookups": 84682,
       "rows_built": 1,
       "string_clones": 27333,
-      "value_hashes": 27336,
+      "value_hashes": 27335,
       "visibility_tests": 113356
     },
     "loaded hop_var": {
@@ -629,7 +629,7 @@
       "rowgroup_lookups": 78001,
       "rows_built": 1,
       "string_clones": 1999,
-      "value_hashes": 2002,
+      "value_hashes": 2001,
       "visibility_tests": 80001
     },
     "loaded hop_var_sql": {
@@ -647,7 +647,7 @@
       "rowgroup_lookups": 78672,
       "rows_built": 1,
       "string_clones": 1999,
-      "value_hashes": 2002,
+      "value_hashes": 2001,
       "visibility_tests": 80673
     },
     "loaded pattern_common": {
@@ -664,7 +664,7 @@
       "rowgroup_lookups": 1936,
       "rows_built": 1,
       "string_clones": 210,
-      "value_hashes": 217,
+      "value_hashes": 215,
       "visibility_tests": 2799
     },
     "loaded pattern_common_sql": {
@@ -682,7 +682,7 @@
       "rowgroup_lookups": 1936,
       "rows_built": 1,
       "string_clones": 210,
-      "value_hashes": 217,
+      "value_hashes": 215,
       "visibility_tests": 2799
     },
     "loaded pattern_join": {
@@ -738,7 +738,7 @@
       "plan_cache_misses": 2,
       "rowgroup_lookups": 11136,
       "rows_built": 1,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 14752
     },
     "loaded pattern_square_sql": {
@@ -755,7 +755,7 @@
       "plans_built": 1,
       "rowgroup_lookups": 21126,
       "rows_built": 1,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 24742
     },
     "loaded pattern_triangle": {
@@ -771,7 +771,7 @@
       "plan_cache_misses": 2,
       "rowgroup_lookups": 257,
       "rows_built": 1,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 301
     },
     "loaded pattern_triangle_all": {
@@ -802,7 +802,7 @@
       "plan_cache_hits": 1,
       "rowgroup_lookups": 43565,
       "rows_built": 1,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 49430
     },
     "loaded pattern_triangle_sql": {
@@ -819,7 +819,7 @@
       "plans_built": 1,
       "rowgroup_lookups": 282,
       "rows_built": 1,
-      "value_hashes": 3,
+      "value_hashes": 2,
       "visibility_tests": 351
     },
     "loaded pm_two_hop_count": {
@@ -1061,7 +1061,7 @@
       "plans_built": 1,
       "rowgroup_lookups": 103,
       "string_clones": 50,
-      "value_hashes": 11,
+      "value_hashes": 10,
       "visibility_tests": 104
     },
     "reopened names": {

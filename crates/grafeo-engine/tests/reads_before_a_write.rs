@@ -17,11 +17,19 @@
 
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
+use std::time::Duration;
+
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::Error;
 use grafeo_engine::{Config, GrafeoDB};
 
 const LANGUAGES: [&str; 2] = ["gql", "cypher"];
+
+/// The rows are what these tests read, not the query timeout: a slow coverage
+/// build over the 2,049-row case must not turn them into a test of the 30s
+/// default, while a far slower plan still fails a test by name well inside
+/// the job's own limit.
+const SLOW_BUILD: Duration = Duration::from_secs(600);
 
 /// One row, two, and one more than a chunk holds.
 const SIZES: [usize; 3] = [1, 2, 2049];
@@ -99,12 +107,22 @@ fn check(name: &str, language: &str, [reads, write, tail]: [&str; 3], wrong: &mu
             let query = format!("{reads} {write} {tail}").replace("ROWS", &rows.to_string());
             let without = format!("{reads} {tail}").replace("ROWS", &rows.to_string());
             let expected = sorted(
-                &graph(name, rows, indexed, Config::in_memory()),
+                &graph(
+                    name,
+                    rows,
+                    indexed,
+                    Config::in_memory().with_query_timeout(SLOW_BUILD),
+                ),
                 language,
                 &without,
             );
             let found = sorted(
-                &graph(name, rows, indexed, Config::in_memory()),
+                &graph(
+                    name,
+                    rows,
+                    indexed,
+                    Config::in_memory().with_query_timeout(SLOW_BUILD),
+                ),
                 language,
                 &query,
             );

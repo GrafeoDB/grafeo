@@ -21,6 +21,13 @@
 use grafeo_common::types::{EpochId, Timestamp, Value, ZonedDatetime};
 use grafeo_engine::{Config, GrafeoDB, HistoryRetention, TimePoint};
 
+/// The rows are what this test reads, not the query timeout: a slow coverage
+/// build over the many-row case must not turn it into a test of the 30s
+/// default, while a far slower plan still fails the test by name well inside
+/// the job's own limit. Gated to its one user, the reopen test.
+#[cfg(all(feature = "grafeo-file", feature = "wal"))]
+const SLOW_BUILD: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Inserts a person named `name` in a statement of its own (one commit),
 /// then waits a few milliseconds so the next commit takes a later time.
 fn insert(db: &GrafeoDB, name: &str) -> (EpochId, Timestamp) {
@@ -804,7 +811,9 @@ fn filters_of_an_older_version_read_alike_after_a_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("filters.grafeo");
         let mut db = GrafeoDB::with_config(
-            Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+            Config::persistent(&path)
+                .with_history_retention(HistoryRetention::Forever)
+                .with_query_timeout(SLOW_BUILD),
         )
         .unwrap();
         if indexed {
@@ -855,7 +864,12 @@ fn filters_of_an_older_version_read_alike_after_a_reopen() {
         };
         check(&db, "before the reopen");
         db.close().unwrap();
-        db = GrafeoDB::open(&path).unwrap();
+        // The many-row queries run only at this stage (check returns early for
+        // the others), on a reopened database, so the timeout has to be set on
+        // this open: it is not stored in the file. Retention still comes from
+        // the file, as it would with GrafeoDB::open.
+        db = GrafeoDB::with_config(Config::persistent(&path).with_query_timeout(SLOW_BUILD))
+            .unwrap();
         check(&db, "reopened");
         // Writes to both columns' groups, of no row the queries count.
         db.execute("INSERT (:Q {n: 1, s: 'a', x: 6, m: 9})-[:S {n: 1, s: 'a'}]->(:Q)")

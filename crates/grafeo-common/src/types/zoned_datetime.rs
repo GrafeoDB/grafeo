@@ -48,11 +48,12 @@ impl ZonedDatetime {
 
     /// Creates a `ZonedDatetime` from a date and a time with a required offset.
     ///
-    /// Returns `None` if the time has no offset.
+    /// Returns `None` if the time has no offset, or out of the range of
+    /// [`Timestamp::checked_from_date_time`].
     #[must_use]
     pub fn from_date_time(date: Date, time: Time) -> Option<Self> {
         let offset = time.offset_seconds()?;
-        let ts = Timestamp::from_date_time(date, time);
+        let ts = Timestamp::checked_from_date_time(date, time)?;
         Some(Self {
             utc_micros: ts.as_micros(),
             offset_seconds: offset,
@@ -220,6 +221,30 @@ mod tests {
             end.add_duration(&month).to_string(),
             "2024-02-29T23:30:00+01:00"
         );
+    }
+
+    #[test]
+    fn a_datetime_out_of_range_is_none() {
+        for text in [
+            "294247-01-10T04:00:54.775807Z",
+            "294247-01-10T04:00:54+01:00",
+            "-290308-12-21T19:59:05.224192Z",
+        ] {
+            let read = ZonedDatetime::parse(text).unwrap();
+            assert_eq!(read.to_string(), text);
+        }
+        for text in [
+            "300000-01-01T00:00:00Z",
+            "294247-01-10T04:00:54.775808Z",
+            // Only the UTC instant, then only the local clock, is out of range
+            "294247-01-10T04:00:54-01:00",
+            "294247-01-10T05:00:00+18:00",
+            "-290308-12-21T19:59:05.224191Z",
+            "-300000-01-01T00:00:00+01:00",
+        ] {
+            assert_eq!(ZonedDatetime::parse(text), None, "{text}");
+            assert_eq!(ZonedDatetime::parse_display(text), None, "{text}");
+        }
     }
 
     #[test]

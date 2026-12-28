@@ -277,3 +277,18 @@ def test_the_text_of_a_grafeo_time_reads_back_with_its_offset(offset):
     z = grafeo.ZonedDateTime(f"2024-03-15T12:34:56{offset}")
     assert str(z) == f"2024-03-15T12:34:56{offset}"
     assert grafeo.ZonedDateTime(str(z)).offset_seconds == z.offset_seconds
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["300000-01-01T00:00:00Z", "-300000-01-01T00:00:00Z", "294247-01-10T04:00:54.775808Z"],
+)
+def test_a_zoned_datetime_out_of_range_is_refused(text):
+    """It was another instant: the year 300000 read back as -284555."""
+    with pytest.raises(ValueError, match="not a zoned datetime"):
+        grafeo.ZonedDateTime(text)
+
+
+def test_the_last_zoned_datetime_is_kept():
+    text = "294247-01-10T04:00:54.775807Z"
+    assert str(grafeo.ZonedDateTime(text)) == text

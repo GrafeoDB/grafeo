@@ -106,7 +106,8 @@ impl Timestamp {
         self.0 - other.0
     }
 
-    /// Creates a timestamp from a date and time.
+    /// Creates a timestamp from a date and time in the range of
+    /// [`checked_from_date_time`](Self::checked_from_date_time); any other overflows.
     #[must_use]
     pub fn from_date_time(date: super::Date, time: super::Time) -> Self {
         let day_micros = date.as_days() as i64 * 86_400_000_000;

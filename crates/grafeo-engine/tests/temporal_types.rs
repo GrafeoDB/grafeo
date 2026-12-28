@@ -389,6 +389,37 @@ fn sparql_xsd_date_literal() {
     assert_eq!(parts, [integer("2024"), integer("3"), integer("15")]);
 }
 
+/// A dateTime past the last one is no value to compute with: it had the year -284555, and came
+/// before 2024. The literal itself stays as written.
+#[test]
+#[cfg(all(feature = "sparql", feature = "triple-store"))]
+fn a_sparql_datetime_out_of_range_has_no_value() {
+    let db = GrafeoDB::new_in_memory();
+    let xsd = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    let value = |expression: &str| {
+        let query = format!("{xsd} SELECT ({expression} AS ?v) WHERE {{}}");
+        let result = db.execute_sparql(&query).unwrap();
+        result.rows()[0][0].to_string()
+    };
+    for text in ["300000-01-01T00:00:00Z", "300000-01-01T00:00:00"] {
+        let far = format!("\"{text}\"^^xsd:dateTime");
+        assert_eq!(value(&format!("YEAR({far})")), "NULL", "{text}");
+        assert_eq!(
+            value(&format!("{far} < \"2024-01-01T00:00:00Z\"^^xsd:dateTime")),
+            "NULL",
+            "{text}"
+        );
+        assert_eq!(
+            value(&format!("STR({far})")).trim_matches('"'),
+            text,
+            "the literal as written"
+        );
+    }
+    assert_eq!(value("xsd:dateTime(\"300000-01-01\"^^xsd:date)"), "NULL");
+    assert!(value("YEAR(\"294247-01-10T04:00:54Z\"^^xsd:dateTime)").contains("294247"));
+    assert!(value("xsd:dateTime(\"294247-01-10\"^^xsd:date)").contains("294247-01-10T00:00:00"));
+}
+
 #[test]
 #[cfg(all(feature = "sparql", feature = "triple-store"))]
 fn sparql_xsd_duration_literal() {

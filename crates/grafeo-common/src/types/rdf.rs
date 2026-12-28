@@ -1148,7 +1148,7 @@ fn datetime_value(text: &str) -> Option<crate::types::Value> {
     if time.offset_seconds().is_some() {
         return None;
     }
-    Some(Value::Timestamp(Timestamp::from_date_time(date, time)))
+    Timestamp::checked_from_date_time(date, time).map(Value::Timestamp)
 }
 
 /// `value` as a literal's quoted lexical form, with its escapes.

@@ -772,6 +772,62 @@ fn a_store_tells_of_the_vector_indexes_it_built() {
     assert_eq!(told.load(Ordering::Relaxed), 2);
 }
 
+/// The bytes the text index on the repositories holds, and those of a restored copy of it, whose
+/// lists and maps have no room to spare.
+fn text_bytes(store: &RowGroupStore) -> (usize, usize) {
+    let index = store.get_text_index("Repository", "readme").unwrap();
+    let index = index.read();
+    let (postings, lengths, total) = index.snapshot();
+    let mut copy = InvertedIndex::with_options(options());
+    copy.restore(postings, lengths, total);
+    (index.counted_bytes(), copy.counted_bytes())
+}
+
+/// A text index created at once has no room to spare, and the account follows. A single write
+/// leaves it the room a list grew by.
+#[test]
+fn a_text_index_created_at_once_is_fitted_and_not_after_a_write() {
+    for groups in [1, 3] {
+        let (store, nodes) = readmes(groups);
+        create(&store, Kind::Text);
+        let (held, fitted) = text_bytes(&store);
+        assert_eq!(held, fitted);
+        assert_eq!(store.account_mismatches(), Vec::new());
+        let mut tx = Tx::begin(&store, 90);
+        tx.set_node(nodes[1], "readme", Value::from("compression in Prague"))
+            .unwrap();
+        tx.commit().unwrap();
+        let (held, fitted) = text_bytes(&store);
+        assert!(held > fitted, "{held}, fitted {fitted}");
+        assert_eq!(store.account_mismatches(), Vec::new());
+    }
+}
+
+/// A store's text index holds nodes on both sides of `u32::MAX`, built and written.
+#[test]
+fn a_text_index_holds_node_ids_past_32_bits() {
+    let (store, _) = readmes(1);
+    store.reserve_node_ids(u64::from(u32::MAX)).unwrap();
+    let mut tx = Tx::begin(&store, 90);
+    let past = |n| [("readme", Value::from(format!("storage engine {n}")))];
+    let built = tx.create_node(&["Repository"], &past(1)).unwrap();
+    tx.commit().unwrap();
+    assert!(built.as_u64() > u64::from(u32::MAX));
+    declare(&store, Kind::Text, "Repository");
+    let found = |store: &RowGroupStore| searched(store, Kind::Text, "Repository").unwrap().unwrap();
+    assert_eq!(found(&store).len(), 41);
+    assert!(found(&store).contains(&built));
+
+    let mut tx = Tx::begin(&store, 91);
+    let written = tx.create_node(&["Repository"], &past(2)).unwrap();
+    tx.delete_node(built).unwrap();
+    tx.commit().unwrap();
+    collect(&store, store.current_epoch());
+    assert_eq!(found(&store).len(), 41);
+    assert!(found(&store).contains(&written) && !found(&store).contains(&built));
+    assert_as_created(&store, Kind::Text);
+}
+
 /// A build loads the parts each hold reads before it. One evicted between the load and the hold
 /// loads again; parts that never stay fail the search with the memory limit's refusal.
 #[cfg(feature = "testing-residency")]

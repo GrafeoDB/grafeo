@@ -55,7 +55,7 @@ use crate::query::plan::Callee;
 use crate::query::plan::{
     BinaryOp, BuiltinFunction, ExpandDirection, ExpandOp, FilterOp, JoinCondition, JoinType,
     LogicalExpression, LogicalOperator, LogicalPlan, MultiWayJoinOp, NodeScanOp, SubqueryJoinOp,
-    SubqueryTest, UnaryOp,
+    SubqueryTest, UnaryOp, always_bound,
 };
 use crate::query::planner::lpg::seek;
 use grafeo_common::grafeo_debug_span;
@@ -374,6 +374,16 @@ impl Optimizer {
         self.equal_across_kinds != EqualAcrossKinds::Raises
     }
 
+    /// Whether the plan is over triples. What is only right for a pattern of nodes and edges is
+    /// left out for one: a SPARQL FILTER reads the variables of its own group alone, wherever
+    /// else a name is bound.
+    fn over_triples(&self) -> bool {
+        #[cfg(feature = "triple-store")]
+        return self.rdf_order.is_some();
+        #[cfg(not(feature = "triple-store"))]
+        false
+    }
+
     /// Applies only the rules that `rules` turns on.
     #[must_use]
     pub fn with_rules(mut self, rules: PlannerRules) -> Self {
@@ -447,13 +457,18 @@ impl Optimizer {
         // A last RETURN that gives its aggregates as they are adds nothing, and every pass after
         // would walk it.
         let root = identity_return::without_identity_return(plan.root);
+        let over_triples = self.over_triples();
         // Before a subquery that names an element of a repeated pattern is decorrelated: a list
         // that nothing reads would keep it from that.
         #[cfg(feature = "gql")]
-        let root = unread_lists::drop_unread_lists(root);
+        let root = if over_triples {
+            root
+        } else {
+            unread_lists::drop_unread_lists(root)
+        };
         // Correctness first: a condition of a pattern runs where the names it reads are bound
         // (before the next step gives a filter's EXISTS the place of the filter).
-        let root = if holds_conditions(&root) {
+        let root = if !over_triples && holds_conditions(&root) {
             place_conditions(root, None)
         } else {
             root
@@ -474,12 +489,13 @@ impl Optimizer {
         // Correctness too: a pattern through a node or edge that was bound
         // before must be checked, and so must one that both sides of a join bind
         // and a node bound before that a pattern names alone, without a label, which may be null.
-        let (mut root, names) = if follows_edges
-            || any_operator(&root, &|op| match op {
-                LogicalOperator::Join(_) => true,
-                LogicalOperator::NodeScan(scan) => scan.input.is_some() && scan.label.is_none(),
-                _ => false,
-            }) {
+        let (mut root, names) = if !over_triples
+            && (follows_edges
+                || any_operator(&root, &|op| match op {
+                    LogicalOperator::Join(_) => true,
+                    LogicalOperator::NodeScan(scan) => scan.input.is_some() && scan.label.is_none(),
+                    _ => false,
+                })) {
             cycles::close_cycles_naming(root)
         } else {
             (root, cycles::FreshNames::none())
@@ -1274,9 +1290,12 @@ impl Optimizer {
         // The columns each side holds (see `bound_columns`): a variable a
         // `WITH` drops is not one, whatever its name; when a side's columns
         // are not known, nothing is mirrored.
-        let shared_vars: HashSet<String> = match bound_columns(&left_join.left)
-            .zip(bound_columns(&left_join.right))
-        {
+        let right_vars = if self.over_triples() {
+            always_bound(&left_join.right)
+        } else {
+            bound_columns(&left_join.right)
+        };
+        let shared_vars: HashSet<String> = match bound_columns(&left_join.left).zip(right_vars) {
             Some((left_vars, right_vars)) => left_vars.intersection(&right_vars).cloned().collect(),
             None => HashSet::new(),
         };
@@ -1312,6 +1331,7 @@ impl Optimizer {
                 let predicate_vars = self.extract_variables(&f.predicate);
                 if !predicate_vars.is_empty()
                     && predicate_vars.iter().all(|v| shared_vars.contains(v))
+                    && self.gives_the_rows_value(&f.input, predicate_vars.iter())
                 {
                     // Not a subquery, whose names `extract_variables` does not
                     // see, nor a random value, which the copy would draw again.
@@ -1492,6 +1512,44 @@ impl Optimizer {
         }
     }
 
+    /// The [`bound_columns`] of `side`, a side of a join. Over triples also what only a later
+    /// branch of a union in it binds: the branches of a UNION, or the rows of a VALUES, may
+    /// each leave out others. `None` when the columns of a branch are not known.
+    fn columns_of(&self, side: &LogicalOperator) -> Option<HashSet<String>> {
+        let mut columns = bound_columns(side)?;
+        let mut open: Vec<_> = self.over_triples().then_some(side).into_iter().collect();
+        while let Some(op) = open.pop() {
+            match op {
+                // These name their own columns.
+                LogicalOperator::Project(project) if !project.pass_through_input => {}
+                LogicalOperator::Aggregate(_) => {}
+                // The rows are the left side's.
+                LogicalOperator::AntiJoin(join) => open.push(&join.left),
+                LogicalOperator::SubqueryJoin(join) => open.push(&join.left),
+                LogicalOperator::Union(union) => {
+                    for branch in &union.inputs {
+                        columns.extend(bound_columns(branch)?);
+                        open.push(branch);
+                    }
+                }
+                _ => open.extend(op.each_child()),
+            }
+        }
+        Some(columns)
+    }
+
+    /// Whether a row of `side`, a side of a join, holds the joined row's value of each of
+    /// `shared`, which both sides bind. A side over triples may leave one unbound, and the
+    /// value is the other side's then (SPARQL 1.1 sec 18.3).
+    fn gives_the_rows_value<'a>(
+        &self,
+        side: &LogicalOperator,
+        mut shared: impl Iterator<Item = &'a String>,
+    ) -> bool {
+        let binds = |name| always_bound(side).is_some_and(|bound| bound.contains(name));
+        !self.over_triples() || shared.all(binds)
+    }
+
     /// Tries to push a filter predicate into the given operator.
     ///
     /// Returns either the predicate pushed into the operator, or a new
@@ -1536,9 +1594,19 @@ impl Optimizer {
             LogicalOperator::Project(mut proj) => {
                 let predicate_vars = self.extract_variables(&predicate);
                 let computed_vars = self.extract_projection_aliases(&proj.projections);
-
+                // Over triples a name the projection drops is another variable below it, as
+                // in a sub-SELECT.
+                let passed_on = |name: &String| {
+                    proj.pass_through_input
+                        || proj.projections.iter().any(|p| {
+                            matches!((&p.expression, &p.alias),
+                                (LogicalExpression::Variable(kept), None) if kept == name)
+                        })
+                };
                 // If predicate doesn't use any computed columns, push through
-                if predicate_vars.is_disjoint(&computed_vars) {
+                if predicate_vars.is_disjoint(&computed_vars)
+                    && (!self.over_triples() || predicate_vars.iter().all(passed_on))
+                {
                     proj.input = Box::new(self.try_push_filter_into(predicate, *proj.input));
                     LogicalOperator::Project(proj)
                 } else {
@@ -1619,7 +1687,9 @@ impl Optimizer {
             // the row's. With every variable equated, an inner join filters
             // both sides. The other conjuncts stay above the join.
             LogicalOperator::Join(mut join) => {
-                let sides = bound_columns(&join.left).zip(bound_columns(&join.right));
+                let sides = self
+                    .columns_of(&join.left)
+                    .zip(self.columns_of(&join.right));
                 let equated = |var: &String| {
                     join.join_type != JoinType::Cross && join.conditions.iter().any(|condition| {
                         matches!(
@@ -1637,10 +1707,11 @@ impl Optimizer {
                         .as_ref()
                         .filter(|_| !raises || above.is_empty())
                         .map_or((false, false), |(left_vars, right_vars)| {
-                            let shared_equated = vars
-                                .iter()
-                                .filter(|v| left_vars.contains(*v) && right_vars.contains(*v))
-                                .all(equated);
+                            let shared = || {
+                                vars.iter()
+                                    .filter(|v| left_vars.contains(*v) && right_vars.contains(*v))
+                            };
+                            let shared_equated = shared().all(equated);
                             (
                                 shared_equated
                                     && vars.is_subset(left_vars)
@@ -1651,10 +1722,12 @@ impl Optimizer {
                                             | JoinType::Left
                                             | JoinType::Semi
                                             | JoinType::Anti
-                                    ),
+                                    )
+                                    && self.gives_the_rows_value(&join.left, shared()),
                                 shared_equated
                                     && vars.is_subset(right_vars)
-                                    && matches!(join.join_type, JoinType::Inner | JoinType::Cross),
+                                    && matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+                                    && self.gives_the_rows_value(&join.right, shared()),
                             )
                         });
                     match (in_left, in_right) {
@@ -1705,7 +1778,9 @@ impl Optimizer {
             // the left row's values for them, a name both sides bind being a
             // join key. The other conjuncts stay above the left join.
             LogicalOperator::LeftJoin(mut left_join) => {
-                let sides = bound_columns(&left_join.left).zip(bound_columns(&left_join.right));
+                let sides = self
+                    .columns_of(&left_join.left)
+                    .zip(self.columns_of(&left_join.right));
                 let (mut to_left, mut to_right, mut above) = (Vec::new(), Vec::new(), Vec::new());
                 for conjunct in conjuncts(predicate) {
                     let vars = self.extract_variables(&conjunct);
@@ -1714,7 +1789,15 @@ impl Optimizer {
                         .as_ref()
                         .filter(|_| !raises || above.is_empty())
                         .map_or((false, false), |(left_vars, right_vars)| {
-                            (vars.is_subset(left_vars), vars.is_subset(right_vars))
+                            let shared = || vars.iter().filter(|v| right_vars.contains(*v));
+                            let in_left = vars.is_subset(left_vars)
+                                && self.gives_the_rows_value(&left_join.left, shared());
+                            (
+                                in_left,
+                                in_left
+                                    && vars.is_subset(right_vars)
+                                    && self.gives_the_rows_value(&left_join.right, shared()),
+                            )
                         });
                     match (in_left, in_right) {
                         // A conjunct on join-key variables alone also

@@ -517,7 +517,9 @@ impl PostingsReader<'_> {
         index.begin_restore(BM25Config { k1, b }, total_length);
         let mut documents = self.restore_doc_lengths(index, doc_count, total_length)?;
         self.restore_posting_lists(index, term_count, &mut documents)?;
-        self.expect_end()
+        self.expect_end()?;
+        index.shrink_to_fit();
+        Ok(())
     }
 
     /// Reads `doc_count` document lengths into `index`; returns them in node

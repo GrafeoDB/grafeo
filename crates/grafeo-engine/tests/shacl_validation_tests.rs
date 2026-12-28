@@ -1115,3 +1115,19 @@ fn w3c_severity_001_a_warning_does_not_conform() {
     );
     assert_eq!(result.value, Some(Term::literal("Hello")));
 }
+
+/// A FILTER in a constraint's query reads its own group: `?x` has no value there, so the query
+/// gives one row, a violation, for the target.
+#[test]
+fn a_sparql_constraint_reads_a_filter_in_its_own_group() {
+    let db = setup_validation(
+        "INSERT DATA { <http://ex.org/alix> a <http://ex.org/Person> }",
+        &format!(
+            r#"PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{
+            <http://ex.org/S> a sh:NodeShape ; sh:targetClass <http://ex.org/Person> ; sh:sparql [ sh:select
+                "SELECT ?x WHERE {{ {{ VALUES ?y {{ 1 }} FILTER(!BOUND(?x)) }} VALUES ?x {{ 2 }} }}" ] }} }}"#
+        ),
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    assert_eq!(report.results.len(), 1, "{report}");
+}

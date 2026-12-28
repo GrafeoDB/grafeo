@@ -5150,4 +5150,12 @@ case("HS3", "MATCH (n:Person) WITH n AS a, count(*) AS n RETURN a.name AS name, 
 case("HS4", "MATCH (n:Person) WITH n, null AS `*` RETURN count(`*`) AS c")
 case("HS5", "UNWIND [5, 5, 7] AS x RETURN x + 1 AS y, count(*) AS x ORDER BY y")
 
+# HX: a SPARQL FILTER over the join of a sub-SELECT, VALUES or a UNION reads the joined row, not one side of
+#     the join (0.6.5; HX1 gave a row per person, HX2 and HX3 kept or lost rows by the order of the rows and
+#     branches). HX4 is right
+case("HX1", RDF_PREFIXES + "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ex:age ?a } } FILTER(?a > 0) }", SPARQL, "rdf")
+case("HX2", "SELECT ?z WHERE { VALUES ?z { 2 UNDEF } FILTER(?z > 1) VALUES ?z { UNDEF 2 } }", SPARQL, "rdf")
+case("HX3", "SELECT ?y ?z WHERE { VALUES ?z { 2 UNDEF } FILTER(!BOUND(?z)) { BIND(1 AS ?y) } UNION { BIND(2 AS ?z) } }", SPARQL, "rdf")
+case("HX4", "SELECT ?z WHERE { VALUES ?z { 1 2 } FILTER(?z > 1) VALUES ?z { 2 3 } }", SPARQL, "rdf")
+
 # fmt: on

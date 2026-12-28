@@ -33,17 +33,23 @@ pub(crate) fn always_bound(op: &LogicalOperator) -> Option<HashSet<String>> {
 /// planning, per lookup it tries) reads them here instead of walking each
 /// subtree again. Operators are keyed by address, so the sets must not outlive
 /// the plan they were built from: a planner builds them per planning call. An
-/// operator outside the plan (one the planner builds) is answered directly.
+/// operator outside the plan (one the planner builds) is answered directly, and
+/// so is every operator of a small plan, which costs less than the sets.
 #[cfg(feature = "triple-store")]
 #[derive(Debug, Default)]
 pub(crate) struct BoundSets(GrafeoMap<usize, Option<Arc<HashSet<String>>>>);
 
 #[cfg(feature = "triple-store")]
 impl BoundSets {
+    /// The most operators of a plan that is answered without its sets.
+    const SMALL_PLAN: usize = 16;
+
     /// The sets of every operator of the plan below `root`, `root` included.
     pub(crate) fn of(root: &LogicalOperator) -> Self {
         let mut sets = Self::default();
-        sets.record(root);
+        if room_after(root, Self::SMALL_PLAN).is_none() {
+            sets.record(root);
+        }
         sets
     }
 
@@ -71,6 +77,13 @@ impl BoundSets {
             None => always_bound(op).map(Arc::new),
         }
     }
+}
+
+/// What is left of `room` after the operators of `op`, or `None` when they are more.
+#[cfg(feature = "triple-store")]
+fn room_after(op: &LogicalOperator, room: usize) -> Option<usize> {
+    op.each_child()
+        .try_fold(room.checked_sub(1)?, |room, child| room_after(child, room))
 }
 
 /// The input whose always-bound variables are exactly `op`'s, for an operator

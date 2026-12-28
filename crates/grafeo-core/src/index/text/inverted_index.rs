@@ -81,17 +81,108 @@ fn count_terms<'t>(
     Ok((length, frequencies))
 }
 
-/// A posting entry: document ID and term frequency.
-#[derive(Debug, Clone)]
-struct Posting {
-    node_id: NodeId,
-    term_freq: u32,
+/// Pushes `posting`. A full list grows by an eighth and 4: doubling every list leaves up to a
+/// quarter of an index empty, and a smaller first step makes a build slower.
+fn push_with_little_room<T>(postings: &mut Vec<T>, posting: T) {
+    let held = postings.len();
+    if held == postings.capacity() {
+        postings.reserve_exact(4 + held / 8);
+    }
+    postings.push(posting);
 }
 
-/// A posting list for a single term.
-#[derive(Debug, Clone, Default)]
-struct PostingList {
-    postings: Vec<Posting>,
+/// The posting list of a term: the nodes whose documents hold it, each with
+/// the term's frequency there. A posting takes 8 bytes while every node id of
+/// the list fits 32 bits, and 16 from the first one that does not.
+#[derive(Debug)]
+enum PostingList {
+    Narrow(Vec<(u32, u32)>),
+    /// Boxed: the list is then no larger than a `Vec`.
+    Wide(Box<WideList>),
+}
+
+/// The postings of a list with a node id past 32 bits.
+#[derive(Debug)]
+struct WideList(Vec<(NodeId, u32)>);
+
+impl PostingList {
+    /// The list of `postings`, in their order, without room to spare.
+    fn new(mut postings: Vec<(NodeId, u32)>) -> Self {
+        let mut narrow = Vec::with_capacity(postings.len());
+        for (node, frequency) in &postings {
+            let Ok(id) = u32::try_from(node.as_u64()) else {
+                postings.shrink_to_fit();
+                return Self::Wide(Box::new(WideList(postings)));
+            };
+            narrow.push((id, *frequency));
+        }
+        Self::Narrow(narrow)
+    }
+
+    fn push(&mut self, node: NodeId, frequency: u32) {
+        match self {
+            Self::Narrow(postings) => {
+                if let Ok(id) = u32::try_from(node.as_u64()) {
+                    push_with_little_room(postings, (id, frequency));
+                } else {
+                    let mut wide: Vec<(NodeId, u32)> = self.iter().collect();
+                    push_with_little_room(&mut wide, (node, frequency));
+                    *self = Self::Wide(Box::new(WideList(wide)));
+                }
+            }
+            Self::Wide(list) => push_with_little_room(&mut list.0, (node, frequency)),
+        }
+    }
+
+    /// Takes the posting of `node` out.
+    fn remove(&mut self, node: NodeId) {
+        match self {
+            Self::Narrow(postings) => {
+                if let Ok(removed) = u32::try_from(node.as_u64()) {
+                    postings.retain(|(id, _)| *id != removed);
+                }
+            }
+            Self::Wide(list) => list.0.retain(|(id, _)| *id != node),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Narrow(postings) => postings.len(),
+            Self::Wide(list) => list.0.len(),
+        }
+    }
+
+    /// The postings in their order. A search walks them in a `for`: with
+    /// `try_for_each`, the work per posting is a call for each of the two forms.
+    fn iter(&self) -> impl Iterator<Item = (NodeId, u32)> + '_ {
+        let (narrow, wide): (&[(u32, u32)], &[(NodeId, u32)]) = match self {
+            Self::Narrow(postings) => (postings, &[]),
+            Self::Wide(list) => (&[], &list.0),
+        };
+        narrow
+            .iter()
+            .map(|(id, frequency)| (NodeId::new(u64::from(*id)), *frequency))
+            .chain(wide.iter().copied())
+    }
+
+    fn shrink_to_fit(&mut self) {
+        match self {
+            Self::Narrow(postings) => postings.shrink_to_fit(),
+            Self::Wide(list) => list.0.shrink_to_fit(),
+        }
+    }
+
+    /// The heap bytes of its postings.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Narrow(postings) => postings.capacity() * std::mem::size_of::<(u32, u32)>(),
+            Self::Wide(list) => {
+                std::mem::size_of::<WideList>()
+                    + list.0.capacity() * std::mem::size_of::<(NodeId, u32)>()
+            }
+        }
+    }
 }
 
 /// An in-memory inverted index with Okapi BM25 scoring.
@@ -130,11 +221,6 @@ pub struct InvertedIndex {
     /// The heap bytes of its terms and posting lists, kept as they change
     /// (see [`counted_bytes`](Self::counted_bytes)).
     counted: usize,
-}
-
-/// The heap bytes of a posting list's postings.
-fn posting_bytes(list: &PostingList) -> usize {
-    list.postings.capacity() * std::mem::size_of::<Posting>()
 }
 
 impl InvertedIndex {
@@ -240,15 +326,13 @@ impl InvertedIndex {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     self.counted += entry.key().len();
-                    entry.insert(PostingList::default())
+                    entry.insert(PostingList::Narrow(Vec::new()))
                 }
             };
-            let before = posting_bytes(list);
-            list.postings.push(Posting {
-                node_id: id,
-                term_freq: freq,
-            });
-            self.counted += posting_bytes(list) - before;
+            let before = list.bytes();
+            list.push(id, freq);
+            // Added first: a list that turns wide can get smaller.
+            self.counted = self.counted + list.bytes() - before;
         }
 
         self.doc_lengths.insert(id, doc_len);
@@ -269,10 +353,10 @@ impl InvertedIndex {
         // Remove from all posting lists
         let mut freed = 0;
         self.postings.retain(|term, list| {
-            list.postings.retain(|p| p.node_id != id);
-            let kept = !list.postings.is_empty();
+            list.remove(id);
+            let kept = list.len() > 0;
             if !kept {
-                freed += term.len() + posting_bytes(list);
+                freed += term.len() + list.bytes();
             }
             kept
         });
@@ -341,16 +425,15 @@ impl InvertedIndex {
             let Some(posting_list) = self.postings.get(token.as_str()) else {
                 continue;
             };
-            let df = posting_list.postings.len() as f64;
-            for posting in &posting_list.postings {
+            let df = posting_list.len() as f64;
+            for (node, frequency) in posting_list.iter() {
                 visit()?;
-                if !keep(posting.node_id) {
+                if !keep(node) {
                     continue;
                 }
-                let tf = f64::from(posting.term_freq);
-                let dl = f64::from(self.doc_lengths.get(&posting.node_id).copied().unwrap_or(0));
-                *scores.entry(posting.node_id).or_insert(0.0) +=
-                    self.bm25_term_score(df, tf, dl, n, avg_dl);
+                let tf = f64::from(frequency);
+                let dl = f64::from(self.doc_lengths.get(&node).copied().unwrap_or(0));
+                *scores.entry(node).or_insert(0.0) += self.bm25_term_score(df, tf, dl, n, avg_dl);
             }
         }
         Ok(scores)
@@ -423,12 +506,11 @@ impl InvertedIndex {
             let Some(posting_list) = self.postings.get(token.as_str()) else {
                 continue;
             };
-            let df = posting_list.postings.len() as f64;
+            let df = posting_list.len() as f64;
             let tf = posting_list
-                .postings
                 .iter()
-                .find(|p| p.node_id == id)
-                .map_or(0.0, |p| f64::from(p.term_freq));
+                .find(|(node, _)| *node == id)
+                .map_or(0.0, |(_, frequency)| f64::from(frequency));
             if tf > 0.0 {
                 score += self.bm25_term_score(df, tf, dl, n, avg_dl);
             }
@@ -480,7 +562,7 @@ impl InvertedIndex {
             let df = self
                 .postings
                 .get(token.as_str())
-                .map_or(0, |list| list.postings.len()) as f64;
+                .map_or(0, PostingList::len) as f64;
             *score.get_or_insert(0.0) += self.bm25_term_score(df, f64::from(tf), dl, n, avg_dl);
         }
         score
@@ -525,14 +607,7 @@ impl InvertedIndex {
         let mut postings: Vec<(String, Vec<(NodeId, u32)>)> = self
             .postings
             .iter()
-            .map(|(term, pl)| {
-                let entries: Vec<(NodeId, u32)> = pl
-                    .postings
-                    .iter()
-                    .map(|p| (p.node_id, p.term_freq))
-                    .collect();
-                (term.clone(), entries)
-            })
+            .map(|(term, list)| (term.clone(), list.iter().collect()))
             .collect();
         postings.sort_by(|(a, _), (b, _)| a.cmp(b));
 
@@ -566,6 +641,7 @@ impl InvertedIndex {
         for (node, length) in doc_lengths {
             self.restore_doc_length(node, length);
         }
+        self.shrink_to_fit();
     }
 
     /// Hands the index to `visitor`: the header, every document length in
@@ -607,19 +683,11 @@ impl InvertedIndex {
         let mut terms: Vec<(&String, &PostingList)> = self.postings.iter().collect();
         terms.sort_unstable_by_key(|(term, _)| *term);
         for (term, list) in terms {
-            let count = list.postings.len();
-            if list.postings.is_sorted_by_key(|posting| posting.node_id) {
-                let mut postings = list
-                    .postings
-                    .iter()
-                    .map(|posting| (posting.node_id, posting.term_freq));
-                visitor.posting_list(term, count, &mut postings)?;
+            let count = list.len();
+            if list.iter().is_sorted_by_key(|(node, _)| node) {
+                visitor.posting_list(term, count, &mut list.iter())?;
             } else {
-                let mut sorted: Vec<(NodeId, u32)> = list
-                    .postings
-                    .iter()
-                    .map(|posting| (posting.node_id, posting.term_freq))
-                    .collect();
+                let mut sorted: Vec<(NodeId, u32)> = list.iter().collect();
                 sorted.sort_unstable_by_key(|(node, _)| *node);
                 visitor.posting_list(term, count, &mut sorted.into_iter())?;
             }
@@ -642,16 +710,12 @@ impl InvertedIndex {
     /// Sets the posting list of `term`: pairs of a node and the term's
     /// frequency in its document, kept in this order.
     pub fn restore_posting_list(&mut self, term: String, postings: Vec<(NodeId, u32)>) {
-        let postings = postings
-            .into_iter()
-            .map(|(node_id, term_freq)| Posting { node_id, term_freq })
-            .collect();
-        let list = PostingList { postings };
-        let (term_bytes, added) = (term.len(), posting_bytes(&list));
+        let list = PostingList::new(postings);
+        let (term_bytes, added) = (term.len(), list.bytes());
         match self.postings.insert(term, list) {
             // The map keeps the key it had.
             Some(replaced) => {
-                self.counted = (self.counted + added).saturating_sub(posting_bytes(&replaced));
+                self.counted = (self.counted + added).saturating_sub(replaced.bytes());
             }
             None => self.counted += term_bytes + added,
         }
@@ -661,6 +725,19 @@ impl InvertedIndex {
     /// all lengths stays what [`begin_restore`](Self::begin_restore) set.
     pub fn restore_doc_length(&mut self, node: NodeId, length: u32) {
         self.doc_lengths.insert(node, length);
+    }
+
+    /// Gives back the room its lists and maps grew by, after a load or
+    /// before the index is a store's: a walk of every term. Not after a
+    /// single write, whose next one would grow them again.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.counted = 0;
+        for (term, list) in &mut self.postings {
+            list.shrink_to_fit();
+            self.counted += term.len() + list.bytes();
+        }
+        self.postings.shrink_to_fit();
+        self.doc_lengths.shrink_to_fit();
     }
 
     /// [`heap_memory_bytes`](Self::heap_memory_bytes), from what the index
@@ -688,7 +765,7 @@ impl InvertedIndex {
         let postings_data: usize = self
             .postings
             .iter()
-            .map(|(term, pl)| term.len() + pl.postings.capacity() * std::mem::size_of::<Posting>())
+            .map(|(term, list)| term.len() + list.bytes())
             .sum();
         // Doc lengths map
         let doc_lengths_bytes = self.doc_lengths.capacity()
@@ -1403,5 +1480,255 @@ mod tests {
             ),
             "a document length leaves the total as begin_restore set it"
         );
+    }
+
+    /// Node ids on both sides of `u32::MAX`, each beside a small id of the same rank.
+    const AROUND_32_BITS: [(u64, u64); 6] = [
+        (3, 1),
+        (19, 2),
+        ((1 << 32) - 2, 3),
+        ((1 << 32) - 1, 4),
+        (1 << 32, 5),
+        (1 << 40, 6),
+    ];
+
+    /// Asserts that `around` holds and finds what `small` does, which has the same texts at the
+    /// small ids of [`AROUND_32_BITS`]: scores to the bit, postings in the same order, and what a
+    /// save writes. Both count their bytes as a walk does.
+    fn assert_alike(around: &InvertedIndex, small: &InvertedIndex, step: &str) {
+        let small_id = |node: NodeId| {
+            let pair = AROUND_32_BITS.iter().find(|(id, _)| *id == node.as_u64());
+            NodeId::new(pair.expect("an id of the table").1)
+        };
+        let to_small = |entries: Vec<(NodeId, u32)>| -> Vec<(NodeId, u32)> {
+            let entries = entries.into_iter();
+            entries
+                .map(|(node, count)| (small_id(node), count))
+                .collect()
+        };
+        for query in [
+            "canals",
+            "canals Berlin",
+            "Gus",
+            "Vincent",
+            "night canals canals",
+        ] {
+            let around_found: Vec<(NodeId, u64)> = around
+                .search(query, 10)
+                .into_iter()
+                .map(|(node, score)| (small_id(node), score.to_bits()))
+                .collect();
+            let small_found: Vec<(NodeId, u64)> = small
+                .search(query, 10)
+                .into_iter()
+                .map(|(node, score)| (node, score.to_bits()))
+                .collect();
+            assert_eq!(around_found, small_found, "{step}: {query}");
+            for (id, small_id) in AROUND_32_BITS {
+                assert_eq!(
+                    around.score_document(NodeId::new(id), query).to_bits(),
+                    small.score_document(NodeId::new(small_id), query).to_bits(),
+                    "{step}: {query} of {id}"
+                );
+            }
+            assert_eq!(
+                around.score_text("canals of Berlin", query),
+                small.score_text("canals of Berlin", query),
+                "{step}: {query}"
+            );
+        }
+        let (postings, lengths, total) = around.snapshot();
+        let postings = postings.into_iter();
+        let postings = postings.map(|(term, list)| (term, to_small(list)));
+        assert_eq!(
+            (postings.collect(), to_small(lengths), total),
+            small.snapshot(),
+            "{step}"
+        );
+        let mut around_visited = Recorded::default();
+        around.visit(&mut around_visited).unwrap();
+        let mut small_visited = Recorded::default();
+        small.visit(&mut small_visited).unwrap();
+        for call in &mut around_visited.calls {
+            match call {
+                Visited::Header(..) => {}
+                Visited::List(_, _, list) => *list = to_small(std::mem::take(list)),
+                Visited::Length(node, _) => *node = small_id(*node),
+            }
+        }
+        assert_eq!(around_visited.calls, small_visited.calls, "{step}");
+        for index in [around, small] {
+            assert_eq!(index.counted_bytes(), index.heap_memory_bytes(), "{step}");
+        }
+    }
+
+    /// A list holds ids on both sides of `u32::MAX`, whichever comes first, and an index with
+    /// such lists is the one the same texts at small ids make, after every write and a restore.
+    #[test]
+    fn node_ids_past_32_bits_share_a_list_with_smaller_ones() {
+        let new = || InvertedIndex::new(BM25Config { k1: 1.9, b: 0.3 });
+        let (mut around, mut small) = (new(), new());
+        // By rank: 5 and 6 are past `u32::MAX`. "night" starts with one of them.
+        let texts = [
+            (2, "Gus cycles along canals, canals and more canals"),
+            (4, "Alix walks the canals of Amsterdam"),
+            (5, "Mia sees the canals of Berlin at night"),
+            (3, "Vincent visits Berlin by night"),
+            (6, "canals canals"),
+            (1, "Hans naps in Berlin"),
+            // Texts taken again, below and above.
+            (4, "Alix moves to Berlin"),
+            (6, "Jules counts canals at night"),
+            (5, "Mia sleeps"),
+        ];
+        for (rank, text) in texts {
+            let (id, small_id) = AROUND_32_BITS[rank - 1];
+            around.insert(NodeId::new(id), text);
+            small.insert(NodeId::new(small_id), text);
+            assert_alike(&around, &small, text);
+        }
+
+        let (postings, lengths, total) = around.snapshot();
+        let mut from_snapshot = new();
+        from_snapshot.restore(postings, lengths, total);
+        assert_alike(&from_snapshot, &small, "restored from a snapshot");
+        let (mut from_visit, mut small_from_visit) = (new(), new());
+        around.visit(&mut Restorer(&mut from_visit)).unwrap();
+        small.visit(&mut Restorer(&mut small_from_visit)).unwrap();
+        assert_alike(&from_visit, &small_from_visit, "restored from a visit");
+
+        for rank in [6, 2, 5, 1, 4, 3] {
+            let (id, small_id) = AROUND_32_BITS[rank - 1];
+            assert!(around.remove(NodeId::new(id)));
+            assert!(small.remove(NodeId::new(small_id)));
+            assert_alike(&around, &small, &format!("removed {id}"));
+        }
+        assert_eq!((around.term_count(), around.counted), (0, 0));
+    }
+
+    /// A removal looks for the whole id: 7 stays when `2^32 + 7` goes.
+    #[test]
+    fn a_node_id_past_32_bits_is_not_its_lower_half() {
+        let mut index = InvertedIndex::new(BM25Config::default());
+        let past = NodeId::new((1 << 32) + 7);
+        index.insert(NodeId::new(7), "Alix in Prague");
+        assert_eq!(index.score_document(past, "Prague"), 0.0);
+        assert!(!index.remove(past));
+        index.insert(past, "Gus in Prague");
+        assert!(index.remove(past));
+        let found = index.search("Prague", 10);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, NodeId::new(7));
+    }
+
+    /// A list that kept its room after removals gets smaller when the first id past 32 bits comes
+    /// in, and the count follows.
+    #[test]
+    fn a_list_that_shrinks_at_the_first_wide_id_is_counted() {
+        let mut index = InvertedIndex::new(BM25Config::default());
+        for id in 0..100 {
+            index.insert(NodeId::new(id), "canals");
+        }
+        for id in 1..100 {
+            index.remove(NodeId::new(id));
+        }
+        let before = list_bytes(&index);
+        index.insert(NodeId::new(1 << 32), "canals");
+        assert!(list_bytes(&index) < before, "the list got smaller");
+        assert_eq!(index.counted_bytes(), index.heap_memory_bytes());
+        assert_eq!(index.search("canals", 10).len(), 2);
+    }
+
+    /// The heap bytes of the lists and terms alone.
+    fn list_bytes(index: &InvertedIndex) -> usize {
+        index.counted_bytes() - index.map_bytes()
+    }
+
+    /// 8 bytes a posting while every id of its list fits 32 bits; from the first that does not,
+    /// 16 and the list's own box. A list's slot in the map stays a `Vec`'s size.
+    #[test]
+    fn a_posting_takes_8_bytes_while_the_ids_of_its_list_fit_32_bits() {
+        let max = u64::from(u32::MAX);
+        for (ids, expected) in [
+            (vec![3, 19, max], 3 * 8),
+            (
+                vec![3, 19, max + 1],
+                3 * 16 + std::mem::size_of::<Vec<u8>>(),
+            ),
+        ] {
+            let mut index = InvertedIndex::new(BM25Config::default());
+            let postings = ids.iter().map(|id| (NodeId::new(*id), 2)).collect();
+            index.restore_posting_list("berlin".to_string(), postings);
+            assert_eq!(list_bytes(&index), "berlin".len() + expected, "{ids:?}");
+            assert_eq!(index.counted_bytes(), index.heap_memory_bytes());
+        }
+        assert_eq!(
+            std::mem::size_of::<PostingList>(),
+            std::mem::size_of::<Vec<u8>>()
+        );
+    }
+
+    /// A list has room for at most an eighth and 4 postings more than it holds, and is not
+    /// allocated anew for every posting.
+    #[test]
+    fn a_list_grows_in_small_steps() {
+        for start in [0, u64::from(u32::MAX) + 1] {
+            let mut list = PostingList::Narrow(Vec::new());
+            let room = |list: &PostingList| match list {
+                PostingList::Narrow(postings) => postings.capacity(),
+                PostingList::Wide(list) => list.0.capacity(),
+            };
+            let mut grown = Vec::new();
+            for id in 0..10_000_u64 {
+                let before = room(&list);
+                list.push(NodeId::new(start + id), 1);
+                let (held, now) = (list.len(), room(&list));
+                assert!(now <= held + held / 8 + 4, "{held}: {now}");
+                if now != before {
+                    grown.push(now);
+                }
+            }
+            assert_eq!(grown[..5], [4, 8, 13, 18, 24]);
+            assert!(grown.len() < 70, "{}", grown.len());
+        }
+    }
+
+    /// An index fitted after its build holds what it did, in lists and maps without room to spare,
+    /// takes further writes, and is the size of a restored one.
+    #[test]
+    fn a_fitted_index_has_no_room_to_spare_and_keeps_its_content() {
+        let mut index = InvertedIndex::new(BM25Config::default());
+        for id in 0..300_u64 {
+            index.insert(NodeId::new(id), &format!("note {id} on canals {}", id % 7));
+        }
+        for id in 5..300 {
+            index.remove(NodeId::new(id));
+        }
+        let content = index.snapshot();
+        let postings: usize = content.0.iter().map(|(_, list)| list.len()).sum();
+        let terms: usize = content.0.iter().map(|(term, _)| term.len()).sum();
+        assert!(list_bytes(&index) > terms + 8 * postings, "grown by writes");
+
+        index.shrink_to_fit();
+        assert_eq!(index.snapshot(), content);
+        assert_eq!(list_bytes(&index), terms + 8 * postings);
+        assert_eq!(index.counted_bytes(), index.heap_memory_bytes());
+        assert_eq!(
+            (index.postings.capacity(), index.doc_lengths.capacity()),
+            (
+                HashMap::<String, PostingList>::with_capacity(content.0.len()).capacity(),
+                HashMap::<NodeId, u32>::with_capacity(content.1.len()).capacity()
+            )
+        );
+
+        let mut restored = InvertedIndex::new(BM25Config::default());
+        restored.restore(content.0, content.1, content.2);
+        assert_eq!(restored.counted_bytes(), index.counted_bytes());
+
+        for id in 5..40 {
+            index.insert(NodeId::new(id), "canals of Amsterdam");
+            assert_eq!(index.counted_bytes(), index.heap_memory_bytes());
+        }
+        assert_eq!(index.search("canals", 100).len(), 40);
     }
 }

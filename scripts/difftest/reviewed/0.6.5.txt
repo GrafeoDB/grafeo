@@ -413,3 +413,6 @@ HS2|gql c0bc7d4e7b As HS2 in Cypher.
 HS3|cypher b08d57093e As HS2 in a WITH: a is the person, so a.name is their name; 0.6.4 read it from the count and gave null.
 HS3|gql b08d57093e As HS3 in Cypher.
 HS4|cypher 8133434ea5 count(`*`) counts the values of a variable called `*`, here none but null; 0.6.4 counted the rows.
+HX1|sparql 683368f94a The sub-SELECT does not return ?a, so the FILTER outside reads it unbound and keeps no row; 0.6.4 read the ?a inside.
+HX2|sparql 29b73efd9a The FILTER reads the joined rows, three of the four with ?z = 2; 0.6.4 dropped the one whose ?z the second VALUES binds.
+HX3|sparql de1a93db1b The second branch binds ?z, so only the row of the first branch has it unbound; 0.6.4 kept both.

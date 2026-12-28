@@ -392,6 +392,8 @@ impl RowGroupStore {
         property: &str,
         index: Arc<RwLock<InvertedIndex>>,
     ) -> grafeo_common::utils::error::Result<()> {
+        // Outside the store's lock: what it reconciles below is a few rows.
+        index.write().shrink_to_fit();
         self.with_index_parts(Some(label), property, EVERY_GROUP, |inner| {
             let entry = TextEntry::new(label, property, index);
             inner.reconcile_text(&entry)?;

@@ -1146,7 +1146,8 @@ impl fmt::Display for QueryError {
                         .saturating_sub(span.start)
                         .clamp(1, (width - pad).max(1))
                 };
-                write!(f, "{:pad$}{:^<carets$}", "", "")?;
+                // Not as a format width, which holds 65,535 at most
+                write!(f, "{}{}", " ".repeat(pad), "^".repeat(carets))?;
             }
         }
 
@@ -1397,6 +1398,23 @@ mod tests {
             caret_line(query, SourceSpan::new(30, 31, 1, end + 2)),
             " ".repeat(query.len())
         );
+    }
+
+    #[test]
+    fn a_caret_line_of_any_width_is_drawn() {
+        for column in [65_534, 65_535, 65_536, 65_537, 70_000] {
+            // A character of two bytes: the column counts characters.
+            let query = format!("é{})", "a".repeat(column - 2));
+            let at = u32::try_from(column).unwrap();
+            assert_eq!(
+                caret_line(&query, SourceSpan::new(column, column + 1, 1, at)),
+                format!("{}^", " ".repeat(column - 1))
+            );
+            assert_eq!(
+                caret_line(&query, SourceSpan::new(0, column + 1, 1, 1)),
+                "^".repeat(column)
+            );
+        }
     }
 
     #[test]

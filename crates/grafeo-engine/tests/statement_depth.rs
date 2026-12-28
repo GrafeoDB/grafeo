@@ -1511,6 +1511,40 @@ fn gremlin_traversals_nest_up_to_their_limits_and_no_deeper() {
             MAX_PLAN_DEPTH,
             MAX_PLAN_DEPTH / 2 - 8,
         ),
+        (
+            "steps in a union",
+            |size| format!("g.V().union(__{}, __.out('E'))", ".out('E')".repeat(size)),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "steps in a coalesce",
+            |size| {
+                format!(
+                    "g.V().coalesce(__{}, __.out('E'))",
+                    ".out('E')".repeat(size)
+                )
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "steps in an optional",
+            |size| format!("g.V().optional(__{})", ".out('E')".repeat(size)),
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
+        (
+            "steps in a branch of a choose",
+            |size| {
+                format!(
+                    "g.V().choose(__.out('E'), __{}, __.in('E'))",
+                    ".out('E')".repeat(size)
+                )
+            },
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 16,
+        ),
     ];
     assert_bounded(Language::Gremlin, &shapes);
 }

@@ -1784,6 +1784,19 @@ impl Inner {
     }
 }
 
+/// Reads the row of each id behind those `rows` holds already: a read that met a part on file goes
+/// on with the row that met it.
+fn read_rest<Id, Row>(
+    ids: &[Id],
+    rows: &mut Vec<Row>,
+    mut read: impl FnMut(&Id) -> std::result::Result<Row, Missing>,
+) -> std::result::Result<(), Missing> {
+    for id in &ids[rows.len()..] {
+        rows.push(read(id)?);
+    }
+    Ok(())
+}
+
 /// The reads at a view: existence from the rows' versions, values and
 /// labels from the columns and bitmaps and their update chains, lookups
 /// through a property index from its entries of every version, each one
@@ -1904,15 +1917,15 @@ impl GraphStore for RowGroupStore {
         }
         let read = Read::view(view);
         self.read_with(|inner| {
-            // Cleared inside `read_with` so a cold-part retry starts empty.
-            out.clear();
+            // Behind the rows it has read before it met a part on file.
+            let rest = &ids[out.len()..];
             // The key's id once for the batch: no node has a key the store has
             // no id for.
             let Some(key) = inner.keys.get_id(key.as_str()) else {
                 out.resize(ids.len(), None);
                 return Ok(());
             };
-            out.reserve(ids.len());
+            out.reserve(rest.len());
             // Cache the last group, its versions and target column across
             // consecutive ids in the same row group.
             let mut cached: Option<(
@@ -1925,8 +1938,8 @@ impl GraphStore for RowGroupStore {
             )> = None;
             // The chunk of the last row read in the target column, and where its dictionary walk
             // is: kept for the ids that follow in the same chunk.
-            let mut cursor = super::column::ColumnCursor::new(ids.len());
-            for id in ids {
+            let mut cursor = super::column::ColumnCursor::new(rest.len());
+            for id in rest {
                 grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
                 let (index, row) = locate(id.as_u64());
                 let entry = match cached {
@@ -1991,12 +2004,13 @@ impl GraphStore for RowGroupStore {
         }
         let read = Read::view(view);
         self.read_with(|inner| {
-            out.clear();
+            // Behind the rows it has read before it met a part on file.
+            let rest = &ids[out.len()..];
             let Some(key) = inner.keys.get_id(key.as_str()) else {
                 out.resize(ids.len(), None);
                 return Ok(());
             };
-            out.reserve(ids.len());
+            out.reserve(rest.len());
             let mut cached: Option<(
                 u64,
                 Option<(
@@ -2005,7 +2019,7 @@ impl GraphStore for RowGroupStore {
                     Option<&super::column::Column>,
                 )>,
             )> = None;
-            for id in ids {
+            for id in rest {
                 grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
                 let (index, row) = locate(id.as_u64());
                 let entry = match cached {
@@ -2051,11 +2065,11 @@ impl GraphStore for RowGroupStore {
         view: ReadView,
     ) -> Result<Vec<FxHashMap<PropertyKey, Value>>> {
         let read = Read::view(view);
+        let mut rows = Vec::with_capacity(ids.len());
         self.read_with(|inner| {
-            ids.iter()
-                .map(|id| inner.node_values_at(*id, None, read))
-                .collect()
-        })
+            read_rest(ids, &mut rows, |id| inner.node_values_at(*id, None, read))
+        })?;
+        Ok(rows)
     }
 
     fn node_properties_selective_batch(
@@ -2065,11 +2079,13 @@ impl GraphStore for RowGroupStore {
         view: ReadView,
     ) -> Result<Vec<FxHashMap<PropertyKey, Value>>> {
         let read = Read::view(view);
+        let mut rows = Vec::with_capacity(ids.len());
         self.read_with(|inner| {
-            ids.iter()
-                .map(|id| inner.node_values_at(*id, Some(keys), read))
-                .collect()
-        })
+            read_rest(ids, &mut rows, |id| {
+                inner.node_values_at(*id, Some(keys), read)
+            })
+        })?;
+        Ok(rows)
     }
 
     fn edge_properties_selective_batch(
@@ -2079,11 +2095,11 @@ impl GraphStore for RowGroupStore {
         view: ReadView,
     ) -> Result<Vec<FxHashMap<PropertyKey, Value>>> {
         let read = Read::view(view);
+        let mut rows = Vec::with_capacity(ids.len());
         self.read_with(|inner| {
-            ids.iter()
-                .map(|id| inner.edge_values_at(*id, keys, read))
-                .collect()
-        })
+            read_rest(ids, &mut rows, |id| inner.edge_values_at(*id, keys, read))
+        })?;
+        Ok(rows)
     }
 
     fn edges(

@@ -2119,7 +2119,9 @@ impl RowGroupStore {
     /// file stops with its [`Missing`] before it returns anything, and runs
     /// again once that part is loaded. So `read` changes nothing outside
     /// itself, or puts it back as it was when it starts (a paged scan
-    /// truncates its page, `node_ids_after`).
+    /// truncates its page, `node_ids_after`), or keeps the rows it has
+    /// finished and goes on behind them (a batch read, `read_rest`): a
+    /// finished row stays right, since the view it was read at is fixed.
     ///
     /// # Errors
     ///

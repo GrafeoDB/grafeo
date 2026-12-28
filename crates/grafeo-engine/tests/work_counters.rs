@@ -141,6 +141,37 @@ fn a_scan_counts_what_it_reads_from_the_store() {
     );
 }
 
+/// The first read after an open loads the chunks of a text column one by one, and reads each row
+/// once: a batch whose rows lie in several chunks goes on where it stopped to load one, so only
+/// the row that met the chunk counts twice. Texts of 45,000 bytes, distinct, fill six chunks of
+/// at most 1 MiB.
+#[cfg(all(grafeo_work_counters, feature = "grafeo-file"))]
+#[test]
+fn the_first_read_of_a_reopened_file_reads_each_row_once() {
+    use grafeo_common::work::Work;
+    const ROWS: u64 = 120;
+    const CHUNKS: u64 = 6;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("texts.grafeo");
+    let db = GrafeoDB::open(&path).unwrap();
+    for i in 0..ROWS {
+        let text = format!("{i} {}", "Pied Piper ".repeat(4_090));
+        db.create_node_with_props(&["N"], [("text", Value::from(text.as_str()))])
+            .unwrap();
+    }
+    db.close().unwrap();
+    drop(db);
+    let db = GrafeoDB::open(&path).unwrap();
+    let query = "MATCH (n:N) RETURN count(n.text)";
+    let first = work_of(&db, query).get(Work::ColumnRead);
+    let second = work_of(&db, query).get(Work::ColumnRead);
+    assert_eq!(second, ROWS, "with every chunk in memory");
+    assert!(
+        first > ROWS && first <= ROWS + CHUNKS,
+        "{first} values read for {ROWS} rows in {CHUNKS} chunks"
+    );
+}
+
 /// Every visibility test counts, whichever path makes it, and a scan tests a word of rows at a
 /// time. Five `:P` nodes and three `:Q` nodes, written by one statement, so their word reads alike:
 /// - a label scan returning `id(n)` tests the word once and reads no column;

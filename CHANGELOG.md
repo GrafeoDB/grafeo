@@ -168,6 +168,7 @@ Performance release: range filters on number properties run faster, and Cypher r
 - **`DROP CONSTRAINT` removes the whole rule after several types changed in one transaction**: each type after the first held the rule of its `UNIQUE`, `NODE KEY` or `NOT NULL` constraint three times, so writes were still refused once it was dropped. Dropping it in a file that holds such copies removes them all; where an earlier version dropped it already, create it again and drop it.
 - **A datetime past the last one is refused** (`294247-01-10T04:00:54.775807Z`): Python's `grafeo.ZonedDateTime("300000-01-01T00:00:00Z")` and a CSV file with typed columns stored one as another instant, here the year -284555. In SPARQL such an `xsd:dateTime` keeps its text and has no value, so a `DELETE` with a `FILTER` for earlier dates no longer removes it.
 - **A GQL sort in a `WITH` right before the `RETURN` spills to disk**: `WITH n.name AS name ORDER BY name RETURN upper(name)` over many rows failed at the query memory limit (`GRAFEO-S001`) with a spill path set, where the same sort in a `RETURN` spilled. With a grouping or `DISTINCT` in the same `WITH`, or a `WHERE`, `MATCH` or `NEXT` after it, it still fails there.
+- **An `ORDER BY` with a `LIMIT` fails less often at a query memory limit**: with a spill path set, one whose rows outgrew the limit went on sorting on disk but kept the memory of its rows, so at some sizes it still failed with `GRAFEO-S001`. A few sizes still do.
 
 ### Contributors
 

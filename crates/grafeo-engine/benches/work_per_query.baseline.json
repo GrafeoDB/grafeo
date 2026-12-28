@@ -179,7 +179,7 @@
     },
     "changed pattern_join": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 983325,
+      "allocated_bytes": 983653,
       "allocations": 2975,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -199,7 +199,7 @@
     },
     "changed pattern_join_sql": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 913848,
+      "allocated_bytes": 914176,
       "allocations": 2997,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -347,7 +347,7 @@
       "visibility_tests": 364329
     },
     "changed scan_aggregate": {
-      "allocated_bytes": 2012431,
+      "allocated_bytes": 2012759,
       "allocations": 334,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -365,7 +365,7 @@
       "visibility_tests": 8036
     },
     "changed scan_aggregate_sql": {
-      "allocated_bytes": 1930457,
+      "allocated_bytes": 1930785,
       "allocations": 341,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -687,7 +687,7 @@
     },
     "loaded pattern_join": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 1264178,
+      "allocated_bytes": 1264506,
       "allocations": 5463,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -707,7 +707,7 @@
     },
     "loaded pattern_join_sql": {
       "adjacency_reads": 6000,
-      "allocated_bytes": 1100372,
+      "allocated_bytes": 1100700,
       "allocations": 4441,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -854,7 +854,7 @@
       "visibility_tests": 365575
     },
     "loaded scan_aggregate": {
-      "allocated_bytes": 2043407,
+      "allocated_bytes": 2043735,
       "allocations": 803,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -873,7 +873,7 @@
       "visibility_tests": 8036
     },
     "loaded scan_aggregate_sql": {
-      "allocated_bytes": 1961297,
+      "allocated_bytes": 1961625,
       "allocations": 772,
       "budget_checks": 4,
       "chunks_built": 2,
@@ -972,8 +972,8 @@
       "visibility_tests": 203126
     },
     "loaded scan_order_limit": {
-      "allocated_bytes": 16572041,
-      "allocations": 51845,
+      "allocated_bytes": 16572249,
+      "allocations": 51847,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300334,
@@ -1021,8 +1021,8 @@
       "visibility_tests": 80
     },
     "reopened cities": {
-      "allocated_bytes": 2318543,
-      "allocations": 10782,
+      "allocated_bytes": 2317751,
+      "allocations": 10781,
       "budget_checks": 6,
       "column_reads": 10000,
       "grant_growths": 6,
@@ -1034,7 +1034,7 @@
       "visibility_tests": 10157
     },
     "reopened city_counts": {
-      "allocated_bytes": 2188593,
+      "allocated_bytes": 2188594,
       "allocations": 11536,
       "budget_checks": 3,
       "chunks_built": 1,
@@ -1051,8 +1051,8 @@
     },
     "reopened expand_names": {
       "adjacency_reads": 1,
-      "allocated_bytes": 123556,
-      "allocations": 464,
+      "allocated_bytes": 123364,
+      "allocations": 463,
       "budget_checks": 1,
       "column_reads": 52,
       "grant_growths": 1,
@@ -1065,8 +1065,8 @@
       "visibility_tests": 104
     },
     "reopened names": {
-      "allocated_bytes": 2639116,
-      "allocations": 20276,
+      "allocated_bytes": 2639308,
+      "allocations": 20277,
       "budget_checks": 6,
       "column_reads": 10000,
       "grant_growths": 6,
@@ -1077,8 +1077,42 @@
       "string_clones": 10000,
       "visibility_tests": 10157
     },
+    "reopened newest_names": {
+      "allocated_bytes": 2853441,
+      "allocations": 20289,
+      "budget_checks": 3,
+      "chunks_built": 1,
+      "column_reads": 10010,
+      "columns_copied": 10,
+      "deadline_checks": 5,
+      "grant_growths": 3,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 10010,
+      "rows_built": 10,
+      "string_clones": 10,
+      "value_compares": 60641,
+      "visibility_tests": 10167
+    },
+    "reopened newest_names_page": {
+      "allocated_bytes": 2354423,
+      "allocations": 309,
+      "budget_checks": 5,
+      "chunks_built": 1,
+      "column_reads": 10010,
+      "columns_copied": 2048,
+      "deadline_checks": 7,
+      "grant_growths": 5,
+      "plan_cache_hits": 1,
+      "plans_built": 1,
+      "rowgroup_lookups": 10010,
+      "rows_built": 2048,
+      "string_clones": 10,
+      "value_compares": 9999,
+      "visibility_tests": 10167
+    },
     "reopened top_names": {
-      "allocated_bytes": 1976384,
+      "allocated_bytes": 1976385,
       "allocations": 20267,
       "budget_checks": 3,
       "chunks_built": 1,

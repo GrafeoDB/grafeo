@@ -22,14 +22,14 @@ use crate::query::optimizer::PlannerRule;
 use crate::query::plan::{AggregateOp, RangeFoldShape};
 use crate::query::plan::{
     BinaryOp, CountClauses, CountExpr, FilterOp, LimitOp, LogicalExpression, LogicalOperator,
-    LogicalPlan, SkipOp,
+    LogicalPlan, ProjectOp, SkipOp,
 };
 use crate::query::planner::PhysicalPlan;
 use grafeo_common::types::StatementLanguage;
 
 /// The kinds a recipe covers, by name: the set a test pins, so it grows only on purpose.
 #[cfg(test)]
-pub(crate) const COVERED: [&str; 10] = [
+pub(crate) const COVERED: [&str; 11] = [
     "Return",
     "Expand",
     "Filter",
@@ -37,6 +37,7 @@ pub(crate) const COVERED: [&str; 10] = [
     "Seek",
     "NodeScan",
     "Sort",
+    "Project",
     "Limit",
     "Skip",
     "Aggregate",
@@ -86,6 +87,9 @@ enum Step {
     /// An ORDER BY of properties and variables, over the step of its input's plan
     /// ([`sort_input`]: the RETURN's input when the sort adds its keys to that RETURN).
     Sort(Box<Step>),
+    /// The columns a sort reads, below it, where a LIMIT leaves the other items of a RETURN to
+    /// its own rows (see `optimizer::top_k_projection`): plain properties and variables.
+    Project(Box<Step>),
     /// A LIMIT over its input: over a sort, a top-k when the count takes one
     /// ([`takes_top_k`]).
     Limit(Box<Step>),
@@ -111,6 +115,7 @@ impl Step {
             Self::Seek => "Seek",
             Self::NodeScan => "NodeScan",
             Self::Sort(_) => "Sort",
+            Self::Project(_) => "Project",
             Self::Limit(_) => "Limit",
             Self::Skip(_) => "Skip",
             Self::Aggregate { .. } => "Aggregate",
@@ -126,6 +131,7 @@ impl Step {
         | Self::Filter { input, .. }
         | Self::Closing(input)
         | Self::Sort(input)
+        | Self::Project(input)
         | Self::Limit(input)
         | Self::Skip(input)
         | Self::Aggregate {
@@ -394,7 +400,12 @@ fn step_of(op: &LogicalOperator, inputs: RouteInputs) -> std::result::Result<Ste
             {
                 return uncovered("ReturnItems");
             }
-            Ok(Step::Sort(below(sort_input(sort))?))
+            Ok(Step::Sort(match sort_input(sort) {
+                LogicalOperator::Project(project) if projects_plainly(project) => {
+                    Box::new(Step::Project(below(&project.input)?))
+                }
+                input => below(input)?,
+            }))
         }
         LogicalOperator::Limit(limit) => Ok(Step::Limit(below(&limit.input)?)),
         LogicalOperator::Skip(skip) => Ok(Step::Skip(below(&skip.input)?)),
@@ -484,6 +495,16 @@ fn returns_plainly(ret: &crate::query::plan::ReturnOp) -> bool {
     !ret.items.is_empty()
         && !ret.distinct
         && ret.items.iter().all(|item| is_plain(&item.expression))
+}
+
+/// Whether `project` gives plain properties and variables, and nothing else.
+fn projects_plainly(project: &ProjectOp) -> bool {
+    !project.pass_through_input
+        && project.group_variables.is_empty()
+        && project
+            .projections
+            .iter()
+            .all(|item| is_plain(&item.expression))
 }
 
 /// Whether `filter` equates a property of the node its input scans, with no input of its
@@ -748,6 +769,12 @@ fn open_step(
                 return Ok(None);
             };
             planner.sort_over(sort, None, input_op, columns).map(Some)
+        }
+        (Step::Project(input), LogicalOperator::Project(project)) => {
+            let Some((input_op, columns)) = open(input, &project.input)? else {
+                return Ok(None);
+            };
+            planner.project_over(project, input_op, columns).map(Some)
         }
         (Step::Limit(input), LogicalOperator::Limit(limit)) => {
             let count = count_of(&limit.count, clauses.limit())?;

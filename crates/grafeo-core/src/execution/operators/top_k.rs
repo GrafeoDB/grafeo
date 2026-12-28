@@ -83,7 +83,7 @@ pub type SpillSort =
 
 /// Whether `error` refuses at the query memory limit or the memory limit (`GRAFEO-S001`), which
 /// a spilling sort answers by spilling.
-fn is_memory_refusal(error: &super::OperatorError) -> bool {
+pub(super) fn is_memory_refusal(error: &super::OperatorError) -> bool {
     use grafeo_common::utils::error::LimitBound;
     matches!(error, super::OperatorError::Wrapped(inner)
     if inner.limit_refusal().is_some_and(|refusal| {

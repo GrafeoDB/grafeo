@@ -978,6 +978,20 @@ mod counted {
             &[],
         ),
         query(
+            "newest_names",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.name AS name ORDER BY p.id DESC LIMIT 10",
+            &[],
+        ),
+        query(
+            "newest_names_page",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.name AS name ORDER BY p.id DESC SKIP 10 LIMIT 10",
+            &[],
+        ),
+        query(
             "city_counts",
             "people",
             Gql,

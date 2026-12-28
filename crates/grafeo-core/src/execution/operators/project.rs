@@ -465,6 +465,12 @@ impl ProjectOperator {
         self.finishes_sort
     }
 
+    /// The name of its input.
+    #[cfg(feature = "spill")]
+    pub(crate) fn child_name(&self) -> &'static str {
+        self.child.name()
+    }
+
     /// Its input, with `child` in its place.
     pub(crate) fn replace_child(&mut self, child: Box<dyn Operator>) -> Box<dyn Operator> {
         std::mem::replace(&mut self.child, child)

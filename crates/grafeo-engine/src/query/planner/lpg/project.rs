@@ -553,6 +553,16 @@ impl super::Planner {
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // A standalone WITH (`WITH [1, 2, 3] AS nums`) projects one empty row.
         let (input_op, input_columns) = self.plan_input(&project.input)?;
+        self.project_over(project, input_op, input_columns)
+    }
+
+    /// Plans `project` over its planned input, `input_op` with `input_columns`.
+    pub(super) fn project_over(
+        &self,
+        project: &crate::query::plan::ProjectOp,
+        input_op: Box<dyn Operator>,
+        input_columns: Vec<String>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // The `RETURN *` of a CALL body whose names the translation does not know.
         let star = matches!(project.projections.as_slice(),
             [item] if matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"))

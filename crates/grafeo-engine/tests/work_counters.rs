@@ -255,6 +255,22 @@ fn a_top_k_reads_the_deferred_items_for_its_rows_only() {
         deferred.describe(),
         every.describe()
     );
+    // A key that is not returned (#890), a SKIP and an item without a name: the ten ids and the
+    // texts of the kept rows, those the SKIP drops not among them
+    for query in [
+        "MATCH (m:C) RETURN m.content AS content ORDER BY m.id LIMIT 2",
+        "MATCH (m:C) RETURN m.content ORDER BY m.id LIMIT 2",
+        "MATCH (m:C) RETURN m.content AS content ORDER BY m.id SKIP 3 LIMIT 2",
+        "MATCH (m:C) RETURN m.id AS id, m.content AS content ORDER BY id SKIP 3 LIMIT 2",
+    ] {
+        let work = work_of(&db, query);
+        assert_eq!(
+            work.get(Work::ColumnRead),
+            10 + 2,
+            "`{query}`: {}",
+            work.describe()
+        );
+    }
 }
 
 /// A hop reads one adjacency list per source node.

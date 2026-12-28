@@ -1,0 +1,72 @@
+# ORDER BY a property that the RETURN does not give, with a LIMIT (#890): the values are read for the kept rows alone, which stay the same.
+# Reported by Threadwise in #890.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: ORDER BY a property that is not returned with a LIMIT
+  dataset: empty
+
+tests:
+
+  - name: order_by_a_property_not_returned_and_limit
+    setup:
+      - "UNWIND [['Mia', 3], ['Gus', 1], ['Alix', 2], ['Butch', 2]] AS row CREATE (:Note {text: row[0], at: row[1]})"
+    query: "MATCH (n:Note) RETURN n.text AS t ORDER BY n.at LIMIT 3"
+    expect:
+      ordered: true
+      rows:
+        - ["Gus"]
+        - ["Alix"]
+        - ["Butch"]
+
+  - name: order_by_a_property_not_returned_descending_and_limit
+    setup:
+      - "UNWIND [['Mia', 3], ['Gus', 1], ['Alix', 2], ['Butch', 2]] AS row CREATE (:Note {text: row[0], at: row[1]})"
+    query: "MATCH (n:Note) RETURN n.text AS t ORDER BY n.at DESC LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - ["Mia"]
+
+  - name: order_by_a_property_not_returned_without_an_alias
+    setup:
+      - "UNWIND [['Mia', 3], ['Gus', 1], ['Alix', 2], ['Butch', 2]] AS row CREATE (:Note {text: row[0], at: row[1]})"
+    query: "MATCH (n:Note) RETURN n.text ORDER BY n.at DESC, n.text LIMIT 3"
+    expect:
+      ordered: true
+      rows:
+        - ["Mia"]
+        - ["Alix"]
+        - ["Butch"]
+
+  - name: order_by_a_property_not_returned_skip_and_limit
+    setup:
+      - "UNWIND [['Mia', 3], ['Gus', 1], ['Alix', 2], ['Butch', 2]] AS row CREATE (:Note {text: row[0], at: row[1]})"
+    query: "MATCH (n:Note) RETURN n.text AS t ORDER BY n.at DESC, n.text SKIP 1 LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - ["Alix"]
+        - ["Butch"]
+
+  - name: set_before_order_by_a_property_not_returned
+    setup:
+      - "UNWIND [['Mia', 3], ['Gus', 1], ['Alix', 2], ['Butch', 2]] AS row CREATE (:Note {text: row[0], at: row[1]})"
+    query: "MATCH (n:Note) SET n.at = 0 - n.at RETURN n.text AS t ORDER BY n.at LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - ["Mia"]
+
+  - name: delete_the_first_by_a_property_not_returned
+    setup:
+      - "UNWIND [['Mia', 3], ['Gus', 1], ['Alix', 2], ['Butch', 2]] AS row CREATE (:Note {text: row[0], at: row[1]})"
+      - "MATCH (n:Note) WITH n ORDER BY n.at DESC LIMIT 1 DETACH DELETE n"
+    query: "MATCH (n:Note) RETURN n.text AS t ORDER BY n.at DESC, n.text LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - ["Alix"]
+        - ["Butch"]

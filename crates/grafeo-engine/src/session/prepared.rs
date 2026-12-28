@@ -381,6 +381,8 @@ mod tests {
             "MATCH (n:Person {id: $personId})-[k:KNOWS]-(friend:Person) RETURN friend.id AS friendId, k.creationDate AS since ORDER BY since DESC, friendId ASC",
             "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId, m.creationDate AS created ORDER BY created DESC, messageId ASC LIMIT 10",
             "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId ORDER BY m.creationDate DESC",
+            "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId ORDER BY m.creationDate DESC LIMIT 10",
+            "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId, m.content AS content, m.creationDate AS created ORDER BY created DESC SKIP 1 LIMIT 10",
             "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId SKIP 1 LIMIT 2",
             "MATCH (p:Person {id: $personId}) RETURN count(p) AS n",
         ] {
@@ -409,6 +411,27 @@ mod tests {
             (
                 "MATCH (n:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id + $personId AS x ORDER BY m.creationDate",
                 "ReturnItems",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) WITH n.id AS id RETURN id",
+                "Project",
+            ),
+            // Below a sort too, a projection that computes, adds to its input or writes has none.
+            (
+                "MATCH (n:Person) WITH n, n.id + $personId AS at ORDER BY at LIMIT 3 RETURN n.id AS id",
+                "Project",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) LET at = n.id ORDER BY at LIMIT 3 RETURN at AS id",
+                "Project",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) WITH DISTINCT n.id AS at ORDER BY at LIMIT 3 RETURN at AS id",
+                "Distinct",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) SET n.seen = 1 WITH n.id AS at ORDER BY at LIMIT 3 RETURN at AS id",
+                "Other",
             ),
             (
                 "MATCH (n:Person) WHERE n.id > $personId RETURN count(*) AS c",
@@ -457,6 +480,7 @@ mod tests {
             "MATCH (n:Person {id: $personId})-[:LIVES_IN]->(c:City) RETURN n.firstName AS firstName, c.id AS cityId",
             "MATCH (n:Person)-[:LIVES_IN]->(c:City) RETURN c.id AS cityId",
             "MATCH (n:Person)-[:LIVES_IN]->(c:City) RETURN c.id AS cityId ORDER BY cityId SKIP 1 LIMIT 2",
+            "MATCH (n:Person)-[:LIVES_IN]->(c:City) RETURN c.id AS cityId ORDER BY c.name LIMIT 2",
             "MATCH (n:Person {id: $personId})-[:KNOWS]-(f:Person) RETURN count(f) AS friends",
             "MATCH (a:Person {id: $personId})-[:KNOWS]-(b:Person)-[:KNOWS]-(c:Person)-[:KNOWS]-(a) WHERE b.id < c.id RETURN count(*) AS triangles",
         ]

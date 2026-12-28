@@ -17,6 +17,8 @@
 //! literals) and reports the bytes per triple the same two ways. CI checks that build; write the
 //! baseline with `--features triple-store`, since a build without it skips the RDF counts.
 //!
+//! 1,000 named graphs of two nodes and an edge are measured the same two ways, in bytes per graph.
+//!
 //! File size and whole-database RAM (#709): built with `wal` (and `triple-store`, `vector-index`,
 //! `text-index`), the bench also opens a file-backed database for LPG (many edge types), RDF, and a
 //! 4,000 by 384 vector workload (once without indexes, once with a vector and a text index). For
@@ -26,13 +28,13 @@
 //! and after a close; the bytes the last checkpoint wrote, reused and moved; the peak heap held
 //! during a full backup (LPG and vector); and, for the indexes, the peak held during a vector and a
 //! text index rebuild against their steady bytes. The run also prints the section-7 acceptance
-//! ratios to the `save()` copy, which `--check-acceptance` turns into failures (not wired into CI
-//! until the 0.6.5 storage patches land).
+//! ratios to the `save()` copy, which `--check-acceptance` turns into failures.
 //!
 //! ```bash
 //! FEATURES="--no-default-features --features wal,mmap,regex,triple-store,vector-index,text-index"
 //! cargo bench -p grafeo-engine $FEATURES --bench memory_per_entity                      # the table
 //! cargo bench -p grafeo-engine $FEATURES --bench memory_per_entity -- --check           # fail on a rise
+//! cargo bench -p grafeo-engine $FEATURES --bench memory_per_entity -- --check-acceptance # fail over a size limit
 //! cargo bench -p grafeo-engine $FEATURES --bench memory_per_entity -- --update-baseline # write baseline
 //! ```
 //!
@@ -77,6 +79,8 @@ const TRIPLES: usize = 100_000;
 /// The predicates of each RDF subject: 20,000 subjects in all.
 #[cfg(feature = "triple-store")]
 const PREDICATES: usize = 5;
+/// The named graphs, each of two nodes and an edge.
+const SMALL_GRAPHS: usize = 1_000;
 /// How far a count may move from the baseline, up or down, before `--check` fails, in percent.
 const MAX_CHANGE_PERCENT: f64 = 5.0;
 /// A change this small (in bytes per entity) never fails: rounding, not memory.
@@ -241,6 +245,36 @@ fn run() -> [Measure; 4] {
     let with_edges = measure(&db);
     drop(nodes);
     [empty, with_nodes, with_properties, with_edges]
+}
+
+/// Many small graphs in one database, in bytes per graph: what each graph and each table of it
+/// takes before it holds much.
+fn small_graph_counts() -> [(&'static str, f64); 2] {
+    let db = GrafeoDB::new_in_memory();
+    let fill = |graph: usize| {
+        let name = format!("graph{graph}");
+        db.create_graph(&name).expect("create a graph");
+        db.set_current_graph(Some(&name)).expect("use the graph");
+        let [mia, butch] = [1, 2].map(|k| {
+            let node = db.create_node(&["Person"]).expect("create a node");
+            db.set_node_property(node, "k", Value::Int64(k))
+                .expect("set a property");
+            node
+        });
+        db.create_edge(mia, butch, "KNOWS").expect("create an edge");
+    };
+    fill(0);
+    let one = measure(&db);
+    (1..=SMALL_GRAPHS).for_each(fill);
+    let many = measure(&db);
+    let reported = many.usage.total_bytes.saturating_sub(one.usage.total_bytes);
+    [
+        (
+            "allocated per small graph",
+            per(many.held.saturating_sub(one.held), SMALL_GRAPHS),
+        ),
+        ("reported per small graph", per(reported, SMALL_GRAPHS)),
+    ]
 }
 
 /// The RDF workload as N-Triples: each subject links to three others and holds two integers.
@@ -417,6 +451,15 @@ mod file_regression {
         }
     }
 
+    /// The bytes the last checkpoint wrote, 0 before the first.
+    fn last_written(db: &GrafeoDB) -> usize {
+        db.file_manager()
+            .and_then(|fm| fm.last_checkpoint_stats())
+            .map_or(0, |stats| {
+                usize::try_from(stats.bytes_written).unwrap_or(usize::MAX)
+            })
+    }
+
     /// Reads every node and edge back, to fault the data a reopen loads lazily: the nodes, and the
     /// edges with their adjacency and 3,000 types, which are the heart of #709's regrowth.
     fn read_graph(db: &GrafeoDB) {
@@ -544,7 +587,7 @@ mod file_regression {
             "lpg file after first checkpoint".to_string(),
             mb(file_len(&path)),
         ));
-        let mut high = 0usize;
+        let (mut high, mut most_written) = (0usize, 0usize);
         for step in 0..SERIES_STEPS {
             for n in 0..SERIES_NEW_NODES {
                 let id = db.create_node(&["Person"]).expect("create a node");
@@ -560,8 +603,13 @@ mod file_regression {
             spread_set(&db, &ids, "score", step);
             db.wal_checkpoint().expect("a series checkpoint");
             high = high.max(file_len(&path));
+            most_written = most_written.max(last_written(&db));
         }
         out.push(("lpg file high in series".to_string(), mb(high)));
+        out.push((
+            "lpg file most written in series".to_string(),
+            mb(most_written),
+        ));
         out.push(("lpg file after series".to_string(), mb(file_len(&path))));
         push_last_checkpoint("lpg", &db, &mut out);
         backup_peak("lpg", &db, &dir, &mut out);
@@ -669,7 +717,7 @@ mod file_regression {
             format!("{prefix} file after first checkpoint"),
             mb(file_len(&path)),
         ));
-        let mut high = 0usize;
+        let (mut high, mut most_written) = (0usize, 0usize);
         for step in 0..SERIES_STEPS {
             for n in 0..SERIES_NEW_NODES {
                 let i = VEC_NODES + step * SERIES_NEW_NODES + n;
@@ -685,8 +733,13 @@ mod file_regression {
             spread_set(&db, &ids, "tag", step);
             db.wal_checkpoint().expect("a series checkpoint");
             high = high.max(file_len(&path));
+            most_written = most_written.max(last_written(&db));
         }
         out.push((format!("{prefix} file high in series"), mb(high)));
+        out.push((
+            format!("{prefix} file most written in series"),
+            mb(most_written),
+        ));
         out.push((format!("{prefix} file after series"), mb(file_len(&path))));
         push_last_checkpoint(prefix, &db, &mut out);
         backup_peak(prefix, &db, &dir, &mut out);
@@ -767,7 +820,7 @@ mod file_regression {
             "rdf file after first checkpoint".to_string(),
             mb(file_len(&path)),
         ));
-        let mut high = 0usize;
+        let (mut high, mut most_written) = (0usize, 0usize);
         for step in 0..SERIES_STEPS {
             db.load_rdf_text(
                 &rdf_step_text(step),
@@ -777,8 +830,13 @@ mod file_regression {
             .expect("load a step");
             db.wal_checkpoint().expect("a series checkpoint");
             high = high.max(file_len(&path));
+            most_written = most_written.max(last_written(&db));
         }
         out.push(("rdf file high in series".to_string(), mb(high)));
+        out.push((
+            "rdf file most written in series".to_string(),
+            mb(most_written),
+        ));
         out.push(("rdf file after series".to_string(), mb(file_len(&path))));
         push_last_checkpoint("rdf", &db, &mut out);
         finish(
@@ -890,6 +948,8 @@ fn unit(name: &str) -> &'static str {
         || name.contains("peak")
     {
         "MB"
+    } else if name.contains("graph") {
+        "B/graph"
     } else if name.contains("triple") || name.contains("term") {
         "B/triple"
     } else if name.contains("property") || name.contains("properties") {
@@ -1078,9 +1138,8 @@ fn table(counts: &BTreeMap<String, f64>, baseline: Option<&BTreeMap<String, f64>
     out
 }
 
-/// The section-7 acceptance limits for #709, each a ratio to the model's `save()` copy: targets the
-/// 0.6.5 storage patches must reach. The baseline holds today's pre-patch values, so these are
-/// reported and only fail the run under `--check-acceptance`, never the 5% gate.
+/// The section-7 acceptance limits for #709, each a ratio to the model's `save()` copy: always
+/// reported, and they fail the run under `--check-acceptance`, never the 5% gate.
 #[cfg(feature = "wal")]
 fn acceptance(counts: &BTreeMap<String, f64>) -> Vec<(String, bool, String)> {
     let get = |name: &str| counts.get(name).copied();
@@ -1113,12 +1172,15 @@ fn acceptance(counts: &BTreeMap<String, f64>) -> Vec<(String, bool, String)> {
             get(&format!("{prefix} file after close")),
             copy * 1.35,
         );
-        // The copy, plus the bytes the last checkpoint wrote, plus a quarter of the copy; the 4,000
-        // vector case without indexes is held to 1.35 times the copy instead.
+        // The copy, plus a quarter of it, plus the most one checkpoint of the series wrote: a
+        // checkpoint writes beside the image before it, so the file has to hold both at the step
+        // that writes most, which need not be the last. That figure is a row of the baseline, so a
+        // step that writes more fails there instead of raising its own limit. The 4,000 vector case
+        // without indexes is held to 1.35 times the copy instead.
         let limit = if prefix == "vector" {
             copy * 1.35
         } else {
-            get(&format!("{prefix} last checkpoint written"))
+            get(&format!("{prefix} file most written in series"))
                 .map_or(copy * 1.35, |written| copy * 1.25 + written)
         };
         check(
@@ -1149,6 +1211,7 @@ fn main() {
     )]
     let mut counts: BTreeMap<String, f64> = counts(&run())
         .into_iter()
+        .chain(small_graph_counts())
         .map(|(name, value)| (name.to_string(), value))
         .collect();
     #[cfg(feature = "triple-store")]
@@ -1206,11 +1269,11 @@ fn main() {
         }
     }
     #[cfg(feature = "wal")]
-    {
+    let within_limits = {
         let lines = acceptance(&counts);
         if !lines.is_empty() {
-            let header = "Acceptance for #709 (ratios to the save() copy; targets the storage \
-                          patches must reach, not the 5% gate):";
+            let header = "Acceptance for #709 (limits as ratios to the save() copy, beside the \
+                          5% gate):";
             println!("\n{header}");
             for (name, pass, detail) in &lines {
                 println!(
@@ -1234,15 +1297,9 @@ fn main() {
                     eprintln!("could not write the step summary {summary}: {error}");
                 }
             }
-            if check_acceptance && lines.iter().any(|(_, pass, _)| !pass) {
-                eprintln!(
-                    "An acceptance limit is not met. Expected until the 0.6.5 storage patches \
-                     land; this flag is not wired into CI yet."
-                );
-                std::process::exit(3);
-            }
         }
-    }
+        lines.iter().all(|(_, pass, _)| *pass)
+    };
     // The full counts go to the table and `--out`; the baseline and the check see only the gated
     // ones, so a non-deterministic row is reported without flaking CI.
     let gated: BTreeMap<String, f64> = counts
@@ -1283,5 +1340,10 @@ fn main() {
             std::process::exit(1);
         }
         println!("No count moved more than {MAX_CHANGE_PERCENT}% from the baseline.");
+    }
+    #[cfg(feature = "wal")]
+    if check_acceptance && !within_limits {
+        eprintln!("A file is larger than its acceptance limit: see the [FAIL] lines above.");
+        std::process::exit(3);
     }
 }

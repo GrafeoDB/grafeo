@@ -487,8 +487,9 @@ in the window tells apart:
 A reader rebuilds the versions from them, so a reader at any epoch from H to
 E reads what it read before the checkpoint. A checkpoint writes only what
 changed since the image it follows: a row group without changes keeps that
-image's chunks, and one whose rows did not change gets new chunks for its
-changed columns only, within that image's chunk ranges.
+image's chunks. In a changed one the rows around those created or deleted get
+new chunks, and elsewhere only the changed columns do, within that image's
+chunk ranges.
 
 **Streams (version 5).** Each graph has three
 streams, which an open reads in place of its data chunks: counts (stream 1),
@@ -1068,17 +1069,25 @@ are in the WAL after the checkpoint LSN.
 
 **Incremental checkpoints:** a write marks what it changes in its row group as
 it takes effect (at its commit, or at once for a write outside a transaction):
-rows created or deleted, the property keys and labels it changed (per vector
-of 2,048 rows), the nodes' outgoing and incoming adjacency. The snapshot takes
-the marks, and per file row group of the `LPG_STORE` section the checkpoint:
+the runs of 64 rows in which rows were created or deleted, the property keys and
+labels it changed (each per vector of 2,048 rows), the nodes' outgoing and
+incoming adjacency. A key or label changed in a row of a marked run needs no
+mark of its own. The snapshot takes the marks, and per file row group of the
+`LPG_STORE` section the checkpoint:
 
 - reuses every chunk of a row group without marks, its row count from the
   active image's metadata;
-- for a row group whose rows did not change (and with no history kept), writes
-  the changed columns again within the chunk boundaries of the active image,
-  the chunks of the vectors that changed, and the adjacency of a direction
-  that changed, reusing every other chunk;
-- writes any other row group anew.
+- takes a changed row group (with no history kept) a cut at a time. A cut is
+  the chunks of one run of rows, one per column; its territory runs from its
+  first row to the next cut's, the first one's from the start of the row group
+  and the last one's to its end. A territory with a row of a marked run is cut
+  anew from its rows, with all columns; new cuts take in a cut beside them that
+  fits with them in one, so a row group holds at most about twice the cuts its
+  rows need. Of every other cut the
+  chunks of the changed columns are written again over the same rows, those of
+  the vectors that changed, and the others are reused;
+- writes the adjacency of a direction that changed again for the row group;
+- writes a changed row group with history anew.
 
 The sections encoded in step 1 reuse every chunk the active image holds with
 the same description and bytes, so a catalog that did not change is not

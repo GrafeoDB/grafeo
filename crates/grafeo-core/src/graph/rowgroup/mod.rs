@@ -327,10 +327,10 @@ fn group_in<G: Indexed>(groups: &BTreeMap<u64, G>, index: u64) -> Option<&G> {
     Some(group)
 }
 
-/// The heap bytes of a row group's entry in its table: its index and its
-/// struct.
+/// The heap bytes of a row group's entry in its table: its index, its struct
+/// and the marks of its rows, counted whether it has any or not.
 const fn table_entry_bytes<G>() -> usize {
-    std::mem::size_of::<u64>() + std::mem::size_of::<G>()
+    std::mem::size_of::<u64>() + std::mem::size_of::<G>() + checkpoint::ROW_MARKS_BYTES
 }
 
 /// The heap bytes of the map of a node row group's label bitmaps, without

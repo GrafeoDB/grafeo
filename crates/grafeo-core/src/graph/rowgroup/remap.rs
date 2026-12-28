@@ -203,7 +203,7 @@ impl Inner {
                 continue;
             }
             group.whole = None;
-            let rows = group.marks.rows;
+            let rows = !group.marks.rows.is_empty();
             let versions = take(true, index, PartKind::Versions);
             group
                 .versions
@@ -255,7 +255,7 @@ impl Inner {
                 continue;
             }
             group.whole = None;
-            let rows = group.marks.rows;
+            let rows = !group.marks.rows.is_empty();
             let versions = take(false, index, PartKind::Versions);
             group
                 .versions

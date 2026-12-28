@@ -448,6 +448,7 @@ mod review_threads;
 mod rollback_claims;
 mod rolled_back_graphs;
 mod rosetta_quick;
+mod row_group_cuts;
 mod row_order;
 mod rows_scanned;
 mod rules_against_open_writers;

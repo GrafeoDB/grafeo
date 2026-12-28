@@ -56,11 +56,12 @@
 //!
 //! A checkpoint writes only what changed since the image it follows (H3,
 //! #430; see `checkpoint`): a file row group without changes is the chunks
-//! of that image, reused as they are, and one whose rows did not change
-//! gets new chunks for its changed columns alone, within the chunk
+//! of that image, reused as they are. Of a changed one the rows around those
+//! that came or went are cut anew, and elsewhere only the chunks of the
+//! changed columns whose rows changed are written, within the chunk
 //! boundaries of that image (every column of a range still holds the same
-//! rows, though a fresh cut might have put the boundaries elsewhere), and
-//! of those only the chunks whose rows changed. The values of each file row
+//! rows, though a fresh cut might have put the boundaries elsewhere). The
+//! values of each file row
 //! group are gathered under the store's read lock, then encoded and written
 //! once the lock is released.
 //!
@@ -137,6 +138,9 @@ pub(super) const COLUMN_EDGE_TYPE: u32 = 3;
 /// versions, and (nodes only) the label sets label writes replaced.
 const HISTORY_VERSIONS: u32 = 0;
 const HISTORY_LABELS: u32 = 1;
+
+/// The nonce and the tag an encrypted chunk is stored with.
+const ENCRYPTION_BYTES: usize = 12 + 16;
 
 /// An upper bound of an adjacency chunk's bytes: its header and bases, at
 /// most three bytes per row of degree and twenty per entry.
@@ -999,43 +1003,45 @@ impl Inner {
         caps: ChunkCaps,
         adjacency: WrittenAdjacency,
     ) -> std::result::Result<(Gathered, u32), ReadError> {
-        let group_start = file_group * u64::from(caps.max_rows);
+        let max_rows = u64::from(caps.max_rows);
+        let group_start = file_group * max_rows;
         let rows = u32::try_from(written.len()).expect("rows of one group");
         if let Some((reusable, indices, count)) =
             reusable.and_then(|reusable| reusable.group(node_table, file_group))
         {
             let chunks = &reusable.previous.chunks;
             let anew = reusable.history_anew;
-            match decide(marks, anew, window, chunks, indices, count, written.len()) {
+            let marked = marks.is_some_and(|marks| {
+                let (first, last) = (locate(group_start), locate(group_start + max_rows - 1));
+                first.0 == last.0 && marks.rows.touches(first.1..last.1 + 1)
+            });
+            let same_count = count == written.len() || marked;
+            match decide(marks, anew, window, chunks, indices, same_count) {
                 Decision::Reuse => {
                     let count = u32::try_from(count).expect("rows of one group");
                     return Ok((Gathered::Reuse(indices.to_vec()), count));
                 }
-                Decision::Columns(marks) => {
-                    let parts = if node_table {
-                        self.gather_node_columns(
-                            graph,
-                            chunks,
-                            indices,
+                Decision::Cuts(marks) => {
+                    if let Some(held) = Held::of(node_table, reusable.previous, indices, marks) {
+                        let mut parts = self
+                            .gather_cuts(graph, &held, marks, written, file_group, window, caps)?;
+                        self.gather_adjacency(
+                            &held,
                             marks,
                             written,
                             group_start,
                             window,
-                            caps,
                             adjacency,
-                        )?
-                    } else {
-                        self.gather_edge_columns(graph, chunks, indices, marks, written, caps)?
-                    };
-                    if let Some(parts) = parts {
+                            &mut parts,
+                        )?;
                         return Ok((Gathered::Parts(parts), rows));
                     }
                 }
                 Decision::Write => {}
             }
         }
-        let gathered = if node_table {
-            Gathered::Nodes(self.gather_node_rows(
+        let gathered = Gathered::Rows(if node_table {
+            TableRows::Nodes(self.gather_node_rows(
                 graph,
                 written,
                 group_start,
@@ -1043,158 +1049,275 @@ impl Inner {
                 adjacency,
             )?)
         } else {
-            Gathered::Edges(self.gather_edge_rows(graph, written, window)?)
-        };
+            TableRows::Edges(self.gather_edge_rows(graph, written, window)?)
+        });
         Ok((gathered, rows))
     }
 
-    /// The marked columns of a node file row group whose rows did not change
-    /// since the followed image, within that image's chunk boundaries, with
-    /// its other chunks reused, and its adjacency gathered again in a
-    /// direction that changed; within a chunk, the column's chunk is
-    /// gathered again only when the marks name a vector of its rows. `None`
-    /// when the image's chunks of the group are not what this writer writes
-    /// or a column's new values pass the byte cap: the group is then written
-    /// whole.
+    /// What a changed file row group is written from, a cut of the followed
+    /// image at a time (see the `checkpoint` module): of a cut in whose
+    /// territory no row came or went the chunks of the marked columns over the
+    /// same rows, and its others reused; every run of other cuts anew, from
+    /// the rows of their territories.
     #[expect(
         clippy::too_many_arguments,
         reason = "the row group, its marks and what the followed image holds of it"
     )]
-    fn gather_node_columns(
+    fn gather_cuts(
         &self,
         graph: &GraphPlan<'_>,
-        chunks: &[ChunkMeta],
-        indices: &[usize],
+        held: &Held<'_>,
+        marks: &Marks,
+        written: &[(u64, u64)],
+        file_group: u64,
+        window: Window,
+        caps: ChunkCaps,
+    ) -> std::result::Result<Vec<Part>, ReadError> {
+        let group_start = file_group * u64::from(caps.max_rows);
+        let group_end = group_start + u64::from(caps.max_rows);
+        let count = held.cuts.len();
+        // The rows of each cut's territory, and its chunks unless it is cut anew.
+        let mut territories: Vec<&[(u64, u64)]> = Vec::with_capacity(count);
+        let mut kept: Vec<Option<Vec<Part>>> = Vec::with_capacity(count);
+        let mut rest = written;
+        for (at, &(start, length)) in held.cuts.iter().enumerate() {
+            let from = if at == 0 { group_start } else { start };
+            let to = held.cuts.get(at + 1).map_or(group_end, |next| next.0);
+            let (rows, after) = rest.split_at(rest.partition_point(|(id, _)| *id < to));
+            rest = after;
+            let end = start + u64::from(length);
+            // Marked rows aside, a row outside the cut has no chunk to stay in.
+            let inside = rows.first().is_some_and(|first| first.0 >= start)
+                && rows.last().is_some_and(|last| last.0 < end);
+            let first = locate(from).1;
+            let last = locate(to - 1).1;
+            let own = if inside && !marks.rows.touches(first..last + 1) {
+                self.gather_kept(graph, held, marks, rows, (start, length), caps)?
+            } else {
+                None
+            };
+            #[cfg(debug_assertions)]
+            let own = own.map(|mut parts| {
+                if !marks.rows.is_empty()
+                    && let Some(Part::Reuse(index)) = parts.first()
+                {
+                    let offsets = rows.iter().map(|(id, _)| offset_in(*id, start));
+                    parts.insert(0, Part::Holds(*index, offsets.collect()));
+                }
+                parts
+            });
+            kept.push(own);
+            territories.push(rows);
+        }
+        // The rows of the cuts written anew, and of the kept ones beside them
+        // that were read to see whether they fit in one with them.
+        let mut gathered: Vec<Option<TableRows>> = (0..count).map(|_| None).collect();
+        let gather = |gathered: &mut Vec<Option<TableRows>>, at: usize| {
+            if gathered[at].is_none() {
+                gathered[at] = Some(self.gather_rows(graph, held, territories[at], window)?);
+            }
+            Ok::<_, ReadError>(())
+        };
+        let mut at = 0;
+        while at < count {
+            if kept[at].is_some() {
+                at += 1;
+                continue;
+            }
+            // The run of cuts written anew around `at`, one longer each time.
+            loop {
+                let from = kept[..at]
+                    .iter()
+                    .rposition(Option::is_some)
+                    .map_or(0, |before| before + 1);
+                let to = kept[at..]
+                    .iter()
+                    .position(Option::is_some)
+                    .map_or(count, |after| at + after);
+                for cut in from..to {
+                    gather(&mut gathered, cut)?;
+                }
+                let before = from.checked_sub(1);
+                let after = (to < count).then_some(to);
+                let mut takes = None;
+                let edges =
+                    if let Some(edges) = edge_cuts(gathered[from..to].iter().flatten(), caps) {
+                        Some(edges)
+                    } else if let (Some(before), Some(after)) = (before, after)
+                        && !held.pass_together(before, after, caps)
+                    {
+                        // No row is left between two kept cuts: they are neighbours.
+                        gather(&mut gathered, before)?;
+                        takes = Some(before);
+                        edge_cuts(gathered[before].iter(), caps)
+                    } else {
+                        None
+                    };
+                let Some((mut first, mut last)) = edges else {
+                    at = to;
+                    break;
+                };
+                // As many neighbours of one side as fit, before the run is
+                // measured again: a measure for each took cuts times rows.
+                let mut joined = false;
+                for (mut next, size, step) in [
+                    (before.filter(|_| takes.is_none()), &mut first, -1),
+                    (after, &mut last, 1),
+                ] {
+                    while let Some(cut) = next.filter(|cut| !held.passes_with(*cut, size, caps)) {
+                        gather(&mut gathered, cut)?;
+                        let own = edge_cuts(gathered[cut].iter(), caps);
+                        if !own.is_some_and(|(own, _)| size.join(&own, caps)) {
+                            break;
+                        }
+                        kept[cut] = None;
+                        joined = true;
+                        next = cut
+                            .checked_add_signed(step)
+                            .filter(|cut| kept.get(*cut).is_some_and(Option::is_some));
+                    }
+                    if joined {
+                        break;
+                    }
+                }
+                if !joined {
+                    at = to;
+                    break;
+                }
+                if let Some(before) = takes {
+                    kept[before] = None;
+                }
+            }
+        }
+        let mut parts: Vec<Part> = Vec::new();
+        let mut run: Option<TableRows> = None;
+        for (kept, rows) in kept.into_iter().zip(gathered) {
+            let Some(kept) = kept else {
+                match (&mut run, rows) {
+                    (Some(run), Some(rows)) => run.append(rows),
+                    (run, rows) => *run = rows,
+                }
+                continue;
+            };
+            parts.extend(run.take().map(Part::Rows));
+            parts.extend(kept);
+        }
+        parts.extend(run.map(Part::Rows));
+        Ok(parts)
+    }
+
+    /// The rows `rows` of a table, without their history and adjacency.
+    fn gather_rows(
+        &self,
+        graph: &GraphPlan<'_>,
+        held: &Held<'_>,
+        rows: &[(u64, u64)],
+        window: Window,
+    ) -> std::result::Result<TableRows, ReadError> {
+        Ok(if held.node_table {
+            TableRows::Nodes(self.gather_node_rows(
+                graph,
+                rows,
+                0,
+                window,
+                WrittenAdjacency::None,
+            )?)
+        } else {
+            TableRows::Edges(self.gather_edge_rows(graph, rows, window)?)
+        })
+    }
+
+    /// The chunks of the cut of `length` rows from `start`, whose rows `rows`
+    /// did not change: a marked column's anew when the marks name a vector of
+    /// its rows, the others reused. `None` when a column's new values pass the
+    /// byte cap: the cut is then cut anew.
+    fn gather_kept(
+        &self,
+        graph: &GraphPlan<'_>,
+        held: &Held<'_>,
+        marks: &Marks,
+        rows: &[(u64, u64)],
+        (start, length): (u64, u32),
+        caps: ChunkCaps,
+    ) -> std::result::Result<Option<Vec<Part>>, ReadError> {
+        let mut parts: Vec<Part> = held
+            .structure()
+            .iter()
+            .map(|column| Part::Reuse(held.chunks[&(held.namespaces.0.to_byte(), *column, start)]))
+            .collect();
+        let in_group = rows_in_group(start, length);
+        for (namespace, columns, changed) in [
+            (ChunkNamespace::NodeLabels, &held.labels, &marks.labels),
+            (held.namespaces.1, &held.keys, &marks.keys),
+        ] {
+            for &column_id in columns {
+                if !changed.touches(column_id, in_group.clone()) {
+                    parts.extend(
+                        held.chunks
+                            .get(&(namespace.to_byte(), column_id, start))
+                            .map(|index| Part::Reuse(*index)),
+                    );
+                    continue;
+                }
+                let mut values: Vec<(u32, Value)> = Vec::new();
+                for &(id, last) in rows {
+                    let value = if namespace == ChunkNamespace::NodeLabels {
+                        let (group, row) = self.node(id)?.expect("a row it listed");
+                        group
+                            .has_label_at(row, column_id, Read::At(last))
+                            .ok_or_else(|| group.label_missing(column_id))?
+                            .then_some(Value::Bool(true))
+                    } else if held.node_table {
+                        let (group, row) = self.node(id)?.expect("a row it listed");
+                        group.columns.get_at(column_id, row, Read::At(last))?
+                    } else {
+                        let (group, row) = self.edge(id)?.expect("a row it listed");
+                        group.columns.get_at(column_id, row, Read::At(last))?
+                    };
+                    if let Some(value) = value.filter(|value| !value.is_null()) {
+                        let entity = if held.node_table { "node" } else { "edge" };
+                        self.refuse_too_deep(graph.name, entity, id, [(column_id, &value)])?;
+                        values.push((offset_in(id, start), value));
+                    }
+                }
+                let cut = Cut {
+                    graph_id: graph.id,
+                    namespace,
+                    column_id,
+                    start,
+                    count: length,
+                    values,
+                };
+                if !cut.fits(caps) {
+                    return Ok(None);
+                }
+                parts.push(Part::Cut(cut));
+            }
+        }
+        Ok(Some(parts))
+    }
+
+    /// Adds the adjacency of a changed file row group to `parts`: a direction
+    /// that changed anew, the other reused.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the row group, its marks and what the followed image holds of it"
+    )]
+    fn gather_adjacency(
+        &self,
+        held: &Held<'_>,
         marks: &Marks,
         written: &[(u64, u64)],
         group_start: u64,
         window: Window,
-        caps: ChunkCaps,
         adjacency: WrittenAdjacency,
-    ) -> std::result::Result<Option<Vec<Part>>, ReadError> {
-        let mut cuts: Vec<(u64, u32)> = Vec::new();
-        let mut held: FxHashMap<(u8, u32, u64), usize> = FxHashMap::default();
-        let mut labels: BTreeSet<u32> = marks.labels.ids().collect();
-        let mut keys: BTreeSet<u32> = marks.keys.ids().collect();
-        let mut adjacency_chunks: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        for &index in indices {
-            let chunk = &chunks[index];
-            match (chunk.kind, chunk.namespace) {
-                (ChunkKind::Column, ChunkNamespace::NodeStructure)
-                    if chunk.column_id == COLUMN_EXISTS =>
-                {
-                    cuts.push((chunk.row_start, chunk.row_count));
-                }
-                (ChunkKind::Column, ChunkNamespace::NodeLabels) => {
-                    labels.insert(chunk.column_id);
-                }
-                (ChunkKind::Column, ChunkNamespace::NodeProperties) => {
-                    keys.insert(chunk.column_id);
-                }
-                (ChunkKind::Adjacency, ChunkNamespace::OutgoingAdjacency) => {
-                    adjacency_chunks[0].push(index);
-                    continue;
-                }
-                (ChunkKind::Adjacency, ChunkNamespace::IncomingAdjacency) => {
-                    adjacency_chunks[1].push(index);
-                    continue;
-                }
-                _ => return Ok(None),
-            }
-            held.insert(
-                (chunk.namespace.to_byte(), chunk.column_id, chunk.row_start),
-                index,
-            );
-        }
-        let mut parts: Vec<Part> = Vec::new();
-        let mut at = 0;
-        for (start, count) in cuts {
-            let Some(rows) = rows_of_cut(written, &mut at, start, count) else {
-                return Ok(None);
-            };
-            let exists = (
-                ChunkNamespace::NodeStructure.to_byte(),
-                COLUMN_EXISTS,
-                start,
-            );
-            parts.push(Part::Reuse(held[&exists]));
-            let in_group = rows_in_group(start, count);
-            for &label in &labels {
-                if marks.labels.touches(label, in_group.clone()) {
-                    let mut values: Vec<(u32, Value)> = Vec::new();
-                    for (id, last) in rows {
-                        if let Some((group, row)) = self.node(*id)?
-                            && group
-                                .has_label_at(row, label, Read::At(*last))
-                                .ok_or_else(|| group.label_missing(label))?
-                        {
-                            values.push((offset_in(*id, start), Value::Bool(true)));
-                        }
-                    }
-                    let cut = Cut {
-                        graph_id: graph.id,
-                        namespace: ChunkNamespace::NodeLabels,
-                        column_id: label,
-                        start,
-                        count,
-                        values,
-                    };
-                    if !cut.fits(caps) {
-                        return Ok(None);
-                    }
-                    parts.push(Part::Cut(cut));
-                } else if let Some(index) =
-                    held.get(&(ChunkNamespace::NodeLabels.to_byte(), label, start))
-                {
-                    parts.push(Part::Reuse(*index));
-                }
-            }
-            for &key in &keys {
-                if marks.keys.touches(key, in_group.clone()) {
-                    let mut values: Vec<(u32, Value)> = Vec::new();
-                    for (id, last) in rows {
-                        let Some((group, row)) = self.node(*id)? else {
-                            return Ok(None);
-                        };
-                        if let Some(value) = group
-                            .columns
-                            .get_at(key, row, Read::At(*last))?
-                            .filter(|value| !value.is_null())
-                        {
-                            self.refuse_too_deep(graph.name, "node", *id, [(key, &value)])?;
-                            values.push((offset_in(*id, start), value));
-                        }
-                    }
-                    let cut = Cut {
-                        graph_id: graph.id,
-                        namespace: ChunkNamespace::NodeProperties,
-                        column_id: key,
-                        start,
-                        count,
-                        values,
-                    };
-                    if !cut.fits(caps) {
-                        return Ok(None);
-                    }
-                    parts.push(Part::Cut(cut));
-                } else if let Some(index) =
-                    held.get(&(ChunkNamespace::NodeProperties.to_byte(), key, start))
-                {
-                    parts.push(Part::Reuse(*index));
-                }
-            }
-        }
-        if at != written.len() {
-            return Ok(None);
-        }
-        for (side, (namespace, outgoing)) in [
-            (ChunkNamespace::OutgoingAdjacency, true),
-            (ChunkNamespace::IncomingAdjacency, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if !adjacency.holds(outgoing) {
+        parts: &mut Vec<Part>,
+    ) -> std::result::Result<(), ReadError> {
+        for (namespace, outgoing, reused) in [
+            (ChunkNamespace::OutgoingAdjacency, true, &held.adjacency.0),
+            (ChunkNamespace::IncomingAdjacency, false, &held.adjacency.1),
+        ] {
+            if !held.node_table || !adjacency.holds(outgoing) {
                 continue;
             }
             if marks.adjacency_changed(outgoing) {
@@ -1203,101 +1326,233 @@ impl Inner {
                     self.written_lists(written, group_start, outgoing, window)?,
                 ));
             } else {
-                parts.extend(
-                    adjacency_chunks[side]
-                        .iter()
-                        .map(|index| Part::Reuse(*index)),
-                );
+                parts.extend(reused.iter().map(|index| Part::Reuse(*index)));
             }
         }
-        Ok(Some(parts))
+        Ok(())
     }
+}
 
-    /// [`gather_node_columns`](Self::gather_node_columns) of an edge file
-    /// row group: its ends and type are reused (they never change), its
-    /// marked property columns gathered again.
-    fn gather_edge_columns(
-        &self,
-        graph: &GraphPlan<'_>,
-        chunks: &[ChunkMeta],
+/// What the followed image holds of one file row group whose chunks this
+/// writer wrote.
+struct Held<'p> {
+    node_table: bool,
+    /// The namespaces of the table's structure and values.
+    namespaces: (ChunkNamespace, ChunkNamespace),
+    /// The first row and the rows of each cut, ascending.
+    cuts: Vec<(u64, u32)>,
+    /// The index of each chunk of a cut by namespace, column and first row.
+    chunks: FxHashMap<(u8, u32, u64), usize>,
+    /// The labels and keys with a chunk, or marked.
+    labels: BTreeSet<u32>,
+    keys: BTreeSet<u32>,
+    /// The outgoing and the incoming adjacency's chunks.
+    adjacency: (Vec<usize>, Vec<usize>),
+    previous: &'p Previous,
+}
+
+impl<'p> Held<'p> {
+    /// The chunks `indices` of `previous`, a file row group of the node table
+    /// (`node_table`) or the edge table with `marks`; `None` when they are not
+    /// what this writer writes, so the group is written whole.
+    fn of(
+        node_table: bool,
+        previous: &'p Previous,
         indices: &[usize],
         marks: &Marks,
-        written: &[(u64, u64)],
-        caps: ChunkCaps,
-    ) -> std::result::Result<Option<Vec<Part>>, ReadError> {
-        let mut cuts: Vec<(u64, u32)> = Vec::new();
-        let mut held: FxHashMap<(u8, u32, u64), usize> = FxHashMap::default();
-        let mut keys: BTreeSet<u32> = marks.keys.ids().collect();
+    ) -> Option<Self> {
+        let mut held = Self {
+            node_table,
+            namespaces: if node_table {
+                (
+                    ChunkNamespace::NodeStructure,
+                    ChunkNamespace::NodeProperties,
+                )
+            } else {
+                (
+                    ChunkNamespace::EdgeStructure,
+                    ChunkNamespace::EdgeProperties,
+                )
+            },
+            cuts: Vec::new(),
+            chunks: FxHashMap::default(),
+            labels: marks.labels.ids().collect(),
+            keys: marks.keys.ids().collect(),
+            adjacency: (Vec::new(), Vec::new()),
+            previous,
+        };
         for &index in indices {
-            let chunk = &chunks[index];
+            let chunk = &previous.chunks[index];
             match (chunk.kind, chunk.namespace) {
-                (ChunkKind::Column, ChunkNamespace::EdgeStructure) => {
-                    if chunk.column_id == COLUMN_SOURCE {
-                        cuts.push((chunk.row_start, chunk.row_count));
+                (ChunkKind::Column, namespace) if namespace == held.namespaces.0 => {
+                    if chunk.column_id == held.structure()[0] {
+                        held.cuts.push((chunk.row_start, chunk.row_count));
+                    } else if !held.structure().contains(&chunk.column_id) {
+                        return None;
                     }
                 }
-                (ChunkKind::Column, ChunkNamespace::EdgeProperties) => {
-                    keys.insert(chunk.column_id);
+                (ChunkKind::Column, namespace) if namespace == held.namespaces.1 => {
+                    held.keys.insert(chunk.column_id);
                 }
-                _ => return Ok(None),
+                (ChunkKind::Column, ChunkNamespace::NodeLabels) => {
+                    held.labels.insert(chunk.column_id);
+                }
+                (ChunkKind::Adjacency, ChunkNamespace::OutgoingAdjacency) => {
+                    held.adjacency.0.push(index);
+                    continue;
+                }
+                (ChunkKind::Adjacency, ChunkNamespace::IncomingAdjacency) => {
+                    held.adjacency.1.push(index);
+                    continue;
+                }
+                _ => return None,
             }
-            held.insert(
+            held.chunks.insert(
                 (chunk.namespace.to_byte(), chunk.column_id, chunk.row_start),
                 index,
             );
         }
-        let mut parts: Vec<Part> = Vec::new();
-        let mut at = 0;
-        for (start, count) in cuts {
-            let Some(rows) = rows_of_cut(written, &mut at, start, count) else {
-                return Ok(None);
-            };
-            for column_id in [COLUMN_SOURCE, COLUMN_TARGET, COLUMN_EDGE_TYPE] {
-                let Some(index) =
-                    held.get(&(ChunkNamespace::EdgeStructure.to_byte(), column_id, start))
-                else {
-                    return Ok(None);
-                };
-                parts.push(Part::Reuse(*index));
-            }
-            let in_group = rows_in_group(start, count);
-            for &key in &keys {
-                if marks.keys.touches(key, in_group.clone()) {
-                    let mut values: Vec<(u32, Value)> = Vec::new();
-                    for (id, last) in rows {
-                        let Some((group, row)) = self.edge(*id)? else {
-                            return Ok(None);
-                        };
-                        if let Some(value) = group
-                            .columns
-                            .get_at(key, row, Read::At(*last))?
-                            .filter(|value| !value.is_null())
-                        {
-                            self.refuse_too_deep(graph.name, "edge", *id, [(key, &value)])?;
-                            values.push((offset_in(*id, start), value));
-                        }
-                    }
-                    let cut = Cut {
-                        graph_id: graph.id,
-                        namespace: ChunkNamespace::EdgeProperties,
-                        column_id: key,
-                        start,
-                        count,
-                        values,
-                    };
-                    if !cut.fits(caps) {
-                        return Ok(None);
-                    }
-                    parts.push(Part::Cut(cut));
-                } else if let Some(index) =
-                    held.get(&(ChunkNamespace::EdgeProperties.to_byte(), key, start))
-                {
-                    parts.push(Part::Reuse(*index));
-                }
+        let structure = held.namespaces.0.to_byte();
+        let whole = held.cuts.iter().all(|(start, _)| {
+            held.structure()
+                .iter()
+                .all(|column| held.chunks.contains_key(&(structure, *column, *start)))
+        });
+        (whole && !held.cuts.is_empty()).then_some(held)
+    }
+
+    /// The columns every row has, the one that names the rows first.
+    fn structure(&self) -> &'static [u32] {
+        if self.node_table {
+            &[COLUMN_EXISTS]
+        } else {
+            &[COLUMN_SOURCE, COLUMN_TARGET, COLUMN_EDGE_TYPE]
+        }
+    }
+
+    /// The bytes the chunk of `column` (its namespace and id) of cut `cut` is
+    /// stored in, at least: never more than its bound, so what it comes to
+    /// without a read of it.
+    fn stored(&self, cut: usize, column: (u8, u32)) -> usize {
+        self.chunks
+            .get(&(column.0, column.1, self.cuts[cut].0))
+            .map_or(0, |index| self.previous.lengths[*index])
+    }
+
+    /// Whether cut `cut` surely passes the byte cap in one with `size`.
+    fn passes_with(&self, cut: usize, size: &CutSize, caps: ChunkCaps) -> bool {
+        size.columns.iter().any(|(column, (_, bound))| {
+            self.stored(cut, *column).saturating_add(*bound) > caps.max_bytes as usize
+        })
+    }
+
+    /// Whether the cuts `a` and `b` surely pass the byte cap in one.
+    fn pass_together(&self, a: usize, b: usize, caps: ChunkCaps) -> bool {
+        let start = self.cuts[a].0;
+        // In one, the overhead of both chunks counts once.
+        let twice = chunk_overhead(self.cuts[b].1, 0, false);
+        self.chunks
+            .iter()
+            .filter(|((_, _, first), _)| *first == start)
+            .any(|((namespace, id, _), index)| {
+                let other = self.stored(b, (*namespace, *id));
+                let own = self.previous.lengths[*index];
+                own.saturating_add(other).saturating_sub(twice) > caps.max_bytes as usize
+            })
+    }
+}
+
+/// What one cut comes to by its columns, bounded as [`RowsChunker`] bounds
+/// the chunks it cuts.
+#[derive(Default, Clone)]
+struct CutSize {
+    /// Its first and its last row.
+    rows: Option<(u64, u64)>,
+    /// The values of each column (its namespace and id) and their bound.
+    columns: FxHashMap<(u8, u32), (usize, usize)>,
+}
+
+impl CutSize {
+    /// Adds the rows `first` to `last` with `columns`, unless a chunk would
+    /// then pass the byte cap; whether it did. A cut takes its first rows
+    /// whatever they come to.
+    fn add(
+        &mut self,
+        (first, last): (u64, u64),
+        columns: &[((u8, u32), (usize, usize))],
+        caps: ChunkCaps,
+    ) -> bool {
+        let rows = self
+            .rows
+            .map_or((first, last), |(from, to)| (from.min(first), to.max(last)));
+        let span = offset_in(rows.1, rows.0) + 1;
+        let fits = |(values, bound): (usize, usize)| {
+            chunk_overhead(span, values, false).saturating_add(bound) <= caps.max_bytes as usize
+        };
+        let with = |column: &(u8, u32), (values, bound): (usize, usize)| {
+            let own = self.columns.get(column).copied().unwrap_or_default();
+            (own.0 + values, own.1.saturating_add(bound))
+        };
+        if self.rows.is_some()
+            && !(self.columns.values().all(|own| fits(*own))
+                && columns
+                    .iter()
+                    .all(|(column, added)| fits(with(column, *added))))
+        {
+            return false;
+        }
+        for (column, added) in columns {
+            let own = self.columns.entry(*column).or_default();
+            own.0 += added.0;
+            own.1 = own.1.saturating_add(added.1);
+        }
+        self.rows = Some(rows);
+        true
+    }
+
+    /// Adds `other`'s rows if both fit in one cut; whether they did.
+    fn join(&mut self, other: &Self, caps: ChunkCaps) -> bool {
+        let columns: Vec<_> = other
+            .columns
+            .iter()
+            .map(|(column, size)| (*column, *size))
+            .collect();
+        other
+            .rows
+            .is_some_and(|rows| self.add(rows, &columns, caps))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The rows [`edge_cuts`] measured, for a test.
+    pub(super) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The first and the last cut [`RowsChunker`] makes of the rows of `runs`,
+/// ascending; `None` of no row.
+fn edge_cuts<'r>(
+    runs: impl Iterator<Item = &'r TableRows>,
+    caps: ChunkCaps,
+) -> Option<(CutSize, CutSize)> {
+    let mut first = None;
+    let mut open = CutSize::default();
+    let mut columns = Vec::new();
+    for rows in runs {
+        #[cfg(test)]
+        MEASURED.set(MEASURED.get() + rows.len());
+        for at in 0..rows.len() {
+            columns.clear();
+            let id = rows.bounds(at, &mut columns);
+            if !open.add((id, id), &columns, caps) {
+                let done = std::mem::take(&mut open);
+                first.get_or_insert(done);
+                open.add((id, id), &columns, caps);
             }
         }
-        Ok((at == written.len()).then_some(parts))
     }
+    open.rows?;
+    Some((first.unwrap_or_else(|| open.clone()), open))
 }
 
 /// The rows of the store's row group that the chunk of `count` rows from
@@ -1312,47 +1567,27 @@ fn offset_in(id: u64, start: u64) -> u32 {
     u32::try_from(id - start).expect("a row of the chunk")
 }
 
-/// The rows of `written` from position `at` that lie in the chunk of
-/// `count` rows from `start`, moving `at` past them; `None` when a row
-/// before `start` comes first (it would lie in no chunk).
-fn rows_of_cut<'w>(
-    written: &'w [(u64, u64)],
-    at: &mut usize,
-    start: u64,
-    count: u32,
-) -> Option<&'w [(u64, u64)]> {
-    let end = start + u64::from(count);
-    let from = *at;
-    while *at < written.len() && written[*at].0 < end {
-        if written[*at].0 < start {
-            return None;
-        }
-        *at += 1;
-    }
-    Some(&written[from..*at])
-}
-
 /// How a checkpoint writes a file row group the followed image holds.
 enum Decision<'m> {
     /// Every chunk as the image holds it.
     Reuse,
-    /// The columns these marks name, within the image's chunk boundaries.
-    Columns(&'m Marks),
+    /// A cut of the image at a time: anew around the rows these marks name, the
+    /// marked columns alone elsewhere.
+    Cuts(&'m Marks),
     /// Every chunk anew.
     Write,
 }
 
 /// How to write a file row group with `marks` that the followed image
-/// holds as the `count` rows of the chunks `indices`, `rows` rows now: as it
-/// is when nothing changed (with the image's row count, also when the
+/// holds as the chunks `indices`: as it is when nothing changed (also when the
 /// history's start moved: a group holding an edge that left it is marked, see
-/// `Inner::mark_left_history`; without history only when the rows agree and the
-/// image holds no history chunks of it, which a database that keeps none
-/// would load); only the changed columns when no row was created or
-/// deleted and nothing is history; else anew. `None` marks (a file row
-/// group across two of the store's row groups, with caps whose row count
-/// does not divide theirs) write it anew, and so does `history_anew` a group
-/// the image holds history chunks of: they can hold what the history has
+/// `Inner::mark_left_history`; without history only when the image holds no
+/// history chunks of it, which a database that keeps none would load); a cut
+/// at a time when it changed and nothing is history; else anew. So it is when
+/// its row count is not the image's and no mark says why (not `same_count`),
+/// with no marks (a file row group across two of the store's row groups, with
+/// caps whose row count does not divide theirs), and with `history_anew` for a
+/// group the image holds history chunks of: they can hold what the history has
 /// left since.
 fn decide<'m>(
     marks: Option<&'m Marks>,
@@ -1360,8 +1595,7 @@ fn decide<'m>(
     window: Window,
     chunks: &[ChunkMeta],
     indices: &[usize],
-    count: usize,
-    rows: usize,
+    same_count: bool,
 ) -> Decision<'m> {
     let Some(marks) = marks else {
         return Decision::Write;
@@ -1379,15 +1613,13 @@ fn decide<'m>(
             Decision::Write
         };
     }
-    if history_held || count != rows {
+    if history_held || !same_count {
         return Decision::Write;
     }
     if marks.lpg_unchanged() {
         Decision::Reuse
-    } else if marks.rows {
-        Decision::Write
     } else {
-        Decision::Columns(marks)
+        Decision::Cuts(marks)
     }
 }
 
@@ -1419,6 +1651,86 @@ struct EdgeRows {
     keys: BTreeSet<u32>,
     cells: Vec<(u64, (u64, u64, u32), FxHashMap<u32, Value>)>,
     history: Option<History<EdgeHistoryCells>>,
+}
+
+/// The rows of one table: a file row group whole, or a run of its cuts.
+enum TableRows {
+    Nodes(NodeRows),
+    Edges(EdgeRows),
+}
+
+impl TableRows {
+    /// Adds `rows`, which come after its own, of the same table.
+    fn append(&mut self, rows: Self) {
+        match (self, rows) {
+            (Self::Nodes(own), Self::Nodes(rows)) => {
+                own.labels.extend(rows.labels);
+                own.keys.extend(rows.keys);
+                own.cells.extend(rows.cells);
+            }
+            (Self::Edges(own), Self::Edges(rows)) => {
+                own.keys.extend(rows.keys);
+                own.cells.extend(rows.cells);
+            }
+            _ => unreachable!("rows of two tables"),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Nodes(rows) => rows.cells.len(),
+            Self::Edges(rows) => rows.cells.len(),
+        }
+    }
+
+    /// Adds each column (its namespace and id) row `at` has a value of to
+    /// `columns`, with the one value's bound; returns the row's id.
+    fn bounds(&self, at: usize, columns: &mut Vec<((u8, u32), (usize, usize))>) -> u64 {
+        let mut add = |namespace: ChunkNamespace, id: u32, value: &Value| {
+            columns.push(((namespace.to_byte(), id), (1, value_bound(value))));
+        };
+        match self {
+            Self::Nodes(rows) => {
+                let (id, labels, values) = &rows.cells[at];
+                add(
+                    ChunkNamespace::NodeStructure,
+                    COLUMN_EXISTS,
+                    &Value::Bool(true),
+                );
+                for label in labels {
+                    add(ChunkNamespace::NodeLabels, *label, &Value::Bool(true));
+                }
+                for (key, value) in values {
+                    add(ChunkNamespace::NodeProperties, *key, value);
+                }
+                *id
+            }
+            Self::Edges(rows) => {
+                let (id, _, values) = &rows.cells[at];
+                for column in [COLUMN_SOURCE, COLUMN_TARGET, COLUMN_EDGE_TYPE] {
+                    add(ChunkNamespace::EdgeStructure, column, &Value::Int64(0));
+                }
+                for (key, value) in values {
+                    add(ChunkNamespace::EdgeProperties, *key, value);
+                }
+                *id
+            }
+        }
+    }
+
+    /// Writes every chunk of them, in the file row group from `group_start`.
+    fn write(
+        self,
+        graph_id: u32,
+        group_start: u64,
+        caps: ChunkCaps,
+        sink: &mut GraphSink<'_>,
+    ) -> Result<()> {
+        match self {
+            Self::Nodes(rows) => write_node_rows(rows, graph_id, group_start, caps, sink),
+            Self::Edges(rows) => write_edge_rows(rows, graph_id, group_start, caps, sink),
+        }
+    }
 }
 
 /// The values of one column over one chunk of the followed image's
@@ -1517,6 +1829,24 @@ impl GraphSink<'_> {
         Ok(())
     }
 
+    /// Asserts that chunk `index` of the followed image, whose values name a
+    /// cut's rows, holds the rows `rows`, offsets from its first: no write that
+    /// created or deleted one of them left it unmarked.
+    #[cfg(debug_assertions)]
+    fn assert_holds(&self, index: usize, rows: &[u32]) -> Result<()> {
+        let Some((_, previous)) = self.sink.previous() else {
+            return Ok(());
+        };
+        let meta = previous.chunks()[index];
+        let held = decode_column_chunk_bytes(&previous.fetch(index)?, meta.codec, meta.row_count)?;
+        assert!(
+            held.values.iter().map(|(row, _)| row).eq(rows),
+            "the cut {:?} is reused with rows that came or went",
+            meta.identity()
+        );
+        Ok(())
+    }
+
     /// Writes the lists of one file row group and direction (see
     /// [`write_adjacency`]), and enters their lengths.
     fn write_adjacency(
@@ -1534,14 +1864,20 @@ impl GraphSink<'_> {
     }
 }
 
-/// One step of a file row group written column by column.
+/// One step of a changed file row group.
 enum Part {
     /// A chunk of the followed image, reused.
     Reuse(usize),
     /// A column's chunk over one of the image's boundaries.
     Cut(Cut),
+    /// The rows of a run of cuts, cut anew.
+    Rows(TableRows),
     /// The adjacency lists of one direction, written anew.
     Adjacency(ChunkNamespace, Vec<(u32, Vec<Adjacent>)>),
+    /// The rows (offsets) the store has of the cut whose first chunk is
+    /// reused next: checked against it.
+    #[cfg(debug_assertions)]
+    Holds(usize, Vec<u32>),
 }
 
 /// What one file row group is written from, gathered under the store's
@@ -1550,11 +1886,9 @@ enum Part {
 enum Gathered {
     /// The chunks of the followed image, as they are.
     Reuse(Vec<usize>),
-    /// The node rows, written whole.
-    Nodes(NodeRows),
-    /// The edge rows, written whole.
-    Edges(EdgeRows),
-    /// Column by column.
+    /// The rows, written whole.
+    Rows(TableRows),
+    /// Cut by cut, column by column.
     Parts(Vec<Part>),
 }
 
@@ -1575,16 +1909,18 @@ impl Gathered {
                 }
                 Ok(())
             }
-            Self::Nodes(rows) => write_node_rows(rows, graph_id, group_start, caps, sink),
-            Self::Edges(rows) => write_edge_rows(rows, graph_id, group_start, caps, sink),
+            Self::Rows(rows) => rows.write(graph_id, group_start, caps, sink),
             Self::Parts(parts) => {
                 for part in parts {
                     match part {
                         Part::Reuse(index) => sink.reuse(index)?,
                         Part::Cut(cut) => cut.write(sink)?,
+                        Part::Rows(rows) => rows.write(graph_id, group_start, caps, sink)?,
                         Part::Adjacency(namespace, lists) => {
                             sink.write_adjacency(graph_id, namespace, group_start, &lists, caps)?;
                         }
+                        #[cfg(debug_assertions)]
+                        Part::Holds(index, rows) => sink.assert_holds(index, &rows)?,
                     }
                 }
                 Ok(())
@@ -1750,6 +2086,8 @@ struct Previous {
     image: ImageId,
     meta: Meta,
     chunks: Vec<ChunkMeta>,
+    /// The bytes each chunk is stored in, without what encryption can add.
+    lengths: Vec<usize>,
     /// The indices of each file row group's chunks, in their order, by
     /// graph, table (`true`: the node table) and row group.
     groups: FxHashMap<(u32, bool, u64), Vec<usize>>,
@@ -1774,6 +2112,12 @@ impl Previous {
             return None;
         }
         let meta = decode_meta(&source.fetch(last).ok()?).ok()?;
+        let lengths = (0..chunks.len())
+            .map(|index| {
+                let stored = usize::try_from(source.stored_length(index).ok()?).ok()?;
+                Some(stored.saturating_sub(ENCRYPTION_BYTES))
+            })
+            .collect::<Option<_>>()?;
         let max_rows = u64::from(meta.caps.max_rows);
         let mut groups: FxHashMap<(u32, bool, u64), Vec<usize>> = FxHashMap::default();
         for (index, chunk) in chunks[..last].iter().enumerate() {
@@ -1812,6 +2156,7 @@ impl Previous {
             image,
             meta,
             chunks,
+            lengths,
             groups,
             streams,
         })
@@ -2536,11 +2881,11 @@ impl Loading {
                 if let Some(group) = self.inner.nodes.get_mut(&index) {
                     match kind {
                         PartKind::Adjacency { outgoing } => group.marks.mark_adjacency(outgoing),
-                        _ => group.marks.rows = true,
+                        _ => group.marks.rows.mark_all(),
                     }
                 }
             } else if let Some(group) = self.inner.edges.get_mut(&index) {
-                group.marks.rows = true;
+                group.marks.rows.mark_all();
             }
         }
     }

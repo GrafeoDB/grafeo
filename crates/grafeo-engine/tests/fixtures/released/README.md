@@ -55,3 +55,10 @@ and two NODE KEY rules, as 0.6.4 allowed: the vector the Python package stored f
 GQL. The first was closed; of the second all of it is in the WAL. `tests/list_equals_vector.rs` opens copies of both.
 
 `write_float_lists.py` wrote them with the released wheel, run in the same way with `grafeo==0.6.4`.
+
+## A row group in several runs of chunks
+
+`0.6.4/many-cuts.grafeo` holds 8,000 people and as many edges whose texts, counted before they are encoded, cut both
+tables in several runs of rows, as 0.6.4 cut them. `tests/row_group_cuts.rs` continues a copy of it: a checkpoint after a
+few new and deleted rows keeps the runs they do not touch. `write_many_cuts.py` wrote it with the released wheel, run
+in the same way with `grafeo==0.6.4`.

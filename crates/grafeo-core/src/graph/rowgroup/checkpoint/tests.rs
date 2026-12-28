@@ -24,15 +24,21 @@ use crate::graph::conformance::{
 use crate::graph::rowgroup::section::{LPG_SECTION_VERSION, assert_streams, write_lpg_snapshot};
 use crate::graph::rowgroup::{ROWS_PER_GROUP, RowGroupStore};
 
+mod cuts;
+
 /// The chunks of every image that follows another, each once, a chunk's place
 /// its index: the database file of a store that leaves its parts there.
 #[derive(Default)]
-struct File(Mutex<Vec<Bytes>>);
+struct File {
+    chunks: Mutex<Vec<Bytes>>,
+    /// The chunks the store read from it.
+    fetched: Mutex<Vec<ChunkMeta>>,
+}
 
 impl File {
     /// Stores `bytes`; where.
     fn store(&self, bytes: &[u8]) -> ChunkPlace {
-        let mut chunks = self.0.lock();
+        let mut chunks = self.chunks.lock();
         chunks.push(Bytes::copy_from_slice(bytes));
         ChunkPlace {
             offset: chunks.len() as u64 - 1,
@@ -43,8 +49,9 @@ impl File {
 }
 
 impl ChunkFetch for File {
-    fn fetch(&self, _: SectionType, _: &ChunkMeta, place: ChunkPlace) -> Result<Bytes> {
-        Ok(self.0.lock()[usize::try_from(place.offset).unwrap()].clone())
+    fn fetch(&self, _: SectionType, meta: &ChunkMeta, place: ChunkPlace) -> Result<Bytes> {
+        self.fetched.lock().push(*meta);
+        Ok(self.chunks.lock()[usize::try_from(place.offset).unwrap()].clone())
     }
 
     fn in_file(&self, error: Error) -> Error {
@@ -177,7 +184,22 @@ pub(in crate::graph::rowgroup) fn checkpoint_with<'p>(
     caps: ChunkCaps,
     history_from: Option<EpochId>,
 ) -> Following<'p> {
+    checkpoint_around(root, previous, iteration, caps, history_from, || {}, || {})
+}
+
+/// [`checkpoint_with`] with what happens to the store while it runs:
+/// `after_snapshot` before a chunk is written, `before_publish` once all are.
+fn checkpoint_around<'p>(
+    root: &Arc<RowGroupStore>,
+    previous: Option<(ImageId, &'p Written)>,
+    iteration: u64,
+    caps: ChunkCaps,
+    history_from: Option<EpochId>,
+    after_snapshot: impl FnOnce(),
+    before_publish: impl FnOnce(),
+) -> Following<'p> {
     let snapshot = CheckpointSnapshot::take(root, root.current_epoch(), history_from);
+    after_snapshot();
     let mut sink = Following {
         previous,
         image: Written {
@@ -188,6 +210,7 @@ pub(in crate::graph::rowgroup) fn checkpoint_with<'p>(
         reused: 0,
     };
     write_lpg_snapshot(&snapshot, caps, &mut sink).unwrap();
+    before_publish();
     if root.files().is_some() {
         let Written { metas, places, .. } = &sink.image;
         let chunks = |_| metas.iter().copied().zip(places.iter().copied()).collect();

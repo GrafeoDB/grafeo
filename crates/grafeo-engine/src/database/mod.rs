@@ -2264,7 +2264,7 @@ impl Open {
         if logs.is_empty() {
             return Ok(());
         }
-        logs.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut logs, Ord::cmp);
         Err(Error::from(
             grafeo_common::utils::error::QueryError::unsupported(format!(
                 "{} has records in its sidecar WAL {} (log files {}), commits that only a build with \

@@ -1566,7 +1566,7 @@ impl super::Planner {
                             || names.iter().any(|name| renames(&return_items, name))
                         {
                             read.extend(names);
-                            read.sort_unstable();
+                            grafeo_common::utils::sorting::sort_rarely_by(&mut read, Ord::cmp);
                             for name in read {
                                 if inner_vars.contains_key(&name)
                                     && !gives(&return_items, &name)

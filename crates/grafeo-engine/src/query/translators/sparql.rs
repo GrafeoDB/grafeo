@@ -109,7 +109,7 @@ pub fn translate_with_bindings(
             (name.to_string(), value.clone())
         })
         .collect();
-    bound.sort_by(|a, b| a.0.cmp(&b.0));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut bound, |a, b| a.0.cmp(&b.0));
     translator.initial_bindings = (!bound.is_empty()).then_some(bound);
     let plan = translator.translate_query(&sparql_query)?;
     let mut plan = crate::query::limits::check_plan_depth(plan)?;
@@ -713,7 +713,7 @@ impl SparqlTranslator {
             }
             let mut carried: Vec<&String> =
                 read.iter().filter(|name| !names.contains(name)).collect();
-            carried.sort();
+            grafeo_common::utils::sorting::sort_rarely_by(&mut carried, Ord::cmp);
             if !carried.is_empty() {
                 projections.extend(carried.into_iter().map(|name| Projection {
                     expression: LogicalExpression::Variable(name.clone()),

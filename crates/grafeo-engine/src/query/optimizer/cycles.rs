@@ -287,7 +287,7 @@ fn compare_shared_names(join: &mut JoinOp, imports: Option<&HashSet<String>>) {
     if shared.is_empty() {
         return;
     }
-    shared.sort();
+    shared.sort_unstable();
     join.join_type = JoinType::Inner;
     join.conditions
         .extend(shared.into_iter().map(|name| JoinCondition {

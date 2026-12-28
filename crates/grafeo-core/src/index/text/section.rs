@@ -761,7 +761,9 @@ impl Section for TextIndexSection {
     /// the section was given two indexes with one key.
     fn write_to(&self, sink: &mut dyn SectionSink) -> Result<()> {
         let mut indexes: Vec<&(String, Arc<RwLock<InvertedIndex>>)> = self.indexes.iter().collect();
-        indexes.sort_by(|(left, _), (right, _)| left.cmp(right));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut indexes, |(left, _), (right, _)| {
+            left.cmp(right)
+        });
         if let Some(pair) = indexes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(Error::Internal(format!(
                 "section TextIndex: two text indexes with the key '{}'",

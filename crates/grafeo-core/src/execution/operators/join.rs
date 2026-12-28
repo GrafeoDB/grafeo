@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use arcstr::ArcStr;
 use grafeo_common::types::rdf::Term;
-use grafeo_common::types::{Decimal, HashableValue, LogicalType, TemporalComparison, Value};
+use grafeo_common::types::{
+    Decimal, HashableValue, LogicalType, TemporalComparison, Value, counts_by_replica,
+};
 
 use super::value_utils::{EqualAcrossKinds, ValueKinds, holds_vector};
 use super::{IdKind, Operator, OperatorError, OperatorResult};
@@ -262,10 +264,8 @@ impl HashKey {
             )
         };
         let counts = |counts: &std::collections::HashMap<String, u64>| {
-            let mut counts: Vec<_> = counts.iter().collect();
-            counts.sort();
             HashKey::Composite(
-                counts
+                counts_by_replica(counts)
                     .into_iter()
                     .flat_map(|(replica, &count)| {
                         [

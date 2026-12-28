@@ -505,7 +505,7 @@ impl Binder {
             return;
         }
         let mut names: Vec<&String> = outside.iter().collect();
-        names.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         for name in names {
             let is_a_word = name.starts_with(char::is_alphabetic)
                 && name.chars().all(|c| c.is_alphanumeric() || c == '_');

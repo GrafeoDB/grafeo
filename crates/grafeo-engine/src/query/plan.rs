@@ -3947,7 +3947,7 @@ pub fn graphs_read<'a>(
 ) -> GraphsRead<'a> {
     let once = |names: &'a [String]| {
         let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
-        names.sort_unstable();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         names.dedup();
         GraphsRead::Named(names)
     };

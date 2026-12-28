@@ -2796,7 +2796,7 @@ impl RdfPlanner {
         }
 
         // Sort by cardinality (smallest first) so we build on smaller inputs
-        planned.sort_by(|a, b| a.3.total_cmp(&b.3));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut planned, |a, b| a.3.total_cmp(&b.3));
 
         // Fold with pairwise hash joins, each time on the smallest input that
         // shares a variable with the rows so far (see `next_join_input`); a
@@ -4757,7 +4757,7 @@ impl RdfTripleScanOperator {
                         // two of the graphs, or in a graph listed twice, is there once.
                         let mut unique_graphs: Vec<&str> =
                             ds.default_graphs.iter().map(String::as_str).collect();
-                        unique_graphs.sort_unstable();
+                        grafeo_common::utils::sorting::sort_rarely_by(&mut unique_graphs, Ord::cmp);
                         unique_graphs.dedup();
                         let found = self.find_in(Some(&unique_graphs));
                         let mut merged = Vec::with_capacity(found.len());
@@ -5287,8 +5287,8 @@ fn union_branch_pattern(branch: &LogicalOperator) -> Option<&LogicalOperator> {
                     },
                 )
                 .collect::<Option<Vec<&str>>>()?;
-            variables.sort_unstable();
-            kept.sort_unstable();
+            grafeo_common::utils::sorting::sort_rarely_by(&mut variables, Ord::cmp);
+            grafeo_common::utils::sorting::sort_rarely_by(&mut kept, Ord::cmp);
             (variables == kept).then_some(pattern)
         }
         _ => None,

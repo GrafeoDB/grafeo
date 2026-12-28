@@ -217,9 +217,8 @@ fn sorted_counts<S: serde::Serializer>(
 }
 
 /// A counter's entries in replica order, whatever order its map iterates in.
-pub(crate) fn counts_by_replica(
-    counts: &std::collections::HashMap<String, u64>,
-) -> Vec<(&String, &u64)> {
+#[must_use]
+pub fn counts_by_replica(counts: &std::collections::HashMap<String, u64>) -> Vec<(&String, &u64)> {
     let mut entries: Vec<_> = counts.iter().collect();
     entries.sort_unstable_by_key(|&(replica, _)| replica);
     entries

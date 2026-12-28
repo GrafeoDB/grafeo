@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 /// Sorts `items` stably, as `slice::sort_by` does, with one shared sort of their positions.
 ///
 /// `slice::sort_by` compiles its whole sort again for every element type, about 1 KB gzipped
-/// each. This one adds only the comparison and the moves. For catalog lists and reports, not
-/// for rows.
+/// each. This one adds only the comparison and the moves. For the names of a statement, catalog
+/// lists and reports, not for rows.
 pub fn sort_rarely_by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
     if items.len() < 2 {
         return; // no list of positions for a statement's one warning

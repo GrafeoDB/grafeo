@@ -1859,7 +1859,7 @@ impl CypherTranslator {
             .filter(|name| self.names.is_in_star(name))
             .cloned()
             .collect();
-        names.sort();
+        names.sort_unstable();
         for item in items {
             star_item_name(clause, item, Some(&bound))?;
         }
@@ -3254,7 +3254,7 @@ impl CypherTranslator {
         if kept.is_empty() {
             return Ok(wrap_filter(plan, predicate));
         }
-        kept.sort();
+        kept.sort_unstable();
         let (plan, kept_them) = super::common::keep_columns(plan, &kept);
         let plan = wrap_filter(plan, predicate);
         if !kept_them {
@@ -4120,7 +4120,7 @@ impl CypherTranslator {
             .filter(|name| named.as_ref().is_none_or(|named| named.contains(*name)))
             .cloned()
             .collect();
-        imports.sort();
+        imports.sort_unstable();
         imports
     }
 

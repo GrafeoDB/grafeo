@@ -969,7 +969,7 @@ impl GqlTranslator {
             return input;
         }
         let mut kept: Vec<&String> = bound.iter().collect();
-        kept.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut kept, Ord::cmp);
         let mut projections: Vec<Projection> = kept
             .into_iter()
             .map(|name| Projection {
@@ -4215,7 +4215,7 @@ impl GqlTranslator {
     /// them, not in the search nor in the steps, and a misspelled one stays an error.
     fn names_are_bound(&self, names: HashSet<String>) -> LogicalExpression {
         let mut names: Vec<_> = names.into_iter().collect();
-        names.sort_unstable();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         LogicalExpression::ListPredicate {
             kind: plan::ListPredicateKind::All,
             variable: self.names.next("_name_"),

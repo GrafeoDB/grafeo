@@ -127,7 +127,7 @@ impl PatternConditions {
             let mut read = HashSet::new();
             collect_expression_variables(&part, &mut read);
             let mut read: Vec<_> = read.intersection(&elsewhere).cloned().collect();
-            read.sort_unstable();
+            grafeo_common::utils::sorting::sort_rarely_by(&mut read, Ord::cmp);
             read.into_iter()
                 .fold(part, |part, name| LogicalExpression::ListPredicate {
                     kind: ListPredicateKind::All,

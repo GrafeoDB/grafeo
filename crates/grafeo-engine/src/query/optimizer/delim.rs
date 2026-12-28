@@ -252,7 +252,7 @@ fn delim_join_of(
     if shared.is_empty() {
         return None;
     }
-    shared.sort();
+    shared.sort_unstable();
     let rewritten = start_from_values(subplan.clone(), &shared)?;
     let before = plan_depth(&rewritten, usize::MAX, true);
     let row = shared.iter().cloned().collect();

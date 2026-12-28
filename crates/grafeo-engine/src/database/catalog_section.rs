@@ -278,7 +278,7 @@ impl GraphIndexes {
     /// The indexes of `store`, the graph `graph`.
     fn of<S: CatalogStore>(store: &S, graph: Option<String>) -> Self {
         let mut property = store.property_index_keys();
-        property.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut property, Ord::cmp);
 
         #[cfg(feature = "vector-index")]
         let mut vector: Vec<VectorIndexDefinition> = store
@@ -568,7 +568,7 @@ impl<S: CatalogStore> CatalogSection<S> {
     fn collect_graph_indexes(&self) -> Vec<GraphIndexes> {
         let mut graphs = vec![GraphIndexes::of(&*self.store, None)];
         let mut names = self.store.graph_names();
-        names.sort();
+        names.sort_unstable();
         for name in names {
             if let Some(graph) = self.store.graph(&name) {
                 let indexes = GraphIndexes::of(&*graph, Some(name));
@@ -932,7 +932,7 @@ fn catalog_records_with_fallback(
             constraints,
         )
     });
-    schema.schemas.sort();
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.schemas, Ord::cmp);
     grafeo_common::utils::sorting::sort_rarely_by(&mut schema.node_types, |a, b| {
         a.name.cmp(&b.name)
     });

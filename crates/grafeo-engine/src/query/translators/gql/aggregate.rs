@@ -612,7 +612,7 @@ impl GqlTranslator {
                 .iter()
                 .filter(|name| self.call_imports.contains(name) && !imports_read.contains(*name))
                 .collect();
-            read.sort();
+            grafeo_common::utils::sorting::sort_rarely_by(&mut read, Ord::cmp);
             imports_read.extend(read.into_iter().cloned());
             if let Some(name) = names
                 .iter()
@@ -699,7 +699,7 @@ impl GqlTranslator {
             .into_iter()
             .filter(|name| self.call_imports.contains(name) && !is_key(name) && !is_aggregate(name))
             .collect();
-        imports.sort();
+        imports.sort_unstable();
         Ok(imports)
     }
 
@@ -1054,7 +1054,7 @@ impl GqlTranslator {
         let mut reads = HashSet::new();
         collect_expression_variables(&self.translate_expression(expr)?, &mut reads);
         let mut reads: Vec<_> = reads.into_iter().collect();
-        reads.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut reads, Ord::cmp);
         for name in reads {
             if let Some(binding) = bindings.iter().rev().find(|binding| binding.name == name) {
                 if let Some(origin) = &binding.local_origin {

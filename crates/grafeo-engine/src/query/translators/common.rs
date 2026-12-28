@@ -80,7 +80,7 @@ pub(crate) fn expand_subquery_return_star(
             generated.is_in_star(name) && !outer.contains(name) && !repeated.contains(name)
         })
         .collect();
-    names.sort();
+    names.sort_unstable();
     ret.items = names
         .into_iter()
         .map(|name| ReturnItem {
@@ -677,7 +677,7 @@ pub(crate) fn resolve_implicitly_grouped(
                     && !imports_read.contains(*name)
             })
             .collect();
-        read.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut read, Ord::cmp);
         imports_read.extend(read.into_iter().cloned());
         if let Some(name) = names
             .iter()
@@ -722,7 +722,7 @@ pub(crate) fn call_imports(
 ) -> Vec<String> {
     if shared_variables.iter().any(|name| name == "*") {
         let mut names: Vec<String> = outer.into_iter().flatten().cloned().collect();
-        names.sort();
+        names.sort_unstable();
         return names;
     }
     shared_variables.to_vec()
@@ -924,7 +924,7 @@ pub(crate) fn sort_keeping_input(
     if kept.is_empty() && !whole_input {
         return Ok(wrap_sort(plan, keys));
     }
-    kept.sort();
+    kept.sort_unstable();
     let (mut plan, kept_them) = keep_columns(plan, &kept);
     if !kept_them {
         return Ok(wrap_sort(plan, keys));
@@ -2407,7 +2407,7 @@ pub(crate) fn comma_part_join_variables(
         .filter(|name| clause.contains(*name) || input.contains(*name))
         .cloned()
         .collect();
-    shared.sort();
+    shared.sort_unstable();
     shared
 }
 

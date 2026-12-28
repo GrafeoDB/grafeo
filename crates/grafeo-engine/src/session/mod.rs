@@ -237,7 +237,7 @@ fn declared_properties(properties: &[crate::catalog::TypedProperty]) -> Vec<Stri
 fn same_names(first: &[String], second: &[String]) -> bool {
     let sorted = |names: &[String]| {
         let mut names = names.to_vec();
-        names.sort_unstable();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         names
     };
     sorted(first) == sorted(second)
@@ -1170,7 +1170,7 @@ impl SessionInner {
             })
             .map(|def| def.name)
             .collect();
-        listing.sort();
+        listing.sort_unstable();
         let Some(graph_type) = listing.first() else {
             return Ok(());
         };
@@ -1993,7 +1993,7 @@ impl SessionInner {
             }
             SessionCommand::ShowProjections => {
                 let mut names: Vec<String> = self.projections.read().keys().cloned().collect();
-                names.sort();
+                names.sort_unstable();
                 let rows: Vec<Vec<Value>> =
                     names.into_iter().map(|n| vec![Value::from(n)]).collect();
                 Ok(QueryResult {
@@ -4445,7 +4445,7 @@ impl SessionInner {
             }
             None => all_names.into_iter().filter(|n| !n.contains('/')).collect(),
         };
-        names.sort();
+        names.sort_unstable();
 
         let rows: Vec<Vec<Value>> = names.into_iter().map(|n| vec![Value::from(n)]).collect();
         Ok(QueryResult {
@@ -4460,7 +4460,7 @@ impl SessionInner {
     #[cfg(feature = "gql")]
     fn execute_show_schemas(&self) -> Result<QueryResult> {
         let mut names = self.effective_catalog().schema_names();
-        names.sort();
+        names.sort_unstable();
         let rows: Vec<Vec<Value>> = names.into_iter().map(|n| vec![Value::from(n)]).collect();
         Ok(QueryResult {
             columns: vec!["name".to_string()],

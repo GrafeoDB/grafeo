@@ -908,7 +908,9 @@ impl Section for VectorStoreSection {
             .iter()
             .filter(|(_, index)| matches!(**index, VectorIndexKind::Hnsw(_)))
             .collect();
-        indexes.sort_by(|(left, _), (right, _)| left.cmp(right));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut indexes, |(left, _), (right, _)| {
+            left.cmp(right)
+        });
         sink.write_chunk(ChunkMeta::meta(), &encode_meta(&indexes, self.caps)?)?;
         for (position, (key, index)) in indexes.into_iter().enumerate() {
             let stream = u32::try_from(position).map_err(|_| {

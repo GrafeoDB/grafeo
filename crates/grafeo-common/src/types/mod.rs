@@ -50,9 +50,9 @@ pub use term_id::{TermId, TermIdKind};
 pub use time::Time;
 pub use timestamp::Timestamp;
 pub use validity::ValidityTs;
-pub(crate) use value::counts_by_replica;
 pub use value::{
     HashableValue, NumberTextError, OrderableValue, OrderedFloat64, PropertyKey, Value,
+    counts_by_replica,
 };
 pub use value_type::ValueType;
 pub use zoned_datetime::ZonedDatetime;

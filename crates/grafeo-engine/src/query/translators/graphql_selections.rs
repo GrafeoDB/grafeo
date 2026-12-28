@@ -461,7 +461,7 @@ impl<'d> Collected<'d> {
 fn are_equal(one: &ast::Field, other: &ast::Field) -> bool {
     fn by_name(arguments: &[ast::Argument]) -> Vec<&ast::Argument> {
         let mut arguments: Vec<_> = arguments.iter().collect();
-        arguments.sort_by_key(|argument| &argument.name);
+        grafeo_common::utils::sorting::sort_rarely_by(&mut arguments, |a, b| a.name.cmp(&b.name));
         arguments
     }
     one.name == other.name

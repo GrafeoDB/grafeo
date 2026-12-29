@@ -49,8 +49,7 @@
 //! or index's bytes. The text section's exception to bounded memory: to
 //! write in a defined order it gathers references to the index's terms (16
 //! bytes per term) and a copy of its document lengths (16 bytes per
-//! document), plus a sorted copy of one posting list at a time when the
-//! index does not hold that list in node order (16 bytes per posting).
+//! document).
 //!
 //! The checkpoint holds the index's read lock while it writes the index's
 //! stream to the sink, so a writer of that index (and, as `parking_lot` is
@@ -1744,8 +1743,7 @@ mod tests {
     fn the_same_postings_write_the_same_bytes_whatever_the_insert_history() {
         let documents: Vec<(u64, String)> = (1..=60).map(|seed| (seed, document(seed))).collect();
         let forward = index_of(BM25Config::default(), documents.clone());
-        // Inserted backwards, then every third document indexed again, which
-        // moves it to the end of its lists.
+        // Inserted backwards, then every third document indexed again.
         let mut backward = InvertedIndex::new(BM25Config::default());
         for (node, text) in documents.iter().rev() {
             backward.insert(NodeId::new(*node), text);
@@ -1753,10 +1751,10 @@ mod tests {
         for (node, text) in documents.iter().filter(|(node, _)| node % 3 == 0) {
             backward.insert(NodeId::new(*node), text);
         }
-        assert_ne!(
+        assert_eq!(
             backward.snapshot(),
             forward.read().snapshot(),
-            "the two indexes hold their lists in different orders"
+            "both hold their lists in node order"
         );
         let first = chunks(&written(vec![("Doc:body".to_string(), forward)], TINY));
         assert_eq!(

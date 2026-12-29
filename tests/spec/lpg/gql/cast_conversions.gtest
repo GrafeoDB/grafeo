@@ -353,6 +353,19 @@ tests:
       rows:
         - [[1, 2], true, true]
 
+  # The scalar CAST takes no INT32 and no MAP: items of the type stay, any other fails.
+  - name: cast_to_a_list_of_a_type_no_value_converts_to_fails
+    query: "RETURN CAST([1] AS LIST<INT32>) AS a"
+    expect:
+      error: "CAST to LIST<INT32> is not supported"
+      gql_status: "42000"
+
+  - name: cast_to_a_list_of_maps_or_lists_keeps_them
+    query: "RETURN CAST([{a: 1}] AS LIST<MAP>)[0]['a'] AS a, CAST([1, [2]] AS LIST<LIST>) AS lists, CAST([] AS LIST<INT32>) AS none"
+    expect:
+      rows:
+        - [1, [[1], [2]], []]
+
   # ---------------------------------------------------------------------------
   # Synonyms, null, unknown types
   # ---------------------------------------------------------------------------
@@ -392,3 +405,9 @@ tests:
     expect:
       error: "Unsupported CAST type: NOSUCHTYPE"
       gql_status: "42001"
+
+  - name: cast_a_list_of_maps_converts_each_map_as_a_cast_of_it
+    query: "LET t = CAST([{hour: 10, minute: 5}, '11:30'] AS LIST<TIME>) RETURN t[0].hour AS a, t[0].minute AS b, t[1].hour AS c, CAST([{year: 2024, month: 5, day: 1}] AS LIST<DATE>) = [CAST({year: 2024, month: 5, day: 1} AS DATE)] AS d, CAST([{days: 2}] AS LIST<DURATION>) = [CAST({days: 2} AS DURATION)] AS e"
+    expect:
+      rows:
+        - [10, 5, 11, true, true]

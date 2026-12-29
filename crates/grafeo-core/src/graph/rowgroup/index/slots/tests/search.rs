@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 
 use super::super::Kind;
 use super::*;
+use crate::graph::conformance::Rng;
 use crate::graph::rowgroup::{IndexNotice, IndexSearch, ReclaimBudget, ReclaimCause};
 use crate::index::text::{InvertedIndex, TextIndexOptions};
 use crate::index::vector::{
@@ -74,16 +75,21 @@ fn create(store: &RowGroupStore, kind: Kind) {
     if kind == Kind::Vector {
         return put_built_at_once(store, HnswIndex::new(config()).into());
     }
+    let index = Arc::new(RwLock::new(text_index_of_now(store)));
+    store
+        .add_text_index("Repository", property(kind), index)
+        .unwrap();
+}
+
+/// A text index of what a reader of now sees on the repositories.
+fn text_index_of_now(store: &RowGroupStore) -> InvertedIndex {
     let mut index = InvertedIndex::with_options(options());
-    for (id, value) in values(store, kind) {
+    for (id, value) in values(store, Kind::Text) {
         if let Value::String(text) = value {
             index.insert(id, &text);
         }
     }
-    let index = Arc::new(RwLock::new(index));
-    store
-        .add_text_index("Repository", property(kind), index)
-        .unwrap();
+    index
 }
 
 /// [`create`] of a vector index: `index`, an empty one, with the vectors of now.
@@ -873,4 +879,231 @@ fn a_search_build_loads_again_what_leaves_memory_before_its_hold() {
             }
         }
     }
+}
+
+/// How often a removal walked every list of the text index on the repositories.
+fn walks(store: &RowGroupStore) -> usize {
+    let index = store.get_text_index("Repository", "readme").unwrap();
+    let index = index.read();
+    index.walks
+}
+
+/// Every write that changes a document finds it by the text the index holds, without a walk of
+/// the lists: committed, rolled back whole and rolled back to a savepoint.
+#[test]
+fn a_changed_document_is_found_by_its_old_text() {
+    type Write = fn(&mut Tx<'_, RowGroupStore>, &[NodeId]);
+    let writes: [(&str, Write); 13] = [
+        ("a text", |tx, nodes| {
+            tx.set_node(nodes[1], "readme", Value::from("Prague engine"))
+                .unwrap();
+        }),
+        ("the same text", |tx, nodes| {
+            let same = value(Kind::Text, 1);
+            tx.set_node(nodes[1], "readme", same).unwrap();
+        }),
+        ("two texts", |tx, nodes| {
+            tx.set_node(nodes[1], "readme", Value::from("Prague engine"))
+                .unwrap();
+            tx.set_node(nodes[1], "readme", Value::from("Paris engine engine"))
+                .unwrap();
+        }),
+        ("a number, then a text", |tx, nodes| {
+            tx.set_node(nodes[1], "readme", Value::Int64(19)).unwrap();
+            tx.set_node(nodes[1], "readme", Value::from("Berlin engine"))
+                .unwrap();
+        }),
+        ("a number", |tx, nodes| {
+            tx.set_node(nodes[1], "readme", Value::Int64(19)).unwrap();
+        }),
+        ("no text", |tx, nodes| {
+            tx.remove_node_value(nodes[1], "readme").unwrap();
+        }),
+        ("no label", |tx, nodes| {
+            tx.remove_label(nodes[1], "Repository").unwrap();
+        }),
+        ("no label, then a text", |tx, nodes| {
+            tx.remove_label(nodes[1], "Repository").unwrap();
+            tx.set_node(nodes[1], "readme", Value::from("Prague engine"))
+                .unwrap();
+        }),
+        ("a text, then no label", |tx, nodes| {
+            tx.set_node(nodes[1], "readme", Value::from("Prague engine"))
+                .unwrap();
+            tx.remove_label(nodes[1], "Repository").unwrap();
+        }),
+        ("no label and the label again", |tx, nodes| {
+            tx.remove_label(nodes[1], "Repository").unwrap();
+            tx.set_node(nodes[1], "readme", Value::from("Prague engine"))
+                .unwrap();
+            tx.add_label(nodes[1], "Repository").unwrap();
+        }),
+        ("the label on a node with a text", |tx, nodes| {
+            tx.add_label(nodes[5], "Repository").unwrap();
+        }),
+        ("a text on a node without the label", |tx, nodes| {
+            tx.set_node(nodes[5], "readme", Value::from("Prague engine"))
+                .unwrap();
+        }),
+        ("a new node", |tx, _| {
+            let text = Value::from("Prague engine");
+            let id = tx
+                .create_node(&["Repository"], &[("readme", text)])
+                .unwrap();
+            tx.set_node(id, "readme", Value::from("Paris engine"))
+                .unwrap();
+        }),
+    ];
+    for (what, write) in writes {
+        for end in ["commit", "rollback", "savepoint"] {
+            let (store, nodes) = readmes(1);
+            declare(&store, Kind::Text, "Repository");
+            searched(&store, Kind::Text, "Repository").unwrap();
+            let mut tx = Tx::begin(&store, 90);
+            // A write of its own before the savepoint, on the same node.
+            if end == "savepoint" {
+                tx.set_node(nodes[1], "readme", Value::from("Amsterdam engine"))
+                    .unwrap();
+            }
+            let mark = tx.mark();
+            write(&mut tx, &nodes);
+            match end {
+                "commit" => {
+                    tx.commit().unwrap();
+                }
+                "rollback" => tx.roll_back().unwrap(),
+                _ => {
+                    tx.roll_back_to(mark).unwrap();
+                    tx.commit().unwrap();
+                }
+            }
+            assert_eq!(walks(&store), 0, "{what}, {end}");
+            assert_as_created(&store, Kind::Text);
+        }
+    }
+}
+
+/// The deleted documents of a collect go in one walk of the lists, however many there are and in
+/// however many row groups; a collect without one walks none, and waits for no reader of the
+/// index.
+#[test]
+fn a_collect_takes_its_deleted_documents_out_in_one_walk() {
+    let (store, nodes) = readmes(3);
+    declare(&store, Kind::Text, "Repository");
+    searched(&store, Kind::Text, "Repository").unwrap();
+    let mut tx = Tx::begin(&store, 90);
+    for id in nodes.iter().skip(1).step_by(3) {
+        tx.delete_node(*id).unwrap();
+    }
+    tx.commit().unwrap();
+    collect(&store, store.current_epoch());
+    assert_eq!(walks(&store), 1);
+    // An issue is in no index, and a deleted one is no work for this one.
+    let mut tx = Tx::begin(&store, 91);
+    tx.delete_node(nodes[0]).unwrap();
+    tx.commit().unwrap();
+    let index = store.get_text_index("Repository", "readme").unwrap();
+    let reader = index.read();
+    let (done, collected) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            collect(&store, store.current_epoch());
+            done.send(()).unwrap();
+        });
+        let waited = collected.recv_timeout(Duration::from_secs(60));
+        // Let go first, or a collect that waits would hang the test.
+        drop(reader);
+        waited.expect("the collect waits for a reader of the index");
+    });
+    assert_eq!(walks(&store), 1);
+    assert_as_created(&store, Kind::Text);
+}
+
+/// What an index holds under the id a new node gets is replaced, though no write knows its text.
+#[test]
+fn a_new_node_replaces_what_the_index_holds_under_its_id() {
+    let (store, _) = readmes(1);
+    declare(&store, Kind::Text, "Repository");
+    searched(&store, Kind::Text, "Repository").unwrap();
+    let index = store.get_text_index("Repository", "readme").unwrap();
+    let next = NodeId::new(store.next_node_id());
+    index.write().insert(next, "a leftover engine in Prague");
+    let mut tx = Tx::begin(&store, 90);
+    let created = tx
+        .create_node(&["Repository"], &[("readme", Value::from("Paris engine"))])
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(created, next);
+    assert_as_created(&store, Kind::Text);
+}
+
+/// Random writes, rollbacks and collects: after each collect the index is the one built from the
+/// rows, and only a collect walked its lists.
+#[test]
+fn seeded_writes_keep_the_text_index_that_of_the_rows() {
+    for seed in 1..=40 {
+        let mut rng = Rng::new(seed);
+        let (store, mut nodes) = readmes(2);
+        declare(&store, Kind::Text, "Repository");
+        searched(&store, Kind::Text, "Repository").unwrap();
+        for round in 0..20_u64 {
+            let mut tx = Tx::begin(&store, 90 + round);
+            let mut created = Vec::new();
+            for _ in 0..=rng.below(6) {
+                // Few nodes, so that a transaction writes one more than once.
+                let id = nodes[rng.below(8)];
+                let words = ["Prague", "Paris", "engine", "Berlin", "engine 3"];
+                let text = Value::from(format!("{} {}", words[rng.below(5)], words[rng.below(5)]));
+                let mark = tx.mark();
+                // A write that changes nothing is refused, which is no matter here.
+                match rng.below(9) {
+                    0..=2 => drop(tx.set_node(id, "readme", text)),
+                    3 => drop(tx.set_node(id, "readme", Value::Int64(rng.int(9)))),
+                    4 => drop(tx.remove_node_value(id, "readme")),
+                    5 => drop(tx.remove_label(id, "Repository")),
+                    6 => drop(tx.add_label(id, "Repository")),
+                    7 => drop(tx.delete_node(id)),
+                    _ => created.push(
+                        tx.create_node(&["Repository"], &[("readme", text)])
+                            .unwrap(),
+                    ),
+                }
+                if rng.below(5) == 0 {
+                    tx.roll_back_to(mark).unwrap();
+                }
+            }
+            if rng.below(3) == 0 {
+                tx.roll_back().unwrap();
+            } else {
+                tx.commit().unwrap();
+                nodes.splice(..0, created);
+            }
+            assert!(walks(&store) as u64 <= round, "seed {seed}, round {round}");
+            collect(&store, store.current_epoch());
+            let index = store.get_text_index("Repository", "readme").unwrap();
+            let held = index.read().snapshot();
+            let built = text_index_of_now(&store).snapshot();
+            assert_eq!(held, built, "seed {seed}, round {round}");
+            assert_eq!(store.account_mismatches(), Vec::new());
+        }
+    }
+}
+
+/// A text set on a node whose row group is in the file: the parts load, the write runs again, and
+/// the document is found by its old text still.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_text_set_on_a_node_in_the_file_finds_its_document() {
+    let (store, nodes) = readmes(1);
+    declare(&store, Kind::Text, "Repository");
+    searched(&store, Kind::Text, "Repository").unwrap();
+    let store = on_file(store);
+    let mut tx = Tx::begin(&*store, 90);
+    tx.set_node(nodes[1], "readme", Value::from("Prague engine"))
+        .unwrap();
+    tx.remove_node_value(nodes[2], "readme").unwrap();
+    tx.remove_label(nodes[3], "Repository").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(walks(&store), 0);
+    assert_as_created(&store, Kind::Text);
 }

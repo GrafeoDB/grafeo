@@ -482,7 +482,7 @@ impl Inner {
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, Some(name.as_str()), None, true)?;
+            self.sync_searches(raw, Some(name.as_str()), None, true, replaced)?;
         }
         Ok(())
     }
@@ -591,7 +591,7 @@ impl Inner {
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, None, label, false)?;
+            self.sync_searches(raw, None, label, false, None)?;
         }
         Ok(())
     }
@@ -638,7 +638,7 @@ impl Inner {
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, None, None, true)?;
+            self.sync_searches(raw, None, None, true, None)?;
         }
         Ok(())
     }
@@ -681,7 +681,7 @@ impl Inner {
             }
         }
         #[cfg(feature = "text-index")]
-        self.unindex_text(id);
+        self.unindex_text(raw)?;
         #[cfg(feature = "vector-index")]
         self.unindex_vectors(id);
         Ok(())
@@ -742,7 +742,8 @@ impl Inner {
     /// Brings the text and vector indexes in line with node `raw`: those on
     /// key `key` (`None`: any) and of label `label` (`None`: any).
     /// `value_changed` makes an index that holds the node take
-    /// its newest value again.
+    /// its newest value again; a write of one value names the one it
+    /// `replaced`.
     #[cfg(any(feature = "text-index", feature = "vector-index"))]
     fn sync_searches(
         &self,
@@ -750,9 +751,12 @@ impl Inner {
         key: Option<&str>,
         label: Option<&str>,
         value_changed: bool,
+        replaced: Option<&Value>,
     ) -> Result<(), Missing> {
         #[cfg(feature = "text-index")]
-        self.sync_text(raw, key, label, value_changed)?;
+        self.sync_text(raw, key, label, value_changed, replaced)?;
+        #[cfg(not(feature = "text-index"))]
+        let _ = replaced;
         #[cfg(feature = "vector-index")]
         self.sync_vectors(raw, key, label, value_changed)?;
         Ok(())
@@ -769,6 +773,7 @@ impl Inner {
         if self.indexes.kept_text().next().is_none() {
             return;
         }
+        let mut deleted = Vec::new();
         for (number, group) in groups
             .iter()
             .filter_map(|number| Some((number, self.node_group(*number)?)))
@@ -780,9 +785,11 @@ impl Inner {
                 .into_iter()
                 .flat_map(|versions| versions.deleted_by(horizon))
             {
-                self.unindex_text(NodeId::new(number * ROWS_PER_GROUP + row as u64));
+                deleted.push(NodeId::new(number * ROWS_PER_GROUP + row as u64));
             }
         }
+        deleted.sort_unstable();
+        self.unindex_texts(&deleted);
     }
 
     /// Takes out what no reader at `horizon` or later can find any more,

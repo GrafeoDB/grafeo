@@ -185,7 +185,7 @@ impl GqlTranslator {
         }
 
         // What the MERGE binds: the pattern's elements the row does not hold.
-        let outer_names = input
+        let mut outer_names = input
             .bound_variables(self.call_scope.borrow().as_ref())
             .ok_or_else(|| {
                 Error::from(QueryError::unsupported(
@@ -219,6 +219,18 @@ impl GqlTranslator {
                 new.push(element);
             }
         }
+        let input = super::super::common::hold_volatile_values(
+            input,
+            &mut outer_names,
+            merge_clause.on_create.is_some() || merge_clause.on_match.is_some(),
+            std::iter::once(&mut path.source.properties).chain(
+                (path.edges.iter_mut())
+                    .flat_map(|edge| [&mut edge.properties, &mut edge.target.properties]),
+            ),
+            &self.names,
+            ast::Expression::Variable,
+            |value| self.translate_expression(value),
+        )?;
 
         // What the insert branch claims (see
         // `claim_merge_pattern`): the nodes in path order, and each edge with

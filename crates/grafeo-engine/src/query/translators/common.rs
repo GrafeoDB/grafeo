@@ -126,6 +126,56 @@ fn final_return_mut(plan: &mut LogicalOperator) -> Option<&mut ReturnOp> {
     }
 }
 
+/// `input` with a column for each value in `maps`, the property maps of a MERGE of a path, that is
+/// another one each time it is worked out (`rand()`). The entry reads the column instead, so the
+/// match and the create of a row see one value. `row`, the names of the input, takes the columns'
+/// names. A value that reads anything but the row stays where it is. So does one that reads the
+/// row when the MERGE `sets` something, which the next row may read: that value is worked out
+/// for the match and again for the create.
+///
+/// # Errors
+///
+/// What `translate` gives for a value it cannot translate.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(super) fn hold_volatile_values<'a, E: 'a>(
+    input: LogicalOperator,
+    row: &mut HashSet<String>,
+    sets: bool,
+    maps: impl Iterator<Item = &'a mut Vec<(String, E)>>,
+    names: &GeneratedNames,
+    variable: impl Fn(String) -> E,
+    translate: impl Fn(&E) -> Result<LogicalExpression>,
+) -> Result<LogicalOperator> {
+    let mut projections = Vec::new();
+    for (_, value) in maps.flatten() {
+        let expression = translate(value)?;
+        let mut read = HashSet::new();
+        crate::query::plan::collect_expression_variables(&expression, &mut read);
+        if crate::query::optimizer::stays_in_place(&expression)
+            && !crate::query::plan::has_subquery(&expression)
+            && read.is_subset(row)
+            && (read.is_empty() || !sets)
+        {
+            let name = names.next("_held_");
+            *value = variable(name.clone());
+            projections.push(Projection {
+                expression,
+                alias: Some(name),
+            });
+        }
+    }
+    if projections.is_empty() {
+        return Ok(input);
+    }
+    row.extend(projections.iter().filter_map(|held| held.alias.clone()));
+    Ok(LogicalOperator::Project(ProjectOp {
+        projections,
+        input: Box::new(input),
+        pass_through_input: true,
+        group_variables: Vec::new(),
+    }))
+}
+
 /// Gives the one CREATE of `branch`, the create branch of a MERGE of a path,
 /// the claim of the pattern it creates (see
 /// [`PatternClaim`](crate::query::plan::PatternClaim)): `nodes`, the node
@@ -1741,14 +1791,15 @@ pub(crate) struct EdgeOccurrence {
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 impl EdgeOccurrence {
     /// Whether this edge pattern and `other` can bind one edge: an edge has
-    /// one type, so two patterns that allow no common type never do.
+    /// one type, so two patterns that allow no common type, in any letter case,
+    /// never do.
     fn may_bind_the_edge_of(&self, other: &Self) -> bool {
         self.types.is_empty()
             || other.types.is_empty()
-            || self
-                .types
-                .iter()
-                .any(|edge_type| other.types.contains(edge_type))
+            || self.types.iter().any(|edge_type| {
+                let same = |name: &String| name.eq_ignore_ascii_case(edge_type);
+                other.types.iter().any(same)
+            })
     }
 
     /// The edges the pattern binds, as a list. An edge that
@@ -3311,8 +3362,14 @@ mod tests {
             "the untyped pattern may share an edge with both"
         );
         assert_eq!(
-            edges_to_compare(&[knows.clone(), likes, knows.clone(), knows], true),
+            edges_to_compare(&[knows.clone(), likes, knows.clone(), knows.clone()], true),
             [vec![0, 2, 3]]
+        );
+        let lower = edge("d", false, &["likes", "knows"]);
+        assert_eq!(
+            edges_to_compare(&[knows, lower], true),
+            [vec![0, 1]],
+            "types match in any letter case"
         );
     }
 

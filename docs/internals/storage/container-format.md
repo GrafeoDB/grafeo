@@ -1005,7 +1005,7 @@ These sections hold more, in proportion to their data:
 | `LPG_STORE` | The ids of the rows of one of the store's row groups being written (16 bytes per node or edge, at most 1 MiB) | |
 | `RDF_STORE` | A reference to every triple, sorted (8 bytes per triple) | |
 | `VECTOR_STORE` | A reference to every node of an in-memory topology, sorted by id (16 bytes per node) | |
-| `TEXT_INDEX` | References to the terms (16 bytes per term), a copy of the document lengths (16 bytes per document) and, for a posting list not held in node order, a sorted copy of it (16 bytes per posting) | Each document's length and the part of it the term frequencies read so far leave uncovered (16 bytes per document) |
+| `TEXT_INDEX` | References to the terms (16 bytes per term) and a copy of the document lengths (16 bytes per document) | Each document's length and the part of it the term frequencies read so far leave uncovered (16 bytes per document) |
 | `RDF_RING` | The packed term dictionary, built whole before it is written | Each of the six streams in one buffer, which becomes that part of the ring |
 
 **Locks.** A checkpoint holds commits off while it takes its snapshot and

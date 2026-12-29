@@ -3451,22 +3451,19 @@ impl ExpressionPredicate {
                 if args.len() != 2 {
                     return None;
                 }
-                let val = self.eval_expr(&args[0], chunk, row)?;
                 let Value::String(elem_type) = self.eval_expr(&args[1], chunk, row)? else {
                     return None;
                 };
-                if matches!(val, Value::Null) {
+                // The items of `CAST(... AS LIST)`; a null stays null
+                let list = self.eval_function(BuiltinFunction::ToList, &args[..1], chunk, row)?;
+                let Value::List(items) = list else {
                     return Some(Value::Null);
-                }
-                // Wrap scalar in a list first
-                let items = match val {
-                    Value::List(items) => items.to_vec(),
-                    other => vec![other],
                 };
                 // Coerce each element to the target type
                 let coerced: Option<Vec<Value>> = items
-                    .into_iter()
-                    .map(|v| self.coerce_to_type(v, &elem_type))
+                    .iter()
+                    .cloned()
+                    .map(|v| self.coerce_to_type(v, &elem_type, chunk, row))
                     .collect();
                 coerced.map(|v| Value::List(v.into()))
             }
@@ -5286,12 +5283,22 @@ impl ExpressionPredicate {
 
     /// An item of a list as `CAST(... AS LIST<type_name>)` gives it, by the scalar CAST's rules
     /// (see [`cast_operand`](Self::cast_operand)): a null stays null, and `None` is a value the
-    /// type does not take.
-    fn coerce_to_type(&self, val: Value, type_name: &str) -> Option<Value> {
+    /// type does not take. For a type the scalar CAST refuses (`INT32`, `MAP`), an item of the
+    /// type stays and any other one fails the query.
+    fn coerce_to_type(
+        &self,
+        val: Value,
+        type_name: &str,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
         if val.is_null() {
             return Some(val);
         }
-        let was_text = matches!(val, Value::String(_));
+        // By the function that the scalar CAST calls
+        let scalar_cast = |function, val| {
+            self.eval_function(function, &[FilterExpression::Literal(val)], chunk, row)
+        };
         match type_name.to_uppercase().as_str() {
             "INTEGER" | "INT" | "INT64" | "BIGINT" => {
                 self.number_to_integer(self.cast_operand(val, "INTEGER")?)
@@ -5319,11 +5326,24 @@ impl ExpressionPredicate {
                 },
                 val => matches!(val, Value::Bool(_)).then_some(val),
             },
+            "LIST" => scalar_cast(BuiltinFunction::ToList, val),
             name if Self::value_matches_type(&val, name) => Some(val),
-            // Only a temporal type reads another value: a text.
-            name => self
-                .cast_operand(val, name)
-                .filter(|cast| was_text && !matches!(cast, Value::String(_))),
+            name @ ("DATE" | "TIME" | "LOCALTIME" | "DATETIME" | "TIMESTAMP" | "LOCALDATETIME"
+            | "DURATION" | "ZONED TIME" | "ZONED DATETIME") => {
+                if matches!(val, Value::String(_)) {
+                    return self.cast_operand(val, name);
+                }
+                // `TIMESTAMP` is `DATETIME`
+                let called = name.replace("TIMESTAMP", "DATETIME").replace(' ', "_");
+                scalar_cast(BuiltinFunction::from_name(&called)?, val)
+            }
+            name => self.fail(OperatorError::query_data(
+                QueryErrorKind::Unsupported,
+                format!(
+                    "CAST to LIST<{name}> is not supported for an item of type {}",
+                    val.type_name()
+                ),
+            )),
         }
     }
 

@@ -1,0 +1,113 @@
+# Relationship types in two letter cases (Cypher)
+#
+# Types match in any letter case, so `[:KNOWS]` and `[:knows]` in one MATCH
+# can match the same relationship, and a MATCH never matches one relationship
+# twice (openCypher 9, relationship uniqueness). Up to 0.6.4 the two spellings
+# counted as two types: the one relationship between Alix and Gus matched both
+# hops, so a DELETE took Gus and a MERGE left out the path to create.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: Relationship types in two letter cases
+  dataset: empty
+
+tests:
+
+  # Mia is known by two people, Gus by one.
+  - name: two_hops_match_two_relationships
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH (x)-[:KNOWS]->(y)<-[:knows]-(z) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Vincent, Mia, Jules]
+        - [Jules, Mia, Vincent]
+
+  - name: a_delete_takes_only_the_node_two_relationships_reach
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+      - "MATCH (x)-[:KNOWS]->(y)<-[:knows]-(z) DETACH DELETE y"
+    query: "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]
+        - [Jules]
+
+  # Alix knows Gus once, so the path of two relationships is not there yet.
+  - name: a_merge_creates_the_path_that_is_not_there
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+      - "MERGE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})<-[:knows]-(:Person {name: 'Alix'})"
+    query: "MATCH (n:Person) RETURN n.name AS name, count(*) AS c"
+    expect:
+      rows:
+        - [Alix, 3]
+        - [Gus, 2]
+
+  - name: a_count_subquery
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH (y:Person) RETURN y.name AS name, COUNT { MATCH (x)-[:KNOWS]->(y)<-[:knows]-(z) } AS c"
+    expect:
+      rows:
+        - [Alix, 0]
+        - [Gus, 0]
+        - [Vincent, 0]
+        - [Mia, 2]
+        - [Jules, 0]
+
+  - name: an_exists_subquery
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH (y:Person) WHERE EXISTS { MATCH (x)-[:KNOWS]->(y)<-[:knows]-(z) } RETURN y.name AS name"
+    expect:
+      rows:
+        - [Mia]
+
+  - name: two_patterns_of_one_match
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH (x)-[:KNOWS]->(y), (z)-[:knows]->(y) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Vincent, Mia, Jules]
+        - [Jules, Mia, Vincent]
+
+  - name: a_count_of_the_matches
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH (x)-[:KNOWS]->(y)<-[:knows]-(z) RETURN count(*) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: one_of_several_types
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:LIKES]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH (x)-[:LIKES|KNOWS]->(y)<-[:knows]-(z) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Vincent, Mia, Jules]
+
+  - name: a_relationship_of_variable_length
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH (x)-[:KNOWS*1..2]->(y)<-[:knows]-(z) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Alix, Mia, Jules]
+        - [Gus, Mia, Jules]
+        - [Jules, Mia, Gus]
+
+  # A relationship matches again in a second MATCH, in any spelling.
+  - name: two_matches_may_take_one_relationship
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (x)-[:KNOWS]->(y) MATCH (y)<-[:knows]-(z) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Alix, Gus, Alix]

@@ -568,3 +568,177 @@ fn two_merges_of_a_path_that_reads_its_nodes_make_it_once() {
         }
     }
 }
+
+/// A value that is another one each time (`rand()`) in a MERGE of a path is worked out once a
+/// row: the match looked for one value and the create stored another, so a MERGE of 0 or 1 made
+/// more than two nodes.
+#[test]
+fn a_random_value_in_a_merged_path_is_one_value_a_row() {
+    const COIN: &str = "toInteger(rand() * 2)";
+    for language in LANGUAGES {
+        for (pattern, found) in [
+            (
+                format!("(y)-[:R]->(:V {{k: {COIN}}})"),
+                "MATCH (v:V) RETURN v.k",
+            ),
+            (
+                format!("(y)-[:R {{k: {COIN}}}]->(:V {{k: 0}})"),
+                "MATCH ()-[r:R]->(:V) RETURN r.k",
+            ),
+            (
+                "(y)-[:R]->(:V {k: [x IN [0] | x + toInteger(rand() * 2)][0]})".to_string(),
+                "MATCH (v:V) RETURN v.k",
+            ),
+            (
+                format!("(:V {{k: y.k + {COIN}}})-[:R]->(y)"),
+                "MATCH (v:V) RETURN v.k",
+            ),
+        ] {
+            let db = GrafeoDB::new_in_memory();
+            let session = db.session();
+            session.execute("INSERT (:Y {k: 0})").unwrap();
+            for _ in 0..100 {
+                run(&session, language, &format!("MATCH (y:Y) MERGE {pattern}"));
+            }
+            let mut stored = run(&session, language, found);
+            stored.sort_by_key(|row| row[0].as_int64());
+            assert_eq!(stored, [[int(0)], [int(1)]], "{language:?} {pattern}");
+        }
+        // Without a row before it.
+        let db = GrafeoDB::new_in_memory();
+        let session = db.session();
+        for _ in 0..100 {
+            let merge = format!("MERGE (:A {{k: 1}})-[:R]->(:V {{k: {COIN}}})");
+            run(&session, language, &merge);
+        }
+        let stored = run(&session, language, "MATCH (v:V) RETURN count(v)");
+        assert_eq!(stored, [[int(2)]], "{language:?}");
+    }
+}
+
+/// Each row has its own value, and the column that holds it is not a column of the query.
+#[test]
+fn a_random_value_in_a_merged_path_is_no_column() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session.execute("INSERT (:Y {k: 0})").unwrap();
+    let rows = run(
+        &session,
+        Language::Cypher,
+        "MATCH (y:Y) UNWIND range(1, 3) AS i MERGE (y)-[:R]->(z:Z {id: rand()}) RETURN DISTINCT z.id",
+    );
+    assert_eq!(rows.len(), 3);
+    let star = "MATCH (y:Y) MERGE (y)-[:R]->(z:Z {id: rand()}) RETURN *";
+    for result in [session.execute(star), session.execute_cypher(star)] {
+        assert_eq!(result.unwrap().columns, ["y", "z"]);
+    }
+}
+
+/// A value beside `rand()` that reads what the MERGE itself sets is read again for each row, by
+/// whatever name the row has the changed node.
+#[test]
+fn a_random_value_beside_what_the_merge_sets_is_read_for_each_row() {
+    const ADD: &str = "SET y.k = y.k + 1";
+    const LABEL: &str = "CASE WHEN 'Seen' IN labels(y) THEN 1 ELSE 0 END";
+    let found = "INSERT (y:Y {k: 0}), (y)-[:R]->(:Z {id: 0}), (y)-[:R]->(:Z {id: 1})";
+    let alone = "INSERT (:Y {k: 0})";
+    for language in LANGUAGES {
+        for (setup, row, read, set, stored) in [
+            (alone, "MATCH (y:Y)", "y.k", format!("ON CREATE {ADD}"), 3),
+            (found, "MATCH (y:Y)", "y.k", format!("ON MATCH {ADD}"), 3),
+            (
+                alone,
+                "MATCH (y:Y) WITH y, y AS q",
+                "q.k",
+                format!("ON CREATE {ADD}"),
+                3,
+            ),
+            (
+                found,
+                "MATCH (y:Y) WITH y, y AS q",
+                "q.k",
+                format!("ON MATCH {ADD}"),
+                3,
+            ),
+            (
+                alone,
+                "MATCH (y:Y), (q:Y)",
+                "q.k",
+                format!("ON CREATE {ADD}"),
+                3,
+            ),
+            (
+                alone,
+                "MATCH (y:Y) WITH y, [y] AS q",
+                "q[0].k",
+                format!("ON CREATE {ADD}"),
+                3,
+            ),
+            (
+                alone,
+                "MATCH (y:Y)",
+                LABEL,
+                "ON CREATE SET y:Seen".to_string(),
+                2,
+            ),
+        ] {
+            if matches!(language, Language::Gql) && set.contains(":Seen") {
+                continue; // GQL's ON CREATE SET takes properties only.
+            }
+            let db = GrafeoDB::new_in_memory();
+            let session = db.session();
+            session.execute(setup).unwrap();
+            let merge = format!(
+                "{row} UNWIND [1, 2, 3] AS i \
+                 MERGE (y)-[:R]->(z:Z {{id: {read} + toInteger(rand() * 0)}}) {set}"
+            );
+            run(&session, language, &merge);
+            let ids = run(&session, language, "MATCH (z:Z) RETURN z.id ORDER BY z.id");
+            let stored: Vec<_> = (0..stored).map(|id| [int(id)]).collect();
+            assert_eq!(ids, stored, "{language:?} {merge}");
+        }
+        for (setup, merge, stored) in [
+            // The matched node is the row's `w`.
+            (
+                "INSERT (:Y)-[:R]->(:Z {id: 0})",
+                "MATCH (y:Y)-[:R]->(w:Z) UNWIND [1, 2, 3] AS i \
+                 MERGE (y)-[:R]->(z:Z {id: w.id + toInteger(rand() * 0)}) \
+                 ON MATCH SET z.id = z.id + 1",
+                vec![[int(3)]],
+            ),
+            (
+                alone,
+                "MATCH (y:Y) FOREACH (i IN [1, 2, 3] | \
+                 MERGE (y)-[:R]->(:Z {id: y.k + toInteger(rand() * 0)}) \
+                 ON CREATE SET y.k = y.k + 1)",
+                vec![[int(0)], [int(1)], [int(2)]],
+            ),
+        ] {
+            if matches!(language, Language::Gql) && merge.contains("FOREACH") {
+                continue; // Cypher only.
+            }
+            let db = GrafeoDB::new_in_memory();
+            let session = db.session();
+            session.execute(setup).unwrap();
+            run(&session, language, merge);
+            let ids = run(&session, language, "MATCH (z:Z) RETURN z.id ORDER BY z.id");
+            assert_eq!(ids, stored, "{language:?} {merge}");
+        }
+        // `rand()` alone reads no row, so it is one value a row beside a SET too.
+        for (value, set) in [
+            ("toInteger(rand() * 2)", "ON CREATE SET z.at = 1"),
+            ("toInteger(rand() * 2)", "ON CREATE SET y.k = y.k + 1"),
+            ("toInteger(rand() * 2)", "ON MATCH SET z.at = 1"),
+        ] {
+            let db = GrafeoDB::new_in_memory();
+            let session = db.session();
+            session.execute(alone).unwrap();
+            let merge = format!("MATCH (y:Y) MERGE (y)-[:R]->(z:Z {{id: {value}}}) {set}");
+            for _ in 0..100 {
+                run(&session, language, &merge);
+            }
+            let count = run(&session, language, "MATCH (z:Z) RETURN count(z)");
+            assert_eq!(count, [[int(2)]], "{language:?} {merge}");
+        }
+    }
+}

@@ -1149,6 +1149,183 @@ fn a_cast_to_a_typed_list_converts_each_item_as_a_cast_of_it() {
     );
 }
 
+/// A list CAST to an item type the scalar CAST refuses keeps the items of that type and fails for
+/// any other: the list was null, and a `SET` with it removed the property.
+#[test]
+fn a_cast_to_a_list_of_a_type_no_value_converts_to_fails() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for name in [
+        "INT8", "INT32", "UINT8", "FLOAT32", "CHAR", "FOO", "MAP", "RECORD", "BYTES", "NODE",
+        "PATH", "INTERVAL",
+    ] {
+        for item in ["1", "'a'", "2.5", "true", "[1]", "date('2024-03-15')"] {
+            for items in [item.to_string(), format!("null, {item}")] {
+                let query = format!("RETURN CAST([{items}] AS LIST<{name}>) AS v");
+                assert_eq!(status(&session, &query), "42000", "{query}");
+            }
+        }
+        for (list, kept) in [("[]", "[]"), ("[null]", "[null]"), ("null", "null")] {
+            let query = format!("RETURN CAST({list} AS LIST<{name}>) AS v, {kept} AS kept");
+            let rows = gql(&session, &query);
+            assert_eq!(rows[0][0], rows[0][1], "{query}");
+        }
+    }
+    let rows = gql(
+        &session,
+        "RETURN size(CAST([{a: 1}, null] AS LIST<MAP>)) AS maps, \
+         CAST([{a: 1}] AS LIST<MAP>)[0]['a'] AS a, CAST([1, [2], 'a', null, vector([1.5])] AS LIST<LIST>) AS lists, \
+         CAST([1] AS LIST<DATE>) AS dates",
+    );
+    let list = |values: Vec<Value>| Value::List(values.into());
+    let lists = list(vec![
+        list(vec![int(1)]),
+        list(vec![int(2)]),
+        list(vec![Value::from("a")]),
+        Value::Null,
+        list(vec![Value::Float64(1.5)]),
+    ]);
+    assert_eq!(rows, [vec![int(2), int(1), lists, Value::Null]]);
+
+    session.execute("INSERT (:Stop)-[:NEXT]->(:Stop)").unwrap();
+    for cast in [
+        "[a] AS LIST<NODE>",
+        "[e] AS LIST<EDGE>",
+        "[vector([1.5])] AS LIST<VECTOR>",
+    ] {
+        let query = format!("MATCH (a)-[e:NEXT]->() RETURN CAST({cast}) AS v");
+        assert_eq!(status(&session, &query), "42000", "{query}");
+    }
+
+    // A vector as the value is the list of its numbers, as `CAST(... AS LIST)` gives it.
+    let floats = || list(vec![Value::Float64(1.5), Value::Float64(2.5)]);
+    for (cast, expected) in [
+        ("vector([1.5, 2.5]) AS LIST", floats()),
+        ("vector([1.5, 2.5]) AS LIST<FLOAT>", floats()),
+        ("vector([1.5, 2.5]) AS LIST<ANY>", floats()),
+        (
+            "vector([1.5, 2.5]) AS LIST<STRING>",
+            list(vec![Value::from("1.5"), Value::from("2.5")]),
+        ),
+        (
+            "vector([1.5, 2.5]) AS LIST<LIST>",
+            list(vec![
+                list(vec![Value::Float64(1.5)]),
+                list(vec![Value::Float64(2.5)]),
+            ]),
+        ),
+        ("null AS LIST<FLOAT>", Value::Null),
+        ("'7' AS LIST<INT>", list(vec![int(7)])),
+    ] {
+        let query = format!("RETURN CAST({cast}) AS v");
+        assert_eq!(gql(&session, &query), [vec![expected]], "{query}");
+    }
+
+    session.execute("INSERT (:Visit {k: [1, 2]})").unwrap();
+    for query in [
+        "MATCH (v:Visit) SET v.k = CAST(v.k AS LIST<INT32>)",
+        "MATCH (v:Visit) WHERE CAST(v.k AS LIST<INT32>) IS NULL DELETE v",
+    ] {
+        assert_eq!(status(&session, query), "42000", "{query}");
+        let error = session.execute(query).unwrap_err().to_string();
+        assert!(error.contains("GRAFEO-Q004"), "{query}: {error}");
+    }
+    assert_eq!(
+        gql(&session, "MATCH (v:Visit) RETURN v.k"),
+        [vec![list(vec![int(1), int(2)])]]
+    );
+}
+
+/// An item of a list CAST to a temporal type is what the scalar CAST makes of it, a map and another
+/// temporal value included: a map made the whole list null, and a `SET` with it removed the
+/// property.
+#[test]
+fn a_list_cast_converts_an_item_as_the_scalar_cast_does() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    let types = [
+        "DATE",
+        "TIME",
+        "LOCALTIME",
+        "DATETIME",
+        "TIMESTAMP",
+        "LOCALDATETIME",
+        "DURATION",
+        "ZONED TIME",
+        "ZONED DATETIME",
+    ];
+    let mut converted = 0;
+    let mut wrong = Vec::new();
+    for name in types {
+        for item in [
+            "{hour: 10, minute: 5}",
+            "{hour: 10, timezone: '+02:00'}",
+            "{year: 2024, month: 5, day: 1}",
+            "{year: 2024, month: 5, day: 1, hour: 10, timezone: '+02:00'}",
+            "{year: 2024, month: 13}",
+            "{hour: 25}",
+            "{days: 2}",
+            "{k: 1}",
+            "{}",
+            "date('2024-03-15')",
+            "time('12:34')",
+            "localtime('12:34')",
+            "datetime('2024-03-15T10:00:00Z')",
+            "localdatetime('2024-03-15T10:00:00')",
+            "duration('P2D')",
+            "1",
+            "true",
+            "[1]",
+        ] {
+            let given = |query: &str| {
+                session
+                    .execute(query)
+                    .map(|result| result.rows()[0][0].clone())
+                    .map_err(|error| grafeo_common::utils::GqlStatus::from(&error))
+            };
+            // The parser takes no `LIST<ZONED TIME>`, the function CAST calls does
+            let listed = if name.starts_with("ZONED") {
+                format!("RETURN toTypedList([null, {item}], '{name}') AS v")
+            } else {
+                format!("RETURN CAST([null, {item}] AS LIST<{name}>) AS v")
+            };
+            let expected = given(&format!("RETURN CAST({item} AS {name}) AS v")).map(|alone| {
+                if alone.is_null() {
+                    return alone;
+                }
+                converted += 1;
+                Value::List(vec![Value::Null, alone].into())
+            });
+            let list = given(&listed);
+            if list != expected {
+                wrong.push(format!("{listed}: {list:?}, not {expected:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(converted > 20, "only {converted} items converted");
+
+    let rows = gql(
+        &session,
+        "LET v = CAST([{hour: 10, minute: 5}, '11:30'] AS LIST<TIME>) \
+         LET d = CAST([{year: 2024, month: 5, day: 1}] AS LIST<DATE>) \
+         RETURN v[0].hour, v[0].minute, v[1].hour, d[0].month, \
+         CAST([{days: 2}] AS LIST<DURATION>) = [duration({days: 2})]",
+    );
+    assert_eq!(
+        rows,
+        [vec![int(10), int(5), int(11), int(5), Value::Bool(true)]]
+    );
+    session.execute("INSERT (:Visit {t: 1})").unwrap();
+    session
+        .execute("MATCH (v:Visit) SET v.t = CAST([{hour: 10}] AS LIST<TIME>)")
+        .unwrap();
+    assert_eq!(
+        gql(&session, "MATCH (v:Visit) RETURN size(v.t)"),
+        [vec![int(1)]]
+    );
+}
+
 /// A time zone that is no offset fails with 22009, a named zone by saying so: it gave null, and a
 /// `SET` with it removed the property. A null zone stays null.
 #[test]

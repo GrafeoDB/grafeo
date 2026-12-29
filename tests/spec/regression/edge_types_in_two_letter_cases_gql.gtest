@@ -1,0 +1,72 @@
+# Edge types in two letter cases under DIFFERENT EDGES (GQL)
+#
+# Types match in any letter case, so `[:KNOWS]` and `[:knows]` can bind the
+# same edge, and DIFFERENT EDGES binds no edge twice (ISO/IEC 39075:2024
+# 16.4). Up to 0.6.4 the two spellings counted as two types, so two path
+# patterns of one MATCH took the same edge.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Edge types in two letter cases
+  dataset: empty
+
+tests:
+
+  # Mia is known by two people, Gus by one.
+  - name: different_edges_over_two_patterns
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH DIFFERENT EDGES (x)-[:KNOWS]->(y), (z)-[:knows]->(y) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Vincent, Mia, Jules]
+        - [Jules, Mia, Vincent]
+
+  - name: a_delete_takes_only_the_node_two_edges_reach
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+      - "MATCH DIFFERENT EDGES (x)-[:KNOWS]->(y), (z)-[:knows]->(y) DETACH DELETE y"
+    query: "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]
+        - [Jules]
+
+  - name: a_count_of_the_matches
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH DIFFERENT EDGES (x)-[:KNOWS]->(y), (z)-[:knows]->(y) RETURN count(*) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: one_of_several_types
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Vincent'})-[:LIKES]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH DIFFERENT EDGES (x)-[:LIKES|KNOWS]->(y), (z)-[:knows]->(y) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Vincent, Mia, Jules]
+
+  - name: a_quantified_edge
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})<-[:KNOWS]-(:Person {name: 'Jules'})"
+    query: "MATCH DIFFERENT EDGES (x)-[:KNOWS]->{1,2}(y), (z)-[:knows]->(y) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Alix, Mia, Jules]
+        - [Gus, Mia, Jules]
+        - [Jules, Mia, Gus]
+
+  # Without DIFFERENT EDGES an edge may repeat, in any spelling.
+  - name: an_edge_repeats_without_different_edges
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (x)-[:KNOWS]->(y), (z)-[:knows]->(y) RETURN x.name AS x, y.name AS y, z.name AS z"
+    expect:
+      rows:
+        - [Alix, Gus, Alix]

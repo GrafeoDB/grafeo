@@ -1070,12 +1070,11 @@ impl SessionInner {
         }
     }
 
-    /// A graph that has the graph type with the key `graph_type` as its type,
+    /// A graph that has the graph type with the key `graph_type` in `catalog` as its type,
     /// which keeps the graph type from being dropped (ISO/IEC 39075:2024 12.7,
     /// Syntax Rule 6). The binding a dropped graph left behind does not count.
-    #[cfg(any(feature = "gql", feature = "sql-pgq"))]
-    fn graph_typed_by(&self, graph_type: &str) -> Option<String> {
-        self.effective_catalog()
+    fn graph_typed_by(&self, catalog: &Catalog, graph_type: &str) -> Option<String> {
+        catalog
             .all_graph_type_bindings()
             .into_iter()
             .filter(|(graph, bound)| bound == graph_type && self.named_graph(graph).is_some())
@@ -2362,7 +2361,7 @@ impl SessionInner {
         // OR REPLACE drops the graph type first, which another graph's type
         // keeps (as GQL's CREATE OR REPLACE GRAPH TYPE).
         if old_type.is_some()
-            && let Some(graph) = self.graph_typed_by(&type_key)
+            && let Some(graph) = self.graph_typed_by(&self.effective_catalog(), &type_key)
             && graph != graph_key
         {
             return Err(Self::graph_type_in_use(&op.name, &graph));
@@ -2539,7 +2538,7 @@ impl SessionInner {
             ))));
         }
         if graph_type.is_some()
-            && let Some(graph) = self.graph_typed_by(&type_key)
+            && let Some(graph) = self.graph_typed_by(&self.effective_catalog(), &type_key)
             && graph != graph_key
         {
             return Err(Self::graph_type_in_use(&op.name, &graph));
@@ -3368,7 +3367,8 @@ impl SessionInner {
                 // 39075:2024 12.6, General Rule 2), which 12.7 refuses for
                 // the type of a graph: before anything is declared.
                 if stmt.or_replace
-                    && let Some(graph) = self.graph_typed_by(&effective_name)
+                    && let Some(graph) =
+                        self.graph_typed_by(&self.effective_catalog(), &effective_name)
                 {
                     return Err(Self::graph_type_in_use(&stmt.name, &graph));
                 }
@@ -3497,7 +3497,8 @@ impl SessionInner {
                 // A graph type that a graph has as its type stays, also with
                 // IF EXISTS, which only spares one that does not exist
                 // (ISO/IEC 39075:2024 12.7, Syntax Rule 6, General Rule 1).
-                if let Some(graph) = self.graph_typed_by(&effective_name) {
+                if let Some(graph) = self.graph_typed_by(&self.effective_catalog(), &effective_name)
+                {
                     return Err(Self::graph_type_in_use(&name, &graph));
                 }
                 if self
@@ -3560,10 +3561,9 @@ impl SessionInner {
                 let prefix = format!("{name}/");
                 let default_graph_key = format!("{name}/{SCHEMA_DEFAULT_GRAPH}");
                 let has_graphs = self
-                    .root_store()
-                    .map_or_default(|store| store.graph_names())
+                    .reachable_named_graphs()
                     .iter()
-                    .any(|g| g.starts_with(&prefix) && *g != default_graph_key);
+                    .any(|(g, _)| g.starts_with(&prefix) && *g != default_graph_key);
                 let has_types = self
                     .effective_catalog()
                     .all_node_type_names()
@@ -5830,7 +5830,7 @@ impl SessionInner {
         let schema = changes
             .as_ref()
             .map_or_else(Vec::new, |changes| changes.take_schema());
-        *self.pending_schema.lock() = None;
+        let pending = self.pending_schema.lock().take();
         self.build_indexes_for_new_rules(transaction_id, changes.as_deref());
         // Until `commit.complete()`, the commit holds its writes, readers do
         // not see its epoch, and no other commit or transaction start can
@@ -5901,7 +5901,7 @@ impl SessionInner {
             .then(|| self.transaction_manager.freeze_writes());
         // Checked and built before anything is logged: a commit refused here leaves
         // nothing.
-        let built = match self.ready_schema_ops(transaction_id, &schema) {
+        let built = match self.ready_schema_ops(transaction_id, &schema, pending.as_ref()) {
             Ok(built) => built,
             Err(error) => {
                 drop(frozen);

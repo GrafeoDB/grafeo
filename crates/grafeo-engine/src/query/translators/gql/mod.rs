@@ -36,6 +36,7 @@ use crate::query::plan::{
 };
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
+use crate::query::planner::lpg::subquery::expression_names;
 use grafeo_adapters::query::gql::{self, ast};
 use grafeo_common::types::{STAR, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -807,7 +808,9 @@ impl GqlTranslator {
             ast::Statement::Schema(_) => Err(Error::Internal(
                 "Schema DDL commands are handled before query planning".to_string(),
             )),
-            ast::Statement::Call(call) => self.translate_call(call),
+            ast::Statement::Call(call) => Ok(LogicalPlan::new(
+                self.translate_call(call, LogicalOperator::Empty)?,
+            )),
             ast::Statement::CompositeQuery { left, op, right } => {
                 self.translate_composite_query(left, *op, right)
             }
@@ -855,6 +858,9 @@ impl GqlTranslator {
             return match unfocused(right) {
                 ast::Statement::Query(right_query) => self.translate_query_from(right_query, input),
                 ast::Statement::DataModification(dm) => self.translate_data_modification(dm, input),
+                ast::Statement::Call(call) => {
+                    Ok(LogicalPlan::new(self.translate_call(call, input)?))
+                }
                 other => {
                     let right_plan = self.translate_statement(other)?;
                     Ok(LogicalPlan::new(combine_queries(
@@ -873,7 +879,14 @@ impl GqlTranslator {
         )?))
     }
 
-    fn translate_call(&self, call: &ast::CallStatement) -> Result<LogicalPlan> {
+    /// The rows of `rows`, each with those of the procedure `call` that meet the WHERE after its
+    /// YIELD. A WHERE that names a variable of `rows` is asked of the joined rows; any other of
+    /// the procedure's alone, once for all rows.
+    fn translate_call(
+        &self,
+        call: &ast::CallStatement,
+        rows: LogicalOperator,
+    ) -> Result<LogicalOperator> {
         let arguments = call
             .arguments
             .iter()
@@ -900,13 +913,41 @@ impl GqlTranslator {
             yield_items,
         ));
 
-        // Apply WHERE filter on yielded rows
-        if let Some(where_clause) = &call.where_clause {
-            let predicate = self.translate_expression(&where_clause.expression)?;
-            plan = wrap_filter(plan, predicate);
+        let mut condition = (call.where_clause.as_ref())
+            .map(|clause| self.translate_expression(&clause.expression))
+            .transpose()?;
+        let no_name = Some(Vec::new());
+        if let Some(own) = condition.take_if(|c| self.names_of_rows_in(c, &rows) == no_name) {
+            plan = wrap_filter(plan, own);
         }
+        if !matches!(rows, LogicalOperator::Empty) {
+            plan = LogicalOperator::Apply(ApplyOp {
+                input: Box::new(rows),
+                subplan: Box::new(plan),
+                shared_variables: Vec::new(),
+                optional: false,
+                unit: false,
+            });
+        }
+        Ok(match condition {
+            Some(condition) => wrap_filter(plan, condition),
+            None => plan,
+        })
+    }
 
-        Ok(LogicalPlan::new(plan))
+    /// The variables of `rows` that `condition` names, also in its subqueries, or `None` where
+    /// they are not known here.
+    fn names_of_rows_in(
+        &self,
+        condition: &LogicalExpression,
+        rows: &LogicalOperator,
+    ) -> Option<Vec<String>> {
+        let mut named = HashSet::new();
+        let known = expression_names(condition, &mut named);
+        let bound = rows.bound_variables(self.call_scope.borrow().as_ref())?;
+        let mut names: Vec<String> = named.intersection(&bound).cloned().collect();
+        names.sort_unstable();
+        known.then_some(names)
     }
 
     fn translate_query(&self, query: &ast::QueryStatement) -> Result<LogicalPlan> {
@@ -1077,6 +1118,17 @@ impl GqlTranslator {
                         optional,
                         scope,
                     } => {
+                        let mut scope = scope.clone();
+                        // An OPTIONAL CALL of a procedure, whose `RETURN *` the parser adds, runs
+                        // once, unless its WHERE names a variable of the row
+                        if let [ast::QueryClause::CallProcedure(call)] =
+                            subquery.ordered_clauses.as_slice()
+                            && subquery.span == call.span
+                            && let Some(clause) = &call.where_clause
+                        {
+                            let condition = self.translate_expression(&clause.expression)?;
+                            scope = self.names_of_rows_in(&condition, &plan);
+                        }
                         plan = self.translate_inline_call(
                             subquery,
                             combined,
@@ -1086,19 +1138,7 @@ impl GqlTranslator {
                         )?;
                     }
                     ast::QueryClause::CallProcedure(call_stmt) => {
-                        // CALL procedure(...) within a query context
-                        let call_plan = self.translate_call(call_stmt)?.root;
-                        if matches!(plan, LogicalOperator::Empty) {
-                            plan = call_plan;
-                        } else {
-                            plan = LogicalOperator::Apply(ApplyOp {
-                                input: Box::new(plan),
-                                subplan: Box::new(call_plan),
-                                shared_variables: Vec::new(),
-                                optional: false,
-                                unit: false,
-                            });
-                        }
+                        plan = self.translate_call(call_stmt, plan)?;
                     }
                     ast::QueryClause::LoadData(load_clause) => {
                         let load = Self::translate_load_data(load_clause);

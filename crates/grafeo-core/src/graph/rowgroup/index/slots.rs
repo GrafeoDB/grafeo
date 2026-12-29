@@ -404,7 +404,7 @@ impl Inner {
             #[cfg(feature = "text-index")]
             Kind::Text => match self.indexes.text.get(&slot.search_key()) {
                 Some(entry) => self.each_labelled(slot, group, from, |raw| {
-                    self.sync_text_entry(raw, entry, false)
+                    self.sync_text_entry(raw, entry, false, None)
                 }),
                 None => Ok(None),
             },

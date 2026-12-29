@@ -804,11 +804,13 @@ impl<'a> Parser<'a> {
 
     /// A named optional call uses the same null extension as an optional
     /// inline call. Its empty import scope preserves named calls' constant
-    /// arguments; the enclosing Apply keeps the outer columns itself.
+    /// arguments, but the WHERE after its YIELD may name any variable of the
+    /// row; the enclosing Apply keeps the outer columns itself.
     /// The wildcard returns the procedure's actual output columns, including
     /// defaults when no YIELD was given, in their declared order.
     fn optional_procedure_call(call: CallStatement) -> QueryClause {
         let span = call.span;
+        let scope = call.where_clause.is_none().then(Vec::new);
         QueryClause::InlineCall {
             subquery: QueryStatement {
                 match_clauses: Vec::new(),
@@ -837,7 +839,7 @@ impl<'a> Parser<'a> {
             },
             combined: Vec::new(),
             optional: true,
-            scope: Some(Vec::new()),
+            scope,
         }
     }
 

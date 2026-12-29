@@ -5154,6 +5154,10 @@ case("HJ98", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p, count(*) AS c WHERE 
 case("HJ99", "MATCH (d:Person) RETURN d.name AS n, COUNT { MATCH (c), () (()-[k WHERE d.name = 'Alix']->()-[]->()){2} (c) } AS m ORDER BY n", GQL)
 case("HJ100", "MATCH (d:Person) OPTIONAL MATCH (c), () (()-[k WHERE d.name = 'Alix']->()-[]->()){1,2} (c) RETURN d.name AS n, count(c) AS m ORDER BY n", GQL)
 case("HJ101", "MATCH (d:Person) RETURN d.name AS n, COUNT { MATCH (c), ((x WHERE d.name = 'Alix')-[]->(c) | (x WHERE d.name = 'Alix')<-[]-(c)) } AS m ORDER BY n", GQL)
+# The WHERE of a CALL ... YIELD reads the row before the CALL (0.6.5)
+case("HJ141", "MATCH (n:Person) CALL grafeo.labels() YIELD label WHERE label = 'City' AND EXISTS { MATCH (n)-[:LIVES_IN]->(y) } RETURN n.name AS n, label", GQL)
+case("HJ142", "MATCH (n:Person) CALL grafeo.labels() YIELD label WHERE label = 'City' AND n.age > 30 RETURN n.name AS n, label", GQL)
+case("HJ143", "MATCH (n:Person) OPTIONAL CALL grafeo.labels() YIELD label WHERE label = 'City' AND EXISTS { MATCH (n)-[:LIVES_IN]->(y) } RETURN n.name AS n, label", GQL)
 # A sort key that is not returned, with a LIMIT, is read before the items (#890); the rows are those of 0.6.4
 case("HJ102", "MATCH (p:Person) RETURN p.name AS name ORDER BY p.age, p.name LIMIT 2")
 case("HJ103", "MATCH (p:Person) RETURN p.name ORDER BY p.age DESC, p.name SKIP 1 LIMIT 2")
@@ -5200,6 +5204,13 @@ case("HT5", "CREATE (s:Stop {name: 'Zuid'})-[r:LEG]->(:Halt) RETURN s.name AS na
 case("HT6", "ALTER CURRENT GRAPH TYPE ADD { (:Stop {name INT64}) }", CYPHER, "altered_type")
 case("HT7", "CREATE (:Stop)-[r:NEAR]->(:Halt) RETURN type(r) AS type", CYPHER, "altered_type")
 
+# HW: two spellings of one relationship type in a MATCH are one type (0.6.5; one relationship matched
+#     both hops). HW4 is right, as GQL lets an edge repeat without DIFFERENT EDGES
+case("HW1", "MATCH (a:Person)-[:KNOWS]->(b)<-[:knows]-(c) RETURN a.name AS a, b.name AS b, c.name AS c", CYPHER)
+case("HW2", "MATCH (b:Person) RETURN b.name AS b, COUNT { MATCH (a)-[:KNOWS]->(b)<-[:knows]-(c) } AS c", CYPHER)
+case("HW3", "MATCH DIFFERENT EDGES (a:Person)-[:KNOWS]->(b), (c)-[:knows]->(b) RETURN a.name AS a, b.name AS b, c.name AS c", GQL)
+case("HW4", "MATCH (a:Person)-[:KNOWS]->(b)<-[:knows]-(c) RETURN a.name AS a, b.name AS b, c.name AS c", GQL)
+
 # HX: a SPARQL FILTER over the join of a sub-SELECT, VALUES or a UNION reads the joined row, not one side of
 #     the join (0.6.5; HX1 gave a row per person, HX2 and HX3 kept or lost rows by the order of the rows and
 #     branches). HX4 is right
@@ -5220,5 +5231,7 @@ case("HJ133", "RETURN CAST([1, 'Alix'] AS LIST<INT64>) AS a", GQL)
 case("HJ134", "RETURN CAST([1e300] AS LIST<INT64>) AS a", GQL)
 case("HJ135", "RETURN datetime({year: 2024, timezone: 'Europe/Amsterdam'}) AS a")
 case("HJ136", "RETURN toString(datetime({year: 2024, timezone: '+02:00'})) AS a, datetime({year: 2024, timezone: null}) AS b, time('12:00+19:00') AS c")
+case("HJ137", "RETURN CAST([1] AS LIST<INT32>) AS a", GQL)
+case("HJ138", "RETURN CAST([1] AS LIST<LIST>) AS a, CAST([{a: 1}] AS LIST<MAP>) AS b, CAST([] AS LIST<INT32>) AS c", GQL)
 
 # fmt: on

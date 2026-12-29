@@ -103,7 +103,9 @@ included (`CAST('2024-13-01' AS DATE)`), fails with `22007`, and text that gives
 integer, is `NULL`.
 
 `CAST(... AS LIST<type>)` converts each item by the same rules and keeps a null item: `CAST(['1', null] AS LIST<INT>)`
-is `[1, NULL]`, and `CAST(['Alix'] AS LIST<INT>)` fails with `22018`.
+is `[1, NULL]`, and `CAST(['Alix'] AS LIST<INT>)` fails with `22018`. `LIST<type>` with another type than those above,
+such as `LIST<MAP>`, keeps the items that are of the type already; any other item, and a node, an edge or a vector,
+fails with `42000`.
 
 ## Dynamic Parameters
 

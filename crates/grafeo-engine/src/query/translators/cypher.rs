@@ -2175,7 +2175,7 @@ impl CypherTranslator {
             elements.push(name(&mut rel.target.variable));
         }
 
-        let outer_names = match &input {
+        let mut outer_names = match &input {
             Some(outer) => outer
                 .bound_variables(self.call_scope.borrow().as_ref())
                 .ok_or_else(|| {
@@ -2193,6 +2193,18 @@ impl CypherTranslator {
                 new.push(element);
             }
         }
+        let input = super::common::hold_volatile_values(
+            input.unwrap_or(LogicalOperator::Empty),
+            &mut outer_names,
+            merge_clause.on_create.is_some() || merge_clause.on_match.is_some(),
+            std::iter::once(&mut path.start.properties).chain(
+                (path.chain.iter_mut())
+                    .flat_map(|rel| [&mut rel.properties, &mut rel.target.properties]),
+            ),
+            &self.names,
+            ast::Expression::Variable,
+            |value| self.translate_expression(value),
+        )?;
 
         let named = |path: ast::PathPattern| match &path_name {
             Some(name) => ast::Pattern::NamedPath {
@@ -2285,25 +2297,26 @@ impl CypherTranslator {
 
         // The branches see the whole row: the pattern's properties and the
         // SET items may read any variable bound before.
-        let has_input = input.is_some();
+        let row = (!matches!(input, LogicalOperator::Empty)).then_some(&input);
+        let has_input = row.is_some();
         let imports = [STAR.to_string()];
         let (matched, _) = self.translate_call_subquery_part(
             &matched,
             Some(&imports),
-            input.as_ref(),
+            row,
             Some(&outer_names),
             false,
         )?;
         let (create, _) = self.translate_call_subquery_part(
             &create,
             Some(&imports),
-            input.as_ref(),
+            row,
             Some(&outer_names),
             false,
         )?;
         let create = super::common::claim_merge_pattern(create, claim_nodes, &claim_relationships)?;
         Ok(LogicalOperator::Apply(ApplyOp {
-            input: Box::new(input.unwrap_or(LogicalOperator::Empty)),
+            input: Box::new(input),
             subplan: Box::new(LogicalOperator::Otherwise(OtherwiseOp {
                 left: Box::new(matched),
                 right: Box::new(create),

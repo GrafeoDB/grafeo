@@ -406,6 +406,9 @@ HJ96|gql 0f79c02e65 As HJ93, with a column alone in one branch of an OR: the gro
 HJ99|gql c85389fd6c A condition in a repeated part behind a comma reads the row around the COUNT, so Alix has the 8 walks of four edges; 0.6.4 read null there and gave 0.
 HJ100|gql 7d28bbbe4c As HJ99, in an OPTIONAL MATCH: Alix has the 16 walks of two and of four edges; 0.6.4 gave 0.
 HJ101|gql 7d28bbbe4c As HJ99, in a union behind a comma: Alix has each of the 8 edges from both ends; 0.6.4 gave 0.
+HJ141|gql 0716bc72d3 The WHERE after a CALL's YIELD reads n of the row, so only the three people who live somewhere stay; 0.6.4 took n for a new variable and kept everyone.
+HJ142|gql 2441464b41 As HJ141 with a property: Jules and Vincent are over 30; 0.6.4 did not know n.
+HJ143|gql 275f3a53a1 As HJ141 with OPTIONAL CALL: the two people who live nowhere stay with a null label; 0.6.4 gave them the label.
 HJ104|gql 6b5dc9205d A value where a subquery's pattern needs a node of the row is an error; 0.6.4 matched nothing.
 HJ105|cypher 6b5dc9205d A value where a subquery's pattern needs a node is an error; 0.6.4 matched nothing, so NOT EXISTS kept every row.
 HJ105|gql 6b5dc9205d As HJ105 in Cypher.
@@ -435,6 +438,8 @@ HJ135|cypher 9d8a7597b8 A time zone that is no offset fails with 22009; 0.6.4 ga
 HJ135|gql 9d8a7597b8 As HJ135 in Cypher; 0.6.4 ignored the zone in GQL and gave a datetime without it.
 HJ136|cypher c853f43eac An offset is 18 hours at most, so the last one gives null; 0.6.4 took any.
 HJ136|gql e9949a636c The map's zone counts, so midnight at +02:00 is 22:00 the day before, and a null zone gives null; 0.6.4 ignored both in GQL. The last one as in Cypher.
+HJ137|gql 213b824ff9 No conversion gives a value of the item type INT32, so the CAST is an error; 0.6.4 gave null for the list.
+HJ138|gql a062706fa9 An item becomes a list as in CAST(1 AS LIST); 0.6.4 gave null for the whole list. The maps and the empty list are as before.
 HS1|cypher 6b2ed28539 An aggregate may have the text of a grouping key as its name, so a is the age (#877); 0.6.4 gave it the count.
 HS1|gql 6b2ed28539 As HS1 in Cypher (#877).
 HS2|cypher c0bc7d4e7b An aggregate may have the name of the variable the RETURN groups by, so y is the value of x; 0.6.4 gave it the count.
@@ -451,3 +456,6 @@ HT2|gql 41aa9fc0eb As HT1: both ends of the edge pattern are types of the graph;
 HT4|cypher fad4af91e8 The ADD declares a node type with its properties, so a text as the number of a Line is refused; 0.6.4 kept the name alone and stored it.
 HT6|cypher 2d79e7dd8c An ADD that gives an existing type other properties is refused; 0.6.4 ignored it and reported success.
 HT7|cypher e8f5acd4a4 An edge written without a direction may run both ways, as in GQL; 0.6.4 allowed one direction.
+HW1|cypher f7121d4a86 KNOWS and knows are one type, so no person has two such relationships from different people; 0.6.4 matched one relationship for both hops.
+HW2|cypher d585570a95 As HW1 in a subquery: 0.6.4 counted each relationship with itself.
+HW3|gql f7121d4a86 As HW1: DIFFERENT EDGES holds in any letter case; 0.6.4 matched one edge in both patterns.

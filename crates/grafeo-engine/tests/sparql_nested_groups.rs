@@ -334,7 +334,7 @@ fn a_filter_goes_only_below_a_sub_select_that_binds_its_variable() {
         (format!("{always} OPTIONAL {maybe}"), vec!["Project"]),
         (format!("{maybe} OPTIONAL {always}"), vec![""]),
         (hidden.to_string(), vec![""]),
-        (format!("{counted} {hidden}"), vec!["Join"]),
+        (format!("{counted} {hidden}"), vec!["Project"]),
         (format!("VALUES ?x {{ 1 UNDEF }} {later}"), vec![""]),
         (
             format!("VALUES ?x {{ 1 UNDEF }} OPTIONAL {{ {later} }}"),

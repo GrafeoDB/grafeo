@@ -150,7 +150,7 @@ fn wait_for_names(filter: &FilterOp, row: Row<'_>, waiting: &mut HashSet<String>
 }
 
 /// Whether a scan or an expand at the top of `op` binds `name`.
-fn bound_by_pattern(mut op: &LogicalOperator, name: &str) -> bool {
+pub(crate) fn bound_by_pattern(mut op: &LogicalOperator, name: &str) -> bool {
     loop {
         op = match op {
             LogicalOperator::Filter(filter) => &filter.input,

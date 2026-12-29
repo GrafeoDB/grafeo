@@ -64,6 +64,7 @@ tests:
 
   - name: a_subquery_as_a_sort_key_beside_a_where_of_the_same_dropped_node
     variants:
+      gql: "MATCH (p:Person) WITH p.name AS name WHERE EXISTS { MATCH (p)-[:KNOWS]->() } ORDER BY COUNT { MATCH (p)-[:KNOWS]->() }, name LIMIT 2 RETURN name"
       cypher: "MATCH (p:Person) WITH p.name AS name WHERE EXISTS { MATCH (p)-[:KNOWS]->() } ORDER BY COUNT { MATCH (p)-[:KNOWS]->() }, name LIMIT 2 RETURN name"
     expect:
       rows:
@@ -94,12 +95,6 @@ tests:
       cypher: "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH DISTINCT q ORDER BY COUNT { MATCH (p)-[:KNOWS]->() } LIMIT 1 RETURN q.name AS name"
     expect:
       error: "which the WITH does not return"
-
-  - name: a_subquery_as_a_sort_key_beside_a_where_of_the_same_dropped_node_is_an_error_in_gql
-    variants:
-      gql: "MATCH (p:Person) WITH p.name AS name WHERE EXISTS { MATCH (p)-[:KNOWS]->() } ORDER BY COUNT { MATCH (p)-[:KNOWS]->() }, name LIMIT 2 RETURN name"
-    expect:
-      error: "Undefined variable 'p'"
 
   - name: a_subquery_as_a_sort_key_of_a_dropped_node_after_a_distinct_result
     variants:

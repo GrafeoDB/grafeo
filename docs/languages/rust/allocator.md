@@ -21,7 +21,7 @@ allocator.
 ```toml
 [dependencies]
 grafeo = "0.6"
-mimalloc = "0.1"
+mimalloc = "3"
 ```
 
 ```rust

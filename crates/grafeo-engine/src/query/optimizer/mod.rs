@@ -13,7 +13,7 @@
 
 pub mod cardinality;
 mod closing_hops;
-mod conditions;
+pub(crate) mod conditions;
 pub mod cost;
 mod cycles;
 mod degrees;
@@ -60,7 +60,7 @@ use crate::query::plan::Callee;
 use crate::query::plan::{
     BinaryOp, BuiltinFunction, ExpandDirection, ExpandOp, FilterOp, JoinCondition, JoinType,
     LogicalExpression, LogicalOperator, LogicalPlan, MultiWayJoinOp, NodeScanOp, PatternElements,
-    SubqueryJoinOp, SubqueryTest, UnaryOp, always_bound,
+    SubqueryJoinOp, SubqueryTest, UnaryOp, always_bound, collect_expression_variables,
 };
 use crate::query::planner::lpg::seek;
 use grafeo_common::grafeo_debug_span;
@@ -1598,39 +1598,34 @@ impl Optimizer {
             (None, None) => return op,
         };
         match op {
-            // Can push through Project if predicate doesn't depend on computed columns
-            LogicalOperator::Project(mut proj) => {
-                let predicate_vars = self.extract_variables(&predicate);
-                let computed_vars = Self::extract_projection_aliases(&proj.projections);
-                // Over triples a name the projection drops is another variable below it, as
-                // in a sub-SELECT.
-                let passed_on = |name: &String| {
-                    proj.pass_through_input
-                        || proj.projections.iter().any(|p| {
-                            matches!((&p.expression, &p.alias),
-                                (LogicalExpression::Variable(kept), None) if kept == name)
-                        })
-                };
-                // If predicate doesn't use any computed columns, push through
-                if predicate_vars.is_disjoint(&computed_vars)
-                    && (!self.over_triples() || predicate_vars.iter().all(passed_on))
-                {
-                    proj.input = Box::new(self.try_push_filter_into(predicate, *proj.input));
-                    LogicalOperator::Project(proj)
-                } else {
-                    // Can't push through, keep filter on top
-                    LogicalOperator::Filter(FilterOp {
-                        predicate,
-                        pushdown_hint: None,
-                        input: Box::new(LogicalOperator::Project(proj)),
-                    })
-                }
+            // Can push through Project and Return if they pass on every column the predicate reads:
+            // one they compute is not there below, and one they drop is another variable there
+            LogicalOperator::Project(mut proj)
+                if Self::reads_only_passed_on(
+                    &predicate,
+                    (proj.projections.iter()).map(|p| (&p.expression, p.alias.as_deref())),
+                    proj.pass_through_input,
+                ) =>
+            {
+                proj.input = Box::new(self.try_push_filter_into(predicate, *proj.input));
+                LogicalOperator::Project(proj)
             }
-
-            // Can push through Return (which is like a projection)
-            LogicalOperator::Return(mut ret) => {
+            LogicalOperator::Return(mut ret)
+                if Self::reads_only_passed_on(
+                    &predicate,
+                    (ret.items.iter()).map(|item| (&item.expression, item.alias.as_deref())),
+                    false,
+                ) =>
+            {
                 ret.input = Box::new(self.try_push_filter_into(predicate, *ret.input));
                 LogicalOperator::Return(ret)
+            }
+            op @ (LogicalOperator::Project(_) | LogicalOperator::Return(_)) => {
+                LogicalOperator::Filter(FilterOp {
+                    predicate,
+                    pushdown_hint: None,
+                    input: Box::new(op),
+                })
             }
 
             // Can push through Expand if predicate doesn't use variables introduced by this expand
@@ -2553,11 +2548,22 @@ impl Optimizer {
         }
     }
 
-    /// Extracts aliases from projection expressions.
-    fn extract_projection_aliases(
-        projections: &[crate::query::plan::Projection],
-    ) -> HashSet<String> {
-        projections.iter().filter_map(|p| p.alias.clone()).collect()
+    /// Whether the rows below a projection of `items` hold all that `predicate` reads, under the
+    /// same names (see [`passed_on`]). The columns of a named path go with the path.
+    fn reads_only_passed_on<'a>(
+        predicate: &LogicalExpression,
+        items: impl Iterator<Item = (&'a LogicalExpression, Option<&'a str>)> + Clone,
+        pass_through: bool,
+    ) -> bool {
+        let mut read = HashSet::new();
+        collect_expression_variables(predicate, &mut read);
+        let kept = passed_on(&read, items.clone(), pass_through);
+        read.difference(&kept).all(|name| {
+            items.clone().any(|item| {
+                matches!(item, (LogicalExpression::Variable(path), None)
+                    if path_columns(path).contains(name))
+            })
+        })
     }
 }
 

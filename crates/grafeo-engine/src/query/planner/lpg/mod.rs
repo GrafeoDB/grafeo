@@ -295,6 +295,8 @@ pub struct Planner {
     /// The names the statement gives beside the columns of its `CALL`s without
     /// `YIELD`; `None` without such a call.
     pub(super) names_beside_calls: std::cell::RefCell<Option<HashSet<String>>>,
+    /// The columns of the rows below a `WITH`, by its mark (see [`HIDDEN_COLUMN`]).
+    pub(super) rows_below: std::cell::RefCell<HashMap<String, Vec<String>>>,
     /// The addresses of the operators that give the statement its result (see
     /// [`results_of`]). Empty for a body that passes its nodes on.
     results: std::cell::RefCell<Vec<usize>>,
@@ -465,6 +467,7 @@ impl Planner {
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
             names_beside_calls: std::cell::RefCell::default(),
+            rows_below: std::cell::RefCell::default(),
             results: std::cell::RefCell::new(Vec::new()),
             written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
@@ -553,6 +556,7 @@ impl Planner {
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
             names_beside_calls: std::cell::RefCell::default(),
+            rows_below: std::cell::RefCell::default(),
             results: std::cell::RefCell::new(Vec::new()),
             written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),

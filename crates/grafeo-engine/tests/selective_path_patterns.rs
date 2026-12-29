@@ -2584,10 +2584,10 @@ fn a_condition_of_the_last_node_reads_the_path_in_a_subquery_too() {
     }
 }
 
-/// In the body of `EXISTS`, `COUNT` or `VALUE` the first node may read the last, which `ANY`
-/// binds with its search. In a statement, also that of a `CALL`, it is an undefined variable.
+/// The first node may read the last, which `ANY` binds with its search: in a statement, in the
+/// body of a `CALL`, and in `EXISTS`, `COUNT` and `VALUE`.
 #[test]
-fn a_condition_of_the_first_node_reads_the_last_in_a_subquery() {
+fn a_condition_of_the_first_node_reads_the_last() {
     let db = weighted();
     for (pattern, oracle) in [
         (
@@ -2610,14 +2610,9 @@ fn a_condition_of_the_first_node_reads_the_last_in_a_subquery() {
         );
         for selection in [Any(1), Shortest(1)] {
             let searched = format!("{} {pattern}", selection.prefix());
-            check_in_bodies(&db, &searched, None, &counts);
-            for query in [
-                format!("MATCH {searched} RETURN a.name"),
-                in_call(&searched),
-            ] {
-                let error = db.execute(&query).expect_err(&query).to_string();
-                assert!(error.contains("GRAFEO-Q002"), "{query}: {error}");
-            }
+            check_in_bodies(&db, &searched, Some(in_call(&searched)), &counts);
+            let query = format!("MATCH {searched} RETURN a.name");
+            assert_eq!(rows_per_name(&db, &query), counts, "{query}");
         }
     }
 }

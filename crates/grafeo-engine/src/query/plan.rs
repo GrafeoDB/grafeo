@@ -2546,7 +2546,7 @@ fn hash_join_hint(keys: &[(LogicalExpression, LogicalExpression)]) -> String {
 /// The text of a plan as EXPLAIN and PROFILE show it: without the control characters of [`STAR`] and
 /// [`HIDDEN_COLUMN`].
 pub(crate) fn without_marks(text: &str) -> String {
-    (text.replace(STAR, "*")).replace(['\u{1}', '\u{2}'], " ")
+    (text.replace(STAR, "*")).replace(['\u{1}', '\u{2}', '\u{3}'], " ")
 }
 
 /// Format a logical expression compactly for EXPLAIN output.
@@ -3537,7 +3537,9 @@ pub(crate) fn is_spelled(name: &str, written: &BTreeSet<String>) -> bool {
 /// The start of the name a column of a `CALL` without `YIELD` has where the
 /// statement gives its own name to something else. Its control character keeps
 /// it apart from any name a person writes, as do the ones in the marks in
-/// a `CALL (*)` body: `\u{2}` for all such columns, `\u{1}n` for no longer `n`.
+/// a `CALL (*)` body: `\u{2}` for all such columns, `\u{1}n` for no longer `n`. A projection of
+/// `\u{3}7\u{3}` notes the names of the rows below a `WITH`; `\u{3}7\u{3}n` in a bare pattern above
+/// it is an error where they have `n`.
 pub(crate) const HIDDEN_COLUMN: &str = "_hidden\u{1}";
 
 /// The name a result gives `column`, one of `columns`: its own, also for a

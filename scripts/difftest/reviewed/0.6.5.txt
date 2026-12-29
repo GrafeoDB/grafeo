@@ -179,6 +179,7 @@ GR1|gql ddfeda5636 A name that the item list itself sets is an undefined variabl
 GR2|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 gave an internal error.
 GR3|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
 GR5|gql 45c6478eaa The alias of an aggregate is an undefined variable for the items beside it; 0.6.4 gave an internal error.
+GR8|gql 6d033a6bc2 The WHERE of a WITH reads its aliases and the names that came in, so the row with 2 passes; 0.6.4 did not know x.
 GR21|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
 GR22|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 gave an internal error.
 GR23|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
@@ -459,3 +460,8 @@ HT7|cypher e8f5acd4a4 An edge written without a direction may run both ways, as 
 HW1|cypher f7121d4a86 KNOWS and knows are one type, so no person has two such relationships from different people; 0.6.4 matched one relationship for both hops.
 HW2|cypher d585570a95 As HW1 in a subquery: 0.6.4 counted each relationship with itself.
 HW3|gql f7121d4a86 As HW1: DIFFERENT EDGES holds in any letter case; 0.6.4 matched one edge in both patterns.
+HZ4|cypher 389fc8842d The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 counted what the rows before it created.
+HZ4|gql 389fc8842d The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 counted what the rows before it created.
+HZ5|cypher 0197c21812 A SET that also adds a label computes a COUNT with a MATCH before the clause; 0.6.4 refused it with an internal error.
+HZ6|cypher e77fdc296f The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 refused the SET, so nothing was stored.
+HZ6|gql e77fdc296f The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 refused the SET, so nothing was stored.

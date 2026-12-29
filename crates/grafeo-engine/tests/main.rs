@@ -678,6 +678,7 @@ mod write_values_from_new_entities;
 mod writers_against_new_rules;
 mod writes_above_joins;
 mod writes_row_at_a_time;
+mod written_values_read_before_the_clause;
 mod wrong_kind_operators;
 mod yielded_names;
 mod zone_map_pruning;

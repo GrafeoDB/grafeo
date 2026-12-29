@@ -362,8 +362,6 @@ pub struct Binder {
     unknown_in_subqueries: Vec<(String, Error)>,
     /// What such a name is in the plan's language.
     unknown_names: UnknownNames,
-    /// Whether a WHERE is being checked (see `validate_with_locals`).
-    in_filter: bool,
 }
 
 impl Binder {
@@ -379,7 +377,6 @@ impl Binder {
             read_by_subqueries: Vec::new(),
             unknown_in_subqueries: Vec::new(),
             unknown_names: UnknownNames::Refused,
-            in_filter: false,
         }
     }
 
@@ -1675,9 +1672,7 @@ impl Binder {
         }
 
         // Validate the predicate expression
-        let outer = std::mem::replace(&mut self.in_filter, true);
         self.validate_expression(&filter.predicate)?;
-        self.in_filter = outer;
 
         // A node, an edge or a path is no truth value (`WHERE (n)`, `WHERE NOT n`)
         if let Some((name, kind)) = element_as_condition(&filter.predicate, &self.context) {
@@ -1914,17 +1909,12 @@ impl Binder {
     }
 
     /// Validates `expressions`, which read the variables `locals` of their list expression
-    /// beside, and before, the ones in scope. Those of a WHERE are not checked: GQL's after a
-    /// WITH may read what the WITH leaves out, when the filter moves below it
-    /// (`WITH p.name AS n WHERE any(x IN [40] WHERE p.age > x)`).
+    /// beside, and before, the ones in scope.
     fn validate_with_locals<'e, const N: usize>(
         &mut self,
         locals: [&String; N],
         expressions: impl IntoIterator<Item = &'e LogicalExpression>,
     ) -> Result<()> {
-        if self.in_filter {
-            return Ok(());
-        }
         let hidden = locals.map(|name| self.context.get(name).cloned());
         for name in locals {
             self.context.add_variable(

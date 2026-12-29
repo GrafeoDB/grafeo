@@ -31,6 +31,7 @@ from query_model import (
     Exists,
     Function,
     GroupPattern,
+    InvalidQueryError,
     Item,
     Literal,
     Match,
@@ -387,6 +388,58 @@ TWO_HOPS = Match(
             returns(Property("a", "k")),
             [[1]],
         ),
+        # A WITH's WHERE reads a name the WITH drops, as in Cypher, since 0.6.5 (#859).
+        # The row kept is the one whose dropped a has v > 1.
+        (
+            BOTH,
+            (
+                Match(hop("a", None, "b")),
+                Projection(
+                    (Item("c", Name("b")),),
+                    where=Compare(">", Property("a", "v"), Literal(1)),
+                ),
+            ),
+            returns(Property("c", "k")),
+            [[1]],
+        ),
+        # ...the same read inside an EXISTS in that WHERE. k2 has no edge, so it
+        # drops; the old GQL model saw no a there and kept all three nodes.
+        (
+            BOTH,
+            (
+                node("a"),
+                Projection((Item("c", Name("a")),), where=Exists(hop("a", None, None))),
+            ),
+            returns(Property("c", "k")),
+            [[0], [1]],
+        ),
+        # ...and through a DISTINCT (the WHERE runs before it)
+        (
+            BOTH,
+            (
+                Match(hop("a", None, "b")),
+                Projection(
+                    (Item("c", Name("b")),),
+                    distinct=True,
+                    where=Compare(">", Property("a", "v"), Literal(1)),
+                ),
+            ),
+            returns(Property("c", "k")),
+            [[1]],
+        ),
+        # The name the WITH gives wins over the dropped one it hides: a here is b
+        (
+            BOTH,
+            (
+                Match(hop("a", None, "b")),
+                Projection(
+                    (Item("a", Name("b")),),
+                    where=Compare("=", Property("a", "k"), Literal(1)),
+                ),
+            ),
+            returns(Property("a", "k")),
+            [[1], [1]],
+        ),
     ],
 )
 def test_the_right_answer(languages, clauses, end, rows):
@@ -395,6 +448,102 @@ def test_the_right_answer(languages, clauses, end, rows):
         found = [dict(zip(right.kinds, row, strict=True)) for row in rows]
         assert right.fits(found), f"{language}: {right.show()}"
         assert not right.fits(found[1:]) and not right.fits([*found, found[0]])
+
+
+GROUP_MATCH = Match(
+    Body(
+        (
+            PathPattern(
+                (NodePattern(None), NodePattern("z")),
+                (
+                    GroupPattern(
+                        PathPattern(
+                            (NodePattern("x"), NodePattern("y")),
+                            (EdgePattern(">", None),),
+                        ),
+                        (1, 2),
+                    ),
+                ),
+            ),
+        )
+    )
+)
+EDGE_MATCH = Match(
+    Body(
+        (PathPattern((NodePattern(None), NodePattern("z")), (EdgePattern(">", "e"),)),)
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("match", "where"),
+    [
+        # the quantified-group node list x used as a single node, in an EXISTS
+        (
+            GROUP_MATCH,
+            Exists(
+                Body(
+                    (
+                        PathPattern(
+                            (NodePattern("x"), NodePattern(None)),
+                            (EdgePattern(">", None),),
+                        ),
+                    )
+                )
+            ),
+        ),
+        # ...and inside a COUNT
+        (
+            GROUP_MATCH,
+            Compare("=", Count(Body((PathPattern((NodePattern("x"),)),))), Literal(1)),
+        ),
+        # a single edge e used again as a repeated (list) edge (case 234)
+        (
+            EDGE_MATCH,
+            Exists(
+                Body(
+                    (
+                        PathPattern(
+                            (NodePattern(None), NodePattern(None)),
+                            (EdgePattern(">", "e", length=(2, 2)),),
+                        ),
+                    )
+                )
+            ),
+        ),
+    ],
+)
+def test_a_dropped_list_used_as_one_variable_is_an_error(match, where):
+    """A GQL quantified pattern makes its variables lists (ISO/IEC 39075, 16.7), and a
+    repeated edge is one flat list. Once a WITH's WHERE sees the names it drops, using
+    such a list where a single node or edge is meant is GRAFEO-Q002 (#859), as Cypher
+    refuses the same shape (since 0.6.5)."""
+    query = Query(
+        GQL,
+        (match, Projection((Item("c", Name("z")),), where=where)),
+        returns(Property("c", "k")),
+    )
+    with pytest.raises(InvalidQueryError):
+        answer(query, GRAPH)
+
+
+def test_an_aggregating_with_where_cannot_read_a_dropped_name():
+    """An aggregating WITH's WHERE reads only its grouped and aggregated names, in both
+    languages: WITH count(*) AS n drops a, so a.k in the WHERE is undefined."""
+    for language in BOTH:
+        query = Query(
+            language,
+            (
+                node("a"),
+                Projection(
+                    (Item("n", Aggregate("count")),),
+                    where=Compare("=", Property("a", "k"), Literal(1)),
+                ),
+            ),
+            returns(Name("n")),
+        )
+        with pytest.raises(InvalidQueryError):
+            answer(query, GRAPH)
 
 
 @pytest.mark.parametrize(

@@ -1243,7 +1243,8 @@ fn names(db: &GrafeoDB, language: &str, query: &str) -> Result<Vec<Value>, Strin
 }
 
 /// An ORDER BY before NEXT sorts as at the end of a statement, whatever its key reads, and a
-/// DELETE after it takes the row that the LIMIT keeps.
+/// DELETE after it takes the row that the LIMIT keeps. Only a subquery after a DISTINCT reads
+/// nothing but the columns there, so a pattern from one that is a value is an error.
 #[test]
 fn a_sort_before_next_reads_as_at_the_end() {
     let start = "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN";
@@ -1289,6 +1290,15 @@ fn a_sort_before_next_reads_as_at_the_end() {
                     let query =
                         format!("{start} {distinct}p.name AS n, {column} ORDER BY {key}{limit}");
                     let at_the_end = names(&db, "gql", &query);
+                    let of_a_value = !distinct.is_empty()
+                        && key.starts_with("COUNT")
+                        && (column.starts_with("p.") || column.starts_with('{'));
+                    if of_a_value {
+                        let before = names(&db, "gql", &format!("{query} NEXT RETURN n"));
+                        let error = before.expect_err(&query);
+                        assert!(error.contains("a node"), "`{query}`: {error}");
+                        continue;
+                    }
                     for next in ["NEXT RETURN n", "NEXT RETURN n NEXT RETURN n"] {
                         let before = names(&db, "gql", &format!("{query} {next}"));
                         assert_eq!(before, at_the_end, "`{query} {next}`");

@@ -76,6 +76,8 @@ impl super::Planner {
             let mut row = None;
             if self.names_beside_calls.borrow().is_some() {
                 for name in names_in_subqueries(subquery, &unbound_reads).unwrap_or_default() {
+                    // Also behind the mark of a WITH that passes the name on
+                    let name = name.rsplit('\u{3}').next().unwrap_or_default();
                     let name = name.replace(HIDDEN_COLUMN, "");
                     let hidden = format!("{HIDDEN_COLUMN}{name}");
                     if !columns.contains(&name)
@@ -135,10 +137,20 @@ impl super::Planner {
             return Ok(());
         }
         let mut read = names_in_subqueries(expression, &unbound_reads).unwrap_or_default();
+        let rows = self.rows_below.borrow();
+        let dropped = read.iter().filter_map(|name| {
+            let (mark, name) = name.split_at(name.rfind('\u{3}')? + 1);
+            let is = |c: &String| c.strip_prefix(HIDDEN_COLUMN).unwrap_or(c) == name;
+            let here = columns.iter().any(is);
+            // A condition that went below its WITH stands on those rows itself
+            let lost = (rows.get(mark)).map_or(here, |row| !here && row.iter().any(is));
+            lost.then(|| name.to_string())
+        });
+        let dropped = dropped.min();
         read.retain(|name| !columns.contains(&format!("{HIDDEN_COLUMN}{name}")));
         collect_expression_variables(&without_comprehensions(expression.clone()), &mut read);
         let unknown = (read.iter()).filter(|name| is_a_word(name) && !columns.contains(name));
-        unknown.min().map_or(Ok(()), |name| {
+        (unknown.chain(&dropped).min()).map_or(Ok(()), |name| {
             let message = format!("Undefined variable '{name}'");
             Err(QueryError::invalid_reference(message).into())
         })

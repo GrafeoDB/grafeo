@@ -763,6 +763,8 @@ fn a_bare_pattern_in_a_body_or_a_branch_reads_the_column_only_where_it_is() {
         let by_its_row = statement.contains("size([")
             || !statement.contains("{e}")
                 && (["[{b}]", "any(", "hit = {b}"].iter()).any(|at| statement.contains(at));
+        // The body's own value, which the WITH that aggregates leaves out: an error either way
+        let dropped = statement.contains("1 AS {e} WITH y, count(*) AS r WHERE");
         for first in ["", "UNWIND [1] AS u "] {
             for (end, renamed) in [("n", "other"), ("zz", "zz")] {
                 let with = |call: &str, end: &str| {
@@ -777,7 +779,7 @@ fn a_bare_pattern_in_a_body_or_a_branch_reads_the_column_only_where_it_is() {
                 let plain = with("", end);
                 let named = with(" YIELD n AS other", if has_column { renamed } else { end });
                 let refused = plain.0.is_err() && (star || has_column && by_its_row && end == "n");
-                if named.0.is_err() || (plain != named && !refused) {
+                if named.0.is_err() != dropped || (plain != named && !refused) {
                     wrong.push(format!(
                         "{first}{statement} ({end})\n  {plain:?}\n  not {named:?}"
                     ));

@@ -588,6 +588,59 @@ fn a_property_is_not_the_key_with_its_text() {
     }
 }
 
+/// `(a + b)[0]` and `a + b[0]` have one text and are two keys: both columns had the value of one
+/// of them, and a write after the clause stored it.
+#[test]
+fn an_access_to_a_sum_is_not_the_sum_with_an_access() {
+    let given = "UNWIND [[1]] AS a UNWIND [[[2]]] AS b";
+    let both = "(a + b)[0] AS x, a + b[0] AS y";
+    for language in LANGUAGES {
+        for (clause, expected) in [
+            (format!("RETURN {both}, count(*) AS c"), "1 [1,2] 1"),
+            (
+                "RETURN a + b[0] AS y, (a + b)[0] AS x, count(*) AS c".into(),
+                "[1,2] 1 1",
+            ),
+            (
+                format!("RETURN {both}, count(*) AS c ORDER BY (a + b)[0], a + b[0]"),
+                "1 [1,2] 1",
+            ),
+            (
+                "RETURN [(a + b)[0]] AS x, [a + b[0]] AS y, count(*) AS c".into(),
+                "[1] [[1,2]] 1",
+            ),
+            (
+                "RETURN (a + b)[0..1] AS x, a + b[0..1] AS y, count(*) AS c".into(),
+                "[1] [1,[2]] 1",
+            ),
+            (
+                "RETURN size(collect((a + b)[0..1])[0]) AS x, size(collect(a + b[0..1])[0]) AS y"
+                    .into(),
+                "1 2",
+            ),
+            (
+                format!("WITH {both}, count(*) AS c RETURN x, y, c"),
+                "1 [1,2] 1",
+            ),
+        ] {
+            let query = format!("{given} {clause}");
+            assert_eq!(
+                rows(&graph(), language, &query),
+                [expected],
+                "{language} `{query}`"
+            );
+        }
+        let db = graph();
+        let write = format!("{given} WITH {both}, count(*) AS c CREATE (:K {{x: x, y: y}})");
+        db.execute_language(&write, language, None).unwrap();
+        assert_eq!(
+            rows(&db, "gql", "MATCH (n:K) RETURN n.x, n.y"),
+            ["1 [1,2]"],
+            "{language}"
+        );
+    }
+}
+
 /// The headings of items without an alias, as they are for plain names.
 #[test]
 fn an_item_without_an_alias_keeps_its_heading() {
@@ -601,6 +654,10 @@ fn an_item_without_an_alias_keeps_its_heading() {
             (
                 "MATCH (a:P) WITH a, 9 AS `count(*)` RETURN `count(*)` AS y, count(*)",
                 ["y", "count(*)"],
+            ),
+            (
+                "UNWIND [[1]] AS a UNWIND [[2]] AS b RETURN (a + b)[0], count(*)",
+                ["a + b[0]", "count(*)"],
             ),
         ] {
             let result = graph().execute_language(query, language, None).unwrap();

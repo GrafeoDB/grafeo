@@ -910,7 +910,7 @@ fn a_name_of_a_list_that_a_clause_dropped_is_free() {
             &["1", "2", "3", "4"],
         ),
         (
-            "WITH b WHERE EXISTS { MATCH (x)-[:F]->(b) WHERE x.k = 2 } RETURN b.k AS k",
+            "WITH b WHERE EXISTS { MATCH (z)-[:F]->(b) WHERE z.k = 2 } RETURN b.k AS k",
             &["3", "3"],
         ),
         (
@@ -938,7 +938,11 @@ fn a_name_of_a_list_that_a_clause_dropped_is_free() {
             .unwrap_or_else(|error| panic!("{query}: {error}"));
         assert_eq!(rows(&db, "MATCH (z:Z) RETURN z.k AS k"), [["2"]], "{query}");
     }
-    // A sort key still reads what the clause below it left out
+    // The WHERE of the WITH and a sort key still read what the clause leaves out
+    refused(
+        &format!("{part} WITH b WHERE EXISTS {{ MATCH (x)-[:F]->(b) }} RETURN b.k AS k"),
+        "'x' is a list here",
+    );
     refused(
         &format!("{part} RETURN b ORDER BY x.k"),
         "'x' is a list here",
@@ -2845,10 +2849,6 @@ fn the_condition_of_an_edge_with_a_quantifier_inside_a_part_holds_for_each_of_it
             for (condition, holds) in conditions {
                 // A plain edge before it, or one after it
                 for (before, after) in [(0, 0), (0, 1), (1, 0)] {
-                    // A condition in a pattern that is not repeated sees no later node yet
-                    if inner == "->?" && outer.is_empty() && after > 0 && condition.contains("b.") {
-                        continue;
-                    }
                     let mut steps = Vec::new();
                     for a in 1..=4 {
                         let from = a + before;

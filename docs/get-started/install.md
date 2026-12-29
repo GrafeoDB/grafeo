@@ -125,7 +125,7 @@ Add to `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  grafeo: ^0.6.4
+  grafeo: ^0.6.5
 ```
 
 ### Verify Installation

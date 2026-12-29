@@ -563,6 +563,14 @@ impl super::Planner {
         input_op: Box<dyn Operator>,
         input_columns: Vec<String>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // The mark a WITH leaves for the bare patterns above it
+        if let [item] = project.projections.as_slice()
+            && let LogicalExpression::Variable(name) = &item.expression
+            && name.ends_with('\u{3}')
+        {
+            (self.rows_below.borrow_mut()).insert(name.clone(), input_columns.clone());
+            return Ok((input_op, input_columns));
+        }
         // The `RETURN *` of a CALL body whose names the translation does not know.
         let star = matches!(project.projections.as_slice(),
             [item] if item.expression.is_star())
@@ -1397,6 +1405,19 @@ impl super::Planner {
         self.sort_over(sort, top_k, input_op, input_columns)
     }
 
+    /// Whether `items` give a node or an edge the new name `name` (`b AS a` or
+    /// `coalesce(b, null) AS a` for `a`).
+    fn gives_element_anew(&self, items: &[ReturnItem], name: &str) -> bool {
+        items.iter().any(|item| {
+            item.alias.as_deref() == Some(name)
+                && !matches!(&item.expression, LogicalExpression::Variable(v) if v == name)
+                && matches!(
+                    self.held_entity(&item.expression),
+                    Some(EntityValue::Node | EntityValue::Edge)
+                )
+        })
+    }
+
     /// The operators of `sort` over `inner_op`, which is [`sort_input`]'s plan: the RETURN's
     /// input when it sorts a RETURN, the sort's input otherwise.
     ///
@@ -1576,8 +1597,8 @@ impl super::Planner {
                         // A key that reads a column the Return makes is computed
                         // after it, and the variables it reads beside that column
                         // are carried there (`RETURN 1 AS k ORDER BY x + k`).
-                        // A subquery's pattern reads a renamed node or edge,
-                        // and its expressions any column.
+                        // A subquery's pattern reads a node or edge under a
+                        // new name, and its expressions any column.
                         let mut read = Vec::new();
                         collect_vars(expr, &mut read);
                         let names = subquery_reads(expr).unwrap_or_default();
@@ -1586,7 +1607,9 @@ impl super::Planner {
                             .iter()
                             .chain(&outside)
                             .any(|name| gives_anew(&return_items, name))
-                            || names.iter().any(|name| renames(&return_items, name))
+                            || names
+                                .iter()
+                                .any(|name| self.gives_element_anew(&return_items, name))
                         {
                             read.extend(names);
                             grafeo_common::utils::sorting::sort_rarely_by(&mut read, Ord::cmp);
@@ -2636,14 +2659,6 @@ fn returns(items: &[ReturnItem], name: &str) -> bool {
     items
         .iter()
         .any(|item| matches!(&item.expression, LogicalExpression::Variable(v) if v == name))
-}
-
-/// Whether `items` give a variable the new name `name` (`b AS a` for `a`).
-fn renames(items: &[ReturnItem], name: &str) -> bool {
-    items.iter().any(|item| {
-        item.alias.as_deref() == Some(name)
-            && matches!(&item.expression, LogicalExpression::Variable(v) if v != name)
-    })
 }
 
 /// True if `sort` requires injecting extra projection columns before sorting.

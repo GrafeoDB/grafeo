@@ -479,6 +479,7 @@ WRITE_FIXTURES = {
         "GW",
         "GX",
         "GY",
+        "HZ",
     },
     "rdf_writes": {"DD"},
     "merges": {"CC"},
@@ -5233,5 +5234,17 @@ case("HJ135", "RETURN datetime({year: 2024, timezone: 'Europe/Amsterdam'}) AS a"
 case("HJ136", "RETURN toString(datetime({year: 2024, timezone: '+02:00'})) AS a, datetime({year: 2024, timezone: null}) AS b, time('12:00+19:00') AS c")
 case("HJ137", "RETURN CAST([1] AS LIST<INT32>) AS a", GQL)
 case("HJ138", "RETURN CAST([1] AS LIST<LIST>) AS a, CAST([{a: 1}] AS LIST<MAP>) AS b, CAST([] AS LIST<INT32>) AS c", GQL)
+
+# HZ: a value that counts what its own clause writes reads the graph before the clause, for every row (0.6.5;
+#     each row read what the rows before it wrote: HZ4 gave 0, 1, 2 per node, HZ5 was refused). In
+#     order on the `writes` fixture; HZ7 is right: a clause reads what the one before it wrote
+count_t = "COUNT { (a)-[:TALLIES]->() }"
+case("HZ1", "INSERT (:Tally {k: 1}), (:Tally {k: 2})", GQL, "writes")
+case("HZ2", "MATCH (a:Tally {k: 1}) FOR i IN [1, 2, 3] INSERT (a)-[:TALLIES {n: " + count_t + "}]->(:Slip)", GQL, "writes")
+case("HZ3", "MATCH (a:Tally {k: 2}) UNWIND [1, 2, 3] AS i CREATE (a)-[:TALLIES {n: [x IN [1] | " + count_t + "][0]}]->(:Slip)", CYPHER, "writes")
+case("HZ4", "MATCH (a:Tally)-[t:TALLIES]->() RETURN a.k AS k, t.n AS n", BOTH, "writes")
+case("HZ5", "MATCH (a:Tally) SET a.c = COUNT { MATCH (d:Tallied) }, a:Tallied", CYPHER, "writes")
+case("HZ6", "MATCH (a:Tally) RETURN a.k AS k, a.c AS c", BOTH, "writes")
+case("HZ7", "MATCH (a:Tally {k: 1}) CREATE (a)-[:TALLIES {n: 9}]->(:Slip) SET a.c = " + count_t + " RETURN a.c AS c", CYPHER, "writes")
 
 # fmt: on

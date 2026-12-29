@@ -888,34 +888,29 @@ fn a_subquery_in_an_order_by_reads_the_new_value_of_a_name() {
     }
 }
 
-/// Where the WHERE of a GQL WITH uses the name of a variable the WITH drops, an ORDER BY that reads
-/// it only in a subquery is an error: it left the rows unsorted. A key that reads it itself keeps it
-/// for a subquery in the WHERE too, as in Cypher, whose WHERE reads the input.
+/// Where the WHERE of a WITH uses the name of a variable the WITH drops, both it and an ORDER BY
+/// after it read that variable, also in a subquery alone.
 #[test]
-fn an_order_by_does_not_give_the_where_before_it_a_variable() {
+fn an_order_by_and_the_where_before_it_read_the_same_variable() {
     let db = known();
     let count = "COUNT { MATCH (p)-[:KNOWS]->() }";
-    for (condition, in_subquery) in [
-        ("EXISTS { MATCH (p:P) }", true),
-        ("NOT EXISTS { MATCH (p:T) }", true),
-        ("any(z IN [''] WHERE p.name > z)", false),
+    for condition in [
+        "EXISTS { MATCH (p:P) }",
+        "NOT EXISTS { MATCH (p:T) }",
+        "any(z IN [''] WHERE p.name > z)",
+        "p.name > ''",
     ] {
-        for (key, first, kept) in [
-            (format!("{count} DESC"), "Mia", false),
-            (format!("0 - {count}"), "Mia", false),
-            ("p.name".to_string(), "Alix", true),
-            (format!("{count} DESC, p.name"), "Mia", true),
+        for (key, first) in [
+            (format!("{count} DESC"), "Mia"),
+            (format!("0 - {count}"), "Mia"),
+            ("p.name".to_string(), "Alix"),
+            (format!("{count} DESC, p.name"), "Mia"),
         ] {
             let sorted =
                 format!("MATCH (p:P) WITH p AS who WHERE {condition} ORDER BY {key} LIMIT 1");
             let read = format!("{sorted} RETURN who.name");
             let delete = format!("{sorted} DETACH DELETE who");
             for language in LANGUAGES {
-                if language == "gql" && !(in_subquery && kept) {
-                    refused(&db, language, &read, "'p'");
-                    refused(&db, language, &delete, "'p'");
-                    continue;
-                }
                 assert_eq!(
                     rows(&db, language, &read),
                     names(&[first]),
@@ -1311,4 +1306,180 @@ fn an_order_by_in_a_call_body() {
         names(&["Alix", "Gus", "Gus", "Mia"]),
         "an import the WITH passes on"
     );
+}
+
+/// The keys of the nodes left when `query` ran on four nodes, of which the second has the most
+/// edges: `1->2`, `2->3`, `2->4`, `3->2`.
+fn left_after(language: &str, query: &str) -> Vec<Vec<Value>> {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:P {k: 1})-[:F]->(b:P {k: 2})-[:F]->(c:P {k: 3}), (b)-[:F]->(:P {k: 4}), \
+         (c)-[:F]->(b)",
+    )
+    .unwrap();
+    rows(&db, language, query);
+    rows(&db, "gql", "MATCH (p:P) RETURN p.k ORDER BY p.k")
+}
+
+/// A subquery in the ORDER BY of a RETURN whose rows go on, before a NEXT and in a CALL body,
+/// reads a node the RETURN gives under a new name, however it is written: the DELETE after a
+/// LIMIT 1 takes the node with the most edges. After `RETURN DISTINCT coalesce(p, null) AS a` it
+/// took the first one, which 0.6.4 did not before a NEXT.
+#[test]
+fn a_subquery_in_an_order_by_whose_rows_go_on_reads_the_new_node() {
+    let left = [1, 3, 4].map(|k| vec![Value::Int64(k)]);
+    let count = "ORDER BY COUNT { MATCH (a)-[:F]->() } DESC LIMIT 1";
+    for item in [
+        "p AS a",
+        "coalesce(p, null) AS a",
+        "CASE WHEN true THEN p END AS a",
+        "[p][0] AS a",
+        "head([p]) AS a",
+        "coalesce(p, null) AS a, p.k AS k",
+    ] {
+        for distinct in ["", "DISTINCT "] {
+            let sorted = format!("MATCH (p:P) RETURN {distinct}{item} {count}");
+            let next = format!("{sorted} NEXT DETACH DELETE a");
+            assert_eq!(left_after("gql", &next), left, "{next}");
+            for language in LANGUAGES {
+                let call = format!("CALL {{ {sorted} }} DETACH DELETE a");
+                assert_eq!(left_after(language, &call), left, "{language}: {call}");
+            }
+        }
+    }
+}
+
+/// Before a NEXT, a name that RETURN DISTINCT does not give is a new variable in the subquery of
+/// a key: with one count for every row, the second key decides. In a CALL body it is the
+/// variable, as at the end of a statement.
+#[test]
+fn a_subquery_after_return_distinct_reads_no_variable_the_return_drops() {
+    let keep = "MATCH (n:P)-[:F]->(x) RETURN DISTINCT n ORDER BY COUNT { MATCH (n)-[:F]->(x) }";
+    let query = format!("{keep} DESC LIMIT 1 NEXT DETACH DELETE n");
+    let left = [1, 3, 4].map(|k| vec![Value::Int64(k)]);
+    assert_eq!(left_after("gql", &query), left, "{query}");
+    let key = "ORDER BY COUNT { MATCH (n)-[:F]->() } DESC, k LIMIT 1";
+    let query = format!(
+        "MATCH (n:P) RETURN DISTINCT n.k AS k {key} NEXT MATCH (p:P {{k: k}}) DETACH DELETE p"
+    );
+    let after_next = [2, 3, 4].map(|k| vec![Value::Int64(k)]);
+    assert_eq!(left_after("gql", &query), after_next, "{query}");
+    for language in LANGUAGES {
+        let body = format!("CALL {{ MATCH (n:P) RETURN DISTINCT n.k AS k {key} }}");
+        let query = format!("{body} MATCH (p:P {{k: k}}) DETACH DELETE p");
+        assert_eq!(left_after(language, &query), left, "{language}: {query}");
+    }
+    // A key that repeats an item is that item, whatever it reads.
+    let count = "COUNT { MATCH (n)-[:F]->() }";
+    let query = format!(
+        "MATCH (n:P) RETURN DISTINCT n.k AS k, {count} AS c ORDER BY {count} DESC LIMIT 1 \
+         NEXT MATCH (p:P {{k: k}}) DETACH DELETE p"
+    );
+    assert_eq!(left_after("gql", &query), left, "{query}");
+}
+
+/// `(Alix)-[:R]->(Gus)`, and both to `Mia`; `N` leads from each to the next, around.
+fn ring() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    for statement in [
+        "INSERT (a:P {name: 'Alix', k: 1})-[:R]->(b:P {name: 'Gus', k: 2}), \
+         (a)-[:R]->(c:P {name: 'Mia', k: 3}), (b)-[:R]->(c), \
+         (a)-[:N]->(b), (b)-[:N]->(c), (c)-[:N]->(a)",
+        "CREATE PROCEDURE mia() RETURNS (q NODE) AS { MATCH (q:P {name: 'Mia'}) RETURN q }",
+    ] {
+        db.execute(statement).unwrap();
+    }
+    db
+}
+
+/// A subquery in an ORDER BY reads the variable of the MATCH where a column of its name holds a
+/// value, computed or in a variable, and the column where that is certain to hold a node.
+#[test]
+fn a_subquery_in_an_order_by_reads_no_value_as_its_node() {
+    let next = "MATCH (p)-[:N]->(x)";
+    let both = ["gql", "cypher"].as_slice();
+    let (gql, cypher) = (&both[..1], &both[1..]);
+    for (languages, start, item, wanted) in [
+        (both, "", "null", "Mia"),
+        (gql, "LET q = null", "q", "Mia"),
+        (gql, "LET q = p.k", "q", "Mia"),
+        (gql, "LET q = CASE WHEN p.k > 9 THEN 1 END", "q", "Mia"),
+        (cypher, "WITH p, p.k AS q", "q", "Mia"),
+        (cypher, "WITH p, null AS q", "q", "Mia"),
+        (both, "MATCH (p)-[:N]->(q)", "q", "Gus"),
+        (both, "OPTIONAL MATCH (p)-[:N]->(q)", "q", "Gus"),
+        (both, &format!("{next} WITH p, x AS q"), "q", "Gus"),
+        (
+            both,
+            &format!("{next} WITH p, head(collect(x)) AS q"),
+            "q",
+            "Gus",
+        ),
+        (
+            gql,
+            &format!("{next} LET q = coalesce(x, null)"),
+            "q",
+            "Gus",
+        ),
+        (gql, &format!("{next} LET xs = [x] FOR q IN xs"), "q", "Gus"),
+        (
+            gql,
+            &format!("{next} LET m = {{n: x}} LET q = m.n"),
+            "q",
+            "Gus",
+        ),
+        (
+            gql,
+            "LET q = VALUE { MATCH (p)-[:N]->(x) RETURN x }",
+            "q",
+            "Gus",
+        ),
+        (
+            gql,
+            &format!("CALL {{ {next} RETURN x AS q ORDER BY x.k LIMIT 1 }}"),
+            "q",
+            "Gus",
+        ),
+        (
+            cypher,
+            &format!("{next} WITH p, collect(x) AS xs UNWIND xs AS q"),
+            "q",
+            "Gus",
+        ),
+        // What a procedure gives is not known to be a node
+        (both, "CALL mia() YIELD q", "q", "Mia"),
+    ] {
+        for language in languages {
+            for distinct in ["", "DISTINCT "] {
+                let query = format!(
+                    "MATCH (p:P) {start} RETURN {distinct}p.name AS n, {item} AS p \
+                     ORDER BY COUNT {{ MATCH (p)-[:R]->() }}, n LIMIT 1"
+                );
+                let result = ring().execute_language(&query, language, None);
+                let result = result.unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+                assert_eq!(
+                    result.rows()[0][0],
+                    Value::from(wanted),
+                    "{language} `{query}`"
+                );
+            }
+        }
+    }
+}
+
+/// So the statement behind it deletes the node that the LIMIT keeps.
+#[test]
+fn a_null_column_does_not_change_the_node_a_delete_after_a_limit_takes() {
+    let db = ring();
+    db.execute(
+        "CALL { MATCH (p:P) LET q = null RETURN p.name AS n, q AS p \
+         ORDER BY COUNT { MATCH (p)-[:R]->() } LIMIT 1 } \
+         MATCH (x:P {name: n}) DETACH DELETE x",
+    )
+    .unwrap();
+    let left = db
+        .execute("MATCH (x:P) RETURN x.name ORDER BY x.name")
+        .unwrap();
+    let left: Vec<_> = left.rows().iter().map(|row| row[0].clone()).collect();
+    assert_eq!(left, [Value::from("Alix"), Value::from("Gus")]);
 }

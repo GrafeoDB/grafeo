@@ -670,14 +670,11 @@ def check_projection(projection: Projection, scope: Scope, language: str) -> Sco
             )
         )
     if projection.order:
-        key = kind_of(
-            projection.order.key, sees(projection, scope, after, True), language
-        )
+        key = kind_of(projection.order.key, sees(projection, scope, after), language)
         require(key in (INT, BOOL))
         require(not reads_what_it_drops(projection, projection.order.key, scope, after))
     if projection.where is not None:
-        incoming = language == CYPHER
-        visible = where_sees(projection, scope, after, incoming)
+        visible = where_sees(projection, scope, after)
         require(kind_of(projection.where, visible, language) == BOOL)
         require(
             language == GQL
@@ -691,19 +688,20 @@ def is_grouped(projection: Projection) -> bool:
     return any(isinstance(item.value, Aggregate) for item in projection.items)
 
 
-def sees(projection: Projection, before: dict, after: dict, incoming: bool) -> dict:
+def sees(projection: Projection, before: dict, after: dict) -> dict:
     """What an ORDER BY or WHERE of a projection reads: the names it gives first, then
-    those that came in, unless it groups or removes duplicates. openCypher lets both read
-    what came in (TCK WithWhere7, WithOrderBy); the WHERE of a GQL WITH reads only the
-    names it gives."""
-    if incoming and not is_grouped(projection) and not projection.distinct:
+    those that came in, unless it groups or removes duplicates. Both openCypher (TCK
+    WithWhere7, WithOrderBy) and GQL read what came in: the WHERE of a GQL WITH sees the
+    names from before it, as in Cypher, since 0.6.5 (#859)."""
+    if not is_grouped(projection) and not projection.distinct:
         return {**before, **after}
     return after
 
 
 def filters_first(projection: Projection) -> bool:
-    """Whether the WHERE of a Cypher WITH DISTINCT runs before the DISTINCT, so that it reads
-    what came in (TCK WithWhere1 [2]). Not with an ORDER BY or a LIMIT between the two."""
+    """Whether the WHERE of a WITH DISTINCT runs before the DISTINCT, so that it reads
+    what came in (openCypher TCK WithWhere1 [2]), as in Cypher, since 0.6.5 (#859). Not
+    with an ORDER BY or a LIMIT between the two."""
     return (
         projection.distinct
         and not is_grouped(projection)
@@ -712,13 +710,11 @@ def filters_first(projection: Projection) -> bool:
     )
 
 
-def where_sees(
-    projection: Projection, before: dict, after: dict, incoming: bool
-) -> dict:
+def where_sees(projection: Projection, before: dict, after: dict) -> dict:
     """What the WHERE of a WITH reads: see `sees` and `filters_first`."""
-    if incoming and filters_first(projection):
+    if filters_first(projection):
         return {**before, **after}
-    return sees(projection, before, after, incoming)
+    return sees(projection, before, after)
 
 
 def reads_what_it_drops(

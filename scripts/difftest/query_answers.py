@@ -88,11 +88,6 @@ class Rules:
         return self.language == GQL
 
     @property
-    def where_sees_incoming(self) -> bool:
-        """The WHERE of a WITH reads the names it drops: openCypher TCK, WithWhere7."""
-        return self.language == CYPHER
-
-    @property
     def nulls_are_largest(self) -> bool:
         """openCypher 9, "Orderability": null after every value. ISO/IEC 39075 leaves the
         place of nulls to the implementation, so no GQL query sorts by one."""
@@ -544,7 +539,7 @@ class Evaluator:
                     item.name: self.value(item.value, row) for item in projection.items
                 }
                 pairs.append((row, out))
-        first = self.rules.where_sees_incoming and filters_first(projection)
+        first = filters_first(projection)
         if projection.where is not None and first:
             pairs = [
                 (row, out)
@@ -569,9 +564,7 @@ class Evaluator:
                 for entry in keyed
                 if self.value(
                     projection.where,
-                    sees(
-                        projection, entry[0], entry[1], self.rules.where_sees_incoming
-                    ),
+                    sees(projection, entry[0], entry[1]),
                 )
                 is True
             ]
@@ -592,7 +585,7 @@ class Evaluator:
 
     def _sort_key(self, projection: Projection, row: Row, out: Row) -> tuple[int, int]:
         assert projection.order
-        value = self.value(projection.order.key, sees(projection, row, out, True))
+        value = self.value(projection.order.key, sees(projection, row, out))
         if value is None and not self.rules.nulls_are_largest:
             raise InvalidQueryError
         key = (1, 0) if value is None else (0, int(value))

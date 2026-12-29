@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "grafeo-common",
  "grafeo-core",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-adapters"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "grafeo-common",
  "grafeo-core",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-bindings-common"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "base64 0.23.1",
  "grafeo-common",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-c"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "grafeo-bindings-common",
  "grafeo-common",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-cli"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "arrow-ipc",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-common"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "aes-gcm",
  "arcstr",
@@ -1613,7 +1613,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "sha2",
- "smallvec 2.0.0",
+ "smallvec",
  "thiserror",
  "tracing",
  "web-time",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-core"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "arcstr",
  "bincode",
@@ -1643,7 +1643,7 @@ dependencies = [
  "regex-lite",
  "serde",
  "serde_json",
- "smallvec 2.0.0",
+ "smallvec",
  "tempfile",
  "thiserror",
  "unicode-normalization",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-engine"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "arcstr",
  "arrow-array",
@@ -1685,14 +1685,14 @@ dependencies = [
 
 [[package]]
 name = "grafeo-examples"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "grafeo",
 ]
 
 [[package]]
 name = "grafeo-node"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "grafeo-bindings-common",
  "grafeo-common",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-python"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "grafeo-adapters",
  "grafeo-bindings-common",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-spec-tests"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "grafeo-common",
  "grafeo-engine",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-storage"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "bincode",
  "bytes",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-wasm"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "console_error_panic_hook",
  "getrandom 0.4.4",
@@ -1987,7 +1987,7 @@ dependencies = [
  "httparse",
  "itoa",
  "pin-project-lite",
- "smallvec 1.16.7",
+ "smallvec",
  "tokio",
  "want",
 ]
@@ -2095,7 +2095,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec 1.16.7",
+ "smallvec",
  "zerovec",
 ]
 
@@ -2154,7 +2154,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec 1.16.7",
+ "smallvec",
  "utf8_iter",
 ]
 
@@ -2710,7 +2710,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77a5d83df9f36fe23f0c3648c6bbb8b0298bb5f1939c8f2704431371f4b84d43"
 dependencies = [
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]
@@ -2957,7 +2957,7 @@ dependencies = [
  "libloading",
  "ndarray",
  "ort-sys",
- "smallvec 1.16.7",
+ "smallvec",
  "tracing",
 ]
 
@@ -3005,7 +3005,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec 1.16.7",
+ "smallvec",
  "windows-link 0.2.1",
 ]
 
@@ -3017,7 +3017,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec 1.16.7",
+ "smallvec",
  "windows-link 0.2.1",
 ]
 
@@ -4028,12 +4028,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
-name = "smallvec"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
-
-[[package]]
 name = "snap"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4589,7 +4583,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec 1.16.7",
+ "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
@@ -4654,7 +4648,7 @@ version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43f613e4fa046e69818dd287fdc4bc78175ff20331479dab6e1b0f98d57062de"
 dependencies = [
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]

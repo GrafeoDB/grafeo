@@ -976,9 +976,9 @@ fn a_write_after_such_a_subquery_changes_the_matched_nodes_only() {
 }
 
 /// A condition on the first node of a pattern may read what comes later in it: an edge, the node at
-/// the other end, the path. In a body it holds as in the WHERE; a statement refuses the name.
+/// the other end, the path. It holds as in the WHERE, in a body and in a statement.
 #[test]
-fn a_condition_on_the_first_node_reads_the_later_names_of_its_pattern_in_a_body() {
+fn a_condition_on_the_first_node_reads_the_later_names_of_its_pattern() {
     let data = "INSERT (d:D {k: 1})-[:R {w: 1}]->(m:M {k: 3}), (d)-[:R {w: 4}]->(m), \
                 (m)-[:R {w: 4}]->(:B {k: 2}), (:D {k: 9})-[:R {w: 1}]->(:M {k: 5})";
     let new_db = || {
@@ -1011,13 +1011,14 @@ fn a_condition_on_the_first_node_reads_the_later_names_of_its_pattern_in_a_body(
                 );
             }
 
-            let error = new_db()
-                .execute_language(&format!("MATCH {pattern} RETURN d.k"), language, None)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("Undefined variable"),
-                "{language} `{pattern}`: {error}"
+            let query = format!("MATCH {pattern} RETURN d.k");
+            let each: Vec<_> = ((0..counts[0]).map(|_| [Value::Int64(1)]))
+                .chain((0..counts[1]).map(|_| [Value::Int64(9)]))
+                .collect();
+            assert_eq!(
+                rows(&new_db(), language, &query),
+                each,
+                "{language} `{query}`"
             );
 
             // GQL does not run a path variable in an EXISTS yet
@@ -1584,9 +1585,9 @@ fn a_name_that_cannot_be_known_where_the_condition_holds_is_an_error() {
 }
 
 /// The `WHERE` of a parenthesized pattern reads what stands before it, also in
-/// each repetition. What the MATCH binds later it reads in the body of a subquery only,
-/// where it was null, so a `DELETE` of the rows without a match removed every node; in a
-/// statement, and in a repeated pattern, that is an error.
+/// each repetition. It also reads what the MATCH binds later, which was null in the body of a
+/// subquery, so a `DELETE` of the rows without a match removed every node; in a repeated pattern
+/// that is an error.
 #[test]
 fn the_where_of_a_parenthesized_pattern_reads_the_names_before_it() {
     let db = ring();
@@ -1611,32 +1612,33 @@ fn the_where_of_a_parenthesized_pattern_reads_the_names_before_it() {
         );
     }
     for (condition, of_the_step) in [("d.k < a.k", "x.k < a.k"), ("e.w < a.k", "e.w < a.k")] {
-        for refused in [
-            format!("MATCH ((d)-[e:R]->(b) WHERE {condition}), (b)-[:R]->(a) DETACH DELETE d"),
-            format!(
-                "MATCH (d) WHERE NOT EXISTS {{ MATCH (d) ((x)-[e:R]->() WHERE {of_the_step}){{1,1}} (b), \
-                 (b)-[:R]->(a) }} DETACH DELETE d"
+        let refused = format!(
+            "MATCH (d) WHERE NOT EXISTS {{ MATCH (d) ((x)-[e:R]->() WHERE {of_the_step}){{1,1}} (b), \
+             (b)-[:R]->(a) }} DETACH DELETE d"
+        );
+        let error = db.execute(&refused).expect_err(&refused).to_string();
+        assert!(
+            error.contains("GRAFEO-Q00") && error.contains("'a'"),
+            "`{refused}`: {error}"
+        );
+        assert_eq!(rows(&db, "gql", "MATCH (d) RETURN d.k").len(), 4);
+        // Nodes 1 (over 2 to 3) and 3 (over 1 to 4) have such a way, 2 and 4 have none
+        let pattern = format!("MATCH ((d)-[e:R]->(b) WHERE {condition}), (b)-[:R]->(a)");
+        for (query, left) in [
+            (format!("{pattern} DETACH DELETE d"), [2, 4]),
+            (
+                format!("MATCH (d) WHERE NOT EXISTS {{ {pattern} }} DETACH DELETE d"),
+                [1, 3],
             ),
         ] {
-            let error = db.execute(&refused).expect_err(&refused).to_string();
-            assert!(
-                error.contains("GRAFEO-Q00") && error.contains("'a'"),
-                "`{refused}`: {error}"
+            let db = ring();
+            db.execute(&query).unwrap();
+            assert_eq!(
+                rows(&db, "gql", "MATCH (d) RETURN d.k"),
+                left.map(|k| [Value::Int64(k)]),
+                "`{query}`"
             );
-            assert_eq!(rows(&db, "gql", "MATCH (d) RETURN d.k").len(), 4);
         }
-        // Nodes 1 (over 2 to 3) and 3 (over 1 to 4) have such a way, 2 and 4 have none
-        let db = ring();
-        let query = format!(
-            "MATCH (d) WHERE NOT EXISTS {{ MATCH ((d)-[e:R]->(b) WHERE {condition}), (b)-[:R]->(a) }} \
-             DETACH DELETE d"
-        );
-        db.execute(&query).unwrap();
-        assert_eq!(
-            rows(&db, "gql", "MATCH (d) RETURN d.k"),
-            [[Value::Int64(1)], [Value::Int64(3)]],
-            "`{query}`"
-        );
     }
 }
 

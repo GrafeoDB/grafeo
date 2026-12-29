@@ -7,16 +7,16 @@ use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
 
 use super::common::{condition_reads, wrap_filter};
-use crate::query::optimizer::cannot_raise;
+use crate::query::limits::{Node, expression_children};
+use crate::query::optimizer::{cannot_raise, conditions::bound_by_pattern};
 use crate::query::plan::{LogicalExpression, LogicalOperator, add_all, has_subquery};
 
 /// The conditions inside the patterns of the MATCH being translated: a property
-/// map or an element `WHERE`, translated where its element is. A name in a
-/// subquery of one is the element of that name of the MATCH, also one its
-/// patterns bind only later: in `(d WHERE EXISTS { MATCH (a:P) })<-[:R]-(a)` the
-/// two `a` are one node, as they are when the condition is written in the
-/// `WHERE` of the MATCH. The subquery would bind a node of its own where `d` is
-/// bound, so such a condition waits for the end of the patterns.
+/// map or an element `WHERE`, translated where its element is. A name in one is
+/// the element of that name of the MATCH, also one its patterns bind only later:
+/// in `(d WHERE d.k < a.k)<-[:R]-(a)` and `(d WHERE EXISTS { MATCH (a:P) })<-[:R]-(a)`
+/// the two `a` are one node, as they are when the condition is written in the
+/// `WHERE` of the MATCH. So such a condition waits for the end of the patterns.
 #[derive(Debug, Default)]
 pub(crate) struct PatternConditions {
     /// The elements of the MATCH, without those only the comma-separated parts
@@ -32,14 +32,25 @@ pub(crate) struct PatternConditions {
     elsewhere: RefCell<HashSet<String>>,
     /// The conditions that wait, in the order they are written.
     waiting: RefCell<Vec<LogicalExpression>>,
-    /// Whether a condition without a subquery waits for a later element too
-    /// (see [`Self::reading_ahead`]).
-    all_wait: Cell<bool>,
+    /// The elements of the part being translated that a part before it has bound.
+    again: RefCell<HashSet<String>>,
+    /// Whether the patterns are in the body of a subquery (see [`Self::in_body`]).
+    in_body: Cell<bool>,
     /// Whether a condition was refused for a name it reads.
     refused_a_name: Cell<bool>,
 }
 
 impl PatternConditions {
+    /// Translates the body of an EXISTS, COUNT or VALUE, or a pattern comprehension. The row around
+    /// it may bind a later element already, which is known when the body is planned: a condition
+    /// without a subquery stays where it is until then (see `optimizer::place_conditions`).
+    pub(crate) fn in_body<T>(&self, translate: impl FnOnce() -> T) -> T {
+        let around = self.in_body.replace(true);
+        let translated = translate();
+        self.in_body.set(around);
+        translated
+    }
+
     /// Translates the patterns of a MATCH whose comma-separated parts bind the
     /// elements in `parts`, and puts the conditions that waited on their rows.
     pub(crate) fn within(
@@ -56,9 +67,9 @@ impl PatternConditions {
         let shared = self.shared.replace(shared);
         let elsewhere = self.elsewhere.take();
         let refused = self.refused.take();
-        let all_wait = self.all_wait.replace(false);
+        let again = self.again.take();
         let translated = self.apart(elements, translate);
-        self.all_wait.set(all_wait);
+        self.again.replace(again);
         self.refused.replace(refused);
         self.elsewhere.replace(elsewhere);
         self.shared.replace(shared);
@@ -163,19 +174,6 @@ impl PatternConditions {
         Ok(waiting.into_iter().fold(translated?, wrap_filter))
     }
 
-    /// Translates a pattern that is there once by its quantifier (`{1}`): as in
-    /// one that repeats, any condition may read the elements after its own.
-    #[cfg(feature = "gql")]
-    pub(crate) fn reading_ahead(
-        &self,
-        translate: impl FnOnce() -> Result<LogicalOperator>,
-    ) -> Result<LogicalOperator> {
-        let before = self.all_wait.replace(true);
-        let translated = translate();
-        self.all_wait.set(before);
-        translated
-    }
-
     /// Translates elements whose conditions may not read the names of
     /// `refused`, each with the message of the error.
     pub(crate) fn refusing(
@@ -202,8 +200,11 @@ impl PatternConditions {
         names: &HashSet<String>,
         translate: impl FnOnce() -> Result<LogicalOperator>,
     ) -> Result<LogicalOperator> {
+        let again = names.difference(&self.elements.borrow()).cloned().collect();
+        let again = self.again.replace(again);
         add_all(&mut self.elements.borrow_mut(), names.clone());
         let translated = translate();
+        self.again.replace(again);
         let mut elements = self.elements.borrow_mut();
         for name in names {
             elements.remove(name);
@@ -264,11 +265,9 @@ impl PatternConditions {
         Ok(())
     }
 
-    /// `plan` with `condition` on its rows, unless it waits: when a subquery in
-    /// it (or it, see [`Self::reading_ahead`]) names an element that `plan` does
-    /// not bind, or when it may raise an
-    /// error and one written before it waits, which may keep the row from it.
-    /// `imports` is what a `WITH *` in `plan` imports.
+    /// `plan` with `condition` on its rows, unless it waits: when it names an element that `plan`
+    /// does not bind, or when it may raise an error and one written before it waits, which may keep
+    /// the row from it. `imports` is what a `WITH *` in `plan` imports.
     ///
     /// # Errors
     ///
@@ -280,27 +279,43 @@ impl PatternConditions {
         imports: Option<&HashSet<String>>,
     ) -> Result<LogicalOperator> {
         self.check(&condition)?;
-        let waits = {
-            let elements = self.elements.borrow();
-            !elements.is_empty()
-                && ((self.all_wait.get() || has_subquery(&condition)) && {
-                    let mut names = HashSet::new();
-                    let known = condition_reads(&condition, &mut names);
-                    names.retain(|name| elements.contains(name));
-                    let bound = (!known || !names.is_empty())
-                        .then(|| plan.bound_variables(imports))
-                        .flatten()
-                        .unwrap_or_default();
-                    !known || names.iter().any(|name| !bound.contains(name))
-                } || !self.waiting.borrow().is_empty()
-                    && !cannot_raise(&condition, EqualAcrossKinds::Raises))
-        };
+        let waits = !self.elements.borrow().is_empty()
+            && (self.reads_a_later_element(&plan, &condition, imports)
+                || !self.waiting.borrow().is_empty()
+                    && !cannot_raise(&condition, EqualAcrossKinds::Raises));
         Ok(if waits {
             self.waiting.borrow_mut().push(condition);
             plan
         } else {
             wrap_filter(plan, condition)
         })
+    }
+
+    /// Whether `condition` names an element of the MATCH that `plan` does not bind. One without a
+    /// subquery reads an element that a part before has bound from the rows of that part.
+    fn reads_a_later_element(
+        &self,
+        plan: &LogicalOperator,
+        condition: &LogicalExpression,
+        imports: Option<&HashSet<String>>,
+    ) -> bool {
+        let elements = self.elements.borrow();
+        if !has_subquery(condition) {
+            let again = self.again.borrow();
+            let in_place = |name: &str| !elements.contains(name) || again.contains(name);
+            // A set of all the names for each condition would be slow in a long pattern
+            let bound = |name: &str| {
+                bound_by_pattern(plan, name)
+                    || (plan.bound_variables(imports)).is_none_or(|bound| bound.contains(name))
+            };
+            return !self.in_body.get()
+                && !reads_only(condition, &|name| in_place(name) || bound(name));
+        }
+        let mut names = HashSet::new();
+        let known = condition_reads(condition, &mut names);
+        names.retain(|name| elements.contains(name));
+        let bound = plan.bound_variables(imports).unwrap_or_default();
+        !known || !names.is_subset(&bound)
     }
 
     /// Whether a condition was refused for a name it reads (see [`Self::check`]).
@@ -336,6 +351,23 @@ fn names_in_subqueries(
         }
         expression => expression.map_children(|child| names_in_subqueries(child, names)),
     }
+}
+
+/// Whether `is_it` holds for every name that `expression`, which has no subquery, reads.
+fn reads_only(expression: &LogicalExpression, is_it: &dyn Fn(&str) -> bool) -> bool {
+    let mut only = match expression {
+        LogicalExpression::Variable(name)
+        | LogicalExpression::Property { variable: name, .. }
+        | LogicalExpression::Labels(name)
+        | LogicalExpression::Type(name)
+        | LogicalExpression::Id(name)
+        | LogicalExpression::MapProjection { base: name, .. } => is_it(name),
+        _ => true,
+    };
+    expression_children(expression, &mut |child| {
+        only &= matches!(child, Node::Expression(child) if reads_only(child, is_it));
+    });
+    only
 }
 
 /// The first of `names` in name order for which `is_it` holds, for a message.

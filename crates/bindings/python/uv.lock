@@ -54,15 +54,15 @@ provides-extras = ["arrow", "cli", "dev"]
 
 [[package]]
 name = "grafeo-cli"
-version = "0.6.3"
+version = "0.6.4"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/08/1c/5f81b6e3c60b106159449ab3d912c863e8764a087fe69f3fe090e0f43066/grafeo_cli-0.6.3.tar.gz", hash = "sha256:d70329c694a0531e0bd7ae264eb9a5a83ade8a1b5cb741c6aa69c136c6069718", size = 3637, upload-time = "2026-11-15T20:01:37.693Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/58/8c/a416c49485a8c06e2b1b635a3167cb1b167023f5433a4bf4f5635daa1405/grafeo_cli-0.6.4.tar.gz", hash = "sha256:d3ac807cb30dd775cb03703ffa783b298b74f4cb2f9cf967a271e6ac396d2b42", size = 3728, upload-time = "2026-12-20T17:43:14.948Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/85/65/527a60286946f0bf4120fc1e1c2cfd982cfefbfb44013da1be3d5a789d38/grafeo_cli-0.6.3-py3-none-macosx_11_0_arm64.whl", hash = "sha256:6b6e53add81a8d8af90c0717e24aa3eb09652e3c7d5340e97f922861f3d962dc", size = 5870983, upload-time = "2026-11-15T20:01:28.67Z" },
-    { url = "https://files.pythonhosted.org/packages/cd/ce/3b4418b3250e3a552fe440f0fab871d88a4f0c219b09b5d75e78882144df/grafeo_cli-0.6.3-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:51cf31ffd2dc34a7f6c365219a5211954ec97069b753ce37f58e89c8ac40da7e", size = 6362428, upload-time = "2026-11-15T20:01:30.556Z" },
-    { url = "https://files.pythonhosted.org/packages/03/be/adb0209669f7769eefff9aaba7abe43097bc72a7d2d1558de72b0e0612c4/grafeo_cli-0.6.3-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:1d70742cef4b5f32d592f31578efa3af6d12003c8192de3a900db5425f980197", size = 6110724, upload-time = "2026-11-15T20:01:32.231Z" },
-    { url = "https://files.pythonhosted.org/packages/d2/52/7c8c55ff6b2a3018cbb18191731077f8d76bbee6796e8fefbfc660a2d62f/grafeo_cli-0.6.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:478038b840d1301e6a085bca0e297dcf2df1d0d2e40f5a557798cdceaaf9e2e0", size = 6475238, upload-time = "2026-11-15T20:01:33.946Z" },
-    { url = "https://files.pythonhosted.org/packages/b4/52/4dd9c26db87ad489fb7431eefe58bfa2d23fa4133bab14b85a4bcbb1f8d6/grafeo_cli-0.6.3-py3-none-win_amd64.whl", hash = "sha256:2f16557bb97e66f6abe4ed8a35e193bb566f8ff8a9e44ed1812a1bb1759579e5", size = 6260781, upload-time = "2026-11-15T20:01:35.736Z" },
+    { url = "https://files.pythonhosted.org/packages/72/53/b8e1c4216cfe97210120ec6d29942562f8cef219f101a6906699cd421a1b/grafeo_cli-0.6.4-py3-none-macosx_11_0_arm64.whl", hash = "sha256:af893c7a69729b6878999bdfcb774a15049b8cd4a5b79981ac4d8cc07fa4c53e", size = 6683123, upload-time = "2026-12-20T17:43:04.994Z" },
+    { url = "https://files.pythonhosted.org/packages/89/19/479fd4acc6e389b01d94934492469b766a97d44046b6287615c081140f07/grafeo_cli-0.6.4-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:daf767b2d817f98ac6b50b31cb98cef973e8485efe5568eb675585e3da701d86", size = 7223581, upload-time = "2026-12-20T17:43:07.236Z" },
+    { url = "https://files.pythonhosted.org/packages/04/f9/435f900dd99593e7cde5dbe50cdeab5cb7c4b7b480f45ee33a8d051641c6/grafeo_cli-0.6.4-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:281c08a082671c8065e811e1eb4f1b604533324f17e982bbaf1948e282e0e7d4", size = 6946813, upload-time = "2026-12-20T17:43:09.32Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/d3/259665d869f8a1271a12db349d57a9404abae3ad670dc83e38f98eab946a/grafeo_cli-0.6.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:2a8cdeafb7335d6bac71f1c20e11219df7f9658efe2ca723848cb929347ba7b2", size = 7350979, upload-time = "2026-12-20T17:43:11.178Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/78/a541146a91015ef9f425a1d8ba618383ce01f8cc02592962e571c0ebff3b/grafeo_cli-0.6.4-py3-none-win_amd64.whl", hash = "sha256:52461ddd765dc681e4c2708e1cdd1d5a073b4d65ea2f7d9d5e2418025d6fab2b", size = 7099058, upload-time = "2026-12-20T17:43:13.093Z" },
 ]
 
 [[package]]
